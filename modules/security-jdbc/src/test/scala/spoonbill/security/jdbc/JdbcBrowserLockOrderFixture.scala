@@ -4,7 +4,7 @@ import java.security.SecureRandom
 import java.sql.{Connection, PreparedStatement, SQLException, Timestamp}
 import java.time.Instant
 import java.util.{Base64, Properties, UUID}
-import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, LinkedBlockingQueue, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import javax.sql.DataSource
 import org.scalatest.matchers.should.Matchers.*
@@ -19,12 +19,13 @@ import spoonbill.security.Identifiers.ConnectionId
 import spoonbill.server.BrowserSessionToken
 
 private[jdbc] object JdbcBrowserLockOrderFixture {
+  final case class WriterPause(pid: AtomicInteger, entered: CountDownLatch, release: CountDownLatch)
   val start   = Instant.parse("2026-10-11T00:00:00Z")
   val binding = "b" * 43
   val qsid    = Qsid("lock-device", "lock-view")
 }
 
-private[jdbc] class JdbcBrowserLockOrderFixture(implicit ec: ExecutionContext) extends AutoCloseable {
+private[jdbc] class JdbcBrowserLockOrderFixture(using ec: ExecutionContext) extends AutoCloseable {
   import JdbcBrowserLockOrderFixture.*
 
   private given Effect[Future]                   = Effect.futureEffect
@@ -34,6 +35,7 @@ private[jdbc] class JdbcBrowserLockOrderFixture(implicit ec: ExecutionContext) e
   private val url =
     sys.env.getOrElse("SPOONBILL_JDBC_TEST_URL", cancel("Use owned disposable PostgreSQL test database"))
   private val driver      = new org.postgresql.Driver()
+  private val rng         = new SecureRandom()
   private val schema      = "lock_order_" + UUID.randomUUID().toString.replace("-", "")
   private val schemaReady = new AtomicBoolean()
 
@@ -44,7 +46,7 @@ private[jdbc] class JdbcBrowserLockOrderFixture(implicit ec: ExecutionContext) e
   val hostHolds         = new AtomicInteger()
   val txRecords         = new ConcurrentLinkedQueue[TxRecord]()
   val recording         = new AtomicBoolean()
-  val activeTxPids      = new ConcurrentLinkedQueue[Int]()
+  val activeTxPids      = new LinkedBlockingQueue[Int]()
   private val providers = new ConcurrentLinkedQueue[JdbcBrowserPersistence[Future, String]]()
 
   val sqlRealmShared = "SELECT pg_advisory_xact_lock_shared(hashtextextended(?,0))"
@@ -75,7 +77,7 @@ private[jdbc] class JdbcBrowserLockOrderFixture(implicit ec: ExecutionContext) e
 
   private val vault = {
     val key = new Array[Byte](32)
-    new SecureRandom().nextBytes(key)
+    rng.nextBytes(key)
     JdbcCredentialVault.aesGcm(key)
   }
 
@@ -165,23 +167,24 @@ private[jdbc] class JdbcBrowserLockOrderFixture(implicit ec: ExecutionContext) e
 
   def randomToken: BrowserSessionToken = {
     val bytes = new Array[Byte](32)
-    new SecureRandom().nextBytes(bytes)
-    BrowserSessionToken.fromString(Base64.getUrlEncoder.withoutPadding().encodeToString(bytes)).toOption.get
+    rng.nextBytes(bytes)
+    val encoded = Base64.getUrlEncoder.withoutPadding().encodeToString(bytes)
+    BrowserSessionToken.fromString(encoded).getOrElse(fail("Invalid generated token"))
   }
 
   def prepare(
     p: JdbcBrowserPersistence[Future, String],
     c: BrowserCeremony,
-    pause: Option[(AtomicInteger, CountDownLatch, CountDownLatch)] = None
+    pause: Option[WriterPause] = None
   ) = p.prepare(c) { tx =>
     val sid = UUID.randomUUID()
     val cid = UUID.randomUUID()
     val exp = clock.get().plusSeconds(600)
     insertHostSession(tx.connection, sid, cid, exp)
-    pause.foreach { case (pidRef, entered, release) =>
-      pidRef.set(JdbcLockTrace.backendPid(tx.connection))
-      entered.countDown()
-      if (!release.await(15, TimeUnit.SECONDS)) throw new IllegalStateException("Writer pause timed out")
+    pause.foreach { w =>
+      w.pid.set(JdbcLockTrace.backendPid(tx.connection))
+      w.entered.countDown()
+      if (!w.release.await(15, TimeUnit.SECONDS)) throw new IllegalStateException("Writer pause timed out")
     }
     new HostSessionPrepared(sid, cid, exp, randomToken)
   }
@@ -197,11 +200,14 @@ private[jdbc] class JdbcBrowserLockOrderFixture(implicit ec: ExecutionContext) e
   ): (BrowserView[String], BrowserSessionToken, CommittedAuthentication) = {
     val (_, c)  = beginLogin(p)
     val receipt = accepted(await(prepare(p, c)))
-    val token   = await(p.deliver(receipt.completionId, binding)).get
+    val token   = await(p.deliver(receipt.completionId, binding)).getOrElse(fail("Missing delivered session token"))
     val active  = accepted(await(p.capture(binding, Some(token.value), activate = true)))
     val view    = accepted(await(p.claim(active, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true)))
     (view, token, receipt)
   }
+
+  def awaitTxPid(clue: String): Int =
+    Option(activeTxPids.poll(5, TimeUnit.SECONDS)).getOrElse(fail(clue))
 
   final class HeldTx {
     private val conn     = rawConnection()

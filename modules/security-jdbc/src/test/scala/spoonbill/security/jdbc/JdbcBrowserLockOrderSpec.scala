@@ -20,15 +20,15 @@ import spoonbill.security.Identifiers.{ConnectionId, InvocationId}
  */
 class JdbcBrowserLockOrderSpec extends AnyFlatSpec with Matchers {
   import JdbcBrowserLockOrderFixture.*
+  import LockStage.*
 
   private given ExecutionContext                     = ExecutionContext.global
   private def await[A](value: Future[A]): A          = Await.result(value, 20.seconds)
   private def accepted[E, A](value: Either[E, A]): A = value.fold(err => fail(s"Unexpected rejection: $err"), identity)
 
-  private def firstStages(tx: TxRecord): Vector[String] =
-    tx.events.map(_.stage).foldLeft(Vector.empty[String]) { (acc, s) => if (acc.contains(s)) acc else acc :+ s }
+  private def firstStages(tx: TxRecord): Vector[LockStage] = tx.events.map(_.stage).distinct
 
-  private def assertTxOrder(tx: TxRecord, expectedFirstStages: Vector[String]): Unit = {
+  private def assertTxOrder(tx: TxRecord, expectedFirstStages: Vector[LockStage]): Unit = {
     JdbcLockTrace.checkMonotonicRowLocks(tx.events) shouldBe Right(())
     firstStages(tx) shouldBe expectedFirstStages
   }
@@ -36,27 +36,27 @@ class JdbcBrowserLockOrderSpec extends AnyFlatSpec with Matchers {
   "Row-key monotonic validator" should
     "reject unscoped DML (MD), out-of-order DML (MF), and delayed successor FOR UPDATE (MH)" in {
       val md = Vector(
-        LockEvent("realm-exclusive", LockKind.Advisory, Some("r")),
-        LockEvent("view", LockKind.Update, None),
-        LockEvent("ceremony", LockKind.SelectForUpdate, Some("c1"))
+        LockEvent(RealmExclusive, LockKind.Advisory, Some("r")),
+        LockEvent(View, LockKind.Update, None),
+        LockEvent(Ceremony, LockKind.SelectForUpdate, Some("c1"))
       )
       JdbcLockTrace.checkMonotonicRowLocks(md).isLeft shouldBe true
 
       val mf = Vector(
-        LockEvent("realm-shared", LockKind.Advisory, Some("r")),
-        LockEvent("view", LockKind.Update, Some("v1")),
-        LockEvent("host", LockKind.SelectForUpdate, Some("h1"))
+        LockEvent(RealmShared, LockKind.Advisory, Some("r")),
+        LockEvent(View, LockKind.Update, Some("v1")),
+        LockEvent(Host, LockKind.SelectForUpdate, Some("h1"))
       )
       JdbcLockTrace.checkMonotonicRowLocks(mf).isLeft shouldBe true
 
       val mh = Vector(
-        LockEvent("realm-exclusive", LockKind.Advisory, Some("r")),
-        LockEvent("ceremony", LockKind.SelectForUpdate, Some("c1")),
-        LockEvent("host", LockKind.SelectForUpdate, Some("pred")),
-        LockEvent("host", LockKind.Insert, Some("succ")),
-        LockEvent("slot", LockKind.SelectForUpdate, Some("s1")),
-        LockEvent("view", LockKind.SelectForUpdate, Some("v1")),
-        LockEvent("host", LockKind.SelectForUpdate, Some("succ"))
+        LockEvent(RealmExclusive, LockKind.Advisory, Some("r")),
+        LockEvent(Ceremony, LockKind.SelectForUpdate, Some("c1")),
+        LockEvent(Host, LockKind.SelectForUpdate, Some("pred")),
+        LockEvent(Host, LockKind.Insert, Some("succ")),
+        LockEvent(Slot, LockKind.SelectForUpdate, Some("s1")),
+        LockEvent(View, LockKind.SelectForUpdate, Some("v1")),
+        LockEvent(Host, LockKind.SelectForUpdate, Some("succ"))
       )
       JdbcLockTrace.checkMonotonicRowLocks(mh).isLeft shouldBe true
     }
@@ -82,12 +82,12 @@ class JdbcBrowserLockOrderSpec extends AnyFlatSpec with Matchers {
         val (v, c) = db.beginLogin(p)
         val prepTxs = db.observeDomainTxs(accepted(await(db.prepare(p, c))))
         prepTxs.size shouldBe 2
-        assertTxOrder(prepTxs.head, Vector("realm-exclusive", "ceremony", "slot", "view"))
-        assertTxOrder(prepTxs.last, Vector("realm-exclusive", "ceremony", "host", "slot", "view", "material"))
+        assertTxOrder(prepTxs.head, Vector(RealmExclusive, Ceremony, Slot, View))
+        assertTxOrder(prepTxs.last, Vector(RealmExclusive, Ceremony, Host, Slot, View, Material))
 
         val recTxs = db.observeDomainTxs(accepted(await(p.recover(v, c.id))))
         recTxs.size shouldBe 1
-        assertTxOrder(recTxs.head, Vector("realm-exclusive", "ceremony", "host", "slot", "view"))
+        assertTxOrder(recTxs.head, Vector(RealmExclusive, Ceremony, Host, Slot, View))
 
         val receipt = accepted(await(p.recover(v, c.id))) match {
           case BrowserRecovery.Committed(r) => r
@@ -95,7 +95,7 @@ class JdbcBrowserLockOrderSpec extends AnyFlatSpec with Matchers {
         }
         val delTxs = db.observeDomainTxs(await(p.deliver(receipt.completionId, binding)).get)
         delTxs.size shouldBe 1
-        assertTxOrder(delTxs.head, Vector("realm-exclusive", "ceremony", "host", "slot", "material"))
+        assertTxOrder(delTxs.head, Vector(RealmExclusive, Ceremony, Host, Slot, Material))
 
         val token  = await(p.deliver(receipt.completionId, binding)).get
         val active = accepted(await(p.capture(binding, Some(token.value), activate = true)))
@@ -108,41 +108,39 @@ class JdbcBrowserLockOrderSpec extends AnyFlatSpec with Matchers {
         JdbcLockTrace.checkMonotonicRowLocks(sharedAuthTxs.head.events) shouldBe Right(())
         sharedAuthTxs.head.events.collect {
           case LockEvent(s, LockKind.Advisory | LockKind.SelectForUpdate, _) => s
-        } shouldBe Vector("realm-shared", "host", "slot", "view")
+        } shouldBe Vector(RealmShared, Host, Slot, View)
 
         val replCeremony = accepted(await(p.beginReplacement(v1, "rotate")))
         val invId        = InvocationId.fromUuid(UUID.randomUUID())
         val replCall     = BrowserReplacementInvocation.capture(v1, new InvocationBinding(invId, v1.connectionId))
-        var successorId: UUID = null
+        val successorId  = UUID.randomUUID()
         val replPrepTxs = db.observeDomainTxs(accepted(await(p.prepareReplacement(replCeremony, replCall) { tx =>
           Using.resource(
             tx.connection.prepareStatement("UPDATE spoonbill_auth_test_host SET enabled=FALSE WHERE realm=? AND id=?")
           ) { q =>
             q.setString(1, db.realm)
-            q.setObject(2, v1.identity.sessionId.get)
+            q.setObject(2, v1.identity.sessionId.getOrElse(fail("Missing predecessor session id")))
             q.executeUpdate() shouldBe 1
           }
-          val sid = UUID.randomUUID()
           val cid = UUID.randomUUID()
           val exp = db.clock.get().plusSeconds(600)
-          successorId = sid
-          db.insertHostSession(tx.connection, sid, cid, exp)
-          new HostSessionPrepared(sid, cid, exp, db.randomToken)
+          db.insertHostSession(tx.connection, successorId, cid, exp)
+          new HostSessionPrepared(successorId, cid, exp, db.randomToken)
         })))
         replPrepTxs.size shouldBe 2
         replPrepTxs.foreach(tx => JdbcLockTrace.checkMonotonicRowLocks(tx.events) shouldBe Right(()))
         val replEvents = replPrepTxs.last.events
-        assertTxOrder(replPrepTxs.last, Vector("realm-exclusive", "ceremony", "host", "slot", "view", "material"))
+        assertTxOrder(replPrepTxs.last, Vector(RealmExclusive, Ceremony, Host, Slot, View, Material))
         val succLockIdx =
-          replEvents.indexOf(LockEvent("host", LockKind.SelectForUpdate, Some(successorId.toString)))
-        val firstSlotOrViewIdx = replEvents.indexWhere(ev => ev.stage == "slot" || ev.stage == "view")
+          replEvents.indexOf(LockEvent(Host, LockKind.SelectForUpdate, Some(successorId.toString)))
+        val firstSlotOrViewIdx = replEvents.indexWhere(ev => ev.stage == Slot || ev.stage == View)
         succLockIdx should be >= 0
         firstSlotOrViewIdx should be > succLockIdx
 
         val replReq    = new BrowserReplacementRequest(binding, Some(token.value), Some(replCeremony.id))
         val replRecTxs = db.observeDomainTxs(accepted(await(p.recoverReplacement(replReq))))
         replRecTxs.size shouldBe 1
-        assertTxOrder(replRecTxs.head, Vector("realm-exclusive", "ceremony", "host", "slot"))
+        assertTxOrder(replRecTxs.head, Vector(RealmExclusive, Ceremony, Host, Slot))
       }
       Using.resource(new JdbcBrowserLockOrderFixture) { exclusiveDb =>
         val (_, token, _) = exclusiveDb.signIn(exclusiveDb.provider)
@@ -151,7 +149,7 @@ class JdbcBrowserLockOrderSpec extends AnyFlatSpec with Matchers {
         val vExclusive    = accepted(await(exclusiveDb.provider.claim(active, qsid, connId, existingOnly = false)))
         val legacyTxs     = exclusiveDb.observeDomainTxs(accepted(await(exclusiveDb.provider.authorize(vExclusive))))
         legacyTxs.size shouldBe 1
-        assertTxOrder(legacyTxs.head, Vector("realm-exclusive", "host", "slot", "view"))
+        assertTxOrder(legacyTxs.head, Vector(RealmExclusive, Host, Slot, View))
       }
     }
 
@@ -170,7 +168,7 @@ class JdbcBrowserLockOrderSpec extends AnyFlatSpec with Matchers {
           db.activeTxPids.clear()
           val loggingOut = p.logout(binding, Some(tok.value))
           db.awaitBlocked("pg_advisory_xact_lock(", Some(held.pid), Some("advisory"))
-          val writerPid = Option(db.activeTxPids.poll()).getOrElse(fail("Logout writer did not open a transaction"))
+          val writerPid = db.awaitTxPid("Logout writer did not open a transaction")
           val lateCheck = p.authorize(view)
           db.awaitBlocked("pg_advisory_xact_lock_shared(", Some(writerPid), Some("advisory"))
           (db.hostResolutions.get(), db.hostHolds.get()) shouldBe (beforeHosts, beforeHolds)
@@ -207,14 +205,12 @@ class JdbcBrowserLockOrderSpec extends AnyFlatSpec with Matchers {
       val writerPid = new AtomicInteger()
       val entered   = new CountDownLatch(1)
       val release   = new CountDownLatch(1)
-      val writing   = db.prepare(writer, second, Some((writerPid, entered, release)))
+      val writing   = db.prepare(writer, second, Some(WriterPause(writerPid, entered, release)))
       try {
         entered.await(10, TimeUnit.SECONDS) shouldBe true
         db.activeTxPids.clear()
         val recovering = peer.recover(peerView, second.id)
-        val deadline   = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-        while (db.activeTxPids.isEmpty && System.nanoTime() < deadline) Thread.sleep(5)
-        val peerPid = Option(db.activeTxPids.poll()).getOrElse(fail("Peer recovery did not open a DB transaction"))
+        val peerPid    = db.awaitTxPid("Peer recovery did not open a DB transaction")
         db.awaitBlocked("pg_advisory_xact_lock(", Some(writerPid.get()), Some("advisory"), Some(peerPid))
         release.countDown()
         val written = accepted(await(writing))

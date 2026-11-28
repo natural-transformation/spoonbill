@@ -28,14 +28,24 @@ private[auth] object MemoryBrowserRecordMachine {
     completion: UUID,
     activeGeneration: Option[Long] = None
   )
+  enum Delivery[+M] {
+    case Available(material: M, count: Int = 0)
+    case Exhausted(count: Int)
+    case Acknowledged
+    case Erased
+  }
+
   final case class Completion[+M](
     sessionId: UUID,
     hostCompletionId: UUID,
     expires: Instant,
-    material: Option[M],
-    deliveries: Int = 0,
-    acknowledged: Boolean = false
-  )
+    delivery: Delivery[M]
+  ) {
+    def hasMaterial: Boolean = delivery match {
+      case Delivery.Available(_, _) => true
+      case _                        => false
+    }
+  }
   final case class View(binding: Key, owner: Option[UUID], epoch: Long, connectionId: ConnectionId, touchedAt: Instant)
   final case class Records[H, M](
     host: H,
@@ -105,15 +115,49 @@ private[auth] object MemoryBrowserRecordMachine {
       }
   }
 
-  def delivered[M](completion: Completion[M], maximum: Int): Completion[M] =
-    completion.copy(
-      deliveries = completion.deliveries + 1,
-      material = if (completion.deliveries + 1 >= maximum) None else completion.material
-    )
+  private def eraseMaterial[M](completion: Completion[M]): Completion[M] = completion.delivery match {
+    case Delivery.Available(_, _) | Delivery.Exhausted(_) => completion.copy(delivery = Delivery.Erased)
+    case Delivery.Acknowledged | Delivery.Erased          => completion
+  }
+
+  def deliver[M](completion: Completion[M], maximum: Int): Either[BrowserFailure, (Completion[M], M)] =
+    completion.delivery match {
+      case Delivery.Available(_, count) if count >= maximum => Left(BrowserFailure.Used)
+      case Delivery.Available(material, count) =>
+        val next =
+          if (count + 1 >= maximum) Delivery.Exhausted(count + 1)
+          else Delivery.Available(material, count + 1)
+        Right((completion.copy(delivery = next), material))
+      case Delivery.Exhausted(_)                   => Left(BrowserFailure.Used)
+      case Delivery.Acknowledged | Delivery.Erased => Left(BrowserFailure.Denied)
+    }
+
+  def acknowledge[M](completion: Completion[M]): Completion[M] =
+    completion.copy(delivery = Delivery.Acknowledged)
+
+  def pendingActivation(completion: Completion[?], time: Instant): Boolean =
+    time.isBefore(completion.expires) && (completion.delivery match {
+      case Delivery.Available(_, _) | Delivery.Exhausted(_) => true
+      case Delivery.Acknowledged | Delivery.Erased          => false
+    })
+
+  def recoverCompletion(completion: Completion[?], maximum: Int, time: Instant): Either[BrowserFailure, Unit] =
+    if (!time.isBefore(completion.expires)) Left(BrowserFailure.Expired)
+    else
+      completion.delivery match {
+        case Delivery.Available(_, count) if count < maximum  => Right(())
+        case Delivery.Available(_, _) | Delivery.Exhausted(_) => Left(BrowserFailure.Used)
+        case Delivery.Acknowledged | Delivery.Erased          => Left(BrowserFailure.Expired)
+      }
+
+  def remainingDeliveries(completion: Completion[?], maximum: Int): Int = completion.delivery match {
+    case Delivery.Available(_, count) => math.max(0, maximum - count)
+    case _                            => 0
+  }
 
   def expireMaterial[M](completions: Map[UUID, Completion[M]], time: Instant): Map[UUID, Completion[M]] =
     completions.map { case (id, completion) =>
-      id -> (if (!time.isBefore(completion.expires)) completion.copy(material = None) else completion)
+      id -> (if (!time.isBefore(completion.expires)) eraseMaterial(completion) else completion)
     }
 
   def logout[H, M](records: Records[H, M], key: Key): Either[BrowserFailure, Option[Records[H, M]]] =
@@ -129,7 +173,7 @@ private[auth] object MemoryBrowserRecordMachine {
               records.copy(
                 slots = records.slots.updated(key, Slot(slot.generation + 1L, None)),
                 completions = records.completions.map { case (id, completion) =>
-                  id -> (if (records.sessions(completion.sessionId).binding == key) completion.copy(material = None)
+                  id -> (if (records.sessions(completion.sessionId).binding == key) eraseMaterial(completion)
                          else completion)
                 },
                 views =
@@ -174,7 +218,7 @@ private[auth] object MemoryBrowserRecordMachine {
       }
       val completions = before.completions.collect {
         case (id, completion) if sessions.contains(completion.sessionId) =>
-          id -> (if (!time.isBefore(completion.expires)) completion.copy(material = None) else completion)
+          id -> (if (!time.isBefore(completion.expires)) eraseMaterial(completion) else completion)
       }
       val ceremonies = before.ceremonies.filter { case (_, record) =>
         !elapsed(record.expiresAt, limits.retention.historySeconds, time) || completions.contains(record.completionId)

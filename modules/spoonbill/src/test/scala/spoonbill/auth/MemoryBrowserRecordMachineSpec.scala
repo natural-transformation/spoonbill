@@ -43,13 +43,14 @@ class MemoryBrowserRecordMachineSpec extends AnyFlatSpec with Matchers {
       slots = Map(bindingKey -> BrowserReplacementSlot(4L, Some(id))),
       sessions = Map(id -> Session(id, bindingKey, credential, 4L, start, completionId, Some(4L))),
       credentials = Map(credential -> id),
-      completions = Map(completionId -> Completion(id, completionId, start, Some("delivery")))
+      completions = Map(completionId -> Completion(id, completionId, start, Delivery.Available("delivery")))
     )
     val expired = reap(authenticated, start.plusSeconds(1), limits, 0, 1).toOption.get.records
     expired.slots(bindingKey) shouldBe BrowserReplacementSlot(5L, None)
     expired.views(qsid).owner shouldBe None
     expired.sessions.keySet shouldBe Set(id)
-    expired.completions(completionId).material shouldBe None
+    expired.completions(completionId).delivery shouldBe Delivery.Erased
+    expired.completions(completionId).hasMaterial shouldBe false
     expired.credentials shouldBe authenticated.credentials
     val later = reap(expired, start.plusSeconds(2), limits, 0, 1).toOption.get.records
     later.sessions shouldBe empty
@@ -84,18 +85,60 @@ class MemoryBrowserRecordMachineSpec extends AnyFlatSpec with Matchers {
     )
   }
 
-  "Completion delivery" should "erase delivery material at its limit for ordinary and replacement flows" in {
-    val completion = Completion(new UUID(3L, 3L), new UUID(4L, 4L), start, Some("delivery"), 2)
-    delivered(completion, 3).material shouldBe None
-    delivered(completion, 4).material shouldBe Some("delivery")
-    delivered(completion, 3).deliveries shouldBe 3
-    completion.deliveries shouldBe 2
+  "Completion delivery" should "erase delivery material at its limit and enforce Delivery transitions" in {
+    val available = Completion(new UUID(3L, 3L), new UUID(4L, 4L), start, Delivery.Available("delivery", 1))
+    val (second, tok2) = deliver(available, 3).toOption.get
+    tok2 shouldBe "delivery"
+    second.delivery shouldBe Delivery.Available("delivery", 2)
+    second.hasMaterial shouldBe true
+    remainingDeliveries(second, 3) shouldBe 1
+    recoverCompletion(second, 3, start.minusSeconds(1)) shouldBe Right(())
+    pendingActivation(second, start.minusSeconds(1)) shouldBe true
+
+    val (third, tok3) = deliver(second, 3).toOption.get
+    tok3 shouldBe "delivery"
+    third.delivery shouldBe Delivery.Exhausted(3)
+    third.hasMaterial shouldBe false
+    remainingDeliveries(third, 3) shouldBe 0
+    deliver(third, 3) shouldBe Left(BrowserFailure.Used)
+    recoverCompletion(third, 3, start.minusSeconds(1)) shouldBe Left(BrowserFailure.Used)
+    recoverCompletion(third, 3, start) shouldBe Left(BrowserFailure.Expired)
+    pendingActivation(third, start.minusSeconds(1)) shouldBe true
+    pendingActivation(third, start) shouldBe false
+
+    val acked = acknowledge(third)
+    acked.delivery shouldBe Delivery.Acknowledged
+    acked.hasMaterial shouldBe false
+    deliver(acked, 3) shouldBe Left(BrowserFailure.Denied)
+    pendingActivation(acked, start.minusSeconds(1)) shouldBe false
+    recoverCompletion(acked, 3, start.minusSeconds(1)) shouldBe Left(BrowserFailure.Expired)
+
+    val erased = expireMaterial(Map(available.hostCompletionId -> third), start)(available.hostCompletionId)
+    erased.delivery shouldBe Delivery.Erased
+    deliver(erased, 3) shouldBe Left(BrowserFailure.Denied)
+    pendingActivation(erased, start.minusSeconds(1)) shouldBe false
+    recoverCompletion(erased, 3, start.minusSeconds(1)) shouldBe Left(BrowserFailure.Expired)
   }
 
-  "Ordinary logout" should "advance authority without eagerly changing its retained view ownership" in {
-    val loggedOut = logout(original, bindingKey).toOption.flatten.get
+  "Ordinary logout" should "advance authority and erase unacknowledged completions while preserving acknowledged ones" in {
+    val sessionId  = new UUID(3L, 3L)
+    val availId    = new UUID(4L, 4L)
+    val exhaustId  = new UUID(5L, 5L)
+    val ackedId    = new UUID(6L, 6L)
+    val withCompletions = original.copy(
+      sessions = Map(sessionId -> Session(sessionId, bindingKey, Vector[Byte](2), 4L, start.plusSeconds(10), availId)),
+      completions = Map(
+        availId   -> Completion(sessionId, availId, start.plusSeconds(10), Delivery.Available("secret")),
+        exhaustId -> Completion(sessionId, exhaustId, start.plusSeconds(10), Delivery.Exhausted(3)),
+        ackedId   -> Completion(sessionId, ackedId, start.plusSeconds(10), Delivery.Acknowledged)
+      )
+    )
+    val loggedOut = logout(withCompletions, bindingKey).toOption.flatten.get
     loggedOut.slots(bindingKey) shouldBe BrowserReplacementSlot(5L, None)
     loggedOut.views shouldBe original.views
+    loggedOut.completions(availId).delivery shouldBe Delivery.Erased
+    loggedOut.completions(exhaustId).delivery shouldBe Delivery.Erased
+    loggedOut.completions(ackedId).delivery shouldBe Delivery.Acknowledged
     logout(original, Vector[Byte](2)) shouldBe Right(None)
     logout(original.copy(slots = Map(bindingKey -> BrowserReplacementSlot(Long.MaxValue, None))), bindingKey) shouldBe
       Left(BrowserFailure.Capacity)

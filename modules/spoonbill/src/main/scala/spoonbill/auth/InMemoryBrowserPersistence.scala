@@ -86,7 +86,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
       durable = false,
       ownership = BrowserOwnership.ExclusiveScope
     )
-  import MemoryBrowserRecordMachine.{Key, ReplacementView, Replacement, Session, Completion, View}
+  import MemoryBrowserRecordMachine.{Key, ReplacementView, Replacement, Session, Delivery, Completion, View}
   private type State = MemoryBrowserRecordMachine.Records[H, BrowserSessionToken]
   private val Slot = BrowserReplacementSlot
   // Retained attempts contain ownership metadata, never a BrowserView whose
@@ -227,7 +227,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
           issuer.identity(binding, token, slot.generation, Some(current), Some(session.id))
         else if (
           pending && slot.replacement.isEmpty && session.activeGeneration.isEmpty && session.generation == slot.generation &&
-          s.completions.get(session.completion).exists(c => now().isBefore(c.expires) && !c.acknowledged)
+          s.completions.get(session.completion).exists(MemoryBrowserRecordMachine.pendingActivation(_, now()))
         )
           issuer.identity(binding, token, slot.generation, None)
         else deny()
@@ -339,7 +339,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
           slots = staged.slots.updated(key, activatedSlot),
           sessions = staged.sessions.updated(session.id, session.copy(activeGeneration = Some(generation))),
           completions =
-            staged.completions.updated(session.completion, completion.copy(material = None, acknowledged = true)),
+            staged.completions.updated(session.completion, MemoryBrowserRecordMachine.acknowledge(completion)),
           // Replacement activation fences every old owner at the same atomic
           // generation boundary. Preserve history/epochs so delayed releases
           // cannot release a subsequently claimed successor view.
@@ -465,7 +465,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
                 .exists(_.credential == credential) ||
               state.completions.contains(admitted.completionId)
             ) deny()
-            if (state.completions.valuesIterator.count(_.material.nonEmpty) >= limits.deliveryMaterials)
+            if (state.completions.valuesIterator.count(_.hasMaterial) >= limits.deliveryMaterials)
               deny(BrowserFailure.Capacity)
             val deadline = now().plusSeconds(limits.deliverySeconds)
             val expires  = if (deadline.isBefore(admitted.expiresAt)) deadline else admitted.expiresAt
@@ -500,7 +500,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
                     session.id,
                     prepared.completionId,
                     if (prepared.expiresAt.isBefore(expires)) prepared.expiresAt else expires,
-                    Some(browserCredential)
+                    Delivery.Available(browserCredential)
                   )
                 ),
                 ceremonies = staged.ceremonies.updated(value.id, committed)
@@ -617,7 +617,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
           save(state.copy(ceremonies = state.ceremonies.updated(value.id, admitted)))
           if (
             admitted.generation == Long.MaxValue ||
-            state.completions.valuesIterator.count(_.material.nonEmpty) >= limits.deliveryMaterials
+            state.completions.valuesIterator.count(_.hasMaterial) >= limits.deliveryMaterials
           )
             deny(BrowserFailure.Capacity)
           val tx = new LiveTransaction(state.host)
@@ -665,7 +665,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
                 credentials = (staged.credentials - row.predecessor.credentialHash).updated(credential, session.id),
                 completions = staged.completions.updated(
                   admitted.completionId,
-                  Completion(session.id, prepared.completionId, deadline, Some(browserCredential))
+                  Completion(session.id, prepared.completionId, deadline, Delivery.Available(browserCredential))
                 ),
                 ceremonies = staged.ceremonies.updated(value.id, reservation.attempt.ceremony),
                 replacements = staged.replacements.updated(value.id, row.copy(reservation = Some(reservation)))
@@ -695,8 +695,8 @@ final class InMemoryBrowserPersistence[F[_], H, P](
         slot.replacement,
         host.resolve(s.host, reservation.successor.sessionId, now()).map(_.stamp),
         credential,
-        completion.material.nonEmpty,
-        limits.maxDeliveries - completion.deliveries,
+        completion.hasMaterial,
+        MemoryBrowserRecordMachine.remainingDeliveries(completion, limits.maxDeliveries),
         now()
       )
     )
@@ -794,19 +794,9 @@ final class InMemoryBrowserPersistence[F[_], H, P](
       ) != BrowserReplacementAvailability.DeliveryAvailable
     ) deny()
     val completion = state.completions(record.completionId)
-    val material   = completion.material.getOrElse(deny())
-    val count      = completion.deliveries + 1
-    save(
-      state.copy(completions =
-        state.completions.updated(
-          record.completionId,
-          completion.copy(
-            deliveries = count,
-            material = if (count >= limits.maxDeliveries) None else completion.material
-          )
-        )
-      )
-    )
+    val (updated, material) =
+      MemoryBrowserRecordMachine.deliver(completion, limits.maxDeliveries).fold(deny, identity)
+    save(state.copy(completions = state.completions.updated(record.completionId, updated)))
     material
   }
 
@@ -867,9 +857,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
     decision(record.validate(digest(authorized.binding), authorized.generation, record.purpose, now()))
     if (record.phase == BrowserCeremonyPhase.Committed) {
       val completion = state.completions.getOrElse(record.completionId, deny())
-      if (!now().isBefore(completion.expires) || completion.acknowledged) deny(BrowserFailure.Expired)
-      if (completion.deliveries >= limits.maxDeliveries) deny(BrowserFailure.Used)
-      if (completion.material.isEmpty) deny(BrowserFailure.Expired)
+      MemoryBrowserRecordMachine.recoverCompletion(completion, limits.maxDeliveries, now()).fold(deny, identity)
       principal(state, state.sessions(completion.sessionId))
       BrowserRecovery.Committed(issuer.committed(record.completionId))
     } else {
@@ -891,7 +879,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
         (record.phase == BrowserCeremonyPhase.Committed && state.completions.get(record.completionId).exists {
           completion =>
             val session = state.sessions(completion.sessionId)
-            completion.material.nonEmpty && completion.deliveries < limits.maxDeliveries &&
+            MemoryBrowserRecordMachine.remainingDeliveries(completion, limits.maxDeliveries) > 0 &&
             time.isBefore(completion.expires) && time.isBefore(session.expires) &&
             host.resolve(state.host, session.id, time).exists(p => time.isBefore(p.expiresAt))
         }))
@@ -942,16 +930,9 @@ final class InMemoryBrowserPersistence[F[_], H, P](
       slot.generation != session.generation || !now().isBefore(completion.expires)
     ) deny()
     principal(state, session)
-    if (completion.deliveries >= limits.maxDeliveries) deny(BrowserFailure.Used)
-    val material = completion.material.getOrElse(deny())
-    save(
-      state.copy(completions =
-        state.completions.updated(
-          completionId,
-          MemoryBrowserRecordMachine.delivered(completion, limits.maxDeliveries)
-        )
-      )
-    )
+    val (updated, material) =
+      MemoryBrowserRecordMachine.deliver(completion, limits.maxDeliveries).fold(deny, identity)
+    save(state.copy(completions = state.completions.updated(completionId, updated)))
     material
   })(_.toOption)
   def logout(binding: String, token: Option[String]): F[Either[BrowserFailure, Unit]] = result {
@@ -992,7 +973,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
       state.views.size.toLong,
       active.size.toLong,
       state.ceremonies.size.toLong,
-      state.completions.valuesIterator.count(_.material.nonEmpty).toLong,
+      state.completions.valuesIterator.count(_.hasMaterial).toLong,
       active.groupMapReduce(_.binding)(_ => 1L)(_ + _).valuesIterator.maxOption.getOrElse(0L),
       state.ceremonies.valuesIterator.toVector
         .groupMapReduce(_.bindingKey)(_ => 1L)(_ + _)
@@ -1012,7 +993,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
           s.views.valuesIterator.count(_.owner.nonEmpty),
           s.ceremonies.size,
           s.sessions.size,
-          s.completions.valuesIterator.count(_.material.nonEmpty)
+          s.completions.valuesIterator.count(_.hasMaterial)
         )
       }
     }

@@ -1,16 +1,26 @@
 package spoonbill.security.jdbc
 
 import java.io.PrintWriter
-import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
+import java.lang.reflect.{InvocationTargetException, Method, Proxy}
 import java.sql.{Connection, PreparedStatement, SQLException, SQLFeatureNotSupportedException}
 import java.util.UUID
-import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue, TimeUnit}
+import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue, LinkedBlockingQueue, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import java.util.logging.Logger
 import javax.sql.DataSource
 import org.scalatest.matchers.should.Matchers.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
+
+private[jdbc] enum LockStage(val rank: Int) {
+  case RealmExclusive extends LockStage(0)
+  case RealmShared    extends LockStage(0)
+  case Ceremony       extends LockStage(1)
+  case Host           extends LockStage(2)
+  case Slot           extends LockStage(3)
+  case View           extends LockStage(4)
+  case Material       extends LockStage(5)
+}
 
 private[jdbc] enum LockKind {
   case Advisory, SelectForUpdate, Insert, Update, Delete
@@ -20,29 +30,21 @@ private[jdbc] enum LockProbeResult {
   case Locked, Busy, Missing
 }
 
-private[jdbc] final case class LockEvent(stage: String, kind: LockKind, rowKey: Option[String])
+private[jdbc] final case class LockEvent(stage: LockStage, kind: LockKind, rowKey: Option[String])
 
 private[jdbc] final case class TxRecord(committed: Boolean, backendPid: Int, events: Vector[LockEvent])
 
 private[jdbc] final case class LockProbe(table: String, sql: String, bind: PreparedStatement => Unit)
 
 private[jdbc] object JdbcLockTrace {
-  val stageRank = Map(
-    "realm-exclusive" -> 0,
-    "realm-shared"    -> 0,
-    "ceremony"        -> 1,
-    "host"            -> 2,
-    "slot"            -> 3,
-    "view"            -> 4,
-    "material"        -> 5
-  )
+  private final case class TraceState(held: Set[(LockStage, String)], maxRank: Int)
 
   private val tableInfo = Map(
-    "spoonbill_auth_ceremony"  -> ("ceremony", "id"),
-    "spoonbill_auth_test_host" -> ("host", "id"),
-    "spoonbill_browser_slot"   -> ("slot", "binding_hash"),
-    "spoonbill_browser_view"   -> ("view", "view_id"),
-    "spoonbill_auth_material"  -> ("material", "attempt")
+    "spoonbill_auth_ceremony"  -> (LockStage.Ceremony, "id"),
+    "spoonbill_auth_test_host" -> (LockStage.Host, "id"),
+    "spoonbill_browser_slot"   -> (LockStage.Slot, "binding_hash"),
+    "spoonbill_browser_view"   -> (LockStage.View, "view_id"),
+    "spoonbill_auth_material"  -> (LockStage.Material, "attempt")
   )
 
   private val insertRx = "(?i)^INSERT\\s+INTO\\s+([a-z_]+)\\s*\\(([^)]+)\\)\\s*VALUES\\s*\\(([^)]+)\\)".r
@@ -78,9 +80,9 @@ private[jdbc] object JdbcLockTrace {
   def classifyEvent(sql: String, params: Map[Int, Any]): Option[LockEvent] = {
     val norm = sql.replaceAll("\\s+", " ").trim
     if (norm.contains("pg_advisory_xact_lock_shared"))
-      Some(LockEvent("realm-shared", LockKind.Advisory, params.get(1).flatMap(formatKey)))
+      Some(LockEvent(LockStage.RealmShared, LockKind.Advisory, params.get(1).flatMap(formatKey)))
     else if (norm.contains("pg_advisory_xact_lock"))
-      Some(LockEvent("realm-exclusive", LockKind.Advisory, params.get(1).flatMap(formatKey)))
+      Some(LockEvent(LockStage.RealmExclusive, LockKind.Advisory, params.get(1).flatMap(formatKey)))
     else
       insertRx
         .findFirstMatchIn(norm)
@@ -120,20 +122,21 @@ private[jdbc] object JdbcLockTrace {
    * missing or delayed host FOR UPDATE behind slot/view still fails.
    */
   def checkMonotonicRowLocks(events: Vector[LockEvent]): Either[String, Unit] = {
-    val init = (Set.empty[(String, String)], -1, Right(()): Either[String, Unit])
+    val init: Either[String, TraceState] = Right(TraceState(Set.empty, -1))
     events
-      .foldLeft(init) {
-        case (err @ (_, _, Left(_)), _) => err
-        case ((held, maxRank, Right(_)), ev) =>
-          val rank     = stageRank(ev.stage)
-          val already  = ev.rowKey.exists(k => held.contains(ev.stage -> k))
-          val nextHeld = if (ev.kind != LockKind.Insert) ev.rowKey.fold(held)(k => held + (ev.stage -> k)) else held
-          if (already) (nextHeld, maxRank, Right(()))
-          else if (rank < maxRank)
-            (nextHeld, maxRank, Left(s"Lock $ev acquired out of order after stage rank $maxRank in $events"))
-          else (nextHeld, rank, Right(()))
+      .foldLeft(init) { (acc, ev) =>
+        acc.flatMap { state =>
+          val already = ev.rowKey.exists(k => state.held.contains(ev.stage -> k))
+          val nextHeld =
+            if (ev.kind != LockKind.Insert) ev.rowKey.fold(state.held)(k => state.held + (ev.stage -> k))
+            else state.held
+          if (already) Right(state.copy(held = nextHeld))
+          else if (ev.stage.rank < state.maxRank)
+            Left(s"Lock $ev acquired out of order after stage rank ${state.maxRank} in $events")
+          else Right(TraceState(nextHeld, ev.stage.rank))
+        }
       }
-      ._3
+      .map(_ => ())
   }
 
   private def proxy[T](iface: Class[T])(fn: (Method, Array[Object]) => Object): T =
@@ -141,10 +144,7 @@ private[jdbc] object JdbcLockTrace {
       .newProxyInstance(
         getClass.getClassLoader,
         Array(iface),
-        new InvocationHandler {
-          def invoke(p: Object, m: Method, a: Array[Object]): Object =
-            fn(m, Option(a).getOrElse(Array.empty[Object]))
-        }
+        (_, m, a) => fn(m, Option(a).getOrElse(Array.empty[Object]))
       )
       .asInstanceOf[T]
 
@@ -177,7 +177,7 @@ private[jdbc] object JdbcLockTrace {
     raw: Connection,
     pid: Int,
     recording: AtomicBoolean,
-    activeTxPids: ConcurrentLinkedQueue[Int],
+    activeTxPids: LinkedBlockingQueue[Int],
     txRecords: ConcurrentLinkedQueue[TxRecord]
   ): Connection = {
     val buf = new AtomicReference(Option.empty[Vector[LockEvent]])
@@ -244,10 +244,11 @@ private[jdbc] object JdbcLockTrace {
          | WHERE a.wait_event_type = 'Lock' AND a.pid <> pg_backend_pid()
          |   AND a.query LIKE ?$waiterClause AND $pidClause)""".stripMargin
     def waiting: Boolean = Using.resource(observer.prepareStatement(sql)) { q =>
-      Vector(lockType, Some(s"%$queryFragment%"), waiterPid, holderPid).flatten.zipWithIndex.foreach {
-        case (v: String, idx) => q.setString(idx + 1, v)
-        case (p: Int, idx)    => q.setInt(idx + 1, p)
-      }
+      Vector[Option[String | Int]](lockType, Some(s"%$queryFragment%"), waiterPid, holderPid).flatten.zipWithIndex
+        .foreach {
+          case (v: String, idx) => q.setString(idx + 1, v)
+          case (p: Int, idx)    => q.setInt(idx + 1, p)
+        }
       Using.resource(q.executeQuery()) { rs => rs.next() && rs.getBoolean(1) }
     }
     while (!waiting && System.nanoTime() < deadline) Thread.sleep(10)

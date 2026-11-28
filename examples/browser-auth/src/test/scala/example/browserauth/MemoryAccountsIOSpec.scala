@@ -244,7 +244,10 @@ class MemoryAccountsIOSpec extends AnyFlatSpec with Matchers {
     val otherBind = "c" * 43
     val effect = new IO3Effect(global) {
       override def blocking[A](body: => A)(implicit ec: ExecutionContext): IO[A] =
-        super.blocking { if (counting.get()) hashed.incrementAndGet(); body }
+        super.blocking {
+          if (counting.get()) hashed.incrementAndGet()
+          body
+        }
     }
     Resource
       .make(IO.blocking(new MemoryAccounts[IO](clock = () => now.get())(using effect, summon[ExecutionContext])))(
@@ -262,17 +265,33 @@ class MemoryAccountsIOSpec extends AnyFlatSpec with Matchers {
           // Sixth attempt uses password sign-in on a fresh ceremony of the same binding; rejected before hashing.
           c2     <- accounts.browser.persistence.begin(context._1, "sign-in").map(accepted)
           denied <- accounts.signIn(c2, "alice", "password")
-          _      <- IO { denied shouldBe a[SignIn.Rejected]; hashed.get() shouldBe 1 }
+          _ <- IO {
+                 denied shouldBe a[SignIn.Rejected]
+                 hashed.get() shouldBe 1
+               }
           // Independent binding retains its own full quota.
-          otherCap  <- accounts.browser.persistence.capture(otherBind, None, activate = false).map(accepted)
-          otherView <- accounts.browser.persistence.claim(otherCap, Qsid("io-device", "other"), ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = false).map(accepted)
-          otherCer  <- accounts.browser.persistence.begin(otherView, "sign-in").map(accepted)
-          otherOk   <- accounts.signIn(otherCer, "alice", "password")
-          _         <- IO { otherOk shouldBe a[SignIn.Completed]; hashed.get() shouldBe 2 }
+          otherCap <- accounts.browser.persistence.capture(otherBind, None, activate = false).map(accepted)
+          otherView <- accounts.browser.persistence
+                         .claim(
+                           otherCap,
+                           Qsid("io-device", "other"),
+                           ConnectionId.fromUuid(UUID.randomUUID()),
+                           existingOnly = false
+                         )
+                         .map(accepted)
+          otherCer <- accounts.browser.persistence.begin(otherView, "sign-in").map(accepted)
+          otherOk  <- accounts.signIn(otherCer, "alice", "password")
+          _ <- IO {
+                 otherOk shouldBe a[SignIn.Completed]
+                 hashed.get() shouldBe 2
+               }
           // Original binding recovers after the 60s window expires.
           _         <- IO(now.set(start.plusSeconds(60)))
           recovered <- accounts.signIn(c2, "alice", "password")
-          _         <- IO { recovered shouldBe a[SignIn.Completed]; hashed.get() shouldBe 3 }
+          _ <- IO {
+                 recovered shouldBe a[SignIn.Completed]
+                 hashed.get() shouldBe 3
+               }
         } yield ()
       }
       .timeout(15.seconds)
