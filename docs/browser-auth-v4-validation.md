@@ -107,9 +107,8 @@ The native smoke uses real Chromium/WebKit and the official server adapter for
 Future-memory, IO-memory and JDBC: password and factor login, same-view activation, protected actions,
 HTTP reload, logout, stale-cookie rejection, and foreign-origin completion.
 
-Existing optional performance-tooling CI
-steps require manual `workflow_dispatch` with `performance_tooling` enabled
-(default false); automatic pull-request correctness CI does not invoke them.
+Historically, optional performance-tooling CI steps required manual `workflow_dispatch` with `performance_tooling`
+enabled (removed when retiring the v3 baseline in Phase 0); automatic pull-request correctness CI did not invoke them.
 
 Earlier failures are not counted as passes: native logout initially exposed the
 need for the explicit form opt-in; the numeric-client assertion and JDBC fixture

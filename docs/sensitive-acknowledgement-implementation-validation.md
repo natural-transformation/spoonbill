@@ -76,11 +76,14 @@ run_sbt \
 
 run_sbt \
   'browserAuthExample / Test / compile' \
+  'browserAuthBaseline / Compile / compile' \
   'zioHttp / Test / compile' \
   'standalone / Test / compile' \
   'export browserAuthExample / Runtime / fullClasspath' \
   'export zioHttp / Test / fullClasspath'
 ```
+
+Note: `browserAuthBaseline` was retired later in Phase 0; the command above records what ran during validation.
 
 The isolated pre-integration diagnostic ran with:
 

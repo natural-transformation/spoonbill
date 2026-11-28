@@ -171,12 +171,13 @@ trait BrowserPersistenceConformance extends AnyFlatSpec with Matchers {
     accepted(await(db.persistence.claim(firstId, secondQsid, owner(5), existingOnly = false)))
   }
 
-  it should "bound retained ceremonies per binding concurrently without consuming another binding's quota" in Using
+  it should "bound retained ceremonies per binding and globally without consuming another binding's personal quota" in Using
     .resource(
-      fixture(BrowserPersistenceLimits(retainedCeremonies = 6, ceremoniesPerBinding = 2, retainedBindings = 2))
+      fixture(BrowserPersistenceLimits(retainedCeremonies = 4, ceremoniesPerBinding = 2, retainedBindings = 3))
     ) { db =>
       given ExecutionContext = ExecutionContext.global
       val secondBinding      = "c" * 43
+      val thirdBinding       = "d" * 43
       val firstView          = open(db)
       val secondView = accepted(
         await(
@@ -188,12 +189,24 @@ trait BrowserPersistenceConformance extends AnyFlatSpec with Matchers {
           )
         )
       )
+      val thirdView = accepted(
+        await(
+          db.persistence.claim(
+            accepted(await(db.persistence.capture(thirdBinding, None, activate = false))),
+            Qsid("third-device", "view"),
+            owner(3),
+            existingOnly = false
+          )
+        )
+      )
       val attempts = await(Future.sequence(Vector.fill(6)(db.persistence.begin(firstView, "login"))))
       attempts.count(_.isRight) shouldBe 2
       attempts.count(_ == Left(BrowserFailure.Capacity)) shouldBe 4
       accepted(await(db.persistence.begin(secondView, "login")))
       accepted(await(db.persistence.begin(secondView, "login")))
       await(db.persistence.begin(secondView, "login")) shouldBe Left(BrowserFailure.Capacity)
+      // Global cap (4 = 2 + 2) is now exhausted even though thirdBinding has used 0 of its personal quota.
+      await(db.persistence.begin(thirdView, "login")) shouldBe Left(BrowserFailure.Capacity)
     }
 
   it should "let only one competing preparation activate the captured generation" in Using.resource(fixture()) { db =>

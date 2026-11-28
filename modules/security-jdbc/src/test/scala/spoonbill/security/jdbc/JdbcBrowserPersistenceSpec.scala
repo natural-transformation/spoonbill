@@ -244,6 +244,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     private val key = new Array[Byte](32)
     new SecureRandom().nextBytes(key)
     val failNextSeal       = new AtomicBoolean()
+    val openFailures       = new ConcurrentLinkedQueue[(Vector[Byte], Throwable)]()
     private val encryption = JdbcCredentialVault.aesGcm(key)
     private val vault = new JdbcCredentialVault {
       def seal(plaintext: Array[Byte], associatedData: Array[Byte]): Array[Byte] = {
@@ -252,7 +253,12 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         encryption.seal(plaintext, associatedData)
       }
       def open(ciphertext: Array[Byte], associatedData: Array[Byte]): Array[Byte] =
-        encryption.open(ciphertext, associatedData)
+        try encryption.open(ciphertext, associatedData)
+        catch {
+          case error: Throwable =>
+            openFailures.add(associatedData.toVector -> error)
+            throw error
+        }
     }
     private val host = new JdbcHostSessions[String] {
       def resolve(connection: Connection, sessionId: UUID, time: Instant): Option[HostPrincipal[String]] = {
@@ -461,7 +467,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       unknown: Boolean = false,
       revokePrevious: Option[UUID] = None,
       sessionSeconds: Long = 600,
-      rawCredential: Option[String] = None
+      rawCredential: Option[String] = None,
+      onHostStaged: () => Unit = () => ()
     ): Future[Either[TransactionFailure, CommittedAuthentication]] = provider.prepare(ceremony) { tx =>
       val connection = tx.connection
       revokePrevious.foreach { previous =>
@@ -485,6 +492,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         query.setString(1, realm); query.setObject(2, session); query.setObject(3, completion);
         query.setTimestamp(4, Timestamp.from(expiry)); query.executeUpdate()
       }
+      onHostStaged()
       if (fail) throw new OperationProtocolException(OperationError.HostDenied)
       if (unknown) loseAcknowledgement.set(true)
       val bytes = new Array[Byte](32)
@@ -1442,7 +1450,14 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           update.executeUpdate() shouldBe 1
         }
       }
+      db.openFailures.clear()
       await(db.persistence.deliver(second.completionId, binding)) shouldBe None
+      val failures = db.openFailures.asScala.toVector
+      failures.size shouldBe 1
+      failures.head._2 shouldBe a[javax.crypto.AEADBadTagException]
+      new String(failures.head._1.toArray, java.nio.charset.StandardCharsets.UTF_8) should include(
+        second.completionId.toString
+      )
       await(db.persistence.deliver(first.completionId, binding)).isDefined shouldBe true
   }
 
@@ -2941,12 +2956,19 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
 
   it should "roll back the entire enlisted operation when the supplied outer runner fails after the browser program" in Using
     .resource(new Fixture(isolatedSchema = true)) { db =>
+      def countRows(conn: Connection, sql: String, scoped: Boolean = true): Long =
+        Using.resource(conn.prepareStatement(sql)) { q =>
+          if (scoped) q.setString(1, db.realm)
+          Using.resource(q.executeQuery()) { rows => rows.next(); rows.getLong(1) }
+        }
       Using.resource(db.source.getConnection) { connection =>
         Using.resource(connection.createStatement()) { query =>
           query.executeUpdate("CREATE TABLE IF NOT EXISTS test_outer_outbox(id UUID PRIMARY KEY)")
         }
       }
       val failAfterProgram = new AtomicBoolean()
+      val callbackRuns     = new AtomicInteger()
+      val stagedCounts     = new AtomicReference(Option.empty[(Long, Long, Long, Long)])
       val outer            = new JdbcTransactionExecutor[Future](db.source, ExecutionContext.global)
       val runner = new TransactionExecutor[Future, Direct, Connection] {
         val program     = TransactionProgram.direct
@@ -2957,6 +2979,22 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
             Using.resource(connection.prepareStatement("INSERT INTO test_outer_outbox(id) VALUES (?)")) { query =>
               query.setObject(1, UUID.randomUUID()); query.executeUpdate()
             }
+            stagedCounts.set(
+              Some(
+                (
+                  countRows(connection, "SELECT count(*) FROM test_outer_outbox", scoped = false),
+                  countRows(connection, "SELECT count(*) FROM spoonbill_auth_test_host WHERE realm=?"),
+                  countRows(
+                    connection,
+                    "SELECT count(*) FROM spoonbill_browser_session WHERE realm=? AND cookie_namespace='session'"
+                  ),
+                  countRows(
+                    connection,
+                    "SELECT count(*) FROM spoonbill_auth_material WHERE realm=? AND namespace='session'"
+                  )
+                )
+              )
+            )
             throw new IllegalStateException("Synthetic outer host failure after browser program")
           }
           value
@@ -2966,21 +3004,28 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       try {
         val view     = open(provider)
         val ceremony = accepted(await(provider.begin(view, "login")))
-        failAfterProgram.set(true)
-        await(db.prepareWith(provider, ceremony)) shouldBe Left(TransactionFailure.RolledBack)
+        val outcome = await(
+          db.prepareWith(
+            provider,
+            ceremony,
+            onHostStaged = () => {
+              callbackRuns.incrementAndGet()
+              failAfterProgram.set(true)
+            }
+          )
+        )
+        outcome shouldBe Left(TransactionFailure.RolledBack)
+        callbackRuns.get() shouldBe 1
+        stagedCounts.get() shouldBe Some((1L, 1L, 1L, 1L))
         failAfterProgram.set(false)
         Using.resource(db.source.getConnection) { connection =>
-          Using.resource(connection.createStatement()) { query =>
-            Using.resource(query.executeQuery("SELECT count(*) FROM test_outer_outbox")) { rows =>
-              rows.next(); rows.getLong(1) shouldBe 0L
-            }
-          }
+          countRows(connection, "SELECT count(*) FROM test_outer_outbox", scoped = false) shouldBe 0L
         }
         db.committedSessions shouldBe 0
         db.retained("spoonbill_browser_session") shouldBe 0
         db.retained("spoonbill_auth_material") shouldBe 0
         accepted(await(provider.recover(view, ceremony.id))) shouldBe BrowserRecovery.NotCommitted
-        await(db.prepareWith(provider, ceremony)).isLeft shouldBe true
+        await(db.prepareWith(provider, ceremony)) shouldBe Left(TransactionFailure.Rejected(OperationError.PermitUsed))
       } finally await(provider.close())
     }
 

@@ -851,4 +851,36 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       } finally release.countDown()
     }
   }
+
+  it should "reject reuse of another binding's live host session id during ordinary login without harming first user" in
+    Using.resource(new MemoryFixture) { db =>
+      val view1     = db.login()
+      val sessionId = view1.identity.sessionId.get
+      val otherBind = "c" * 43
+      val id2       = accepted(await(db.persistence.capture(otherBind, None, activate = false)))
+      val view2 = accepted(
+        await(
+          db.persistence.claim(
+            id2,
+            Qsid("other-device", "view"),
+            ConnectionId.fromUuid(db.nextId()),
+            existingOnly = false
+          )
+        )
+      )
+      val ceremony2 = accepted(await(db.persistence.begin(view2, "login")))
+      val deadline  = db.clock.get().plusSeconds(300)
+      val bytes     = Array.fill[Byte](32)(7)
+      val token2    = BrowserSessionToken.fromString(Base64.getUrlEncoder.withoutPadding().encodeToString(bytes)).toOption.get
+      val outcome = await(db.persistence.prepare(ceremony2) { tx =>
+        val collidingPrincipal = HostPrincipal("bob", "bob", 1L, 1L, deadline)
+        tx.modify(s => s.copy(sessions = s.sessions.updated(sessionId, collidingPrincipal), proofs = s.proofs + 1))
+        new HostSessionPrepared(sessionId, db.nextId(), deadline, token2)
+      })
+      outcome shouldBe Left(TransactionFailure.Rejected(OperationError.HostDenied))
+      db.committedSessions shouldBe 1
+      db.hostState.proofs shouldBe 1
+      await(db.persistence.authorize(view1)).isRight shouldBe true
+      accepted(await(db.persistence.recover(view2, ceremony2.id))) shouldBe BrowserRecovery.NotCommitted
+    }
 }
