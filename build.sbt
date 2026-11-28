@@ -649,24 +649,6 @@ lazy val browserAuthExample = project
 
 // Misc
 
-lazy val `integration-tests` = project
-  .in(misc / "integration-tests")
-  .disablePlugins(HeaderPlugin)
-  .settings(commonSettings)
-  .settings(dontPublishSettings: _*)
-  .settings(
-    run / fork := true,
-    libraryDependencies ++= Seq(
-      "org.slf4j"               % "slf4j-simple"  % "2.0.9",
-      "org.seleniumhq.selenium" % "selenium-java" % "4.12.1",
-      "io.circe"               %% "circe-core"    % circeVersion,
-      "io.circe"               %% "circe-generic" % circeVersion,
-      "io.circe"               %% "circe-parser"  % circeVersion
-    )
-  )
-  .dependsOn(slf4j)
-  .dependsOn(akka)
-
 lazy val `performance-benchmark` = project
   .in(misc / "performance-benchmark")
   .disablePlugins(HeaderPlugin)

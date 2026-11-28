@@ -547,14 +547,13 @@ env -u JAVA_HOME SBT_NATIVE_CLIENT=false \
 
 The wrapper starts a disposable loopback PostgreSQL instance and supplies `SPOONBILL_JDBC_TEST_URL` and `SPOONBILL_JDBC_TEST_USER`. No production database or credentials are required. Preserve actual database tests; a silently skipped suite is not a pass.
 
-The root aggregate currently excludes `pekkoHttpExample`, `integration-tests`, and `performance-benchmark`. Compile them explicitly when their dependency/API surfaces are affected:
+The root aggregate currently excludes `pekkoHttpExample` and `performance-benchmark`. Compile them explicitly when their dependency/API surfaces are affected:
 
 ```sh
 env -u JAVA_HOME SBT_NATIVE_CLIENT=false \
   nix develop --no-write-lock-file --command \
   sbt --batch --supershell=false -Dsbt.server.autostart=false \
-  'pekkoHttpExample/compile' 'integration-tests/Test/compile' \
-  'performance-benchmark/Test/compile'
+  'pekkoHttpExample/compile' 'performance-benchmark/Test/compile'
 ```
 
 Compilation does not run their external integration or benchmark programs. Add new `core`, conformance, and reference-example projects to the aggregate or explicit CI commands when created. Add named focused suite commands to each implementation change so reviewers can reproduce its behavior tests.
