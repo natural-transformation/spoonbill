@@ -28,6 +28,8 @@ object BrowserPersistenceConformance {
       fail: Boolean = false
     ): Future[Either[TransactionFailure, CommittedAuthentication]]
     def committedSessions: Int
+    def deliveryMaterials: Long
+    def exhaustedRecoveryFailure: BrowserFailure
   }
 }
 
@@ -231,10 +233,17 @@ trait BrowserPersistenceConformance extends AnyFlatSpec with Matchers {
     val view     = open(db)
     val ceremony = accepted(await(db.persistence.begin(view, "login")))
     val receipt  = accepted(await(db.prepare(ceremony)))
-    val first    = await(db.persistence.deliver(receipt.completionId, binding)).get
-    val second   = await(db.persistence.deliver(receipt.completionId, binding)).get
+    db.deliveryMaterials shouldBe 1L
+    val first = await(db.persistence.deliver(receipt.completionId, binding)).get
+    db.deliveryMaterials shouldBe 1L
+    val second = await(db.persistence.deliver(receipt.completionId, binding)).get
     second.value shouldBe first.value
+    db.deliveryMaterials shouldBe 0L
     await(db.persistence.deliver(receipt.completionId, binding)) shouldBe None
+    val pending = accepted(await(db.persistence.capture(binding, Some(first.value), activate = false)))
+    pending.principal shouldBe None
+    accepted(await(db.persistence.inspectPrincipal(binding, Some(first.value)))) shouldBe None
+    await(db.persistence.recover(view, ceremony.id)) shouldBe Left(db.exhaustedRecoveryFailure)
     accepted(await(db.persistence.capture(binding, Some(first.value), activate = true)))
       .principal.map(_.subject) shouldBe Some("subject")
   }

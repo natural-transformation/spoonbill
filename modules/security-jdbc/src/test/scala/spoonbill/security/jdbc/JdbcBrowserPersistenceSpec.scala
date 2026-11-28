@@ -561,6 +561,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       view: BrowserView[String]
     ): Future[Either[TransactionFailure, VerifiedSuccessorCompletion]] =
       persistence.withSuccessorCompletion(view)((_, completion) => completion)
+    def deliveryMaterials: Long                  = retained("spoonbill_auth_material").toLong
+    def exhaustedRecoveryFailure: BrowserFailure = BrowserFailure.Expired
     def committedSessions: Int = Using.resource(source.getConnection) { connection =>
       Using.resource(connection.prepareStatement("SELECT count(*) FROM spoonbill_auth_test_host WHERE realm=?")) {
         query =>

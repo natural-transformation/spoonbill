@@ -78,8 +78,10 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       view: BrowserView[String]
     ): Future[Either[TransactionFailure, VerifiedSuccessorCompletion]] =
       persistence.withSuccessorCompletion(view)((_, completion) => completion)
-    def hostState: HostState   = accepted(await(persistence.inspectHost))
-    def committedSessions: Int = hostState.sessions.size
+    def hostState: HostState                   = accepted(await(persistence.inspectHost))
+    def committedSessions: Int                 = hostState.sessions.size
+    def deliveryMaterials: Long                = await(persistence.resources).deliveryMaterials
+    def exhaustedRecoveryFailure: BrowserFailure = BrowserFailure.Used
     def open(connection: Long = 1L): BrowserView[String] = {
       val identity = accepted(await(persistence.capture(BrowserPersistenceConformance.binding, None, activate = false)))
       accepted(

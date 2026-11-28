@@ -227,7 +227,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
           issuer.identity(binding, token, slot.generation, Some(current), Some(session.id))
         else if (
           pending && slot.replacement.isEmpty && session.activeGeneration.isEmpty && session.generation == slot.generation &&
-          s.completions.get(session.completion).exists(c => now().isBefore(c.expires) && c.material.nonEmpty)
+          s.completions.get(session.completion).exists(c => now().isBefore(c.expires) && !c.acknowledged)
         )
           issuer.identity(binding, token, slot.generation, None)
         else deny()
@@ -338,7 +338,8 @@ final class InMemoryBrowserPersistence[F[_], H, P](
           host = updatedHost,
           slots = staged.slots.updated(key, activatedSlot),
           sessions = staged.sessions.updated(session.id, session.copy(activeGeneration = Some(generation))),
-          completions = staged.completions.updated(session.completion, completion.copy(material = None)),
+          completions =
+            staged.completions.updated(session.completion, completion.copy(material = None, acknowledged = true)),
           // Replacement activation fences every old owner at the same atomic
           // generation boundary. Preserve history/epochs so delayed releases
           // cannot release a subsequently claimed successor view.
@@ -866,8 +867,9 @@ final class InMemoryBrowserPersistence[F[_], H, P](
     decision(record.validate(digest(authorized.binding), authorized.generation, record.purpose, now()))
     if (record.phase == BrowserCeremonyPhase.Committed) {
       val completion = state.completions.getOrElse(record.completionId, deny())
-      if (!now().isBefore(completion.expires) || completion.material.isEmpty) deny(BrowserFailure.Expired)
+      if (!now().isBefore(completion.expires) || completion.acknowledged) deny(BrowserFailure.Expired)
       if (completion.deliveries >= limits.maxDeliveries) deny(BrowserFailure.Used)
+      if (completion.material.isEmpty) deny(BrowserFailure.Expired)
       principal(state, state.sessions(completion.sessionId))
       BrowserRecovery.Committed(issuer.committed(record.completionId))
     } else {
@@ -946,7 +948,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
       state.copy(completions =
         state.completions.updated(
           completionId,
-          MemoryBrowserRecordMachine.delivered(completion, slot.replacement.nonEmpty, limits.maxDeliveries)
+          MemoryBrowserRecordMachine.delivered(completion, limits.maxDeliveries)
         )
       )
     )

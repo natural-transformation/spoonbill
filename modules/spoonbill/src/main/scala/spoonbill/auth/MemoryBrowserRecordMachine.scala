@@ -33,7 +33,8 @@ private[auth] object MemoryBrowserRecordMachine {
     hostCompletionId: UUID,
     expires: Instant,
     material: Option[M],
-    deliveries: Int = 0
+    deliveries: Int = 0,
+    acknowledged: Boolean = false
   )
   final case class View(binding: Key, owner: Option[UUID], epoch: Long, connectionId: ConnectionId, touchedAt: Instant)
   final case class Records[H, M](
@@ -104,10 +105,10 @@ private[auth] object MemoryBrowserRecordMachine {
       }
   }
 
-  def delivered[M](completion: Completion[M], replacement: Boolean, maximum: Int): Completion[M] =
+  def delivered[M](completion: Completion[M], maximum: Int): Completion[M] =
     completion.copy(
       deliveries = completion.deliveries + 1,
-      material = if (replacement && completion.deliveries + 1 >= maximum) None else completion.material
+      material = if (completion.deliveries + 1 >= maximum) None else completion.material
     )
 
   def expireMaterial[M](completions: Map[UUID, Completion[M]], time: Instant): Map[UUID, Completion[M]] =

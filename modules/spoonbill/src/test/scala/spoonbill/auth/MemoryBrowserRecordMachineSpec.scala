@@ -84,11 +84,11 @@ class MemoryBrowserRecordMachineSpec extends AnyFlatSpec with Matchers {
     )
   }
 
-  "Completion delivery" should "consume replacement material at its limit while preserving ordinary delivery policy" in {
+  "Completion delivery" should "erase delivery material at its limit for ordinary and replacement flows" in {
     val completion = Completion(new UUID(3L, 3L), new UUID(4L, 4L), start, Some("delivery"), 2)
-    delivered(completion, true, 3).material shouldBe None
-    delivered(completion, false, 3).material shouldBe Some("delivery")
-    delivered(completion, true, 3).deliveries shouldBe 3
+    delivered(completion, 3).material shouldBe None
+    delivered(completion, 4).material shouldBe Some("delivery")
+    delivered(completion, 3).deliveries shouldBe 3
     completion.deliveries shouldBe 2
   }
 
