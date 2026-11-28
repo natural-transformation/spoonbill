@@ -73,7 +73,7 @@ nix develop --no-write-lock-file --command bash scripts/with-test-postgres.sh sb
   'securityJdbc/testOnly spoonbill.security.jdbc.ConcurrentClockReviewSpec'
 ```
 
-The extra source is [ConcurrentClockReviewSpec.scala](/private/tmp/spoonbill-review-clock/ConcurrentClockReviewSpec.scala), outside the repository. The final two sbt arguments depend on that temporary file remaining available; permanent restart coverage is also present in `JdbcBrowserClockSpec`.
+The extra source is `ConcurrentClockReviewSpec.scala` (external scratch spec under `/private/tmp/spoonbill-review-clock/`), outside the repository. The final two sbt arguments depend on that temporary file remaining available; permanent restart coverage is also present in `JdbcBrowserClockSpec`.
 
 ### Plain-file check: pass
 
