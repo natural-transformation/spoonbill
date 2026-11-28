@@ -23,8 +23,7 @@ nix develop --no-write-lock-file --command node --test \
   misc/browser-auth-schema-tests.mjs \
   misc/replacement-bootstrap-tests.mjs \
   misc/browser-auth-completion-loss-tests.mjs misc/release-ref-tests.mjs \
-  misc/core-purity-tests.mjs \
-  misc/browser-auth-baseline/*.test.mjs
+  misc/core-purity-tests.mjs misc/performance-regression-tests.mjs
 ```
 
 The separate `browser` shell provides Node, GNU timeout, the Playwright driver,

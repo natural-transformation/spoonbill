@@ -162,7 +162,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     isolatedSchema: Boolean = false,
     hostExpiryNanos: Int = 0,
     held: Boolean = false,
-    refreshSeconds: Long = 0
+    refreshSeconds: Long = 0,
+    limits: BrowserPersistenceLimits = BrowserPersistenceLimits()
   ) extends BrowserReplacementConformance.Fixture {
     private val url =
       sys.env.getOrElse("SPOONBILL_JDBC_TEST_URL", cancel("Use the owned disposable PostgreSQL test database"))
@@ -365,7 +366,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         }
       }
     }
-    def fresh(): JdbcBrowserPersistence[Future, String] = withRunner(observed)
+    def fresh(): JdbcBrowserPersistence[Future, String] = withRunner(observed, limits)
     def deferred()(using Effect[Deferred]): JdbcBrowserPersistence[Deferred, String] =
       new JdbcBrowserPersistence(
         source,
@@ -701,6 +702,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     }
   }
   protected def fixture(): BrowserReplacementConformance.Fixture = new Fixture
+  override protected def fixture(limits: BrowserPersistenceLimits): BrowserPersistenceConformance.Fixture =
+    new Fixture(limits = limits)
   private val qsid                                               = Qsid("provider-device", "provider-view")
 
   private val tinyRetention = BrowserPersistenceLimits(
@@ -1419,6 +1422,28 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     intercept[javax.crypto.AEADBadTagException](
       vault.open(envelope, "browser B".getBytes(java.nio.charset.StandardCharsets.UTF_8))
     )
+  }
+
+  it should "reject encrypted delivery ciphertext transplanted between completion rows" in Using.resource(new Fixture) {
+    db =>
+      val view   = open(db.persistence)
+      val first  = accepted(await(db.prepare(accepted(await(db.persistence.begin(view, "login"))))))
+      val second = accepted(await(db.prepare(accepted(await(db.persistence.begin(view, "login"))))))
+      Using.resource(db.source.getConnection) { connection =>
+        Using.resource(
+          connection.prepareStatement(
+            """UPDATE spoonbill_auth_material SET payload=(
+              SELECT payload FROM spoonbill_auth_material WHERE realm=? AND namespace='session' AND attempt=?
+            ) WHERE realm=? AND namespace='session' AND attempt=?"""
+          )
+        ) { update =>
+          update.setString(1, db.realm); update.setObject(2, first.completionId)
+          update.setString(3, db.realm); update.setObject(4, second.completionId)
+          update.executeUpdate() shouldBe 1
+        }
+      }
+      await(db.persistence.deliver(second.completionId, binding)) shouldBe None
+      await(db.persistence.deliver(first.completionId, binding)).isDefined shouldBe true
   }
 
   it should "retain observed active-session expiry across restart with an earlier clock" in Using.resource(
@@ -2913,6 +2938,51 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       db.committedSessions shouldBe 1
     } finally { release.countDown(); await(provider.close()) }
   }
+
+  it should "roll back the entire enlisted operation when the supplied outer runner fails after the browser program" in Using
+    .resource(new Fixture(isolatedSchema = true)) { db =>
+      Using.resource(db.source.getConnection) { connection =>
+        Using.resource(connection.createStatement()) { query =>
+          query.executeUpdate("CREATE TABLE IF NOT EXISTS test_outer_outbox(id UUID PRIMARY KEY)")
+        }
+      }
+      val failAfterProgram = new AtomicBoolean()
+      val outer            = new JdbcTransactionExecutor[Future](db.source, ExecutionContext.global)
+      val runner = new TransactionExecutor[Future, Direct, Connection] {
+        val program     = TransactionProgram.direct
+        val scopePolicy = TransactionScopePolicy.ThreadConfined
+        def transact[A](body: Connection => A): Future[Either[TransactionFailure, A]] = outer.transact { connection =>
+          val value = body(connection)
+          if (failAfterProgram.get()) {
+            Using.resource(connection.prepareStatement("INSERT INTO test_outer_outbox(id) VALUES (?)")) { query =>
+              query.setObject(1, UUID.randomUUID()); query.executeUpdate()
+            }
+            throw new IllegalStateException("Synthetic outer host failure after browser program")
+          }
+          value
+        }
+      }
+      val provider = db.withRunner(runner)
+      try {
+        val view     = open(provider)
+        val ceremony = accepted(await(provider.begin(view, "login")))
+        failAfterProgram.set(true)
+        await(db.prepareWith(provider, ceremony)) shouldBe Left(TransactionFailure.RolledBack)
+        failAfterProgram.set(false)
+        Using.resource(db.source.getConnection) { connection =>
+          Using.resource(connection.createStatement()) { query =>
+            Using.resource(query.executeQuery("SELECT count(*) FROM test_outer_outbox")) { rows =>
+              rows.next(); rows.getLong(1) shouldBe 0L
+            }
+          }
+        }
+        db.committedSessions shouldBe 0
+        db.retained("spoonbill_browser_session") shouldBe 0
+        db.retained("spoonbill_auth_material") shouldBe 0
+        accepted(await(provider.recover(view, ceremony.id))) shouldBe BrowserRecovery.NotCommitted
+        await(db.prepareWith(provider, ceremony)).isLeft shouldBe true
+      } finally await(provider.close())
+    }
 
   "Local ownership reconciliation" should "recover bookkeeping capacity even when a peer wins every full sweep" in Using.resource(
     new Fixture(exclusive = false)

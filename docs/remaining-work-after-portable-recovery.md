@@ -146,8 +146,7 @@ The client checks run inside `nix develop --no-write-lock-file --command bash`:
 node --test misc/redesign-client-tests.mjs misc/sensitive-client-tests.mjs \
   misc/browser-protocol-tests.mjs misc/browser-auth-schema-tests.mjs \
   misc/release-ref-tests.mjs misc/replacement-bootstrap-tests.mjs \
-  misc/browser-auth-completion-loss-tests.mjs misc/core-purity-tests.mjs \
-  misc/browser-auth-baseline/*.test.mjs
+  misc/browser-auth-completion-loss-tests.mjs misc/core-purity-tests.mjs
 node scripts/check-core-purity.mjs
 node scripts/export-browser-auth-schema.mjs --check
 ```

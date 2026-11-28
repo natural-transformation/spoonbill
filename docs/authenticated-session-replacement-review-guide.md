@@ -243,8 +243,7 @@ nix develop --no-write-lock-file --command bash scripts/with-test-postgres.sh \
 nix develop --no-write-lock-file --command node --test \
   misc/browser-protocol-tests.mjs misc/browser-auth-schema-tests.mjs \
   misc/redesign-client-tests.mjs misc/sensitive-client-tests.mjs \
-  misc/replacement-bootstrap-tests.mjs misc/core-purity-tests.mjs \
-  misc/browser-auth-baseline/*.test.mjs
+  misc/replacement-bootstrap-tests.mjs misc/core-purity-tests.mjs
 nix develop --no-write-lock-file --command node scripts/check-core-purity.mjs
 nix develop --no-write-lock-file --command node scripts/export-browser-auth-schema.mjs --check
 git diff --cached --check

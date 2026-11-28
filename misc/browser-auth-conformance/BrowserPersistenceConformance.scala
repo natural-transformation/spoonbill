@@ -5,7 +5,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import scala.concurrent.{Await, Future}
+import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.util.Using
 import spoonbill.Qsid
@@ -34,6 +34,7 @@ object BrowserPersistenceConformance {
 trait BrowserPersistenceConformance extends AnyFlatSpec with Matchers {
   import BrowserPersistenceConformance.*
   protected def fixture(): Fixture
+  protected def fixture(limits: BrowserPersistenceLimits): Fixture
   private def await[A](value: Future[A]): A = Await.result(value, 10.seconds)
   private def accepted[E, A](value: Either[E, A]): A =
     value.fold(error => fail(s"Unexpected rejection: $error"), identity)
@@ -148,5 +149,80 @@ trait BrowserPersistenceConformance extends AnyFlatSpec with Matchers {
     val identity = accepted(await(db.persistence.capture(binding, None, activate = false)))
     await(db.persistence.claim(identity, Qsid("device", "missing"), owner(1), existingOnly = true)).isLeft shouldBe true
     accepted(await(db.persistence.claim(identity, qsid, owner(2), existingOnly = false)))
+  }
+
+  it should "bound active views per binding while permitting takeover, release, and other bindings" in Using.resource(
+    fixture(BrowserPersistenceLimits(activeViewsPerBinding = 1, retainedViews = 4, retainedBindings = 2))
+  ) { db =>
+    val secondBinding = "c" * 43
+    val firstId       = accepted(await(db.persistence.capture(binding, None, activate = false)))
+    val firstView     = accepted(await(db.persistence.claim(firstId, qsid, owner(1), existingOnly = false)))
+    val secondQsid    = Qsid("device", "second-view")
+    await(db.persistence.claim(firstId, secondQsid, owner(2), existingOnly = false)) shouldBe Left(
+      BrowserFailure.Capacity
+    )
+    val secondId  = accepted(await(db.persistence.capture(secondBinding, None, activate = false)))
+    val otherView = accepted(await(db.persistence.claim(secondId, Qsid("other-device", "view"), owner(3), false)))
+    val takeover  = accepted(await(db.persistence.claim(firstId, qsid, owner(4), existingOnly = true)))
+    await(db.persistence.release(firstView))
+    await(db.persistence.authorize(takeover)).isRight shouldBe true
+    await(db.persistence.authorize(otherView)).isRight shouldBe true
+    await(db.persistence.release(takeover))
+    accepted(await(db.persistence.claim(firstId, secondQsid, owner(5), existingOnly = false)))
+  }
+
+  it should "bound retained ceremonies per binding concurrently without consuming another binding's quota" in Using
+    .resource(
+      fixture(BrowserPersistenceLimits(retainedCeremonies = 6, ceremoniesPerBinding = 2, retainedBindings = 2))
+    ) { db =>
+      given ExecutionContext = ExecutionContext.global
+      val secondBinding      = "c" * 43
+      val firstView          = open(db)
+      val secondView = accepted(
+        await(
+          db.persistence.claim(
+            accepted(await(db.persistence.capture(secondBinding, None, activate = false))),
+            Qsid("other-device", "view"),
+            owner(2),
+            existingOnly = false
+          )
+        )
+      )
+      val attempts = await(Future.sequence(Vector.fill(6)(db.persistence.begin(firstView, "login"))))
+      attempts.count(_.isRight) shouldBe 2
+      attempts.count(_ == Left(BrowserFailure.Capacity)) shouldBe 4
+      accepted(await(db.persistence.begin(secondView, "login")))
+      accepted(await(db.persistence.begin(secondView, "login")))
+      await(db.persistence.begin(secondView, "login")) shouldBe Left(BrowserFailure.Capacity)
+    }
+
+  it should "let only one competing preparation activate the captured generation" in Using.resource(fixture()) { db =>
+    val view     = open(db)
+    val a        = accepted(await(db.persistence.begin(view, "login")))
+    val b        = accepted(await(db.persistence.begin(view, "login")))
+    val receiptA = accepted(await(db.prepare(a)))
+    val receiptB = accepted(await(db.prepare(b)))
+    val credA    = await(db.persistence.deliver(receiptA.completionId, binding)).get
+    val credB    = await(db.persistence.deliver(receiptB.completionId, binding)).get
+    val active   = accepted(await(db.persistence.capture(binding, Some(credA.value), activate = true)))
+    active.principal.map(_.subject) shouldBe Some("subject")
+    await(db.persistence.capture(binding, Some(credB.value), activate = true)).isLeft shouldBe true
+    await(db.persistence.deliver(receiptB.completionId, binding)) shouldBe None
+    accepted(await(db.persistence.capture(binding, Some(credA.value), activate = true)))
+      .sameAuthority(active) shouldBe true
+  }
+
+  it should "bound redelivery and erase delivery material without invalidating the issued cookie" in Using.resource(
+    fixture(BrowserPersistenceLimits(maxDeliveries = 2))
+  ) { db =>
+    val view     = open(db)
+    val ceremony = accepted(await(db.persistence.begin(view, "login")))
+    val receipt  = accepted(await(db.prepare(ceremony)))
+    val first    = await(db.persistence.deliver(receipt.completionId, binding)).get
+    val second   = await(db.persistence.deliver(receipt.completionId, binding)).get
+    second.value shouldBe first.value
+    await(db.persistence.deliver(receipt.completionId, binding)) shouldBe None
+    accepted(await(db.persistence.capture(binding, Some(first.value), activate = true)))
+      .principal.map(_.subject) shouldBe Some("subject")
   }
 }

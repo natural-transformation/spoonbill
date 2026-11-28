@@ -12,11 +12,10 @@ PostgreSQL correctness, and the independently resolved published-artifact fixtur
 
 ## Consumer integration inventory
 
-The [source comparison](../misc/browser-auth-v4/reports/source-comparison.json)
-compares the complete final v3 reference inventory with every Scala production
-source under `examples/browser-auth/src/main/scala`. This includes `Main` and
-`LazyMain`, shared `Application`/`Model`/`DomainPolicy`, and both `MemoryAccounts` and `JdbcAccounts`.
-No example helper or provider-integration file is excluded.
+> [!NOTE]
+> The v3 reference baseline (`misc/browser-auth-baseline`) and the v4 comparison script/reports (`misc/browser-auth-v4`) were retired in Spoonbill 12.0 Phase 0. Historical inventory figures from the v4 comparison are retained below without live links to deleted files.
+
+The historical source comparison compared the final v3 reference inventory with every Scala production source under `examples/browser-auth/src/main/scala`. This includes `Main` and `LazyMain`, shared `Application`/`Model`/`DomainPolicy`, and both `MemoryAccounts` and `JdbcAccounts`. No example helper or provider-integration file was excluded.
 
 | Inventory | v3 reference | v4 public example | Change |
 | --- | ---: | ---: | ---: |
@@ -24,21 +23,13 @@ No example helper or provider-integration file is excluded.
 | Bytes | 184,282 | 56,803 | −127,479 |
 | Nonblank physical lines, including comments | 4,018 | 1,206 | −2,812 |
 
-The v3 side includes all common, memory, JDBC, and application sources from
-[the fixed source report](../misc/browser-auth-baseline/reports/v3-source-inventory-final.json).
+The v3 side included all common, memory, JDBC, and application sources from the fixed historical v3 source report.
 The v4 side delegates browser/view/ceremony/presentation infrastructure to the
 library while retaining complete host proof/session/audit policy in the example.
 Library implementation, tests, fixtures, and documentation are separate from
-consumer production integration counts. The preserved v3 comparison application
-does not participate in the v4 request path. Counts alone do not establish
+consumer production integration counts. Counts alone do not establish
 behavioral equivalence; the coordinator/provider and real-browser suites are
 separate requirements.
-
-Regenerate after changing example sources:
-
-```sh
-nix develop --no-write-lock-file --command node misc/browser-auth-v4/inventory.mjs
-```
 
 ## Browser responsibilities and generated source
 
@@ -60,8 +51,8 @@ stale checked-in `protocol.js`, and the wire-contract tests preserve the existin
 authentication/ownership/disclosure codes. DOM widths remain allocated only on
 the existing active-sensitive patch path.
 
-The [current client comparison](../misc/browser-auth-v4/reports/client-comparison.json)
-records the generated sources and the compiled native-submit resource output:
+The historical client comparison
+recorded the generated sources and the compiled native-submit resource output:
 
 | Client surface | v3 | Current v4 |
 | --- | ---: | ---: |
@@ -79,17 +70,7 @@ increase on 2026-10-11, superseding the earlier protocol-only one-byte exception
 The fix enables the required native logout POST
 without application JavaScript or an extra HTTP round trip. Symbolic names also
 increase handwritten source bytes while removing independently maintained
-definitions; generated output is counted in full. Recompute the report after
-the final resource build:
-
-```sh
-nix develop --no-write-lock-file --command node misc/browser-auth-v4/inventory.mjs \
-  modules/spoonbill/target/scala-3.3.8/resource_managed/main/static/spoonbill-client.min.js
-```
-
-This also writes `misc/browser-auth-v4/reports/client-comparison.json`, including
-the full emitted output, fixed gzip/Brotli settings, source hashes and application
-script scan results. A source scan is corroborated by review of the complete
+definitions; generated output is counted in full. A source scan was corroborated by review of the complete
 example, not treated as proof of arbitrary embedded-code absence.
 
 ## Correctness checks

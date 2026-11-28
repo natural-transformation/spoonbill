@@ -493,4 +493,111 @@ class JdbcBrowserClockSpec extends AnyFlatSpec with Matchers {
     f.failAcquire.set(true)
     intercept[JdbcAuthException](clock.checkpoint()).error shouldBe JdbcAuthError.StorageFailure
   }
+
+  private class ClockLifecycleFaults(
+    f: Fixture,
+    commitFails: Boolean = false,
+    rollbackFails: Boolean = false,
+    abortFails: Boolean = false,
+    closeFails: Boolean = false
+  ) extends AutoCloseable {
+    val aborts   = new AtomicInteger()
+    val closes   = new AtomicInteger()
+    val physical = new AtomicReference(Option.empty[Connection])
+    val source: DataSource = new DataSource {
+      def getConnection: Connection = {
+        val connection = f.source.getConnection
+        physical.set(Some(connection))
+        Proxy
+          .newProxyInstance(
+            classOf[Connection].getClassLoader,
+            Array(classOf[Connection]),
+            new InvocationHandler {
+              def invoke(proxy: Object, method: Method, arguments: Array[Object]): Object = {
+                val args = Option(arguments).getOrElse(Array.empty[Object])
+                method.getName match {
+                  case "commit" if commitFails =>
+                    throw new SQLException("Synthetic clock commit before delegation")
+                  case "prepareStatement" if rollbackFails =>
+                    throw new SQLException("Synthetic clock body failure")
+                  case "rollback" if rollbackFails =>
+                    throw new SQLException("Synthetic clock rollback failure")
+                  case "abort" =>
+                    aborts.incrementAndGet()
+                    if (abortFails) throw new SQLException("Synthetic clock abort failure")
+                    connection.abort(args(0).asInstanceOf[java.util.concurrent.Executor])
+                    null
+                  case "close" =>
+                    closes.incrementAndGet()
+                    // Model a dangerous pool return: unresolved work would commit.
+                    if (!connection.isClosed && !connection.getAutoCommit) connection.commit()
+                    connection.close()
+                    if (closeFails) throw new SQLException("Synthetic clock close acknowledgment failure")
+                    null
+                  case _ =>
+                    try method.invoke(connection, args*)
+                    catch { case error: InvocationTargetException => throw error.getCause }
+                }
+              }
+            }
+          )
+          .asInstanceOf[Connection]
+      }
+      def getConnection(user: String, password: String): Connection = throw new SQLFeatureNotSupportedException()
+      def getLogWriter: PrintWriter                                 = throw new SQLFeatureNotSupportedException()
+      def setLogWriter(writer: PrintWriter): Unit                   = throw new SQLFeatureNotSupportedException()
+      def getLoginTimeout: Int                                      = 0
+      def setLoginTimeout(seconds: Int): Unit                       = throw new SQLFeatureNotSupportedException()
+      def getParentLogger: Logger                                   = Logger.getLogger("spoonbill.jdbc.clock.fault.test")
+      def isWrapperFor(kind: Class[?]): Boolean                     = false
+      def unwrap[T](kind: Class[T]): T                              = throw new SQLException("Not a wrapper")
+    }
+    // Test cleanup recovers a quarantined physical connection directly;
+    // production disposal must never send it through the pool-like close path.
+    def close(): Unit = physical.get().foreach { connection =>
+      if (!connection.isClosed) {
+        try connection.rollback()
+        finally connection.close()
+      }
+    }
+  }
+
+  for (abortFails <- Vector(false, true)) {
+    it should s"dispose an unknown clock commit safely when abort failure is $abortFails" in {
+      val f = new Fixture
+      new JdbcBrowserClock(f.source, f.realm, "session", () => start).now() shouldBe start
+      Using.resource(new ClockLifecycleFaults(f, commitFails = true, abortFails = abortFails)) { fault =>
+        val clock = new JdbcBrowserClock(fault.source, f.realm, "session", () => start.plusSeconds(61))
+        intercept[JdbcAuthException](clock.now()).error shouldBe JdbcAuthError.StorageFailure
+        fault.aborts.get() shouldBe 1
+        fault.closes.get() shouldBe (if (abortFails) 0 else 1)
+        fault.physical.get().get.isClosed shouldBe !abortFails
+      }
+      new JdbcBrowserClock(f.source, f.realm, "session", () => start).now() shouldBe start
+    }
+  }
+
+  it should "quarantine failed clock rollback and abort without a pool return" in {
+    val f = new Fixture
+    Using.resource(new ClockLifecycleFaults(f, rollbackFails = true, abortFails = true)) { fault =>
+      val clock = new JdbcBrowserClock(fault.source, f.realm, "session", () => start)
+      intercept[JdbcAuthException](clock.now()).error shouldBe JdbcAuthError.StorageFailure
+      fault.aborts.get() shouldBe 1
+      fault.closes.get() shouldBe 0
+      fault.physical.get().get.isClosed shouldBe false
+    }
+  }
+
+  it should "preserve an acknowledged clock despite pool close failure" in {
+    val f = new Fixture
+    Using.resource(new ClockLifecycleFaults(f, closeFails = true)) { fault =>
+      val clock = new JdbcBrowserClock(fault.source, f.realm, "session", () => start.plusNanos(1), exclusiveClockWriter = true)
+      clock.now() shouldBe start.plusNanos(1)
+      clock.now() shouldBe start.plusNanos(1)
+      fault.aborts.get() shouldBe 0
+      fault.closes.get() shouldBe 1
+      fault.physical.get().get.isClosed shouldBe true
+    }
+    new JdbcBrowserClock(f.source, f.realm, "session", () => start).now() shouldBe start.plusNanos(1)
+  }
 }

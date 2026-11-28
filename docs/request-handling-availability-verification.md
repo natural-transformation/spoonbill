@@ -50,7 +50,7 @@ Additional checks:
 
 | Command | Result | Evidence |
 | --- | --- | --- |
-| `nix develop --no-write-lock-file --command node --test misc/redesign-client-tests.mjs misc/sensitive-client-tests.mjs misc/browser-protocol-tests.mjs misc/browser-auth-schema-tests.mjs misc/replacement-bootstrap-tests.mjs misc/core-purity-tests.mjs misc/browser-auth-baseline/*.test.mjs` | Pass | 103 tests, no failures or skips |
+| `nix develop --no-write-lock-file --command node --test misc/redesign-client-tests.mjs misc/sensitive-client-tests.mjs misc/browser-protocol-tests.mjs misc/browser-auth-schema-tests.mjs misc/replacement-bootstrap-tests.mjs misc/core-purity-tests.mjs` *(plus retired v3 baseline Node checks)* | Pass | 103 tests, no failures or skips |
 | `nix develop --no-write-lock-file --command node scripts/check-core-purity.mjs` | Pass | Nine checked files; no boundary violations |
 | `nix develop --no-write-lock-file --command node scripts/export-browser-auth-schema.mjs --check` | Pass | 17 runtime statements/10 tables; frozen V4/V5 unchanged and forward V6 matches runtime DDL |
 | `nix develop .#browser --no-write-lock-file --command bash scripts/test-native-browsers.sh` | Pass | Durable view, sensitive disclosure and departure fixtures in Chromium and WebKit |
