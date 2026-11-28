@@ -14,16 +14,16 @@ ordering without allocating a transition object for every byte.
 ### Share deadline decisions only where completion means the same thing
 
 HTTP header/body assembly, standalone WebSocket message assembly and HTTP-client
-TCP/TLS setup use [DeadlineMachine](../../modules/effect/src/main/scala/korolev/effect/DeadlineMachine.scala).
+TCP/TLS setup use [DeadlineMachine](../../modules/effect/src/main/scala/spoonbill/effect/DeadlineMachine.scala).
 An armed interval is absolute: progress does not extend it, and completion at or
 after the bound fails even if the timer task has not run. Timer tickets fence
 stale callbacks. Scheduling failure consumes its ticket without installing a
 job; scheduling, handle publication and cancellation remain serialized by the
 interpreter. Timer expiry closes the physical transport without waiting for the
 application executor. The wrappers retain their own result/error contracts.
-See [request deadline](../../modules/http/src/main/scala/korolev/http/RequestDeadline.scala),
-[message deadline](../../modules/standalone/src/main/scala/korolev/server/MessageDeadline.scala)
-and [deadline laws](../../modules/effect/src/test/scala/korolev/effect/DeadlineMachineSpec.scala).
+See [request deadline](../../modules/http/src/main/scala/spoonbill/http/RequestDeadline.scala),
+[message deadline](../../modules/standalone/src/main/scala/spoonbill/server/MessageDeadline.scala)
+and [deadline laws](../../modules/effect/src/test/scala/spoonbill/effect/DeadlineMachineSpec.scala).
 
 Other timers are deliberately different:
 
@@ -34,18 +34,18 @@ Other timers are deliberately different:
 | Long-poll wait | The delivery machine settles each poll once, by the first event it sees: a frame, the wait limit or the end of the request. A frame that arrives after the bound still answers the poll. Expiry answers `204` and closes nothing; a callback for a settled poll is inert. |
 | Standalone upgrade setup | Attachment retains response cleanup until physical termination. Repeated attachment succeeds; rejection after attachment is inert. Timer expiry closes transport, while its reserved close notification performs application cleanup. |
 
-Keep [standalone SetupDeadline](../../modules/standalone/src/main/scala/korolev/server/SetupDeadline.scala)
+Keep [standalone SetupDeadline](../../modules/standalone/src/main/scala/spoonbill/server/SetupDeadline.scala)
 as its existing Pending/Attached/Expired/Finished ownership protocol rather than
-forcing it into the [shared adapter setup machine](../../modules/spoonbill/src/main/scala/korolev/internal/SetupOwnershipMachine.scala).
+forcing it into the [shared adapter setup machine](../../modules/spoonbill/src/main/scala/spoonbill/internal/SetupOwnershipMachine.scala).
 Akka, Pekko and the zio-http adapter share Waiting/Prepared/Attached/Abandoned
 transfer decisions; their timers and failure policies stay adapter-owned.
 Attachment transfers ownership once in that machine, whereas standalone retains
 cleanup. The standalone
-[ownership tests](../../modules/standalone/src/test/scala/korolev/server/StandaloneSetupDeadlineSpec.scala),
-the [session idle tests](../../modules/spoonbill/src/test/scala/korolev/server/internal/services/SessionIdleTimingSpec.scala)
+[ownership tests](../../modules/standalone/src/test/scala/spoonbill/server/StandaloneSetupDeadlineSpec.scala),
+the [session idle tests](../../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/SessionIdleTimingSpec.scala)
 and the long-poll wait tests
-([machine](../../modules/spoonbill/src/test/scala/korolev/server/internal/services/PollDeliveryMachineSpec.scala),
-[delivery](../../modules/spoonbill/src/test/scala/korolev/server/internal/services/LongPollingDeliverySpec.scala))
+([machine](../../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/PollDeliveryMachineSpec.scala),
+[delivery](../../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/LongPollingDeliverySpec.scala))
 pin these differences.
 
 ### Keep the zio-http wire boundary inside its derived runtime
@@ -78,7 +78,7 @@ and [split-header tests](../../interop/zio-http/src/test/scala/zio/http/netty/We
 
 ### Keep checked framing authoritative and storage compact
 
-[ChunkedBodyDecoder](../../modules/http/src/main/scala/korolev/http/protocol/ChunkedBodyDecoder.scala)
+[ChunkedBodyDecoder](../../modules/http/src/main/scala/spoonbill/http/protocol/ChunkedBodyDecoder.scala)
 has a pure checked step for framing, extensions, length overflow, CRLF and trailer
 budgets. Its single-owner adapter retains immutable framing state or a payload
 cursor with a full-width remaining length. Bounded simple-header and payload
@@ -91,8 +91,8 @@ empty `Fork` remainders. It must not reconstruct framing snapshots for that comm
 case. A lone CR/LF may inspect or retire an immutable prefix without rebuilding
 it; ordinary metadata uses a stable local builder. The zio scanner similarly
 installs pure scan results into event-loop-owned scalar storage, without a second
-parser or narrowed counters. [Chunked model tests](../../modules/http/src/test/scala/korolev/http/protocol/ChunkedBodyMachineSpec.scala)
-compare compact and checked paths across splits; [framing tests](../../modules/http/src/test/scala/korolev/http/protocol/Http11BodyFramingSpec.scala)
+parser or narrowed counters. [Chunked model tests](../../modules/http/src/test/scala/spoonbill/http/protocol/ChunkedBodyMachineSpec.scala)
+compare compact and checked paths across splits; [framing tests](../../modules/http/src/test/scala/spoonbill/http/protocol/Http11BodyFramingSpec.scala)
 exercise the public decoder.
 
 Standalone WebSocket frame decoding and fragment merging are already pure.
@@ -100,19 +100,19 @@ Their observer reads `pendingFrameBytes` **after** `onMessageCompleted`: that
 callback may reject the message, and no tail deadline may then be rearmed.
 Control frames do not finish an outstanding fragmented message. Keep this effect
 boundary instead of precomputing a command batch; see
-[protocol code](../../modules/http/src/main/scala/korolev/http/protocol/WebSocketProtocol.scala)
-and [message-signal tests](../../modules/http/src/test/scala/korolev/http/protocol/WebSocketMessageSignalsSpec.scala).
+[protocol code](../../modules/http/src/main/scala/spoonbill/http/protocol/WebSocketProtocol.scala)
+and [message-signal tests](../../modules/http/src/test/scala/spoonbill/http/protocol/WebSocketMessageSignalsSpec.scala).
 
 ### Transport ownership outlives logical completion where required
 
 An unread or canceled HTTP request body cannot become the next request's framing.
-The [server](../../modules/http/src/main/scala/korolev/http/HttpServer.scala)
+The [server](../../modules/http/src/main/scala/spoonbill/http/HttpServer.scala)
 retains transport ownership long enough to send an early refusal, then closes
-instead of reusing that connection. [Active connection tracking](../../modules/http/src/main/scala/korolev/effect/io/ActiveConnectionsMachine.scala)
+instead of reusing that connection. [Active connection tracking](../../modules/http/src/main/scala/spoonbill/effect/io/ActiveConnectionsMachine.scala)
 is a distinct drain: it retains the first failure and finishes only after
 acceptance stops and handlers settle; handler failure alone does not stop acceptance.
 
-The client's [pool handoff](../../modules/effect/src/main/scala/korolev/effect/AsyncResourcePool.scala)
+The client's [pool handoff](../../modules/effect/src/main/scala/spoonbill/effect/AsyncResourcePool.scala)
 owns acquisition through the supplied task's success. The caller must still
 bracket or adopt the returned stream/body; success does not promise irrevocable
 delivery through a later native cancellation. Abort uses the loan's `discard`
@@ -122,7 +122,7 @@ reused connection. See [client cancellation tests](../../interop/ce3/src/test/sc
 Standalone output preserves Close-frame-before-next-pull shutdown and physical
 close-before-response-cleanup order. Abort suppresses late output, including a
 successful attachment arriving after cancellation; it must not start another
-application pull. [Attachment tests](../../modules/standalone/src/test/scala/korolev/server/StandaloneOutputAttachmentSpec.scala)
+application pull. [Attachment tests](../../modules/standalone/src/test/scala/spoonbill/server/StandaloneOutputAttachmentSpec.scala)
 pin that boundary.
 
 ## Alternatives and consequences

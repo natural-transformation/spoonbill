@@ -4,7 +4,7 @@ import test from 'node:test';
 
 const source = readFileSync(new URL('../modules/spoonbill/src/main/es6/protocol.js', import.meta.url), 'utf8');
 const protocol = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
-const frontend = readFileSync(new URL('../modules/spoonbill/src/main/scala/korolev/internal/Frontend.scala', import.meta.url), 'utf8');
+const frontend = readFileSync(new URL('../modules/spoonbill/src/main/scala/spoonbill/internal/Frontend.scala', import.meta.url), 'utf8');
 
 test('every browser wire table agrees with the actual Scala declarations', () => {
   for (const kind of ['Procedure', 'CallbackType', 'PropertyType', 'ModifyDomProcedure']) {

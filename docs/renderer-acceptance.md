@@ -24,8 +24,8 @@ line, as for `test-sensitive-acknowledgement.sh`.
 
 | File | Role |
 | --- | --- |
-| `modules/standalone/src/test/scala/korolev/server/RendererAcceptanceBrowserFixture.scala` | Loopback service. Each run is a fresh, unguarded `spoonbillService`. |
-| `modules/standalone/src/test/scala/korolev/server/RendererAcceptanceDocuments.scala` | The four synthetic pages and their handler counters. |
+| `modules/standalone/src/test/scala/spoonbill/server/RendererAcceptanceBrowserFixture.scala` | Loopback service. Each run is a fresh, unguarded `spoonbillService`. |
+| `modules/standalone/src/test/scala/spoonbill/server/RendererAcceptanceDocuments.scala` | The four synthetic pages and their handler counters. |
 | `modules/standalone/src/test/scala/avocet/RendererCollisionWitnesses.scala` | Avocet's fixed collision witnesses. The fixture refuses to start unless they still collide in the resolved avocet-core JAR. |
 | `misc/renderer-acceptance-native-tests.cjs` | Browser runner. |
 | `misc/renderer-acceptance-cases.cjs` | Expected server ids, attributes, styles, text and patch operations. |

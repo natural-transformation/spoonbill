@@ -107,7 +107,7 @@ private[spoonbill] object PollAdmissionMachine {
    * Whether a request path, relative to where the service is mounted, is the
    * subscribe endpoint of long polling: `/bridge/long-polling/<session>/subscribe`.
    * It parses the path as the service does and matches the pattern of the
-   * route in `KorolevServiceImpl`, so the two agree on every spelling: a
+   * route in `SpoonbillServiceImpl`, so the two agree on every spelling: a
    * trailing slash and an empty segment are dropped by both (the review at
    * `b6194262`). The Akka and Pekko adapters give only that route the request
    * timeout of a poll; an application route with a like name keeps the

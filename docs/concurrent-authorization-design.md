@@ -57,7 +57,7 @@ check ceiling from about 400 to 6,600 transactions per second.
 
 | Layer | What serializes | Held during |
 | --- | --- | --- |
-| Coordinator ([`BrowserCoordinatorGate`](../modules/spoonbill/src/main/scala/korolev/auth/BrowserCoordinatorGate.scala)) | One operation at a time per process | The whole provider call, including its database transaction |
+| Coordinator ([`BrowserCoordinatorGate`](../modules/spoonbill/src/main/scala/spoonbill/auth/BrowserCoordinatorGate.scala)) | One operation at a time per process | The whole provider call, including its database transaction |
 | JDBC transaction ([`JdbcBrowserPersistence.transaction`](../modules/security-jdbc/src/main/scala/spoonbill/security/jdbc/JdbcBrowserPersistence.scala)) | `pg_advisory_xact_lock` on the realm key, then the retention row `FOR UPDATE` | Every provider transaction until commit |
 | Rows | Host rows (inside `host.resolve`), then slot `FOR UPDATE`, then view `FOR UPDATE` | Until commit |
 

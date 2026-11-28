@@ -266,7 +266,7 @@ implementation cost.
 
 A bounded read-only source review identified additional ordinary-path work:
 an extra binding digest and pending-slot check in
-[`InMemoryBrowserPersistence.authorizeView`](../modules/spoonbill/src/main/scala/korolev/auth/InMemoryBrowserPersistence.scala),
+[`InMemoryBrowserPersistence.authorizeView`](../modules/spoonbill/src/main/scala/spoonbill/auth/InMemoryBrowserPersistence.scala),
 the larger authenticated security-controls DOM in
 [`Application`](../examples/browser-auth/src/main/scala/example/browserauth/Application.scala),
 and filtering the empty result map/copying host state during

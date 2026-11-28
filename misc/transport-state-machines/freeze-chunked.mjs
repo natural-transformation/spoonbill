@@ -1,3 +1,5 @@
+// Historical freeze script written against commit 1f06cd3a; the korolev/
+// paths below predate the Phase 0 move to spoonbill/.
 import assert from 'node:assert/strict';
 import {readFileSync, writeFileSync, mkdirSync, cpSync, statSync} from 'node:fs';
 import {join} from 'node:path';

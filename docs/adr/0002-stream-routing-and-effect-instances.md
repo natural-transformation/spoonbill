@@ -146,25 +146,25 @@ behavior.
 
 ## Implementation and verification
 
-- [Routing decisions](../../modules/effect/src/main/scala/korolev/effect/StreamRoutingMachine.scala),
-  [shared core and typed interpreters](../../modules/effect/src/main/scala/korolev/effect/StreamRoutingRuntime.scala),
-  [batch ownership](../../modules/effect/src/main/scala/korolev/effect/StreamBatchMachine.scala)
-  and [batch runtime](../../modules/effect/src/main/scala/korolev/effect/StreamBufferRuntime.scala).
-- [Public contract cases](../../modules/effect/src/test/scala/korolev/effect/StreamOperatorContractSpec.scala),
-  [differential histories](../../modules/effect/src/test/scala/korolev/effect/StreamRoutingDifferentialSpec.scala),
-  [dispatch races](../../modules/effect/src/test/scala/korolev/effect/StreamRoutingDispatchSpec.scala)
-  and [cleanup/batch ownership](../../modules/effect/src/test/scala/korolev/effect/StreamOperatorOwnershipSpec.scala).
+- [Routing decisions](../../modules/effect/src/main/scala/spoonbill/effect/StreamRoutingMachine.scala),
+  [shared core and typed interpreters](../../modules/effect/src/main/scala/spoonbill/effect/StreamRoutingRuntime.scala),
+  [batch ownership](../../modules/effect/src/main/scala/spoonbill/effect/StreamBatchMachine.scala)
+  and [batch runtime](../../modules/effect/src/main/scala/spoonbill/effect/StreamBufferRuntime.scala).
+- [Public contract cases](../../modules/effect/src/test/scala/spoonbill/effect/StreamOperatorContractSpec.scala),
+  [differential histories](../../modules/effect/src/test/scala/spoonbill/effect/StreamRoutingDifferentialSpec.scala),
+  [dispatch races](../../modules/effect/src/test/scala/spoonbill/effect/StreamRoutingDispatchSpec.scala)
+  and [cleanup/batch ownership](../../modules/effect/src/test/scala/spoonbill/effect/StreamOperatorOwnershipSpec.scala).
 - [IO cancellation/context](../../interop/ce3/src/test/scala/spoonbill/action/StreamOperatorCancellationIOSpec.scala)
-  and [ZIO cancellation/context](../../interop/zio2/src/test/scala/korolev/zio/StreamOperatorCancellationZioSpec.scala)
+  and [ZIO cancellation/context](../../interop/zio2/src/test/scala/spoonbill/zio/StreamOperatorCancellationZioSpec.scala)
   cover subscriber detachment, persistent reader context, nonjoining cleanup and
   intrinsic source cancellation. [Handoff probes](../../misc/effect-handoff-probes/README.md)
   retain the backend limitations on outer result delivery.
-- [Instance API tests](../../modules/effect/src/test/scala/korolev/effect/FutureInstanceSpec.scala)
-  and [selection tests](../../modules/effect/src/test/scala/korolev/effect/StreamRoutingSelectionSpec.scala)
+- [Instance API tests](../../modules/effect/src/test/scala/spoonbill/effect/FutureInstanceSpec.scala)
+  and [selection tests](../../modules/effect/src/test/scala/spoonbill/effect/StreamRoutingSelectionSpec.scala)
   pin hook failures, default startup, normalization and custom-operation dispatch.
   [Akka](../../interop/akka/src/test/scala/spoonbill/akka/util/StreamPublisherFanoutCapacitySpec.scala),
   [Pekko](../../interop/pekko/src/test/scala/spoonbill/pekko/util/StreamPublisherFanoutCapacitySpec.scala)
-  and [legacy Frontend](../../modules/spoonbill/src/test/scala/korolev/internal/FrontendRoutingOverflowSpec.scala)
+  and [legacy Frontend](../../modules/spoonbill/src/test/scala/spoonbill/internal/FrontendRoutingOverflowSpec.scala)
   exercise the caller boundaries.
 - The stream and default-instance fixtures measure different paths. Use the
   stream fixture to check routing changes and the default-instance fixture to

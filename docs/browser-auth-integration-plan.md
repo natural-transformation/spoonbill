@@ -517,7 +517,7 @@ The following are intended implementation targets, not files already added by th
 
 | Workstream | Targets |
 | --- | --- |
-| Core extraction and decisions | New `modules/core`; relevant model definitions currently under `modules/spoonbill/src/main/scala/korolev/security`; corresponding pure tests. |
+| Core extraction and decisions | New `modules/core`; relevant model definitions currently under `modules/spoonbill/src/main/scala/spoonbill/security`; corresponding pure tests. |
 | Coordinator/runtime | New browser-auth runtime area under `modules/spoonbill`; existing `action`, `server`, `security/transaction`, and session lifecycle integration points. |
 | Presentation | Existing `state/StateStorage.scala`, `state/StateManager.scala`, and session acquisition/publication paths, with focused tests. |
 | JDBC/provider conformance | `modules/security-jdbc`, provider-neutral conformance fixtures, and native-effect transaction tests. |

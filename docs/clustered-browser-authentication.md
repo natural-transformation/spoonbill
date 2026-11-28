@@ -206,10 +206,10 @@ Applications still implement `authorize`, `connected`, and `close`; in the
 reconstructed case, `close` must release unfinished presentation until
 acknowledgement succeeds. Pass a thunk such as `() => recordAdoption()` instead
 of an already-started `Future`. See the
-[public guard contract](../modules/spoonbill/src/main/scala/korolev/server/SessionAccessControl.scala),
-[coordinator implementation](../modules/spoonbill/src/main/scala/korolev/auth/BrowserAuthentication.scala),
-and [runtime adoption sequence](../modules/spoonbill/src/main/scala/korolev/server/internal/services/SessionsService.scala).
-The [coordinator tests](../modules/spoonbill/src/test/scala/korolev/auth/BrowserAuthenticationSpec.scala)
+[public guard contract](../modules/spoonbill/src/main/scala/spoonbill/server/SessionAccessControl.scala),
+[coordinator implementation](../modules/spoonbill/src/main/scala/spoonbill/auth/BrowserAuthentication.scala),
+and [runtime adoption sequence](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/SessionsService.scala).
+The [coordinator tests](../modules/spoonbill/src/test/scala/spoonbill/auth/BrowserAuthenticationSpec.scala)
 cover retained and reconstructed state, including unfinished initialization.
 
 ## Ownership and output

@@ -62,11 +62,11 @@ and authority/fencing obligations, especially across stores.
 
 | Area | Shipped behavior and implication |
 | --- | --- |
-| [ViewSnapshotStore](../../modules/spoonbill/src/main/scala/korolev/snapshot/ViewSnapshots.scala) | Bound load/save/reset API; writes compare revision and owner epoch atomically at the storage boundary. |
-| [ViewSnapshotSession.projected](../../modules/spoonbill/src/main/scala/korolev/snapshot/ViewSnapshotSession.scala) | Restores an explicit projection over fresh state. Its session has initialize/commit, not takeover/retire hooks. |
-| [BrowserAuthentication](../../modules/spoonbill/src/main/scala/korolev/auth/BrowserAuthentication.scala) | Calls a pure `BrowserView[P] => Option[ViewSnapshotSession[F, S]]` constructor after claiming a view. The constructor is not a distributed attachment transaction. |
+| [ViewSnapshotStore](../../modules/spoonbill/src/main/scala/spoonbill/snapshot/ViewSnapshots.scala) | Bound load/save/reset API; writes compare revision and owner epoch atomically at the storage boundary. |
+| [ViewSnapshotSession.projected](../../modules/spoonbill/src/main/scala/spoonbill/snapshot/ViewSnapshotSession.scala) | Restores an explicit projection over fresh state. Its session has initialize/commit, not takeover/retire hooks. |
+| [BrowserAuthentication](../../modules/spoonbill/src/main/scala/spoonbill/auth/BrowserAuthentication.scala) | Calls a pure `BrowserView[P] => Option[ViewSnapshotSession[F, S]]` constructor after claiming a view. The constructor is not a distributed attachment transaction. |
 | [JdbcBrowserSnapshots](../../modules/security-jdbc/src/main/scala/spoonbill/security/jdbc/JdbcBrowserSnapshots.scala) | Runs snapshot operations inside `provider.transact(view)`, keeping authority and ownership checks in the provider's transaction. |
-| [BrowserPersistence](../../modules/spoonbill/src/main/scala/korolev/auth/BrowserPersistence.scala) | Existing full authority-provider SPI, including claim, authorize, release, output admission and ceremonies. |
+| [BrowserPersistence](../../modules/spoonbill/src/main/scala/spoonbill/auth/BrowserPersistence.scala) | Existing full authority-provider SPI, including claim, authorize, release, output admission and ceremonies. |
 | `StateStorage.fromRepository` | Cached serialized-node callbacks, without the full shared-owner/authority protocol. It is not a replacement for guarded recovery. |
 
 Choose these boundaries for R1/R2:
@@ -586,7 +586,7 @@ Use [BrowserPersistenceConformance](../../misc/browser-auth-conformance/BrowserP
 as a fixture pattern, not as an existing snapshot suite. Its ceremony/delivery
 cases do not establish recovery. [JdbcViewSnapshotsSpec](../../modules/security-jdbc/src/test/scala/spoonbill/security/jdbc/JdbcViewSnapshotsSpec.scala)
 supplies race/schema cases but currently uses JDBC-specific low-level fixtures.
-[ViewSnapshotSessionSpec](../../modules/spoonbill/src/test/scala/korolev/snapshot/ViewSnapshotSessionSpec.scala)
+[ViewSnapshotSessionSpec](../../modules/spoonbill/src/test/scala/spoonbill/snapshot/ViewSnapshotSessionSpec.scala)
 supplies projection laws. R0 added the fixture operations described in section 6
 to make these cases portable through `spoonbill-recovery-testkit`.
 

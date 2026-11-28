@@ -22,27 +22,27 @@ the PR's file list and use the reading order below to inspect the changes.
    `activate`, and `BrowserReplacementReservation.recover`.
    The [model spec](../modules/core/src/test/scala/spoonbill/auth/BrowserReplacementModelsSpec.scala)
    exercises exact captured facts, successor validity and terminal fences.
-3. Review [BrowserReplacement.scala](../modules/spoonbill/src/main/scala/korolev/auth/BrowserReplacement.scala),
-   [BrowserPersistence.scala](../modules/spoonbill/src/main/scala/korolev/auth/BrowserPersistence.scala),
-   and [BrowserReplacementPreparation.scala](../modules/spoonbill/src/main/scala/korolev/auth/BrowserReplacementPreparation.scala).
+3. Review [BrowserReplacement.scala](../modules/spoonbill/src/main/scala/spoonbill/auth/BrowserReplacement.scala),
+   [BrowserPersistence.scala](../modules/spoonbill/src/main/scala/spoonbill/auth/BrowserPersistence.scala),
+   and [BrowserReplacementPreparation.scala](../modules/spoonbill/src/main/scala/spoonbill/auth/BrowserReplacementPreparation.scala).
    Follow `BrowserReplacementSupport`, `ReplacementBrowserPersistence`,
    `BrowserCapabilityScope` and the settlement interpreter before provider SQL.
 4. Compare the providers:
-   [InMemoryBrowserPersistence.scala](../modules/spoonbill/src/main/scala/korolev/auth/InMemoryBrowserPersistence.scala)
+   [InMemoryBrowserPersistence.scala](../modules/spoonbill/src/main/scala/spoonbill/auth/InMemoryBrowserPersistence.scala)
    and [JdbcBrowserPersistence.scala](../modules/security-jdbc/src/main/scala/spoonbill/security/jdbc/JdbcBrowserPersistence.scala).
    Trace `prepareReplacement`, `admitReplacementCompletion`,
    `recoverReplacement`, `deliverReplacement` and `withSuccessorCompletion`.
    Then inspect activation in
    [JdbcBrowserSessions.scala](../modules/security-jdbc/src/main/scala/spoonbill/security/jdbc/JdbcBrowserSessions.scala).
 5. Follow the runtime boundary through
-   [BrowserAuthentication.scala](../modules/spoonbill/src/main/scala/korolev/auth/BrowserAuthentication.scala),
-   [Action.scala](../modules/spoonbill/src/main/scala/korolev/action/Action.scala),
-   [ActionForms.scala](../modules/spoonbill/src/main/scala/korolev/ActionForms.scala),
-   and [Frontend.scala](../modules/spoonbill/src/main/scala/korolev/internal/Frontend.scala).
+   [BrowserAuthentication.scala](../modules/spoonbill/src/main/scala/spoonbill/auth/BrowserAuthentication.scala),
+   [Action.scala](../modules/spoonbill/src/main/scala/spoonbill/action/Action.scala),
+   [ActionForms.scala](../modules/spoonbill/src/main/scala/spoonbill/ActionForms.scala),
+   and [Frontend.scala](../modules/spoonbill/src/main/scala/spoonbill/internal/Frontend.scala).
    Distinguish `CommitReplacement`'s fixed-frame admission from ordinary output
    and `RecoverReplacement`'s uncertain-outcome handling.
 6. Trace HTTP recovery and held-cookie activation in
-   [AuthenticationCompletionService.scala](../modules/spoonbill/src/main/scala/korolev/server/internal/services/AuthenticationCompletionService.scala),
+   [AuthenticationCompletionService.scala](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/AuthenticationCompletionService.scala),
    then asynchronous close/navigation handling in
    [connection.js](../modules/spoonbill/src/main/es6/connection.js) and
    [bridge.js](../modules/spoonbill/src/main/es6/bridge.js).
@@ -154,11 +154,11 @@ changes require a new migration version.
   transaction program must not repeat committed work or disclose twice.
 
 Useful focused specs are
-[capability provenance](../modules/spoonbill/src/test/scala/korolev/auth/BrowserReplacementCapabilitiesSpec.scala),
-[settlement/replay](../modules/spoonbill/src/test/scala/korolev/auth/BrowserReplacementPreparationSpec.scala),
+[capability provenance](../modules/spoonbill/src/test/scala/spoonbill/auth/BrowserReplacementCapabilitiesSpec.scala),
+[settlement/replay](../modules/spoonbill/src/test/scala/spoonbill/auth/BrowserReplacementPreparationSpec.scala),
 [external provider compilation](../modules/spoonbill/src/test/scala/replacementconsumer/ReplacementProviderBoundarySpec.scala),
-[dispatch](../modules/spoonbill/src/test/scala/korolev/action/ReplacementDispatchSpec.scala),
-[fixed output](../modules/spoonbill/src/test/scala/korolev/internal/ReplacementOutputSpec.scala),
+[dispatch](../modules/spoonbill/src/test/scala/spoonbill/action/ReplacementDispatchSpec.scala),
+[fixed output](../modules/spoonbill/src/test/scala/spoonbill/internal/ReplacementOutputSpec.scala),
 [shared provider laws](../misc/browser-auth-conformance/BrowserReplacementConformance.scala),
 [deferred retirement in native IO](../examples/browser-auth/src/test/scala/spoonbill/internal/ReplacementRetirementIOSpec.scala),
 [native IO coordinator coverage](../interop/ce3/src/test/scala/spoonbill/auth/BrowserCoordinatorGateIOSpec.scala),
@@ -279,7 +279,7 @@ added to the repository. Exact regression command:
 ```sh
 nix develop --no-write-lock-file --command bash scripts/with-test-postgres.sh \
   sbt --batch --supershell=false -Dsbt.server.autostart=false \
-  'spoonbill/scalafmtOnly src/main/scala/korolev/auth/BrowserAuthentication.scala src/main/scala/korolev/auth/BrowserPersistence.scala' \
+  'spoonbill/scalafmtOnly src/main/scala/spoonbill/auth/BrowserAuthentication.scala src/main/scala/spoonbill/auth/BrowserPersistence.scala' \
   compile 'Test / compile' \
   'spoonbill/testOnly spoonbill.auth.BrowserAuthenticationSpec spoonbill.action.ReplacementDispatchSpec' \
   'browserAuthExample/test'

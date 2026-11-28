@@ -6,7 +6,7 @@ import {completedWork, dimensions, identity, requiredMetrics, requiredOperationC
 // A correctness test is a reusable scenario, never an executable performance pass.
 const browser = 'misc/browser-auth-baseline/browser.test.cjs';
 const restart = 'misc/browser-auth-baseline/browser-restart.test.cjs';
-const memory = 'modules/spoonbill/src/test/scala/korolev/security/browserauthbaseline/MemoryBrowserAuthSpec.scala';
+const memory = 'modules/spoonbill/src/test/scala/spoonbill/security/browserauthbaseline/MemoryBrowserAuthSpec.scala';
 const jdbc = 'modules/security-jdbc/src/test/scala/spoonbill/security/jdbc/JdbcReferenceHostSpec.scala';
 const transport = 'misc/websocket-performance/StandaloneTransportBenchmark.scala';
 const core = 'misc/websocket-performance/CoreGuardedSessionBenchmark.scala';
@@ -17,11 +17,11 @@ const profiles = {
   protected: {assets: [browser, memory, jdbc], runner: 'reference-host', gap: 'Add exact node population, policy rounds, lock-holder barrier and transactional result checks per operation.'},
   reconnect: {assets: [browser, memory, jdbc], runner: 'reference-browser', gap: 'Drive every named reconnect scenario with controlled ownership and clocks; retain original view identity.'},
   failure: {assets: [browser, restart, memory, jdbc], runner: 'reference-fault', gap: 'Add explicit fault scheduling and per-operation settlement fences; no arbitrary retries count as useful work.'},
-  'node-read': {assets: ['modules/spoonbill/src/main/scala/korolev/state/StateManager.scala'], runner: 'node-manager', gap: 'Add direct object/serialized node-manager runners; single-node reads and whole snapshots require different useful-work checks.'},
+  'node-read': {assets: ['modules/spoonbill/src/main/scala/spoonbill/state/StateManager.scala'], runner: 'node-manager', gap: 'Add direct object/serialized node-manager runners; single-node reads and whole snapshots require different useful-work checks.'},
   lifetime: {assets: [browser, restart, memory, jdbc], runner: 'reference-lifetime', gap: 'Add full configured capacity sweeps, cancellation barriers, churn and retained-state accounting across release/restart.'},
   'historical-transport': {assets: [transport], runner: 'legacy-collector.mjs', gap: 'Latency adapter only: fixture does not observe teardown resources, resolution probes, retained/peak heap or operation-pass counters.'},
   'historical-core': {assets: [core], runner: 'legacy-collector.mjs', gap: 'Latency adapter only: serial mock-allow guard is the historical core workload, not host authentication. Full resource, resolution, memory and operation-pass instrumentation remain.'},
-  'pekko-transport': {assets: ['interop/pekko/src/main/scala/korolev/pekko/package.scala'], runner: 'pekko-echo', gap: 'Add real official-Pekko echo fixture; standalone transport results cannot be relabeled as Pekko.'},
+  'pekko-transport': {assets: ['interop/pekko/src/main/scala/spoonbill/pekko/package.scala'], runner: 'pekko-echo', gap: 'Add real official-Pekko echo fixture; standalone transport results cannot be relabeled as Pekko.'},
   'reference-browser': {assets: [browser], runner: 'reference-browser', gap: 'Add repeated full real-cookie flow with server and browser measurements synchronized at actual rendered completion.'},
 };
 const allowedScenarios = {

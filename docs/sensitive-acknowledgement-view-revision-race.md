@@ -31,15 +31,15 @@ Strict rejection after a newer publication is intentional and is covered by exis
 
 Relevant sources at the affected 6.0.0 commit, relative to the repository:
 
-- `modules/spoonbill/src/main/scala/korolev/ActionForms.scala`
-- `modules/spoonbill/src/main/scala/korolev/internal/ComponentInstance.scala`
-- `modules/spoonbill/src/main/scala/korolev/internal/ApplicationInstance.scala`
-- `modules/spoonbill/src/main/scala/korolev/internal/Frontend.scala`
-- `modules/spoonbill/src/test/scala/korolev/internal/PublishedViewAdmissionSpec.scala`
+- `modules/spoonbill/src/main/scala/spoonbill/ActionForms.scala`
+- `modules/spoonbill/src/main/scala/spoonbill/internal/ComponentInstance.scala`
+- `modules/spoonbill/src/main/scala/spoonbill/internal/ApplicationInstance.scala`
+- `modules/spoonbill/src/main/scala/spoonbill/internal/Frontend.scala`
+- `modules/spoonbill/src/test/scala/spoonbill/internal/PublishedViewAdmissionSpec.scala`
 
 ## Isolated reproduction recorded against 6.0.0
 
-Historical diagnostic name: `modules/spoonbill/src/test/scala/korolev/server/internal/services/NoOpSensitiveAcknowledgementSpec.scala`.
+Historical diagnostic name: `modules/spoonbill/src/test/scala/spoonbill/server/internal/services/NoOpSensitiveAcknowledgementSpec.scala`.
 
 This section describes the original diagnostic source and its recorded results, not the current 7.0.0 test implementation. That diagnostic was supplied separately to the 6.0.0 build; checking out the release tag alone does not supply it. The current specification has six passing scenarios covering no update, identity modification, state modification, revoked authority, replaced ownership, and queued-state timing. Use the [implementation validation report](sensitive-acknowledgement-implementation-validation.md) for current commands and results.
 

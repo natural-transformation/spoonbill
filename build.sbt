@@ -266,7 +266,7 @@ lazy val spoonbill = project
     ),
     Compile / resourceGenerators += Def.task {
       val source = baseDirectory.value / "src" / "main" / "es6"
-      val frontend = baseDirectory.value / "src" / "main" / "scala" / "korolev" / "internal" / "Frontend.scala"
+      val frontend = baseDirectory.value / "src" / "main" / "scala" / "spoonbill" / "internal" / "Frontend.scala"
       val target = (Compile / resourceManaged).value / "static"
       val log    = streams.value.log
       val root   = (LocalRootProject / baseDirectory).value
@@ -279,7 +279,7 @@ lazy val spoonbill = project
       }(inputs).toSeq.sortBy(_.getName)
     }.taskValue,
     generateBrowserProtocol := JsUtils.writeClientProtocol(
-      baseDirectory.value / "src" / "main" / "scala" / "korolev" / "internal" / "Frontend.scala",
+      baseDirectory.value / "src" / "main" / "scala" / "spoonbill" / "internal" / "Frontend.scala",
       baseDirectory.value / "src" / "main" / "es6" / "protocol.js"
     )
   )

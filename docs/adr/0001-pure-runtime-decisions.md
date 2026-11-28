@@ -27,7 +27,7 @@ settled state and its result. A `StateCell.modify` function can run more than
 once in a compare-and-set loop. Claim the work there and perform irreversible
 effects once, after the winning update. A monitor is appropriate when state
 publication must be ordered with a change to an interpreter-owned data structure.
-[StateCell](../../modules/effect/src/main/scala/korolev/effect/StateCell.scala)
+[StateCell](../../modules/effect/src/main/scala/spoonbill/effect/StateCell.scala)
 
 ### Extension delivery
 
@@ -44,8 +44,8 @@ state or the admitted state as fallback. A late setup result arriving after
 teardown is destroyed by the receiver. These boundaries allow delivery to run
 outside the admission monitor. Whole-runtime CAS and a single monitor for both
 admission and delivery added contention on the ordinary notification path.
-[Extension runtime](../../modules/spoonbill/src/main/scala/korolev/internal/ExtensionRuntime.scala) ·
-[Delivery contract tests](../../modules/spoonbill/src/test/scala/korolev/internal/ExtensionRuntimeDeliverySpec.scala)
+[Extension runtime](../../modules/spoonbill/src/main/scala/spoonbill/internal/ExtensionRuntime.scala) ·
+[Delivery contract tests](../../modules/spoonbill/src/test/scala/spoonbill/internal/ExtensionRuntimeDeliverySpec.scala)
 
 ### When to share a model
 
@@ -54,9 +54,9 @@ late callback before extracting a shared primitive. Three examples guide reuse.
 
 | Protocol | Invariant | Boundary the caller owns |
 | --- | --- | --- |
-| [Completion latch](../../modules/effect/src/main/scala/korolev/effect/CompletionLatchMachine.scala) | The first completion publishes one outcome. Later observers replay it. | Waiter order and notification. A pool can expose a disposal *claim* before cleanup finishes, which requires a different contract. |
-| [Drain gate](../../modules/effect/src/main/scala/korolev/effect/DrainGateMachine.scala) | Closing refuses new admissions. Drained means all previously admitted work has finished. | One-use release, wakeups, keyed admission and any separate JDBC lanes. |
-| [Late handle](../../modules/effect/src/main/scala/korolev/effect/LateHandleMachine.scala) | A handle installed after finish is claimed for cancellation. | Store or detach the specific handle alongside state, then run its cancellation. |
+| [Completion latch](../../modules/effect/src/main/scala/spoonbill/effect/CompletionLatchMachine.scala) | The first completion publishes one outcome. Later observers replay it. | Waiter order and notification. A pool can expose a disposal *claim* before cleanup finishes, which requires a different contract. |
+| [Drain gate](../../modules/effect/src/main/scala/spoonbill/effect/DrainGateMachine.scala) | Closing refuses new admissions. Drained means all previously admitted work has finished. | One-use release, wakeups, keyed admission and any separate JDBC lanes. |
+| [Late handle](../../modules/effect/src/main/scala/spoonbill/effect/LateHandleMachine.scala) | A handle installed after finish is claimed for cancellation. | Store or detach the specific handle alongside state, then run its cancellation. |
 
 Keep an existing explicit protocol when its state already has a clear owner
 and tests detect illegal moves. A local parser cursor, callback table or

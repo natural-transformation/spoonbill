@@ -49,9 +49,9 @@ def maintenance: SnapshotReferenceMaintenance[F]
 
 | Public source | Contract |
 | --- | --- |
-| [PayloadRecovery.scala](../modules/spoonbill/src/main/scala/korolev/recovery/PayloadRecovery.scala) | `PayloadRecovery.projectedWithPayloads` composes the provider and payload adapter. `PayloadSnapshotBinding` exposes `snapshots`, `maintenance()`, `close()`, `statistics` and `backlog()`. |
-| [PayloadStore.scala](../modules/spoonbill/src/main/scala/korolev/recovery/PayloadStore.scala) | Immutable bytes/references, `SnapshotPayloadStore`, write/read/delete outcomes and the adapter's declared cleanup basis. |
-| [SnapshotReferences.scala](../modules/spoonbill/src/main/scala/korolev/recovery/SnapshotReferences.scala) | Optional `SnapshotReferenceSupport`, schema policy, bound publication/read operations and maintenance claims/backlog. |
+| [PayloadRecovery.scala](../modules/spoonbill/src/main/scala/spoonbill/recovery/PayloadRecovery.scala) | `PayloadRecovery.projectedWithPayloads` composes the provider and payload adapter. `PayloadSnapshotBinding` exposes `snapshots`, `maintenance()`, `close()`, `statistics` and `backlog()`. |
+| [PayloadStore.scala](../modules/spoonbill/src/main/scala/spoonbill/recovery/PayloadStore.scala) | Immutable bytes/references, `SnapshotPayloadStore`, write/read/delete outcomes and the adapter's declared cleanup basis. |
+| [SnapshotReferences.scala](../modules/spoonbill/src/main/scala/spoonbill/recovery/SnapshotReferences.scala) | Optional `SnapshotReferenceSupport`, schema policy, bound publication/read operations and maintenance claims/backlog. |
 | [Public recovery testkit](../modules/recovery-testkit/src/main/scala/spoonbill/recovery/testkit) | Payload and coordinated recovery laws for adapter/provider projects, published as `spoonbill-recovery-testkit`. |
 
 Pass `binding.snapshots` to `BrowserAuthentication`, schedule both browser and

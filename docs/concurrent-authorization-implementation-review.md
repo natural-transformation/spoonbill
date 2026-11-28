@@ -14,7 +14,7 @@ The rerun passed **160 repository tests plus the original temporary clock regres
 
 ### Resolved: [P2] Cancellation could skip deferred detach
 
-Location: [`BrowserAuthentication.scala`](../modules/spoonbill/src/main/scala/korolev/auth/BrowserAuthentication.scala), lines 198–206.
+Location: [`BrowserAuthentication.scala`](../modules/spoonbill/src/main/scala/spoonbill/auth/BrowserAuthentication.scala), lines 198–206.
 
 **Original problem:** The continuation that scheduled cleanup ran outside `gate.read`'s cancellation mask. Pending cancellation could skip detach after a denied check, leaving provider ownership allocated and the old presentation lease readable. The original reproduction observed `(ownedViews, oldPresentationReadFailed) == (1, false)` instead of `(0, true)`.
 
