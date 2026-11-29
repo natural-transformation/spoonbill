@@ -12,11 +12,10 @@ PostgreSQL correctness, and the independently resolved published-artifact fixtur
 
 ## Consumer integration inventory
 
-The [source comparison](../misc/browser-auth-v4/reports/source-comparison.json)
-compares the complete final v3 reference inventory with every Scala production
-source under `examples/browser-auth/src/main/scala`. This includes `Main` and
-`LazyMain`, shared `Application`/`Model`/`DomainPolicy`, and both `MemoryAccounts` and `JdbcAccounts`.
-No example helper or provider-integration file is excluded.
+> [!NOTE]
+> The v3 reference baseline (`misc/browser-auth-baseline`) and the v4 comparison script/reports (`misc/browser-auth-v4`) were removed for Spoonbill 12.0. Historical inventory figures from the v4 comparison are retained below without live links to deleted files.
+
+The historical source comparison compared the final v3 reference inventory with every Scala production source under `examples/browser-auth/src/main/scala`. This includes `Main` and `LazyMain`, shared `Application`/`Model`/`DomainPolicy`, and both `MemoryAccounts` and `JdbcAccounts`. No example helper or provider-integration file was excluded.
 
 | Inventory | v3 reference | v4 public example | Change |
 | --- | ---: | ---: | ---: |
@@ -24,21 +23,13 @@ No example helper or provider-integration file is excluded.
 | Bytes | 184,282 | 56,803 | −127,479 |
 | Nonblank physical lines, including comments | 4,018 | 1,206 | −2,812 |
 
-The v3 side includes all common, memory, JDBC, and application sources from
-[the fixed source report](../misc/browser-auth-baseline/reports/v3-source-inventory-final.json).
+The v3 side included all common, memory, JDBC, and application sources from the fixed historical v3 source report.
 The v4 side delegates browser/view/ceremony/presentation infrastructure to the
 library while retaining complete host proof/session/audit policy in the example.
 Library implementation, tests, fixtures, and documentation are separate from
-consumer production integration counts. The preserved v3 comparison application
-does not participate in the v4 request path. Counts alone do not establish
+consumer production integration counts. Counts alone do not establish
 behavioral equivalence; the coordinator/provider and real-browser suites are
 separate requirements.
-
-Regenerate after changing example sources:
-
-```sh
-nix develop --no-write-lock-file --command node misc/browser-auth-v4/inventory.mjs
-```
 
 ## Browser responsibilities and generated source
 
@@ -60,8 +51,8 @@ stale checked-in `protocol.js`, and the wire-contract tests preserve the existin
 authentication/ownership/disclosure codes. DOM widths remain allocated only on
 the existing active-sensitive patch path.
 
-The [current client comparison](../misc/browser-auth-v4/reports/client-comparison.json)
-records the generated sources and the compiled native-submit resource output:
+The historical client comparison
+recorded the generated sources and the compiled native-submit resource output:
 
 | Client surface | v3 | Current v4 |
 | --- | ---: | ---: |
@@ -79,17 +70,7 @@ increase on 2026-10-11, superseding the earlier protocol-only one-byte exception
 The fix enables the required native logout POST
 without application JavaScript or an extra HTTP round trip. Symbolic names also
 increase handwritten source bytes while removing independently maintained
-definitions; generated output is counted in full. Recompute the report after
-the final resource build:
-
-```sh
-nix develop --no-write-lock-file --command node misc/browser-auth-v4/inventory.mjs \
-  modules/spoonbill/target/scala-3.3.8/resource_managed/main/static/spoonbill-client.min.js
-```
-
-This also writes `misc/browser-auth-v4/reports/client-comparison.json`, including
-the full emitted output, fixed gzip/Brotli settings, source hashes and application
-script scan results. A source scan is corroborated by review of the complete
+definitions; generated output is counted in full. A source scan was corroborated by review of the complete
 example, not treated as proof of arbitrary embedded-code absence.
 
 ## Correctness checks
@@ -109,7 +90,7 @@ example, not treated as proof of arbitrary embedded-code absence.
 | Root aggregate compilation and tests | A fresh Nix JVM passed `compile`, `Test / compile` and `test`: 884 test executions (847 ScalaTest and 37 ZIO), with no failures or skips, against owned disposable PostgreSQL. Linux CI passed the same command. |
 | Bounded queue liveness | All 28 effect-module tests passed. A deterministic regression verifies that direct delivery wakes another waiting producer while buffer space remains available. |
 | Explicit optional example/benchmark compilation | `pekkoHttpExample/compile` and `performance-benchmark/Test/compile` passed. No benchmark was executed. |
-| Legacy Selenium integration-test compilation | `integration-tests/Test/compile` fails on 18 existing Selenium 4 API errors, including `DesiredCapabilities.chrome`. Both its sources and Selenium 4.12.1 dependency are unchanged from the branch base; this project is outside the root aggregate. No unrelated migration was attempted. |
+| Legacy Selenium integration-test compilation | `integration-tests/Test/compile` previously failed on 18 Selenium 4 API errors (`DesiredCapabilities.chrome`) outside the root aggregate; the broken legacy project was removed for Spoonbill 12.0. |
 | Repository formatting checks | New core/example sources and newly authored runtime/provider/test files were formatted through the declared formatter. Repository-wide `scalafmtCheckAll` / `scalafmtSbtCheck` still report widespread existing differences; unrelated sources and the existing build-file layout were preserved. A repository-wide formatting migration is separate work. |
 | Public Future-memory, IO-memory and JDBC browser smoke | All 12 flows passed sequentially on native macOS and in Linux CI: two login variants × two browser engines × three example profiles. |
 | Published native Scala 3 Pekko graph | Passed: generated POM has seven direct dependencies, all `_3`; an independent consumer resolved nine Scala dependencies, all `_3`, compiled with Scala 3.3.8, exercised typed/classic/persistence integration and completed a live HTTP run with exit code 0. Pekko 1.7.0 / HTTP 1.4.0 is the validated pair. |
@@ -126,9 +107,8 @@ The native smoke uses real Chromium/WebKit and the official server adapter for
 Future-memory, IO-memory and JDBC: password and factor login, same-view activation, protected actions,
 HTTP reload, logout, stale-cookie rejection, and foreign-origin completion.
 
-Existing optional performance-tooling CI
-steps require manual `workflow_dispatch` with `performance_tooling` enabled
-(default false); automatic pull-request correctness CI does not invoke them.
+Historically, optional performance-tooling CI steps required manual `workflow_dispatch` with `performance_tooling`
+enabled (removed with the v3 baseline for Spoonbill 12.0); automatic pull-request correctness CI did not invoke them.
 
 Earlier failures are not counted as passes: native logout initially exposed the
 need for the explicit form opt-in; the numeric-client assertion and JDBC fixture

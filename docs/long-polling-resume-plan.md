@@ -531,7 +531,7 @@ wider one in the tests.
     the progress of the delivery, and no longer the incoming messages. The
     time comes through a constructor parameter with `System.nanoTime` as its
     default.
-  - `KorolevServiceImpl`: the publish route passes its request on.
+  - `SpoonbillServiceImpl`: the publish route passes its request on.
   - `PageService`: the page configuration names the wait limit.
   - Removed: `OrphanTopicMachine`, its spec and its timer.
 
@@ -663,7 +663,7 @@ through.
 - **Changed, main:** `MessagingService.scala`, `SessionsService.scala`,
   `SessionStart.scala`, `SessionRegistryMachine.scala`,
   `LegacySessionMachine.scala`, `PageService.scala`, in
-  `server/internal/services`; `server/internal/KorolevServiceImpl.scala`;
+  `server/internal/services`; `server/internal/SpoonbillServiceImpl.scala`;
   `server/package.scala` (it builds the messaging service);
   `state/StateStorage.scala`; `internal/Frontend.scala`,
   `internal/ApplicationInstance.scala`; `es6/connection-machine.js`,

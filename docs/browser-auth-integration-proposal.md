@@ -16,11 +16,11 @@ The following are properties of the current library, not reports about a particu
 
 | Current surface | Integration cost or limitation | Proposed change |
 | --- | --- | --- |
-| [`SessionAccessControl`](../modules/spoonbill/src/main/scala/korolev/server/SessionAccessControl.scala), [`SessionAuthority` and `Actions`](../modules/spoonbill/src/main/scala/korolev/action/Action.scala), and [`AuthenticationCompletionConfig`](../modules/spoonbill/src/main/scala/korolev/server/AuthenticationCompletionConfig.scala) are separate contracts. | Applications must connect the same browser, host session, and view authority across several entry points. | One coordinator installs a consistent set of existing contracts. |
+| [`SessionAccessControl`](../modules/spoonbill/src/main/scala/spoonbill/server/SessionAccessControl.scala), [`SessionAuthority` and `Actions`](../modules/spoonbill/src/main/scala/spoonbill/action/Action.scala), and [`AuthenticationCompletionConfig`](../modules/spoonbill/src/main/scala/spoonbill/server/AuthenticationCompletionConfig.scala) are separate contracts. | Applications must connect the same browser, host session, and view authority across several entry points. | One coordinator installs a consistent set of existing contracts. |
 | [`JdbcBrowserSessions`](../modules/security-jdbc/src/main/scala/spoonbill/security/jdbc/JdbcBrowserSessions.scala) exposes separate view validation and browser-session validation. Its [`HostSessionHooks`](../modules/security-jdbc/src/main/scala/spoonbill/security/jdbc/JdbcBrowserSession.scala) returns a Boolean for current host authority. | Resolving a typed host principal can require additional host work and repeated validation. | A coherent authorization operation returns a freshly checked principal and view fence. |
 | Browser preparation already joins a host transaction, but its low-level inputs include raw UUIDs, a generation, and credential digests. | Applications must assemble ceremony tracking, completion delivery, and host-protocol translation themselves. | Server-owned ceremony and preparation capabilities carry the invariants across those boundaries. |
-| [`StateStorage.ephemeral`](../modules/spoonbill/src/main/scala/korolev/state/StateStorage.scala) retains disconnected presentations, without an owner/epoch-aware invalidation contract. | Applications needing permanent invalidation on authority loss must provide additional storage logic. | A bounded presentation store distinguishes disconnect, takeover, and invalidation. |
-| [`StateManager.cached.read`](../modules/spoonbill/src/main/scala/korolev/state/StateManager.scala) obtains a snapshot of the entire node map. | An individual read scales with the map rather than the requested node. | Direct node lookup; full copying only for explicit snapshots. |
+| [`StateStorage.ephemeral`](../modules/spoonbill/src/main/scala/spoonbill/state/StateStorage.scala) retains disconnected presentations, without an owner/epoch-aware invalidation contract. | Applications needing permanent invalidation on authority loss must provide additional storage logic. | A bounded presentation store distinguishes disconnect, takeover, and invalidation. |
+| [`StateManager.cached.read`](../modules/spoonbill/src/main/scala/spoonbill/state/StateManager.scala) obtains a snapshot of the entire node map. | An individual read scales with the map rather than the requested node. | Direct node lookup; full copying only for explicit snapshots. |
 | The [Pekko adapter dependencies](../build.sbt) use `for3Use2_13`, including in the published Scala 3 adapter. | Applications using native Scala 3 Pekko artifacts cannot simply combine both variants. | Publish and test a supported native Scala 3 dependency graph. |
 
 The existing [WebSocket lifecycle contract](websocket-lifecycle-release-note.md) already handles owned setup, terminal responses, cancellation, and release. Reuse it rather than moving those responsibilities into applications.
@@ -79,7 +79,7 @@ Before adopting these names, implement one complete compiling generic example, i
 
 ## 2. Server-owned ceremonies and transaction-safe preparation
 
-Reuse existing opaque IDs and version types from [`Identifiers`](../modules/spoonbill/src/main/scala/korolev/security/Identifiers.scala). Introduce only the missing distinctions:
+Reuse existing opaque IDs and version types from [`Identifiers`](../modules/core/src/main/scala/spoonbill/security/Identifiers.scala). Introduce only the missing distinctions:
 
 - An opaque `CeremonyId` identifies a lookup. A non-serializable `BrowserCeremony` capability contains server-resolved lineage, captured slot generation, purpose, expiry, and browser binding. Each use also requires a current connection/view authorization.
 - A preparation result is scoped to its provider transaction. A committed completion is a distinct type issued only after commit has been confirmed.
@@ -127,7 +127,7 @@ Domain effects still require host authorization inside their own authoritative t
 
 ## 4. Bounded presentation storage with ownership fencing
 
-Add an ephemeral presentation store integrated with the coordinator and existing [`ViewFence`](../modules/spoonbill/src/main/scala/korolev/security/ViewOwnership.scala). Device IDs and view lookup IDs alone confer no authority.
+Add an ephemeral presentation store integrated with the coordinator and existing [`ViewFence`](../modules/core/src/main/scala/spoonbill/security/ViewOwnership.scala). Device IDs and view lookup IDs alone confer no authority.
 
 The store must distinguish:
 
@@ -149,7 +149,7 @@ Ephemeral storage contains ordinary presentation only. Sensitive disclosures kee
 
 ## 5. Use the official transport without dependency workarounds
 
-The current [`spoonbill.pekko.pekkoHttpService`](../interop/pekko/src/main/scala/korolev/pekko/package.scala) already owns the transport behavior. Applications should only wrap/configure it for application concerns, rather than copy its publishers, subscribers, setup timeout, or release logic.
+The current [`spoonbill.pekko.pekkoHttpService`](../interop/pekko/src/main/scala/spoonbill/pekko/package.scala) already owns the transport behavior. Applications should only wrap/configure it for application concerns, rather than copy its publishers, subscribers, setup timeout, or release logic.
 
 Publish a supported native Scala 3 Pekko adapter graph. Compile and test against a declared minimum Pekko/HTTP pair, and test the supported upgrade matrix. Keep test dependencies on the same artifact variant. Verify the published POM and downstream dependency resolution, not just compilation within this repository.
 

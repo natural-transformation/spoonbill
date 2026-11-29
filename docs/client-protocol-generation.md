@@ -26,14 +26,12 @@ Concrete duplication removed: numeric dispatch labels and error handling in
 `bridge.js`, handwritten callback/property tables and DOM labels in
 `spoonbill.js`, and the independently maintained DOM-width array in `sensitive.js`.
 The generated module remains part of source and delivered-byte accounting.
-`client-inventory.mjs` reports handwritten and generated source separately and
-counts the complete emitted/compressed bundle. Source-language changes alone do
-not establish a latency or memory improvement.
+Source-language changes alone do not establish a latency or memory improvement.
 
 The focused wire-parity test and existing browser safety suites run with:
 
 ```sh
 nix develop --no-write-lock-file --command node --test \
   misc/browser-protocol-tests.mjs misc/redesign-client-tests.mjs \
-  misc/sensitive-client-tests.mjs misc/browser-auth-baseline/client-inventory.test.mjs
+  misc/sensitive-client-tests.mjs
 ```

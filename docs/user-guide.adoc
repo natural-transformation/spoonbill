@@ -6,6 +6,9 @@ Aleksey Fomkin <a@fomkin.org>
 :version: 11.1.0
 :scala-version: 3.3.8
 :code: https://github.com/natural-transformation/spoonbill/blob/v{version}/
+// The {code} links follow the release tag. From the 12.0 tag on, sources live in spoonbill/
+// directories, and KorolevApp.scala and KorolevServiceConfig.scala are SpoonbillApp.scala and
+// SpoonbillServiceConfig.scala: update these paths and the sentence about korolev directory names below.
 
 == What Spoonbill does
 
@@ -549,7 +552,7 @@ memory erasure. Keep plaintext out of logs and generic serialization.
 Version 7 lets a successful acknowledgement return `NoUpdate`, so it does not
 itself replace handlers or publish a new guarded revision. Returning
 `Modify(identity)` deliberately retains publication behavior.
-See {code}modules/spoonbill/src/main/scala/korolev/sensitive/SensitivePresentation.scala[disclosure outcomes]
+See {code}modules/core/src/main/scala/spoonbill/sensitive/SensitivePresentation.scala[disclosure outcomes]
 and {code}modules/spoonbill/src/main/scala/korolev/SensitiveRegion.scala[region hosts].
 
 == Build larger interfaces
@@ -800,7 +803,7 @@ An extension does not receive DOM events. Handle the event in the view and
 publish a message: `event("click")(_.publish(Message.Refresh))`. Resolve
 subscriptions from current trusted authority, not a device cookie. Extensions
 are not durable jobs: they end with their view. See
-link:../modules/spoonbill/src/main/scala/korolev/Extension.scala[the extension API],
+link:../modules/spoonbill/src/main/scala/spoonbill/Extension.scala[the extension API],
 link:extension-contract-design.md[the contract and its reasons],
 link:migration-v11.md[the migration notes]
 and link:../examples/extension/src/main/scala/ExtensionExample.scala[server push].

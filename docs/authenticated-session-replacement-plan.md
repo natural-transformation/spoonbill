@@ -484,14 +484,14 @@ introducing parallel abstractions; new files should have focused purposes.
 | Area | Main files / directories |
 | --- | --- |
 | Pure model and tests | `modules/core/src/main/scala/spoonbill/auth/BrowserReplacementModels.scala` and corresponding core spec |
-| Portable SPI and settlement | `modules/spoonbill/src/main/scala/korolev/auth/BrowserReplacement.scala`, `BrowserReplacementPreparation.scala`, `BrowserPersistence.scala`, `BrowserPreparation.scala` |
-| Memory provider | `modules/spoonbill/src/main/scala/korolev/auth/InMemoryBrowserPersistence.scala`, `modules/spoonbill/src/test/scala/korolev/auth/InMemoryBrowserPersistenceSpec.scala` |
+| Portable SPI and settlement | `modules/spoonbill/src/main/scala/spoonbill/auth/BrowserReplacement.scala`, `BrowserReplacementPreparation.scala`, `BrowserPersistence.scala`, `BrowserPreparation.scala` |
+| Memory provider | `modules/spoonbill/src/main/scala/spoonbill/auth/InMemoryBrowserPersistence.scala`, `modules/spoonbill/src/test/scala/spoonbill/auth/InMemoryBrowserPersistenceSpec.scala` |
 | Provider laws | `misc/browser-auth-conformance/BrowserReplacementConformance.scala`, both provider fixtures and existing ordinary laws |
 | JDBC provider / host contract | `modules/security-jdbc/src/main/scala/spoonbill/security/jdbc/JdbcBrowserPersistence.scala`, `JdbcBrowserSessions.scala`, `JdbcHostSessions.scala`, JDBC provider/session specs |
 | Schema | `modules/security-jdbc/src/main/resources/spoonbill/migrations/postgresql/`, provider initialization DDL, `scripts/export-browser-auth-schema.mjs` |
-| Coordinator / actions | `modules/spoonbill/src/main/scala/korolev/auth/BrowserAuthentication.scala`, `action/Action.scala`, `ActionForms.scala`, related action and coordinator specs |
-| Output / transport | `modules/spoonbill/src/main/scala/korolev/internal/Frontend.scala`, `ComponentInstance.scala`, `Context.scala`, server completion/service routing and session guards as needed |
-| Recovery endpoint | `modules/spoonbill/src/main/scala/korolev/server/AuthenticationCompletionConfig.scala`, `server/internal/services/AuthenticationCompletionService.scala`, `server/internal/KorolevServiceImpl.scala`, corresponding service specs |
+| Coordinator / actions | `modules/spoonbill/src/main/scala/spoonbill/auth/BrowserAuthentication.scala`, `action/Action.scala`, `ActionForms.scala`, related action and coordinator specs |
+| Output / transport | `modules/spoonbill/src/main/scala/spoonbill/internal/Frontend.scala`, `ComponentInstance.scala`, `Context.scala`, server completion/service routing and session guards as needed |
+| Recovery endpoint | `modules/spoonbill/src/main/scala/spoonbill/server/AuthenticationCompletionConfig.scala`, `server/internal/services/AuthenticationCompletionService.scala`, `server/internal/SpoonbillServiceImpl.scala`, corresponding service specs |
 | Browser bridge | `modules/spoonbill/src/main/es6/connection.js`, `bridge.js`, protocol generation only if a new wire procedure is necessary, `misc/browser-protocol-tests.mjs`, `misc/redesign-client-tests.mjs` |
 | Sensitive results | Existing sensitive disclosure/runtime boundaries and tests; `examples/browser-auth/src/main/scala/example/browserauth/RecoveryResults.scala`, host integrations and focused result-consumption specs |
 | End-to-end / adapters | `misc/browser-auth-native-tests.cjs`, `misc/clustered-browser-auth-tests.cjs`, `misc/zio-http-browser-auth-tests.cjs`, existing browser scripts and adapter fixtures |
@@ -770,7 +770,7 @@ performs bounded recovery.
 nix develop --no-write-lock-file --command node --test \
   misc/browser-protocol-tests.mjs misc/redesign-client-tests.mjs \
   misc/sensitive-client-tests.mjs misc/replacement-bootstrap-tests.mjs \
-  misc/core-purity-tests.mjs misc/browser-auth-baseline/*.test.mjs
+  misc/core-purity-tests.mjs
 nix develop --no-write-lock-file --command node scripts/check-core-purity.mjs
 nix develop --no-write-lock-file --command node scripts/export-browser-auth-schema.mjs --check
 ```
@@ -785,7 +785,7 @@ latest browser runs; both example and ZIO classpaths were exported again.
 ```sh
 nix develop --no-write-lock-file --command bash scripts/with-test-postgres.sh \
   sbt --batch --supershell=false -Dsbt.server.autostart=false \
-  'spoonbill/Test/scalafmtOnly src/test/scala/korolev/auth/InMemoryBrowserPersistenceSpec.scala' \
+  'spoonbill/Test/scalafmtOnly src/test/scala/spoonbill/auth/InMemoryBrowserPersistenceSpec.scala' \
   'securityJdbc/Test/scalafmtOnly src/test/scala/spoonbill/security/jdbc/JdbcBrowserPersistenceSpec.scala' \
   'set Global / concurrentRestrictions += Tags.limit(Tags.Test, 1)' \
   compile 'Test / compile' test \

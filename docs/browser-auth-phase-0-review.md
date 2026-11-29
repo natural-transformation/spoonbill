@@ -2,6 +2,9 @@
 
 Date: 2026-10-10.
 
+> [!NOTE]
+> Historical review record: the v3 `misc/browser-auth-baseline` reference and `scripts/test-browser-auth-baseline.sh` were removed for Spoonbill 12.0. File paths below are kept as inline code for historical context.
+
 Current disposition: **all six original findings are closed**. The final
 `prependListener` change resolves the shutdown ordering edge case, and its
 72-test Node suite passed on the last review. On 2026-10-11 the maintainer
@@ -24,11 +27,11 @@ tests passed. Scala/native suites were not rerun for that harness-only change.
 The subsequent takeover retains the user's local evidence and moves optional
 performance tooling/profiling to explicit manual CI dispatch. It does not resume
 the JSC experiment or run further performance tests. Current merge scope and
-historical validation are recorded in the [validation report](../misc/browser-auth-baseline/validation.md).
+historical validation are recorded in the validation report (`misc/browser-auth-baseline/validation.md`).
 
 ## First follow-up review of the fixes — historical
 
-Reviewed the [response and evidence](../misc/browser-auth-baseline/review-response.md), the current fixes, and their tests on 2026-10-10. The follow-up covered the 61-file staged version, whose `git diff --cached --binary | shasum -a 256` identity was:
+Reviewed the response and evidence (`misc/browser-auth-baseline/review-response.md`), the current fixes, and their tests on 2026-10-10. The follow-up covered the 61-file staged version, whose `git diff --cached --binary | shasum -a 256` identity was:
 
 ```text
 b838146afe750fe12ffe559b40408043b55a0b4b6dbda166c254acb79298e1c9
@@ -51,7 +54,7 @@ The clock fix does not establish support for simultaneously active independently
 
 ### Then-remaining finding 5 — [P2] Run cleanup before existing shutdown listeners
 
-Current location: [run.mjs](../misc/browser-auth-baseline/performance/run.mjs), lines 27–30.
+Current location: `misc/browser-auth-baseline/performance/run.mjs`, lines 27–30.
 
 `ownInterruption` registers cleanup with `process.on`, so it runs after existing application listeners. An embedding application that previously registered the following handler exits before the collector-ownership handler runs:
 
@@ -99,7 +102,7 @@ env -u JAVA_HOME SBT_NATIVE_CLIENT=false \
 
 The updated source inventory records 11 files, 162,166 bytes, and 3,500 nonblank lines. Framework client source and emitted/compressed bundle identities match the updated report. The staged-diff identity remained unchanged during the follow-up.
 
-Full-repository regression suites and actual latency/memory performance workloads were not rerun in the follow-up. Native browser suites were rerun, unlike in the initial review. Phase 0's workload equivalence, frozen budgets, calibration, and unsupported memory metrics remain open as recorded in the [validation report](../misc/browser-auth-baseline/validation.md). No performance pass is claimed.
+Full-repository regression suites and actual latency/memory performance workloads were not rerun in the follow-up. Native browser suites were rerun, unlike in the initial review. Phase 0's workload equivalence, frozen budgets, calibration, and unsupported memory metrics remain open as recorded in the validation report (`misc/browser-auth-baseline/validation.md`). No performance pass is claimed.
 
 ## Original review — archived scope and state
 
@@ -117,7 +120,7 @@ The following findings and verification record describe that original staged ver
 
 ### 1. [P1] Expired JDBC authority can revive after restart
 
-Location: [JdbcReferenceHost.scala](../misc/browser-auth-baseline/jdbc/JdbcReferenceHost.scala), lines 64–68. The corresponding clock in `JdbcBrowserSecurity.scala`, lines 206–209, also resets per instance; `JdbcReferenceServer.scala`, line 109, supplies `Instant.now()`.
+Location: `misc/browser-auth-baseline/jdbc/JdbcReferenceHost.scala`, lines 64–68. The corresponding clock in `JdbcBrowserSecurity.scala`, lines 206–209, also resets per instance; `JdbcReferenceServer.scala`, line 109, supplies `Instant.now()`.
 
 The high-water mark starts at `Instant.MIN` for each host instance. It prevents a backward clock from reviving authority within the same process, but it does not preserve observed expiry across restart. The executable fixture does not supply the cross-restart nondecreasing clock assumed by the comment.
 
@@ -136,7 +139,7 @@ Active sessions have the same problem: a session rejected after its 600-second e
 
 ### 2. [P2] Lost completion response leaves the memory application unable to recover
 
-Location: [ReferenceApplication.scala](../misc/browser-auth-baseline/app/ReferenceApplication.scala), lines 87–88; recovery is exposed at lines 97–103 and rendered at lines 194–202.
+Location: `misc/browser-auth-baseline/app/ReferenceApplication.scala`, lines 87–88; recovery is exposed at lines 97–103 and rendered at lines 194–202.
 
 Successful preparation returns `UiOutcome.CommitAuthentication` without updating the retained `Page`. If the socket drops after the host commits but before the completion command reaches the browser, memory reconnect preserves the old password/factor form. The application offers recovery only when the backend explicitly returns `CommitUnknown`.
 
@@ -148,7 +151,7 @@ Resubmission instead returns `Used` and clears the ceremony. The host still has 
 
 ### 3. [P2] An accepted zero seed can certify a performance regression
 
-Location: [analyze.mjs](../misc/browser-auth-baseline/performance/analyze.mjs), lines 154–158; manifest seed validation is at lines 56–58.
+Location: `misc/browser-auth-baseline/performance/analyze.mjs`, lines 154–158; manifest seed validation is at lines 56–58.
 
 Manifest validation accepts any integer seed. With seed `0`, or a value whose uint32 representation is zero, the xorshift generator remains zero forever. Every bootstrap draw selects the first pair, so the resulting interval is unrelated to the full sample distribution.
 
@@ -169,7 +172,7 @@ The checked-in default seed is nonzero, but the validator currently accepts the 
 
 ### 4. [P2] Zero timing and throughput are accepted as valid evidence
 
-Location: [analyze.mjs](../misc/browser-auth-baseline/performance/analyze.mjs), lines 255–261.
+Location: `misc/browser-auth-baseline/performance/analyze.mjs`, lines 255–261.
 
 The shared nonnegative-number validation accepts zero latency and zero throughput for positive completed work. When the baseline is zero, the analyzer switches to absolute differences and treats identical zero observations as exact equality.
 
@@ -181,7 +184,7 @@ Replacing every comparison and calibration sample's latency and throughput with 
 
 ### 5. [P2] Interrupting the harness leaves detached collectors running
 
-Location: [run.mjs](../misc/browser-auth-baseline/performance/run.mjs), lines 25–26.
+Location: `misc/browser-auth-baseline/performance/run.mjs`, lines 25–26.
 
 The runner creates detached collector process groups, but neither `observe` nor the CLI installs cleanup for harness `SIGINT`/`SIGTERM`. Terminating a wrapper awaiting `observe` leaves the collector alive. Its timeout also disappears with the wrapper, so a JVM/browser/database workload can continue and contaminate subsequent measurements.
 
@@ -193,7 +196,7 @@ The existing tests cover collector timeout and a collector parent leaving descen
 
 ### 6. [P2] The foreign-origin browser test also fails for an unrelated reason
 
-Location: [browser.test.cjs](../misc/browser-auth-baseline/browser.test.cjs), lines 83–87.
+Location: `misc/browser-auth-baseline/browser.test.cjs`, lines 83–87.
 
 The test sends a random completion UUID after successful activation. Unknown-completion lookup returns 403 even if origin validation is removed, so the assertion does not establish that the foreign-origin gate works.
 
@@ -203,7 +206,7 @@ The test sends a random completion UUID after successful activation. Unknown-com
 
 ## Original Phase 0 completion assessment
 
-The staged [validation report](../misc/browser-auth-baseline/validation.md) correctly describes Phase 0 as open. The [performance manifest](../misc/browser-auth-baseline/performance/manifest.json) remains `awaiting-reference-review`, with missing artifact identities, completed-work contracts, and measured operation/resource ceilings. Those gaps must not be filled with synthetic test results.
+The staged validation report (`misc/browser-auth-baseline/validation.md`) correctly describes Phase 0 as open. The performance manifest (`misc/browser-auth-baseline/performance/manifest.json`) remains `awaiting-reference-review`, with missing artifact identities, completed-work contracts, and measured operation/resource ceilings. Those gaps must not be filled with synthetic test results.
 
 The executable workloads also need alignment with the declared measurement contract. For example, the default latency pass requests 10,000 warmup operations followed by 5,000 measured operations, while the JDBC integration defaults to 1,024 retained bindings and audit records. Successful login/action workloads consume retained audit capacity, so the declared run cannot complete against those defaults without an explicit compatible configuration and reset/setup protocol.
 

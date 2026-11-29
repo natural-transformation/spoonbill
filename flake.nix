@@ -22,21 +22,6 @@
         };
         playwrightDriver = newPkgs.playwright-driver;
       in {
-        packages = nixpkgs.lib.optionalAttrs newPkgs.stdenv.isLinux {
-          jscPrototypeSource = newPkgs.webkitgtk_6_0.src;
-          jscAllocationPrototype = newPkgs.callPackage
-            ./misc/browser-auth-baseline/performance/jsc-prototype/default.nix {
-              src = newPkgs.webkitgtk_6_0.src;
-              expectedCgroupNamespace = "cgroup:[unconfigured]";
-            };
-          # The prototype controller supplies the observed private cgroup
-          # namespace. The default deliberately cannot pass containment.
-          jscEnvelopeProof = newPkgs.callPackage
-            ./misc/browser-auth-baseline/performance/jsc-prototype/envelope-proof.nix {
-              system = newPkgs.stdenv.hostPlatform.system;
-              expectedNamespace = "unconfigured";
-            };
-        };
         devShells.default = newPkgs.mkShell {
           nativeBuildInputs = with newPkgs; [
             sbt
@@ -64,18 +49,12 @@
           SPOONBILL_PLAYWRIGHT_EGL_VENDOR = nixpkgs.lib.optionalString newPkgs.stdenv.isLinux
             "${newPkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json";
         };
-        # Profilers are separate from latency/correctness environments. GNU
-        # time reports one owned process's resource accounting; heaptrack's
-        # malloc-family observations do not count logical JavaScript allocations.
+        # Minimal profiling shell supplying Playwright and GNU time for
+        # scripts/measure-browser-replacement.sh.
         devShells.profiling = newPkgs.mkShell {
           nativeBuildInputs = config.devShells.default.nativeBuildInputs
             ++ config.devShells.browser.nativeBuildInputs
-            ++ [ newPkgs.time ]
-            ++ nixpkgs.lib.optionals newPkgs.stdenv.isLinux (with newPkgs; [
-              heaptrack
-              procps
-              util-linux
-            ]);
+            ++ [ newPkgs.time ];
           inherit (config.devShells.browser)
             PLAYWRIGHT_DRIVER_PATH
             PLAYWRIGHT_BROWSERS_PATH
@@ -83,11 +62,7 @@
             PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS
             SPOONBILL_PLAYWRIGHT_EGL_VENDOR;
           SBT_OPTS = config.devShells.default.SBT_OPTS;
-          SPOONBILL_PROFILING_ENVIRONMENT = "1";
-          SPOONBILL_PROFILING_PLATFORM = system;
           SPOONBILL_GNU_TIME = "${newPkgs.time}/bin/time";
-          SPOONBILL_HEAPTRACK = nixpkgs.lib.optionalString newPkgs.stdenv.isLinux
-            "${newPkgs.heaptrack}/bin/heaptrack";
         };
       };
     };

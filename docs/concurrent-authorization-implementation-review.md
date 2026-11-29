@@ -14,7 +14,7 @@ The rerun passed **160 repository tests plus the original temporary clock regres
 
 ### Resolved: [P2] Cancellation could skip deferred detach
 
-Location: [`BrowserAuthentication.scala`](../modules/spoonbill/src/main/scala/korolev/auth/BrowserAuthentication.scala), lines 198–206.
+Location: [`BrowserAuthentication.scala`](../modules/spoonbill/src/main/scala/spoonbill/auth/BrowserAuthentication.scala), lines 198–206.
 
 **Original problem:** The continuation that scheduled cleanup ran outside `gate.read`'s cancellation mask. Pending cancellation could skip detach after a denied check, leaving provider ownership allocated and the old presentation lease readable. The original reproduction observed `(ownedViews, oldPresentationReadFailed) == (1, false)` instead of `(0, true)`.
 
@@ -73,7 +73,7 @@ nix develop --no-write-lock-file --command bash scripts/with-test-postgres.sh sb
   'securityJdbc/testOnly spoonbill.security.jdbc.ConcurrentClockReviewSpec'
 ```
 
-The extra source is [ConcurrentClockReviewSpec.scala](/private/tmp/spoonbill-review-clock/ConcurrentClockReviewSpec.scala), outside the repository. The final two sbt arguments depend on that temporary file remaining available; permanent restart coverage is also present in `JdbcBrowserClockSpec`.
+The extra source is `ConcurrentClockReviewSpec.scala` (external scratch spec under `/private/tmp/spoonbill-review-clock/`), outside the repository. The final two sbt arguments depend on that temporary file remaining available; permanent restart coverage is also present in `JdbcBrowserClockSpec`.
 
 ### Plain-file check: pass
 

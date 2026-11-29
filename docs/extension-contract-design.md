@@ -96,9 +96,9 @@ trait Handlers[F[_], S, M] {
 }
 ```
 
-See [`Extension`](../modules/spoonbill/src/main/scala/korolev/Extension.scala)
+See [`Extension`](../modules/spoonbill/src/main/scala/spoonbill/Extension.scala)
 and
-[`SessionsService`](../modules/spoonbill/src/main/scala/korolev/server/internal/services/SessionsService.scala).
+[`SessionsService`](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/SessionsService.scala).
 
 - `SpoonbillServiceConfig.extensions` lists the extensions of an application.
 - `setup` runs when a connection attaches to a view (WebSocket or long
@@ -177,7 +177,7 @@ A DOM handler belongs to a rendered node. `event("click")` is a binding that
 the render collects for that node. When the browser sends an event, the runtime
 looks up the handlers of the render the browser is showing, drops stale events,
 and gives the handler an access that carries that event
-([`ApplicationInstance.onEvent`](../modules/spoonbill/src/main/scala/korolev/internal/ApplicationInstance.scala)).
+([`ApplicationInstance.onEvent`](../modules/spoonbill/src/main/scala/spoonbill/internal/ApplicationInstance.scala)).
 
 An extension is not part of the render. It has no node to bind to and no event
 to carry. A listener for the whole view would also let a browser run server
@@ -918,11 +918,11 @@ API:
 ## Implementation notes
 
 The code is in
-[`ExtensionRuntime`](../modules/spoonbill/src/main/scala/korolev/internal/ExtensionRuntime.scala),
-[`SerialLane`](../modules/spoonbill/src/main/scala/korolev/internal/SerialLane.scala),
-[`Extension`](../modules/spoonbill/src/main/scala/korolev/Extension.scala) and
+[`ExtensionRuntime`](../modules/spoonbill/src/main/scala/spoonbill/internal/ExtensionRuntime.scala),
+[`SerialLane`](../modules/spoonbill/src/main/scala/spoonbill/internal/SerialLane.scala),
+[`Extension`](../modules/spoonbill/src/main/scala/spoonbill/Extension.scala) and
 the two session paths of
-[`SessionsService`](../modules/spoonbill/src/main/scala/korolev/server/internal/services/SessionsService.scala).
+[`SessionsService`](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/SessionsService.scala).
 The [migration guide](migration-v11.md) lists what an application changes.
 
 ### Where the code differs from revision 3

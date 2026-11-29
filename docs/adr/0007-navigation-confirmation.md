@@ -79,20 +79,20 @@ a navigation signal of their own, whose timing is investigated separately.
     can remain on a page and a view of two versions.
 
 See the render and the history handling in
-[`ApplicationInstance`](../../modules/spoonbill/src/main/scala/korolev/internal/ApplicationInstance.scala)
+[`ApplicationInstance`](../../modules/spoonbill/src/main/scala/spoonbill/internal/ApplicationInstance.scala)
 (`onState`, `confirmedHistory`), the turn in
-[`ComponentInstance`](../../modules/spoonbill/src/main/scala/korolev/internal/ComponentInstance.scala)
+[`ComponentInstance`](../../modules/spoonbill/src/main/scala/spoonbill/internal/ComponentInstance.scala)
 (`updateFromHistoryRendered`, `NavigationTurn`), and the client rules in
 [`bridge-machine.js`](../../modules/spoonbill/src/main/es6/bridge-machine.js)
 and [`connection-machine.js`](../../modules/spoonbill/src/main/es6/connection-machine.js).
 The tests that pin the rule:
 
-- [`NavigationConfirmationSpec`](../../modules/spoonbill/src/test/scala/korolev/server/internal/services/NavigationConfirmationSpec.scala):
+- [`NavigationConfirmationSpec`](../../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/NavigationConfirmationSpec.scala):
   the first frame, publication before confirmation, the numbered URL as the
   render's only URL frame, a state written while the route renders, the
   confirmation out before a later render while the history fiber waits, and
   failed or denied routes and renders.
-- [`TimerApplicationSpec`](../../modules/spoonbill/src/test/scala/korolev/internal/TimerApplicationSpec.scala):
+- [`TimerApplicationSpec`](../../modules/spoonbill/src/test/scala/spoonbill/internal/TimerApplicationSpec.scala):
   no timer and no delay of a retired view.
 - The Node tests of the
   [bridge machine](../../misc/bridge-machine-tests.mjs), the

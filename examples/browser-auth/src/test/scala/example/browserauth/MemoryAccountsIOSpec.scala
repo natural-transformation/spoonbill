@@ -4,9 +4,10 @@ import _root_.cats.effect.{Deferred, IO, Resource}
 import _root_.cats.effect.syntax.all.*
 import _root_.cats.effect.unsafe.implicits.global
 import _root_.cats.syntax.all.*
+import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.ExecutionContext
@@ -233,5 +234,67 @@ class MemoryAccountsIOSpec extends AnyFlatSpec with Matchers {
         _               <- IO(factorChallenge shouldBe a[SignIn.Challenge])
       } yield ()
     }.timeout(15.seconds).unsafeRunSync()
+  }
+
+  it should "enforce the five-attempt shared budget before proof hashing and recover after 60 seconds" in {
+    val start     = Instant.parse("2026-11-28T00:00:00Z")
+    val now       = new AtomicReference(start)
+    val hashed    = new AtomicInteger()
+    val counting  = new AtomicBoolean()
+    val otherBind = "c" * 43
+    val effect = new IO3Effect(global) {
+      override def blocking[A](body: => A)(implicit ec: ExecutionContext): IO[A] =
+        super.blocking {
+          if (counting.get()) hashed.incrementAndGet()
+          body
+        }
+    }
+    Resource
+      .make(IO.blocking(new MemoryAccounts[IO](clock = () => now.get())(using effect, summon[ExecutionContext])))(
+        _.close()
+      )
+      .use { accounts =>
+        for {
+          context <- open(accounts)
+          _       <- IO(counting.set(true))
+          c1      <- accounts.signIn(context._2, "bob", "password")
+          _       <- IO(c1 shouldBe a[SignIn.Challenge])
+          _       <- IO(hashed.get() shouldBe 1)
+          resumed <- accounts.browser.persistence.resume(context._1, context._2.id, "sign-in").map(accepted)
+          _       <- (1 to 4).toList.traverse_(_ => accounts.factor(resumed, "000000").map(_ shouldBe a[SignIn.Rejected]))
+          // Sixth attempt uses password sign-in on a fresh ceremony of the same binding; rejected before hashing.
+          c2     <- accounts.browser.persistence.begin(context._1, "sign-in").map(accepted)
+          denied <- accounts.signIn(c2, "alice", "password")
+          _ <- IO {
+                 denied shouldBe a[SignIn.Rejected]
+                 hashed.get() shouldBe 1
+               }
+          // Independent binding retains its own full quota.
+          otherCap <- accounts.browser.persistence.capture(otherBind, None, activate = false).map(accepted)
+          otherView <- accounts.browser.persistence
+                         .claim(
+                           otherCap,
+                           Qsid("io-device", "other"),
+                           ConnectionId.fromUuid(UUID.randomUUID()),
+                           existingOnly = false
+                         )
+                         .map(accepted)
+          otherCer <- accounts.browser.persistence.begin(otherView, "sign-in").map(accepted)
+          otherOk  <- accounts.signIn(otherCer, "alice", "password")
+          _ <- IO {
+                 otherOk shouldBe a[SignIn.Completed]
+                 hashed.get() shouldBe 2
+               }
+          // Original binding recovers after the 60s window expires.
+          _         <- IO(now.set(start.plusSeconds(60)))
+          recovered <- accounts.signIn(c2, "alice", "password")
+          _ <- IO {
+                 recovered shouldBe a[SignIn.Completed]
+                 hashed.get() shouldBe 3
+               }
+        } yield ()
+      }
+      .timeout(15.seconds)
+      .unsafeRunSync()
   }
 }

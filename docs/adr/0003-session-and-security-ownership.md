@@ -33,9 +33,9 @@ Legacy retirement remains a separate protocol: disconnection is not retirement,
 and rollback and disconnected-watcher retirement have different restoration
 work. Both session paths close the frontend before destroying the application.
 The frontend owns browser consumers; the application owns its state queue and
-components. See [session stages](../../modules/spoonbill/src/main/scala/korolev/server/internal/services/GuardedSessionMachine.scala),
-[their interpreter](../../modules/spoonbill/src/main/scala/korolev/server/internal/services/SessionsService.scala)
-and [lifetime tests](../../modules/spoonbill/src/test/scala/korolev/server/internal/services/SessionLifetimeSpec.scala).
+components. See [session stages](../../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/GuardedSessionMachine.scala),
+[their interpreter](../../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/SessionsService.scala)
+and [lifetime tests](../../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/SessionLifetimeSpec.scala).
 
 A guard acquired by a detached operation registers ownership before publishing
 its result. Teardown takes or seals that ownership slot. A guard arriving after
@@ -47,7 +47,7 @@ Session registry release checks the exact attachment owner. A failed storage
 removal survives attachment release and must be retried under the next
 attachment fence before restoration. Application handles and asynchronous
 publication stay in `AsyncTable`, outside the
-[metadata registry](../../modules/spoonbill/src/main/scala/korolev/server/internal/services/SessionRegistryMachine.scala).
+[metadata registry](../../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/SessionRegistryMachine.scala).
 
 ### Application startup and component replacement use different retry rules
 
@@ -56,8 +56,8 @@ and its joiners. Failed startup is not retried on the same partially initialized
 instance. Destruction rejects new startup and fences delayed publication;
 canceling a joining caller cannot settle another caller's startup. Already
 admitted effects may overlap destruction; application effects do not run under
-a lifecycle lock. See [startup implementation](../../modules/spoonbill/src/main/scala/korolev/internal/ApplicationInstance.scala)
-and [startup tests](../../modules/spoonbill/src/test/scala/korolev/internal/ApplicationLifecycleSpec.scala).
+a lifecycle lock. See [startup implementation](../../modules/spoonbill/src/main/scala/spoonbill/internal/ApplicationInstance.scala)
+and [startup tests](../../modules/spoonbill/src/test/scala/spoonbill/internal/ApplicationLifecycleSpec.scala).
 
 Components instead permit a failed loader to retry while its owner remains open.
 Only one initial loader is admitted; placeholders do not advance the parameters
@@ -66,9 +66,9 @@ refresh. Component incarnation and lease checks reject late writes and preserve
 predecessor failure through replacement. An accepted render remains the next
 diff baseline even if subsequent obsolete-binding cleanup fails. These are
 separate contracts, not additional application-startup states; see
-[component ownership](../../modules/spoonbill/src/main/scala/korolev/internal/ComponentOwnership.scala),
-[loader tests](../../modules/spoonbill/src/test/scala/korolev/internal/ComponentBaselineSpec.scala)
-and [render tests](../../modules/spoonbill/src/test/scala/korolev/internal/RenderLifecycleSpec.scala).
+[component ownership](../../modules/spoonbill/src/main/scala/spoonbill/internal/ComponentOwnership.scala),
+[loader tests](../../modules/spoonbill/src/test/scala/spoonbill/internal/ComponentBaselineSpec.scala)
+and [render tests](../../modules/spoonbill/src/test/scala/spoonbill/internal/RenderLifecycleSpec.scala).
 
 ### Frontend publication is fenced before cleanup is claimed
 
@@ -82,16 +82,16 @@ Publication keeps authority checks and queue offers at their existing boundaries
 An inline consumer may close or publish recursively during an offer, so acceptance
 updates the latest connection state rather than restoring a captured state.
 Navigation/departure fences remain independent of the publication monitor.
-See [frontend implementation](../../modules/spoonbill/src/main/scala/korolev/internal/Frontend.scala),
-[close tests](../../modules/spoonbill/src/test/scala/korolev/internal/FrontendCloseSpec.scala)
-and [publication reentry tests](../../modules/spoonbill/src/test/scala/korolev/internal/FrontendPublicationReentrySpec.scala).
+See [frontend implementation](../../modules/spoonbill/src/main/scala/spoonbill/internal/Frontend.scala),
+[close tests](../../modules/spoonbill/src/test/scala/spoonbill/internal/FrontendCloseSpec.scala)
+and [publication reentry tests](../../modules/spoonbill/src/test/scala/spoonbill/internal/FrontendPublicationReentrySpec.scala).
 
 Sensitive presentation metadata follows the same separation: plaintext and
 cancellation handles remain interpreter-owned. Retirement detaches them before
 callbacks; browser clear is queued before outcome notification. A model transition
 or CAS retry must never invoke a cancellation or completion callback. See
-[sensitive runtime](../../modules/spoonbill/src/main/scala/korolev/internal/SensitiveRuntime.scala)
-and [concurrency tests](../../modules/spoonbill/src/test/scala/korolev/internal/SensitiveRuntimeConcurrencySpec.scala).
+[sensitive runtime](../../modules/spoonbill/src/main/scala/spoonbill/internal/SensitiveRuntime.scala)
+and [concurrency tests](../../modules/spoonbill/src/test/scala/spoonbill/internal/SensitiveRuntimeConcurrencySpec.scala).
 
 The core module defines sensitive presentation metadata and error types.
 The runtime owns the plaintext payload. They share the `spoonbill.sensitive`
@@ -126,9 +126,9 @@ is acknowledged. A read-turn denial fences new observations immediately and owes
 a write-turn detach under cancellation protection. Retiring attached predecessors
 cannot donate presentation to a reconnect.
 
-These boundaries are implemented in [BrowserAuthentication](../../modules/spoonbill/src/main/scala/korolev/auth/BrowserAuthentication.scala)
-and [BrowserViewMachine](../../modules/spoonbill/src/main/scala/korolev/auth/BrowserViewMachine.scala),
-with [failure tests](../../modules/spoonbill/src/test/scala/korolev/auth/BrowserAuthenticationFailureSpec.scala)
+These boundaries are implemented in [BrowserAuthentication](../../modules/spoonbill/src/main/scala/spoonbill/auth/BrowserAuthentication.scala)
+and [BrowserViewMachine](../../modules/spoonbill/src/main/scala/spoonbill/auth/BrowserViewMachine.scala),
+with [failure tests](../../modules/spoonbill/src/test/scala/spoonbill/auth/BrowserAuthenticationFailureSpec.scala)
 and [native cancellation coverage](../../interop/ce3/src/test/scala/spoonbill/auth/BrowserAuthenticationIOSpec.scala).
 
 ### Store transitions preserve security checkpoints
@@ -141,8 +141,8 @@ and publication already performed before a later failure must remain visible.
 In-memory host transactions may roll back staged records without rolling back
 observed time. Reclamation publishes removed records and advances fence floors
 before invoking listeners. Record publication preserves frontiers advanced since
-the host snapshot was staged. See [memory provider](../../modules/spoonbill/src/main/scala/korolev/auth/InMemoryBrowserPersistence.scala)
-and [checkpoint tests](../../modules/spoonbill/src/test/scala/korolev/auth/InMemoryBrowserCheckpointSpec.scala).
+the host snapshot was staged. See [memory provider](../../modules/spoonbill/src/main/scala/spoonbill/auth/InMemoryBrowserPersistence.scala)
+and [checkpoint tests](../../modules/spoonbill/src/test/scala/spoonbill/auth/InMemoryBrowserCheckpointSpec.scala).
 
 The JDBC clock keeps observation and acknowledged durable coverage separate.
 Sampling may advance observation even when persistence fails; only acknowledged
@@ -156,16 +156,16 @@ and consume-on-attempt authority precede transaction dispatch; cancellation or
 storage failure does not prove a durable negative result. Recovery preserves
 committed positive and negative outcomes and must fence earlier execution before
 recording `NotCommitted`. It cannot turn a negative outcome into permission to
-execute again. See [transaction contracts](../../modules/spoonbill/src/main/scala/korolev/security/transaction/OperationTransactions.scala)
+execute again. See [transaction contracts](../../modules/spoonbill/src/main/scala/spoonbill/security/transaction/OperationTransactions.scala)
 and [durable outcome tests](../../modules/security-jdbc/src/test/scala/spoonbill/security/jdbc/JdbcOperationOutcomesSpec.scala).
 
 Presentation and snapshot cleanup also require ownership checks, not merely a
 matching key. A stale presentation token cannot purge its successor; a read pin
 is removed only for its matching owner and epoch. Snapshot deletion has an
 explicit cleanup claim with retry/replay rules, separate from publication.
-See [presentation store](../../modules/spoonbill/src/main/scala/korolev/state/BoundedPresentationStore.scala),
-[reference model](../../modules/spoonbill/src/main/scala/korolev/auth/SnapshotReferenceMachine.scala)
-and [reference tests](../../modules/spoonbill/src/test/scala/korolev/recovery/ReferenceSnapshotStoreSpec.scala).
+See [presentation store](../../modules/spoonbill/src/main/scala/spoonbill/state/BoundedPresentationStore.scala),
+[reference model](../../modules/spoonbill/src/main/scala/spoonbill/auth/SnapshotReferenceMachine.scala)
+and [reference tests](../../modules/spoonbill/src/test/scala/spoonbill/recovery/ReferenceSnapshotStoreSpec.scala).
 
 ## Alternatives and consequences
 

@@ -257,16 +257,13 @@ lazy val spoonbill = project
     normalizedName := "spoonbill",
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "browser-auth-conformance",
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "extension-runtime-tests",
-    Test / unmanagedSourceDirectories ++= Seq("common", "memory").map(
-      (LocalRootProject / baseDirectory).value / "misc" / "browser-auth-baseline" / _
-    ),
     libraryDependencies ++= Seq(
       "com.natural-transformation" %% "avocet-core"   % avocetVersion,
       "com.natural-transformation" %% "avocet-events" % avocetVersion
     ),
     Compile / resourceGenerators += Def.task {
       val source = baseDirectory.value / "src" / "main" / "es6"
-      val frontend = baseDirectory.value / "src" / "main" / "scala" / "korolev" / "internal" / "Frontend.scala"
+      val frontend = baseDirectory.value / "src" / "main" / "scala" / "spoonbill" / "internal" / "Frontend.scala"
       val target = (Compile / resourceManaged).value / "static"
       val log    = streams.value.log
       val root   = (LocalRootProject / baseDirectory).value
@@ -279,7 +276,7 @@ lazy val spoonbill = project
       }(inputs).toSeq.sortBy(_.getName)
     }.taskValue,
     generateBrowserProtocol := JsUtils.writeClientProtocol(
-      baseDirectory.value / "src" / "main" / "scala" / "korolev" / "internal" / "Frontend.scala",
+      baseDirectory.value / "src" / "main" / "scala" / "spoonbill" / "internal" / "Frontend.scala",
       baseDirectory.value / "src" / "main" / "es6" / "protocol.js"
     )
   )
@@ -292,9 +289,6 @@ lazy val securityJdbc = project
     normalizedName := "spoonbill-security-jdbc",
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "browser-auth-conformance",
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "performance-support" / "scala",
-    Test / unmanagedSourceDirectories ++= Seq("common", "jdbc").map(
-      (LocalRootProject / baseDirectory).value / "misc" / "browser-auth-baseline" / _
-    ),
     // These integration suites bootstrap shared tables in one disposable database.
     Test / parallelExecution := false,
     libraryDependencies += "org.postgresql" % "postgresql" % "42.7.13" % Test
@@ -655,37 +649,6 @@ lazy val browserAuthExample = project
 
 // Misc
 
-// Isolated v3 consumer integration for the browser-auth comparison. This is
-// deliberately unpublished and never linked into the application runtime.
-lazy val browserAuthBaseline = project
-  .in(misc / "browser-auth-baseline")
-  .disablePlugins(HeaderPlugin)
-  .settings(exampleSettings: _*)
-  .settings(
-    Compile / unmanagedSourceDirectories ++= Seq("common", "app", "memory", "jdbc").map(baseDirectory.value / _),
-    libraryDependencies += "org.postgresql" % "postgresql" % "42.7.13",
-    mainClass                              := Some("spoonbill.browserauthbaseline.JdbcReferenceServer")
-  )
-  .dependsOn(pekko, securityJdbc)
-
-lazy val `integration-tests` = project
-  .in(misc / "integration-tests")
-  .disablePlugins(HeaderPlugin)
-  .settings(commonSettings)
-  .settings(dontPublishSettings: _*)
-  .settings(
-    run / fork := true,
-    libraryDependencies ++= Seq(
-      "org.slf4j"               % "slf4j-simple"  % "2.0.9",
-      "org.seleniumhq.selenium" % "selenium-java" % "4.12.1",
-      "io.circe"               %% "circe-core"    % circeVersion,
-      "io.circe"               %% "circe-generic" % circeVersion,
-      "io.circe"               %% "circe-parser"  % circeVersion
-    )
-  )
-  .dependsOn(slf4j)
-  .dependsOn(akka)
-
 lazy val `performance-benchmark` = project
   .in(misc / "performance-benchmark")
   .disablePlugins(HeaderPlugin)
@@ -713,7 +676,6 @@ lazy val root = project
     spoonbill,
     securityJdbc,
     recoveryTestkit,
-    browserAuthBaseline,
     browserAuthExample,
     effect,
     web,

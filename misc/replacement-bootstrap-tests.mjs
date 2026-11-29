@@ -3,7 +3,7 @@ import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
 import test from 'node:test';
 
-const service = readFileSync(new URL('../modules/spoonbill/src/main/scala/korolev/server/internal/services/AuthenticationCompletionService.scala', import.meta.url), 'utf8');
+const service = readFileSync(new URL('../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/AuthenticationCompletionService.scala', import.meta.url), 'utf8');
 const source = service.match(/val replacementBootstrapScript: String = """([\s\S]*?)"""/)[1];
 
 async function bootstrap({recoverStatus = 204, loseFirstActivation = false, activationAvailable = true,

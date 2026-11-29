@@ -83,6 +83,8 @@ run_sbt \
   'export zioHttp / Test / fullClasspath'
 ```
 
+Note: the `browserAuthBaseline` project was removed later, for Spoonbill 12.0; the command above records what ran during validation.
+
 The isolated pre-integration diagnostic ran with:
 
 ```sh

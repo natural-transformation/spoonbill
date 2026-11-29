@@ -11,6 +11,11 @@
   `pull` fails with a `CancellationException`. Such a `pull` used to stay
   pending for ever. An effect of the stream that cancels itself cancels the
   stream only with fs2 3.2.13 or later; an older fs2 never ends such a stream.
+- Fix: `InMemoryBrowserPersistence` erases an ordinary login's delivery
+  material at its last permitted delivery, as the JDBC provider does. Such
+  material used to count toward the `deliveryMaterials` limit until its
+  deadline. A cookie that was already delivered can still be activated until
+  that deadline.
 
 ## 11.1.0 — 2026-11-26
 

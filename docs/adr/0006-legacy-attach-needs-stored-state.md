@@ -56,25 +56,25 @@ session. For a legacy session a page render is the only place that stores its
 first state.
 
 The server counts these reloads in
-[`Metrics.MissingStateReloads`](../../modules/spoonbill/src/main/scala/korolev/Metrics.scala)
+[`Metrics.MissingStateReloads`](../../modules/spoonbill/src/main/scala/spoonbill/Metrics.scala)
 (`missing-state-reloads`), so that the cost of this rule can be seen in a
 deployment.
 
 Guarded sessions are not changed. The rule gives a legacy attach the answer
 that a guarded attach already gives when it cannot know what the page shows.
 
-See the [attach of a legacy session](../../modules/spoonbill/src/main/scala/korolev/server/internal/services/SessionsService.scala)
-(`createLegacy`), the [storage](../../modules/spoonbill/src/main/scala/korolev/state/StateStorage.scala)
+See the [attach of a legacy session](../../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/SessionsService.scala)
+(`createLegacy`), the [storage](../../modules/spoonbill/src/main/scala/spoonbill/state/StateStorage.scala)
 and the tests that pin the rule:
 
-- [`MissingStateReloadSpec`](../../modules/spoonbill/src/test/scala/korolev/server/internal/services/MissingStateReloadSpec.scala):
+- [`MissingStateReloadSpec`](../../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/MissingStateReloadSpec.scala):
   a page rendered at a route whose stored state is gone, the reconnect of a
   WebSocket page with a repository and with the default storage, two attaches
   without a state, and an attach that finds its state.
 - The missing-view specs of the three adapters:
   [Akka](../../interop/akka/src/test/scala/AkkaMissingLocalViewReloadSpec.scala),
   [Pekko](../../interop/pekko/src/test/scala/PekkoMissingLocalViewReloadSpec.scala)
-  and [standalone](../../modules/standalone/src/test/scala/korolev/server/StandaloneMissingViewReloadSpec.scala).
+  and [standalone](../../modules/standalone/src/test/scala/spoonbill/server/StandaloneMissingViewReloadSpec.scala).
 - In Chromium and WebKit, a page at a route whose state is gone before it
   connects, by WebSocket and by long polling: it reloads once and shows its
   route ([`misc/long-polling-native-tests.cjs`](../../misc/long-polling-native-tests.cjs)).

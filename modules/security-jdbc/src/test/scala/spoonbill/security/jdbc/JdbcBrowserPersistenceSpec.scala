@@ -162,7 +162,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     isolatedSchema: Boolean = false,
     hostExpiryNanos: Int = 0,
     held: Boolean = false,
-    refreshSeconds: Long = 0
+    refreshSeconds: Long = 0,
+    limits: BrowserPersistenceLimits = BrowserPersistenceLimits()
   ) extends BrowserReplacementConformance.Fixture {
     private val url =
       sys.env.getOrElse("SPOONBILL_JDBC_TEST_URL", cancel("Use the owned disposable PostgreSQL test database"))
@@ -243,6 +244,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     private val key = new Array[Byte](32)
     new SecureRandom().nextBytes(key)
     val failNextSeal       = new AtomicBoolean()
+    val openFailures       = new ConcurrentLinkedQueue[(Vector[Byte], Throwable)]()
     private val encryption = JdbcCredentialVault.aesGcm(key)
     private val vault = new JdbcCredentialVault {
       def seal(plaintext: Array[Byte], associatedData: Array[Byte]): Array[Byte] = {
@@ -251,7 +253,12 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         encryption.seal(plaintext, associatedData)
       }
       def open(ciphertext: Array[Byte], associatedData: Array[Byte]): Array[Byte] =
-        encryption.open(ciphertext, associatedData)
+        try encryption.open(ciphertext, associatedData)
+        catch {
+          case error: Throwable =>
+            openFailures.add(associatedData.toVector -> error)
+            throw error
+        }
     }
     private val host = new JdbcHostSessions[String] {
       def resolve(connection: Connection, sessionId: UUID, time: Instant): Option[HostPrincipal[String]] = {
@@ -365,7 +372,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         }
       }
     }
-    def fresh(): JdbcBrowserPersistence[Future, String] = withRunner(observed)
+    def fresh(): JdbcBrowserPersistence[Future, String] = withRunner(observed, limits)
     def deferred()(using Effect[Deferred]): JdbcBrowserPersistence[Deferred, String] =
       new JdbcBrowserPersistence(
         source,
@@ -460,7 +467,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       unknown: Boolean = false,
       revokePrevious: Option[UUID] = None,
       sessionSeconds: Long = 600,
-      rawCredential: Option[String] = None
+      rawCredential: Option[String] = None,
+      onHostStaged: () => Unit = () => ()
     ): Future[Either[TransactionFailure, CommittedAuthentication]] = provider.prepare(ceremony) { tx =>
       val connection = tx.connection
       revokePrevious.foreach { previous =>
@@ -484,6 +492,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         query.setString(1, realm); query.setObject(2, session); query.setObject(3, completion);
         query.setTimestamp(4, Timestamp.from(expiry)); query.executeUpdate()
       }
+      onHostStaged()
       if (fail) throw new OperationProtocolException(OperationError.HostDenied)
       if (unknown) loseAcknowledgement.set(true)
       val bytes = new Array[Byte](32)
@@ -552,6 +561,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       view: BrowserView[String]
     ): Future[Either[TransactionFailure, VerifiedSuccessorCompletion]] =
       persistence.withSuccessorCompletion(view)((_, completion) => completion)
+    def deliveryMaterials: Long                  = retained("spoonbill_auth_material").toLong
+    def exhaustedRecoveryFailure: BrowserFailure = BrowserFailure.Expired
     def committedSessions: Int = Using.resource(source.getConnection) { connection =>
       Using.resource(connection.prepareStatement("SELECT count(*) FROM spoonbill_auth_test_host WHERE realm=?")) {
         query =>
@@ -701,6 +712,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     }
   }
   protected def fixture(): BrowserReplacementConformance.Fixture = new Fixture
+  override protected def fixture(limits: BrowserPersistenceLimits): BrowserPersistenceConformance.Fixture =
+    new Fixture(limits = limits)
   private val qsid                                               = Qsid("provider-device", "provider-view")
 
   private val tinyRetention = BrowserPersistenceLimits(
@@ -1419,6 +1432,35 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     intercept[javax.crypto.AEADBadTagException](
       vault.open(envelope, "browser B".getBytes(java.nio.charset.StandardCharsets.UTF_8))
     )
+  }
+
+  it should "reject encrypted delivery ciphertext transplanted between completion rows" in Using.resource(new Fixture) {
+    db =>
+      val view   = open(db.persistence)
+      val first  = accepted(await(db.prepare(accepted(await(db.persistence.begin(view, "login"))))))
+      val second = accepted(await(db.prepare(accepted(await(db.persistence.begin(view, "login"))))))
+      Using.resource(db.source.getConnection) { connection =>
+        Using.resource(
+          connection.prepareStatement(
+            """UPDATE spoonbill_auth_material SET payload=(
+              SELECT payload FROM spoonbill_auth_material WHERE realm=? AND namespace='session' AND attempt=?
+            ) WHERE realm=? AND namespace='session' AND attempt=?"""
+          )
+        ) { update =>
+          update.setString(1, db.realm); update.setObject(2, first.completionId)
+          update.setString(3, db.realm); update.setObject(4, second.completionId)
+          update.executeUpdate() shouldBe 1
+        }
+      }
+      db.openFailures.clear()
+      await(db.persistence.deliver(second.completionId, binding)) shouldBe None
+      val failures = db.openFailures.asScala.toVector
+      failures.size shouldBe 1
+      failures.head._2 shouldBe a[javax.crypto.AEADBadTagException]
+      new String(failures.head._1.toArray, java.nio.charset.StandardCharsets.UTF_8) should include(
+        second.completionId.toString
+      )
+      await(db.persistence.deliver(first.completionId, binding)).isDefined shouldBe true
   }
 
   it should "retain observed active-session expiry across restart with an earlier clock" in Using.resource(
@@ -2913,6 +2955,81 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       db.committedSessions shouldBe 1
     } finally { release.countDown(); await(provider.close()) }
   }
+
+  it should "roll back the entire enlisted operation when the supplied outer runner fails after the browser program" in Using
+    .resource(new Fixture(isolatedSchema = true)) { db =>
+      def countRows(conn: Connection, sql: String, scoped: Boolean = true): Long =
+        Using.resource(conn.prepareStatement(sql)) { q =>
+          if (scoped) q.setString(1, db.realm)
+          Using.resource(q.executeQuery()) { rows => rows.next(); rows.getLong(1) }
+        }
+      Using.resource(db.source.getConnection) { connection =>
+        Using.resource(connection.createStatement()) { query =>
+          query.executeUpdate("CREATE TABLE IF NOT EXISTS test_outer_outbox(id UUID PRIMARY KEY)")
+        }
+      }
+      val failAfterProgram = new AtomicBoolean()
+      val callbackRuns     = new AtomicInteger()
+      val stagedCounts     = new AtomicReference(Option.empty[(Long, Long, Long, Long)])
+      val outer            = new JdbcTransactionExecutor[Future](db.source, ExecutionContext.global)
+      val runner = new TransactionExecutor[Future, Direct, Connection] {
+        val program     = TransactionProgram.direct
+        val scopePolicy = TransactionScopePolicy.ThreadConfined
+        def transact[A](body: Connection => A): Future[Either[TransactionFailure, A]] = outer.transact { connection =>
+          val value = body(connection)
+          if (failAfterProgram.get()) {
+            Using.resource(connection.prepareStatement("INSERT INTO test_outer_outbox(id) VALUES (?)")) { query =>
+              query.setObject(1, UUID.randomUUID()); query.executeUpdate()
+            }
+            stagedCounts.set(
+              Some(
+                (
+                  countRows(connection, "SELECT count(*) FROM test_outer_outbox", scoped = false),
+                  countRows(connection, "SELECT count(*) FROM spoonbill_auth_test_host WHERE realm=?"),
+                  countRows(
+                    connection,
+                    "SELECT count(*) FROM spoonbill_browser_session WHERE realm=? AND cookie_namespace='session'"
+                  ),
+                  countRows(
+                    connection,
+                    "SELECT count(*) FROM spoonbill_auth_material WHERE realm=? AND namespace='session'"
+                  )
+                )
+              )
+            )
+            throw new IllegalStateException("Synthetic outer host failure after browser program")
+          }
+          value
+        }
+      }
+      val provider = db.withRunner(runner)
+      try {
+        val view     = open(provider)
+        val ceremony = accepted(await(provider.begin(view, "login")))
+        val outcome = await(
+          db.prepareWith(
+            provider,
+            ceremony,
+            onHostStaged = () => {
+              callbackRuns.incrementAndGet()
+              failAfterProgram.set(true)
+            }
+          )
+        )
+        outcome shouldBe Left(TransactionFailure.RolledBack)
+        callbackRuns.get() shouldBe 1
+        stagedCounts.get() shouldBe Some((1L, 1L, 1L, 1L))
+        failAfterProgram.set(false)
+        Using.resource(db.source.getConnection) { connection =>
+          countRows(connection, "SELECT count(*) FROM test_outer_outbox", scoped = false) shouldBe 0L
+        }
+        db.committedSessions shouldBe 0
+        db.retained("spoonbill_browser_session") shouldBe 0
+        db.retained("spoonbill_auth_material") shouldBe 0
+        accepted(await(provider.recover(view, ceremony.id))) shouldBe BrowserRecovery.NotCommitted
+        await(db.prepareWith(provider, ceremony)) shouldBe Left(TransactionFailure.Rejected(OperationError.PermitUsed))
+      } finally await(provider.close())
+    }
 
   "Local ownership reconciliation" should "recover bookkeeping capacity even when a peer wins every full sweep" in Using.resource(
     new Fixture(exclusive = false)

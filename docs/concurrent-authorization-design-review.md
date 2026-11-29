@@ -16,7 +16,7 @@ The [opt-in sizing rule](concurrent-authorization-design.md#1-explicit-opt-in), 
 
 With foreground cap **C**, one maintenance check plus **C** foreground checks requires **C+1** provider admissions. A gate-admitted check can therefore receive `Capacity`, retire its view, and trigger a reconnect—the failure the revised queueing policy aims to avoid.
 
-The current call paths are visible in [`BrowserAuthentication.scala`](../modules/spoonbill/src/main/scala/korolev/auth/BrowserAuthentication.scala), lines 138–147 and 570–577. JDBC authorization enters the shared admission mechanism in [`JdbcBrowserPersistence.scala`](../modules/security-jdbc/src/main/scala/spoonbill/security/jdbc/JdbcBrowserPersistence.scala), lines 154–185 and 527.
+The current call paths are visible in [`BrowserAuthentication.scala`](../modules/spoonbill/src/main/scala/spoonbill/auth/BrowserAuthentication.scala), lines 138–147 and 570–577. JDBC authorization enters the shared admission mechanism in [`JdbcBrowserPersistence.scala`](../modules/security-jdbc/src/main/scala/spoonbill/security/jdbc/JdbcBrowserPersistence.scala), lines 154–185 and 527.
 
 **Recommendation:** Specify separate provider admission lanes for foreground and maintenance checks, or a combined **C+M** budget with appropriate reservations. Add a test that saturates both concurrency budgets and verifies that no gate-admitted foreground check receives a capacity rejection.
 
