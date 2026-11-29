@@ -32,4 +32,26 @@ class DomainPolicySpec extends AnyFlatSpec with Matchers {
     clock.set(start.plusSeconds(60))
     rate.admit(browserA, "bob") shouldBe true
   }
+
+  it should "count an account's name and UUID in one subject window that outlives the browser window" in {
+    val bob     = DomainPolicy.accounts.find(_.name == "bob").get
+    val bobUuid = bob.id.toString
+    val clock   = new AtomicReference(start)
+    val rate    = new DomainPolicy.RateLimit(() => clock.get())
+
+    // Second 0: Alice opens browserA's window, one second before Bob's subject window opens.
+    rate.admit(browserA, "alice") shouldBe true
+
+    // Second 1: four Bob attempts alternate his username and UUID and fill browserA's window.
+    clock.set(start.plusSeconds(1))
+    Seq("bob", bobUuid, "bob", bobUuid).foreach(identifier => rate.admit(browserA, identifier) shouldBe true)
+    rate.admit(browserA, "alice") shouldBe false
+
+    // Second 60: browserA's window from second 0 has ended, but Bob's from second 1 has one attempt left.
+    clock.set(start.plusSeconds(60))
+    rate.admit(browserA, "bob") shouldBe true
+    rate.admit(browserA, bobUuid) shouldBe false
+    // Only Bob's subject limit denies him: the same browser still admits Alice.
+    rate.admit(browserA, "alice") shouldBe true
+  }
 }
