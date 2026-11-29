@@ -29,7 +29,7 @@ class ApplicationInitializationIOSpec extends AnyFlatSpec with Matchers {
       frontend <- IO(new Frontend[IO](Queue[IO, String]().stream, None,
         authorize = Some(() => entered.complete(()).flatMap(_ => release.get))))
       app <- IO(new ApplicationInstance[IO, Int, Unit](
-        Qsid("startup-cancel", java.util.UUID.randomUUID().toString), frontend,
+        Qsid.of("startup-cancel", java.util.UUID.randomUUID().toString), frontend,
         StateManager.cached[IO](), 0,
         _ => Document.Node[Context.Binding[IO, Int, Unit]] { rc =>
           renders.incrementAndGet()

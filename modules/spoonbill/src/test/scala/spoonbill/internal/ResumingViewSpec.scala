@@ -88,7 +88,7 @@ class ResumingViewSpec extends AnyFlatSpec with Matchers {
     private val context = Context[Future, Int, Unit]
     import context.*
     val app = new ApplicationInstance[Future, Int, Unit](
-      Qsid("resuming-view", UUID.randomUUID().toString),
+      Qsid.of("resuming-view", UUID.randomUUID().toString),
       frontend,
       StateManager.cached[Future](),
       0,

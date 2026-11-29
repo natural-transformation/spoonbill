@@ -385,7 +385,6 @@ final class InMemoryBrowserPersistence[F[_], H, P](
   ): F[Either[BrowserFailure, BrowserView[P]]] = result {
     reap()
     val authorized = authorizeIdentity(state, value)
-    if (qsid.deviceId.isEmpty || qsid.sessionId.isEmpty || BrowserView.key(qsid).length > 192) deny()
     val binding  = digest(authorized.binding)
     val epoch = MemoryBrowserRecordMachine.claimEpoch(state, qsid, binding, connectionId, existingOnly, limits, store.viewEpochFloor)
       .fold(deny, identity)

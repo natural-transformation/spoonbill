@@ -39,7 +39,7 @@ trait BrowserReplacementConformance extends BrowserPersistenceConformance {
     value.fold(error => fail(s"Unexpected replacement rejection: $error"), identity)
   private def uuid(n: Long): UUID               = new UUID(7L, n)
   private def connection(n: Long): ConnectionId = ConnectionId.fromUuid(uuid(n))
-  private val viewId                            = Qsid("replacement-device", "replacement-view")
+  private val viewId                            = Qsid.of("replacement-device", "replacement-view")
   private def invocation(view: BrowserView[String], id: Long = 100L): BrowserReplacementInvocation =
     BrowserReplacementInvocation.capture(
       view,

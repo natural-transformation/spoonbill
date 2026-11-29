@@ -17,11 +17,12 @@
 package spoonbill.state
 
 import java.security.SecureRandom
+import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.effect.Effect
 
 trait IdGenerator[F[_]] {
 
-  /** Device IDs must contain 1–128 ASCII letters, digits, or `._~-`. */
+  /** Build ids with `DeviceId.fromString` and `SessionId.fromString`, which check their rules. */
   def generateDeviceId()(implicit F: Effect[F]): F[DeviceId]
   def generateSessionId()(implicit F: Effect[F]): F[SessionId]
 }
@@ -31,21 +32,26 @@ object IdGenerator {
   val DefaultDeviceIdLength  = 16
   val DefaultSessionIdLength = 8
 
+  /** Random ids of letters and digits. Throws `IllegalArgumentException` for a length no id may have. */
   def default[F[_]](
     deviceIdLength: Int = DefaultDeviceIdLength,
     sessionIdLength: Int = DefaultSessionIdLength
-  ): IdGenerator[F] =
+  ): IdGenerator[F] = {
+    require(deviceIdLength >= 1 && deviceIdLength <= DeviceId.MaxLength, "A device id has 1 to 128 characters")
+    require(sessionIdLength >= 1 && sessionIdLength <= SessionId.MaxLength, "A session id has 1 to 60 characters")
     new DefaultIdGenerator[F](deviceIdLength, sessionIdLength)
+  }
 
   private class DefaultIdGenerator[F[_]](deviceIdLength: Int, sessionIdLength: Int) extends IdGenerator[F] {
     def generateDeviceId()(implicit F: Effect[F]): F[DeviceId] =
       Effect[F].delay {
-        secureRandomString(deviceIdLength)
+        // Letters and digits of a checked length always make a valid id.
+        DeviceId.fromString(secureRandomString(deviceIdLength)).get
       }
 
     def generateSessionId()(implicit F: Effect[F]): F[SessionId] =
       Effect[F].delay {
-        secureRandomString(sessionIdLength)
+        SessionId.fromString(secureRandomString(sessionIdLength)).get
       }
 
     private val Alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"

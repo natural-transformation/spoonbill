@@ -7,6 +7,7 @@ import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import scala.util.Success
 import spoonbill.Router
+import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.effect.{Effect, Queue, Stream}
 import spoonbill.server.HttpResponse
 import spoonbill.state.{StateManager, StateStorage}
@@ -69,12 +70,12 @@ class NavigationConfirmationSpec extends AnyFlatSpec with Matchers {
     @volatile var manager                                               = Option.empty[StateManager[Future]]
     override private[spoonbill] def localToProcess: Boolean             = true
     private def keep(value: StateManager[Future]): StateManager[Future] = { manager = Some(value); value }
-    def exists(device: String, session: String): Future[Boolean]        = underlying.exists(device, session)
-    def get(device: String, session: String): Future[StateManager[Future]] =
+    def exists(device: DeviceId, session: SessionId): Future[Boolean]        = underlying.exists(device, session)
+    def get(device: DeviceId, session: SessionId): Future[StateManager[Future]] =
       underlying.get(device, session).map(keep)(ExecutionContext.parasitic)
-    def create(device: String, session: String, state: Int): Future[StateManager[Future]] =
+    def create(device: DeviceId, session: SessionId, state: Int): Future[StateManager[Future]] =
       underlying.create(device, session, state).map(keep)(ExecutionContext.parasitic)
-    def remove(device: String, session: String): Unit = underlying.remove(device, session)
+    def remove(device: DeviceId, session: SessionId): Unit = underlying.remove(device, session)
   }
 
   /**

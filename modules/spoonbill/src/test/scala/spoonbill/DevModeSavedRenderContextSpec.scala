@@ -47,7 +47,7 @@ class DevModeSavedRenderContextSpec extends AnyFlatSpec with Matchers with Event
     val devModeKey = "spoonbill.dev"
     val previous = sys.props.get(devModeKey)
     sys.props.update(devModeKey, "true")
-    val devMode = new DevMode.ForRenderContext(UUID.randomUUID().toString)
+    val devMode = new DevMode.ForRenderContext(Qsid.of("saved-render", UUID.randomUUID().toString))
 
     def render(text: String, rc: DiffRenderContext[Nothing]): Unit = {
       rc.openNode(XmlNs.html, "div")
@@ -92,14 +92,14 @@ class DevModeSavedRenderContextSpec extends AnyFlatSpec with Matchers with Event
     sys.props.update(devModeKey, "true")
 
     // Use a unique session id so we don't collide with other tests/dev runs.
-    val qsid = Qsid("devmode", UUID.randomUUID().toString)
+    val qsid = Qsid.of("devmode", UUID.randomUUID().toString)
 
     // Write a valid saved Avocet render-context file for this session.
     // The content doesn't have to match the current render; it just needs to be a well-formed buffer
     // produced by `DiffRenderContext.save()`.
     val savedFile =
       try {
-        val devMode = new DevMode.ForRenderContext(qsid.toString)
+        val devMode = new DevMode.ForRenderContext(qsid)
         val file    = devMode.file
 
         val rc  = DiffRenderContext[Nothing]()
@@ -252,8 +252,8 @@ class DevModeSavedRenderContextSpec extends AnyFlatSpec with Matchers with Event
     // that it was published with. Its start from a saved render context sends
     // a DOM frame; the click of that display must find the handlers of that
     // frame, and a click of the display before it runs nothing.
-    val qsid = Qsid("devmode-resuming", UUID.randomUUID().toString)
-    val devMode = new DevMode.ForRenderContext(qsid.toString)
+    val qsid = Qsid.of("devmode-resuming", UUID.randomUUID().toString)
+    val devMode = new DevMode.ForRenderContext(qsid)
     val saved = {
       val rc = DiffRenderContext[Nothing]()
       import avocet.dsl._

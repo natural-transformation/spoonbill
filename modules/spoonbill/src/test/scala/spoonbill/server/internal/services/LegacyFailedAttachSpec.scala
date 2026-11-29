@@ -9,6 +9,7 @@ import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.duration.*
 import scala.util.{Failure, Success}
 import spoonbill.{Extension, Qsid}
+import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.effect.{Effect, Queue}
 import spoonbill.internal.ExtensionRuntime
 import spoonbill.internal.TimerTestSupport.{Reports, Worker}
@@ -55,7 +56,7 @@ class LegacyFailedAttachSpec extends AnyFlatSpec with Matchers {
       )
     )(worker)
     private val service = new SessionsService(config, new PageService(config))
-    private val qsid    = Qsid("failed-attach", UUID.randomUUID().toString)
+    private val qsid    = Qsid.of("failed-attach", UUID.randomUUID().toString)
     private val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
 
     // The page is rendered first, as a browser loads it before it connects,
@@ -96,11 +97,11 @@ class LegacyFailedAttachSpec extends AnyFlatSpec with Matchers {
     private var reads      = 0
     @volatile var removes  = 0
     override private[spoonbill] def localToProcess: Boolean = true
-    def exists(device: String, session: String): Future[Boolean] = underlying.exists(device, session)
-    def create(device: String, session: String, state: Int): Future[StateManager[Future]] =
+    def exists(device: DeviceId, session: SessionId): Future[Boolean] = underlying.exists(device, session)
+    def create(device: DeviceId, session: SessionId, state: Int): Future[StateManager[Future]] =
       underlying.create(device, session, state)
-    def remove(device: String, session: String): Unit = { removes += 1; underlying.remove(device, session) }
-    def get(device: String, session: String): Future[StateManager[Future]] = {
+    def remove(device: DeviceId, session: SessionId): Unit = { removes += 1; underlying.remove(device, session) }
+    def get(device: DeviceId, session: SessionId): Future[StateManager[Future]] = {
       reads += 1
       if (reads == 1) Future.failed(failure) else underlying.get(device, session)
     }

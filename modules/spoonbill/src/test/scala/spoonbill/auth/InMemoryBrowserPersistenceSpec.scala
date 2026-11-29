@@ -89,7 +89,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
         await(
           persistence.claim(
             identity,
-            Qsid("device", "view"),
+            Qsid.of("device", "view"),
             ConnectionId.fromUuid(new UUID(0L, connection)),
             existingOnly = false
           )
@@ -380,7 +380,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
         await(
           db.persistence.claim(
             anonymous,
-            Qsid("device", "fresh-login-page"),
+            Qsid.of("device", "fresh-login-page"),
             ConnectionId.fromUuid(db.nextId()),
             existingOnly = false
           )
@@ -450,7 +450,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       val fresh = accepted(
         await(
           db.persistence
-            .claim(active, Qsid("device", "fresh-page"), ConnectionId.fromUuid(db.nextId()), existingOnly = false)
+            .claim(active, Qsid.of("device", "fresh-page"), ConnectionId.fromUuid(db.nextId()), existingOnly = false)
         )
       )
       await(db.persistence.release(predecessor))
@@ -482,7 +482,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       await(db.persistence.resources).ownedViews shouldBe 1
       await(
         db.persistence
-          .claim(active, Qsid("device", "fresh-page"), ConnectionId.fromUuid(db.nextId()), existingOnly = false)
+          .claim(active, Qsid.of("device", "fresh-page"), ConnectionId.fromUuid(db.nextId()), existingOnly = false)
       ) shouldBe Left(BrowserFailure.Capacity)
       accepted(await(db.persistence.logout(BrowserPersistenceConformance.binding, Some(token.value))))
       await(db.persistence.resources).ownedViews shouldBe 1
@@ -491,7 +491,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       await(
         db.persistence.claim(
           anonymous,
-          Qsid("device", "fresh-login-page"),
+          Qsid.of("device", "fresh-login-page"),
           ConnectionId.fromUuid(db.nextId()),
           existingOnly = false
         )
@@ -524,7 +524,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
         await(
           db.persistence.claim(
             anonymous,
-            Qsid("device", "fresh-after-successor-logout"),
+            Qsid.of("device", "fresh-after-successor-logout"),
             ConnectionId.fromUuid(db.nextId()),
             existingOnly = false
           )
@@ -866,7 +866,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
         await(
           db.persistence.claim(
             id2,
-            Qsid("other-device", "view"),
+            Qsid.of("other-device", "view"),
             ConnectionId.fromUuid(db.nextId()),
             existingOnly = false
           )

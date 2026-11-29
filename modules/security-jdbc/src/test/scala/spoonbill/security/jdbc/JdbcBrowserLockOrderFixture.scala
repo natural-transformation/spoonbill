@@ -23,7 +23,7 @@ private[jdbc] object JdbcBrowserLockOrderFixture {
   final case class WriterPause(pid: AtomicInteger, entered: CountDownLatch, release: CountDownLatch)
   val start   = Instant.parse("2026-10-11T00:00:00Z")
   val binding = "b" * 43
-  val qsid    = Qsid("lock-device", "lock-view")
+  val qsid    = Qsid.of("lock-device", "lock-view")
 }
 
 private[jdbc] class JdbcBrowserLockOrderFixture(using ec: ExecutionContext) extends AutoCloseable {

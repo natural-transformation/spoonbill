@@ -31,7 +31,7 @@ class ReplacementDispatchSpec extends AnyFlatSpec with Matchers {
         Some(HostPrincipal("user", "subject", 1L, 1L, Instant.MAX)),
         Some(id())
       ),
-      Qsid("device", "view"),
+      Qsid.of("device", "view"),
       connection,
       id(),
       1L

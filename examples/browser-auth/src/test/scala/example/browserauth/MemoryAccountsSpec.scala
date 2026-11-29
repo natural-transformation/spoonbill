@@ -33,7 +33,7 @@ class MemoryAccountsSpec extends AnyFlatSpec with Matchers {
         await(
           provider.claim(
             identity,
-            Qsid("example-device", "example-view"),
+            Qsid.of("example-device", "example-view"),
             ConnectionId.fromUuid(UUID.randomUUID()),
             existingOnly = false
           )

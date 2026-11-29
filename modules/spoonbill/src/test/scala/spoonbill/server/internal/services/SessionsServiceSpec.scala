@@ -13,6 +13,7 @@ import scala.concurrent.duration._
 import spoonbill.{Component, Context, Extension, Qsid, Router}
 import spoonbill.auth.*
 import spoonbill.core.auth.{BrowserConfiguration, BrowserProviderScope, HostPrincipal}
+import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.effect.{Effect, Queue, Stream}
 import spoonbill.internal.TimerTestSupport.{Reports, Worker}
 import spoonbill.core.security.Identifiers.ConnectionId
@@ -28,7 +29,7 @@ class SessionsServiceSpec extends AnyFlatSpec with Matchers {
   private def await[A](value: Future[A]): A = Await.result(value, 5.seconds)
 
   private final class AnonymousFixture {
-    val qsid          = Qsid("anonymous-device", UUID.randomUUID().toString)
+    val qsid          = Qsid.of("anonymous-device", UUID.randomUUID().toString)
     val time          = new AtomicReference(Instant.parse("2026-10-17T00:00:00Z"))
     val loaded        = new AtomicInteger()
     val failLoad      = new java.util.concurrent.atomic.AtomicBoolean()
@@ -124,7 +125,7 @@ class SessionsServiceSpec extends AnyFlatSpec with Matchers {
 
     // A new session id each run: a development-mode directory of an earlier
     // run could otherwise hold a state for a fixed one.
-    val qsid           = Qsid("device", UUID.randomUUID().toString)
+    val qsid           = Qsid.of("device", UUID.randomUUID().toString)
     val request        = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
     val incomingStream = Stream.endless[Future, String]
 
@@ -251,14 +252,14 @@ class SessionsServiceSpec extends AnyFlatSpec with Matchers {
     var removals                      = 0
     var manager: StateManager[Future] = null
     val storage = new StateStorage[Future, Int] {
-      def exists(deviceId: String, sessionId: String): Future[Boolean] =
+      def exists(deviceId: DeviceId, sessionId: SessionId): Future[Boolean] =
         Future.successful(manager != null)
-      def create(deviceId: String, sessionId: String, state: Int): Future[StateManager[Future]] = {
+      def create(deviceId: DeviceId, sessionId: SessionId, state: Int): Future[StateManager[Future]] = {
         manager = StateManager.cached[Future](Map(Id.TopLevel -> state), onDelete = _ => Future.failed(deleteFailure))
         Future.successful(manager)
       }
-      def get(deviceId: String, sessionId: String): Future[StateManager[Future]] = Future.successful(manager)
-      def remove(deviceId: String, sessionId: String): Unit                      = { removals += 1; manager = null }
+      def get(deviceId: DeviceId, sessionId: SessionId): Future[StateManager[Future]] = Future.successful(manager)
+      def remove(deviceId: DeviceId, sessionId: SessionId): Unit                      = { removals += 1; manager = null }
     }
     val context = Context[Future, Int, Any]
     import context.*
@@ -282,7 +283,7 @@ class SessionsServiceSpec extends AnyFlatSpec with Matchers {
       )
     )(worker)
     val service = new SessionsService(config, new PageService(config))
-    val qsid    = Qsid("legacy-cleanup", UUID.randomUUID().toString)
+    val qsid    = Qsid.of("legacy-cleanup", UUID.randomUUID().toString)
     val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
     // A page is rendered before it connects. An attach never builds a state.
     def render(): Unit = {
@@ -367,7 +368,7 @@ class SessionsServiceSpec extends AnyFlatSpec with Matchers {
       )
     )(worker)
     val service = new SessionsService(config, new PageService(config))
-    val qsid    = Qsid("legacy-pending", UUID.randomUUID().toString)
+    val qsid    = Qsid.of("legacy-pending", UUID.randomUUID().toString)
     val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
     def attach(): SessionStart.Attached[Future] = {
       val attached = await(service.createAppIfNeeded(qsid, request, Queue[Future, String]().stream))

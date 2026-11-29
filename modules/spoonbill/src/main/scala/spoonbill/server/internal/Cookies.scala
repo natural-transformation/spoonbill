@@ -16,11 +16,12 @@
 
 package spoonbill.server.internal
 
+import spoonbill.core.security.DeviceId as ValidDeviceId
+import spoonbill.web.Request.Head
+
 private[spoonbill] object Cookies {
   val DeviceId = "deviceId"
 
-  def validDeviceId(value: String): Boolean =
-    value != null && value.nonEmpty && value.length <= 128 && value.forall { c =>
-      (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || "._~-".contains(c)
-    }
+  /** The request's device id; `None` when the cookie is missing or breaks the id rule. */
+  def deviceId(request: Head): Option[ValidDeviceId] = request.cookie(DeviceId).flatMap(ValidDeviceId.fromString)
 }

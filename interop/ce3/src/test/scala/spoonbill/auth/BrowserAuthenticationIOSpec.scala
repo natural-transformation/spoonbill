@@ -92,7 +92,7 @@ final class BrowserAuthenticationIOSpec extends AnyFlatSpec with Matchers {
             document = state => Html(body(div(state)))
           )
         )
-        val qsid = Qsid("device", "view")
+        val qsid = Qsid.of("device", "view")
         val request: HttpRequest[IO] = Request(
           Request.Method.Get,
           PathAndQuery.Root,

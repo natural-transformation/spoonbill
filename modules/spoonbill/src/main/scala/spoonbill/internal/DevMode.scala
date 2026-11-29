@@ -18,10 +18,14 @@ package spoonbill.internal
 
 import java.io.{File, RandomAccessFile}
 import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
+import java.security.MessageDigest
 import avocet.RenderException
 import avocet.impl.DiffRenderContext
 import scala.util.control.NonFatal
+import spoonbill.Qsid
+import spoonbill.core.security.ViewKey
 
 private[spoonbill] object DevMode {
 
@@ -44,9 +48,10 @@ private[spoonbill] object DevMode {
     quarantineFailure.foreach(addSuppressed)
   }
 
-  class ForRenderContext(identifier: String) {
+  class ForRenderContext(qsid: Qsid) {
 
-    lazy val file = new File(DevMode.renderStateDirectory, identifier)
+    lazy val file = new File(DevMode.renderStateDirectory, DevMode.fileName(qsid.viewKey))
+    // A file name is hex digits only, so this name is never another view's file.
     private lazy val invalidFile = new File(file.getPath + ".invalid")
 
     lazy val saved: Boolean =
@@ -132,6 +137,19 @@ private[spoonbill] object DevMode {
       throw new ExceptionInInitializerError(s"$directoryPath should be directory")
     }
     file
+  }
+
+  /**
+   * The name of a view's session directory and render file. A file system may
+   * fold case (macOS and Windows do by default) and Windows drops a final
+   * period, so the view key itself would let two views share files. Escaping
+   * would keep the name readable but could take some 380 characters, more than
+   * the 255 a file name may have. The name is the key's SHA-256 digest in
+   * lowercase hex instead: 64 characters on every system.
+   */
+  def fileName(key: ViewKey): String = {
+    val digest = MessageDigest.getInstance("SHA-256").digest(key.value.getBytes(UTF_8))
+    digest.iterator.map(b => f"${b & 0xff}%02x").mkString
   }
 
   lazy val sessionsDirectory = {

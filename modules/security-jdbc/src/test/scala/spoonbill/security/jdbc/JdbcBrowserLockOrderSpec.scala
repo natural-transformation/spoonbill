@@ -214,7 +214,7 @@ class JdbcBrowserLockOrderSpec extends AnyFlatSpec with Matchers {
       }
       val peerAnon = accepted(await(peer.capture(binding, None, activate = false)))
       val peerConn = ConnectionId.fromUuid(UUID.randomUUID())
-      val peerView = accepted(await(peer.claim(peerAnon, Qsid("lock-device", "peer-view"), peerConn, false)))
+      val peerView = accepted(await(peer.claim(peerAnon, Qsid.of("lock-device", "peer-view"), peerConn, false)))
       val second    = accepted(await(writer.begin(v, "login")))
       val writerPid = new AtomicInteger()
       val entered   = new CountDownLatch(1)

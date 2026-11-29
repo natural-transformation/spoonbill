@@ -50,7 +50,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
   private val origin                              = "https://app.example"
   private val start                               = Instant.parse("2026-10-11T00:00:00Z")
   private val browserBinding                      = "b" * 43
-  private val qsid                                = Qsid("device", "view")
+  private val qsid                                = Qsid.of("device", "view")
   private val child                               = Id("1_2")
   private def await[A](value: Future[A]): A       = Await.result(value, 5.seconds)
   private def right[E, A](value: Either[E, A]): A = value.fold(error => fail(s"Expected success, got $error"), identity)
@@ -488,7 +488,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "reject unknown view resume and bad origins without allocating ownership" in withFixture { f =>
-    val unknown = Qsid("device", "unknown")
+    val unknown = Qsid.of("device", "unknown")
     intercept[SessionAccessDenied](await(f.access.resume(unknown, f.request(), f.connection()).get))
     await(f.provider.resources).views shouldBe 0
     intercept[SessionAccessDenied](
@@ -561,7 +561,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       await(initial.close())
       val keeper = f.open(f.connection(), Some(token))
       for (index <- 1 to 25) {
-        val temporary = Qsid("temporary", index.toString)
+        val temporary = Qsid.of("temporary", index.toString)
         val request = f.request(binding = Some(f"$index%043d"))
         val first = await(f.access.open(temporary, request, f.connection()))
         acknowledge(first)
@@ -618,7 +618,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       warning = value => { observed.updateAndGet(_ :+ value); () }
     )
     def open(index: Int): SessionGuard[Future, Page] = {
-      val guard = await(f.access.open(Qsid("capacity", index.toString),
+      val guard = await(f.access.open(Qsid.of("capacity", index.toString),
         f.request(binding = Some(f"$index%043d")), f.connection()))
       acknowledge(guard)
       guard

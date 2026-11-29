@@ -21,7 +21,7 @@ class DurableApplicationRouteSpec extends AsyncFlatSpec with Matchers {
   private val deepLink = PathAndQuery.fromString("/invoices/42?tab=details")
 
   private class Fixture(route: PathAndQuery = deepLink, page: String = "invoice-42-details") {
-    val qsid = Qsid("route-device", UUID.randomUUID().toString)
+    val qsid = Qsid.of("route-device", UUID.randomUUID().toString)
     val http = Request(Request.Method.Get, route, Seq("X-Marker" -> "old-header"), None, ())
       .withCookie("marker", "old-cookie")
     val handshake = Request(Request.Method.Get,
@@ -123,7 +123,7 @@ class DurableApplicationRouteSpec extends AsyncFlatSpec with Matchers {
     val rootQuery = PathAndQuery.fromString("/?tab=details")
     val fixture = new Fixture(rootQuery, "root-details")
     for {
-      plain <- fixture.service.initAppState(Qsid("route-device", UUID.randomUUID().toString),
+      plain <- fixture.service.initAppState(Qsid.of("route-device", UUID.randomUUID().toString),
         fixture.http.copy(pq = PathAndQuery.Root))
       _ = plain.page shouldBe "home"
       bootstrap <- fixture.service.initAppState(fixture.qsid, fixture.http)

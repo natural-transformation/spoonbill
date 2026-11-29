@@ -53,7 +53,7 @@ class BrowserReplacementPreparationSpec extends AnyFlatSpec with Matchers {
       Some(HostPrincipal("name", "subject", 7L, 2L, now.plusSeconds(300))),
       Some(id(1))
     )
-    val view             = issuer.view(identity, Qsid("device", "view"), connection, id(3), 4L)
+    val view             = issuer.view(identity, Qsid.of("device", "view"), connection, id(3), 4L)
     val binding          = new InvocationBinding(InvocationId.fromUuid(id(4)), connection)
     val invocation       = issuer.replacementInvocation(view, binding)
     val ceremony         = issuer.replacementCeremony(view, CeremonyId(id(5)), "replace-factor", now.plusSeconds(60), None)

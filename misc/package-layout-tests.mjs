@@ -9,19 +9,23 @@ import {fileURLToPath} from 'node:url';
 // A file URL percent-encodes a space in the checkout path; Bash needs the decoded path.
 const probeBeside = moduleUrl => fileURLToPath(new URL('./performance-support/package-layout.sh', moduleUrl));
 const script = probeBeside(import.meta.url);
+const idScript = fileURLToPath(new URL('./performance-support/id-layout.sh', import.meta.url));
 
-/** Builds a checkout from `{path: content}` and runs the layout probe on it. */
-function layoutOf(files) {
+/** Builds a checkout from `{path: content}` and runs a probe on it. */
+function probe(files, probeScript) {
   const root = mkdtempSync(join(tmpdir(), 'spoonbill-layout-'));
   try {
     for (const [path, content] of Object.entries(files)) {
       mkdirSync(join(root, path, '..'), {recursive: true});
       writeFileSync(join(root, path), content);
     }
-    const run = spawnSync('bash', [script, root], {encoding: 'utf8'});
+    const run = spawnSync('bash', [probeScript, root], {encoding: 'utf8'});
     return {status: run.status, output: run.stdout.trim(), error: run.stderr.trim()};
   } finally { rmSync(root, {recursive: true, force: true}); }
 }
+
+const layoutOf = files => probe(files, script);
+const idsOf = files => probe(files, idScript);
 
 test('the probe is found from a checkout whose path holds a space', () => {
   // CI checks out to a path without a space, so this case keeps the decoding covered there too.
@@ -65,4 +69,35 @@ test('a directory without a build or a runtime module is refused', () => {
     assert.equal(result.status, 1);
     assert.match(result.error, /Not a Spoonbill checkout/);
   }
+});
+
+const corePackage = {
+  'modules/core/src/main/scala/spoonbill/core/security/Identifiers.scala': 'package spoonbill.core.security\nobject Identifiers\n',
+};
+const typedIds = {
+  'modules/core/src/main/scala/spoonbill/core/security/ViewKey.scala':
+    'package spoonbill.core.security\n\nopaque type DeviceId = String\n',
+};
+const runtime = {'modules/spoonbill/src/main/scala/spoonbill/state/package.scala': 'package spoonbill\n'};
+
+test('the id probe finds the id types of 12.0', () => {
+  assert.deepEqual(idsOf({...build, ...runtime, ...corePackage, ...typedIds}), {status: 0, output: 'typed-ids', error: ''});
+});
+
+test('the id probe reads string ids in both package layouts', () => {
+  // Main between the package move and the id types has the core package but string ids.
+  assert.deepEqual(layoutOf({...build, ...runtime, ...corePackage}).output, 'from-12');
+  assert.deepEqual(idsOf({...build, ...runtime, ...corePackage}), {status: 0, output: 'string-ids', error: ''});
+  assert.equal(idsOf({...build, ...runtime}).output, 'string-ids');
+  // A mention of the type elsewhere, such as in a comment, is not its definition.
+  assert.equal(idsOf({
+    ...build, ...runtime,
+    'modules/core/src/main/scala/spoonbill/core/security/Notes.scala': '// opaque type DeviceId = String, later\n',
+  }).output, 'string-ids');
+});
+
+test('the id probe refuses a directory that is not a checkout', () => {
+  const result = idsOf({...typedIds});
+  assert.equal(result.status, 1);
+  assert.match(result.error, /Not a Spoonbill checkout/);
 });

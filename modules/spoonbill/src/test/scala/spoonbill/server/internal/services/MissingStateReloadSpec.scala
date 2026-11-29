@@ -86,7 +86,7 @@ class MissingStateReloadSpec extends AnyFlatSpec with Matchers {
       stateStorage = storage.orNull
     )(worker)
     val service = new SessionsService(config, new PageService(config))
-    val qsid    = Qsid("missing-state", UUID.randomUUID().toString)
+    val qsid    = Qsid.of("missing-state", UUID.randomUUID().toString)
     private val bridge = Request(Request.Method.Get, PathAndQuery.fromString("/bridge/web-socket/session"), Nil, None, ())
 
     def render(path: String): String = {

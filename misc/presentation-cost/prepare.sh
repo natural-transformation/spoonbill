@@ -13,6 +13,11 @@ sources="file(\"$here/PresentationBenchmark.scala\")"
 if [[ "$(bash "$here/../performance-support/package-layout.sh" "$checkout")" == before-12 ]]; then
   sources="$sources, file(\"$here/../performance-support/before-12/SecurityAliases.scala\")"
 fi
+# The fixture builds its ids through the factories of 12.0; a checkout whose ids
+# are strings gets aliases for them, whatever its package layout.
+if [[ "$(bash "$here/../performance-support/id-layout.sh" "$checkout")" == string-ids ]]; then
+  sources="$sources, file(\"$here/../performance-support/string-ids/IdAliases.scala\")"
+fi
 mkdir -p "$(dirname -- "$output")"
 (cd "$checkout" && sbt --batch --supershell=false -Dsbt.server.autostart=false \
   "set spoonbill / Test / unmanagedSources := Seq($sources)" \

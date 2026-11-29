@@ -17,6 +17,7 @@
 package spoonbill.server.internal
 
 import spoonbill.Qsid
+import spoonbill.core.security.SessionId
 import spoonbill.effect.Effect
 import spoonbill.effect.syntax.*
 import spoonbill.server._
@@ -35,7 +36,7 @@ private[spoonbill] final class SpoonbillServiceImpl[F[_]: Effect](
 ) extends SpoonbillService[F] {
 
   def http(request: HttpRequest[F]): F[HttpResponse[F]] =
-    (request.cookie(Cookies.DeviceId).filter(Cookies.validDeviceId), request.pq) match {
+    (Cookies.deviceId(request), request.pq) match {
 
       case (_, Root / "auth" / "complete") if authenticationService.nonEmpty =>
         authenticationService.fold(commonService.notFoundResponseF)(_.complete(request))
@@ -58,19 +59,19 @@ private[spoonbill] final class SpoonbillServiceImpl[F[_]: Effect](
         filesService.resourceFromClasspath(path)
 
       // Long polling
-      case (Some(deviceId), Root / "bridge" / "long-polling" / sessionId / "publish") =>
+      case (Some(deviceId), Root / "bridge" / "long-polling" / Session(sessionId) / "publish") =>
         messagingService.longPollingPublish(Qsid(deviceId, sessionId), request, request.body)
-      case (Some(deviceId), Root / "bridge" / "long-polling" / sessionId / "subscribe") =>
+      case (Some(deviceId), Root / "bridge" / "long-polling" / Session(sessionId) / "subscribe") =>
         messagingService.longPollingSubscribe(Qsid(deviceId, sessionId), request)
 
       // Data for app given via POST requests
-      case (Some(deviceId), Root / "bridge" / sessionId / "form-data" / descriptor) =>
+      case (Some(deviceId), Root / "bridge" / Session(sessionId) / "form-data" / descriptor) =>
         postService.formData(Qsid(deviceId, sessionId), descriptor, request.headers, request.body)
-      case (Some(deviceId), Root / "bridge" / sessionId / "file" / descriptor / "info") =>
+      case (Some(deviceId), Root / "bridge" / Session(sessionId) / "file" / descriptor / "info") =>
         postService.filesInfo(Qsid(deviceId, sessionId), descriptor, request.body)
-      case (Some(deviceId), Root / "bridge" / sessionId / "file" / descriptor / _) =>
+      case (Some(deviceId), Root / "bridge" / Session(sessionId) / "file" / descriptor / _) =>
         postService.downloadFile(Qsid(deviceId, sessionId), descriptor)
-      case (Some(deviceId), Root / "bridge" / sessionId / "file" / descriptor) =>
+      case (Some(deviceId), Root / "bridge" / Session(sessionId) / "file" / descriptor) =>
         postService.uploadFile(Qsid(deviceId, sessionId), descriptor, request.headers, request.body)
 
       // Server side rendering
@@ -92,10 +93,10 @@ private[spoonbill] final class SpoonbillServiceImpl[F[_]: Effect](
     if (guardedSessions && !authenticationService.exists(_.acceptsOrigin(wsRequest.httpRequest)))
       Effect[F].fail(BadRequestException("WebSocket origin rejected"))
     else
-      (wsRequest.httpRequest.cookie(Cookies.DeviceId).filter(Cookies.validDeviceId), wsRequest.httpRequest.pq) match {
+      (Cookies.deviceId(wsRequest.httpRequest), wsRequest.httpRequest.pq) match {
         case (_, Root / "auth" / "activate") if authenticationService.nonEmpty =>
           authenticationService.get.activateReplacement(wsRequest)
-        case (Some(deviceId), Root / "bridge" / "web-socket" / sessionId) =>
+        case (Some(deviceId), Root / "bridge" / "web-socket" / Session(sessionId)) =>
           messagingService.webSocketMessaging(
             Qsid(deviceId, sessionId),
             wsRequest.httpRequest,
@@ -105,6 +106,12 @@ private[spoonbill] final class SpoonbillServiceImpl[F[_]: Effect](
         case _ =>
           webSocketBadRequestF
       }
+
+  // The session id of a transport route comes from the path. One that breaks
+  // the id rule matches no such route, like a request without a device id.
+  private object Session {
+    def unapply(segment: String): Option[SessionId] = SessionId.fromString(segment)
+  }
 
   private val webSocketBadRequestF = {
     val error = BadRequestException(

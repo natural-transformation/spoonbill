@@ -19,7 +19,7 @@ import spoonbill.testExecution.*
 
 class BoundedPresentationStoreSpec extends AnyFlatSpec with Matchers {
   private val start   = Instant.parse("2026-10-11T00:00:00Z")
-  private val viewKey = Qsid("device", "view")
+  private val viewKey = Qsid.of("device", "view")
   private val child   = Id("1_2")
   private def fence(epoch: Long, view: Long = 1L): ViewFence = ViewFence(
     ViewSessionId.fromUuid(new UUID(0L, view)),
@@ -83,7 +83,7 @@ class BoundedPresentationStoreSpec extends AnyFlatSpec with Matchers {
 
   it should "retain a recovered baseline requirement across failed claim admission and disconnect" in {
     val store = new BoundedPresentationStore[Future, String](Limits(active = 2, pending = 1), () => start)
-    val other = Qsid("device", "other")
+    val other = Qsid.of("device", "other")
     await(store.bootstrap(other, "ordinary HTTP baseline"))
     val pending = await(store.claim(other, fence(1, view = 2)))
     pending.resetBrowser shouldBe false
@@ -146,8 +146,8 @@ class BoundedPresentationStoreSpec extends AnyFlatSpec with Matchers {
       Limits(active = 2, pending = 1, bootstrap = 1, disconnected = 1, history = 2, nodesPerView = 2),
       () => start
     )
-    val other = Qsid("device", "other")
-    val third = Qsid("device", "third")
+    val other = Qsid.of("device", "other")
+    val third = Qsid.of("device", "third")
     await(store.bootstrap(viewKey, "root"))
     rejected(store.bootstrap(other, "other"), Error.Capacity)
     val first = await(store.claim(viewKey, fence(1)))
@@ -233,8 +233,8 @@ class BoundedPresentationStoreSpec extends AnyFlatSpec with Matchers {
     val clock = new AtomicReference(start)
     val store = new BoundedPresentationStore[Future, String](
       Limits(active = 3, pending = 3, history = 3, reconnectSeconds = 5, pendingSeconds = 2), () => clock.get())
-    val disconnectedKey = Qsid("device", "disconnected")
-    val expiredKey = Qsid("device", "expired")
+    val disconnectedKey = Qsid.of("device", "disconnected")
+    val expiredKey = Qsid.of("device", "expired")
     await(store.bootstrap(viewKey, "active"))
     val active = await(store.claim(viewKey, fence(1)))
     await(active.publish())
@@ -253,7 +253,7 @@ class BoundedPresentationStoreSpec extends AnyFlatSpec with Matchers {
     rejected(expired.publish(), Error.StaleOwner)
     val reconnected = await(store.claim(disconnectedKey, fence(2, 2)))
     await(reconnected.manager.read[String](Id.TopLevel)) shouldBe Some("reconnectable")
-    val freshKey = Qsid("device", "new")
+    val freshKey = Qsid.of("device", "new")
     await(store.bootstrap(freshKey, "new"))
     val fresh = await(store.claim(freshKey, fence(1, 4)))
     await(fresh.publish())
@@ -276,7 +276,7 @@ class BoundedPresentationStoreSpec extends AnyFlatSpec with Matchers {
     await(store.bootstrap(viewKey, "root"))
     val active = await(store.claim(viewKey, fence(1)))
     await(active.publish())
-    val other = Qsid("device", "expired-on-release")
+    val other = Qsid.of("device", "expired-on-release")
     await(store.bootstrap(other, "expired"))
     clock.set(Instant.MAX.minusSeconds(1))
     intercept[DateTimeException](await(active.release()))
@@ -302,7 +302,7 @@ class BoundedPresentationStoreSpec extends AnyFlatSpec with Matchers {
     await(store.bootstrap(viewKey, "root"))
     val active = await(store.claim(viewKey, fence(1)))
     await(active.publish())
-    val other = Qsid("device", "expired-before-rejection")
+    val other = Qsid.of("device", "expired-before-rejection")
     await(store.bootstrap(other, "expired"))
     clock.set(start.plusSeconds(2))
     rejected(store.bootstrap(viewKey, "duplicate"), Error.AlreadyExists)

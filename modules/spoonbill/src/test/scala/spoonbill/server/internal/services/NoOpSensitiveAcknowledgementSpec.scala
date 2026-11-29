@@ -175,7 +175,7 @@ class NoOpSensitiveAcknowledgementSpec extends AsyncFlatSpec with Matchers {
       sessionAccessControl = Some(control)
     )(executionContext)
     val service  = new SessionsService(config, new PageService(config))
-    val qsid     = Qsid("noop-ack-device", UUID.randomUUID().toString)
+    val qsid     = Qsid.of("noop-ack-device", UUID.randomUUID().toString)
     val request  = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
     val incoming       = Queue[Future, String]()
     val initialization = """^\[19,"[^"]+","([^"]+)","0",.*""".r

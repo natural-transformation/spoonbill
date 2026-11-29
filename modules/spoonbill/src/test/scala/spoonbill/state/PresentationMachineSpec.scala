@@ -14,7 +14,7 @@ import spoonbill.core.security.ViewFence
 class PresentationMachineSpec extends AnyFlatSpec with Matchers {
   import PresentationMachine.*
   private val now     = Instant.parse("2026-10-11T00:00:00Z")
-  private val viewKey = Qsid("device", "view")
+  private val viewKey = Qsid.of("device", "view")
   private def fence(epoch: Long, view: Long = 1): ViewFence = ViewFence(
     ViewSessionId.fromUuid(new UUID(0, view)),
     ViewOwnerId.fromUuid(new UUID(0, epoch)),
@@ -55,7 +55,7 @@ class PresentationMachineSpec extends AnyFlatSpec with Matchers {
     claimFenceError(held, viewKey, fence(2, view = 2), 1) shouldBe Some(Error.WrongView)
     claimFenceError(held, viewKey, fence(2), 1) shouldBe Some(Error.StaleOwner)
     claimFenceError(held, viewKey, fence(3), 1) shouldBe None
-    claimFenceError(held, Qsid("device", "other"), fence(0), 1) shouldBe Some(Error.Capacity)
+    claimFenceError(held, Qsid.of("device", "other"), fence(0), 1) shouldBe Some(Error.Capacity)
     val stopped = close(held)
     history(stopped) shouldBe empty
     remember(stopped, viewKey, fence(3)) shouldBe stopped

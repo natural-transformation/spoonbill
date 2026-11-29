@@ -9,6 +9,7 @@ import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.util.Try
 import spoonbill.{Context, Extension, Qsid}
+import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.data.Bytes
 import spoonbill.effect.{AsyncTable, Effect, Queue, Reporter, Stream}
 import spoonbill.server.*
@@ -78,7 +79,7 @@ object LongPollingSessionChecks {
     val sessions  = new SessionsService(config, new PageService(config), nanoTime = clock)
     val messaging =
       new MessagingService[F](quiet, null.asInstanceOf[CommonService[F]], sessions, None, 30.seconds, pollTiming = pollTiming)
-    val qsid      = Qsid("long-polling-checks", UUID.randomUUID().toString)
+    val qsid      = Qsid.of("long-polling-checks", UUID.randomUUID().toString)
     val page      = UUID.randomUUID()
 
     private def request(path: String): Request[Unit] =
@@ -180,10 +181,10 @@ object LongPollingSessionChecks {
     val release = AsyncTable.unsafeCreateEmpty[F, Unit, Unit]
     val held = new StateStorage[F, Int] {
       private val underlying                                         = StateStorage[F, Int]()
-      def exists(device: String, session: String): F[Boolean]        = underlying.exists(device, session)
-      def get(device: String, session: String): F[StateManager[F]]   = underlying.get(device, session)
-      def remove(device: String, session: String): Unit              = underlying.remove(device, session)
-      def create(device: String, session: String, state: Int): F[StateManager[F]] =
+      def exists(device: DeviceId, session: SessionId): F[Boolean]        = underlying.exists(device, session)
+      def get(device: DeviceId, session: SessionId): F[StateManager[F]]   = underlying.get(device, session)
+      def remove(device: DeviceId, session: SessionId): Unit              = underlying.remove(device, session)
+      def create(device: DeviceId, session: SessionId, state: Int): F[StateManager[F]] =
         F.flatMap(F.delay(entered.countDown()))(_ => F.flatMap(release.get(()))(_ => underlying.create(device, session, state)))
     }
     val server = new Server[F](() => F.unit, Some(held))
@@ -225,10 +226,10 @@ object LongPollingSessionChecks {
     val local = new StateStorage[F, Int] {
       private val underlying                                       = StateStorage[F, Int]()
       override private[spoonbill] def localToProcess: Boolean      = true
-      def exists(device: String, session: String): F[Boolean]      = underlying.exists(device, session)
-      def get(device: String, session: String): F[StateManager[F]] = underlying.get(device, session)
-      def create(device: String, session: String, state: Int): F[StateManager[F]] = underlying.create(device, session, state)
-      def remove(device: String, session: String): Unit = {
+      def exists(device: DeviceId, session: SessionId): F[Boolean]      = underlying.exists(device, session)
+      def get(device: DeviceId, session: SessionId): F[StateManager[F]] = underlying.get(device, session)
+      def create(device: DeviceId, session: SessionId, state: Int): F[StateManager[F]] = underlying.create(device, session, state)
+      def remove(device: DeviceId, session: SessionId): Unit = {
         if (holding) { entered.countDown(); release.await(10, TimeUnit.SECONDS) }
         removed.incrementAndGet()
         underlying.remove(device, session)
@@ -239,7 +240,7 @@ object LongPollingSessionChecks {
     run(server.render())
     now.set(61)
     holding = true
-    val later  = Qsid("long-polling-checks", UUID.randomUUID().toString)
+    val later  = Qsid.of("long-polling-checks", UUID.randomUUID().toString)
     val cancel = start(F.map(server.render(later))(_ => ()))
     try {
       assert(entered.await(10, TimeUnit.SECONDS), "The cleanup never removed")
@@ -250,7 +251,7 @@ object LongPollingSessionChecks {
       assert(removed.get() == 1, s"Removals: ${removed.get()}")
       // The expired record ended; the cancelled render kept its own record.
       assert(server.sessions.freshPageRecords == 1, s"Records: ${server.sessions.freshPageRecords}")
-      run(server.render(Qsid("long-polling-checks", UUID.randomUUID().toString)))
+      run(server.render(Qsid.of("long-polling-checks", UUID.randomUUID().toString)))
       assert(server.sessions.freshPageRecords == 2, s"Records after a later render: ${server.sessions.freshPageRecords}")
     } finally {
       release.countDown()
@@ -271,10 +272,10 @@ object LongPollingSessionChecks {
     val holding = new AtomicBoolean(false)
     val held = new StateStorage[F, Int] {
       private val underlying                                       = StateStorage[F, Int]()
-      def get(device: String, session: String): F[StateManager[F]] = underlying.get(device, session)
-      def remove(device: String, session: String): Unit            = underlying.remove(device, session)
-      def create(device: String, session: String, state: Int): F[StateManager[F]] = underlying.create(device, session, state)
-      def exists(device: String, session: String): F[Boolean] =
+      def get(device: DeviceId, session: SessionId): F[StateManager[F]] = underlying.get(device, session)
+      def remove(device: DeviceId, session: SessionId): Unit            = underlying.remove(device, session)
+      def create(device: DeviceId, session: SessionId, state: Int): F[StateManager[F]] = underlying.create(device, session, state)
+      def exists(device: DeviceId, session: SessionId): F[Boolean] =
         if (!holding.get()) underlying.exists(device, session)
         else F.flatMap(F.delay(entered.countDown()))(_ => F.flatMap(release.get(()))(_ => underlying.exists(device, session)))
     }

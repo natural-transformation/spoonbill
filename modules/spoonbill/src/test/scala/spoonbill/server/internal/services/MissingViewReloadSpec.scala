@@ -56,7 +56,7 @@ final class MissingViewReloadSpec extends AnyFlatSpec with Matchers {
       compressionSupport = None,
       pollWait = 1.second
     )
-    val qsid = Qsid("device", "missing-view")
+    val qsid = Qsid.of("device", "missing-view")
     val request = Request(Request.Method.Get, PathAndQuery.fromString("/bridge/web-socket/missing-view"), Nil, None, ())
 
     val result = for {

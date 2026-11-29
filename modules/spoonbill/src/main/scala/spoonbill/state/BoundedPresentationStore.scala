@@ -5,7 +5,7 @@ import java.time.Instant
 import spoonbill.Qsid
 import spoonbill.effect.Effect
 import spoonbill.core.security.Versions.*
-import spoonbill.core.security.ViewFence
+import spoonbill.core.security.{DeviceId, SessionId, ViewFence}
 
 object BoundedPresentationStore {
   final case class Limits(

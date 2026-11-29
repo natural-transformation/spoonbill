@@ -26,7 +26,7 @@ class ApplicationLifecycleSpec extends AnyFlatSpec with Matchers {
     val frontend = new Frontend[Future](Queue[Future, String]().stream, None,
       authorize = Some(() => authorization))
     val application = new ApplicationInstance[Future, Int, Unit](
-      Qsid("application-lifecycle", java.util.UUID.randomUUID().toString), frontend,
+      Qsid.of("application-lifecycle", java.util.UUID.randomUUID().toString), frontend,
       StateManager.cached[Future](), 0,
       state => Document.Node[Context.Binding[Future, Int, Unit]] { rc =>
         renders.incrementAndGet()

@@ -36,7 +36,7 @@ class InMemoryBrowserCheckpointSpec extends AnyFlatSpec with Matchers {
         await(
           provider.claim(
             identity,
-            Qsid("checkpoint", "view"),
+            Qsid.of("checkpoint", "view"),
             ConnectionId.fromUuid(UUID.randomUUID()),
             existingOnly = false
           )

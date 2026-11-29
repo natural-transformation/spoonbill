@@ -75,7 +75,7 @@ final class ApplicationInstance[
   private def outputAuthorization(state: S): () => F[Unit] =
     captureProducedAuthorization.fold(() => authorizeProduced.fold(frontend.authorizeInteraction())(check => check(state)))(_(state))
 
-  private val devMode       = new DevMode.ForRenderContext(sessionId.toString)
+  private val devMode       = new DevMode.ForRenderContext(sessionId)
   private val lifecycle = new StateCell(ApplicationLifecycleMachine.initial)
   private val initialized = scala.concurrent.Promise[Unit]()
 

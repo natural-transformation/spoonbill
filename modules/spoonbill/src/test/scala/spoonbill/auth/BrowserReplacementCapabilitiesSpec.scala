@@ -23,7 +23,7 @@ class BrowserReplacementCapabilitiesSpec extends AnyFlatSpec with Matchers {
       Some(HostPrincipal("display", "subject", 1L, 1L, expires)),
       Some(id(2))
     )
-    val view       = issuer.view(identity, Qsid("device", "view"), connection, id(3), 1L)
+    val view       = issuer.view(identity, Qsid.of("device", "view"), connection, id(3), 1L)
     val binding    = new InvocationBinding(InvocationId.fromUuid(id(4)), connection)
     val invocation = issuer.replacementInvocation(view, binding)
     def ceremony: BrowserReplacementCeremony =
@@ -38,7 +38,7 @@ class BrowserReplacementCapabilitiesSpec extends AnyFlatSpec with Matchers {
   "Replacement capabilities" should "reject anonymous, foreign and wrong-connection invocation construction" in {
     val f             = new Fixture
     val anonymous     = f.issuer.identity("binding", None, 1L, None)
-    val anonymousView = f.issuer.view(anonymous, Qsid("device", "view"), connection, id(3), 1L)
+    val anonymousView = f.issuer.view(anonymous, Qsid.of("device", "view"), connection, id(3), 1L)
     intercept[IllegalArgumentException] {
       f.issuer.replacementInvocation(anonymousView, f.binding)
     }

@@ -92,7 +92,7 @@ private[services] final class LongPollingFixture(
 
   /** Renders a new page, as a browser loads it before it connects. */
   def render(): Page = {
-    val page     = Page(Qsid("long-polling", UUID.randomUUID().toString))
+    val page     = Page(Qsid.of("long-polling", UUID.randomUUID().toString))
     val rendered = sessions.initAppState(page.qsid, request("/"))
     worker.drain()
     await(rendered)
