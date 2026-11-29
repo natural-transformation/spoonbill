@@ -1,5 +1,6 @@
 package spoonbill.core.security
 
+import java.lang.reflect.InvocationTargetException
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.compiletime.testing.typeChecks
@@ -54,12 +55,27 @@ class ViewKeySpec extends AnyFlatSpec with Matchers {
     keys.distinct.size shouldBe pairs.size
   }
 
+  it should "refuse ids that break their rules at its JVM entry" in {
+    // The id types erase to String, so Java code reaches the factory with any strings.
+    val factory = Class.forName("spoonbill.core.security.ViewKey$package$ViewKey$")
+    val module  = factory.getField("MODULE$").get(null)
+    val build   = factory.getMethod("apply", classOf[String], classOf[String])
+    build.invoke(module, "a", "null") shouldBe "1,anull"
+    val invalid: Seq[(String, String)] =
+      Seq(("a", null), (null, "b"), ("", "b"), ("a", ""), ("a", "."), ("a", ".."), ("x" * 129, "b"), ("a", "x" * 61),
+        ("a,b", "c"), ("a", "b:c"))
+    invalid.foreach { (device, session) =>
+      intercept[InvocationTargetException](build.invoke(module, device, session)).getCause shouldBe
+        an[IllegalArgumentException]
+    }
+  }
+
   it should "be at most 192 characters, the width of the stored view id columns" in {
     ViewKey.MaxLength shouldBe 192
     ViewKey(device("x" * DeviceId.MaxLength), session("y" * SessionId.MaxLength)).value.length shouldBe 192
   }
 
-  it should "be a file name on every common file system, apart from any marker with a second comma" in {
+  it should "hold only the length's digits, one comma and id characters" in {
     val samples = Seq("a" -> "...", "." -> ".a", ".." -> "a.", "x" * 128 -> "y" * 60, "~" -> "-", "A.B" -> "c~d")
     samples.map((d, s) => ViewKey(device(d), session(s)).value).foreach { key =>
       key.count(_ == ',') shouldBe 1

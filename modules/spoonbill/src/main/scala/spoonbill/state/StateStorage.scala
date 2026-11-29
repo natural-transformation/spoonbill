@@ -89,14 +89,17 @@ object StateStorage {
       }
     }
 
-    // Also the name of the session's directory in development mode.
     def mkKey(deviceId: DeviceId, sessionId: SessionId): String =
       ViewKey(deviceId, sessionId).value
+
+    // The session's directory in development mode, named by a digest of the key.
+    private def sessionDirectory(deviceId: DeviceId, sessionId: SessionId): File =
+      new File(DevMode.sessionsDirectory, DevMode.fileName(ViewKey(deviceId, sessionId)))
 
     def exists(deviceId: DeviceId, sessionId: SessionId): F[Boolean] = {
       val key = mkKey(deviceId, sessionId)
       if (usesDevMode) {
-        val file   = new File(DevMode.sessionsDirectory, key)
+        val file   = sessionDirectory(deviceId, sessionId)
         val result = cache.contains(key) || forDeletionCache.containsKey(key) || file.exists()
         Effect[F].delay(result)
       } else {
@@ -119,7 +122,7 @@ object StateStorage {
               }
             case None =>
               if (usesDevMode) {
-                val directory = new File(DevMode.sessionsDirectory, key)
+                val directory = sessionDirectory(deviceId, sessionId)
                 if (directory.exists()) {
                   val sm = new DevModeStateManager[F](directory)
                   cache.put(key, sm)
@@ -134,7 +137,7 @@ object StateStorage {
     def create(deviceId: DeviceId, sessionId: SessionId, state: S): F[StateManager[F]] = {
       val key = mkKey(deviceId, sessionId)
       if (usesDevMode) {
-        val directory = new File(DevMode.sessionsDirectory, key)
+        val directory = sessionDirectory(deviceId, sessionId)
         val sm        = new DevModeStateManager[F](directory)
         cache.put(key, sm)
         if (directory.exists()) Effect[F].delay(sm) // Do not rewrite state manager cache

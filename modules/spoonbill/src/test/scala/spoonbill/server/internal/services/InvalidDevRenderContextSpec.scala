@@ -44,7 +44,7 @@ final class InvalidDevRenderContextSpec extends AnyFlatSpec with Matchers {
   private def savedFile(qsid: Qsid, files: scala.collection.mutable.Buffer[File]): File = {
     val file = new DevMode.ForRenderContext(qsid).file
     files += file
-    files += new File(file.getPath + ",invalid")
+    files += new File(file.getPath + ".invalid")
     file
   }
 
@@ -96,7 +96,7 @@ final class InvalidDevRenderContextSpec extends AnyFlatSpec with Matchers {
       val sessions = newService()
       val qsid = Qsid.of("invalid-dev", UUID.randomUUID().toString)
       val file = savedFile(qsid, files)
-      val retained = new File(file.getPath + ",invalid")
+      val retained = new File(file.getPath + ".invalid")
       Files.write(file.toPath, corruptBytes)
       if (stateExists) await(sessions.initAppState(qsid, request))
 
@@ -188,7 +188,7 @@ final class InvalidDevRenderContextSpec extends AnyFlatSpec with Matchers {
     it should s"retain $description bytes and explain how to recover" in withDevMode { files =>
       val qsid = Qsid.of("invalid-dev-diagnostic", UUID.randomUUID().toString)
       val file = savedFile(qsid, files)
-      val retained = new File(file.getPath + ",invalid")
+      val retained = new File(file.getPath + ".invalid")
       Files.write(file.toPath, bytes)
       val error = intercept[DevMode.InvalidSavedRenderContext] {
         new DevMode.ForRenderContext(qsid).restoreRenderContext[Nothing]()
@@ -219,7 +219,7 @@ final class InvalidDevRenderContextSpec extends AnyFlatSpec with Matchers {
     intercept[DevMode.InvalidSavedRenderContext] {
       new DevMode.ForRenderContext(first).restoreRenderContext[Nothing]()
     }
-    new File(file.getPath + ",invalid").exists() shouldBe true
+    new File(file.getPath + ".invalid").exists() shouldBe true
     new DevMode.ForRenderContext(second).saved shouldBe false
   }
 
@@ -245,7 +245,7 @@ final class InvalidDevRenderContextSpec extends AnyFlatSpec with Matchers {
         try {
           await(sessions.getApp(qsid)).isDefined shouldBe true
           Files.readAllBytes(file.toPath).toSeq shouldBe corruptBytes.toSeq
-          new File(file.getPath + ",invalid").exists() shouldBe false
+          new File(file.getPath + ".invalid").exists() shouldBe false
         } finally await(release())
       case SessionStart.Reload() => fail("Guarded sessions must not restore legacy dev buffers")
       case other => fail(s"A guarded session got $other")
@@ -255,7 +255,7 @@ final class InvalidDevRenderContextSpec extends AnyFlatSpec with Matchers {
   it should "preserve both files and the validation error if quarantine loses a race" in withDevMode { files =>
     val qsid = Qsid.of("invalid-dev-quarantine", UUID.randomUUID().toString)
     val file = savedFile(qsid, files)
-    val retained = new File(file.getPath + ",invalid")
+    val retained = new File(file.getPath + ".invalid")
     val priorEvidence = Array[Byte](9, 8, 7)
     Files.write(file.toPath, corruptBytes)
     val devMode = new DevMode.ForRenderContext(qsid) {

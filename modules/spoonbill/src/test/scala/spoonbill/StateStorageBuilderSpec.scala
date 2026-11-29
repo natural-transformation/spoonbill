@@ -1,5 +1,6 @@
 package spoonbill
 
+import spoonbill.core.security.SessionId
 import spoonbill.state.{StateManager, StateSerializer, StateStorage}
 import spoonbill.state.javaSerialization.*
 import spoonbill.testExecution.*
@@ -123,5 +124,26 @@ class StateStorageBuilderSpec extends AnyFlatSpec with Matchers {
 
     repository.keySet shouldBe Set("1,ab-c")
     await(storage.exists(second.deviceId, second.sessionId)) shouldBe true
+  }
+
+  "The state storages" should "refuse ids that break their rules from a caller that bypasses the id types" in {
+    // The casts stand for Java code, which calls these methods with any strings.
+    val storages = Seq(
+      StateStorage[Future, String](),
+      StateStorage.fromRepository[Future, String](
+        repositoryExists = _ => Future.successful(false),
+        loadSnapshot = _ => Future.successful(Map.empty),
+        createSnapshot = (_, _) => Future.unit,
+        writeNode = (_, _, _) => Future.unit,
+        deleteNode = (_, _) => Future.unit,
+        removeRepository = _ => Future.unit
+      )
+    )
+    val device = Qsid.of("device", "session").deviceId
+    storages.foreach { storage =>
+      Seq(null, "", "..", "x" * 61).foreach { session =>
+        intercept[IllegalArgumentException](storage.exists(device, session.asInstanceOf[SessionId]))
+      }
+    }
   }
 }
