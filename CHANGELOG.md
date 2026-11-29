@@ -80,10 +80,15 @@
     `burnedConditional(definition)` records a conditional attempt reconciled
     before it was prepared, `reconstitute(...)` reads a grant back and refuses
     a missing value, and `matchesDefinition(definition)` tells whether a grant
-    was issued from a definition.
+    was issued from a definition. Every grant transition refuses a missing
+    invocation id with the new `OperationAuthorizationError.MissingInvocation`,
+    and `BrowserCeremonyRecord.bind` denies a missing challenge.
 
   The PostgreSQL provider reports a stored record that the factories refuse
   as a storage failure.
+- Fix: the PostgreSQL provider reads a ceremony's four challenge columns
+  together. A missing version used to read as version 0, and a missing
+  reference rolled the transaction back; both are now a storage failure.
 - Fix: every run of the effect that `toSpoonbill` returns for an fs2 stream
   converts the stream anew. A second run used to give the stream of the first
   run again, which had ended. Two runs at the same time fed one queue, so one
