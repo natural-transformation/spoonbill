@@ -60,18 +60,24 @@ enum BrowserCeremonyError {
  * may be retired only behind permanent issuance and generation fences, after
  * excluding earlier writers. Expiry or absence alone never authorizes replay.
  */
-final case class BrowserCeremonyRecord(
+final case class BrowserCeremonyRecord private[auth] (
   id: CeremonyId,
   completionId: UUID,
   bindingKey: Sha256Digest,
   generation: Long,
   purpose: String,
   expiresAt: Instant,
-  challenge: Option[BrowserChallenge] = None,
-  phase: BrowserCeremonyPhase = BrowserCeremonyPhase.Begun
+  challenge: Option[BrowserChallenge],
+  phase: BrowserCeremonyPhase
 ) {
-  require(bindingKey != null && generation >= 0)
-  require(purpose.nonEmpty && purpose.length <= 96)
+  // The JVM constructor and the case-class mirror are public, so they check
+  // the same rules as reconstitute.
+  locally {
+    require(
+      BrowserCeremonyRecord.valid(id, completionId, bindingKey, generation, purpose, expiresAt, challenge, phase),
+      "Not a browser ceremony record"
+    )
+  }
 
   def validate(
     binding: Sha256Digest,
@@ -85,7 +91,8 @@ final case class BrowserCeremonyRecord(
     else Right(())
 
   def bind(value: BrowserChallenge): Either[BrowserCeremonyError, BrowserCeremonyRecord] =
-    if (phase != BrowserCeremonyPhase.Begun || challenge.nonEmpty) Left(BrowserCeremonyError.Used)
+    if (value == null) Left(BrowserCeremonyError.Denied)
+    else if (phase != BrowserCeremonyPhase.Begun || challenge.nonEmpty) Left(BrowserCeremonyError.Used)
     else Right(copy(challenge = Some(value), phase = BrowserCeremonyPhase.Challenged))
 
   def admit: Either[BrowserCeremonyError, BrowserCeremonyRecord] = phase match {
@@ -100,6 +107,69 @@ final case class BrowserCeremonyRecord(
 
   def reconciled: BrowserCeremonyRecord =
     if (phase == BrowserCeremonyPhase.Committed) this else copy(phase = BrowserCeremonyPhase.NotCommitted)
+}
+
+object BrowserCeremonyRecord {
+
+  /**
+   * A new ceremony: begun, with no challenge yet. Its values come from the
+   * provider, so one out of range is a programming error and throws
+   * `IllegalArgumentException`.
+   */
+  def begin(
+    id: CeremonyId,
+    completionId: UUID,
+    bindingKey: Sha256Digest,
+    generation: Long,
+    purpose: String,
+    expiresAt: Instant
+  ): BrowserCeremonyRecord =
+    new BrowserCeremonyRecord(
+      id,
+      completionId,
+      bindingKey,
+      generation,
+      purpose,
+      expiresAt,
+      None,
+      BrowserCeremonyPhase.Begun
+    )
+
+  /**
+   * A record read back from storage. `None` when a value is missing or out of
+   * range, or when the phase and the challenge disagree: only binding a
+   * challenge moves a begun ceremony to challenged, so a begun record has no
+   * challenge and a challenged one has one.
+   */
+  def reconstitute(
+    id: CeremonyId,
+    completionId: UUID,
+    bindingKey: Sha256Digest,
+    generation: Long,
+    purpose: String,
+    expiresAt: Instant,
+    challenge: Option[BrowserChallenge],
+    phase: BrowserCeremonyPhase
+  ): Option[BrowserCeremonyRecord] =
+    Option.when(valid(id, completionId, bindingKey, generation, purpose, expiresAt, challenge, phase))(
+      new BrowserCeremonyRecord(id, completionId, bindingKey, generation, purpose, expiresAt, challenge, phase)
+    )
+
+  private def valid(
+    id: CeremonyId,
+    completionId: UUID,
+    bindingKey: Sha256Digest,
+    generation: Long,
+    purpose: String,
+    expiresAt: Instant,
+    challenge: Option[BrowserChallenge],
+    phase: BrowserCeremonyPhase
+  ): Boolean =
+    id != null && id.value != null && completionId != null && bindingKey != null && generation >= 0 &&
+      purpose != null && purpose.nonEmpty && purpose.length <= 96 && expiresAt != null && challenge != null &&
+      !challenge.contains(null) && phase != null &&
+      (phase != BrowserCeremonyPhase.Begun || challenge.isEmpty) &&
+      (phase != BrowserCeremonyPhase.Challenged || challenge.nonEmpty)
 }
 
 final case class BrowserPersistenceLimits(

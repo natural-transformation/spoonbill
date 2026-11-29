@@ -15,10 +15,18 @@ final case class BrowserReplacementPredecessor(
   viewFence: ViewFence
 ) {
   private[auth] def validAt(now: Instant): Boolean =
-    authority.bindingKey != null && credentialHash != null && authority.generation >= 0 &&
-      authority.sessionId.nonEmpty && authority.host.exists(host =>
-        host.subject.nonEmpty && host.subject.length <= 256 && host.securityVersion >= 0 && host.policyVersion >= 0 &&
-          now.isBefore(host.expiresAt)
+    complete && authority.host.exists(host => now.isBefore(host.expiresAt))
+
+  // Everything that validAt checks except the clock. An opaque id cannot be
+  // compared with null; its UUID can.
+  private[auth] def complete: Boolean =
+    scope != null && scope.valid &&
+      viewFence != null && viewFence.viewId.toUuid != null && viewFence.ownerId.toUuid != null &&
+      viewFence.epoch.toLong >= 0 && credentialHash != null && authority != null && authority.bindingKey != null &&
+      authority.generation >= 0 && authority.sessionId != null && authority.sessionId.exists(_ != null) &&
+      authority.host != null && authority.host.exists(host =>
+        host != null && host.subject != null && host.subject.nonEmpty && host.subject.length <= 256 &&
+          host.securityVersion >= 0 && host.policyVersion >= 0 && host.expiresAt != null
       )
 }
 
@@ -49,24 +57,11 @@ final case class BrowserReplacementAttempt(
     predecessorAuthorizedAfterMutation: Boolean,
     expiresAt: Instant,
     now: Instant
-  ): Either[BrowserCeremonyError, BrowserReplacementReservation] = {
-    val captured = predecessor.authority
-    val original = captured.host
-    val validSuccessor = original.exists { host =>
-      successor.sessionId != null && successor.principal.subject == host.subject &&
-      !captured.sessionId.contains(successor.sessionId) &&
-      successor.credentialHash != null && successor.credentialHash != predecessor.credentialHash &&
-      successor.principal.securityVersion >= host.securityVersion &&
-      successor.principal.policyVersion >= host.policyVersion &&
-      !successor.expiresAt.isAfter(successor.principal.expiresAt)
-    }
+  ): Either[BrowserCeremonyError, BrowserReplacementReservation] =
     if (ceremony.phase != BrowserCeremonyPhase.Admitted) Left(BrowserCeremonyError.Used)
     else if (
-      !predecessor.validAt(now) ||
-      ceremony.bindingKey != captured.bindingKey || ceremony.generation != captured.generation ||
-      ceremony.challenge.exists(challenge =>
-        !original.exists(host => challenge.subject == host.subject && challenge.policyVersion == host.policyVersion)
-      ) || predecessorAuthorizedAfterMutation || !validSuccessor
+      !BrowserReplacementAttempt.consistent(ceremony, predecessor, successor) || !predecessor.validAt(now) ||
+      predecessorAuthorizedAfterMutation
     ) Left(BrowserCeremonyError.Denied)
     else if (
       !now.isBefore(ceremony.expiresAt) || !now.isBefore(successor.expiresAt) ||
@@ -77,7 +72,36 @@ final case class BrowserReplacementAttempt(
       ceremony.committed.map(committed =>
         BrowserReplacementReservation(copy(ceremony = committed), successor, expiresAt)
       )
-  }
+}
+
+object BrowserReplacementAttempt {
+
+  /**
+   * The facts that `prepare` checks and the clock does not change: the captured
+   * predecessor is complete, the ceremony was begun for its binding and
+   * generation, a challenge names the predecessor's subject and policy, and the
+   * successor is another session of the same subject, with a new credential, no
+   * weaker versions, and no later expiry than its principal.
+   */
+  private[auth] def consistent(
+    ceremony: BrowserCeremonyRecord,
+    predecessor: BrowserReplacementPredecessor,
+    successor: BrowserReplacementSuccessor
+  ): Boolean =
+    ceremony != null && predecessor != null && predecessor.complete && successor != null && {
+      val captured = predecessor.authority
+      ceremony.bindingKey == captured.bindingKey && ceremony.generation == captured.generation &&
+      captured.host.exists { host =>
+        ceremony.challenge.forall(challenge =>
+          challenge.subject == host.subject && challenge.policyVersion == host.policyVersion
+        ) && successor.sessionId != null && successor.principal != null &&
+        successor.principal.subject == host.subject && !captured.sessionId.contains(successor.sessionId) &&
+        successor.credentialHash != null && successor.credentialHash != predecessor.credentialHash &&
+        successor.principal.securityVersion >= host.securityVersion &&
+        successor.principal.policyVersion >= host.policyVersion && successor.expiresAt != null &&
+        successor.principal.expiresAt != null && !successor.expiresAt.isAfter(successor.principal.expiresAt)
+      }
+    }
 }
 
 enum BrowserReplacementAvailability {
@@ -98,7 +122,11 @@ final case class BrowserReplacementReservation private[auth] (
   successor: BrowserReplacementSuccessor,
   expiresAt: Instant
 ) {
-  require(attempt.ceremony.phase == BrowserCeremonyPhase.Committed)
+  // The JVM constructor and the case-class mirror are public, so they check
+  // the same rules as reconstitute.
+  locally {
+    require(BrowserReplacementReservation.valid(attempt, successor, expiresAt), "Not a replacement reservation")
+  }
 
   /**
    * No ordinary authority is returned. A provider must check these observations
@@ -142,4 +170,31 @@ final case class BrowserReplacementReservation private[auth] (
       Right(availability)
     }
   }
+}
+
+object BrowserReplacementReservation {
+
+  /**
+   * A reservation read back from storage. `None` unless `prepare` could have
+   * built it: a committed ceremony, the facts that `prepare` checks apart from
+   * the clock, and a deadline no later than the ceremony's and the successor's.
+   * The clock is not checked: a stored reservation may have expired since,
+   * which its decisions report.
+   */
+  def reconstitute(
+    attempt: BrowserReplacementAttempt,
+    successor: BrowserReplacementSuccessor,
+    expiresAt: Instant
+  ): Option[BrowserReplacementReservation] =
+    Option.when(valid(attempt, successor, expiresAt))(new BrowserReplacementReservation(attempt, successor, expiresAt))
+
+  private def valid(
+    attempt: BrowserReplacementAttempt,
+    successor: BrowserReplacementSuccessor,
+    expiresAt: Instant
+  ): Boolean =
+    attempt != null && expiresAt != null && attempt.ceremony != null &&
+      attempt.ceremony.phase == BrowserCeremonyPhase.Committed &&
+      BrowserReplacementAttempt.consistent(attempt.ceremony, attempt.predecessor, successor) &&
+      !expiresAt.isAfter(attempt.ceremony.expiresAt) && !expiresAt.isAfter(successor.expiresAt)
 }

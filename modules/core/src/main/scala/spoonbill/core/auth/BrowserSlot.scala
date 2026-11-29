@@ -88,13 +88,14 @@ final case class BrowserSlot private (
    * binding while a replacement is pending. The generation and the current
    * session stay only so that the pending handoff can match the predecessor it
    * replaces.
+   *
+   * A reservation is valid by construction: its predecessor has a session and
+   * its successor and ceremony ids are present, so an anonymous slot fails
+   * `holds` and nothing missing can reach the slot.
    */
   def reserve(value: BrowserReplacementReservation): Either[BrowserSlotError, BrowserSlot] = {
     val original = value.attempt.predecessor.authority
-    if (
-      replacement.nonEmpty || current.isEmpty || !wellFormed(value) ||
-      !holds(original.generation, original.sessionId)
-    )
+    if (replacement.nonEmpty || !holds(original.generation, original.sessionId))
       Left(BrowserSlotError.Denied)
     // The successor could never activate at the last generation.
     else if (generation == Long.MaxValue) Left(BrowserSlotError.Exhausted)
@@ -111,10 +112,7 @@ final case class BrowserSlot private (
   ): Either[BrowserSlotError, BrowserSlot] = {
     val original = value.attempt.predecessor.authority
     if (!now.isBefore(value.expiresAt)) Left(BrowserSlotError.Expired)
-    else if (
-      !wellFormed(value) || !holds(original.generation, original.sessionId) ||
-      !replacement.contains(value.attempt.ceremony.id)
-    )
+    else if (!holds(original.generation, original.sessionId) || !replacement.contains(value.attempt.ceremony.id))
       Left(BrowserSlotError.Denied)
     else advance(Some(value.successor.sessionId))
   }
@@ -125,11 +123,6 @@ final case class BrowserSlot private (
    * prepared completion, ceremony and view of the old generation is fenced.
    */
   def retire: Either[BrowserSlotError, BrowserSlot] = advance(None)
-
-  // A reservation built around prepare (its case-class mirror is public) may
-  // miss an identifier; it is refused, never stored.
-  private def wellFormed(value: BrowserReplacementReservation): Boolean =
-    value.successor.sessionId != null && BrowserSlot.usable(value.attempt.ceremony.id)
 
   private def advance(session: Option[UUID]): Either[BrowserSlotError, BrowserSlot] =
     if (generation == Long.MaxValue) Left(BrowserSlotError.Exhausted)

@@ -419,7 +419,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
     val id         = CeremonyId(nextIdentifier())
     val completion = nextIdentifier()
     if (state.ceremonies.contains(id) || state.ceremonies.valuesIterator.exists(_.completionId == completion)) deny()
-    val record = BrowserCeremonyRecord(
+    val record = BrowserCeremonyRecord.begin(
       id,
       completion,
       binding,
@@ -562,7 +562,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
       val id         = CeremonyId(nextIdentifier())
       val completion = nextIdentifier()
       if (state.ceremonies.contains(id) || state.ceremonies.valuesIterator.exists(_.completionId == completion)) deny()
-      val record = BrowserCeremonyRecord(
+      val record = BrowserCeremonyRecord.begin(
         id,
         completion,
         binding,

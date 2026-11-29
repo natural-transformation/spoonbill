@@ -1,7 +1,7 @@
 package spoonbill.security.jdbc
 
 import java.nio.charset.StandardCharsets.UTF_8
-import java.sql.{Connection, PreparedStatement, SQLException, Timestamp}
+import java.sql.{Connection, PreparedStatement, ResultSet, SQLException, Timestamp}
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.UUID
@@ -9,7 +9,7 @@ import java.util.concurrent.{Executors, ScheduledExecutorService, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.sql.DataSource
 import scala.concurrent.{ExecutionContext, Promise}
-import scala.util.Using
+import scala.util.{Try, Using}
 import scala.util.control.NonFatal
 import spoonbill.core.auth.{
   BrowserAuthorityStamp,
@@ -1140,21 +1140,43 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
       scope(query); query.setObject(3, id.value)
       Using.resource(query.executeQuery()) { rows =>
         if (!rows.next()) reject(OperationError.NotPrepared)
-        val challenge = Option(rows.getString(7)).map(subject =>
-          BrowserChallenge(subject, rows.getLong(8), rows.getLong(9), rows.getString(10))
-        )
-        BrowserCeremonyRecord(
-          id,
-          rows.getObject(1, classOf[UUID]),
-          stored(rows.getBytes(2)),
-          rows.getLong(3),
-          rows.getString(4),
-          rows.getTimestamp(5).toInstant,
-          challenge,
-          BrowserCeremonyPhase.valueOf(rows.getString(6))
-        )
+        val challenge = storedChallenge(rows)
+        BrowserCeremonyRecord
+          .reconstitute(
+            id,
+            rows.getObject(1, classOf[UUID]),
+            stored(rows.getBytes(2)),
+            rows.getLong(3),
+            rows.getString(4),
+            rows.getTimestamp(5).toInstant,
+            challenge,
+            BrowserCeremonyPhase.valueOf(rows.getString(6))
+          )
+          .getOrElse(reject(OperationError.StorageFailure))
       }
     }
+  /**
+   * The four challenge columns of a ceremony row, read together. The provider
+   * writes no challenge in two forms: the insert leaves every column NULL, and
+   * a save writes NULL subject and reference with zero versions. A challenge
+   * has all four columns, and a NULL version is not version zero. Any other
+   * row, or a challenge that the model refuses, is a storage failure.
+   */
+  private def storedChallenge(rows: ResultSet): Option[BrowserChallenge] = {
+    val subject    = Option(rows.getString(7))
+    val credential = Option(rows.getLong(8)).filterNot(_ => rows.wasNull())
+    val policy     = Option(rows.getLong(9)).filterNot(_ => rows.wasNull())
+    val reference  = Option(rows.getString(10))
+    (subject, credential, policy, reference) match {
+      case (None, None, None, None) | (None, Some(0L), Some(0L), None) => None
+      case (Some(name), Some(credentialVersion), Some(policyVersion), Some(proof)) =>
+        Some(
+          Try(BrowserChallenge(name, credentialVersion, policyVersion, proof))
+            .getOrElse(reject(OperationError.StorageFailure))
+        )
+      case _ => reject(OperationError.StorageFailure)
+    }
+  }
   private def save(connection: Connection, value: BrowserCeremonyRecord): Unit =
     sql(
       connection,
@@ -1197,7 +1219,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
           }
       }
     if (perBinding >= limits.ceremoniesPerBinding) reject(OperationError.CapacityExceeded)
-    val record = BrowserCeremonyRecord(
+    val record = BrowserCeremonyRecord.begin(
       CeremonyId(retention.identifier(connection)),
       retention.identifier(connection),
       digest(view.identity.binding),

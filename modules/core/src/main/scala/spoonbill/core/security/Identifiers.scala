@@ -13,11 +13,17 @@ object Identifiers {
     extension (value: AuthSessionId) { def toUuid: UUID = value }
   }
   opaque type ViewSessionId = UUID
-  object ViewSessionId { def fromUuid(value: UUID): ViewSessionId = value }
+  object ViewSessionId {
+    def fromUuid(value: UUID): ViewSessionId = value
+    extension (value: ViewSessionId) { def toUuid: UUID = value }
+  }
   opaque type ConnectionId = UUID
   object ConnectionId { def fromUuid(value: UUID): ConnectionId = value }
   opaque type ViewOwnerId = UUID
-  object ViewOwnerId { def fromUuid(value: UUID): ViewOwnerId = value }
+  object ViewOwnerId {
+    def fromUuid(value: UUID): ViewOwnerId = value
+    extension (value: ViewOwnerId) { def toUuid: UUID = value }
+  }
   opaque type InvocationId = UUID
   object InvocationId {
     def fromUuid(value: UUID): InvocationId = value

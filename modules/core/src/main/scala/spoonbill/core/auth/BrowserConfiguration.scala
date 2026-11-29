@@ -1,6 +1,11 @@
 package spoonbill.core.auth
 
-final case class BrowserProviderScope(realm: String, cookieNamespace: String)
+final case class BrowserProviderScope(realm: String, cookieNamespace: String) {
+
+  /** Both parts present, of 1 to 96 characters from `[A-Za-z0-9_.-]`. */
+  private[auth] def valid: Boolean =
+    Vector(realm, cookieNamespace).forall(part => part != null && part.matches("[A-Za-z0-9_.-]{1,96}"))
+}
 
 /** Authority topology; choosing a mode does not elect or fence a provider. */
 enum BrowserOwnership {
@@ -109,8 +114,7 @@ object BrowserConfiguration {
     logoutRedirect: String,
     capacityWarningPercent: Int
   ): Vector[String] = {
-    val scopeValid = scope != null &&
-      Vector(scope.realm, scope.cookieNamespace).forall(part => part != null && part.matches("[A-Za-z0-9_.-]{1,96}"))
+    val scopeValid = scope != null && scope.valid
     Vector(
       Option.when(!scopeValid)("Invalid browser provider scope"),
       Option.when(maxPendingOperations <= 0)("Pending operation capacity must be positive"),

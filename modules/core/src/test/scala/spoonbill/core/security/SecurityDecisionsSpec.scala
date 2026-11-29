@@ -150,4 +150,118 @@ class SecurityDecisionsSpec extends AnyFlatSpec with Matchers {
     accepted(unknown.commit(invocationA)).state shouldBe OperationAuthorizationState.Committed(invocationA)
     grant.revoke.reserve(operationBinding, invocationA, now) shouldBe Left(OperationAuthorizationError.Revoked)
   }
+
+  it should "refuse a missing invocation id before any other check, in every state, never throw" in {
+    val missing  = InvocationId.fromUuid(null)
+    val refused  = Left(OperationAuthorizationError.MissingInvocation)
+    val reserved = accepted(grant.reserve(operationBinding, invocationA, now)).authorization
+    val unknown  = accepted(reserved.markUnknown(invocationA))
+    val states   = Vector(grant, reserved, unknown, accepted(reserved.commit(invocationA)), grant.revoke)
+    states.foreach { authorization =>
+      withClue(authorization.state) {
+        authorization.reserve(operationBinding, missing, now) shouldBe refused
+        authorization.commit(missing) shouldBe refused
+        authorization.markUnknown(missing) shouldBe refused
+        authorization.release(missing, now) shouldBe refused
+        authorization.reconcileNotCommitted(missing, now) shouldBe refused
+      }
+    }
+    // Also before the binding and the clock.
+    grant.reserve(operationBinding.copy(sessionId = sessionB), missing, deadline) shouldBe refused
+  }
+
+  private val definition =
+    GrantDefinition(grant.id, operationBinding, deadline, ReservationPolicy.ReleaseAfterDefiniteFailure)
+
+  "Issuing operation grants" should "create, burn and recognise grants by their trusted definition" in {
+    OperationAuthorization.create(definition) shouldBe grant
+    val conditional = definition.copy(policy = ReservationPolicy.ConsumeOnAttempt)
+    val burned      = OperationAuthorization.burnedConditional(conditional).getOrElse(fail("Not burned"))
+    burned.state shouldBe OperationAuthorizationState.Invalidated(GrantInvalidation.Burned)
+    burned.reserve(operationBinding, invocationA, now) shouldBe Left(OperationAuthorizationError.Burned)
+    // Only a policy that burns on attempt can burn a grant that was never prepared.
+    OperationAuthorization.burnedConditional(definition) shouldBe None
+    // A grant matches its definition in every state.
+    grant.matchesDefinition(definition) shouldBe true
+    accepted(grant.reserve(operationBinding, invocationA, now)).authorization
+      .matchesDefinition(definition) shouldBe true
+    grant.revoke.matchesDefinition(definition) shouldBe true
+    burned.matchesDefinition(conditional) shouldBe true
+    Vector(
+      definition.copy(id = OperationAuthorizationId.fromUuid(uuid(100))),
+      definition.copy(binding = operationBinding.copy(sessionId = sessionB)),
+      definition.copy(expiresAt = deadline.plusNanos(1000)),
+      conditional,
+      null
+    ).foreach(other => grant.matchesDefinition(other) shouldBe false)
+  }
+
+  "Reconstituting an operation grant" should "refuse only a missing value" in {
+    import OperationAuthorizationState.*
+    def rebuilt(
+      id: OperationAuthorizationId = grant.id,
+      binding: OperationBinding = operationBinding,
+      expiresAt: Instant = deadline,
+      policy: ReservationPolicy = ReservationPolicy.ReleaseAfterDefiniteFailure,
+      state: OperationAuthorizationState = Available
+    ) = OperationAuthorization.reconstitute(id, binding, expiresAt, policy, state)
+    rebuilt() shouldBe Some(grant)
+    // The binding's JVM constructor takes a plain long generation; the fixture's is 0.
+    val negative = classOf[OperationBinding].getConstructors.head
+      .newInstance(uuid(20), uuid(3), uuid(5), Long.box(-1L), uuid(21), uuid(22))
+      .asInstanceOf[OperationBinding]
+    operationBinding.securityGeneration.toLong shouldBe 0L
+    rebuilt(binding = negative) shouldBe None
+    // The decisions handle every state the type allows, also those that no
+    // transition reaches, and the PostgreSQL store's revocation is tested
+    // against all of them.
+    Vector(
+      Reserved(invocationA, Some(GrantInvalidation.Expired)),
+      Unknown(invocationA, Some(GrantInvalidation.Burned)),
+      Committed(invocationA),
+      Invalidated(GrantInvalidation.Burned)
+    ).foreach(state => rebuilt(state = state).map(_.state) shouldBe Some(state))
+    val missing = InvocationId.fromUuid(null)
+    Vector(
+      rebuilt(id = OperationAuthorizationId.fromUuid(null)),
+      rebuilt(binding = null),
+      rebuilt(binding = operationBinding.copy(subjectId = SubjectId.fromUuid(null))),
+      rebuilt(binding = operationBinding.copy(realmId = RealmId.fromUuid(null))),
+      rebuilt(binding = operationBinding.copy(sessionId = AuthSessionId.fromUuid(null))),
+      rebuilt(binding = operationBinding.copy(purpose = OperationPurpose.fromUuid(null))),
+      rebuilt(binding = operationBinding.copy(resourceScope = ResourceScope.fromUuid(null))),
+      rebuilt(expiresAt = null),
+      rebuilt(policy = null),
+      rebuilt(state = null),
+      rebuilt(state = Reserved(missing, None)),
+      rebuilt(state = Reserved(invocationA, null)),
+      rebuilt(state = Reserved(invocationA, Some(null))),
+      rebuilt(state = Unknown(missing, None)),
+      rebuilt(state = Unknown(invocationA, Some(null))),
+      rebuilt(state = Committed(missing)),
+      rebuilt(state = Invalidated(null))
+    ).foreach(_ shouldBe None)
+  }
+
+  it should "check the same rules when built by the mirror or the JVM constructor" in {
+    // The case-class mirror's fromProduct is public, even to Scala code.
+    OperationAuthorization.fromProduct(grant) shouldBe grant
+    an[IllegalArgumentException] should be thrownBy OperationAuthorization.fromProduct(
+      (grant.id, operationBinding, deadline, ReservationPolicy.ReleaseAfterDefiniteFailure, null)
+    )
+    // Scala's private constructor is public in bytecode, so Java code can call it.
+    val constructor = classOf[OperationAuthorization].getDeclaredConstructors.head
+    constructor.setAccessible(true)
+    constructor.newInstance(grant.productIterator.map(_.asInstanceOf[AnyRef]).toSeq*) shouldBe grant
+    val refused = intercept[java.lang.reflect.InvocationTargetException](
+      constructor.newInstance(
+        grant.id.toUuid,
+        operationBinding,
+        null,
+        ReservationPolicy.ReleaseAfterDefiniteFailure,
+        OperationAuthorizationState.Available
+      )
+    )
+    refused.getCause shouldBe an[IllegalArgumentException]
+  }
 }
