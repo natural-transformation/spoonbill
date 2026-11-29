@@ -61,7 +61,8 @@ object SharedMain {
     val browser = new BrowserAuthentication[Future, Counter, String](
       setup.persistence,
       presentation,
-      BrowserConfiguration(GuardedMain.scope, Set(origin), secureCookies = false),
+      BrowserConfiguration.create(GuardedMain.scope, Set(origin), secureCookies = false)
+        .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity),
       snapshots = setup.snapshots
     )
     val config = browser.configure(

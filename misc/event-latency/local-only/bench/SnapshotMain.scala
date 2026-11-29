@@ -122,7 +122,8 @@ object SnapshotMain {
     val browser = new BrowserAuthentication[Future, Counter, String](
       persistence,
       presentation,
-      BrowserConfiguration(GuardedMain.scope, Set(origin), secureCookies = false),
+      BrowserConfiguration.create(GuardedMain.scope, Set(origin), secureCookies = false)
+        .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity),
       snapshots = counters.wrap(projected)
     )
     val config = browser.configure(

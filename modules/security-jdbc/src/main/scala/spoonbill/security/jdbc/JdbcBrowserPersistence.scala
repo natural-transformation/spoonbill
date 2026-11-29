@@ -23,6 +23,7 @@ import spoonbill.core.auth.{
   BrowserOwnership,
   BrowserPersistenceLimits,
   BrowserPersistenceUsage,
+  BrowserPolicyValidation,
   BrowserProviderCapabilities,
   BrowserProviderScope,
   BrowserReplacementAttempt,
@@ -235,7 +236,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
   // Every stored hash column holds 32 bytes; any other value is a storage fault, never a mismatch.
   private def stored(bytes: Array[Byte]): Sha256Digest =
     Sha256Digest.fromBytes(bytes).fold(_ => reject(OperationError.StorageFailure), identity)
-  private def validSecret(value: String): Boolean = value.matches("[A-Za-z0-9_-]{43}")
+  private def validSecret(value: String): Boolean = BrowserPolicyValidation.token(value)
   private def sql[A](connection: Connection, text: String)(body: PreparedStatement => A): A =
     Using.resource(connection.prepareStatement(text))(body)
   private def scope(query: PreparedStatement): Unit = { query.setString(1, realm); query.setString(2, namespace) }

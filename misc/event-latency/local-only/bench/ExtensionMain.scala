@@ -62,7 +62,8 @@ object ExtensionMain {
         new BrowserAuthentication[Future, Counter, String](
           persistence,
           presentation,
-          BrowserConfiguration(GuardedMain.scope, Set(s"http://127.0.0.1:$port"), secureCookies = false)
+          BrowserConfiguration.create(GuardedMain.scope, Set(s"http://127.0.0.1:$port"), secureCookies = false)
+            .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity)
         ).configure(base)
     }
     val route = concat(

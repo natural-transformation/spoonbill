@@ -3,7 +3,7 @@ package spoonbill.server.internal.services
 import java.security.SecureRandom
 import java.util.{Base64, UUID}
 import spoonbill.auth.BrowserReplacementRequest
-import spoonbill.core.auth.CeremonyId
+import spoonbill.core.auth.{BrowserPolicyValidation, CeremonyId}
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Stream}
 import spoonbill.effect.syntax.*
@@ -34,11 +34,11 @@ private[spoonbill] final class AuthenticationCompletionService[F[_]: Effect](
     if (!unambiguousCookies(request)) None
     else {
       val token = request.cookie(config.sessionCookieName)
-      if (token.exists(!_.matches("[A-Za-z0-9_-]{43}"))) None
+      if (token.exists(value => !BrowserPolicyValidation.token(value))) None
       else
         request
           .cookie(config.bindingCookieName)
-          .filter(_.matches("[A-Za-z0-9_-]{43}"))
+          .filter(BrowserPolicyValidation.token)
           .map(binding => new BrowserReplacementRequest(binding, token, lookup))
     }
 
@@ -71,7 +71,7 @@ private[spoonbill] final class AuthenticationCompletionService[F[_]: Effect](
    * reparenting a credential.
    */
   def initialCookies(request: Request.Head): F[Seq[(String, String)]] = F.delay {
-    if (request.cookie(config.bindingCookieName).exists(_.matches("[A-Za-z0-9_-]{43}"))) Nil
+    if (request.cookie(config.bindingCookieName).exists(BrowserPolicyValidation.token)) Nil
     else {
       val bytes = new Array[Byte](32)
       random.nextBytes(bytes)
@@ -108,7 +108,7 @@ private[spoonbill] final class AuthenticationCompletionService[F[_]: Effect](
     }
 
   def complete(request: HttpRequest[F]): F[HttpResponse[F]] = {
-    val binding = request.cookie(config.bindingCookieName).filter(_.matches("[A-Za-z0-9_-]{43}"))
+    val binding = request.cookie(config.bindingCookieName).filter(BrowserPolicyValidation.token)
     if (
       request.method != Request.Method.Post || !acceptsOrigin(request) || !unambiguousCookies(
         request
@@ -248,7 +248,7 @@ private[spoonbill] final class AuthenticationCompletionService[F[_]: Effect](
     }
 
   def logout(request: HttpRequest[F]): F[HttpResponse[F]] = {
-    val binding = request.cookie(config.bindingCookieName).filter(_.matches("[A-Za-z0-9_-]{43}"))
+    val binding = request.cookie(config.bindingCookieName).filter(BrowserPolicyValidation.token)
     if (
       request.method != Request.Method.Post || !acceptsOrigin(request) || !unambiguousCookies(
         request

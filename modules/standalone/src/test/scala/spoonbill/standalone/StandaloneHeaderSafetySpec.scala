@@ -89,11 +89,11 @@ final class StandaloneHeaderSafetySpec extends AnyFlatSpec with Matchers {
   Seq(false, true).foreach { guarded =>
     "standalone response headers" should s"replace unsafe device cookies through ${if (guarded) "guarded"
     else "unguarded"} bootstrap" in {
-      val configuration = BrowserConfiguration(
+      val configuration = BrowserConfiguration.create(
         BrowserProviderScope("headers-test", "browser"),
         Set("http://localhost"),
         secureCookies = false
-      )
+      ).fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity)
       val provider = new InMemoryBrowserPersistence[Future, Unit, String](
         (),
         new InMemoryBrowserPersistence.Host[Unit, String] {

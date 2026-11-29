@@ -1,7 +1,5 @@
 package spoonbill.core.auth
 
-import java.net.URI
-
 final case class BrowserProviderScope(realm: String, cookieNamespace: String)
 
 /** Authority topology; choosing a mode does not elect or fence a provider. */
@@ -24,46 +22,66 @@ final case class BrowserProviderCapabilities(
 )
 
 /**
- * Immutable configuration; validation reads no clock, entropy or environment.
+ * Immutable configuration, valid by construction: only `create` builds one,
+ * after checking every field. Validation reads no clock, entropy or
+ * environment.
  */
-final case class BrowserConfiguration(
+final case class BrowserConfiguration private (
   scope: BrowserProviderScope,
   allowedOrigins: Set[String],
-  bindingCookieName: String = "spoonbill_binding",
-  sessionCookieName: String = "spoonbill_session",
-  secureCookies: Boolean = true,
-  cookieMaxAgeSeconds: Long = 3600,
-  maxPendingOperations: Int = 256,
-  logoutRedirect: String = "/",
-  capacityWarningPercent: Int = 80
-) {
-  def errors: Vector[String] = {
-    val scopeValid = Vector(scope.realm, scope.cookieNamespace).forall(_.matches("[A-Za-z0-9_.-]{1,96}"))
-    val names      = Vector(bindingCookieName, sessionCookieName)
-    val cookiesValid = names.distinct.size == 2 && names.forall(_.matches("[A-Za-z0-9_-]{1,80}")) &&
-      !names.contains("deviceId") && (secureCookies || !names.exists(_.startsWith("__Host-")))
-    val originsValid = allowedOrigins.nonEmpty && allowedOrigins.forall { value =>
-      scala.util.Try(new URI(value)).toOption.exists { uri =>
-        val loopback = Set("localhost", "127.0.0.1", "[::1]").contains(uri.getHost)
-        val scheme   = uri.getScheme == "https" || (!secureCookies && loopback && uri.getScheme == "http")
-        scheme && uri.getHost != null && uri.getRawUserInfo == null &&
-        Option(uri.getRawPath).forall(_.isEmpty) && uri.getRawQuery == null && uri.getRawFragment == null &&
-        (uri.getPort == -1 || (uri.getPort > 0 && uri.getPort <= 65535)) && (secureCookies || loopback)
-      }
-    }
-    val redirectValid = logoutRedirect.startsWith("/") && !logoutRedirect.startsWith("//") &&
-      !logoutRedirect.exists(c => c == '\\' || c <= ' ') && scala.util.Try(new URI(logoutRedirect)).toOption.exists {
-        uri =>
-          uri.getScheme == null && uri.getRawAuthority == null
-      }
-    Vector(
+  bindingCookieName: String,
+  sessionCookieName: String,
+  secureCookies: Boolean,
+  cookieMaxAgeSeconds: Long,
+  maxPendingOperations: Int,
+  logoutRedirect: String,
+  capacityWarningPercent: Int
+)
+
+object BrowserConfiguration {
+
+  /** The configuration, or one message for each rule that the fields break. */
+  def create(
+    scope: BrowserProviderScope,
+    allowedOrigins: Set[String],
+    bindingCookieName: String = "spoonbill_binding",
+    sessionCookieName: String = "spoonbill_session",
+    secureCookies: Boolean = true,
+    cookieMaxAgeSeconds: Long = 3600,
+    maxPendingOperations: Int = 256,
+    logoutRedirect: String = "/",
+    capacityWarningPercent: Int = 80
+  ): Either[Vector[String], BrowserConfiguration] = {
+    val scopeValid = scope != null &&
+      Vector(scope.realm, scope.cookieNamespace).forall(part => part != null && part.matches("[A-Za-z0-9_.-]{1,96}"))
+    val errors = Vector(
       Option.when(!scopeValid)("Invalid browser provider scope"),
-      Option.when(!cookiesValid)("Invalid browser cookie names or security settings"),
-      Option.when(!originsValid)("Exact HTTPS origins are required; insecure mode is loopback only"),
-      Option.when(cookieMaxAgeSeconds <= 0 || cookieMaxAgeSeconds > 31536000L)("Invalid browser cookie lifetime"),
       Option.when(maxPendingOperations <= 0)("Pending operation capacity must be positive"),
-      Option.when(capacityWarningPercent <= 0 || capacityWarningPercent >= 100)("Capacity warning percentage must be between 1 and 99"),
-      Option.when(!redirectValid)("Logout redirect must be an origin-relative path")
-    ).flatten
+      Option.when(capacityWarningPercent <= 0 || capacityWarningPercent >= 100)(
+        "Capacity warning percentage must be between 1 and 99"
+      )
+    ).flatten ++ BrowserPolicyValidation.errors(
+      bindingCookieName,
+      sessionCookieName,
+      allowedOrigins,
+      secureCookies,
+      cookieMaxAgeSeconds,
+      Some(logoutRedirect)
+    )
+    Either.cond(
+      errors.isEmpty,
+      new BrowserConfiguration(
+        scope,
+        allowedOrigins,
+        bindingCookieName,
+        sessionCookieName,
+        secureCookies,
+        cookieMaxAgeSeconds,
+        maxPendingOperations,
+        logoutRedirect,
+        capacityWarningPercent
+      ),
+      errors
+    )
   }
 }

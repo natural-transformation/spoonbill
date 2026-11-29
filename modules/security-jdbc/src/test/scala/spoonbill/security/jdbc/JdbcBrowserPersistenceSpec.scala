@@ -1145,7 +1145,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         val browser = new BrowserAuthentication[Future, Int, String](
           provider,
           BrowserPresentation(() => 0, (_, _) => false, (state, _, _) => state),
-          BrowserConfiguration(provider.scope, Set("https://app.example"))
+          BrowserConfiguration.create(provider.scope, Set("https://app.example"))
+            .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity)
         )
         try {
           val service = spoonbillService(
@@ -1254,7 +1255,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
             (page, principal) => page != "recovery codes" || principal.nonEmpty,
             (page, principal, _) => if (principal.nonEmpty) "recovery codes" else page
           ),
-          BrowserConfiguration(provider.scope, Set(origin)),
+          BrowserConfiguration.create(provider.scope, Set(origin))
+            .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity),
           clock = () => db.clock.get()
         )
       val browser = coordinator(db.persistence)
@@ -3226,7 +3228,9 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     val second = db.withLimits(limits)
     def coordinator(provider: JdbcBrowserPersistence[Future, String]) = new BrowserAuthentication[Future, Int, String](
       provider, BrowserPresentation(() => 0, (_, _) => true, (state, _, _) => state),
-      BrowserConfiguration(provider.scope, Set("https://app.example")), clock = () => db.clock.get())
+      BrowserConfiguration.create(provider.scope, Set("https://app.example"))
+        .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity),
+      clock = () => db.clock.get())
     val browsers = Vector(coordinator(first), coordinator(second))
     val services = browsers.map(browser => spoonbillService(browser.configure(SpoonbillServiceConfig[Future, Int, Any](
       stateLoader = StateLoader.default(0), document = _ => Html(body(div("public")))))))
@@ -3969,7 +3973,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       val browser = new BrowserAuthentication[Future, String, String](
         provider,
         BrowserPresentation(() => "fresh", (page, _) => page != "secret", (page, _, _) => page),
-        BrowserConfiguration(provider.scope, Set(origin)),
+        BrowserConfiguration.create(provider.scope, Set(origin))
+          .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity),
         clock = () => db.clock.get(),
         snapshots = snapshots
       )
@@ -4470,7 +4475,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         val browser = new BrowserAuthentication[Future, String, String](
           decorated,
           BrowserPresentation(() => "fresh", (_, _) => true, (page, _, _) => page),
-          BrowserConfiguration(decorated.scope, Set(origin)),
+          BrowserConfiguration.create(decorated.scope, Set(origin))
+            .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity),
           clock = () => db.clock.get()
         )
         try {

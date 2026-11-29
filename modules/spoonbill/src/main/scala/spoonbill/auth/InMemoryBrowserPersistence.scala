@@ -13,6 +13,7 @@ import spoonbill.core.auth.{
   BrowserOwnership,
   BrowserPersistenceLimits,
   BrowserPersistenceUsage,
+  BrowserPolicyValidation,
   BrowserProviderCapabilities,
   BrowserProviderScope,
   BrowserReplacementAttempt,
@@ -136,7 +137,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
     store.observed
   }
   private def digest(value: String): Key              = Sha256Digest.ofUtf8(value)
-  private def validCredential(value: String): Boolean = value != null && value.matches("[A-Za-z0-9_-]{43}")
+  private def validCredential(value: String): Boolean = BrowserPolicyValidation.token(value)
   private def next(value: Long): Long                 = if (value == Long.MaxValue) deny(BrowserFailure.Capacity) else value + 1
   private def nextIdentifier(): UUID = {
     store = MemoryBrowserStoreMachine.issue(store, BrowserIssuance.MaxSequence).getOrElse(deny(BrowserFailure.Capacity))

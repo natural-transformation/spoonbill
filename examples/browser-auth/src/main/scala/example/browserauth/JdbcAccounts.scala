@@ -173,11 +173,11 @@ final class JdbcAccounts(
   val browser = new BrowserAuthentication[Future, Page, Principal](
     persistence,
     Presentation.policy,
-    BrowserConfiguration(
+    BrowserConfiguration.create(
       BrowserProviderScope("example", "session"),
       Set(origin),
       secureCookies = origin.startsWith("https://")
-    ),
+    ).fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity),
     clock = clock,
     snapshots = snapshots,
     sensitiveAccess = view =>

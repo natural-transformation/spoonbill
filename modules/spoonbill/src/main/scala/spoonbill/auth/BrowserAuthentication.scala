@@ -9,6 +9,7 @@ import spoonbill.core.auth.{
   BrowserConfiguration,
   BrowserContinuation,
   BrowserOwnership,
+  BrowserPolicyValidation,
   CeremonyId
 }
 import spoonbill.Qsid
@@ -59,7 +60,6 @@ final class BrowserAuthentication[F[_], S, P](
   samePrincipal: (P, P) => Boolean = (left: P, right: P) => left == right,
   onCapacityWarning: BrowserCapacityWarning => Unit = (_: BrowserCapacityWarning) => ()
 )(using F: Effect[F]) {
-  require(configuration.errors.isEmpty, configuration.errors.mkString("; "))
   require(configuration.scope == persistence.scope, "Browser/provider scope mismatch")
   require(persistence.capabilities.atomicHostPreparation, "Provider cannot atomically prepare with the host store")
   private val shared = persistence.capabilities.ownership == BrowserOwnership.SharedViews
@@ -145,11 +145,11 @@ final class BrowserAuthentication[F[_], S, P](
       pairs.map(pair => scala.util.Try(java.net.URLDecoder.decode(pair.takeWhile(_ != '='), "UTF-8")).toOption)
     val duplicates = names.exists(name => decoded.count(_.contains(name)) > 1)
     val token      = request.cookie(configuration.sessionCookieName)
-    if (duplicates || decoded.exists(_.isEmpty) || token.exists(!_.matches("[A-Za-z0-9_-]{43}"))) None
+    if (duplicates || decoded.exists(_.isEmpty) || token.exists(value => !BrowserPolicyValidation.token(value))) None
     else
       request
         .cookie(configuration.bindingCookieName)
-        .filter(_.matches("[A-Za-z0-9_-]{43}"))
+        .filter(BrowserPolicyValidation.token)
         .map(_ -> request.cookie(configuration.sessionCookieName))
   }
   private def capture(request: Request.Head, activate: Boolean): F[BrowserIdentity[P]] =

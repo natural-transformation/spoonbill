@@ -71,8 +71,9 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
     def connection(): ConnectionId = ConnectionId.fromUuid(id())
     val time                       = new AtomicReference(start)
     val freshPages                 = new AtomicInteger()
-    val configuration              = BrowserConfiguration(BrowserProviderScope("test", "browser"), Set(origin),
+    val configuration              = BrowserConfiguration.create(BrowserProviderScope("test", "browser"), Set(origin),
       capacityWarningPercent = warningPercent)
+      .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity)
     val provider = new InMemoryBrowserPersistence[Future, Map[UUID, HostPrincipal[String]], String](
       Map.empty,
       new InMemoryBrowserPersistence.Host[Map[UUID, HostPrincipal[String]], String] {
