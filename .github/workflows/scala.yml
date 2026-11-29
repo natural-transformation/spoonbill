@@ -67,6 +67,7 @@ jobs:
           misc/browser-auth-completion-loss-tests.mjs \
           misc/core-purity-tests.mjs \
           misc/split-packages-tests.mjs \
+          misc/package-layout-tests.mjs \
           misc/performance-regression-tests.mjs
 
     - name: Verify the pure core boundary

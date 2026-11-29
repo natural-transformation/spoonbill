@@ -10,7 +10,7 @@ val guardedSources = file("guarded").getAbsoluteFile
 val localOnlySources = file("local-only").getAbsoluteFile
 // Aliases for the core types that 12.0 moved, so the guarded sources compile
 // against 8.0.1 too. Shared with the other benchmark preparers.
-val before12Aliases = file("../performance-support/before-12/CoreAliases.scala").getAbsoluteFile
+val before12Aliases = file("../performance-support/before-12/AuthAliases.scala").getAbsoluteFile
 val jdbcDrivers = Seq(
   "org.postgresql" % "postgresql" % "42.7.13",
   "com.zaxxer"     % "HikariCP"   % "5.1.0"

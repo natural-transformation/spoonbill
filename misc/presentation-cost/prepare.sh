@@ -11,7 +11,7 @@ output="$3"
 # the core types that 12.0 moved.
 sources="file(\"$here/PresentationBenchmark.scala\")"
 if [[ "$(bash "$here/../performance-support/package-layout.sh" "$checkout")" == before-12 ]]; then
-  sources="$sources, file(\"$here/../performance-support/before-12/CoreAliases.scala\")"
+  sources="$sources, file(\"$here/../performance-support/before-12/SecurityAliases.scala\")"
 fi
 mkdir -p "$(dirname -- "$output")"
 (cd "$checkout" && sbt --batch --supershell=false -Dsbt.server.autostart=false \
