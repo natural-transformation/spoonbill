@@ -5,7 +5,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import spoonbill.core.auth.{BrowserAuthorityStamp, BrowserChallenge, CeremonyId}
 import spoonbill.core.security.Identifiers.ConnectionId
-import spoonbill.core.security.ViewFence
+import spoonbill.core.security.{Sha256Digest, ViewFence}
 import spoonbill.security.transaction.TransactionFailure
 import spoonbill.server.BrowserSessionToken
 
@@ -22,7 +22,7 @@ final class BrowserReplacementCeremony private[auth] (
   val challenge: Option[BrowserChallenge]
 ) {
   private[auth] val admitted    = new AtomicReference[Option[AnyRef]](None)
-  def browserKey: Vector[Byte]  = view.identity.authorityStamp.bindingKey
+  def browserKey: Sha256Digest  = view.identity.authorityStamp.bindingKey
   override def toString: String = "BrowserReplacementCeremony(<redacted>)"
 }
 

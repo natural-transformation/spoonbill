@@ -7,11 +7,12 @@ import org.scalatest.matchers.should.Matchers
 import spoonbill.core.auth.{BrowserPersistenceLimits, BrowserReplacementSlot, BrowserRetentionPolicy}
 import spoonbill.Qsid
 import spoonbill.core.security.Identifiers.ConnectionId
+import spoonbill.core.security.Sha256Digest
 
 class MemoryBrowserRecordMachineSpec extends AnyFlatSpec with Matchers {
   import MemoryBrowserRecordMachine.*
   private val start      = Instant.parse("2026-01-01T00:00:00Z")
-  private val bindingKey = Vector[Byte](1)
+  private val bindingKey = Sha256Digest.ofUtf8("binding")
   private val qsid       = Qsid("device", "view")
   private val owner      = new UUID(1L, 1L)
   private val connection = ConnectionId.fromUuid(new UUID(2L, 2L))
@@ -39,7 +40,7 @@ class MemoryBrowserRecordMachineSpec extends AnyFlatSpec with Matchers {
   it should "retire expired authority before reclaiming its retained session history" in {
     val id           = new UUID(3L, 3L)
     val completionId = new UUID(4L, 4L)
-    val credential   = Vector[Byte](2)
+    val credential   = Sha256Digest.ofUtf8("credential")
     val authenticated = original.copy(
       slots = Map(bindingKey -> BrowserReplacementSlot(4L, Some(id))),
       sessions = Map(id -> Session(id, bindingKey, credential, 4L, start, completionId, Some(4L))),
@@ -69,8 +70,8 @@ class MemoryBrowserRecordMachineSpec extends AnyFlatSpec with Matchers {
   "Binding admission" should "retain existing slots and refuse new ones before exceeding capacity" in {
     val bounded = limits.copy(retainedBindings = 1, anonymousBindings = 1)
     captureBinding(original, bindingKey, true, bounded, 10) shouldBe Right(original)
-    captureBinding(original, Vector[Byte](2), true, bounded, 10) shouldBe Left(BrowserFailure.Denied)
-    captureBinding(original, Vector[Byte](2), false, bounded, 10) shouldBe Left(BrowserFailure.Capacity)
+    captureBinding(original, Sha256Digest.ofUtf8("other binding"), true, bounded, 10) shouldBe Left(BrowserFailure.Denied)
+    captureBinding(original, Sha256Digest.ofUtf8("other binding"), false, bounded, 10) shouldBe Left(BrowserFailure.Capacity)
   }
 
   "View claiming" should "allow a fresh owner at the same bounded slot but never reuse a live connection" in {
@@ -127,7 +128,7 @@ class MemoryBrowserRecordMachineSpec extends AnyFlatSpec with Matchers {
     val exhaustId  = new UUID(5L, 5L)
     val ackedId    = new UUID(6L, 6L)
     val withCompletions = original.copy(
-      sessions = Map(sessionId -> Session(sessionId, bindingKey, Vector[Byte](2), 4L, start.plusSeconds(10), availId)),
+      sessions = Map(sessionId -> Session(sessionId, bindingKey, Sha256Digest.ofUtf8("credential"), 4L, start.plusSeconds(10), availId)),
       completions = Map(
         availId   -> Completion(sessionId, availId, start.plusSeconds(10), Delivery.Available("secret")),
         exhaustId -> Completion(sessionId, exhaustId, start.plusSeconds(10), Delivery.Exhausted(3)),
@@ -140,7 +141,7 @@ class MemoryBrowserRecordMachineSpec extends AnyFlatSpec with Matchers {
     loggedOut.completions(availId).delivery shouldBe Delivery.Erased
     loggedOut.completions(exhaustId).delivery shouldBe Delivery.Erased
     loggedOut.completions(ackedId).delivery shouldBe Delivery.Acknowledged
-    logout(original, Vector[Byte](2)) shouldBe Right(None)
+    logout(original, Sha256Digest.ofUtf8("other binding")) shouldBe Right(None)
     logout(original.copy(slots = Map(bindingKey -> BrowserReplacementSlot(Long.MaxValue, None))), bindingKey) shouldBe
       Left(BrowserFailure.Capacity)
   }

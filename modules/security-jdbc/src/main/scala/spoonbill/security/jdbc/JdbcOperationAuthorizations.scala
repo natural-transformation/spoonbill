@@ -16,7 +16,8 @@ import spoonbill.core.security.{
   OperationAuthorizationState,
   OperationBinding,
   ReservationDecision,
-  ReservationPolicy
+  ReservationPolicy,
+  Sha256Digest
 }
 import spoonbill.security.*
 import spoonbill.core.security.Identifiers.*
@@ -339,7 +340,7 @@ final class JdbcOperationAuthorizations(
         if (!rows.next()) None
         else Some(DurableInvocationRecord(OperationInvocation(id,
           OperationAuthorizationId.fromUuid(rows.getObject("grant_id", classOf[UUID])), readBinding(rows),
-          RequestDigest.fromBytes(rows.getBytes("request_digest")).fold(_ => refuse(JdbcOperationError.StorageFailure), identity)),
+          Sha256Digest.fromBytes(rows.getBytes("request_digest")).fold(_ => refuse(JdbcOperationError.StorageFailure), identity)),
           InvocationStatus.valueOf(rows.getString("status"))))
       }
     }

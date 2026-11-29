@@ -24,7 +24,8 @@ import spoonbill.core.security.{
   OperationAuthorization,
   OperationAuthorizationState,
   OperationBinding,
-  ReservationPolicy
+  ReservationPolicy,
+  Sha256Digest
 }
 import spoonbill.performance.PerformanceProbe
 import spoonbill.security.*
@@ -38,8 +39,8 @@ class JdbcOperationAuthorizationsSpec extends AnyFlatSpec with Matchers with Eve
   private val initialTime = Instant.parse("2026-10-07T12:00:00Z")
   private val waitSeconds = 10L
   private def accepted[E, A](result: Either[E, A]): A = result.fold(error => fail(error.toString), identity)
-  private def digest(intent: String = "v1:change-preference:compact"): RequestDigest =
-    accepted(RequestDigest.fromBytes(MessageDigest.getInstance("SHA-256").digest(intent.getBytes(java.nio.charset.StandardCharsets.UTF_8))))
+  private def digest(intent: String = "v1:change-preference:compact"): Sha256Digest =
+    accepted(Sha256Digest.fromBytes(MessageDigest.getInstance("SHA-256").digest(intent.getBytes(java.nio.charset.StandardCharsets.UTF_8))))
 
   private abstract class TestDataSource extends DataSource {
     def getConnection(user: String, password: String): Connection = throw new SQLFeatureNotSupportedException()

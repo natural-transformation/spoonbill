@@ -8,7 +8,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.compiletime.testing.typeChecks
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
-import spoonbill.core.security.{GrantDefinition, InvocationStatus, OperationBinding, ReservationPolicy}
+import spoonbill.core.security.{GrantDefinition, InvocationStatus, OperationBinding, ReservationPolicy, Sha256Digest}
 import spoonbill.effect.Effect
 import spoonbill.core.security.Identifiers.*
 import spoonbill.core.security.Versions.*
@@ -24,7 +24,7 @@ class OperationTransactionsSpec extends AnyFlatSpec with Matchers {
     SecurityGeneration.initial, OperationPurpose.fromUuid(id(4)), ResourceScope.fromUuid(id(5)))
   private val definition = GrantDefinition(OperationAuthorizationId.fromUuid(id(6)), binding,
     now.plusSeconds(60), ReservationPolicy.ConsumeOnAttempt)
-  private val digest = RequestDigest.fromBytes(Array.fill[Byte](32)(1)).toOption.getOrElse(fail("digest"))
+  private val digest = Sha256Digest.fromBytes(Array.fill[Byte](32)(1)).toOption.getOrElse(fail("digest"))
   private val operation = PreparedOperation(definition,
     OperationInvocation(InvocationId.fromUuid(id(7)), definition.id, binding, digest), PreparationKind.Conditional)
 

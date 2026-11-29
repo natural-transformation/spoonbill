@@ -14,6 +14,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{ExecutionContext, Future, Promise, blocking}
 import scala.util.Using
 import spoonbill.performance.PerformanceProbe
+import spoonbill.core.security.Sha256Digest
 
 /** Opt in with a disposable PostgreSQL JDBC URL. No in-memory SQL substitute is
   * used: row locking, restart recovery and transaction rollback are exercised on
@@ -21,11 +22,11 @@ import spoonbill.performance.PerformanceProbe
   */
 class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
   private val initialTime = Instant.parse("2026-10-05T12:00:00Z")
-  private def accepted[A](result: Either[JdbcAuthError, A]): A = result.fold(error => fail(error.toString), identity)
-  private def digest(): Digest256 = {
+  private def accepted[E, A](result: Either[E, A]): A = result.fold(error => fail(error.toString), identity)
+  private def digest(): Sha256Digest = {
     val random = new Array[Byte](32)
     new SecureRandom().nextBytes(random)
-    accepted(Digest256.fromBytes(MessageDigest.getInstance("SHA-256").digest(random)))
+    accepted(Sha256Digest.fromBytes(MessageDigest.getInstance("SHA-256").digest(random)))
   }
 
   private class Fixture {
@@ -69,7 +70,7 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
         acknowledged BOOLEAN NOT NULL DEFAULT FALSE)"""))
     }
 
-    def prepared(binding: Digest256, generation: Long): PreparedBrowserSession =
+    def prepared(binding: Sha256Digest, generation: Long): PreparedBrowserSession =
       PreparedBrowserSession(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), binding, digest(), generation,
         initialTime.plusSeconds(600), initialTime.plusSeconds(60))
 
@@ -749,16 +750,5 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
     store.validateView("first", binding, owner, epoch) shouldBe Left(JdbcAuthError.StaleViewFence)
     store.validateView("first", binding, newOwner, newEpoch) shouldBe Right(())
     store.claimView("bad\nview", binding, UUID.randomUUID()) shouldBe Left(JdbcAuthError.InvalidViewId)
-  }
-
-  "Credential hashes" should "copy mutable input and keep diagnostics redacted" in {
-    val bytes = Array.fill[Byte](32)(1)
-    val value = accepted(Digest256.fromBytes(bytes))
-    bytes(0) = 9
-    val copy = value.bytes
-    copy(0) = 7
-    value.bytes(0) shouldBe 1.toByte
-    value.toString shouldBe "Digest256(<redacted>)"
-    Digest256.fromBytes(Array.emptyByteArray) shouldBe Left(JdbcAuthError.InvalidDigest)
   }
 }

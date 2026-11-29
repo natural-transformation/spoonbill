@@ -4,11 +4,12 @@ import java.time.Instant
 import java.util.concurrent.atomic.AtomicReference
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+import spoonbill.core.security.Sha256Digest
 
 class DomainPolicySpec extends AnyFlatSpec with Matchers {
   private val start    = Instant.parse("2026-11-28T00:00:00Z")
-  private val browserA = Vector.fill[Byte](32)(1)
-  private val browserB = Vector.fill[Byte](32)(2)
+  private val browserA = Sha256Digest.ofUtf8("browser A")
+  private val browserB = Sha256Digest.ofUtf8("browser B")
 
   "DomainPolicy.RateLimit" should "bound mixed username and UUID attempts per browser and recover after the 60s window" in {
     val bob   = DomainPolicy.accounts.find(_.name == "bob").get

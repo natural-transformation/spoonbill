@@ -7,7 +7,7 @@ import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import scala.concurrent.{ExecutionContext, Promise as ScalaPromise}
-import spoonbill.core.security.{InvocationStatus, OperationBinding}
+import spoonbill.core.security.{InvocationStatus, OperationBinding, Sha256Digest}
 import spoonbill.effect.Effect
 import spoonbill.security.*
 import spoonbill.core.security.Identifiers.*
@@ -25,7 +25,7 @@ object OperationTransactionsSpec extends ZIOSpecDefault {
   private val binding = OperationBinding(SubjectId.fromUuid(id(1)), RealmId.fromUuid(id(2)),
     AuthSessionId.fromUuid(id(3)), SecurityGeneration.initial,
     OperationPurpose.fromUuid(id(4)), ResourceScope.fromUuid(id(5)))
-  private val digest = RequestDigest.fromBytes(Array.fill[Byte](32)(1))
+  private val digest = Sha256Digest.fromBytes(Array.fill[Byte](32)(1))
     .fold(_ => throw new IllegalStateException("test digest"), identity)
   private def accepted[E, A](value: Either[E, A]): A =
     value.fold(error => throw new IllegalStateException(s"Unexpected test rejection: $error"), identity)

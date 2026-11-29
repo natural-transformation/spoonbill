@@ -7,6 +7,7 @@ import scala.util.Using
 import scala.util.control.NonFatal
 import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
 import spoonbill.snapshot.*
+import spoonbill.core.security.Sha256Digest
 
 /** Trusted host policy for the identity-bound projection. Validate subject,
   * selected scope and security generation against host data, not stored snapshot
@@ -28,10 +29,10 @@ private[jdbc] final class SnapshotStorageException(val error: ViewSnapshotError)
 final class JdbcViewSnapshots[P] private[jdbc] (
   sessions: JdbcBrowserSessions,
   viewId: String,
-  bindingHash: Digest256,
+  bindingHash: Sha256Digest,
   ownerId: UUID,
   val ownerEpoch: ViewOwnershipEpoch,
-  tokenHash: Digest256,
+  tokenHash: Sha256Digest,
   identity: SnapshotIdentity,
   format: SnapshotFormat[P],
   identityCheck: HostSnapshotIdentity
@@ -59,7 +60,7 @@ private[jdbc] final class JdbcViewSnapshotData[P](
   realm: String,
   namespace: String,
   viewId: String,
-  bindingHash: Digest256,
+  bindingHash: Sha256Digest,
   ownerId: UUID,
   ownerEpoch: ViewOwnershipEpoch,
   identity: SnapshotIdentity,

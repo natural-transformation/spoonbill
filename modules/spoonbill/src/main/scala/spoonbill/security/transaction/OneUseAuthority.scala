@@ -3,7 +3,7 @@ package spoonbill.security.transaction
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
-import spoonbill.core.security.{GrantDefinition, OperationBinding, ReservationPolicy}
+import spoonbill.core.security.{GrantDefinition, OperationBinding, ReservationPolicy, Sha256Digest}
 import spoonbill.effect.Effect
 import spoonbill.security.*
 import spoonbill.core.security.Identifiers.{InvocationId, OperationAuthorizationId}
@@ -73,13 +73,13 @@ final class OneUseAuthorityScope(clock: () => Instant, maxOutstanding: Int = 102
   private val active = new AtomicBoolean(true)
   private val leases = new AtomicReference(List.empty[AuthorityLease])
 
-  def verified(binding: OperationBinding, digest: RequestDigest, expiresAt: Instant)
+  def verified(binding: OperationBinding, digest: Sha256Digest, expiresAt: Instant)
     : Either[OperationError, VerifiedEvidence] = synchronized {
     allocate(binding, digest, expiresAt, PreparationKind.Verified)
       .map { case (operation, lease) => new VerifiedEvidence(this, operation, lease) }
   }
 
-  def conditional(binding: OperationBinding, digest: RequestDigest, expiresAt: Instant)
+  def conditional(binding: OperationBinding, digest: Sha256Digest, expiresAt: Instant)
     : Either[OperationError, ConditionalEvidence] = synchronized {
     allocate(binding, digest, expiresAt, PreparationKind.Conditional)
       .map { case (operation, lease) => new ConditionalEvidence(this, operation, lease) }
@@ -118,7 +118,7 @@ final class OneUseAuthorityScope(clock: () => Instant, maxOutstanding: Int = 102
   private def release(lease: AuthorityLease): Unit =
     leases.set(leases.get().filterNot(_ eq lease))
 
-  private def allocate(binding: OperationBinding, digest: RequestDigest, expiresAt: Instant, kind: PreparationKind)
+  private def allocate(binding: OperationBinding, digest: Sha256Digest, expiresAt: Instant, kind: PreparationKind)
     : Either[OperationError, (PreparedOperation, AuthorityLease)] = {
     val now = clock()
     val retained = leases.get().filter { lease =>

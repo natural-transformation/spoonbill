@@ -7,6 +7,7 @@ import java.util.UUID
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
 import scala.util.Try
+import spoonbill.core.security.Sha256Digest
 
 /**
  * Public synthetic fixtures. Real applications supply their account store,
@@ -47,9 +48,9 @@ object DomainPolicy {
    */
   final class RateLimit(clock: () => Instant) {
     private var observed = Instant.MIN
-    private var browsers = Map.empty[Vector[Byte], (Instant, Int)]
-    private var tuples   = Map.empty[(Vector[Byte], String), (Instant, Int)]
-    def admit(browser: Vector[Byte], username: String): Boolean = synchronized {
+    private var browsers = Map.empty[Sha256Digest, (Instant, Int)]
+    private var tuples   = Map.empty[(Sha256Digest, String), (Instant, Int)]
+    def admit(browser: Sha256Digest, username: String): Boolean = synchronized {
       val sample = clock()
       if (sample.isAfter(observed)) observed = sample
       val time = observed

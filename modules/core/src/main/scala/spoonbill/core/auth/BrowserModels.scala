@@ -2,6 +2,7 @@ package spoonbill.core.auth
 
 import java.time.Instant
 import java.util.UUID
+import spoonbill.core.security.Sha256Digest
 
 /** Decoded lookup metadata, never evidence that a proof was verified. */
 final case class CeremonyId(value: UUID)
@@ -9,7 +10,7 @@ final case class CeremonyId(value: UUID)
 final case class HostPrincipalStamp(subject: String, securityVersion: Long, policyVersion: Long, expiresAt: Instant)
 
 final case class BrowserAuthorityStamp(
-  bindingKey: Vector[Byte],
+  bindingKey: Sha256Digest,
   generation: Long,
   sessionId: Option[UUID],
   host: Option[HostPrincipalStamp]
@@ -62,18 +63,18 @@ enum BrowserCeremonyError {
 final case class BrowserCeremonyRecord(
   id: CeremonyId,
   completionId: UUID,
-  bindingKey: Vector[Byte],
+  bindingKey: Sha256Digest,
   generation: Long,
   purpose: String,
   expiresAt: Instant,
   challenge: Option[BrowserChallenge] = None,
   phase: BrowserCeremonyPhase = BrowserCeremonyPhase.Begun
 ) {
-  require(bindingKey.size == 32 && generation >= 0)
+  require(generation >= 0)
   require(purpose.nonEmpty && purpose.length <= 96)
 
   def validate(
-    binding: Vector[Byte],
+    binding: Sha256Digest,
     currentGeneration: Long,
     expectedPurpose: String,
     now: Instant

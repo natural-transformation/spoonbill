@@ -16,7 +16,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.util.Using
-import spoonbill.core.security.{InvocationStatus, OperationBinding}
+import spoonbill.core.security.{InvocationStatus, OperationBinding, Sha256Digest}
 import spoonbill.effect.Effect
 import spoonbill.performance.PerformanceProbe
 import spoonbill.security.*
@@ -35,8 +35,8 @@ class JdbcOperationOutcomesSpec extends AnyFlatSpec with Matchers {
   private def accepted[E, A](value: Either[E, A]): A = value.fold(error => fail(error.toString), identity)
   private def result[A](value: Future[A]): A = Await.result(value, waitSeconds.seconds)
   private def await(latch: CountDownLatch): Unit = latch.await(waitSeconds, TimeUnit.SECONDS) shouldBe true
-  private def digest(text: String = "v1:change-preference:compact"): RequestDigest = accepted(
-    RequestDigest.fromBytes(MessageDigest.getInstance("SHA-256").digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8))))
+  private def digest(text: String = "v1:change-preference:compact"): Sha256Digest = accepted(
+    Sha256Digest.fromBytes(MessageDigest.getInstance("SHA-256").digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8))))
 
   private abstract class TestDataSource extends DataSource {
     def getConnection(user: String, password: String): Connection = throw new SQLFeatureNotSupportedException()
@@ -460,7 +460,7 @@ class JdbcOperationOutcomesSpec extends AnyFlatSpec with Matchers {
     }
     def browser(source: DataSource) = new JdbcBrowserSessions(source, "lifecycle-test", "session", () => db.clock.get(), hooks)
     Using.resource(db.dataSource.getConnection)(browser(db.dataSource).initialize)
-    val binding = accepted(Digest256.fromBytes(new Array[Byte](32)))
+    val binding = accepted(Sha256Digest.fromBytes(new Array[Byte](32)))
     Using.resource(new LifecycleFaults(db, rollbackAfter = Some(false))) { fault =>
       browser(fault.source).claimExistingView("lifecycle-view", binding, UUID.randomUUID()) shouldBe
         Left(JdbcAuthError.StorageFailure)
@@ -477,7 +477,7 @@ class JdbcOperationOutcomesSpec extends AnyFlatSpec with Matchers {
     }
     def browser(source: DataSource) = new JdbcBrowserSessions(source, "lifecycle-test", "session", () => db.clock.get(), hooks)
     Using.resource(db.dataSource.getConnection)(browser(db.dataSource).initialize)
-    val binding = accepted(Digest256.fromBytes(new Array[Byte](32)))
+    val binding = accepted(Sha256Digest.fromBytes(new Array[Byte](32)))
     val expected = SnapshotIdentity(accepted(SnapshotKeys.Subject.parse("lifecycle-subject")),
       accepted(SnapshotKeys.Scope.parse("lifecycle-scope")), UUID.randomUUID(), SecurityGeneration.initial, SlotGeneration.initial)
     val identityCheck = new HostSnapshotIdentity {
@@ -499,7 +499,7 @@ class JdbcOperationOutcomesSpec extends AnyFlatSpec with Matchers {
         def isCurrent(connection: Connection, sessionId: UUID, now: Instant): Boolean = true
         def acknowledge(connection: Connection, completionId: UUID, sessionId: UUID, now: Instant): Unit = ()
       }
-      val binding = accepted(Digest256.fromBytes(new Array[Byte](32)))
+      val binding = accepted(Sha256Digest.fromBytes(new Array[Byte](32)))
       Using.resource(new LifecycleFaults(db, abortFails = abortFails, borrowWithWork = true)) { fault =>
         val browser = new JdbcBrowserSessions(fault.source, "lifecycle-test", "session", () => db.clock.get(), hooks)
         browser.captureExistingSlotGeneration(binding) shouldBe Left(JdbcAuthError.StorageFailure)
