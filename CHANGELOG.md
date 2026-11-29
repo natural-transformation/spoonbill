@@ -41,6 +41,14 @@
   byte vector, and no longer check their length. `RequestDigest.fromBytes` and
   `Digest256.fromBytes` become `Sha256Digest.fromBytes`, and
   `JdbcAuthError.InvalidDigest` is removed.
+- Breaking: `BrowserConfiguration` has a private constructor. Build one with
+  `BrowserConfiguration.create(...)`, which takes the same parameters and
+  defaults and returns the configuration or one message for each broken rule;
+  `errors` is removed, since every configuration is now valid. The cookie,
+  origin and logout rules live once, in `spoonbill.core.auth.BrowserPolicyValidation`,
+  which `AuthenticationCompletionConfig` checks too, so its messages change
+  wording. The same object holds the syntax of binding and session tokens,
+  which every route and both providers now read from there.
 - Fix: every run of the effect that `toSpoonbill` returns for an fs2 stream
   converts the stream anew. A second run used to give the stream of the first
   run again, which had ended. Two runs at the same time fed one queue, so one

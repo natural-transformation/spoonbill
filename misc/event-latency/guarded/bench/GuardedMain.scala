@@ -124,7 +124,8 @@ object GuardedMain {
     val browser = new BrowserAuthentication[Future, Counter, String](
       persistence,
       presentation,
-      BrowserConfiguration(scope, Set(origin), secureCookies = false)
+      BrowserConfiguration.create(scope, Set(origin), secureCookies = false)
+        .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity)
     )
     val config = browser.configure(
       SpoonbillServiceConfig[Future, Counter, Any](

@@ -32,7 +32,8 @@ class SessionsServiceSpec extends AnyFlatSpec with Matchers {
     val time          = new AtomicReference(Instant.parse("2026-10-17T00:00:00Z"))
     val loaded        = new AtomicInteger()
     val failLoad      = new java.util.concurrent.atomic.AtomicBoolean()
-    val configuration = BrowserConfiguration(BrowserProviderScope("route-test", "browser"), Set("https://app.example"))
+    val configuration = BrowserConfiguration.create(BrowserProviderScope("route-test", "browser"), Set("https://app.example"))
+      .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity)
     val provider = new InMemoryBrowserPersistence[Future, Unit, String](
       (),
       new InMemoryBrowserPersistence.Host[Unit, String] {
