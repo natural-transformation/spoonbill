@@ -807,7 +807,9 @@ class JdbcOperationAuthorizationsSpec extends AnyFlatSpec with Matchers with Eve
     }
     Using.resource(db.dataSource.getConnection) { connection =>
       all.foreach { case (definition, state) =>
-        val original = OperationAuthorization(definition.id, definition.binding, definition.expiresAt, definition.policy, state)
+        val original = OperationAuthorization
+          .reconstitute(definition.id, definition.binding, definition.expiresAt, definition.policy, state)
+          .getOrElse(fail(s"Not a grant: $state"))
         val expected = if (definition.binding == db.binding) original.revoke.state else state
         db.query(connection, "SELECT state,owner_invocation,invalidation FROM spoonbill_operation_grant WHERE grant_id=?") { statement =>
           statement.setObject(1, definition.id.toUuid)

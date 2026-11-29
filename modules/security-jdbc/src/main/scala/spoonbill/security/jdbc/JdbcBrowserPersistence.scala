@@ -1143,16 +1143,18 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
         val challenge = Option(rows.getString(7)).map(subject =>
           BrowserChallenge(subject, rows.getLong(8), rows.getLong(9), rows.getString(10))
         )
-        BrowserCeremonyRecord(
-          id,
-          rows.getObject(1, classOf[UUID]),
-          stored(rows.getBytes(2)),
-          rows.getLong(3),
-          rows.getString(4),
-          rows.getTimestamp(5).toInstant,
-          challenge,
-          BrowserCeremonyPhase.valueOf(rows.getString(6))
-        )
+        BrowserCeremonyRecord
+          .reconstitute(
+            id,
+            rows.getObject(1, classOf[UUID]),
+            stored(rows.getBytes(2)),
+            rows.getLong(3),
+            rows.getString(4),
+            rows.getTimestamp(5).toInstant,
+            challenge,
+            BrowserCeremonyPhase.valueOf(rows.getString(6))
+          )
+          .getOrElse(reject(OperationError.StorageFailure))
       }
     }
   private def save(connection: Connection, value: BrowserCeremonyRecord): Unit =
@@ -1197,7 +1199,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
           }
       }
     if (perBinding >= limits.ceremoniesPerBinding) reject(OperationError.CapacityExceeded)
-    val record = BrowserCeremonyRecord(
+    val record = BrowserCeremonyRecord.begin(
       CeremonyId(retention.identifier(connection)),
       retention.identifier(connection),
       digest(view.identity.binding),

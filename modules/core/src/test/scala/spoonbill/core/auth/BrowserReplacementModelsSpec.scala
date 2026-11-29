@@ -134,7 +134,10 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
       BrowserCeremonyPhase.Committed,
       BrowserCeremonyPhase.NotCommitted
     ).foreach { phase =>
-      prepare(value = attempt.copy(ceremony = ceremony.copy(phase = phase))) shouldBe Left(BrowserCeremonyError.Used)
+      // A begun ceremony has no challenge yet.
+      val challenge = if (phase == BrowserCeremonyPhase.Begun) None else ceremony.challenge
+      prepare(value = attempt.copy(ceremony = ceremony.copy(phase = phase, challenge = challenge))) shouldBe
+        Left(BrowserCeremonyError.Used)
     }
   }
 
@@ -198,31 +201,15 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
   it should "refuse to reserve an anonymous slot" in {
     val reservation = accepted(prepare())
     slot(3L, None).reserve(reservation) shouldBe Left(BrowserSlotError.Denied)
-    // An anonymous slot has no predecessor to replace, even for a reservation
-    // that skipped prepare through the public case-class mirror.
-    val anonymous = attempt.copy(
-      ceremony = reservation.attempt.ceremony,
-      predecessor = predecessor.copy(authority = predecessor.authority.copy(sessionId = None))
-    )
-    val unchecked = BrowserReplacementReservation.fromProduct((anonymous, successor, reservation.expiresAt))
-    slot(3L, None).reserve(unchecked) shouldBe Left(BrowserSlotError.Denied)
   }
 
-  it should "refuse a replacement whose identifiers are missing, never throw or store it" in {
+  it should "build no replacement whose identifiers are missing" in {
     prepare(next = successor.copy(sessionId = null)) shouldBe Left(BrowserCeremonyError.Denied)
     val reservation = accepted(prepare())
-    // Reservations that skipped prepare through the public case-class mirror.
-    def built(id: CeremonyId, next: BrowserReplacementSuccessor = successor) =
-      BrowserReplacementReservation.fromProduct(
-        (reservation.attempt.copy(ceremony = reservation.attempt.ceremony.copy(id = id)), next, reservation.expiresAt)
-      )
-    val original = slot(3L, Some(uuid(3)))
-    original.reserve(built(null)) shouldBe Left(BrowserSlotError.Denied)
-    original.reserve(built(CeremonyId(null))) shouldBe Left(BrowserSlotError.Denied)
-    original.reserve(built(ceremony.id, successor.copy(sessionId = null))) shouldBe Left(BrowserSlotError.Denied)
-    val pending = accepted(original.reserve(reservation))
-    pending.activateReplacement(built(ceremony.id, successor.copy(sessionId = null)), now) shouldBe
-      Left(BrowserSlotError.Denied)
+    an[IllegalArgumentException] should be thrownBy reservation.attempt.ceremony.copy(id = null)
+    an[IllegalArgumentException] should be thrownBy reservation.attempt.ceremony.copy(id = CeremonyId(null))
+    val missing = successor.copy(sessionId = null)
+    BrowserReplacementReservation.reconstitute(reservation.attempt, missing, deliveryDeadline) shouldBe None
   }
 
   it should "reject a reservation whose generation cannot advance at activation" in {
@@ -285,5 +272,76 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
         BrowserCeremonyError.Denied
       )
     }
+  }
+
+  "Reconstituting a replacement reservation" should "rebuild what prepare built and nothing that it refuses" in {
+    val reservation = accepted(prepare())
+    val committed   = reservation.attempt.ceremony
+    def rebuilt(
+      value: BrowserReplacementAttempt = reservation.attempt,
+      next: BrowserReplacementSuccessor = successor,
+      deadline: Instant = deliveryDeadline
+    ) = BrowserReplacementReservation.reconstitute(value, next, deadline)
+    rebuilt() shouldBe Some(reservation)
+    // Only a committed ceremony holds a reservation.
+    rebuilt(value = attempt) shouldBe None
+    Vector(
+      reservation.attempt.copy(ceremony = committed.copy(bindingKey = Sha256Digest.ofUtf8("other binding"))),
+      reservation.attempt.copy(ceremony = committed.copy(generation = 4L)),
+      reservation.attempt.copy(ceremony =
+        committed.copy(challenge = Some(BrowserChallenge("other", 11L, 2L, "proof")))
+      ),
+      reservation.attempt.copy(predecessor = predecessor.copy(credentialHash = null)),
+      // An anonymous predecessor has nothing to replace.
+      reservation.attempt.copy(predecessor =
+        predecessor.copy(authority = predecessor.authority.copy(sessionId = None))
+      ),
+      reservation.attempt.copy(predecessor = predecessor.copy(authority = predecessor.authority.copy(host = None))),
+      reservation.attempt.copy(predecessor = null),
+      reservation.attempt.copy(ceremony = null),
+      null
+    ).foreach(value => rebuilt(value = value) shouldBe None)
+    Vector(
+      successor.copy(sessionId = uuid(3)),
+      successor.copy(credentialHash = oldCredential),
+      successor.copy(credentialHash = null),
+      successor.copy(principal = successor.principal.copy(subject = "other")),
+      successor.copy(principal = successor.principal.copy(securityVersion = 6L)),
+      successor.copy(principal = null),
+      successor.copy(expiresAt = successor.principal.expiresAt.plusSeconds(1)),
+      null
+    ).foreach(next => rebuilt(next = next) shouldBe None)
+    // The deadline is no later than the ceremony's and the successor's; the
+    // clock is not checked, since a stored reservation may have expired since.
+    rebuilt(deadline = committed.expiresAt) shouldBe Some(reservation.copy(expiresAt = committed.expiresAt))
+    rebuilt(deadline = committed.expiresAt.plusSeconds(1)) shouldBe None
+    val shorter = successor.copy(expiresAt = now.plusSeconds(90))
+    rebuilt(next = shorter, deadline = now.plusSeconds(90)).map(_.expiresAt) shouldBe Some(now.plusSeconds(90))
+    rebuilt(next = shorter, deadline = now.plusSeconds(91)) shouldBe None
+    rebuilt(deadline = null) shouldBe None
+  }
+
+  it should "check the same rules when built by the mirror or the JVM constructor" in {
+    val reservation = accepted(prepare())
+    // The case-class mirror's fromProduct is public, even to Scala code.
+    BrowserReplacementReservation.fromProduct((reservation.attempt, successor, deliveryDeadline)) shouldBe reservation
+    // A missing successor or predecessor used to reach the slot and recover and throw there.
+    an[IllegalArgumentException] should be thrownBy
+      BrowserReplacementReservation.fromProduct((reservation.attempt, null, deliveryDeadline))
+    an[IllegalArgumentException] should be thrownBy
+      BrowserReplacementReservation.fromProduct(
+        (reservation.attempt.copy(predecessor = null), successor, deliveryDeadline)
+      )
+    an[IllegalArgumentException] should be thrownBy BrowserReplacementReservation.fromProduct(
+      (attempt, successor, deliveryDeadline)
+    )
+    // Scala's private constructor is public in bytecode, so Java code can call it.
+    val constructor = classOf[BrowserReplacementReservation].getDeclaredConstructors.head
+    constructor.setAccessible(true)
+    constructor.newInstance(reservation.attempt, successor, deliveryDeadline) shouldBe reservation
+    val refused = intercept[java.lang.reflect.InvocationTargetException](
+      constructor.newInstance(reservation.attempt, null, deliveryDeadline)
+    )
+    refused.getCause shouldBe an[IllegalArgumentException]
   }
 }

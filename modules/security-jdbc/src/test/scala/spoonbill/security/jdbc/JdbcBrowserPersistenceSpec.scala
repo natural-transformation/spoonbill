@@ -1051,6 +1051,26 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     } finally await(provider.close())
   }
 
+  it should "report a stored ceremony that no transition reaches as a storage failure" in Using.resource(new Fixture) { db =>
+    val provider = db.persistence
+    val ceremony = accepted(await(provider.begin(open(provider), "login")))
+    // Only binding a challenge moves a begun ceremony to challenged, so a begun
+    // row that carries a challenge was not written by the provider.
+    Using.resource(db.source.getConnection) { connection =>
+      Using.resource(
+        connection.prepareStatement(
+          """UPDATE spoonbill_auth_ceremony SET subject_key='subject',credential_version=1,policy_version=1,
+          challenge_reference='proof' WHERE realm=? AND namespace='session' AND id=? AND phase='Begun'"""
+        )
+      ) { query =>
+        query.setString(1, db.realm); query.setObject(2, ceremony.id.value)
+        query.executeUpdate() shouldBe 1
+      }
+    }
+    await(provider.bindChallenge(ceremony, BrowserChallenge("subject", 1L, 1L, "proof"))) shouldBe
+      Left(BrowserFailure.Settlement(TransactionFailure.Rejected(OperationError.StorageFailure)))
+  }
+
   it should "retain close ownership when an operation rolls back staged reclamation" in Using.resource(new Fixture) { db =>
     val provider = db.withLimits(tinyRetention)
     try {

@@ -188,7 +188,7 @@ object BrowserPreparationSpec extends ZIOSpecDefault {
     def begin(view: BrowserView[String], purpose: String): Future[Either[BrowserFailure, BrowserCeremony]] = outer {
       checked(view)
       if (durable.get().record.nonEmpty) reject(OperationError.CapacityExceeded)
-      val record = BrowserCeremonyRecord(
+      val record = BrowserCeremonyRecord.begin(
         CeremonyId(UUID.randomUUID()),
         UUID.randomUUID(),
         view.identity.authorityStamp.bindingKey,

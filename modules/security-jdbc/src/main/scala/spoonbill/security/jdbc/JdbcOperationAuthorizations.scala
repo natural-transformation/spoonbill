@@ -171,7 +171,9 @@ final class JdbcOperationAuthorizations(
         if (invocationRow(connection, invocation.invocationId).nonEmpty) refuse(JdbcOperationError.InvocationConflict)
         checkCapacity(connection, invocation.binding, grants = true)
         checkCapacity(connection, invocation.binding, grants = false)
-        val burned = initial(definition).copy(state = OperationAuthorizationState.Invalidated(GrantInvalidation.Burned))
+        val burned = OperationAuthorization
+          .burnedConditional(storedPrecision(definition))
+          .getOrElse(refuse(JdbcOperationError.DefinitionConflict))
         insertGrant(connection, GrantRow(burned, conditional = true))
         val record = DurableInvocationRecord(invocation, InvocationStatus.NotCommitted)
         insertInvocation(connection, record)
@@ -262,11 +264,15 @@ final class JdbcOperationAuthorizations(
     }
 
   private def initial(definition: GrantDefinition): OperationAuthorization =
-    OperationAuthorization(definition.id, definition.binding, definition.expiresAt.truncatedTo(ChronoUnit.MICROS),
-      definition.policy, OperationAuthorizationState.Available)
+    OperationAuthorization.create(storedPrecision(definition))
+
+  // The expiry column keeps microseconds, so a stored grant matches its
+  // definition at that precision.
+  private def storedPrecision(definition: GrantDefinition): GrantDefinition =
+    definition.copy(expiresAt = definition.expiresAt.truncatedTo(ChronoUnit.MICROS))
 
   private def checkDefinition(row: GrantRow, definition: GrantDefinition, conditional: Boolean): Unit =
-    if (row.conditional != conditional || row.authorization.copy(state = OperationAuthorizationState.Available) != initial(definition))
+    if (row.conditional != conditional || !row.authorization.matchesDefinition(storedPrecision(definition)))
       refuse(JdbcOperationError.DefinitionConflict)
 
   private def checkConditionalDefinition(definition: GrantDefinition, invocation: OperationInvocation): Unit =
@@ -328,9 +334,14 @@ final class JdbcOperationAuthorizations(
       case "Invalidated" => OperationAuthorizationState.Invalidated(invalidation.getOrElse(refuse(JdbcOperationError.StorageFailure)))
       case _ => refuse(JdbcOperationError.StorageFailure)
     }
-    GrantRow(OperationAuthorization(OperationAuthorizationId.fromUuid(rows.getObject("grant_id", classOf[UUID])),
-      readBinding(rows), rows.getTimestamp("expires_at").toInstant, ReservationPolicy.valueOf(rows.getString("policy")), state),
-      rows.getBoolean("conditional"))
+    val authorization = OperationAuthorization.reconstitute(
+      OperationAuthorizationId.fromUuid(rows.getObject("grant_id", classOf[UUID])),
+      readBinding(rows),
+      rows.getTimestamp("expires_at").toInstant,
+      ReservationPolicy.valueOf(rows.getString("policy")),
+      state
+    )
+    GrantRow(authorization.getOrElse(refuse(JdbcOperationError.StorageFailure)), rows.getBoolean("conditional"))
   }
 
   private def invocationRow(connection: Connection, id: InvocationId): Option[DurableInvocationRecord] =

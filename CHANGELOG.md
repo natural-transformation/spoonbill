@@ -63,6 +63,27 @@
   `SlotBinding`, `PendingActivation`, `ActiveSlotSession` and `SlotError` and
   the identifiers `BrowserSessionSlotId`, `BrowserBindingId`, `CompletionId`
   and `CookieNamespace` are removed with it.
+- Breaking: the ceremony record, the replacement reservation and the
+  operation grant are valid by construction. Their constructors are private to
+  their packages and check every value; outside, build them with the
+  factories:
+  - `BrowserCeremonyRecord.begin(...)` starts a ceremony, and
+    `BrowserCeremonyRecord.reconstitute(...)` reads one back. It refuses a
+    missing or out-of-range value, a begun record with a challenge and a
+    challenged one without.
+  - `BrowserReplacementReservation.reconstitute(...)` reads back a reservation
+    that `prepare` could have built: a committed ceremony, the facts that
+    `prepare` checks apart from the clock, and a deadline no later than the
+    ceremony's and the successor's. A missing successor or predecessor used to
+    make the slot and `recover` throw.
+  - `OperationAuthorization.create(definition)` issues a grant,
+    `burnedConditional(definition)` records a conditional attempt reconciled
+    before it was prepared, `reconstitute(...)` reads a grant back and refuses
+    a missing value, and `matchesDefinition(definition)` tells whether a grant
+    was issued from a definition.
+
+  The PostgreSQL provider reports a stored record that the factories refuse
+  as a storage failure.
 - Fix: every run of the effect that `toSpoonbill` returns for an fs2 stream
   converts the stream anew. A second run used to give the stream of the first
   run again, which had ended. Two runs at the same time fed one queue, so one

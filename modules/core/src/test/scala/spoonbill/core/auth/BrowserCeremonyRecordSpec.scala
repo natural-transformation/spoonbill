@@ -10,7 +10,14 @@ class BrowserCeremonyRecordSpec extends AnyFlatSpec with Matchers {
   private val time    = Instant.parse("2026-10-11T00:00:00Z")
   private val binding = Sha256Digest.ofUtf8("binding")
   private val record =
-    BrowserCeremonyRecord(CeremonyId(new UUID(0L, 1L)), new UUID(0L, 2L), binding, 3L, "login", time.plusSeconds(60))
+    BrowserCeremonyRecord.begin(
+      CeremonyId(new UUID(0L, 1L)),
+      new UUID(0L, 2L),
+      binding,
+      3L,
+      "login",
+      time.plusSeconds(60)
+    )
   private val challenge = BrowserChallenge("subject", 7L, 2L, "factor")
   private def accepted[A](value: Either[BrowserCeremonyError, A]): A =
     value.fold(error => fail(s"Unexpected rejection: $error"), identity)
@@ -58,5 +65,79 @@ class BrowserCeremonyRecordSpec extends AnyFlatSpec with Matchers {
       negative.committed shouldBe Left(BrowserCeremonyError.Used)
       negative.reconciled shouldBe negative
     }
+  }
+
+  "Reconstituting a ceremony record" should "accept only values that a ceremony reaches" in {
+    import BrowserCeremonyPhase.*
+    def rebuilt(
+      id: CeremonyId = record.id,
+      completion: UUID = record.completionId,
+      key: Sha256Digest = binding,
+      generation: Long = 3L,
+      purpose: String = "login",
+      expiresAt: Instant = record.expiresAt,
+      challenge: Option[BrowserChallenge] = None,
+      phase: BrowserCeremonyPhase = Begun
+    ) = BrowserCeremonyRecord.reconstitute(id, completion, key, generation, purpose, expiresAt, challenge, phase)
+    rebuilt() shouldBe Some(record)
+    val committed = accepted(accepted(accepted(record.bind(challenge)).admit).committed)
+    rebuilt(challenge = Some(challenge), phase = Committed) shouldBe Some(committed)
+    // Admission may follow a challenge or not, and every later phase keeps what admission had.
+    for (phase <- Vector(Admitted, Committed, NotCommitted); value <- Vector(None, Some(challenge)))
+      rebuilt(challenge = value, phase = phase).map(_.phase) shouldBe Some(phase)
+    // Only binding a challenge moves a begun ceremony to challenged.
+    rebuilt(challenge = Some(challenge), phase = Begun) shouldBe None
+    rebuilt(challenge = None, phase = Challenged) shouldBe None
+    rebuilt(challenge = Some(challenge), phase = Challenged).map(_.phase) shouldBe Some(Challenged)
+    rebuilt(purpose = "p" * 96).map(_.purpose.length) shouldBe Some(96)
+    Vector(
+      rebuilt(id = null),
+      rebuilt(id = CeremonyId(null)),
+      rebuilt(completion = null),
+      rebuilt(key = null),
+      rebuilt(generation = -1L),
+      rebuilt(purpose = null),
+      rebuilt(purpose = ""),
+      rebuilt(purpose = "p" * 97),
+      rebuilt(expiresAt = null),
+      rebuilt(challenge = null),
+      rebuilt(challenge = Some(null)),
+      rebuilt(phase = null)
+    ).foreach(_ shouldBe None)
+  }
+
+  it should "check the same rules when built by the mirror or the JVM constructor" in {
+    val challenged = accepted(record.bind(challenge))
+    // The case-class mirror's fromProduct is public, even to Scala code.
+    BrowserCeremonyRecord.fromProduct(challenged) shouldBe challenged
+    an[IllegalArgumentException] should be thrownBy BrowserCeremonyRecord.fromProduct(
+      (
+        record.id,
+        record.completionId,
+        binding,
+        3L,
+        "login",
+        record.expiresAt,
+        Some(challenge),
+        BrowserCeremonyPhase.Begun
+      )
+    )
+    // Scala's private constructor is public in bytecode, so Java code can call it.
+    val constructor = classOf[BrowserCeremonyRecord].getDeclaredConstructors.head
+    constructor.setAccessible(true)
+    constructor.newInstance(challenged.productIterator.map(_.asInstanceOf[AnyRef]).toSeq*) shouldBe challenged
+    val refused = intercept[java.lang.reflect.InvocationTargetException](
+      constructor.newInstance(
+        record.id,
+        record.completionId,
+        binding,
+        Long.box(3L),
+        "login",
+        record.expiresAt,
+        None,
+        BrowserCeremonyPhase.Challenged
+      )
+    )
+    refused.getCause shouldBe an[IllegalArgumentException]
   }
 }
