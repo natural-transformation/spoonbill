@@ -3,11 +3,10 @@ package spoonbill.security.transaction
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
-import spoonbill.core.security.{OperationBinding, ReservationPolicy}
+import spoonbill.core.security.{GrantDefinition, OperationBinding, ReservationPolicy}
 import spoonbill.effect.Effect
 import spoonbill.security.*
 import spoonbill.core.security.Identifiers.{InvocationId, OperationAuthorizationId}
-import spoonbill.security.store.GrantDefinition
 
 /** Status lookup metadata only. Possessing, copying or reconstructing this value
   * never authorizes execution or evidence issuance.

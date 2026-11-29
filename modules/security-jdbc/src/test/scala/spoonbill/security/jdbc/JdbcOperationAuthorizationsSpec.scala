@@ -18,7 +18,9 @@ import org.scalatest.matchers.should.Matchers
 import org.scalatest.time.{Millis, Seconds, Span}
 import scala.util.Using
 import spoonbill.core.security.{
+  GrantDefinition,
   GrantInvalidation,
+  InvocationStatus,
   OperationAuthorization,
   OperationAuthorizationState,
   OperationBinding,
@@ -28,7 +30,6 @@ import spoonbill.performance.PerformanceProbe
 import spoonbill.security.*
 import spoonbill.core.security.Identifiers.*
 import spoonbill.core.security.Versions.*
-import spoonbill.security.store.{GrantDefinition, InvocationStatus}
 
 /** Real PostgreSQL only. Every fixture owns a random schema and uses synthetic
   * authority/domain rows. No production URL or shared-table cleanup is allowed.

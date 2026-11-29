@@ -4,8 +4,10 @@ import {spawnSync} from 'node:child_process';
 import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 
-const script = new URL('../misc/performance-support/package-layout.sh', import.meta.url).pathname;
+// A file URL percent-encodes a space in the checkout path; Bash needs the decoded path.
+const script = fileURLToPath(new URL('./performance-support/package-layout.sh', import.meta.url));
 
 /** Builds a checkout from `{path: content}` and runs the layout probe on it. */
 function layoutOf(files) {

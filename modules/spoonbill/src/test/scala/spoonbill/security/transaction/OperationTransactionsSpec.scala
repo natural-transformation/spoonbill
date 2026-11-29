@@ -8,11 +8,10 @@ import org.scalatest.matchers.should.Matchers
 import scala.compiletime.testing.typeChecks
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
-import spoonbill.core.security.{OperationBinding, ReservationPolicy}
+import spoonbill.core.security.{GrantDefinition, InvocationStatus, OperationBinding, ReservationPolicy}
 import spoonbill.effect.Effect
 import spoonbill.core.security.Identifiers.*
 import spoonbill.core.security.Versions.*
-import spoonbill.security.store.{GrantDefinition, InvocationStatus}
 import spoonbill.security.transaction.*
 
 class OperationTransactionsSpec extends AnyFlatSpec with Matchers {

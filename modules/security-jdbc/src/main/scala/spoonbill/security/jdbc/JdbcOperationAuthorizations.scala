@@ -8,7 +8,9 @@ import javax.sql.DataSource
 import scala.util.Using
 import scala.util.control.NonFatal
 import spoonbill.core.security.{
+  GrantDefinition,
   GrantInvalidation,
+  InvocationStatus,
   OperationAuthorization,
   OperationAuthorizationError,
   OperationAuthorizationState,
@@ -19,7 +21,6 @@ import spoonbill.core.security.{
 import spoonbill.security.*
 import spoonbill.core.security.Identifiers.*
 import spoonbill.core.security.Versions.*
-import spoonbill.security.store.{GrantDefinition, InvocationStatus}
 
 /** Blocking PostgreSQL operation ledger. Schedule on a host blocking executor.
   * Issuance is a trusted provider port, never a browser endpoint. Every operation

@@ -10,11 +10,10 @@ import org.scalatest.matchers.should.Matchers
 import scala.compiletime.testing.typeChecks
 import scala.concurrent.{Await, ExecutionContext, Future, blocking}
 import scala.concurrent.duration.*
-import spoonbill.core.security.OperationBinding
+import spoonbill.core.security.{InvocationStatus, OperationBinding}
 import spoonbill.effect.Effect
 import spoonbill.core.security.Identifiers.*
 import spoonbill.core.security.Versions.*
-import spoonbill.security.store.InvocationStatus
 import spoonbill.security.transaction.*
 
 class OneUseAuthoritySpec extends AnyFlatSpec with Matchers {

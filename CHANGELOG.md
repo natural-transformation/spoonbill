@@ -23,6 +23,14 @@
   CI refuses a package that two such modules share. The modules for Cats
   Effect 2 and 3, ZIO 1 and 2, their streams and fs2 are alternatives: an
   application installs one of each pair, so the two may share packages.
+- Breaking: the package `spoonbill.security.store` is removed. Its in-memory
+  reference store `InMemorySecurityStore`, the three store traits
+  `BrowserSessionSlotStore`, `ViewOwnershipStore` and
+  `OperationAuthorizationStore`, and their record, error and limit types had
+  no caller in the library: the browser persistence providers and the
+  operation transactions keep their own records. `GrantDefinition` and
+  `InvocationStatus` move to `spoonbill.core.security`, next to the
+  `OperationAuthorization` that they describe.
 - Fix: every run of the effect that `toSpoonbill` returns for an fs2 stream
   converts the stream anew. A second run used to give the stream of the first
   run again, which had ended. Two runs at the same time fed one queue, so one

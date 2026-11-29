@@ -2,8 +2,7 @@ package spoonbill.security
 
 import java.security.MessageDigest
 import spoonbill.core.security.Identifiers.*
-import spoonbill.core.security.OperationBinding
-import spoonbill.security.store.InvocationStatus
+import spoonbill.core.security.{InvocationStatus, OperationBinding}
 
 enum RequestDigestError {
   case InvalidLength

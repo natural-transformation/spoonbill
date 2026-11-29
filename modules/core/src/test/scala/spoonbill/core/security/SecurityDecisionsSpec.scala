@@ -53,6 +53,10 @@ class SecurityDecisionsSpec extends AnyFlatSpec with Matchers {
     loggedOutAfter.generation.toLong shouldBe 2L
     loggedOutAfter.activate(pendingA, now) shouldBe Left(SlotError.StaleGeneration)
     loggedOutAfter.validateCurrent(binding, sessionA, activated.generation) shouldBe Left(SlotError.StaleGeneration)
+    // Even at the current generation, the logged-out session is no longer the slot's session.
+    loggedOutAfter.validateCurrent(binding, sessionA, loggedOutAfter.generation) shouldBe Left(
+      SlotError.SessionNotCurrent
+    )
   }
 
   it should "allow deliberate replacement only at the current generation" in {
@@ -204,6 +208,12 @@ class SecurityDecisionsSpec extends AnyFlatSpec with Matchers {
       GrantInvalidation.Revoked
     )
     val unknown = accepted(reserved.markUnknown(invocationA)).revoke
+    // A retry of the invocation in flight still learns its status after revocation and expiry.
+    accepted(unknown.reserve(operationBinding, invocationA, deadline.plusSeconds(10))).decision shouldBe
+      ReservationDecision.Unknown
+    unknown.reserve(operationBinding, invocationB, deadline.plusSeconds(10)) shouldBe Left(
+      OperationAuthorizationError.CompetingInvocation
+    )
     accepted(unknown.reconcileNotCommitted(invocationA, now)).state shouldBe OperationAuthorizationState.Invalidated(
       GrantInvalidation.Revoked
     )
