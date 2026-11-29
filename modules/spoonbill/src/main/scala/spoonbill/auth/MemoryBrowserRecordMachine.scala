@@ -7,7 +7,8 @@ import spoonbill.core.auth.{
   BrowserPersistenceLimits,
   BrowserReplacementPredecessor,
   BrowserReplacementReservation,
-  BrowserReplacementSlot,
+  BrowserSlot,
+  BrowserSlotError,
   CeremonyId
 }
 import spoonbill.Qsid
@@ -17,8 +18,7 @@ import spoonbill.core.security.{Sha256Digest, ViewFence}
 /** Immutable records and decisions over a supplied provider time. */
 private[auth] object MemoryBrowserRecordMachine {
   type Key  = Sha256Digest
-  type Slot = BrowserReplacementSlot
-  private val Slot = BrowserReplacementSlot
+  type Slot = BrowserSlot
 
   // Only ownership metadata is retained, never a view's raw transport cookie.
   final case class ReplacementView(qsid: Qsid, fence: ViewFence, connectionId: ConnectionId)
@@ -76,6 +76,16 @@ private[auth] object MemoryBrowserRecordMachine {
   private def elapsed(since: Instant, seconds: Long, time: Instant): Boolean =
     !time.isBefore(since.plusSeconds(seconds))
 
+  /**
+   * A refused slot transition as the provider reports it: the last generation
+   * is out of capacity.
+   */
+  def failure(error: BrowserSlotError): BrowserFailure = error match {
+    case BrowserSlotError.Denied    => BrowserFailure.Denied
+    case BrowserSlotError.Expired   => BrowserFailure.Expired
+    case BrowserSlotError.Exhausted => BrowserFailure.Capacity
+  }
+
   def captureBinding[H, M](
     records: Records[H, M],
     key: Key,
@@ -89,7 +99,7 @@ private[auth] object MemoryBrowserRecordMachine {
       records.slots.size >= limits.retainedBindings ||
       records.slots.valuesIterator.count(_.current.isEmpty) >= limits.anonymousBindings
     ) Left(BrowserFailure.Capacity)
-    else Right(records.copy(slots = records.slots.updated(key, Slot(generationFloor, None))))
+    else Right(records.copy(slots = records.slots.updated(key, BrowserSlot.initial(generationFloor))))
 
   /**
    * Called after the interpreter has authorized identity and validated the view
@@ -174,25 +184,23 @@ private[auth] object MemoryBrowserRecordMachine {
       case Some(slot) =>
         val replacementOwners = slot.replacement.nonEmpty || records.replacements.valuesIterator
           .exists(_.reservation.exists(value => slot.current.contains(value.successor.sessionId)))
-        if (slot.generation == Long.MaxValue) Left(BrowserFailure.Capacity)
-        else
-          Right(
-            Some(
-              records.copy(
-                slots = records.slots.updated(key, Slot(slot.generation + 1L, None)),
-                completions = records.completions.map { case (id, completion) =>
-                  id -> (if (records.sessions(completion.sessionId).binding == key) eraseMaterial(completion)
-                         else completion)
-                },
-                views =
-                  if (!replacementOwners) records.views
-                  else
-                    records.views.map { case (id, view) =>
-                      id -> (if (view.binding == key) view.copy(owner = None) else view)
-                    }
-              )
+        slot.retire.left.map(failure).map { retired =>
+          Some(
+            records.copy(
+              slots = records.slots.updated(key, retired),
+              completions = records.completions.map { case (id, completion) =>
+                id -> (if (records.sessions(completion.sessionId).binding == key) eraseMaterial(completion)
+                       else completion)
+              },
+              views =
+                if (!replacementOwners) records.views
+                else
+                  records.views.map { case (id, view) =>
+                    id -> (if (view.binding == key) view.copy(owner = None) else view)
+                  }
             )
           )
+        }
     }
 
   def reap[H, M](
@@ -214,13 +222,13 @@ private[auth] object MemoryBrowserRecordMachine {
             ) =>
         key
     }.toSet
-    if (before.slots.exists { case (key, slot) => expiredCurrent(key) && slot.generation == Long.MaxValue })
-      Left(BrowserFailure.Capacity)
+    val retired = expiredCurrent.iterator.map(key => key -> before.slots(key).retire).toMap
+    // One slot that cannot retire refuses the whole sweep: no partial state.
+    val refused = retired.valuesIterator.collectFirst { case Left(error) => failure(error) }
+    if (refused.nonEmpty) Left(refused.get)
     else {
       // An expired committed replacement never restores its predecessor.
-      val slots = before.slots.map { case (key, slot) =>
-        key -> (if (expiredCurrent(key)) Slot(slot.generation + 1L, None) else slot)
-      }
+      val slots = before.slots ++ retired.collect { case (key, Right(slot)) => key -> slot }
       val sessions = before.sessions.filterNot { case (_, session) =>
         elapsed(session.expires, limits.retention.historySeconds, time)
       }

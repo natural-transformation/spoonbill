@@ -4,7 +4,7 @@ import java.time.Instant
 import java.util.UUID
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import spoonbill.core.auth.{BrowserPersistenceLimits, BrowserReplacementSlot, BrowserRetentionPolicy}
+import spoonbill.core.auth.{BrowserPersistenceLimits, BrowserRetentionPolicy, BrowserSlot}
 import spoonbill.Qsid
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.core.security.Sha256Digest
@@ -16,12 +16,14 @@ class MemoryBrowserRecordMachineSpec extends AnyFlatSpec with Matchers {
   private val qsid       = Qsid("device", "view")
   private val owner      = new UUID(1L, 1L)
   private val connection = ConnectionId.fromUuid(new UUID(2L, 2L))
+  private def slot(generation: Long, current: Option[UUID]): BrowserSlot =
+    BrowserSlot.reconstitute(generation, current, None).getOrElse(fail("Not a slot"))
   private val limits = BrowserPersistenceLimits(retention =
     BrowserRetentionPolicy(idleBindingSeconds = 3, idleViewSeconds = 4, historySeconds = 2, maxSessionSeconds = 600)
   )
   private val original = Records[Int, String](
     0,
-    slots = Map(bindingKey -> BrowserReplacementSlot(4L, None)),
+    slots = Map(bindingKey -> slot(4L, None)),
     views = Map(qsid -> View(bindingKey, Some(owner), 7L, connection, start)),
     bindingActivity = Map(bindingKey -> start)
   )
@@ -42,13 +44,13 @@ class MemoryBrowserRecordMachineSpec extends AnyFlatSpec with Matchers {
     val completionId = new UUID(4L, 4L)
     val credential   = Sha256Digest.ofUtf8("credential")
     val authenticated = original.copy(
-      slots = Map(bindingKey -> BrowserReplacementSlot(4L, Some(id))),
+      slots = Map(bindingKey -> slot(4L, Some(id))),
       sessions = Map(id -> Session(id, bindingKey, credential, 4L, start, completionId, Some(4L))),
       credentials = Map(credential -> id),
       completions = Map(completionId -> Completion(id, completionId, start, Delivery.Available("delivery")))
     )
     val expired = reap(authenticated, start.plusSeconds(1), limits, 0, 1).toOption.get.records
-    expired.slots(bindingKey) shouldBe BrowserReplacementSlot(5L, None)
+    expired.slots(bindingKey) shouldBe slot(5L, None)
     expired.views(qsid).owner shouldBe None
     expired.sessions.keySet shouldBe Set(id)
     expired.completions(completionId).delivery shouldBe Delivery.Erased
@@ -58,10 +60,13 @@ class MemoryBrowserRecordMachineSpec extends AnyFlatSpec with Matchers {
     later.sessions shouldBe empty
     later.completions shouldBe empty
     later.credentials shouldBe empty
+    // Expired authority at the last generation cannot be retired, so the sweep changes nothing.
+    val exhausted = authenticated.copy(slots = Map(bindingKey -> slot(Long.MaxValue, Some(id))))
+    reap(exhausted, start.plusSeconds(1), limits, 0, 1) shouldBe Left(BrowserFailure.Capacity)
   }
 
   it should "refuse exhausted binding and view fences without producing a partial state" in {
-    val bindingExhausted = original.copy(slots = Map(bindingKey -> BrowserReplacementSlot(Long.MaxValue, None)))
+    val bindingExhausted = original.copy(slots = Map(bindingKey -> slot(Long.MaxValue, None)))
     val viewExhausted    = original.copy(views = Map(qsid -> original.views(qsid).copy(epoch = Long.MaxValue)))
     for (records <- List(bindingExhausted, viewExhausted))
       reap(records, start.plusSeconds(4), limits, 0, 1) shouldBe Left(BrowserFailure.Capacity)
@@ -136,13 +141,13 @@ class MemoryBrowserRecordMachineSpec extends AnyFlatSpec with Matchers {
       )
     )
     val loggedOut = logout(withCompletions, bindingKey).toOption.flatten.get
-    loggedOut.slots(bindingKey) shouldBe BrowserReplacementSlot(5L, None)
+    loggedOut.slots(bindingKey) shouldBe slot(5L, None)
     loggedOut.views shouldBe original.views
     loggedOut.completions(availId).delivery shouldBe Delivery.Erased
     loggedOut.completions(exhaustId).delivery shouldBe Delivery.Erased
     loggedOut.completions(ackedId).delivery shouldBe Delivery.Acknowledged
     logout(original, Sha256Digest.ofUtf8("other binding")) shouldBe Right(None)
-    logout(original.copy(slots = Map(bindingKey -> BrowserReplacementSlot(Long.MaxValue, None))), bindingKey) shouldBe
+    logout(original.copy(slots = Map(bindingKey -> slot(Long.MaxValue, None))), bindingKey) shouldBe
       Left(BrowserFailure.Capacity)
   }
 }

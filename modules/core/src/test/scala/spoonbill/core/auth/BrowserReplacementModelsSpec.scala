@@ -55,8 +55,11 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
   ): Either[BrowserCeremonyError, BrowserReplacementReservation] =
     value.prepare(next, predecessorAuthorized, deadline, time)
 
-  private def accepted[A](result: Either[BrowserCeremonyError, A]): A =
+  private def accepted[E, A](result: Either[E, A]): A =
     result.fold(error => fail(s"Unexpected rejection: $error"), identity)
+
+  private def slot(generation: Long, current: Option[UUID], replacement: Option[CeremonyId] = None): BrowserSlot =
+    BrowserSlot.reconstitute(generation, current, replacement).getOrElse(fail("Not a slot"))
 
   private def recover(
     reservation: BrowserReplacementReservation,
@@ -166,30 +169,68 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
 
   "Replacement slot decisions" should "reserve the predecessor and activate only its exact successor once" in {
     val reservation = accepted(prepare())
-    val original    = BrowserReplacementSlot(3L, Some(uuid(3)))
+    val original    = slot(3L, Some(uuid(3)))
     val pending     = accepted(original.reserve(reservation))
-    pending.generation shouldBe original.generation
-    pending.current shouldBe original.current
-    pending.reserve(reservation) shouldBe Left(BrowserCeremonyError.Denied)
-    original.activate(reservation, now) shouldBe Left(BrowserCeremonyError.Denied)
-    pending.copy(current = Some(uuid(9))).activate(reservation, now) shouldBe Left(BrowserCeremonyError.Denied)
-    pending.copy(generation = 4L).activate(reservation, now) shouldBe Left(BrowserCeremonyError.Denied)
-    pending.activate(reservation, deliveryDeadline) shouldBe Left(BrowserCeremonyError.Expired)
-    val activated = accepted(pending.activate(reservation, now))
-    activated shouldBe BrowserReplacementSlot(4L, Some(successor.sessionId))
-    activated.activate(reservation, now) shouldBe Left(BrowserCeremonyError.Denied)
-    val loggedOut = accepted(pending.logout)
-    loggedOut shouldBe BrowserReplacementSlot(4L, None)
-    loggedOut.reserve(reservation) shouldBe Left(BrowserCeremonyError.Denied)
-    BrowserReplacementSlot(Long.MaxValue, None).logout shouldBe Left(BrowserCeremonyError.Denied)
+    pending shouldBe slot(3L, Some(uuid(3)), Some(ceremony.id))
+    pending.reserve(reservation) shouldBe Left(BrowserSlotError.Denied)
+    original.activateReplacement(reservation, now) shouldBe Left(BrowserSlotError.Denied)
+    slot(3L, Some(uuid(9)), Some(ceremony.id)).activateReplacement(reservation, now) shouldBe
+      Left(BrowserSlotError.Denied)
+    slot(4L, Some(uuid(3)), Some(ceremony.id)).activateReplacement(reservation, now) shouldBe
+      Left(BrowserSlotError.Denied)
+    pending.activateReplacement(reservation, deliveryDeadline) shouldBe Left(BrowserSlotError.Expired)
+    val activated = accepted(pending.activateReplacement(reservation, now))
+    activated shouldBe slot(4L, Some(successor.sessionId))
+    activated.activateReplacement(reservation, now) shouldBe Left(BrowserSlotError.Denied)
+    val loggedOut = accepted(pending.retire)
+    loggedOut shouldBe slot(4L, None)
+    loggedOut.reserve(reservation) shouldBe Left(BrowserSlotError.Denied)
+    slot(Long.MaxValue, None).retire shouldBe Left(BrowserSlotError.Exhausted)
+  }
+
+  it should "keep a pending reservation against ordinary activation and a second reservation" in {
+    val reservation = accepted(prepare())
+    val pending     = accepted(slot(3L, Some(uuid(3))).reserve(reservation))
+    pending.activate(uuid(9), 3L) shouldBe Left(BrowserSlotError.Denied)
+    pending.activate(successor.sessionId, 3L) shouldBe Left(BrowserSlotError.Denied)
+  }
+
+  it should "refuse to reserve an anonymous slot" in {
+    val reservation = accepted(prepare())
+    slot(3L, None).reserve(reservation) shouldBe Left(BrowserSlotError.Denied)
+    // An anonymous slot has no predecessor to replace, even for a reservation
+    // that skipped prepare through the public case-class mirror.
+    val anonymous = attempt.copy(
+      ceremony = reservation.attempt.ceremony,
+      predecessor = predecessor.copy(authority = predecessor.authority.copy(sessionId = None))
+    )
+    val unchecked = BrowserReplacementReservation.fromProduct((anonymous, successor, reservation.expiresAt))
+    slot(3L, None).reserve(unchecked) shouldBe Left(BrowserSlotError.Denied)
+  }
+
+  it should "refuse a replacement whose identifiers are missing, never throw or store it" in {
+    prepare(next = successor.copy(sessionId = null)) shouldBe Left(BrowserCeremonyError.Denied)
+    val reservation = accepted(prepare())
+    // Reservations that skipped prepare through the public case-class mirror.
+    def built(id: CeremonyId, next: BrowserReplacementSuccessor = successor) =
+      BrowserReplacementReservation.fromProduct(
+        (reservation.attempt.copy(ceremony = reservation.attempt.ceremony.copy(id = id)), next, reservation.expiresAt)
+      )
+    val original = slot(3L, Some(uuid(3)))
+    original.reserve(built(null)) shouldBe Left(BrowserSlotError.Denied)
+    original.reserve(built(CeremonyId(null))) shouldBe Left(BrowserSlotError.Denied)
+    original.reserve(built(ceremony.id, successor.copy(sessionId = null))) shouldBe Left(BrowserSlotError.Denied)
+    val pending = accepted(original.reserve(reservation))
+    pending.activateReplacement(built(ceremony.id, successor.copy(sessionId = null)), now) shouldBe
+      Left(BrowserSlotError.Denied)
   }
 
   it should "reject a reservation whose generation cannot advance at activation" in {
     val exhausted   = predecessor.copy(authority = predecessor.authority.copy(generation = Long.MaxValue))
     val value       = attempt.copy(ceremony = ceremony.copy(generation = Long.MaxValue), predecessor = exhausted)
     val reservation = accepted(prepare(value = value))
-    BrowserReplacementSlot(Long.MaxValue, exhausted.authority.sessionId).reserve(reservation) shouldBe
-      Left(BrowserCeremonyError.Denied)
+    slot(Long.MaxValue, exhausted.authority.sessionId).reserve(reservation) shouldBe
+      Left(BrowserSlotError.Exhausted)
   }
 
   it should "allow an already-held valid successor after material removal or exhaustion until the fixed deadline" in {

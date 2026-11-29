@@ -53,7 +53,8 @@ final case class BrowserReplacementAttempt(
     val captured = predecessor.authority
     val original = captured.host
     val validSuccessor = original.exists { host =>
-      successor.principal.subject == host.subject && !captured.sessionId.contains(successor.sessionId) &&
+      successor.sessionId != null && successor.principal.subject == host.subject &&
+      !captured.sessionId.contains(successor.sessionId) &&
       successor.credentialHash != null && successor.credentialHash != predecessor.credentialHash &&
       successor.principal.securityVersion >= host.securityVersion &&
       successor.principal.policyVersion >= host.policyVersion &&
@@ -81,45 +82,6 @@ final case class BrowserReplacementAttempt(
 
 enum BrowserReplacementAvailability {
   case DeliveryAvailable, ActivationAvailable, Unavailable
-}
-
-/**
- * Structural slot decisions shared by providers. Reservation is a terminal
- * fence until the exact successor activates or explicit logout advances the
- * generation. Expiry/cleanup deliberately has no operation that clears it. Host
- * authority and credential checks remain the provider's responsibility.
- */
-final case class BrowserReplacementSlot(
-  generation: Long,
-  current: Option[UUID],
-  replacement: Option[CeremonyId] = None
-) {
-  def reserve(value: BrowserReplacementReservation): Either[BrowserCeremonyError, BrowserReplacementSlot] = {
-    val original = value.attempt.predecessor.authority
-    if (
-      generation == Long.MaxValue || replacement.nonEmpty || generation != original.generation || current != original.sessionId
-    )
-      Left(BrowserCeremonyError.Denied)
-    else Right(copy(replacement = Some(value.attempt.ceremony.id)))
-  }
-
-  def activate(
-    value: BrowserReplacementReservation,
-    now: Instant
-  ): Either[BrowserCeremonyError, BrowserReplacementSlot] = {
-    val original = value.attempt.predecessor.authority
-    if (!now.isBefore(value.expiresAt)) Left(BrowserCeremonyError.Expired)
-    else if (
-      generation != original.generation || current != original.sessionId ||
-      !replacement.contains(value.attempt.ceremony.id) || generation == Long.MaxValue
-    )
-      Left(BrowserCeremonyError.Denied)
-    else Right(BrowserReplacementSlot(generation + 1L, Some(value.successor.sessionId)))
-  }
-
-  def logout: Either[BrowserCeremonyError, BrowserReplacementSlot] =
-    if (generation == Long.MaxValue) Left(BrowserCeremonyError.Denied)
-    else Right(BrowserReplacementSlot(generation + 1L, None))
 }
 
 /**

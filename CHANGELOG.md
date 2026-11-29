@@ -49,6 +49,20 @@
   which `AuthenticationCompletionConfig` checks too, so its messages change
   wording. The same object holds the syntax of binding and session tokens,
   which every route and both providers now read from there.
+- Breaking: one slot model, `spoonbill.core.auth.BrowserSlot`, replaces
+  `BrowserReplacementSlot` and `spoonbill.core.security.BrowserSessionSlot`.
+  A slot has a generation, the current session and the pending replacement;
+  it decides ordinary activation (`activate`), replacement (`reserve`,
+  `activateReplacement`), logout and expiry (`retire`), and whether captured
+  authority still holds (`holds`). A refusal is a `BrowserSlotError`:
+  `Denied`, `Expired`, or `Exhausted` at the last generation, which used to be
+  `Denied` for a replacement. Build a slot with `BrowserSlot.initial` or read
+  one back with `BrowserSlot.reconstitute`, which refuses values that no slot
+  can reach; the constructor is private. The in-memory provider makes every
+  slot change through it. `BrowserSessionSlot` had no caller, and its types
+  `SlotBinding`, `PendingActivation`, `ActiveSlotSession` and `SlotError` and
+  the identifiers `BrowserSessionSlotId`, `BrowserBindingId`, `CompletionId`
+  and `CookieNamespace` are removed with it.
 - Fix: every run of the effect that `toSpoonbill` returns for an fs2 stream
   converts the stream anew. A second run used to give the stream of the first
   run again, which had ended. Two runs at the same time fed one queue, so one
