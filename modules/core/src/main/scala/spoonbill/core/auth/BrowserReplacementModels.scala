@@ -17,11 +17,14 @@ final case class BrowserReplacementPredecessor(
   private[auth] def validAt(now: Instant): Boolean =
     complete && authority.host.exists(host => now.isBefore(host.expiresAt))
 
-  // Everything that validAt checks except the clock.
+  // Everything that validAt checks except the clock. An opaque id cannot be
+  // compared with null; its UUID can.
   private[auth] def complete: Boolean =
-    scope != null && viewFence != null && authority != null && authority.bindingKey != null &&
-      credentialHash != null && authority.generation >= 0 && authority.sessionId != null &&
-      authority.sessionId.exists(_ != null) && authority.host != null && authority.host.exists(host =>
+    scope != null && scope.valid &&
+      viewFence != null && viewFence.viewId.toUuid != null && viewFence.ownerId.toUuid != null &&
+      viewFence.epoch.toLong >= 0 && credentialHash != null && authority != null && authority.bindingKey != null &&
+      authority.generation >= 0 && authority.sessionId != null && authority.sessionId.exists(_ != null) &&
+      authority.host != null && authority.host.exists(host =>
         host != null && host.subject != null && host.subject.nonEmpty && host.subject.length <= 256 &&
           host.securityVersion >= 0 && host.policyVersion >= 0 && host.expiresAt != null
       )

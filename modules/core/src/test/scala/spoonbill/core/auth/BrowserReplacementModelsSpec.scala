@@ -277,6 +277,9 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
   "Reconstituting a replacement reservation" should "rebuild what prepare built and nothing that it refuses" in {
     val reservation = accepted(prepare())
     val committed   = reservation.attempt.ceremony
+    // The fence's JVM constructor takes a plain long epoch.
+    val negativeEpoch =
+      classOf[ViewFence].getConstructors.head.newInstance(uuid(1), uuid(2), Long.box(-1L)).asInstanceOf[ViewFence]
     def rebuilt(
       value: BrowserReplacementAttempt = reservation.attempt,
       next: BrowserReplacementSuccessor = successor,
@@ -297,6 +300,16 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
         predecessor.copy(authority = predecessor.authority.copy(sessionId = None))
       ),
       reservation.attempt.copy(predecessor = predecessor.copy(authority = predecessor.authority.copy(host = None))),
+      // The predecessor names its provider scope and its view owner.
+      reservation.attempt.copy(predecessor = predecessor.copy(scope = BrowserProviderScope(null, "browser"))),
+      reservation.attempt.copy(predecessor = predecessor.copy(scope = BrowserProviderScope("bad scope", "browser"))),
+      reservation.attempt.copy(predecessor =
+        predecessor.copy(viewFence = fence.copy(viewId = ViewSessionId.fromUuid(null)))
+      ),
+      reservation.attempt.copy(predecessor =
+        predecessor.copy(viewFence = fence.copy(ownerId = ViewOwnerId.fromUuid(null)))
+      ),
+      reservation.attempt.copy(predecessor = predecessor.copy(viewFence = negativeEpoch)),
       reservation.attempt.copy(predecessor = null),
       reservation.attempt.copy(ceremony = null),
       null

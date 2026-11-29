@@ -151,6 +151,18 @@ class SecurityDecisionsSpec extends AnyFlatSpec with Matchers {
     grant.revoke.reserve(operationBinding, invocationA, now) shouldBe Left(OperationAuthorizationError.Revoked)
   }
 
+  it should "refuse a missing invocation id in every transition, never throw" in {
+    val missing = InvocationId.fromUuid(null)
+    grant.reserve(operationBinding, missing, now) shouldBe Left(OperationAuthorizationError.MissingInvocation)
+    val reserved = accepted(grant.reserve(operationBinding, invocationA, now)).authorization
+    reserved.reserve(operationBinding, missing, now) shouldBe Left(OperationAuthorizationError.MissingInvocation)
+    reserved.commit(missing) shouldBe Left(OperationAuthorizationError.MissingInvocation)
+    reserved.markUnknown(missing) shouldBe Left(OperationAuthorizationError.MissingInvocation)
+    reserved.release(missing, now) shouldBe Left(OperationAuthorizationError.MissingInvocation)
+    accepted(reserved.markUnknown(invocationA)).reconcileNotCommitted(missing, now) shouldBe
+      Left(OperationAuthorizationError.MissingInvocation)
+  }
+
   private val definition =
     GrantDefinition(grant.id, operationBinding, deadline, ReservationPolicy.ReleaseAfterDefiniteFailure)
 
@@ -187,6 +199,12 @@ class SecurityDecisionsSpec extends AnyFlatSpec with Matchers {
       state: OperationAuthorizationState = Available
     ) = OperationAuthorization.reconstitute(id, binding, expiresAt, policy, state)
     rebuilt() shouldBe Some(grant)
+    // The binding's JVM constructor takes a plain long generation; the fixture's is 0.
+    val negative = classOf[OperationBinding].getConstructors.head
+      .newInstance(uuid(20), uuid(3), uuid(5), Long.box(-1L), uuid(21), uuid(22))
+      .asInstanceOf[OperationBinding]
+    operationBinding.securityGeneration.toLong shouldBe 0L
+    rebuilt(binding = negative) shouldBe None
     // The decisions handle every state the type allows, also those that no
     // transition reaches, and the PostgreSQL store's revocation is tested
     // against all of them.

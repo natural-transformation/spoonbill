@@ -47,6 +47,8 @@ class BrowserCeremonyRecordSpec extends AnyFlatSpec with Matchers {
     bound.challenge shouldBe Some(challenge)
     bound.bind(challenge) shouldBe Left(BrowserCeremonyError.Used)
     bound.bind(challenge.copy(subject = "other")) shouldBe Left(BrowserCeremonyError.Used)
+    // A missing challenge is refused as a decision, never thrown.
+    record.bind(null) shouldBe Left(BrowserCeremonyError.Denied)
     record.challenge shouldBe None
   }
 

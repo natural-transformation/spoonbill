@@ -50,6 +50,9 @@ enum OperationAuthorizationState {
 enum OperationAuthorizationError {
   case BindingMismatch, Expired, Revoked, Burned, CompetingInvocation, NotReserved, AlreadyCommitted
   case ReconciliationRequired
+
+  /** The invocation id is missing, so no invocation can own the grant. */
+  case MissingInvocation
 }
 
 /**
@@ -101,6 +104,7 @@ final case class OperationAuthorization private[security] (
     now: Instant
   ): Either[Error, ReservationResult] =
     if (binding != presented) Left(Error.BindingMismatch)
+    else if (invocationId.toUuid == null) Left(Error.MissingInvocation)
     else
       state match {
         case Available =>
@@ -185,7 +189,9 @@ final case class OperationAuthorization private[security] (
     owned(owner, invocationId).map(_ => ReservationResult(this, decision))
 
   private def owned(owner: InvocationId, invocationId: InvocationId): Either[Error, Unit] =
-    if (owner == invocationId) Right(()) else Left(Error.CompetingInvocation)
+    if (invocationId.toUuid == null) Left(Error.MissingInvocation)
+    else if (owner == invocationId) Right(())
+    else Left(Error.CompetingInvocation)
 
   private def invalidationError(reason: GrantInvalidation): Error = reason match {
     case GrantInvalidation.Expired => Error.Expired
@@ -243,9 +249,12 @@ object OperationAuthorization {
     id.toUuid != null && complete(binding) && expiresAt != null && policy != null && complete(state)
 
   // An opaque id cannot be compared with null; its UUID can.
+  // The generation's own factory refuses a negative value, but the binding's
+  // JVM constructor takes a plain long.
   private def complete(binding: OperationBinding): Boolean =
     binding != null && binding.subjectId.toUuid != null && binding.realmId.toUuid != null &&
-      binding.sessionId.toUuid != null && binding.purpose.toUuid != null && binding.resourceScope.toUuid != null
+      binding.sessionId.toUuid != null && binding.securityGeneration.toLong >= 0 && binding.purpose.toUuid != null &&
+      binding.resourceScope.toUuid != null
 
   private def complete(state: OperationAuthorizationState): Boolean = state match {
     case null                         => false

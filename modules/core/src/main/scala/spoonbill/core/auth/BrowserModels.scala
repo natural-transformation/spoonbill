@@ -91,7 +91,8 @@ final case class BrowserCeremonyRecord private[auth] (
     else Right(())
 
   def bind(value: BrowserChallenge): Either[BrowserCeremonyError, BrowserCeremonyRecord] =
-    if (phase != BrowserCeremonyPhase.Begun || challenge.nonEmpty) Left(BrowserCeremonyError.Used)
+    if (value == null) Left(BrowserCeremonyError.Denied)
+    else if (phase != BrowserCeremonyPhase.Begun || challenge.nonEmpty) Left(BrowserCeremonyError.Used)
     else Right(copy(challenge = Some(value), phase = BrowserCeremonyPhase.Challenged))
 
   def admit: Either[BrowserCeremonyError, BrowserCeremonyRecord] = phase match {

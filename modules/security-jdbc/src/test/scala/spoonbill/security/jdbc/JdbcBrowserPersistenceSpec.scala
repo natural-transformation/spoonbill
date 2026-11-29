@@ -1071,6 +1071,54 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       Left(BrowserFailure.Settlement(TransactionFailure.Rejected(OperationError.StorageFailure)))
   }
 
+  it should "read a stored challenge only when all of its columns are present" in Using.resource(new Fixture) { db =>
+    val provider = db.persistence
+    val view     = open(provider)
+    // Rows as (phase, subject, credential version, policy version, reference); null is SQL NULL.
+    val rows = Vector[(String, String, java.lang.Long, java.lang.Long, String)](
+      // The two forms in which the provider writes no challenge: the insert
+      // leaves every column NULL, a later save writes zero versions.
+      ("Begun", null, null, null, null),
+      ("Begun", null, 0L, 0L, null),
+      // A challenge whose versions are zero is still a challenge.
+      ("Challenged", "subject", 0L, 0L, "proof"),
+      // Partial challenges were not written by the provider. A missing
+      // version is not version zero.
+      ("Challenged", "subject", null, 0L, "proof"),
+      ("Challenged", "subject", 0L, null, "proof"),
+      ("Challenged", "subject", 0L, 0L, null),
+      ("Challenged", null, 0L, 0L, "proof"),
+      ("Begun", null, 5L, 0L, null),
+      // A complete challenge that the model refuses.
+      ("Challenged", "subject", -1L, 0L, "proof")
+    )
+    // Every ceremony begins before any row is changed.
+    val ceremonies = rows.map(_ => accepted(await(provider.begin(view, "login"))))
+    Using.resource(db.source.getConnection) { connection =>
+      ceremonies.zip(rows).foreach { case (ceremony, (phase, subject, credential, policy, reference)) =>
+        Using.resource(
+          connection.prepareStatement(
+            """UPDATE spoonbill_auth_ceremony SET phase=?,subject_key=?,credential_version=?,policy_version=?,
+            challenge_reference=? WHERE realm=? AND namespace='session' AND id=?"""
+          )
+        ) { query =>
+          query.setString(1, phase); query.setString(2, subject)
+          if (credential == null) query.setNull(3, java.sql.Types.BIGINT) else query.setLong(3, credential)
+          if (policy == null) query.setNull(4, java.sql.Types.BIGINT) else query.setLong(4, policy)
+          query.setString(5, reference); query.setString(6, db.realm); query.setObject(7, ceremony.id.value)
+          query.executeUpdate() shouldBe 1
+        }
+      }
+    }
+    val read           = ceremonies.map(ceremony => await(provider.resume(view, ceremony.id, "login")).map(_.challenge))
+    val storageFailure = Left(BrowserFailure.Settlement(TransactionFailure.Rejected(OperationError.StorageFailure)))
+    read shouldBe Vector(
+      Right(None),
+      Right(None),
+      Right(Some(BrowserChallenge("subject", 0L, 0L, "proof")))
+    ) ++ Vector.fill(6)(storageFailure)
+  }
+
   it should "retain close ownership when an operation rolls back staged reclamation" in Using.resource(new Fixture) { db =>
     val provider = db.withLimits(tinyRetention)
     try {
