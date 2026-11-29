@@ -52,8 +52,9 @@ class BrowserConfigurationSpec extends AnyFlatSpec with Matchers {
       maxPendingOperations = 0
     )
     refused.left.map(_.size) shouldBe Left(4)
-    // The constructor, apply and copy are private: create is the only way to a value.
-    // Each refused snippet has a control that differs only in the private member.
+    // Scala code cannot call apply or copy; the paths that stay public on the JVM
+    // check the same rules (next case). Each refused snippet has a control that
+    // differs only in the private member.
     import scala.compiletime.testing.typeChecks
     typeChecks("""BrowserConfiguration(BrowserProviderScope("a", "b"), Set.empty, "x", "x", false, 0L, 0, "", 0)""") shouldBe
       false
@@ -62,5 +63,29 @@ class BrowserConfigurationSpec extends AnyFlatSpec with Matchers {
     ) shouldBe true
     typeChecks("""BrowserConfiguration.create(scope, https).map(_.copy(maxPendingOperations = 0))""") shouldBe false
     typeChecks("""BrowserConfiguration.create(scope, https).map(_.maxPendingOperations)""") shouldBe true
+  }
+
+  it should "check the same rules when built by the mirror or the JVM constructor" in {
+    val valid = BrowserConfiguration.create(scope, https).fold(errors => fail(errors.mkString("; ")), identity)
+    // The case-class mirror's fromProduct is public, even to Scala code.
+    BrowserConfiguration.fromProduct(valid) shouldBe valid
+    an[IllegalArgumentException] should be thrownBy BrowserConfiguration.fromProduct(
+      (scope, https, "spoonbill_binding", "spoonbill_session", true, 3600L, 256, "/", 0)
+    )
+    // Scala's private constructor is public in bytecode, so Java code can call it.
+    val constructor = classOf[BrowserConfiguration].getDeclaredConstructors.head
+    constructor.setAccessible(true)
+    constructor.newInstance(valid.productIterator.map(_.asInstanceOf[AnyRef]).toSeq*) shouldBe valid
+    val refused = intercept[java.lang.reflect.InvocationTargetException](
+      constructor.newInstance(scope, Set.empty[String], "x", "x", false, 0L, 0, "relative", 0)
+    )
+    refused.getCause shouldBe an[IllegalArgumentException]
+  }
+
+  it should "report a missing origin set as one error and keep collecting the others" in {
+    val refused = BrowserConfiguration.create(scope, null, maxPendingOperations = 0)
+    refused shouldBe Left(
+      Vector("Pending operation capacity must be positive", "Browser authentication requires explicit origins")
+    )
   }
 }

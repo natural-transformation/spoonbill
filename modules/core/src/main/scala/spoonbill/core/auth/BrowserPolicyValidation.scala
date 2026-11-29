@@ -34,6 +34,9 @@ object BrowserPolicyValidation {
     logoutRedirect: Option[String]
   ): Vector[String] = {
     val names = Vector(bindingCookieName, sessionCookieName)
+    // A missing origin set is the missing-origins error, not a crash that
+    // would hide the other errors; a missing redirect option is an invalid one.
+    val origins = Option(allowedOrigins).getOrElse(Set.empty[String])
     Vector(
       Option.when(!names.forall(cookieName))("Invalid cookie name"),
       Option.when(bindingCookieName == sessionCookieName)("The binding and session cookies must have distinct names"),
@@ -42,11 +45,13 @@ object BrowserPolicyValidation {
         "__Host- cookies require Secure"
       ),
       Option.when(cookieMaxAgeSeconds <= 0 || cookieMaxAgeSeconds > 31536000L)("Invalid cookie lifetime"),
-      Option.when(allowedOrigins.isEmpty)("Browser authentication requires explicit origins"),
-      Option.when(!allowedOrigins.forall(origin(_, secureCookies)))(
+      Option.when(origins.isEmpty)("Browser authentication requires explicit origins"),
+      Option.when(!origins.forall(origin(_, secureCookies)))(
         "Origins must be exact HTTPS origins; insecure mode is loopback only"
       ),
-      Option.when(!logoutRedirect.forall(originRelativePath))("Logout redirect must be an origin-relative path")
+      Option.when(logoutRedirect == null || !logoutRedirect.forall(originRelativePath))(
+        "Logout redirect must be an origin-relative path"
+      )
     ).flatten
   }
 

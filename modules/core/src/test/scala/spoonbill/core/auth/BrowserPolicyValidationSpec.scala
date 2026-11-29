@@ -40,8 +40,11 @@ class BrowserPolicyValidationSpec extends AnyFlatSpec with Matchers {
     errors(binding = "deviceId", maxAge = 0, redirect = Some("relative")) should have size 3
   }
 
-  it should "treat a missing name or redirect as invalid, never as absent" in {
+  it should "treat a missing name, origin set or redirect as invalid, never as absent" in {
     errors(binding = null) should have size 1
     errors(redirect = Some(null)) should have size 1
+    // A JVM caller can pass null for the option itself; only None means "no redirect".
+    errors(redirect = null) should have size 1
+    errors(origins = null) shouldBe Vector("Browser authentication requires explicit origins")
   }
 }

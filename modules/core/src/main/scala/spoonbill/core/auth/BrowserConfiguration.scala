@@ -22,8 +22,8 @@ final case class BrowserProviderCapabilities(
 )
 
 /**
- * Immutable configuration, valid by construction: only `create` builds one,
- * after checking every field. Validation reads no clock, entropy or
+ * Immutable configuration, valid by construction: `create` checks every field
+ * and reports each broken rule. Validation reads no clock, entropy or
  * environment.
  */
 final case class BrowserConfiguration private (
@@ -36,7 +36,25 @@ final case class BrowserConfiguration private (
   maxPendingOperations: Int,
   logoutRedirect: String,
   capacityWarningPercent: Int
-)
+) {
+  // Scala's `private` does not reach the JVM, and the case-class mirror's
+  // public `fromProduct` calls this constructor too. So the constructor checks
+  // the same rules as `create`, which reports them as values before it builds.
+  locally {
+    val errors = BrowserConfiguration.errors(
+      scope,
+      allowedOrigins,
+      bindingCookieName,
+      sessionCookieName,
+      secureCookies,
+      cookieMaxAgeSeconds,
+      maxPendingOperations,
+      logoutRedirect,
+      capacityWarningPercent
+    )
+    require(errors.isEmpty, errors.mkString("; "))
+  }
+}
 
 object BrowserConfiguration {
 
@@ -52,9 +70,48 @@ object BrowserConfiguration {
     logoutRedirect: String = "/",
     capacityWarningPercent: Int = 80
   ): Either[Vector[String], BrowserConfiguration] = {
+    val found = errors(
+      scope,
+      allowedOrigins,
+      bindingCookieName,
+      sessionCookieName,
+      secureCookies,
+      cookieMaxAgeSeconds,
+      maxPendingOperations,
+      logoutRedirect,
+      capacityWarningPercent
+    )
+    Either.cond(
+      found.isEmpty,
+      new BrowserConfiguration(
+        scope,
+        allowedOrigins,
+        bindingCookieName,
+        sessionCookieName,
+        secureCookies,
+        cookieMaxAgeSeconds,
+        maxPendingOperations,
+        logoutRedirect,
+        capacityWarningPercent
+      ),
+      found
+    )
+  }
+
+  private def errors(
+    scope: BrowserProviderScope,
+    allowedOrigins: Set[String],
+    bindingCookieName: String,
+    sessionCookieName: String,
+    secureCookies: Boolean,
+    cookieMaxAgeSeconds: Long,
+    maxPendingOperations: Int,
+    logoutRedirect: String,
+    capacityWarningPercent: Int
+  ): Vector[String] = {
     val scopeValid = scope != null &&
       Vector(scope.realm, scope.cookieNamespace).forall(part => part != null && part.matches("[A-Za-z0-9_.-]{1,96}"))
-    val errors = Vector(
+    Vector(
       Option.when(!scopeValid)("Invalid browser provider scope"),
       Option.when(maxPendingOperations <= 0)("Pending operation capacity must be positive"),
       Option.when(capacityWarningPercent <= 0 || capacityWarningPercent >= 100)(
@@ -67,21 +124,6 @@ object BrowserConfiguration {
       secureCookies,
       cookieMaxAgeSeconds,
       Some(logoutRedirect)
-    )
-    Either.cond(
-      errors.isEmpty,
-      new BrowserConfiguration(
-        scope,
-        allowedOrigins,
-        bindingCookieName,
-        sessionCookieName,
-        secureCookies,
-        cookieMaxAgeSeconds,
-        maxPendingOperations,
-        logoutRedirect,
-        capacityWarningPercent
-      ),
-      errors
     )
   }
 }
