@@ -14,7 +14,6 @@ import akka.stream.scaladsl.{Keep, Sink, Source, SourceQueue}
 import akka.util.ByteString
 import spoonbill.data._
 import spoonbill.server.internal.Cookies
-import spoonbill.state.{DeviceId, SessionId}
 import scala.concurrent.ExecutionContext.Implicits.global
 import scala.concurrent.Future
 import scala.util.{Failure, Success}
@@ -171,7 +170,8 @@ object SpoonbillConnection {
 
   val SessionIdExtractor: Regex = """(?s).*window\['kfg'\]=\{sid:'(.+)',r.*""".r
 
-  case class ConnectionInfo(deviceId: DeviceId, sessionId: SessionId)
+  // The ids as the page and its cookie gave them; the server checks them.
+  case class ConnectionInfo(deviceId: String, sessionId: String)
 
   case class Connection(outgoing: SourceQueue[Message], killSwitch: KillSwitch, closed: Future[_])
 

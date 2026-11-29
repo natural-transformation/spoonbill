@@ -726,7 +726,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
   protected def fixture(): BrowserReplacementConformance.Fixture = new Fixture
   override protected def fixture(limits: BrowserPersistenceLimits): BrowserPersistenceConformance.Fixture =
     new Fixture(limits = limits)
-  private val qsid                                               = Qsid("provider-device", "provider-view")
+  private val qsid                                               = Qsid.of("provider-device", "provider-view")
 
   private val tinyRetention = BrowserPersistenceLimits(
     retainedBindings = 2, retainedViews = 2, retainedCeremonies = 2, ceremoniesPerBinding = 2,
@@ -772,10 +772,10 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
   "JDBC retention" should "sustain more login cycles than every tiny capacity while preserving an active keeper" in Using.resource(new Fixture(exclusive = false)) { db =>
     val provider = db.withLimits(tinyRetention)
     try {
-      val (keeper, _, _) = retentionLogin(db, provider, "k" * 43, Qsid("keeper", "view"), 600)
+      val (keeper, _, _) = retentionLogin(db, provider, "k" * 43, Qsid.of("keeper", "view"), 600)
       for (index <- 0 until 8) {
         val rawBinding = (('a' + index).toChar.toString * 43)
-        val (view, token, _) = retentionLogin(db, provider, rawBinding, Qsid("cycling", s"view-$index"), 1)
+        val (view, token, _) = retentionLogin(db, provider, rawBinding, Qsid.of("cycling", s"view-$index"), 1)
         accepted(await(provider.logout(rawBinding, Some(token.value))))
         await(provider.release(view))
         for (_ <- 0 until 2) {
@@ -1579,6 +1579,20 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       await(db.prepare(ceremony)).isLeft shouldBe true
     }
 
+  it should "store a view under its view key" in Using.resource(new Fixture) { db =>
+    open(db.persistence)
+    // A data contract: rows that 11.x wrote have a colon after the length instead.
+    val stored = Using.resource(db.source.getConnection) { connection =>
+      Using.resource(connection.prepareStatement("SELECT view_id FROM spoonbill_browser_view WHERE realm=?")) { query =>
+        query.setString(1, db.realm)
+        Using.resource(query.executeQuery()) { rows =>
+          Iterator.continually(rows).takeWhile(_.next()).map(_.getString(1)).toVector
+        }
+      }
+    }
+    stored shouldBe Vector("15,provider-deviceprovider-view")
+  }
+
   it should "release only its current owned view fences on idempotent close" in Using.resource(new Fixture) { db =>
     val first = open(db.persistence)
     val second = accepted(
@@ -1662,7 +1676,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         await(
           second.claim(
             next.identity,
-            Qsid("unregistered", "view"),
+            Qsid.of("unregistered", "view"),
             ConnectionId.fromUuid(UUID.randomUUID()),
             existingOnly = true
           )
@@ -1957,7 +1971,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     new Fixture(exclusive = false)
   ) { db =>
     val first = open(db.persistence)
-    val other = Qsid("provider-device", "other-view")
+    val other = Qsid.of("provider-device", "other-view")
     val second =
       accepted(await(db.persistence.claim(first.identity, other, ConnectionId.fromUuid(UUID.randomUUID()), false)))
     accepted(await(db.persistence.begin(first, "login")))
@@ -2046,7 +2060,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     val provider = db.withLimits(BrowserPersistenceLimits(activeViewsPerBinding = 1))
     try {
       val first   = open(provider)
-      val another = Qsid("capacity-device", "capacity-view")
+      val another = Qsid.of("capacity-device", "capacity-view")
       await(provider.claim(first.identity, another, ConnectionId.fromUuid(UUID.randomUUID()), false)) shouldBe Left(
         BrowserFailure.Capacity
       )
@@ -2404,7 +2418,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         // No release/close from the predecessor node: its durable owner remains.
         val identity = accepted(await(recovered.capture(binding, Some(token.value), activate = true)))
         db.retained("spoonbill_browser_view", "owner_id IS NOT NULL") shouldBe 0
-        val freshPage = Qsid(qsid.deviceId, "replacement-recovery-fresh-page")
+        val freshPage = Qsid.of(qsid.deviceId.value, "replacement-recovery-fresh-page")
         accepted(await(recovered.registerView(identity, freshPage)))
         val successor = accepted(
           await(recovered.claim(identity, freshPage, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true))
@@ -2423,7 +2437,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         accepted(await(original.logout(binding, Some(token.value))))
         db.retained("spoonbill_browser_view", "owner_id IS NOT NULL") shouldBe 0
         val anonymous = accepted(await(original.capture(binding, None, activate = false)))
-        val resetPage = Qsid(qsid.deviceId, "replacement-active-reset-page")
+        val resetPage = Qsid.of(qsid.deviceId.value, "replacement-active-reset-page")
         accepted(await(original.registerView(anonymous, resetPage)))
         val resetView = accepted(
           await(original.claim(anonymous, resetPage, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true))
@@ -2452,7 +2466,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         db.retained("spoonbill_browser_view", "owner_id IS NOT NULL") shouldBe 0
         val anonymous = accepted(await(recovered.capture(binding, None, activate = false)))
         anonymous.principal shouldBe None
-        val freshPage = Qsid(qsid.deviceId, "replacement-reset-fresh-page")
+        val freshPage = Qsid.of(qsid.deviceId.value, "replacement-reset-fresh-page")
         accepted(await(recovered.registerView(anonymous, freshPage)))
         val freshView = accepted(
           await(recovered.claim(anonymous, freshPage, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true))
@@ -2813,7 +2827,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           await(
             second.claim(
               identity,
-              Qsid(qsid.deviceId, "parallel-replacement"),
+              Qsid.of(qsid.deviceId.value, "parallel-replacement"),
               ConnectionId.fromUuid(UUID.randomUUID()),
               existingOnly = false
             )
@@ -3999,7 +4013,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       val session       = ifChanged(db.persistence, view)
       await(session.initialize(Page("", "a")))
       val identity  = accepted(await(db.persistence.capture(binding, Some(token.value), activate = false)))
-      val otherView = accepted(await(db.persistence.claim(identity, Qsid("provider-device", "other-view"), ConnectionId.fromUuid(UUID.randomUUID()), false)))
+      val otherView = accepted(await(db.persistence.claim(identity, Qsid.of("provider-device", "other-view"), ConnectionId.fromUuid(UUID.randomUUID()), false)))
       snapshotError(await(paired(session).commitObserved(observation(db.persistence, otherView).receipt, Page("", "a")))) shouldBe
         ViewSnapshotError.AccessDenied
       val once = observation(db.persistence, view)
@@ -4276,7 +4290,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         val restoring = (0 until 3).map(prefix => Iterator.from(1).takeWhile(cancelledAfter(stored, prefix, _)).size)
         // On a new view, every attempt makes the initial save. Each round releases its view, to stay within the limit.
         def onNewView(prefix: Int)(steps: Int): Boolean = {
-          val view = claimed(Qsid("provider-device", s"seed-$prefix-$steps"), existingOnly = false)
+          val view = claimed(Qsid.of("provider-device", s"seed-$prefix-$steps"), existingOnly = false)
           closing(provider.release(view).unsafeRunSync())(cancelledAfter(view, prefix, steps))
         }
         val seeding = (0 until 3).map(prefix => Iterator.from(1).takeWhile(onNewView(prefix)).size)
@@ -4351,7 +4365,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     }
 
   private val secondBinding = "B" * 43
-  private val secondView    = Qsid("provider-device", "second-view")
+  private val secondView    = Qsid.of("provider-device", "second-view")
   private def realmKey(db: Fixture): String = s"spoonbill-auth:${db.realm.length}:${db.realm}session"
 
   "Shared-view concurrent checks" should "be a named opt-in for a held host, with no background clock renewal" in Using
@@ -4416,7 +4430,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         val (one, token, _) = retentionLogin(db, first, binding, qsid, 600)
         val (two, _, _)     = retentionLogin(db, second, secondBinding, secondView, 600)
         val olderView = accepted(await(older.claim(
-          accepted(await(older.capture("C" * 43, None, activate = false))), Qsid("provider-device", "older-view"),
+          accepted(await(older.capture("C" * 43, None, activate = false))), Qsid.of("provider-device", "older-view"),
           ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = false
         )))
         val clockRow = new db.HeldLock("SELECT 1 FROM spoonbill_auth_clock WHERE realm=? AND namespace='session' FOR UPDATE", _.setString(1, db.realm))

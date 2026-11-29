@@ -10,6 +10,7 @@ import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.core.security.Versions.ViewOwnershipEpoch
 import spoonbill.server.*
 import spoonbill.snapshot.{ViewSnapshotError, ViewSnapshotException, ViewSnapshotSession}
+import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.state.*
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.{PathAndQuery, Request}
@@ -43,7 +44,7 @@ class SnapshotSetupDiagnosticSpec extends AsyncFlatSpec with Matchers {
       val closed = new AtomicInteger()
       val removed = new AtomicInteger()
       val reporter = new CapturingReporter(throwOnError)
-      val qsid = Qsid(privateValue, "synthetic-view")
+      val qsid = Qsid.of(privateValue, "synthetic-view")
       val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
       val storage = new StateStorage[Future, String] {
         def exists(device: DeviceId, session: SessionId) = Future.successful(true)

@@ -395,7 +395,7 @@ class TimerRuntimeSpec extends AnyFlatSpec with Matchers {
       .every(ctx.timerId("tick"), Period.from(1.millis).toOption.get)
       .update(StateUpdate.Modify[Int](_ + 1))
     val app = new ApplicationInstance[Future, Int, Unit](
-      Qsid("timer", "startup"),
+      Qsid.of("timer", "startup"),
       frontend,
       storage,
       0,

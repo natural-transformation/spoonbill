@@ -4,22 +4,26 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
+import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Stream}
-import spoonbill.server.{spoonbillService, SpoonbillServiceConfig, StateLoader, WebSocketRequest}
+import spoonbill.server.{spoonbillService, HttpResponse, SpoonbillServiceConfig, StateLoader, WebSocketRequest}
 import spoonbill.server.internal.BadRequestException
 import spoonbill.state.IdGenerator
 import spoonbill.state.javaSerialization.*
-import spoonbill.web.{PathAndQuery, Request}
+import spoonbill.web.{PathAndQuery, Request, Response}
 
 final class DeviceIdSpec extends AnyFlatSpec with Matchers {
   private given ExecutionContext = ExecutionContext.global
   private given Effect[Future]   = Effect.futureEffect
 
   private def init(rawCookie: String, generated: String = "replacement-device"): String = {
+    // The cast stands for a generator that bypasses the id type, as Java code can.
     val generator = new IdGenerator[Future] {
-      def generateDeviceId()(implicit F: Effect[Future]): Future[String]  = Future.successful(generated)
-      def generateSessionId()(implicit F: Effect[Future]): Future[String] = Future.successful("session")
+      def generateDeviceId()(implicit F: Effect[Future]): Future[DeviceId] =
+        Future.successful(generated.asInstanceOf[DeviceId])
+      def generateSessionId()(implicit F: Effect[Future]): Future[SessionId] =
+        Future.successful(SessionId.fromString("session").get)
     }
     val config = SpoonbillServiceConfig[Future, String, Any](
       stateLoader = StateLoader.default[Future, String]("state"),
@@ -27,7 +31,7 @@ final class DeviceIdSpec extends AnyFlatSpec with Matchers {
     )
     val service = new SessionsService(config, new PageService(config))
     val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, (), rawCookie)
-    Await.result(service.initSession(request), 3.seconds).deviceId
+    Await.result(service.initSession(request), 3.seconds).deviceId.value
   }
 
   "device IDs" should "accept existing UUIDs, base64url IDs, and bounded custom generators" in {
@@ -56,7 +60,15 @@ final class DeviceIdSpec extends AnyFlatSpec with Matchers {
 
   it should "fail invalid custom generator output before initializing state" in {
     Seq(null, "", "x\r\nX-Canary: yes", "x/y", "ü", "x" * 129).foreach { id =>
+      DeviceId.fromString(id) shouldBe None
       intercept[IllegalArgumentException](init(null, id))
+    }
+  }
+
+  it should "refuse default generator lengths that no id may have" in {
+    IdGenerator.default[Future](deviceIdLength = 128, sessionIdLength = 60)
+    Seq(0 -> 8, 129 -> 8, 16 -> 0, 16 -> 61).foreach { case (device, session) =>
+      intercept[IllegalArgumentException](IdGenerator.default[Future](device, session))
     }
   }
 
@@ -79,6 +91,59 @@ final class DeviceIdSpec extends AnyFlatSpec with Matchers {
       val websocket =
         WebSocketRequest(request.copy(pq = PathAndQuery.fromString("/bridge/web-socket/session")), Seq("json"))
       intercept[BadRequestException](Await.result(service.ws(websocket), 3.seconds))
+    }
+  }
+
+  "session IDs" should "route only valid IDs on the seven session routes" in {
+    // A request that matches no session route reaches the application's own
+    // handler, which answers 299 here; a session route answers anything else.
+    val service = spoonbillService(
+      SpoonbillServiceConfig[Future, String, Any](
+        stateLoader = StateLoader.default[Future, String]("state"),
+        http = { case _ => HttpResponse[Future](Response.Status(299, "Unrouted"), Nil) }
+      )
+    )
+    val routes = Seq(
+      "/bridge/long-polling/<id>/publish",
+      "/bridge/long-polling/<id>/subscribe",
+      "/bridge/<id>/form-data/descriptor",
+      "/bridge/<id>/file/descriptor/info",
+      "/bridge/<id>/file/descriptor/name",
+      "/bridge/<id>/file/descriptor"
+    )
+    def status(route: String, session: String): Int = {
+      val request = Request(
+        Request.Method.Post,
+        PathAndQuery.fromString(route.replace("<id>", session)),
+        Nil,
+        None,
+        Stream.empty[Future, Bytes],
+        "deviceId=device"
+      )
+      // A session route may also fail for a session that does not exist.
+      Await.result(service.http(request).map(_.status.code).recover { case _ => 500 }, 3.seconds)
+    }
+    def websocketRouted(session: String): Boolean = {
+      val request = Request(
+        Request.Method.Get,
+        PathAndQuery.fromString(s"/bridge/web-socket/$session"),
+        Nil,
+        None,
+        Stream.empty[Future, Bytes],
+        "deviceId=device"
+      )
+      Await.ready(service.ws(WebSocketRequest(request, Seq("json"))), 3.seconds).value.get match {
+        case scala.util.Failure(error: BadRequestException) => !error.getMessage.startsWith("Malformed request")
+        case _                                              => true
+      }
+    }
+    Seq("missing", "x" * 60, "aB_09-.~", "...").foreach { session =>
+      routes.foreach(route => status(route, session) should not be 299)
+      websocketRouted(session) shouldBe true
+    }
+    Seq(".", "..", "x" * 61, "x!y", "x%20y", "%C3%BC").foreach { session =>
+      routes.foreach(route => status(route, session) shouldBe 299)
+      websocketRouted(session) shouldBe false
     }
   }
 }

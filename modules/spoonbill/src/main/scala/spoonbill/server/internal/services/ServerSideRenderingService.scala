@@ -53,7 +53,7 @@ private[spoonbill] final class ServerSideRenderingService[F[_]: Effect, S, M](
                       if (config.sessionAccessControl.nonEmpty) "Cache-Control" -> "no-store" else Headers.CacheControlNoCache,
                       Headers.setCookie(
                         Cookies.DeviceId,
-                        qsid.deviceId,
+                        qsid.deviceId.value,
                         config.rootPath.mkString,
                         maxAge = 60 * 60 * 24 * 365 * 10 /* 10 years */
                       )

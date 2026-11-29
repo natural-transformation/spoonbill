@@ -81,22 +81,47 @@ class StateStorageBuilderSpec extends AnyFlatSpec with Matchers {
       }
     )
 
-    await(storage.exists("device", "session")) shouldBe false
+    val view = Qsid.of("device", "session")
+    await(storage.exists(view.deviceId, view.sessionId)) shouldBe false
 
-    val created = await(storage.create("device", "session", "top-level"))
+    val created = await(storage.create(view.deviceId, view.sessionId, "top-level"))
     await(created.read[String](Id.TopLevel)) shouldBe Some("top-level")
-    await(storage.exists("device", "session")) shouldBe true
+    await(storage.exists(view.deviceId, view.sessionId)) shouldBe true
 
     val child = Id("1_4")
     await(created.write(child, "child-state"))
     await(created.delete(child))
-    repository("device-session").contains(child) shouldBe false
+    // The default key is the view key: the device id's length, a comma, then both ids.
+    repository("6,devicesession").contains(child) shouldBe false
 
-    val restored = await(storage.get("device", "session"))
+    val restored = await(storage.get(view.deviceId, view.sessionId))
     await(restored.read[String](Id.TopLevel)) shouldBe Some("top-level")
 
-    storage.remove("device", "session")
-    repository.contains("device-session") shouldBe false
-    removed("device-session") shouldBe true
+    storage.remove(view.deviceId, view.sessionId)
+    repository.contains("6,devicesession") shouldBe false
+    removed("6,devicesession") shouldBe true
+  }
+
+  it should "keep two views apart whose ids join to the same text" in {
+    val repository = TrieMap.empty[String, TrieMap[Id, Array[Byte]]]
+    val storage = StateStorage.fromRepository[Future, String](
+      repositoryExists = key => Future.successful(repository.contains(key)),
+      loadSnapshot = key => Future.successful(repository(key).toMap),
+      createSnapshot = (key, snapshot) => Future.successful { repository.put(key, TrieMap.from(snapshot)); () },
+      writeNode = (key, id, bytes) => Future.successful { repository(key).put(id, bytes); () },
+      deleteNode = (key, id) => Future.successful { repository(key).remove(id); () },
+      removeRepository = key => Future.successful { repository.remove(key); () }
+    )
+    // A hyphen join gives "a-b-c" for both.
+    val first  = Qsid.of("a-b", "c")
+    val second = Qsid.of("a", "b-c")
+
+    await(storage.create(first.deviceId, first.sessionId, "first"))
+    await(storage.exists(second.deviceId, second.sessionId)) shouldBe false
+    await(storage.create(second.deviceId, second.sessionId, "second"))
+    storage.remove(first.deviceId, first.sessionId)
+
+    repository.keySet shouldBe Set("1,ab-c")
+    await(storage.exists(second.deviceId, second.sessionId)) shouldBe true
   }
 }

@@ -9,6 +9,7 @@ import scala.util.control.NonFatal
 import spoonbill.Qsid
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Reporter, Stream}
+import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.{SessionAccessControl, SessionGuard, SpoonbillServiceConfig, StateLoader}
 import spoonbill.server.internal.services.{CommonService, MessagingService, PageService, SessionsService}
@@ -97,7 +98,7 @@ object CoreGuardedSessionBenchmark {
     )
     val sessions = new SessionsService[Future, String, Any](config, new PageService[Future, String, Any](config))
     val messaging = new MessagingService[Future](reporter, new CommonService[Future], sessions, None, 1.second)
-    val qsid = Qsid("benchmark-device", "benchmark-view")
+    val qsid = Qsid(DeviceId.fromString("benchmark-device").get, SessionId.fromString("benchmark-view").get)
     val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
     val deadline = System.nanoTime() + 120.seconds.toNanos
     var deliveredBytes = 0L

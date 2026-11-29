@@ -45,7 +45,7 @@ class MemoryAccountsIOSpec extends AnyFlatSpec with Matchers {
     captured <- accounts.browser.persistence.capture(binding, None, activate = false).map(accepted)
     view <-
       accounts.browser.persistence
-        .claim(captured, Qsid("io-device", "io-view"), ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = false)
+        .claim(captured, Qsid.of("io-device", "io-view"), ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = false)
         .map(accepted)
     ceremony <- accounts.browser.persistence.begin(view, "sign-in").map(accepted)
   } yield view -> ceremony
@@ -274,7 +274,7 @@ class MemoryAccountsIOSpec extends AnyFlatSpec with Matchers {
           otherView <- accounts.browser.persistence
                          .claim(
                            otherCap,
-                           Qsid("io-device", "other"),
+                           Qsid.of("io-device", "other"),
                            ConnectionId.fromUuid(UUID.randomUUID()),
                            existingOnly = false
                          )

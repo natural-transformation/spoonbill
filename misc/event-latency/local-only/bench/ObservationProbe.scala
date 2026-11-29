@@ -68,7 +68,7 @@ final class ObservationProbe(
     val identity =
       accepted(await(setup.persistence.capture(provisioned.binding, Some(token), activate = true)), "capture")
     require(identity.principal.nonEmpty, "The fixture session did not activate")
-    val qsid = Qsid("bench-probe", UUID.randomUUID().toString)
+    val qsid = Qsid.of("bench-probe", UUID.randomUUID().toString)
     accepted(
       await(setup.persistence.claim(identity, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = false)),
       "claim"

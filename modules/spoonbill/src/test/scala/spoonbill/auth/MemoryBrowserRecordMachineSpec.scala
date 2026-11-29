@@ -13,7 +13,7 @@ class MemoryBrowserRecordMachineSpec extends AnyFlatSpec with Matchers {
   import MemoryBrowserRecordMachine.*
   private val start      = Instant.parse("2026-01-01T00:00:00Z")
   private val bindingKey = Sha256Digest.ofUtf8("binding")
-  private val qsid       = Qsid("device", "view")
+  private val qsid       = Qsid.of("device", "view")
   private val owner      = new UUID(1L, 1L)
   private val connection = ConnectionId.fromUuid(new UUID(2L, 2L))
   private def slot(generation: Long, current: Option[UUID]): BrowserSlot =
@@ -84,10 +84,10 @@ class MemoryBrowserRecordMachineSpec extends AnyFlatSpec with Matchers {
     claimEpoch(original, qsid, bindingKey, connection, false, bounded, 1) shouldBe Left(BrowserFailure.Denied)
     val fresh = ConnectionId.fromUuid(new UUID(5L, 5L))
     claimEpoch(original, qsid, bindingKey, fresh, true, bounded, 1) shouldBe Right(8L)
-    claimEpoch(original, Qsid("other", "view"), bindingKey, fresh, true, bounded, 1) shouldBe Left(
+    claimEpoch(original, Qsid.of("other", "view"), bindingKey, fresh, true, bounded, 1) shouldBe Left(
       BrowserFailure.Missing
     )
-    claimEpoch(original, Qsid("other", "view"), bindingKey, fresh, false, bounded, 1) shouldBe Left(
+    claimEpoch(original, Qsid.of("other", "view"), bindingKey, fresh, false, bounded, 1) shouldBe Left(
       BrowserFailure.Capacity
     )
   }

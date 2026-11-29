@@ -15,7 +15,8 @@ import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.core.security.Versions.ViewOwnershipEpoch
 import spoonbill.server.*
 import spoonbill.snapshot.ViewSnapshotSession
-import spoonbill.state.{DeviceId, SessionId, StateDeserializer, StateManager, StateSerializer, StateStorage}
+import spoonbill.core.security.{DeviceId, SessionId}
+import spoonbill.state.{StateDeserializer, StateManager, StateSerializer, StateStorage}
 import spoonbill.state.javaSerialization.*
 import spoonbill.testExecution.defaultExecutor
 import spoonbill.web.{PathAndQuery, Request}
@@ -200,7 +201,7 @@ private[services] object ExtensionContractFixture {
       }
     )(executor)
     private val service = new SessionsService(config, new PageService(config))
-    private val qsid    = Qsid("contract-device", UUID.randomUUID().toString)
+    private val qsid    = Qsid.of("contract-device", UUID.randomUUID().toString)
 
     /**
      * The state the view is accepted with. A guarded session writes its

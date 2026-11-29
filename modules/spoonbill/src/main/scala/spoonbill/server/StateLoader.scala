@@ -16,8 +16,8 @@
 
 package spoonbill.server
 
+import spoonbill.core.security.DeviceId
 import spoonbill.effect.Effect
-import spoonbill.state.DeviceId
 import spoonbill.web.Request.Head
 
 object StateLoader {

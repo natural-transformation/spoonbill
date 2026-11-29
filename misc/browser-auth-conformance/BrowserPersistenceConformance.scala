@@ -42,7 +42,7 @@ trait BrowserPersistenceConformance extends AnyFlatSpec with Matchers {
   private def accepted[E, A](value: Either[E, A]): A =
     value.fold(error => fail(s"Unexpected rejection: $error"), identity)
   private def owner(id: Long): ConnectionId = ConnectionId.fromUuid(new UUID(0L, id))
-  private val qsid                          = Qsid("device", "view")
+  private val qsid                          = Qsid.of("device", "view")
   private def open(db: Fixture): BrowserView[String] = {
     val captured = accepted(await(db.persistence.capture(binding, None, activate = false)))
     accepted(await(db.persistence.claim(captured, qsid, owner(1), existingOnly = false)))
@@ -150,8 +150,18 @@ trait BrowserPersistenceConformance extends AnyFlatSpec with Matchers {
 
   it should "refuse unknown resume views without allocating an owned view" in Using.resource(fixture()) { db =>
     val identity = accepted(await(db.persistence.capture(binding, None, activate = false)))
-    await(db.persistence.claim(identity, Qsid("device", "missing"), owner(1), existingOnly = true)).isLeft shouldBe true
+    await(db.persistence.claim(identity, Qsid.of("device", "missing"), owner(1), existingOnly = true)).isLeft shouldBe true
     accepted(await(db.persistence.claim(identity, qsid, owner(2), existingOnly = false)))
+  }
+
+  it should "own a view whose key has the full 192 characters and every punctuation mark" in Using.resource(fixture()) {
+    db =>
+      val identity = accepted(await(db.persistence.capture(binding, None, activate = false)))
+      val longest  = Qsid.of("._~-" + "d" * 124, "-~_." + "s" * 56)
+      longest.viewKey.value.length shouldBe 192
+      val view = accepted(await(db.persistence.claim(identity, longest, owner(1), existingOnly = false)))
+      await(db.persistence.authorize(view)).isRight shouldBe true
+      accepted(await(db.persistence.claim(identity, longest, owner(2), existingOnly = true)))
   }
 
   it should "bound active views per binding while permitting takeover, release, and other bindings" in Using.resource(
@@ -160,12 +170,12 @@ trait BrowserPersistenceConformance extends AnyFlatSpec with Matchers {
     val secondBinding = "c" * 43
     val firstId       = accepted(await(db.persistence.capture(binding, None, activate = false)))
     val firstView     = accepted(await(db.persistence.claim(firstId, qsid, owner(1), existingOnly = false)))
-    val secondQsid    = Qsid("device", "second-view")
+    val secondQsid    = Qsid.of("device", "second-view")
     await(db.persistence.claim(firstId, secondQsid, owner(2), existingOnly = false)) shouldBe Left(
       BrowserFailure.Capacity
     )
     val secondId  = accepted(await(db.persistence.capture(secondBinding, None, activate = false)))
-    val otherView = accepted(await(db.persistence.claim(secondId, Qsid("other-device", "view"), owner(3), false)))
+    val otherView = accepted(await(db.persistence.claim(secondId, Qsid.of("other-device", "view"), owner(3), false)))
     val takeover  = accepted(await(db.persistence.claim(firstId, qsid, owner(4), existingOnly = true)))
     await(db.persistence.release(firstView))
     await(db.persistence.authorize(takeover)).isRight shouldBe true
@@ -186,7 +196,7 @@ trait BrowserPersistenceConformance extends AnyFlatSpec with Matchers {
         await(
           db.persistence.claim(
             accepted(await(db.persistence.capture(secondBinding, None, activate = false))),
-            Qsid("other-device", "view"),
+            Qsid.of("other-device", "view"),
             owner(2),
             existingOnly = false
           )
@@ -196,7 +206,7 @@ trait BrowserPersistenceConformance extends AnyFlatSpec with Matchers {
         await(
           db.persistence.claim(
             accepted(await(db.persistence.capture(thirdBinding, None, activate = false))),
-            Qsid("third-device", "view"),
+            Qsid.of("third-device", "view"),
             owner(3),
             existingOnly = false
           )

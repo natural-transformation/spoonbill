@@ -76,7 +76,7 @@ class GuardedEventObservationSpec extends AsyncFlatSpec with Matchers {
       sessionAccessControl = Some(control)
     )(executionContext)
     val service  = new SessionsService(config, new PageService(config))
-    val qsid     = Qsid("observation-device", UUID.randomUUID().toString)
+    val qsid     = Qsid.of("observation-device", UUID.randomUUID().toString)
     val request  = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
     val incoming = Queue[Future, String]()
     def until(frontend: Frontend[Future], prefix: String, remaining: Int = 24): Future[Unit] =

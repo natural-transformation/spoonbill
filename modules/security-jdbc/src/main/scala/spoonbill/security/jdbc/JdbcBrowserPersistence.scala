@@ -760,7 +760,6 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     val fresh = captureIn(connection, identity.binding, identity.token, false, Some(identity.generation))
     if (!identity.sameAuthority(fresh)) reject()
     val id = BrowserView.key(qsid)
-    if (id.isEmpty || id.length > 192 || !id.forall(c => c >= ' ' && c <= '~')) reject()
     val previous = sql(
       connection,
       "SELECT binding_hash,epoch,owner_id FROM spoonbill_browser_view WHERE realm=? AND cookie_namespace=? AND view_id=? FOR UPDATE"

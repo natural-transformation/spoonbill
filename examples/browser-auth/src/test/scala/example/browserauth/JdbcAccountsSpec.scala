@@ -155,7 +155,7 @@ class JdbcAccountsSpec extends AnyFlatSpec with Matchers {
     def login(username: String = "alice"): BrowserView[Principal] = {
       val provider = accounts.persistence
       val captured = accepted(await(provider.capture(binding, None, activate = false)))
-      val qsid     = Qsid("jdbc-example-device", UUID.randomUUID().toString)
+      val qsid     = Qsid.of("jdbc-example-device", UUID.randomUUID().toString)
       val anonymous = accepted(
         await(provider.claim(captured, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = false))
       )

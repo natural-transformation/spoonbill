@@ -19,12 +19,13 @@ package spoonbill
 import java.nio.charset.StandardCharsets
 import scala.concurrent.ExecutionContext
 import scala.concurrent.duration.*
+import spoonbill.core.security.DeviceId
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Stream}
 import spoonbill.effect.syntax.*
 import spoonbill.server.internal.{FormDataCodec, SpoonbillServiceImpl}
 import spoonbill.server.internal.services.*
-import spoonbill.state.{DeviceId, StateDeserializer, StateSerializer}
+import spoonbill.state.{StateDeserializer, StateSerializer}
 import spoonbill.web.{Headers, MimeTypes, Request, Response}
 import spoonbill.web.Request.Head
 

@@ -68,7 +68,7 @@ final class WebSocketGuardContractSpec extends AnyFlatSpec with Matchers {
   "Guarded setup" should "fail closed when authorization fails and release the guard" in {
     val control = new Probe(Future.failed(new SessionAccessDenied))
     val (sessions, service) = messaging(control)
-    val qsid = Qsid("device", "denied")
+    val qsid = Qsid.of("device", "denied")
     val incoming = Stream.endless[Future, Bytes]
     val result = for {
       _ <- sessions.initAppState(qsid, root)
@@ -85,7 +85,7 @@ final class WebSocketGuardContractSpec extends AnyFlatSpec with Matchers {
   it should "release a live session without delivering queued output when the response is discarded" in {
     val control = new Probe(Future.unit)
     val (sessions, service) = messaging(control)
-    val qsid = Qsid("device", "attached")
+    val qsid = Qsid.of("device", "attached")
     val incoming = Stream.endless[Future, Bytes]
     val result = for {
       _ <- sessions.initAppState(qsid, root)

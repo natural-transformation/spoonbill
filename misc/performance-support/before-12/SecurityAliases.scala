@@ -6,3 +6,12 @@
 package spoonbill.core.security
 
 export _root_.spoonbill.security.{Identifiers, Versions, ViewFence}
+
+// 12.0 also gave the device id and the session id types of their own here,
+// built through a checked `fromString`; before it both were `String`. A checkout
+// of main between the package move and these types has neither, so fixtures
+// that build ids do not compile against it.
+type DeviceId = String
+object DeviceId { def fromString(value: String): Option[DeviceId] = Some(value) }
+type SessionId = String
+object SessionId { def fromString(value: String): Option[SessionId] = Some(value) }

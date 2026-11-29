@@ -11,6 +11,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.Qsid
+import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Queue, Stream}
 import spoonbill.internal.DevMode
@@ -41,9 +42,9 @@ final class InvalidDevRenderContextSpec extends AnyFlatSpec with Matchers {
     }
 
   private def savedFile(qsid: Qsid, files: scala.collection.mutable.Buffer[File]): File = {
-    val file = new DevMode.ForRenderContext(qsid.toString).file
+    val file = new DevMode.ForRenderContext(qsid).file
     files += file
-    files += new File(file.getPath + ".invalid")
+    files += new File(file.getPath + ",invalid")
     file
   }
 
@@ -76,11 +77,11 @@ final class InvalidDevRenderContextSpec extends AnyFlatSpec with Matchers {
     val release = Promise[Unit]()
     val reads = new AtomicInteger()
 
-    def exists(deviceId: String, sessionId: String): Future[Boolean] = underlying.exists(deviceId, sessionId)
-    def create(deviceId: String, sessionId: String, state: String): Future[StateManager[Future]] =
+    def exists(deviceId: DeviceId, sessionId: SessionId): Future[Boolean] = underlying.exists(deviceId, sessionId)
+    def create(deviceId: DeviceId, sessionId: SessionId, state: String): Future[StateManager[Future]] =
       underlying.create(deviceId, sessionId, state)
-    def remove(deviceId: String, sessionId: String): Unit = underlying.remove(deviceId, sessionId)
-    def get(deviceId: String, sessionId: String): Future[StateManager[Future]] =
+    def remove(deviceId: DeviceId, sessionId: SessionId): Unit = underlying.remove(deviceId, sessionId)
+    def get(deviceId: DeviceId, sessionId: SessionId): Future[StateManager[Future]] =
       if (reads.incrementAndGet() == 1) {
         entered.success(())
         release.future.flatMap(_ => underlying.get(deviceId, sessionId))
@@ -93,9 +94,9 @@ final class InvalidDevRenderContextSpec extends AnyFlatSpec with Matchers {
       val config = configuration(storage = storage)
       def newService() = new SessionsService(config, new PageService(config))
       val sessions = newService()
-      val qsid = Qsid("invalid-dev", UUID.randomUUID().toString)
+      val qsid = Qsid.of("invalid-dev", UUID.randomUUID().toString)
       val file = savedFile(qsid, files)
-      val retained = new File(file.getPath + ".invalid")
+      val retained = new File(file.getPath + ",invalid")
       Files.write(file.toPath, corruptBytes)
       if (stateExists) await(sessions.initAppState(qsid, request))
 
@@ -185,12 +186,12 @@ final class InvalidDevRenderContextSpec extends AnyFlatSpec with Matchers {
 
   for ((description, bytes) <- Seq("incompatible" -> corruptBytes, "truncated" -> Array[Byte](0, 1, 2))) {
     it should s"retain $description bytes and explain how to recover" in withDevMode { files =>
-      val qsid = Qsid("invalid-dev-diagnostic", UUID.randomUUID().toString)
+      val qsid = Qsid.of("invalid-dev-diagnostic", UUID.randomUUID().toString)
       val file = savedFile(qsid, files)
-      val retained = new File(file.getPath + ".invalid")
+      val retained = new File(file.getPath + ",invalid")
       Files.write(file.toPath, bytes)
       val error = intercept[DevMode.InvalidSavedRenderContext] {
-        new DevMode.ForRenderContext(qsid.toString).restoreRenderContext[Nothing]()
+        new DevMode.ForRenderContext(qsid).restoreRenderContext[Nothing]()
       }
       error.getMessage should include(file.getPath)
       error.getMessage should include(retained.getPath)
@@ -200,10 +201,26 @@ final class InvalidDevRenderContextSpec extends AnyFlatSpec with Matchers {
       Files.readAllBytes(retained.toPath).toSeq shouldBe bytes.toSeq
 
       intercept[DevMode.InvalidSavedRenderContext] {
-        new DevMode.ForRenderContext(qsid.toString).restoreRenderContext[Nothing]()
+        new DevMode.ForRenderContext(qsid).restoreRenderContext[Nothing]()
       }
       Files.readAllBytes(retained.toPath).toSeq shouldBe bytes.toSeq
     }
+  }
+
+  it should "never quarantine a file into another session's render file" in withDevMode { files =>
+    val session = UUID.randomUUID().toString
+    val first   = Qsid.of("invalid-dev-names", session)
+    // A session id may end in `.invalid`: this one names the file that a dot
+    // suffix would make the first session's quarantine marker.
+    val second = Qsid.of("invalid-dev-names", session + ".invalid")
+    val file   = savedFile(first, files)
+    savedFile(second, files)
+    Files.write(file.toPath, corruptBytes)
+    intercept[DevMode.InvalidSavedRenderContext] {
+      new DevMode.ForRenderContext(first).restoreRenderContext[Nothing]()
+    }
+    new File(file.getPath + ",invalid").exists() shouldBe true
+    new DevMode.ForRenderContext(second).saved shouldBe false
   }
 
   it should "leave legacy saved buffers untouched for guarded sessions" in withDevMode { files =>
@@ -219,7 +236,7 @@ final class InvalidDevRenderContextSpec extends AnyFlatSpec with Matchers {
     }
     val config = configuration(Some(control))
     val sessions = new SessionsService(config, new PageService(config))
-    val qsid = Qsid("guarded-invalid-dev", UUID.randomUUID().toString)
+    val qsid = Qsid.of("guarded-invalid-dev", UUID.randomUUID().toString)
     val file = savedFile(qsid, files)
     Files.write(file.toPath, corruptBytes)
     await(sessions.initAppState(qsid, request))
@@ -228,7 +245,7 @@ final class InvalidDevRenderContextSpec extends AnyFlatSpec with Matchers {
         try {
           await(sessions.getApp(qsid)).isDefined shouldBe true
           Files.readAllBytes(file.toPath).toSeq shouldBe corruptBytes.toSeq
-          new File(file.getPath + ".invalid").exists() shouldBe false
+          new File(file.getPath + ",invalid").exists() shouldBe false
         } finally await(release())
       case SessionStart.Reload() => fail("Guarded sessions must not restore legacy dev buffers")
       case other => fail(s"A guarded session got $other")
@@ -236,12 +253,12 @@ final class InvalidDevRenderContextSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "preserve both files and the validation error if quarantine loses a race" in withDevMode { files =>
-    val qsid = Qsid("invalid-dev-quarantine", UUID.randomUUID().toString)
+    val qsid = Qsid.of("invalid-dev-quarantine", UUID.randomUUID().toString)
     val file = savedFile(qsid, files)
-    val retained = new File(file.getPath + ".invalid")
+    val retained = new File(file.getPath + ",invalid")
     val priorEvidence = Array[Byte](9, 8, 7)
     Files.write(file.toPath, corruptBytes)
-    val devMode = new DevMode.ForRenderContext(qsid.toString) {
+    val devMode = new DevMode.ForRenderContext(qsid) {
       override def loadRenderContext() = {
         val buffer = super.loadRenderContext()
         // Another restore can create its marker after our initial marker check.

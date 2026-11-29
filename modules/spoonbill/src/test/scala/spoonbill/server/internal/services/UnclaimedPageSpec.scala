@@ -8,6 +8,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
+import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.effect.{Effect, Queue}
 import spoonbill.state.{StateManager, StateStorage}
 import spoonbill.state.javaSerialization.*
@@ -41,7 +42,7 @@ class UnclaimedPageSpec extends AnyFlatSpec with Matchers {
         else Future.successful { rows.remove(key); () }
       }
     )
-    def key(page: LongPollingFixture#Page): String = s"${page.qsid.deviceId}-${page.qsid.sessionId}"
+    def key(page: LongPollingFixture#Page): String = page.qsid.viewKey.value
   }
 
   /** A storage local to this process, over the default one, that can hold or fail its removal. */
@@ -58,26 +59,26 @@ class UnclaimedPageSpec extends AnyFlatSpec with Matchers {
     // A write that ends only when the case completes this promise.
     @volatile var holdCreate: Option[Promise[Unit]] = None
     override private[spoonbill] def localToProcess: Boolean = true
-    def exists(device: String, session: String): Future[Boolean] = { reads.incrementAndGet(); underlying.exists(device, session) }
-    def create(device: String, session: String, state: Int): Future[StateManager[Future]] =
+    def exists(device: DeviceId, session: SessionId): Future[Boolean] = { reads.incrementAndGet(); underlying.exists(device, session) }
+    def create(device: DeviceId, session: SessionId, state: Int): Future[StateManager[Future]] =
       holdCreate.fold(underlying.create(device, session, state))(held =>
         held.future.flatMap(_ => underlying.create(device, session, state))(ExecutionContext.parasitic)
       )
-    def get(device: String, session: String): Future[StateManager[Future]] = {
+    def get(device: DeviceId, session: SessionId): Future[StateManager[Future]] = {
       reads.incrementAndGet()
       if (failReads) Future.failed(new IllegalStateException("the state cannot be read")) else underlying.get(device, session)
     }
     // A removal, or a drop at the expiry: both can be held, can fail, and are counted.
-    private def removing(device: String, session: String)(end: => Unit): Unit = {
+    private def removing(device: DeviceId, session: SessionId)(end: => Unit): Unit = {
       hold.foreach { case (entered, release) => entered.countDown(); release.await(10, TimeUnit.SECONDS) }
       if (failNext) { failNext = false; throw new IllegalStateException("the removal failed") }
       removed.updateWith(s"$device-$session")(count => Some(count.getOrElse(0) + 1))
       end
     }
-    def remove(device: String, session: String): Unit = removing(device, session)(underlying.remove(device, session))
-    override private[spoonbill] def drop(device: String, session: String): Unit =
+    def remove(device: DeviceId, session: SessionId): Unit = removing(device, session)(underlying.remove(device, session))
+    override private[spoonbill] def drop(device: DeviceId, session: SessionId): Unit =
       removing(device, session)(underlying.drop(device, session))
-    def live(device: String, session: String): Boolean = Await(underlying.exists(device, session))
+    def live(device: DeviceId, session: SessionId): Boolean = Await(underlying.exists(device, session))
   }
   private def Await[A](value: Future[A]): A = scala.concurrent.Await.result(value, 5.seconds)
 
@@ -234,7 +235,7 @@ class UnclaimedPageSpec extends AnyFlatSpec with Matchers {
     val f = new LongPollingFixture(idleTimeout = 10.seconds, storage = Some(storage))
     def renderFails(): Unit = {
       val rendered = f.sessions.initAppState(
-        spoonbill.Qsid("long-polling", java.util.UUID.randomUUID().toString),
+        spoonbill.Qsid.of("long-polling", java.util.UUID.randomUUID().toString),
         spoonbill.web.Request(spoonbill.web.Request.Method.Get, spoonbill.web.PathAndQuery.Root, Nil, None, ())
       )
       f.worker.drain()
@@ -255,7 +256,7 @@ class UnclaimedPageSpec extends AnyFlatSpec with Matchers {
 
   /** A render whose write ends only when the returned promise is completed, and its page. */
   private def slowRender(f: LongPollingFixture, storage: Local): (f.Page, Promise[Unit], Future[Int]) = {
-    val page  = f.Page(spoonbill.Qsid("long-polling", java.util.UUID.randomUUID().toString))
+    val page  = f.Page(spoonbill.Qsid.of("long-polling", java.util.UUID.randomUUID().toString))
     val write = Promise[Unit]()
     storage.holdCreate = Some(write)
     val rendering = f.sessions.initAppState(

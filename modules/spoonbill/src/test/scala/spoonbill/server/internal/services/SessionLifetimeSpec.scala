@@ -8,6 +8,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.{Extension, Qsid}
+import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.effect.{Effect, Queue}
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.{ApplicationStateInitialization, SessionAccessControl, SessionAccessDenied, SessionGuard, SpoonbillServiceConfig, StateLoader}
@@ -38,10 +39,10 @@ class SessionLifetimeSpec extends AnyFlatSpec with Matchers {
         def snapshot: Future[StateManager.Snapshot] = underlying.snapshot
       }
       val storage = new StateStorage[Future, Int] {
-        def exists(device: String, session: String): Future[Boolean] = Future.successful(true)
-        def create(device: String, session: String, value: Int): Future[StateManager[Future]] = Future.successful(manager)
-        def get(device: String, session: String): Future[StateManager[Future]] = Future.successful(manager)
-        def remove(device: String, session: String): Unit = { order :+= "storage" }
+        def exists(device: DeviceId, session: SessionId): Future[Boolean] = Future.successful(true)
+        def create(device: DeviceId, session: SessionId, value: Int): Future[StateManager[Future]] = Future.successful(manager)
+        def get(device: DeviceId, session: SessionId): Future[StateManager[Future]] = Future.successful(manager)
+        def remove(device: DeviceId, session: SessionId): Unit = { order :+= "storage" }
       }
       val control = new SessionAccessControl[Future, Int] {
         def authorizeHttp(request: Request.Head, state: Int): Future[Unit] = Future.unit
@@ -67,7 +68,7 @@ class SessionLifetimeSpec extends AnyFlatSpec with Matchers {
           Extension.Handlers[Future, Int, Unit](onDestroy = _ => { order :+= "extension"; Future.unit })))
       )
       val service = new SessionsService(config, new PageService(config))
-      val qsid = Qsid("lifetime", if (holdWrite) "write" else "guard")
+      val qsid = Qsid.of("lifetime", if (holdWrite) "write" else "guard")
       val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
       val incoming = Queue[Future, String]()
       val attached = await(service.createAppIfNeeded(qsid, request, incoming.stream)).asInstanceOf[SessionStart.Attached[Future]]

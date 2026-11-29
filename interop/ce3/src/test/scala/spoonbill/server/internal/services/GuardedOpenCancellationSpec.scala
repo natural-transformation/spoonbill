@@ -82,7 +82,7 @@ class GuardedOpenCancellationSpec extends AnyFlatSpec with Matchers {
       sessionAccessControl = Some(control)
     )
     val service  = new SessionsService(config, new PageService(config), Some(timing))
-    val qsid     = Qsid("late-guard", UUID.randomUUID().toString)
+    val qsid     = Qsid.of("late-guard", UUID.randomUUID().toString)
     val request  = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
     val incoming = Queue[IO, String]()
     if (!resume) service.initAppState(qsid, request).unsafeRunSync()

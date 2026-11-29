@@ -116,7 +116,7 @@ class ObsoleteDomEventSelectionSpec extends AsyncFlatSpec with Matchers {
       reporter = reporter
     )(executionContext)
     val service        = new SessionsService(config, new PageService(config))
-    val qsid           = Qsid("obsolete-selection-device", UUID.randomUUID().toString)
+    val qsid           = Qsid.of("obsolete-selection-device", UUID.randomUUID().toString)
     val request        = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
     val incoming       = Queue[Future, String]()
     val initialization = """^\[19,"[^"]+","([^"]+)","0",.*""".r

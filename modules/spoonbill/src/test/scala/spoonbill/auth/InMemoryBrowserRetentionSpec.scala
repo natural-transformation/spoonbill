@@ -41,7 +41,7 @@ class InMemoryBrowserRetentionSpec extends AnyFlatSpec with Matchers {
           if (state.revoked(id) && !restoreRevokedHost.get()) None else state.sessions.get(id)
       }, () => clock.get(), () => new UUID(7L, 7L), limits)
     def advance(seconds: Long): Unit = { clock.updateAndGet(_.plusSeconds(seconds)); () }
-    def open(key: String = binding, qsid: Qsid = Qsid("device", "view")): BrowserView[String] = {
+    def open(key: String = binding, qsid: Qsid = Qsid.of("device", "view")): BrowserView[String] = {
       val identity = accepted(await(provider.capture(key, None, activate = false)))
       accepted(await(provider.claim(identity, qsid, ConnectionId.fromUuid(id()), existingOnly = false)))
     }
@@ -87,9 +87,9 @@ class InMemoryBrowserRetentionSpec extends AnyFlatSpec with Matchers {
     val db = new Fixture(BrowserPersistenceLimits(retainedBindings = 2, retainedViews = 2, retainedCeremonies = 2,
       anonymousBindings = 1, ceremonySeconds = 2, retention = policy.copy(idleViewSeconds = 10)))
     try {
-      val keeper = db.login("k" * 43, Qsid("keeper", "view"), 500, new UUID(100, 100))
+      val keeper = db.login("k" * 43, Qsid.of("keeper", "view"), 500, new UUID(100, 100))
       for (_ <- 1 to 25) {
-        val temporary = db.login(binding, Qsid("temporary", "view"), 5, new UUID(42, 42))
+        val temporary = db.login(binding, Qsid.of("temporary", "view"), 5, new UUID(42, 42))
         await(db.provider.release(temporary))
         db.advance(7)
         accepted(await(db.provider.authorize(keeper)))
@@ -241,7 +241,7 @@ class InMemoryBrowserRetentionSpec extends AnyFlatSpec with Matchers {
     val db = new Fixture(BrowserPersistenceLimits(retainedBindings = 3, anonymousBindings = 1,
       retention = policy.copy(idleViewSeconds = 10)))
     try {
-      val keeper = db.login("k" * 43, Qsid("keeper", "view"), 100, new UUID(99, 99))
+      val keeper = db.login("k" * 43, Qsid.of("keeper", "view"), 100, new UUID(99, 99))
       accepted(await(db.provider.capture(binding, None, activate = false)))
       await(db.provider.capture("b" * 43, None, activate = false)) shouldBe Left(BrowserFailure.Capacity)
       accepted(await(db.provider.authorize(keeper)))
@@ -273,7 +273,7 @@ class InMemoryBrowserRetentionSpec extends AnyFlatSpec with Matchers {
     val db = new Fixture(BrowserPersistenceLimits(ceremonySeconds = 2,
       retention = policy.copy(idleViewSeconds = 10)))
     try {
-      val previous = db.login(binding, Qsid("device", "view"), 40, new UUID(42, 42))
+      val previous = db.login(binding, Qsid.of("device", "view"), 40, new UUID(42, 42))
       val (receipt, token) = db.replace(previous, 20)
       val successor = db.activate(previous, token)
       db.advance(5)
@@ -298,7 +298,7 @@ class InMemoryBrowserRetentionSpec extends AnyFlatSpec with Matchers {
     val db = new Fixture(BrowserPersistenceLimits(ceremonySeconds = 2,
       retention = policy.copy(idleViewSeconds = 30)))
     try {
-      val previous = db.login(binding, Qsid("device", "view"), 40, new UUID(42, 42))
+      val previous = db.login(binding, Qsid.of("device", "view"), 40, new UUID(42, 42))
       db.replace(previous, 3)
       db.restoreRevokedHost.set(true)
       await(db.provider.authorize(previous)).isLeft shouldBe true

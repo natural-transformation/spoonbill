@@ -273,7 +273,7 @@ case class Browser(
       def afterRender(f: Context.BaseAccess[F, S, M] => F[Unit]): F[Unit] =
         f(this)
 
-      def sessionId: F[Qsid] = Effect[F].pure(Qsid("test-device", "test-session"))
+      def sessionId: F[Qsid] = Effect[F].pure(Qsid.of("test-device", "test-session"))
 
       def eventData: F[String] = Effect[F].pure(ed)
 

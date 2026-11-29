@@ -35,7 +35,7 @@ class LegacyStreamFailureSpec extends AnyFlatSpec with Matchers {
         )
       )(worker)
       val service  = new SessionsService(config, new PageService(config))
-      val qsid     = Qsid("legacy-stream-failure", UUID.randomUUID().toString)
+      val qsid     = Qsid.of("legacy-stream-failure", UUID.randomUUID().toString)
       val request  = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
       val incoming = Queue[Future, String]()
       // A page is rendered before it connects. An attach never builds a state.

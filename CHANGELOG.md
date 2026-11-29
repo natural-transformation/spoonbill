@@ -87,6 +87,36 @@
 
   The PostgreSQL provider reports a stored record that the factories refuse
   as a storage failure.
+- Breaking: the device id and the session id are types of their own,
+  `spoonbill.core.security.DeviceId` and `SessionId`, instead of the `String`
+  aliases in `spoonbill.state`. `DeviceId.fromString` accepts 1 to 128 ASCII
+  letters, digits or `._~-`, `SessionId.fromString` 1 to 60 of them but not
+  `.` or `..`; both return `None` otherwise, and `value` gives the string.
+  - `Qsid` takes the two types and its constructor checks both ids again.
+    `Qsid.of(deviceId, sessionId)` builds one from strings known to be valid,
+    such as literals, and throws `IllegalArgumentException` otherwise.
+  - The seven session routes (long-polling publish and subscribe, form data,
+    file info, download and upload, and the WebSocket) check the session id of
+    their path. One that breaks the rule matches no session route, as a
+    request without a device id does.
+  - An `IdGenerator` returns the two types. `IdGenerator.default` throws
+    `IllegalArgumentException` for a length that no id may have.
+  - A view has one key, `ViewKey`: the device id's length, a comma, the device
+    id and the session id, at most 192 characters. The in-memory state storage,
+    the default `key` of `StateStorage.fromRepository`, the session directories
+    and render files of development mode, and both browser authentication
+    providers use it. State that a repository holds under the old default key
+    (`<device>-<session>`) is not found, and neither are views that the
+    PostgreSQL provider stored with the old key (`<length>:` instead of
+    `<length>,`). A custom `key` keeps its keys. Development mode marks a
+    render file that it could not restore with `<key>,invalid` instead of
+    `<key>.invalid`.
+- Fix: two views with different ids could share one state storage entry and
+  one development render file, since both keys joined the ids with a hyphen:
+  device `a-b` with session `c` and device `a` with session `b-c` gave the same
+  key, so removing one view's state removed the other's. In development mode
+  the render file of a session id ending in `.invalid` was also the marker of
+  another session's render file, which then could not be restored.
 - Fix: the PostgreSQL provider reads a ceremony's four challenge columns
   together. A missing version used to read as version 0, and a missing
   reference rolled the transaction back; both are now a storage failure.

@@ -29,7 +29,7 @@ class Issue14Spec extends AnyFlatSpec with Matchers with Eventually {
     val frontend         = new Frontend[Future](incomingMessages.stream, None)
     val stateManager     = new StateStorage.SimpleInMemoryStateManager[Future]()
     val app = new ApplicationInstance[Future, Issue14Spec.S, Any](
-      sessionId = Qsid("", ""),
+      sessionId = Qsid.of("device", "session"),
       frontend = frontend,
       rootPath = Root,
       router = Router.empty[Future, String],

@@ -96,7 +96,7 @@ object TimerAdapterChecks {
       def addMisc(misc: Context.Binding[F, S, Any]): Unit       = add(this, misc)
     }
     val app = new ApplicationInstance[F, S, Any](
-      Qsid("adapter", "timers"),
+      Qsid.of("adapter", "timers"),
       frontend,
       storage,
       initial,

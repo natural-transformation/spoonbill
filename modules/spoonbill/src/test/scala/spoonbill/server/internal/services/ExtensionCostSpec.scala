@@ -157,7 +157,7 @@ class ExtensionCostSpec extends AsyncFlatSpec with Matchers {
       sessionAccessControl = Some(control)
     )(executionContext)
     val service  = new SessionsService(config, new PageService(config))
-    val qsid     = Qsid("cost-device", UUID.randomUUID().toString)
+    val qsid     = Qsid.of("cost-device", UUID.randomUUID().toString)
     val request  = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
     val incoming = Queue[Future, String]()
     def until(frontend: Frontend[Future], prefix: String, remaining: Int = 24): Future[Unit] =
@@ -255,7 +255,7 @@ class ExtensionCostSpec extends AsyncFlatSpec with Matchers {
       sessionAccessControl = Some(control)
     )(executionContext)
     val service = new SessionsService(config, new PageService(config))
-    val qsid    = Qsid("cost-device", UUID.randomUUID().toString)
+    val qsid    = Qsid.of("cost-device", UUID.randomUUID().toString)
     val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
     def settle(rounds: Int = 20): Future[Unit] =
       if (rounds == 0) Future.unit else Future(()).flatMap(_ => settle(rounds - 1))

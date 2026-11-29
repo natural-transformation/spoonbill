@@ -30,7 +30,7 @@ class RenderLifecycleSpec extends AnyFlatSpec with Matchers {
     var frames = Vector.empty[String]
     val renderFailure = new IllegalStateException("template failed with open nodes")
     val app = new ApplicationInstance[Future, Int, Unit](
-      Qsid("render-lifecycle", java.util.UUID.randomUUID().toString),
+      Qsid.of("render-lifecycle", java.util.UUID.randomUUID().toString),
       frontend,
       StateManager.cached[Future](),
       0,

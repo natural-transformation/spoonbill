@@ -18,6 +18,7 @@ package spoonbill.state
 
 import java.io.{File, FileInputStream, FileOutputStream}
 import java.util
+import spoonbill.core.security.{DeviceId, SessionId, ViewKey}
 import spoonbill.effect.Effect
 import spoonbill.internal.DevMode
 import avocet.Id
@@ -88,8 +89,9 @@ object StateStorage {
       }
     }
 
+    // Also the name of the session's directory in development mode.
     def mkKey(deviceId: DeviceId, sessionId: SessionId): String =
-      s"$deviceId-$sessionId"
+      ViewKey(deviceId, sessionId).value
 
     def exists(deviceId: DeviceId, sessionId: SessionId): F[Boolean] = {
       val key = mkKey(deviceId, sessionId)
@@ -264,7 +266,7 @@ object StateStorage {
     deleteNode: (String, Id) => F[Unit],
     removeRepository: String => F[Unit],
     onRemoveError: Throwable => Unit = _.printStackTrace(),
-    key: (DeviceId, SessionId) => String = (deviceId, sessionId) => s"$deviceId-$sessionId"
+    key: (DeviceId, SessionId) => String = (deviceId, sessionId) => ViewKey(deviceId, sessionId).value
   ): StateStorage[F, S] =
     new StateStorage[F, S] {
 

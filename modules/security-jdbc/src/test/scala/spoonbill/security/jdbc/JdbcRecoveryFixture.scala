@@ -177,7 +177,7 @@ final class JdbcRecoveryFixture(
       view      <- required(persistence.claim(active, qsid, connection(), existingOnly = true))
     } yield new View(binding, token.value, view)
 
-  def open(): Future[View] = login(secret(), Qsid("device", UUID.randomUUID().toString))
+  def open(): Future[View] = login(secret(), Qsid.of("device", UUID.randomUUID().toString))
 
   def takeOver(previous: View): Future[View] =
     for {

@@ -386,7 +386,7 @@ class ReferenceSnapshotStoreSpec extends AnyFlatSpec with Matchers {
     val scope  = new BrowserCapabilityScope[String]
     val identity =
       scope.identity("b" * 43, None, 1L, Some(HostPrincipal("alice", "subject", 1L, 1L, Instant.MAX)), Some(UUID.randomUUID()))
-    val view    = scope.view(identity, Qsid("device", "view"), ConnectionId.fromUuid(UUID.randomUUID()), UUID.randomUUID(), 1L)
+    val view    = scope.view(identity, Qsid.of("device", "view"), ConnectionId.fromUuid(UUID.randomUUID()), UUID.randomUUID(), 1L)
     val session = target.snapshots(view).getOrElse(fail("No session"))
     await(session.initialize(Draft("fresh"))) shouldBe Draft("fresh")
     await(target.close())

@@ -47,7 +47,7 @@ class TimerApplicationSpec extends AnyFlatSpec with Matchers {
     // Every top-level write that the instance announces to its observer.
     val observed = new java.util.concurrent.ConcurrentLinkedQueue[Int]()
     val app = new ApplicationInstance[Future, Int, Unit](
-      Qsid("timer", java.util.UUID.randomUUID().toString),
+      Qsid.of("timer", java.util.UUID.randomUUID().toString),
       frontend,
       storage,
       0,

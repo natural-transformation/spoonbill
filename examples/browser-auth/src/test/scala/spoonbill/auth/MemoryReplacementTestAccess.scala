@@ -34,7 +34,7 @@ object MemoryReplacementTestAccess {
     )
     issuer.view(
       identity,
-      Qsid("test-device", UUID.randomUUID().toString),
+      Qsid.of("test-device", UUID.randomUUID().toString),
       ConnectionId.fromUuid(UUID.randomUUID()),
       UUID.randomUUID(),
       1L

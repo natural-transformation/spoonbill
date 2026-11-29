@@ -69,7 +69,7 @@ object ExtensionSessionChecks {
       sessionAccessControl = Some(control)
     )
     private val service = new SessionsService(config, new PageService(config))
-    private val qsid    = Qsid("cancelled-attach", UUID.randomUUID().toString)
+    private val qsid    = Qsid.of("cancelled-attach", UUID.randomUUID().toString)
     private val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
     val incoming        = Queue[F, String]()
     run(service.initAppState(qsid, request))
@@ -274,7 +274,7 @@ object ExtensionSessionChecks {
       extensions = List(once)
     )
     val service = new SessionsService(config, new PageService(config))
-    val qsid    = Qsid("cancelled-legacy-attach", UUID.randomUUID().toString)
+    val qsid    = Qsid.of("cancelled-legacy-attach", UUID.randomUUID().toString)
     val head    = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
     def attach(): F[SessionStart[F]] = service.createAppIfNeeded(qsid, head, Queue[F, String]().stream)
     // The page is rendered first, so every attach finds the stored state.

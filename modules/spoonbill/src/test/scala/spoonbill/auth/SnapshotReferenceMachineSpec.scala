@@ -12,7 +12,7 @@ class SnapshotReferenceMachineSpec extends AnyFlatSpec with Matchers {
   import SnapshotReferenceMachine.*
   private val now                   = Instant.parse("2026-11-07T00:00:00Z")
   private def id(value: Long): UUID = new UUID(0L, value)
-  private val qsid                  = Qsid("device", "view")
+  private val qsid                  = Qsid.of("device", "view")
   private val owner                 = id(1)
   private val epoch                 = ViewOwnershipEpoch.fromLong(1).toOption.get
   private val settings              = SnapshotReferenceSettings()

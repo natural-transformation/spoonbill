@@ -22,6 +22,7 @@ import java.nio.file.Files
 import avocet.RenderException
 import avocet.impl.DiffRenderContext
 import scala.util.control.NonFatal
+import spoonbill.Qsid
 
 private[spoonbill] object DevMode {
 
@@ -44,10 +45,11 @@ private[spoonbill] object DevMode {
     quarantineFailure.foreach(addSuppressed)
   }
 
-  class ForRenderContext(identifier: String) {
+  class ForRenderContext(qsid: Qsid) {
 
-    lazy val file = new File(DevMode.renderStateDirectory, identifier)
-    private lazy val invalidFile = new File(file.getPath + ".invalid")
+    lazy val file = new File(DevMode.renderStateDirectory, qsid.viewKey.value)
+    // A view key has one comma, so this name, with two, is never another view's file.
+    private lazy val invalidFile = new File(file.getPath + ",invalid")
 
     lazy val saved: Boolean =
       DevMode.isActive && file.exists

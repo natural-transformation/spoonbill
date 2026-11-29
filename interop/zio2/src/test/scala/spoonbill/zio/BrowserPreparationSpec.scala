@@ -275,7 +275,7 @@ object BrowserPreparationSpec extends ZIOSpecDefault {
       ZIO
         .fromFuture(_ =>
           provider
-            .claim(captured, Qsid("device", "view"), ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = false)
+            .claim(captured, Qsid.of("device", "view"), ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = false)
         )
         .map(accepted)
     begun <- ZIO.fromFuture(_ => provider.begin(view, "login")).map(accepted)

@@ -70,7 +70,8 @@ final class BrowserView[P] private[auth] (
 }
 
 object BrowserView {
-  def key(qsid: Qsid): String = s"${qsid.deviceId.length}:${qsid.deviceId}${qsid.sessionId}"
+  // The providers store a view under this key, at most 192 characters.
+  def key(qsid: Qsid): String = qsid.viewKey.value
 }
 
 /**

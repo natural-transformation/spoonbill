@@ -65,7 +65,7 @@ object BenchLogin {
     hostSession: (Connection, UUID) => Unit = (_, _) => ()
   )(using ExecutionContext): Future[Provisioned] = {
     val binding = freshBinding()
-    val qsid    = Qsid("bench-login", UUID.randomUUID().toString)
+    val qsid    = Qsid.of("bench-login", UUID.randomUUID().toString)
     for {
       identity <- persistence.capture(binding, None, activate = false).flatMap(accepted(_, "capture"))
       view <- persistence

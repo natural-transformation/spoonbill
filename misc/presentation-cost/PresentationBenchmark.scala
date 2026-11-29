@@ -10,7 +10,7 @@ import spoonbill.Qsid
 import spoonbill.effect.Effect
 import spoonbill.core.security.Identifiers.*
 import spoonbill.core.security.Versions.*
-import spoonbill.core.security.ViewFence
+import spoonbill.core.security.{DeviceId, SessionId, ViewFence}
 import spoonbill.state.javaSerialization.*
 
 /**
@@ -37,7 +37,7 @@ object PresentationBenchmark {
       }
     )
     fixtureSink = store // Keep ordinary store synchronization observable to the JIT.
-    val qsid = Qsid("benchmark", "view")
+    val qsid = Qsid(DeviceId.fromString("benchmark").get, SessionId.fromString("view").get)
     def fence(epoch: Long): ViewFence = ViewFence(
       ViewSessionId.fromUuid(new UUID(0L, 1L)),
       ViewOwnerId.fromUuid(new UUID(0L, epoch)),

@@ -12,6 +12,7 @@ import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
 import spoonbill.server.*
 import spoonbill.snapshot.*
+import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.state.*
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.{PathAndQuery, Request}
@@ -19,7 +20,7 @@ import spoonbill.web.{PathAndQuery, Request}
 class DurableRestoreSpec extends AsyncFlatSpec with Matchers {
   private implicit val effect: Effect[Future] = Effect.futureEffect
   private case class State(subject: String, counter: Int) extends Serializable
-  private val qsid = Qsid("device", "view")
+  private val qsid = Qsid.of("device", "view")
   private val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
 
   "Durable restoration" should "bootstrap an absent local view from fresh authority and a full stamped render" in {

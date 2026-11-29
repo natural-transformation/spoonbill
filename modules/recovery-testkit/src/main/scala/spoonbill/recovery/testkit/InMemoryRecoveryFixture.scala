@@ -93,7 +93,7 @@ final class InMemoryRecoveryFixture[F[_], D](
       view      <- required(persistence.claim(active, qsid, connection(), existingOnly = true))
     } yield new View(binding, token.value, view)
 
-  def open(): F[View] = login(secret(), Qsid("device", UUID.randomUUID().toString))
+  def open(): F[View] = login(secret(), Qsid.of("device", UUID.randomUUID().toString))
 
   def takeOver(previous: View): F[View] =
     for {

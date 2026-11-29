@@ -6,6 +6,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.Future
 import scala.concurrent.duration.*
 import scala.util.Success
+import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.effect.{Effect, Queue, Reporter, Scheduler, Stream}
 import spoonbill.internal.Frontend
 import spoonbill.internal.TimerTestSupport.Worker
@@ -87,7 +88,7 @@ class LongPollingDeliverySpec extends AnyFlatSpec with Matchers {
 
   it should "be told to reload when the server did not render the page, as after a restart" in {
     val f        = new LongPollingFixture()
-    val stranger = f.Page(spoonbill.Qsid("long-polling", UUID.randomUUID().toString))
+    val stranger = f.Page(spoonbill.Qsid.of("long-polling", UUID.randomUUID().toString))
     read(await(f.poll(stranger, 0L))) shouldBe Answer(200, None, None, reload, Some("no-cache"))
     f.hasView(stranger) shouldBe false
   }
@@ -302,12 +303,12 @@ class LongPollingDeliverySpec extends AnyFlatSpec with Matchers {
     val storage = new spoonbill.state.StateStorage[Future, Int] {
       private val underlying = new spoonbill.state.StateStorage.DefaultStateStorage[Future, Int](5000, allowDevMode = false)
       // A blocking check of a database that is down throws, and fails no effect.
-      def exists(device: String, session: String): Future[Boolean] =
+      def exists(device: DeviceId, session: SessionId): Future[Boolean] =
         if (down.get()) throw new IllegalStateException("the database is down") else underlying.exists(device, session)
-      def get(device: String, session: String): Future[spoonbill.state.StateManager[Future]] = underlying.get(device, session)
-      def create(device: String, session: String, state: Int): Future[spoonbill.state.StateManager[Future]] =
+      def get(device: DeviceId, session: SessionId): Future[spoonbill.state.StateManager[Future]] = underlying.get(device, session)
+      def create(device: DeviceId, session: SessionId, state: Int): Future[spoonbill.state.StateManager[Future]] =
         underlying.create(device, session, state)
-      def remove(device: String, session: String): Unit = underlying.remove(device, session)
+      def remove(device: DeviceId, session: SessionId): Unit = underlying.remove(device, session)
     }
     val f    = new LongPollingFixture(storage = Some(storage))
     val page = f.render()
@@ -335,14 +336,14 @@ class LongPollingDeliverySpec extends AnyFlatSpec with Matchers {
     // ends the reservation: no record and no state (the review at fe313e1a).
     val failing = new spoonbill.state.StateStorage[Future, Int] {
       private val underlying = new spoonbill.state.StateStorage.DefaultStateStorage[Future, Int](5000, allowDevMode = false)
-      def exists(device: String, session: String): Future[Boolean] = underlying.exists(device, session)
-      def get(device: String, session: String): Future[spoonbill.state.StateManager[Future]] = underlying.get(device, session)
-      def create(device: String, session: String, state: Int): Future[spoonbill.state.StateManager[Future]] =
+      def exists(device: DeviceId, session: SessionId): Future[Boolean] = underlying.exists(device, session)
+      def get(device: DeviceId, session: SessionId): Future[spoonbill.state.StateManager[Future]] = underlying.get(device, session)
+      def create(device: DeviceId, session: SessionId, state: Int): Future[spoonbill.state.StateManager[Future]] =
         Future.failed(new IllegalStateException("the state cannot be written"))
-      def remove(device: String, session: String): Unit = underlying.remove(device, session)
+      def remove(device: DeviceId, session: SessionId): Unit = underlying.remove(device, session)
     }
     val f = new LongPollingFixture(storage = Some(failing))
-    val page = f.Page(spoonbill.Qsid("long-polling", java.util.UUID.randomUUID().toString))
+    val page = f.Page(spoonbill.Qsid.of("long-polling", java.util.UUID.randomUUID().toString))
     val rendered = f.sessions.initAppState(page.qsid, spoonbill.web.Request(spoonbill.web.Request.Method.Get, spoonbill.web.PathAndQuery.Root, Nil, None, ()))
     f.worker.drain()
     rendered.value.exists(_.isFailure) shouldBe true
@@ -355,7 +356,7 @@ class LongPollingDeliverySpec extends AnyFlatSpec with Matchers {
     // record each: nothing piles up until a render succeeds.
     for (_ <- 1 to 100) {
       val failed = f.sessions.initAppState(
-        spoonbill.Qsid("long-polling", java.util.UUID.randomUUID().toString),
+        spoonbill.Qsid.of("long-polling", java.util.UUID.randomUUID().toString),
         spoonbill.web.Request(spoonbill.web.Request.Method.Get, spoonbill.web.PathAndQuery.Root, Nil, None, ())
       )
       f.worker.drain()

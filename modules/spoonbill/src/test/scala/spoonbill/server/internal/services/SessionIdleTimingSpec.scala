@@ -88,7 +88,7 @@ private[services] object SessionIdleTestSupport {
       )
     )
     val service = new SessionsService(config, new PageService(config), idleTiming = Some(timing))
-    val qsid    = Qsid("idle-timing", if (guarded) "guarded" else "legacy")
+    val qsid    = Qsid.of("idle-timing", if (guarded) "guarded" else "legacy")
     val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
     def attach(incoming: Queue[Future, String]): SessionStart.Attached[Future] = {
       await(service.initAppState(qsid, request))

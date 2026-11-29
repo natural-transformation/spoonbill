@@ -10,6 +10,7 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReferenc
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.Router
+import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Reporter, Stream}
 import spoonbill.http.io.ServerSocket
@@ -76,16 +77,16 @@ object RendererAcceptanceBrowserFixture {
     private val forgotten                                   = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
     override private[spoonbill] def localToProcess: Boolean = true
     def forget(session: String): Unit                       = { forgotten.add(session); () }
-    def exists(device: String, session: String): Future[Boolean] =
+    def exists(device: DeviceId, session: SessionId): Future[Boolean] =
       if (forgotten.contains(session)) Future.successful(false) else underlying.exists(device, session)
-    def get(device: String, session: String): Future[StateManager[Future]] =
+    def get(device: DeviceId, session: SessionId): Future[StateManager[Future]] =
       if (forgotten.contains(session)) Future.failed(new NoSuchElementException("Forgotten by the fixture"))
       else underlying.get(device, session)
-    def create(device: String, session: String, state: Int): Future[StateManager[Future]] = {
+    def create(device: DeviceId, session: SessionId, state: Int): Future[StateManager[Future]] = {
       forgotten.remove(session)
       underlying.create(device, session, state)
     }
-    def remove(device: String, session: String): Unit = underlying.remove(device, session)
+    def remove(device: DeviceId, session: SessionId): Unit = underlying.remove(device, session)
   }
 
   /**

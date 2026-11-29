@@ -9,13 +9,14 @@ import spoonbill.Qsid
 import spoonbill.effect.{Effect, Queue}
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.{ApplicationStateInitialization, SessionAccessControl, SessionAccessDenied, SessionGuard, SpoonbillServiceConfig, StateLoader}
-import spoonbill.state.{DeviceId, SessionId, StateManager, StateStorage}
+import spoonbill.core.security.{DeviceId, SessionId}
+import spoonbill.state.{StateManager, StateStorage}
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.{PathAndQuery, Request}
 
 class GuardedRestoreCleanupSpec extends AsyncFlatSpec with Matchers {
   private implicit val effect: Effect[Future] = Effect.futureEffect
-  private val qsid                            = Qsid("guarded-device", "guarded-view")
+  private val qsid                            = Qsid.of("guarded-device", "guarded-view")
   private val request                         = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
 
   /**

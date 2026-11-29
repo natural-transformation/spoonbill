@@ -121,7 +121,7 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
         document = state => Html(body(div(state)))
       )
     )
-    val viewKey = Qsid("device", "view")
+    val viewKey = Qsid.of("device", "view")
     def request(binding: String = "b" * 43): HttpRequest[Future] = Request(
       Request.Method.Get,
       PathAndQuery.Root,
@@ -250,16 +250,16 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
     try {
       f.factoryFails.set(true)
       f.releaseFails.set(true)
-      intercept[IllegalStateException](f.open(Qsid("device", "first")))
-      intercept[IllegalStateException](f.open(Qsid("device", "second")))
+      intercept[IllegalStateException](f.open(Qsid.of("device", "first")))
+      intercept[IllegalStateException](f.open(Qsid.of("device", "second")))
       await(f.underlying.resources).ownedViews shouldBe 2
-      intercept[SessionAccessDenied](f.open(Qsid("device", "third")))
+      intercept[SessionAccessDenied](f.open(Qsid.of("device", "third")))
       await(f.underlying.resources).views shouldBe 2
       f.factoryFails.set(false)
       f.releaseFails.set(false)
       await(f.browser.maintenance())
       await(f.underlying.resources).ownedViews shouldBe 0
-      val guard = f.open(Qsid("device", "third"))
+      val guard = f.open(Qsid.of("device", "third"))
       await(guard.close())
     } finally f.close()
   }
@@ -284,7 +284,7 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
     try {
       val first = f.open()
       await(f.manager.write(Id("1_2"), "retained"))
-      val other = f.open(Qsid("device", "other"))
+      val other = f.open(Qsid.of("device", "other"))
       await(other.close())
       val next = f.open()
       await(f.manager.read[String](Id("1_2"))) shouldBe Some("retained")
@@ -296,10 +296,10 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
 
   "Maintenance sweep" should "let other coordinator work interleave between per-view revalidations" in withFixture {
     f =>
-      val (_, first)      = f.openOwned(Qsid("device", "first"))
-      val (_, second)     = f.openOwned(Qsid("device", "second"))
-      val (_, third)      = f.openOwned(Qsid("device", "third"))
-      val (click, fourth) = f.openOwned(Qsid("device", "fourth"))
+      val (_, first)      = f.openOwned(Qsid.of("device", "first"))
+      val (_, second)     = f.openOwned(Qsid.of("device", "second"))
+      val (_, third)      = f.openOwned(Qsid.of("device", "third"))
+      val (click, fourth) = f.openOwned(Qsid.of("device", "fourth"))
       val held            = Promise[Unit]()
       f.authorizeHold.set(Some(first -> held))
       f.authorizeLog.set(Vector.empty)
@@ -318,8 +318,8 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "skip a view closed after the sweep started" in withFixture { f =>
-    val (_, first)      = f.openOwned(Qsid("device", "first"))
-    val (second, other) = f.openOwned(Qsid("device", "second"))
+    val (_, first)      = f.openOwned(Qsid.of("device", "first"))
+    val (second, other) = f.openOwned(Qsid.of("device", "second"))
     val held            = Promise[Unit]()
     f.authorizeHold.set(Some(first -> held))
     f.authorizeLog.set(Vector.empty)
@@ -334,8 +334,8 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "end quietly when close is requested during the sweep" in withFixture { f =>
-    val (_, first) = f.openOwned(Qsid("device", "first"))
-    f.openOwned(Qsid("device", "second"))
+    val (_, first) = f.openOwned(Qsid.of("device", "first"))
+    f.openOwned(Qsid.of("device", "second"))
     val held = Promise[Unit]()
     f.authorizeHold.set(Some(first -> held))
     f.authorizeLog.set(Vector.empty)
@@ -351,9 +351,9 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
   "Concurrent checks" should "run checks of different bindings concurrently and serialize one binding" in {
     val f = new Fixture(concurrency = Some(BrowserCheckConcurrency(2)))
     try {
-      val (first, a)  = f.openOwned(Qsid("device", "first"), binding = "a" * 43)
-      val (second, _) = f.openOwned(Qsid("device", "second"), binding = "c" * 43)
-      val (third, _)  = f.openOwned(Qsid("device", "third"), binding = "a" * 43)
+      val (first, a)  = f.openOwned(Qsid.of("device", "first"), binding = "a" * 43)
+      val (second, _) = f.openOwned(Qsid.of("device", "second"), binding = "c" * 43)
+      val (third, _)  = f.openOwned(Qsid.of("device", "third"), binding = "a" * 43)
       val held        = Promise[Unit]()
       f.authorizeHold.set(Some(a -> held))
       f.authorizeLog.set(Vector.empty)

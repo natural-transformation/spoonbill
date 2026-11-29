@@ -28,7 +28,7 @@ class ComponentBaselineSpec extends AnyFlatSpec with Matchers {
     given scala.concurrent.ExecutionContext = worker
     val frontend                            = new Frontend[Future](Queue[Future, String]().stream, None)
     val app = new ApplicationInstance[Future, Int, Unit](
-      Qsid("component-baseline", java.util.UUID.randomUUID().toString),
+      Qsid.of("component-baseline", java.util.UUID.randomUUID().toString),
       frontend,
       storage,
       0,
@@ -170,7 +170,7 @@ class ComponentBaselineSpec extends AnyFlatSpec with Matchers {
     val changes                             = Queue[Future, (Id, Any, Option[Effect.Promise[Unit]])]()
     val instance = new ComponentInstance[Future, Int, Unit, Int, Int, Unit](
       Id("1_2"),
-      Qsid("component", "refused-start"),
+      Qsid.of("component", "refused-start"),
       frontend,
       new EventRegistry(frontend),
       storage,

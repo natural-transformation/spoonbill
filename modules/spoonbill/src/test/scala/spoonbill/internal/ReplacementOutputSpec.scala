@@ -33,7 +33,7 @@ class ReplacementOutputSpec extends AnyFlatSpec with Matchers {
       Some(HostPrincipal("user", "subject", 1L, 1L, Instant.MAX)),
       Some(UUID.randomUUID())
     )
-    val view       = issuer.view(identity, Qsid("device", "view"), connection, UUID.randomUUID(), 1L)
+    val view       = issuer.view(identity, Qsid.of("device", "view"), connection, UUID.randomUUID(), 1L)
     val invocation = issuer.replacementInvocation(view, binding)
     val ceremony   = issuer.replacementCeremony(view, CeremonyId(UUID.randomUUID()), "replace", Instant.MAX, None)
     issuer.admitReplacement(ceremony, invocation)
