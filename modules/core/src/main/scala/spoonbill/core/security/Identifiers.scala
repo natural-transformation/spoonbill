@@ -12,12 +12,6 @@ object Identifiers {
     def fromUuid(value: UUID): AuthSessionId = value
     extension (value: AuthSessionId) { def toUuid: UUID = value }
   }
-  opaque type BrowserSessionSlotId = UUID
-  object BrowserSessionSlotId { def fromUuid(value: UUID): BrowserSessionSlotId = value }
-  opaque type BrowserBindingId = UUID
-  object BrowserBindingId { def fromUuid(value: UUID): BrowserBindingId = value }
-  opaque type CompletionId = UUID
-  object CompletionId { def fromUuid(value: UUID): CompletionId = value }
   opaque type ViewSessionId = UUID
   object ViewSessionId { def fromUuid(value: UUID): ViewSessionId = value }
   opaque type ConnectionId = UUID
@@ -54,8 +48,6 @@ object Identifiers {
     def fromUuid(value: UUID): ResourceScope = value
     extension (value: ResourceScope) { def toUuid: UUID = value }
   }
-  opaque type CookieNamespace = UUID
-  object CookieNamespace { def fromUuid(value: UUID): CookieNamespace = value }
 }
 
 enum VersionError {

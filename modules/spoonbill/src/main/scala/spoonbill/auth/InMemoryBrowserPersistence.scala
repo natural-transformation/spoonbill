@@ -20,8 +20,8 @@ import spoonbill.core.auth.{
   BrowserReplacementAvailability,
   BrowserReplacementPredecessor,
   BrowserReplacementReservation,
-  BrowserReplacementSlot,
   BrowserReplacementSuccessor,
+  BrowserSlotError,
   CeremonyId,
   HostPrincipal
 }
@@ -108,7 +108,6 @@ final class InMemoryBrowserPersistence[F[_], H, P](
     )
   import MemoryBrowserRecordMachine.{Key, ReplacementView, Replacement, Session, Delivery, Completion, View}
   private type State = MemoryBrowserRecordMachine.Records[H, BrowserSessionToken]
-  private val Slot = BrowserReplacementSlot
   // Retained attempts contain ownership metadata, never a BrowserView whose
   // identity would keep the revoked predecessor's raw transport cookie alive.
   private def replacementView(view: BrowserView[P]): ReplacementView =
@@ -138,7 +137,6 @@ final class InMemoryBrowserPersistence[F[_], H, P](
   }
   private def digest(value: String): Key              = Sha256Digest.ofUtf8(value)
   private def validCredential(value: String): Boolean = BrowserPolicyValidation.token(value)
-  private def next(value: Long): Long                 = if (value == Long.MaxValue) deny(BrowserFailure.Capacity) else value + 1
   private def nextIdentifier(): UUID = {
     store = MemoryBrowserStoreMachine.issue(store, BrowserIssuance.MaxSequence).getOrElse(deny(BrowserFailure.Capacity))
     BrowserIssuance.identifier(issuancePrefix, store.issuanceSequence)
@@ -221,6 +219,8 @@ final class InMemoryBrowserPersistence[F[_], H, P](
     },
     identity
   )
+  private def slotDecision[A](value: Either[BrowserSlotError, A]): A =
+    value.fold(error => deny(MemoryBrowserRecordMachine.failure(error)), identity)
   private def principal(s: State, session: Session): HostPrincipal[P] = {
     val found = host.resolve(s.host, session.id, now()).getOrElse(deny())
     val time  = now()
@@ -268,7 +268,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
       elapsed(found.touchedAt, limits.retention.idleViewSeconds, now())
     ) deny()
     val slot = s.slots.getOrElse(found.binding, deny())
-    if (slot.generation != view.identity.generation || slot.current != view.identity.sessionId) deny()
+    if (!slot.holds(view.identity.generation, view.identity.sessionId)) deny()
   }
   private def authorizeView(s: State, view: BrowserView[P]): BrowserIdentity[P] = {
     structuralView(s, view)
@@ -295,7 +295,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
       elapsed(found.touchedAt, limits.retention.idleViewSeconds, now())
     ) deny()
     val slot = s.slots.getOrElse(found.binding, deny())
-    if (slot.generation != authority.generation || slot.current != authority.sessionId) deny()
+    if (!slot.holds(authority.generation, authority.sessionId)) deny()
   }
   private def ceremonyView(value: BrowserCeremony): BrowserView[P] = {
     if (!issuer.owns(value)) deny()
@@ -350,9 +350,9 @@ final class InMemoryBrowserPersistence[F[_], H, P](
             ) != BrowserReplacementAvailability.ActivationAvailable
           )
             deny()
-          decision(slot.activate(reservation, now()))
-        }.getOrElse(Slot(next(slot.generation), Some(session.id)))
-        val generation  = next(slot.generation)
+          slotDecision(slot.activateReplacement(reservation, now()))
+        }.getOrElse(slotDecision(slot.activate(session.id, session.generation)))
+        val generation  = activatedSlot.generation
         val updatedHost = host.acknowledge(staged.host, completion.hostCompletionId, session.id, now())
         staged = staged.copy(
           host = updatedHost,
@@ -680,7 +680,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
             if (slot.replacement.nonEmpty || !now().isBefore(deadline)) deny()
             save(
               staged.copy(
-                slots = staged.slots.updated(admitted.bindingKey, decision(slot.reserve(reservation))),
+                slots = staged.slots.updated(admitted.bindingKey, slotDecision(slot.reserve(reservation))),
                 sessions = staged.sessions.updated(session.id, session),
                 credentials = (staged.credentials - row.predecessor.credentialHash).updated(credential, session.id),
                 completions = staged.completions.updated(
@@ -773,7 +773,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
         case None =>
           val captured = row.predecessor.authority
           val slot     = state.slots.getOrElse(captured.bindingKey, deny())
-          if (slot.generation != captured.generation || slot.current != captured.sessionId) deny()
+          if (!slot.holds(captured.generation, captured.sessionId)) deny()
           save(state.copy(ceremonies = state.ceremonies.updated(record.id, record.reconciled)))
           BrowserReplacementRecovery.NotCommitted
       }

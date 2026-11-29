@@ -84,45 +84,6 @@ enum BrowserReplacementAvailability {
 }
 
 /**
- * Structural slot decisions shared by providers. Reservation is a terminal
- * fence until the exact successor activates or explicit logout advances the
- * generation. Expiry/cleanup deliberately has no operation that clears it. Host
- * authority and credential checks remain the provider's responsibility.
- */
-final case class BrowserReplacementSlot(
-  generation: Long,
-  current: Option[UUID],
-  replacement: Option[CeremonyId] = None
-) {
-  def reserve(value: BrowserReplacementReservation): Either[BrowserCeremonyError, BrowserReplacementSlot] = {
-    val original = value.attempt.predecessor.authority
-    if (
-      generation == Long.MaxValue || replacement.nonEmpty || generation != original.generation || current != original.sessionId
-    )
-      Left(BrowserCeremonyError.Denied)
-    else Right(copy(replacement = Some(value.attempt.ceremony.id)))
-  }
-
-  def activate(
-    value: BrowserReplacementReservation,
-    now: Instant
-  ): Either[BrowserCeremonyError, BrowserReplacementSlot] = {
-    val original = value.attempt.predecessor.authority
-    if (!now.isBefore(value.expiresAt)) Left(BrowserCeremonyError.Expired)
-    else if (
-      generation != original.generation || current != original.sessionId ||
-      !replacement.contains(value.attempt.ceremony.id) || generation == Long.MaxValue
-    )
-      Left(BrowserCeremonyError.Denied)
-    else Right(BrowserReplacementSlot(generation + 1L, Some(value.successor.sessionId)))
-  }
-
-  def logout: Either[BrowserCeremonyError, BrowserReplacementSlot] =
-    if (generation == Long.MaxValue) Left(BrowserCeremonyError.Denied)
-    else Right(BrowserReplacementSlot(generation + 1L, None))
-}
-
-/**
  * Committed linkage is retained independently of short-lived delivery material.
  * expiresAt is the fixed pending-completion deadline for both delivery and
  * activation. Removing material or exhausting delivery attempts does not
