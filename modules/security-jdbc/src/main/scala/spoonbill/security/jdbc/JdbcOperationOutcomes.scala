@@ -5,11 +5,10 @@ import java.time.Instant
 import java.util.UUID
 import scala.util.Using
 import scala.util.control.NonFatal
-import spoonbill.core.security.{OperationBinding, ReservationPolicy}
+import spoonbill.core.security.{GrantDefinition, InvocationStatus, OperationBinding, ReservationPolicy}
 import spoonbill.security.*
 import spoonbill.core.security.Identifiers.*
 import spoonbill.core.security.Versions.*
-import spoonbill.security.store.{GrantDefinition, InvocationStatus}
 import spoonbill.security.transaction.*
 
 /** Retained PostgreSQL outcome records. No independent transaction or connection

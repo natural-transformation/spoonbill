@@ -17,6 +17,24 @@ enum ReservationPolicy {
   case ReleaseAfterDefiniteFailure, ConsumeOnAttempt
 }
 
+/**
+ * Trusted input describing a newly issued grant, never caller-supplied state.
+ */
+final case class GrantDefinition(
+  id: OperationAuthorizationId,
+  binding: OperationBinding,
+  expiresAt: Instant,
+  policy: ReservationPolicy
+)
+
+/**
+ * The recorded outcome of one invocation. Status only: a record that carries
+ * it never holds the operation's result or a sensitive disclosure.
+ */
+enum InvocationStatus {
+  case InProgress, Unknown, Committed, NotCommitted
+}
+
 enum GrantInvalidation {
   case Expired, Revoked, Burned
 }
