@@ -17,6 +17,14 @@ import spoonbill.security.Identifiers.{ConnectionId, InvocationId}
  * Verifies PostgreSQL lock order (`realm -> ceremony -> host -> slot -> view [-> material]`)
  * using both per-transaction SQL/DML + bound-row-key execution traces and live two-connection
  * contention observed via `pg_stat_activity` and `pg_locks`.
+ *
+ * Scope of the traces: prepare (admission and settlement), recover, deliver, authorize (shared and
+ * exclusive), prepareReplacement and recoverReplacement. Begin, capture (with the retention sweep it
+ * may run), claim, release, logout and maintenance are not traced, and some of them issue statements
+ * in an order the checker rejects. A trace records each statement when it is executed, before it
+ * runs, so it shows statement order, not which rows were locked. The classifier reads only statements
+ * that start with INSERT, UPDATE or DELETE, or select FOR UPDATE: DML inside a WITH clause and the
+ * KEY SHARE locks that foreign keys take are not seen.
  */
 class JdbcBrowserLockOrderSpec extends AnyFlatSpec with Matchers {
   import JdbcBrowserLockOrderFixture.*
@@ -129,6 +137,8 @@ class JdbcBrowserLockOrderSpec extends AnyFlatSpec with Matchers {
         })))
         replPrepTxs.size shouldBe 2
         replPrepTxs.foreach(tx => JdbcLockTrace.checkMonotonicRowLocks(tx.events) shouldBe Right(()))
+        // Admission revalidates the view under the host, slot and view locks: all of them must appear.
+        assertTxOrder(replPrepTxs.head, Vector(RealmExclusive, Ceremony, Host, Slot, View))
         val replEvents = replPrepTxs.last.events
         assertTxOrder(replPrepTxs.last, Vector(RealmExclusive, Ceremony, Host, Slot, View, Material))
         val succLockIdx =
