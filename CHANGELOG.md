@@ -87,6 +87,22 @@
 
   The PostgreSQL provider reports a stored record that the factories refuse
   as a storage failure.
+- Breaking: a view fence names its view by the view key: `ViewFence(view,
+  ownerId, epoch)` takes a `ViewKey` where it took a `ViewSessionId`, a UUID
+  that the runtime derived from the key, and `ViewSessionId` is removed. The
+  fence's constructor checks its fields. `ViewKey.parse` reads a stored key
+  back and accepts exactly the keys that `ViewKey(...)` builds; the PostgreSQL
+  provider reports a stored replacement whose view id is no key, such as the
+  colon form of earlier releases, as a storage failure.
+- Breaking: `ViewOwnership` holds the view key and the digest of the binding
+  that the view belongs to, and is valid by construction: build one with
+  `ViewOwnership.create(view, binding, floor, owner)`, at the provider's epoch
+  floor, or read one back with `reconstitute`. Only the view's binding
+  acquires it (`OwnershipError.WrongBinding`), with an owner
+  (`OwnershipError.MissingOwner`). A release raises the epoch below the last
+  one and only clears the owner at the last one, where it used to fail with
+  `EpochExhausted`. `ViewOwnership.unowned` is removed. The providers keep
+  their own records for now.
 - Breaking: the device id and the session id are types of their own,
   `spoonbill.core.security.DeviceId` and `SessionId`, instead of the `String`
   aliases in `spoonbill.state`. `DeviceId.fromString` accepts 1 to 128 ASCII

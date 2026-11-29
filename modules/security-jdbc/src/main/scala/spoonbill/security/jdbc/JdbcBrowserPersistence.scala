@@ -36,9 +36,9 @@ import spoonbill.core.auth.{
 import spoonbill.Qsid
 import spoonbill.auth.*
 import spoonbill.effect.{DrainGateMachine, Effect}
-import spoonbill.core.security.Identifiers.{ConnectionId, ViewOwnerId, ViewSessionId}
+import spoonbill.core.security.Identifiers.{ConnectionId, ViewOwnerId}
 import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
-import spoonbill.core.security.{Sha256Digest, ViewFence}
+import spoonbill.core.security.{Sha256Digest, ViewFence, ViewKey}
 import spoonbill.security.transaction.*
 import spoonbill.server.BrowserSessionToken
 
@@ -1330,10 +1330,11 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     successorPrincipal: Option[HostPrincipalStamp],
     deadline: Option[Instant]
   ) {
+    // The stored view id is the view key; a row with any other is a storage failure.
     def fence: ViewFence = ViewFence(
-      ViewSessionId.fromUuid(UUID.nameUUIDFromBytes(view.getBytes(UTF_8))),
+      ViewKey.parse(view).getOrElse(reject(OperationError.StorageFailure)),
       ViewOwnerId.fromUuid(owner),
-      ViewOwnershipEpoch.fromLong(epoch).toOption.get
+      ViewOwnershipEpoch.fromLong(epoch).getOrElse(reject(OperationError.StorageFailure))
     )
     def authority: BrowserAuthorityStamp =
       BrowserAuthorityStamp(binding, generation, Some(predecessor), Some(principal))

@@ -2120,6 +2120,31 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     db.committedSessions shouldBe 0
   }
 
+  "A stored replacement" should "report a view id that is not a view key as a storage failure" in Using.resource(new Fixture) {
+    db =>
+      val provider   = db.persistence
+      val (view, _)  = signedIn(db, provider)
+      val ceremony   = accepted(await(provider.beginReplacement(view, "replace-factor")))
+      val invocation = replacementInvocation(view)
+      val handoff =
+        accepted(await(db.replaceWith(provider, ceremony, invocation, view.identity.sessionId.get, version = 2L)))
+      // Admission reads the fence from the row before it compares the view; the
+      // colon form is the key that releases before 12.0 stored.
+      Using.resource(db.source.getConnection) { connection =>
+        Using.resource(
+          connection.prepareStatement(
+            "UPDATE spoonbill_browser_replacement SET view_id=? WHERE realm=? AND namespace='session' AND ceremony_id=?"
+          )
+        ) { query =>
+          query.setString(1, BrowserView.key(qsid).replaceFirst(",", ":")); query.setString(2, db.realm)
+          query.setObject(3, ceremony.id.value)
+          query.executeUpdate() shouldBe 1
+        }
+      }
+      await(provider.admitReplacementCompletion(handoff, invocation)) shouldBe
+        Left(BrowserFailure.Settlement(TransactionFailure.Rejected(OperationError.StorageFailure)))
+  }
+
   "Authenticated JDBC replacement" should "commit once, fence predecessor authority, and resolve the activated successor's host completion" in Using
     .resource(new Fixture) { db =>
       val provider         = db.persistence

@@ -18,6 +18,9 @@ fi
 if [[ "$(bash "$here/../performance-support/id-layout.sh" "$checkout")" == string-ids ]]; then
   sources="$sources, file(\"$here/../performance-support/string-ids/IdAliases.scala\")"
 fi
+# The fixture builds its fences through a helper for the checkout's fence.
+fences="$(bash "$here/../performance-support/fence-layout.sh" "$checkout")"
+sources="$sources, file(\"$here/../performance-support/$fences/BenchmarkFences.scala\")"
 mkdir -p "$(dirname -- "$output")"
 (cd "$checkout" && sbt --batch --supershell=false -Dsbt.server.autostart=false \
   "set spoonbill / Test / unmanagedSources := Seq($sources)" \

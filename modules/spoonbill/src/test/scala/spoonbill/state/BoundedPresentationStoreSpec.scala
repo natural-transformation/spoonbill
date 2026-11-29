@@ -22,7 +22,7 @@ class BoundedPresentationStoreSpec extends AnyFlatSpec with Matchers {
   private val viewKey = Qsid.of("device", "view")
   private val child   = Id("1_2")
   private def fence(epoch: Long, view: Long = 1L): ViewFence = ViewFence(
-    ViewSessionId.fromUuid(new UUID(0L, view)),
+    Qsid.of("device", s"view-$view").viewKey,
     ViewOwnerId.fromUuid(new UUID(0L, epoch)),
     ViewOwnershipEpoch.fromLong(epoch).toOption.get
   )

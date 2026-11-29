@@ -79,7 +79,7 @@ private[state] object PresentationMachine {
     if (closed(registry)) Some(Error.Closed)
     else
       prior.get(qsid) match {
-        case Some(value) if value.viewId != fence.viewId             => Some(Error.WrongView)
+        case Some(value) if value.view != fence.view                 => Some(Error.WrongView)
         case Some(value) if fence.epoch.toLong <= value.epoch.toLong => Some(Error.StaleOwner)
         case None if prior.size >= historyLimit                      => Some(Error.Capacity)
         case _ if fence.epoch.toLong <= 0                            => Some(Error.StaleOwner)

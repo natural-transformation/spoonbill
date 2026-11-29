@@ -16,7 +16,7 @@ class PresentationMachineSpec extends AnyFlatSpec with Matchers {
   private val now     = Instant.parse("2026-10-11T00:00:00Z")
   private val viewKey = Qsid.of("device", "view")
   private def fence(epoch: Long, view: Long = 1): ViewFence = ViewFence(
-    ViewSessionId.fromUuid(new UUID(0, view)),
+    Qsid.of("device", s"view-$view").viewKey,
     ViewOwnerId.fromUuid(new UUID(0, epoch)),
     ViewOwnershipEpoch.fromLong(epoch).toOption.get
   )
