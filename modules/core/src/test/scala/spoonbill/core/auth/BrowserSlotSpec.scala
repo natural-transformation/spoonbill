@@ -57,7 +57,8 @@ class BrowserSlotSpec extends AnyFlatSpec with Matchers {
   it should "retire a pending replacement without restoring its predecessor" in {
     val pending = slot(3L, Some(sessionA), Some(ceremony))
     pending.activate(sessionB, 3L) shouldBe Left(BrowserSlotError.Denied)
-    // The predecessor keeps its authority until the reservation ends.
+    // The predecessor's ordinary authority ended when the replacement
+    // committed; the slot keeps its id and generation only for the handoff.
     pending.holds(3L, Some(sessionA)) shouldBe true
     accepted(pending.retire) shouldBe slot(4L, None)
   }
@@ -90,6 +91,19 @@ class BrowserSlotSpec extends AnyFlatSpec with Matchers {
     BrowserSlot.reconstitute(3L, None, null) shouldBe None
     BrowserSlot.reconstitute(3L, Some(null), None) shouldBe None
     BrowserSlot.reconstitute(3L, Some(sessionA), Some(null)) shouldBe None
+    BrowserSlot.reconstitute(3L, Some(sessionA), Some(CeremonyId(null))) shouldBe None
+  }
+
+  it should "refuse generations that no transition reaches" in {
+    // Every activation advances from an anonymous slot, so a current session is never at generation 0.
+    BrowserSlot.reconstitute(0L, Some(sessionA), None) shouldBe None
+    BrowserSlot.reconstitute(1L, Some(sessionA), None).map(_.generation) shouldBe Some(1L)
+    // No replacement is reserved at the last generation; such a slot could neither activate nor retire.
+    BrowserSlot.reconstitute(Long.MaxValue, Some(sessionA), Some(ceremony)) shouldBe None
+    BrowserSlot.reconstitute(Long.MaxValue - 1L, Some(sessionA), Some(ceremony)).map(_.generation) shouldBe
+      Some(Long.MaxValue - 1L)
+    BrowserSlot.reconstitute(Long.MaxValue, Some(sessionA), None).map(_.generation) shouldBe Some(Long.MaxValue)
+    BrowserSlot.reconstitute(Long.MaxValue, None, None).map(_.generation) shouldBe Some(Long.MaxValue)
   }
 
   it should "leave no public path around the rules" in {

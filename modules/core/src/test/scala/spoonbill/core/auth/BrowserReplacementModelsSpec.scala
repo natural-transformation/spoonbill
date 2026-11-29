@@ -208,6 +208,23 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
     slot(3L, None).reserve(unchecked) shouldBe Left(BrowserSlotError.Denied)
   }
 
+  it should "refuse a replacement whose identifiers are missing, never throw or store it" in {
+    prepare(next = successor.copy(sessionId = null)) shouldBe Left(BrowserCeremonyError.Denied)
+    val reservation = accepted(prepare())
+    // Reservations that skipped prepare through the public case-class mirror.
+    def built(id: CeremonyId, next: BrowserReplacementSuccessor = successor) =
+      BrowserReplacementReservation.fromProduct(
+        (reservation.attempt.copy(ceremony = reservation.attempt.ceremony.copy(id = id)), next, reservation.expiresAt)
+      )
+    val original = slot(3L, Some(uuid(3)))
+    original.reserve(built(null)) shouldBe Left(BrowserSlotError.Denied)
+    original.reserve(built(CeremonyId(null))) shouldBe Left(BrowserSlotError.Denied)
+    original.reserve(built(ceremony.id, successor.copy(sessionId = null))) shouldBe Left(BrowserSlotError.Denied)
+    val pending = accepted(original.reserve(reservation))
+    pending.activateReplacement(built(ceremony.id, successor.copy(sessionId = null)), now) shouldBe
+      Left(BrowserSlotError.Denied)
+  }
+
   it should "reject a reservation whose generation cannot advance at activation" in {
     val exhausted   = predecessor.copy(authority = predecessor.authority.copy(generation = Long.MaxValue))
     val value       = attempt.copy(ceremony = ceremony.copy(generation = Long.MaxValue), predecessor = exhausted)

@@ -53,7 +53,8 @@ final case class BrowserReplacementAttempt(
     val captured = predecessor.authority
     val original = captured.host
     val validSuccessor = original.exists { host =>
-      successor.principal.subject == host.subject && !captured.sessionId.contains(successor.sessionId) &&
+      successor.sessionId != null && successor.principal.subject == host.subject &&
+      !captured.sessionId.contains(successor.sessionId) &&
       successor.credentialHash != null && successor.credentialHash != predecessor.credentialHash &&
       successor.principal.securityVersion >= host.securityVersion &&
       successor.principal.policyVersion >= host.policyVersion &&

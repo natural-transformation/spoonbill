@@ -80,12 +80,21 @@ final case class BrowserSlot private (
   /**
    * Holds the slot for a prepared replacement. The predecessor must still be
    * current at its captured generation, and no other replacement may be
-   * pending. The generation stays: the predecessor keeps its authority until
-   * its successor activates.
+   * pending.
+   *
+   * The predecessor loses its ordinary authority here, at replacement commit,
+   * not at its successor's activation: the provider removes the predecessor's
+   * credential in the same atomic update and refuses ordinary use of the
+   * binding while a replacement is pending. The generation and the current
+   * session stay only so that the pending handoff can match the predecessor it
+   * replaces.
    */
   def reserve(value: BrowserReplacementReservation): Either[BrowserSlotError, BrowserSlot] = {
     val original = value.attempt.predecessor.authority
-    if (replacement.nonEmpty || current.isEmpty || !holds(original.generation, original.sessionId))
+    if (
+      replacement.nonEmpty || current.isEmpty || !wellFormed(value) ||
+      !holds(original.generation, original.sessionId)
+    )
       Left(BrowserSlotError.Denied)
     // The successor could never activate at the last generation.
     else if (generation == Long.MaxValue) Left(BrowserSlotError.Exhausted)
@@ -102,7 +111,10 @@ final case class BrowserSlot private (
   ): Either[BrowserSlotError, BrowserSlot] = {
     val original = value.attempt.predecessor.authority
     if (!now.isBefore(value.expiresAt)) Left(BrowserSlotError.Expired)
-    else if (!holds(original.generation, original.sessionId) || !replacement.contains(value.attempt.ceremony.id))
+    else if (
+      !wellFormed(value) || !holds(original.generation, original.sessionId) ||
+      !replacement.contains(value.attempt.ceremony.id)
+    )
       Left(BrowserSlotError.Denied)
     else advance(Some(value.successor.sessionId))
   }
@@ -113,6 +125,11 @@ final case class BrowserSlot private (
    * prepared completion, ceremony and view of the old generation is fenced.
    */
   def retire: Either[BrowserSlotError, BrowserSlot] = advance(None)
+
+  // A reservation built around prepare (its case-class mirror is public) may
+  // miss an identifier; it is refused, never stored.
+  private def wellFormed(value: BrowserReplacementReservation): Boolean =
+    value.successor.sessionId != null && BrowserSlot.usable(value.attempt.ceremony.id)
 
   private def advance(session: Option[UUID]): Either[BrowserSlotError, BrowserSlot] =
     if (generation == Long.MaxValue) Left(BrowserSlotError.Exhausted)
@@ -129,16 +146,23 @@ object BrowserSlot {
   def initial(floor: Long): BrowserSlot = new BrowserSlot(floor, None, None)
 
   /**
-   * A slot read back from storage. `None` when the values cannot be a slot: a
-   * negative generation, a missing value, or a replacement without a current
-   * session.
+   * A slot read back from storage. `None` when no sequence of transitions can
+   * reach the values: a negative generation, a missing value or identifier, a
+   * current session at generation 0 (every activation advances from an
+   * anonymous slot), a replacement without a current session, or a replacement
+   * at `Long.MaxValue`, which no reservation reaches and which could neither
+   * activate nor retire.
    */
   def reconstitute(generation: Long, current: Option[UUID], replacement: Option[CeremonyId]): Option[BrowserSlot] =
     Option.when(valid(generation, current, replacement))(new BrowserSlot(generation, current, replacement))
 
-  // A replacement is reserved only for a current predecessor, and every
-  // transition that clears the current session clears the replacement too.
+  // A replacement is reserved only for a current predecessor below the last
+  // generation, and every transition that clears the current session clears
+  // the replacement too.
   private def valid(generation: Long, current: Option[UUID], replacement: Option[CeremonyId]): Boolean =
     generation >= 0 && current != null && replacement != null && !current.contains(null) &&
-      !replacement.contains(null) && (replacement.isEmpty || current.nonEmpty)
+      replacement.forall(usable) && (current.isEmpty || generation > 0) &&
+      (replacement.isEmpty || (current.nonEmpty && generation < Long.MaxValue))
+
+  private def usable(id: CeremonyId): Boolean = id != null && id.value != null
 }
