@@ -6,7 +6,8 @@ import java.time.Instant
 import java.util.UUID
 import javax.sql.DataSource
 import scala.util.Using
-import spoonbill.auth.{BrowserIssuance, BrowserRetentionPolicy}
+import spoonbill.auth.BrowserIssuance
+import spoonbill.core.auth.BrowserRetentionPolicy
 
 /** Reclamation runs under the realm lock; cadence reservations commit independently. */
 private[jdbc] final class JdbcBrowserRetention(realm: String, namespace: String, policy: BrowserRetentionPolicy, vault: JdbcCredentialVault, clock: () => Instant, workSource: DataSource) {

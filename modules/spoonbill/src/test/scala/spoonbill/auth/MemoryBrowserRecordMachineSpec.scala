@@ -4,8 +4,9 @@ import java.time.Instant
 import java.util.UUID
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+import spoonbill.core.auth.{BrowserPersistenceLimits, BrowserReplacementSlot, BrowserRetentionPolicy}
 import spoonbill.Qsid
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 
 class MemoryBrowserRecordMachineSpec extends AnyFlatSpec with Matchers {
   import MemoryBrowserRecordMachine.*

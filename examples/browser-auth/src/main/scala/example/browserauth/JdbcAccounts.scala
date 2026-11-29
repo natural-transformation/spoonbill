@@ -11,11 +11,20 @@ import scala.util.Using
 import scala.util.control.NonFatal
 import spoonbill.action.{AuthenticatedActionContext, UiOutcome}
 import spoonbill.auth.*
+import spoonbill.core.auth.{
+  BrowserChallenge,
+  BrowserConfiguration,
+  BrowserOwnership,
+  BrowserPersistenceLimits,
+  BrowserProviderScope,
+  HostPrincipal
+}
 import spoonbill.effect.Effect
 import spoonbill.recovery.{PayloadRecovery, SnapshotReferenceSettings}
 import spoonbill.security.jdbc.*
 import spoonbill.security.transaction.*
-import spoonbill.sensitive.{Audience, Purpose, SensitiveAccess}
+import spoonbill.sensitive.SensitiveAccess
+import spoonbill.core.sensitive.{Audience, Purpose}
 import spoonbill.server.SessionAccessDenied
 import spoonbill.snapshot.{ViewSnapshotError, ViewSnapshotException, ViewSnapshotSession}
 

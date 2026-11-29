@@ -4,7 +4,18 @@ import java.time.Instant
 import java.util.UUID
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
+import spoonbill.core.sensitive.{
+  Audience,
+  ClearReason,
+  DisclosureOutcome,
+  PresentationBinding,
+  PresentationId,
+  PresentationPhase,
+  Purpose,
+  RegionId,
+  SensitivePresentation
+}
 import spoonbill.sensitive.*
 
 final class SensitiveRuntimeMachineSpec extends AnyFlatSpec with Matchers {

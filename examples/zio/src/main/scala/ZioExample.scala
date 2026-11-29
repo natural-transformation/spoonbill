@@ -3,7 +3,7 @@ import spoonbill.Context
 import spoonbill.effect.Effect
 import spoonbill.server
 import spoonbill.server.{SpoonbillServiceConfig, StateLoader}
-import spoonbill.server.standalone
+import spoonbill.standalone
 import spoonbill.state.javaSerialization.*
 import spoonbill.zio.taskEffectLayer
 import scala.concurrent.ExecutionContext.Implicits.global

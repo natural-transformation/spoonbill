@@ -6,7 +6,7 @@ import scala.concurrent.{Await, ExecutionContext}
 import scala.concurrent.duration.*
 import spoonbill.effect.Effect
 import spoonbill.recovery.*
-import spoonbill.security.Versions.ViewRevision
+import spoonbill.core.security.Versions.ViewRevision
 import spoonbill.snapshot.{SnapshotFormat, SnapshotLoad, SnapshotResetReason, ViewSnapshotError}
 
 /**

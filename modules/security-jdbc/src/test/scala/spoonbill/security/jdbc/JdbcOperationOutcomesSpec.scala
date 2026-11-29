@@ -16,11 +16,12 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.util.Using
+import spoonbill.core.security.OperationBinding
 import spoonbill.effect.Effect
 import spoonbill.performance.PerformanceProbe
 import spoonbill.security.*
-import spoonbill.security.Identifiers.*
-import spoonbill.security.Versions.*
+import spoonbill.core.security.Identifiers.*
+import spoonbill.core.security.Versions.*
 import spoonbill.security.store.InvocationStatus
 import spoonbill.security.transaction.*
 import spoonbill.snapshot.{SnapshotIdentity, SnapshotKeys, ViewSnapshotError}

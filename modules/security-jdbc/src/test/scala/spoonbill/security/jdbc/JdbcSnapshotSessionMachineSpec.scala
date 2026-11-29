@@ -2,7 +2,7 @@ package spoonbill.security.jdbc
 
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import spoonbill.security.Versions.ViewRevision
+import spoonbill.core.security.Versions.ViewRevision
 
 /** The pure phases of an inline session that can skip an unchanged projection. */
 class JdbcSnapshotSessionMachineSpec extends AnyFlatSpec with Matchers {

@@ -1,7 +1,8 @@
 package spoonbill.security
 
 import java.security.MessageDigest
-import spoonbill.security.Identifiers.*
+import spoonbill.core.security.Identifiers.*
+import spoonbill.core.security.OperationBinding
 import spoonbill.security.store.InvocationStatus
 
 enum RequestDigestError {

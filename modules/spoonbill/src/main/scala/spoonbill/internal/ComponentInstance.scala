@@ -335,17 +335,17 @@ final class ComponentInstance[
       frontend.completeReplacement(handoff, binding)
     override private[spoonbill] def retireReplacement(binding: spoonbill.action.InvocationBinding): F[Unit] =
       frontend.retireReplacement(binding)
-    override private[spoonbill] def recoverReplacement(id: spoonbill.auth.CeremonyId): F[Unit] =
+    override private[spoonbill] def recoverReplacement(id: spoonbill.core.auth.CeremonyId): F[Unit] =
       frontend.recoverReplacement(id)
 
     override def presentSensitive(
-      region: spoonbill.sensitive.RegionId,
-      purpose: spoonbill.sensitive.Purpose,
+      region: spoonbill.core.sensitive.RegionId,
+      purpose: spoonbill.core.sensitive.Purpose,
       payload: spoonbill.sensitive.SensitivePayload,
       lifetime: scala.concurrent.duration.FiniteDuration
-    ): F[spoonbill.sensitive.DisclosureOutcome] =
+    ): F[spoonbill.core.sensitive.DisclosureOutcome] =
       frontend.presentSensitive(region, purpose, payload, lifetime)
-    override def clearSensitive(region: spoonbill.sensitive.RegionId): F[Unit] = frontend.clearSensitive(region)
+    override def clearSensitive(region: spoonbill.core.sensitive.RegionId): F[Unit] = frontend.clearSensitive(region)
 
     def registerCallback(name: String)(f: String => F[Unit]): F[Unit] =
       frontend.registerCustomCallback(name)(f)

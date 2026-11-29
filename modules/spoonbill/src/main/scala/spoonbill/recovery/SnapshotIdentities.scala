@@ -3,7 +3,7 @@ package spoonbill.recovery
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
 import spoonbill.auth.BrowserView
-import spoonbill.security.Versions.{SecurityGeneration, SlotGeneration}
+import spoonbill.core.security.Versions.{SecurityGeneration, SlotGeneration}
 import spoonbill.snapshot.{SnapshotIdentity, SnapshotKeys}
 
 /**

@@ -6,8 +6,8 @@ import org.scalatest.flatspec.AsyncFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Future, Promise}
 import spoonbill.effect.{Effect, Queue, Reporter}
-import spoonbill.security.Identifiers.ConnectionId
-import spoonbill.security.Versions.ViewOwnershipEpoch
+import spoonbill.core.security.Identifiers.ConnectionId
+import spoonbill.core.security.Versions.ViewOwnershipEpoch
 import spoonbill.server.SessionAccessDenied
 
 class ViewRecoveryProtocolSpec extends AsyncFlatSpec with Matchers {

@@ -12,8 +12,8 @@ import scala.concurrent.{Future, Promise}
 import spoonbill.{Context, Qsid}
 import spoonbill.effect.{Effect, Queue, Reporter}
 import spoonbill.internal.{ApplicationInstance, Frontend}
-import spoonbill.security.Identifiers.ConnectionId
-import spoonbill.security.Versions.ViewOwnershipEpoch
+import spoonbill.core.security.Identifiers.ConnectionId
+import spoonbill.core.security.Versions.ViewOwnershipEpoch
 import spoonbill.server.*
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.{PathAndQuery, Request}

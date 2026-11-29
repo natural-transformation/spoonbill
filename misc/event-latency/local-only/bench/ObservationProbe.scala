@@ -8,9 +8,10 @@ import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
+import spoonbill.core.auth.BrowserConfiguration
 import spoonbill.Qsid
 import spoonbill.auth.*
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 
 /** Pauses scheduled maintenance for a measurement and waits for a sweep in progress to finish. */
 final class MaintenanceSwitch {

@@ -6,7 +6,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import spoonbill.action.*
 import spoonbill.effect.Effect
-import spoonbill.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
 
 /**
  * The same action contracts exercised with the real ZIO 2 effect adapter. These

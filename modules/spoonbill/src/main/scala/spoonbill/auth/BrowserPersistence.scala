@@ -3,10 +3,20 @@ package spoonbill.auth
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import spoonbill.core.auth.{
+  BrowserAuthorityStamp,
+  BrowserChallenge,
+  BrowserContinuation,
+  BrowserPersistenceUsage,
+  BrowserProviderCapabilities,
+  BrowserProviderScope,
+  CeremonyId,
+  HostPrincipal
+}
 import spoonbill.Qsid
-import spoonbill.security.Identifiers.{ConnectionId, ViewOwnerId, ViewSessionId}
-import spoonbill.security.Versions.ViewOwnershipEpoch
-import spoonbill.security.ViewFence
+import spoonbill.core.security.Identifiers.{ConnectionId, ViewOwnerId, ViewSessionId}
+import spoonbill.core.security.Versions.ViewOwnershipEpoch
+import spoonbill.core.security.ViewFence
 import spoonbill.security.transaction.TransactionFailure
 import spoonbill.server.BrowserSessionToken
 
@@ -299,7 +309,7 @@ final class BrowserCapabilityScope[P] {
   private[spoonbill] def writeObservation(
     identity: BrowserIdentity[P],
     view: BrowserView[P],
-    revision: spoonbill.security.Versions.ViewRevision
+    revision: spoonbill.core.security.Versions.ViewRevision
   ): Option[BrowserWriteObservation[P]] =
     Option.when(owns(identity) && owns(view))(
       new BrowserWriteObservation(

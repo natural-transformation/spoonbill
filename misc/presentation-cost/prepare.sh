@@ -7,9 +7,15 @@ checkout="$1"
 frozen="$2"
 output="$3"
 [[ ! -e "$frozen" ]] || { echo 'Preserve frozen classpaths; choose a new directory.' >&2; exit 1; }
+# The fixture is written for 12.0; a checkout from before 12.0 gets aliases for
+# the core types that 12.0 moved.
+sources="file(\"$here/PresentationBenchmark.scala\")"
+if [[ "$(bash "$here/../performance-support/package-layout.sh" "$checkout")" == before-12 ]]; then
+  sources="$sources, file(\"$here/../performance-support/before-12/SecurityAliases.scala\")"
+fi
 mkdir -p "$(dirname -- "$output")"
 (cd "$checkout" && sbt --batch --supershell=false -Dsbt.server.autostart=false \
-  "set spoonbill / Test / unmanagedSources := Seq(file(\"$here/PresentationBenchmark.scala\"))" \
+  "set spoonbill / Test / unmanagedSources := Seq($sources)" \
   'spoonbill/Test/compile' 'export spoonbill/Test/fullClasspath') > "$output.compile.log" 2>&1
 node - "$output.compile.log" "$frozen" "$output" <<'NODE'
 const fs = require('node:fs');

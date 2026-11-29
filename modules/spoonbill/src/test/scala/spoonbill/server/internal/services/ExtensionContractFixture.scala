@@ -11,8 +11,8 @@ import scala.jdk.CollectionConverters.*
 import scala.util.Try
 import spoonbill.{Context, Extension, Qsid}
 import spoonbill.effect.{Effect, Queue, Reporter}
-import spoonbill.security.Identifiers.ConnectionId
-import spoonbill.security.Versions.ViewOwnershipEpoch
+import spoonbill.core.security.Identifiers.ConnectionId
+import spoonbill.core.security.Versions.ViewOwnershipEpoch
 import spoonbill.server.*
 import spoonbill.snapshot.ViewSnapshotSession
 import spoonbill.state.{DeviceId, SessionId, StateDeserializer, StateManager, StateSerializer, StateStorage}

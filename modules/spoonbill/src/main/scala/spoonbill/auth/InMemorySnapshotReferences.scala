@@ -5,7 +5,7 @@ import java.util.UUID
 import spoonbill.Qsid
 import spoonbill.effect.Effect
 import spoonbill.recovery.*
-import spoonbill.security.Versions.{ViewOwnershipEpoch, ViewRevision}
+import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
 import spoonbill.snapshot.{SnapshotIdentity, SnapshotResetReason, ViewSnapshotError}
 
 /**

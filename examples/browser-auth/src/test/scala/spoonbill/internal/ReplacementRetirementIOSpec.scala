@@ -11,7 +11,7 @@ import scala.concurrent.duration.*
 import spoonbill.action.InvocationBinding
 import spoonbill.cats.IO3Effect
 import spoonbill.effect.{Effect, Queue, Reporter, Stream}
-import spoonbill.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
 import spoonbill.server.SessionAccessDenied
 
 class ReplacementRetirementIOSpec extends AnyFlatSpec with Matchers {

@@ -15,7 +15,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import spoonbill.Qsid
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.{AuthenticationCompletionConfig, SessionAccessControl, SessionGuard, SpoonbillServiceConfig, StateLoader}
 import spoonbill.state.StateStorage
 import spoonbill.state.javaSerialization.*

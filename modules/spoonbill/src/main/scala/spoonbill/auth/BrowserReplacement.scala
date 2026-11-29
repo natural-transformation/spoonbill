@@ -3,8 +3,9 @@ package spoonbill.auth
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
-import spoonbill.security.Identifiers.ConnectionId
-import spoonbill.security.ViewFence
+import spoonbill.core.auth.{BrowserAuthorityStamp, BrowserChallenge, CeremonyId}
+import spoonbill.core.security.Identifiers.ConnectionId
+import spoonbill.core.security.ViewFence
 import spoonbill.security.transaction.TransactionFailure
 import spoonbill.server.BrowserSessionToken
 

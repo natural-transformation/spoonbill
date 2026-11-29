@@ -4,6 +4,7 @@ import java.net.{URI, URLDecoder}
 import java.nio.CharBuffer
 import java.nio.charset.{CodingErrorAction, StandardCharsets}
 import scala.util.control.NonFatal
+import spoonbill.core.sensitive.SensitiveError
 
 final class SensitiveLimits private (
   val maxTextItems: Int,

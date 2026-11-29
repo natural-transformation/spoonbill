@@ -5,9 +5,13 @@ here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 checkout="$1"
 output="$2"
 fixture="${3:-$here/SetupInputPullBenchmark.scala}"
+# The handoff is package-private, and 12.0 moved its package: open it through
+# the access file of the checkout's layout, so both sides run the same fixture.
+layout="$(bash "$here/../performance-support/package-layout.sh" "$checkout")"
+access="$here/input-access/$layout/SetupInputAccess.scala"
 mkdir -p "$(dirname -- "$output")"
 (cd "$checkout" && sbt --batch --supershell=false -Dsbt.server.autostart=false \
-  "set standalone / Test / unmanagedSources += file(\"$fixture\")" \
+  "set standalone / Test / unmanagedSources ++= Seq(file(\"$fixture\"), file(\"$access\"))" \
   'standalone/Test/compile' 'export standalone/Test/fullClasspath') > "$output.compile.log" 2>&1
 node - "$output.compile.log" "$output" <<'NODE'
 const fs = require('node:fs');

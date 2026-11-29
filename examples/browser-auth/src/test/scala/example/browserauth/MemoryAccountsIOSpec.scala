@@ -18,7 +18,7 @@ import spoonbill.auth.*
 import spoonbill.cats.IO3Effect
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Stream}
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.spoonbillService
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.{PathAndQuery, Request}

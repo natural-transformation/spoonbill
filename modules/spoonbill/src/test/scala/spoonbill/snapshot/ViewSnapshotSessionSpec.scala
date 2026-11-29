@@ -6,7 +6,7 @@ import org.scalatest.flatspec.AsyncFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Future, Promise}
 import spoonbill.effect.Effect
-import spoonbill.security.Versions.{ViewOwnershipEpoch, ViewRevision}
+import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
 import spoonbill.state.{GuardedStateManager, StateManager}
 import spoonbill.state.javaSerialization.*
 

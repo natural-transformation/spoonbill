@@ -9,7 +9,7 @@ import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.{Extension, Qsid}
 import spoonbill.effect.{Effect, Queue}
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.{ApplicationStateInitialization, SessionAccessControl, SessionAccessDenied, SessionGuard, SpoonbillServiceConfig, StateLoader}
 import spoonbill.state.{StateDeserializer, StateManager, StateSerializer, StateStorage}
 import spoonbill.state.javaSerialization.*

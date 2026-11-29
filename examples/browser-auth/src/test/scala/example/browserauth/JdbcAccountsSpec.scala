@@ -19,7 +19,7 @@ import spoonbill.Qsid
 import spoonbill.auth.*
 import spoonbill.data.Bytes
 import spoonbill.effect.Stream
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.security.jdbc.JdbcCredentialVault
 import spoonbill.security.transaction.{OperationError, TransactionFailure}
 import spoonbill.server.spoonbillService

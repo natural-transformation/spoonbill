@@ -6,10 +6,30 @@ import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.util.control.NonFatal
+import spoonbill.core.auth.{
+  BrowserCeremonyError,
+  BrowserCeremonyPhase,
+  BrowserCeremonyRecord,
+  BrowserChallenge,
+  BrowserContinuation,
+  BrowserOwnership,
+  BrowserPersistenceLimits,
+  BrowserPersistenceUsage,
+  BrowserProviderCapabilities,
+  BrowserProviderScope,
+  BrowserReplacementAttempt,
+  BrowserReplacementAvailability,
+  BrowserReplacementPredecessor,
+  BrowserReplacementReservation,
+  BrowserReplacementSlot,
+  BrowserReplacementSuccessor,
+  CeremonyId,
+  HostPrincipal
+}
 import spoonbill.Qsid
 import spoonbill.effect.{DrainGateMachine, Effect}
-import spoonbill.security.Identifiers.{ConnectionId, ViewOwnerId}
-import spoonbill.security.Versions.ViewOwnershipEpoch
+import spoonbill.core.security.Identifiers.{ConnectionId, ViewOwnerId}
+import spoonbill.core.security.Versions.ViewOwnershipEpoch
 import spoonbill.security.transaction.{Direct, OperationError, OperationProtocolException, TransactionFailure}
 import spoonbill.server.BrowserSessionToken
 

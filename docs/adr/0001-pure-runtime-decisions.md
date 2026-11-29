@@ -95,5 +95,5 @@ is checked, and what happens on reentry or cancellation. For a hot path, compare
 the optimized interpreter against its pure model on the same inputs and measure
 the public operation under contention.
 [Purity guard](../../scripts/check-core-purity.mjs) ·
-[Core boundary tests](../../modules/core/src/test/scala/spoonbill/security/CoreBoundarySpec.scala) ·
+[Core boundary tests](../../modules/core/src/test/scala/spoonbill/core/security/CoreBoundarySpec.scala) ·
 [Performance validation](0004-runtime-performance-validation.md)

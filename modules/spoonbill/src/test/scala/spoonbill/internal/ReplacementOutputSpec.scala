@@ -8,11 +8,12 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
+import spoonbill.core.auth.{CeremonyId, HostPrincipal}
 import spoonbill.Qsid
 import spoonbill.action.InvocationBinding
 import spoonbill.auth.*
 import spoonbill.effect.{Effect, Queue, Reporter, Stream}
-import spoonbill.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
 import spoonbill.server.SessionAccessDenied
 
 class ReplacementOutputSpec extends AnyFlatSpec with Matchers {

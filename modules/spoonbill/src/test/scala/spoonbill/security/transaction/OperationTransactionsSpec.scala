@@ -8,9 +8,10 @@ import org.scalatest.matchers.should.Matchers
 import scala.compiletime.testing.typeChecks
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
+import spoonbill.core.security.{OperationBinding, ReservationPolicy}
 import spoonbill.effect.Effect
-import spoonbill.security.Identifiers.*
-import spoonbill.security.Versions.*
+import spoonbill.core.security.Identifiers.*
+import spoonbill.core.security.Versions.*
 import spoonbill.security.store.{GrantDefinition, InvocationStatus}
 import spoonbill.security.transaction.*
 

@@ -17,10 +17,17 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.time.{Millis, Seconds, Span}
 import scala.util.Using
+import spoonbill.core.security.{
+  GrantInvalidation,
+  OperationAuthorization,
+  OperationAuthorizationState,
+  OperationBinding,
+  ReservationPolicy
+}
 import spoonbill.performance.PerformanceProbe
 import spoonbill.security.*
-import spoonbill.security.Identifiers.*
-import spoonbill.security.Versions.*
+import spoonbill.core.security.Identifiers.*
+import spoonbill.core.security.Versions.*
 import spoonbill.security.store.{GrantDefinition, InvocationStatus}
 
 /** Real PostgreSQL only. Every fixture owns a random schema and uses synthetic

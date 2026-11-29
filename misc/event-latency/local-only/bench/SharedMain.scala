@@ -12,6 +12,7 @@ import org.apache.pekko.stream.Materializer
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.*
 import spoonbill.auth.*
+import spoonbill.core.auth.BrowserConfiguration
 import spoonbill.pekko.*
 import spoonbill.server.*
 import spoonbill.state.javaSerialization.*

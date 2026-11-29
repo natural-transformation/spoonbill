@@ -9,7 +9,8 @@ import scala.concurrent.duration.*
 import spoonbill.action.{AuthenticatedActionContext, UiOutcome}
 import spoonbill.auth.BrowserReplacementInvocation
 import spoonbill.security.jdbc.JdbcCredentialVault
-import spoonbill.sensitive.{DisclosureOutcome, Purpose, RegionId, SensitivePayload}
+import spoonbill.sensitive.SensitivePayload
+import spoonbill.core.sensitive.{DisclosureOutcome, Purpose, RegionId}
 
 /**
  * Host-owned synthetic recovery-code storage. Only encrypted material and

@@ -8,10 +8,11 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
+import spoonbill.core.auth.{BrowserCapacityWarning, BrowserPersistenceLimits, BrowserRetentionPolicy, HostPrincipal}
 import spoonbill.Qsid
 import spoonbill.action.InvocationBinding
 import spoonbill.effect.Effect
-import spoonbill.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
 import spoonbill.server.BrowserSessionToken
 
 class InMemoryBrowserRetentionSpec extends AnyFlatSpec with Matchers {

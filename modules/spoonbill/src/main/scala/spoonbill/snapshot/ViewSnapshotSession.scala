@@ -3,7 +3,7 @@ package spoonbill.snapshot
 import java.util.concurrent.atomic.AtomicReference
 import spoonbill.effect.Effect
 import spoonbill.effect.syntax.*
-import spoonbill.security.Versions.{ViewOwnershipEpoch, ViewRevision}
+import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
 
 /** A connection's presentation projection. The store is already bound to fresh
   * authority and an exclusive owner. Neither the projection nor restored data

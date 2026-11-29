@@ -10,8 +10,10 @@ import scala.concurrent.duration.*
 import spoonbill.{ActionForms, Context, Router, SensitiveRegion}
 import spoonbill.action.*
 import spoonbill.auth.*
+import spoonbill.core.auth.{BrowserChallenge, BrowserConfiguration, BrowserProviderScope, CeremonyId, HostPrincipal}
 import spoonbill.security.transaction.{OperationError, OperationProtocolException}
-import spoonbill.sensitive.{Audience, DisclosureOutcome, Purpose, RegionId, SensitiveAccess, SensitivePayload}
+import spoonbill.sensitive.{SensitiveAccess, SensitivePayload}
+import spoonbill.core.sensitive.{Audience, DisclosureOutcome, Purpose, RegionId}
 import spoonbill.server.{HttpResponse, SessionAccessDenied, SpoonbillServiceConfig, StateLoader}
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.PathAndQuery.{/, Root}

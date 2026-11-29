@@ -93,13 +93,14 @@ or CAS retry must never invoke a cancellation or completion callback. See
 [sensitive runtime](../../modules/spoonbill/src/main/scala/spoonbill/internal/SensitiveRuntime.scala)
 and [concurrency tests](../../modules/spoonbill/src/test/scala/spoonbill/internal/SensitiveRuntimeConcurrencySpec.scala).
 
-The core module defines sensitive presentation metadata and error types.
-The runtime owns the plaintext payload. They share the `spoonbill.sensitive`
-package, so the purity guard checks the metadata definitions before allowing
-individual named imports. A wildcard exception for that package would also
-admit payload types. Consumers assembling JARs directly need matching core and
-runtime versions. [Metadata definition](../../modules/core/src/main/scala/spoonbill/sensitive/SensitivePresentation.scala) ·
-[Classpath boundary test](../../modules/core/src/test/scala/spoonbill/security/CoreBoundarySpec.scala)
+The core module defines sensitive presentation metadata and error types in
+`spoonbill.core.sensitive`. The runtime owns the plaintext payload in
+`spoonbill.sensitive`. Machines may import the core package; the purity guard
+refuses the runtime package. No two modules that can be installed together
+share a package, and CI checks the published JARs for it. Consumers
+assembling JARs directly need matching core and runtime versions. [Metadata definition](../../modules/core/src/main/scala/spoonbill/core/sensitive/SensitivePresentation.scala) ·
+[Classpath boundary test](../../modules/core/src/test/scala/spoonbill/core/security/CoreBoundarySpec.scala) ·
+[Split-package check](../../scripts/check-split-packages.mjs)
 
 On the client, navigation and departure have independent barriers. A completion
 for one cannot reopen the other, and a late readiness event cannot reopen a

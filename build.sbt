@@ -27,7 +27,7 @@ scalaVersion := scala3Version
 
 def releaseVersion: String = sys.env.getOrElse("RELEASE_VERSION", "")
 def isRelease: Boolean     = releaseVersion != ""
-val BaseVersion            = "11.1.0"
+val BaseVersion            = "12.0.0"
 def publishVersion: String = if (isRelease) releaseVersion else s"$BaseVersion-SNAPSHOT"
 
 ThisBuild / version := publishVersion
@@ -193,6 +193,15 @@ val examples = file("examples")
 val misc     = file("misc")
 
 lazy val generateBrowserProtocol = taskKey[File]("Regenerate browser protocol constants from Scala")
+
+// The entries of every published JAR of the root aggregate, as JSON: one
+// object per module with its artifact name and the paths in its main JAR. The
+// entries come from the JAR's mappings, so they include what packaging adds to
+// the compiled classes (the ZIO HTTP runtime adds upstream classes).
+// scripts/check-split-packages.mjs reads the file and refuses a package that
+// two modules an application can install together both contain.
+lazy val publishedJarEntries =
+  taskKey[File]("List the entries of the main JAR of every published module")
 
 lazy val core = project
   .in(modules / "core")
@@ -671,6 +680,21 @@ lazy val root = project
   .disablePlugins(HeaderPlugin)
   .settings(dontPublishSettings: _*)
   .settings(name := "Spoonbill Project")
+  .settings(
+    publishedJarEntries := {
+      val modules = Def.task {
+        (normalizedName.value, publishArtifact.value, (Compile / packageBin / mappings).value.map(_._2))
+      }.all(ScopeFilter(inAggregates(ThisProject, includeRoot = false))).value
+      // Artifact names and JAR paths hold no quote or backslash; escape them anyway.
+      def json(value: String): String = "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+      val objects = modules.collect { case (name, true, entries) =>
+        s"""{"module":${json(name)},"entries":[${entries.sorted.map(json).mkString(",")}]}"""
+      }.sorted
+      val output = target.value / "published-jar-entries.json"
+      IO.write(output, objects.mkString("[\n", ",\n", "\n]\n"))
+      output
+    }
+  )
   .aggregate(
     core,
     spoonbill,

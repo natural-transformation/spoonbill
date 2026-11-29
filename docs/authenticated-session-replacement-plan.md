@@ -483,7 +483,7 @@ introducing parallel abstractions; new files should have focused purposes.
 
 | Area | Main files / directories |
 | --- | --- |
-| Pure model and tests | `modules/core/src/main/scala/spoonbill/auth/BrowserReplacementModels.scala` and corresponding core spec |
+| Pure model and tests | `modules/core/src/main/scala/spoonbill/core/auth/BrowserReplacementModels.scala` and corresponding core spec |
 | Portable SPI and settlement | `modules/spoonbill/src/main/scala/spoonbill/auth/BrowserReplacement.scala`, `BrowserReplacementPreparation.scala`, `BrowserPersistence.scala`, `BrowserPreparation.scala` |
 | Memory provider | `modules/spoonbill/src/main/scala/spoonbill/auth/InMemoryBrowserPersistence.scala`, `modules/spoonbill/src/test/scala/spoonbill/auth/InMemoryBrowserPersistenceSpec.scala` |
 | Provider laws | `misc/browser-auth-conformance/BrowserReplacementConformance.scala`, both provider fixtures and existing ordinary laws |
@@ -702,8 +702,8 @@ The following commands ran through the repository flake:
 ```sh
 nix develop --no-write-lock-file --command sbt --batch --supershell=false \
   -Dsbt.server.autostart=false \
-  'core/scalafmtOnly src/main/scala/spoonbill/auth/BrowserReplacementModels.scala' \
-  'core/Test/scalafmtOnly src/test/scala/spoonbill/auth/BrowserReplacementModelsSpec.scala' \
+  'core/scalafmtOnly src/main/scala/spoonbill/core/auth/BrowserReplacementModels.scala' \
+  'core/Test/scalafmtOnly src/test/scala/spoonbill/core/auth/BrowserReplacementModelsSpec.scala' \
   'core/test'
 
 nix develop --no-write-lock-file --command sbt --batch --supershell=false \

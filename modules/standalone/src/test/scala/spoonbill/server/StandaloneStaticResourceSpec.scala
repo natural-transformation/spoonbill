@@ -12,9 +12,11 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import spoonbill.auth.*
+import spoonbill.core.auth.{BrowserConfiguration, BrowserProviderScope, HostPrincipal}
 import spoonbill.effect.Effect
 import spoonbill.server.*
 import spoonbill.server.internal.SpoonbillServiceImpl
+import spoonbill.standalone
 import spoonbill.state.javaSerialization.*
 
 final class StandaloneStaticResourceSpec extends AnyFlatSpec with Matchers {

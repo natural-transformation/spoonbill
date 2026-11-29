@@ -5,9 +5,10 @@ import java.sql.Connection
 import java.time.Instant
 import java.util.{Base64, UUID}
 import scala.concurrent.{ExecutionContext, Future}
+import spoonbill.core.auth.HostPrincipal
 import spoonbill.Qsid
 import spoonbill.auth.*
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.security.jdbc.{JdbcBrowserPersistence, JdbcHostSessions}
 
 /**

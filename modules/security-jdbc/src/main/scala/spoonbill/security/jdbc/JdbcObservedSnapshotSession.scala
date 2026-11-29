@@ -4,7 +4,7 @@ import java.util.concurrent.atomic.AtomicReference
 import spoonbill.auth.{BrowserView, SnapshotRevisionReceipt}
 import spoonbill.effect.Effect
 import spoonbill.effect.syntax.*
-import spoonbill.security.Versions.{ViewOwnershipEpoch, ViewRevision}
+import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
 import spoonbill.snapshot.*
 import spoonbill.security.jdbc.JdbcSnapshotSessionMachine.*
 

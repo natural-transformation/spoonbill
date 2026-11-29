@@ -3,7 +3,7 @@ package spoonbill.recovery
 import java.time.Instant
 import java.util.UUID
 import spoonbill.auth.BrowserView
-import spoonbill.security.Versions.{ViewOwnershipEpoch, ViewRevision}
+import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
 import spoonbill.snapshot.{SnapshotFormat, SnapshotResetReason, ViewSnapshotError}
 
 /** A stable operation id; a retry of the same operation carries the same id. */

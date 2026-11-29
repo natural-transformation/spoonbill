@@ -15,7 +15,7 @@ import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Queue, Stream}
 import spoonbill.internal.DevMode
 import spoonbill.internal.TimerTestSupport.Reports
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.{ApplicationStateInitialization, SessionAccessControl, SessionGuard, SpoonbillServiceConfig, StateLoader, WebSocketResponse}
 import spoonbill.state.{StateManager, StateStorage}
 import spoonbill.state.javaSerialization.*

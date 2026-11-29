@@ -5,7 +5,7 @@ import java.security.MessageDigest
 import java.sql.Connection
 import spoonbill.auth.BrowserView
 import spoonbill.effect.Effect
-import spoonbill.security.Versions.{SecurityGeneration, SlotGeneration, ViewOwnershipEpoch, ViewRevision}
+import spoonbill.core.security.Versions.{SecurityGeneration, SlotGeneration, ViewOwnershipEpoch, ViewRevision}
 import spoonbill.security.transaction.{OperationError, TransactionFailure}
 import spoonbill.snapshot.*
 

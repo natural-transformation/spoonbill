@@ -7,7 +7,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.Future
 import spoonbill.Qsid
 import spoonbill.effect.{Effect, Queue}
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.{ApplicationStateInitialization, SessionAccessControl, SessionAccessDenied, SessionGuard, SpoonbillServiceConfig, StateLoader}
 import spoonbill.state.{DeviceId, SessionId, StateManager, StateStorage}
 import spoonbill.state.javaSerialization.*

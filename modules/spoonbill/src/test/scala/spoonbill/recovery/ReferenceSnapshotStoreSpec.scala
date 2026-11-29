@@ -8,10 +8,11 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.Qsid
-import spoonbill.auth.{BrowserCapabilityScope, BrowserView, HostPrincipal}
+import spoonbill.auth.{BrowserCapabilityScope, BrowserView}
+import spoonbill.core.auth.HostPrincipal
 import spoonbill.effect.Effect
-import spoonbill.security.Identifiers.ConnectionId
-import spoonbill.security.Versions.{ViewOwnershipEpoch, ViewRevision}
+import spoonbill.core.security.Identifiers.ConnectionId
+import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
 import spoonbill.snapshot.*
 
 /** The binding's protocol against scripted provider and adapter outcomes. */

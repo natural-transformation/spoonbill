@@ -25,7 +25,7 @@ import spoonbill.{Metrics, Qsid}
 import spoonbill.effect.{AsyncTable, Effect, Hub, LateHandleMachine, Scheduler, Stream, Var}
 import spoonbill.effect.syntax.*
 import spoonbill.internal.{ApplicationInstance, DevMode, ExtensionRuntime, Frontend, SensitiveAuthorization}
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.{
   ApplicationStateInitialization,
   SessionAccessControl,
@@ -623,7 +623,7 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
                                 case None        => Effect[F].fail[() => F[Unit]](new SessionAccessDenied)
                               }
                           }
-      captureSensitive = guard.sensitive.map { policy => (purpose: spoonbill.sensitive.Purpose) =>
+      captureSensitive = guard.sensitive.map { policy => (purpose: spoonbill.core.sensitive.Purpose) =>
                            for {
                              produced <- rawManager.read[S](avocet.Id.TopLevel).flatMap {
                                            case Some(state) => Effect[F].pure(state)

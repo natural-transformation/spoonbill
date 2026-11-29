@@ -1,12 +1,12 @@
 package spoonbill.internal
 
 import java.time.Instant
-import spoonbill.sensitive.ClearReason
-import spoonbill.sensitive.PresentationBinding
-import spoonbill.sensitive.PresentationId
-import spoonbill.sensitive.PresentationPhase
-import spoonbill.sensitive.RegionId
-import spoonbill.sensitive.SensitivePresentation
+import spoonbill.core.sensitive.ClearReason
+import spoonbill.core.sensitive.PresentationBinding
+import spoonbill.core.sensitive.PresentationId
+import spoonbill.core.sensitive.PresentationPhase
+import spoonbill.core.sensitive.RegionId
+import spoonbill.core.sensitive.SensitivePresentation
 
 /**
  * Sensitive delivery decisions contain metadata only. Plaintext, continuations

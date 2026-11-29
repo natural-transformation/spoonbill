@@ -74,7 +74,7 @@ and the tests that pin the rule:
 - The missing-view specs of the three adapters:
   [Akka](../../interop/akka/src/test/scala/AkkaMissingLocalViewReloadSpec.scala),
   [Pekko](../../interop/pekko/src/test/scala/PekkoMissingLocalViewReloadSpec.scala)
-  and [standalone](../../modules/standalone/src/test/scala/spoonbill/server/StandaloneMissingViewReloadSpec.scala).
+  and [standalone](../../modules/standalone/src/test/scala/spoonbill/standalone/StandaloneMissingViewReloadSpec.scala).
 - In Chromium and WebKit, a page at a route whose state is gone before it
   connects, by WebSocket and by long polling: it reloads once and shows its
   route ([`misc/long-polling-native-tests.cjs`](../../misc/long-polling-native-tests.cjs)).

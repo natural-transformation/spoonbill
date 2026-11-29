@@ -1,7 +1,7 @@
 package spoonbill.server
 
 import spoonbill.Qsid
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.web.Request
 
 /**
@@ -92,7 +92,7 @@ trait SessionGuard[F[_], S] {
    * Rebuild the DOM on attachment even without a durable projection, for
    * example when restoring a server-side authentication challenge.
    */
-  def ownershipEpoch: Option[spoonbill.security.Versions.ViewOwnershipEpoch] = None
+  def ownershipEpoch: Option[spoonbill.core.security.Versions.ViewOwnershipEpoch] = None
 
   /**
    * Revalidate current session/ownership/policy; never await browser RPC here.

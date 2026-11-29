@@ -10,9 +10,9 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.Qsid
-import spoonbill.security.Identifiers.*
-import spoonbill.security.Versions.*
-import spoonbill.security.ViewFence
+import spoonbill.core.security.Identifiers.*
+import spoonbill.core.security.Versions.*
+import spoonbill.core.security.ViewFence
 import spoonbill.state.BoundedPresentationStore.*
 import spoonbill.state.javaSerialization.*
 import spoonbill.testExecution.*

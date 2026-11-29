@@ -1,6 +1,7 @@
 package spoonbill.sensitive
 
 import java.util.concurrent.atomic.AtomicReference
+import spoonbill.core.sensitive.DisclosureOutcome
 import spoonbill.effect.Effect
 
 /** One-shot ownership transfer from an action result into the connection's

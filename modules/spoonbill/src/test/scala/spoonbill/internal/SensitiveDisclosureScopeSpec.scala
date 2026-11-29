@@ -9,8 +9,9 @@ import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import spoonbill.action.*
+import spoonbill.core.sensitive.{DisclosureOutcome, Purpose, RegionId, SensitiveError}
 import spoonbill.effect.Effect
-import spoonbill.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
 import spoonbill.sensitive.*
 import spoonbill.server.SessionAccessDenied
 

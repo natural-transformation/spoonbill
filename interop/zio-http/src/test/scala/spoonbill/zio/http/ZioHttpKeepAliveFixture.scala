@@ -9,7 +9,7 @@ import scala.concurrent.ExecutionContext
 import spoonbill.Qsid
 import spoonbill.data.Bytes
 import spoonbill.effect.{Reporter, Stream}
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.{
   AuthenticationCompletionConfig,
   BrowserSessionToken,

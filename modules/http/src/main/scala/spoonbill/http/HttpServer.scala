@@ -7,7 +7,7 @@ import java.util.concurrent.atomic.AtomicReference
 import spoonbill.data.BytesLike
 import spoonbill.data.syntax._
 import spoonbill.effect.{Decoder, Effect, Stream}
-import spoonbill.effect.io.{RawDataSocket, ServerSocket, SocketCloseDispatcher}
+import spoonbill.http.io.{RawDataSocket, ServerSocket, SocketCloseDispatcher}
 import spoonbill.effect.syntax._
 import spoonbill.http.protocol.Http11
 import spoonbill.web.{Request, Response}

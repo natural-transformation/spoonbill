@@ -9,7 +9,7 @@ import scala.util.control.NonFatal
 import spoonbill.Qsid
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Reporter, Stream}
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.{SessionAccessControl, SessionGuard, SpoonbillServiceConfig, StateLoader}
 import spoonbill.server.internal.services.{CommonService, MessagingService, PageService, SessionsService}
 import spoonbill.state.StateStorage

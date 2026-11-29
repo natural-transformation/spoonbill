@@ -1,6 +1,6 @@
 package spoonbill.security.jdbc
 
-import spoonbill.security.Versions.ViewRevision
+import spoonbill.core.security.Versions.ViewRevision
 
 /**
  * Pure states of an inline snapshot session that can skip an unchanged

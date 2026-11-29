@@ -79,7 +79,7 @@ Before adopting these names, implement one complete compiling generic example, i
 
 ## 2. Server-owned ceremonies and transaction-safe preparation
 
-Reuse existing opaque IDs and version types from [`Identifiers`](../modules/core/src/main/scala/spoonbill/security/Identifiers.scala). Introduce only the missing distinctions:
+Reuse existing opaque IDs and version types from [`Identifiers`](../modules/core/src/main/scala/spoonbill/core/security/Identifiers.scala). Introduce only the missing distinctions:
 
 - An opaque `CeremonyId` identifies a lookup. A non-serializable `BrowserCeremony` capability contains server-resolved lineage, captured slot generation, purpose, expiry, and browser binding. Each use also requires a current connection/view authorization.
 - A preparation result is scoped to its provider transaction. A committed completion is a distinct type issued only after commit has been confirmed.
@@ -127,7 +127,7 @@ Domain effects still require host authorization inside their own authoritative t
 
 ## 4. Bounded presentation storage with ownership fencing
 
-Add an ephemeral presentation store integrated with the coordinator and existing [`ViewFence`](../modules/core/src/main/scala/spoonbill/security/ViewOwnership.scala). Device IDs and view lookup IDs alone confer no authority.
+Add an ephemeral presentation store integrated with the coordinator and existing [`ViewFence`](../modules/core/src/main/scala/spoonbill/core/security/ViewOwnership.scala). Device IDs and view lookup IDs alone confer no authority.
 
 The store must distinguish:
 

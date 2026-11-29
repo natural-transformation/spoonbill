@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- Breaking: no two modules that an application can install together share a
+  package. Each module that shared one now has packages of its own:
+  - `spoonbill-core` moves from `spoonbill.auth`, `spoonbill.security` and
+    `spoonbill.sensitive` to `spoonbill.core.auth`, `spoonbill.core.security`
+    and `spoonbill.core.sensitive`. The runtime keeps the old package names
+    for its own types. Code that imports `spoonbill.auth.*` and uses a core
+    type such as `BrowserConfiguration`, `HostPrincipal` or `CeremonyId` also
+    imports `spoonbill.core.auth.*`.
+  - The sockets of `spoonbill-http` move from `spoonbill.effect.io` to
+    `spoonbill.http.io`. `FileIO` and `JavaIO` stay in `spoonbill.effect.io`.
+  - `spoonbill-standalone` moves from `spoonbill.server` to
+    `spoonbill.standalone`. `buildServer` is a member of that package, so after
+    `import spoonbill.standalone` the call `standalone.buildServer(...)` stays
+    as it is. `SpoonbillApp` is `spoonbill.standalone.SpoonbillApp`.
+  - The objects `spoonbill.fs2` and `spoonbill.scodec` become packages of the
+    same name. `import spoonbill.fs2.*` and `import spoonbill.scodec.*` stay
+    as they are.
+
+  CI refuses a package that two such modules share. The modules for Cats
+  Effect 2 and 3, ZIO 1 and 2, their streams and fs2 are alternatives: an
+  application installs one of each pair, so the two may share packages.
 - Fix: every run of the effect that `toSpoonbill` returns for an fs2 stream
   converts the stream anew. A second run used to give the stream of the first
   run again, which had ended. Two runs at the same time fed one queue, so one

@@ -16,7 +16,7 @@ import scala.util.{Try, Using}
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Stream}
 import spoonbill.effect.Reporter.PrintReporter.Implicit
-import spoonbill.effect.io.{RawDataSocket, SocketCloseDispatcher}
+import spoonbill.http.io.{RawDataSocket, SocketCloseDispatcher}
 import spoonbill.web.{PathAndQuery, Request, Response}
 
 final class HttpClientSetupDeadlineSpec extends AnyFlatSpec with Matchers {

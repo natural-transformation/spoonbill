@@ -290,7 +290,7 @@ class DevModeSavedRenderContextSpec extends AnyFlatSpec with Matchers with Event
         new Frontend[Future](
           incoming.stream,
           None,
-          connectionId = Some(spoonbill.security.Identifiers.ConnectionId.fromUuid(page)),
+          connectionId = Some(spoonbill.core.security.Identifiers.ConnectionId.fromUuid(page)),
           resumes = true
         )
       }

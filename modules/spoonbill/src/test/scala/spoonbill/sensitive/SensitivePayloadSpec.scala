@@ -3,6 +3,7 @@ package example.sensitive
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.compiletime.testing.typeCheckErrors
+import spoonbill.core.sensitive.SensitiveError
 import spoonbill.sensitive.*
 
 /** Outside spoonbill's package to exercise the actual consumer boundary. */
@@ -89,7 +90,7 @@ class SensitivePayloadSpec extends AnyFlatSpec with Matchers {
       case class Unsafe(value: Option[Vector[spoonbill.sensitive.QrMatrix]]) derives StateSchema
     """) should not be empty
     typeCheckErrors("""
-      spoonbill.sensitive.PresentationId.fromUuid(java.util.UUID.randomUUID())
+      spoonbill.core.sensitive.PresentationId.fromUuid(java.util.UUID.randomUUID())
     """) should not be empty
     typeCheckErrors("""
       def reveal(value: spoonbill.sensitive.SensitiveDisclosure) = value.discard()
@@ -102,6 +103,7 @@ class SensitivePayloadSpec extends AnyFlatSpec with Matchers {
     """) should not be empty
     val bypassErrors = typeCheckErrors("""
       import spoonbill.sensitive.*
+      import spoonbill.core.sensitive.*
       import scala.concurrent.duration.*
       def bypass(region: RegionId, purpose: Purpose, payload: SensitivePayload) =
         spoonbill.action.UiOutcome.presentSensitive[Int](region, purpose, payload, 1.minute)(_ => spoonbill.action.StateUpdate.noUpdate[Int])
@@ -111,6 +113,7 @@ class SensitivePayloadSpec extends AnyFlatSpec with Matchers {
     ) shouldBe true
     typeCheckErrors("""
       import spoonbill.sensitive.*
+      import spoonbill.core.sensitive.*
       import scala.concurrent.duration.*
       def present(context: spoonbill.action.PublicActionContext, region: RegionId, purpose: Purpose, payload: SensitivePayload) =
         context.presentSensitive[Int](region, purpose, payload, 1.minute)(_ => spoonbill.action.StateUpdate.noUpdate[Int])

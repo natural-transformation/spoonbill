@@ -4,7 +4,7 @@ import java.util.concurrent.atomic.AtomicLong
 import spoonbill.auth.BrowserView
 import spoonbill.effect.Effect
 import spoonbill.recovery.*
-import spoonbill.security.Versions.{ViewOwnershipEpoch, ViewRevision}
+import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
 import spoonbill.snapshot.{SnapshotFormat, ViewSnapshotError, ViewSnapshotStore}
 
 /**

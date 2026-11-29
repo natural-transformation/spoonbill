@@ -4,6 +4,7 @@ import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
 import java.time.Instant
 import scala.concurrent.{ExecutionContext, Future}
 import spoonbill.auth.*
+import spoonbill.core.auth.BrowserOwnership
 import spoonbill.security.jdbc.*
 
 /**

@@ -35,6 +35,13 @@ jobs:
           'set Global / concurrentRestrictions += Tags.limit(Tags.Test, 1)' \
           compile 'Test / compile' test
 
+    - name: Verify that co-installable modules share no package
+      run: |
+        env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --command \
+          sbt --batch --supershell=false -Dsbt.server.autostart=false publishedJarEntries
+        nix develop --no-write-lock-file --command node scripts/check-split-packages.mjs \
+          target/published-jar-entries.json
+
     - name: Verify bounded ZIO HTTP runtime packaging
       run: |
         env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --command \
@@ -42,9 +49,9 @@ jobs:
           'zioHttpRuntime/packageBin' 'zioHttpRuntime/packageSrc' 'zioHttpRuntime/makePom' \
           'export zioHttp/Runtime/fullClasspath'
         nix develop --no-write-lock-file --command node misc/check-zio-http-runtime.mjs \
-          --jar interop/zio-http-runtime/target/scala-3.3.8/spoonbill-zio-http-runtime_3-11.1.0-SNAPSHOT.jar \
-          --pom interop/zio-http-runtime/target/scala-3.3.8/spoonbill-zio-http-runtime_3-11.1.0-SNAPSHOT.pom \
-          --sources interop/zio-http-runtime/target/scala-3.3.8/spoonbill-zio-http-runtime_3-11.1.0-SNAPSHOT-sources.jar \
+          --jar interop/zio-http-runtime/target/scala-3.3.8/spoonbill-zio-http-runtime_3-12.0.0-SNAPSHOT.jar \
+          --pom interop/zio-http-runtime/target/scala-3.3.8/spoonbill-zio-http-runtime_3-12.0.0-SNAPSHOT.pom \
+          --sources interop/zio-http-runtime/target/scala-3.3.8/spoonbill-zio-http-runtime_3-12.0.0-SNAPSHOT-sources.jar \
           --classpath-file interop/zio-http/target/streams/runtime/fullClasspath/_global/streams/export
 
     - name: Test browser clients and reference correctness
@@ -59,6 +66,8 @@ jobs:
           misc/replacement-bootstrap-tests.mjs \
           misc/browser-auth-completion-loss-tests.mjs \
           misc/core-purity-tests.mjs \
+          misc/split-packages-tests.mjs \
+          misc/package-layout-tests.mjs \
           misc/performance-regression-tests.mjs
 
     - name: Verify the pure core boundary
@@ -75,7 +84,7 @@ jobs:
           'http/publishLocal' 'web/publishLocal' 'webDsl/publishLocal' \
           'spoonbill/publishLocal' 'pekko/publishLocal' 'pekko/makePom'
         nix develop --no-write-lock-file --command node misc/pekko-native-consumer/check-pom.mjs \
-          interop/pekko/target/scala-3.3.8/spoonbill-pekko_3-11.1.0-SNAPSHOT.pom
+          interop/pekko/target/scala-3.3.8/spoonbill-pekko_3-12.0.0-SNAPSHOT.pom
         env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --command \
           bash -c 'cd misc/pekko-native-consumer && sbt --batch --supershell=false -Dsbt.server.autostart=false verifyNativeGraph compile run'
 

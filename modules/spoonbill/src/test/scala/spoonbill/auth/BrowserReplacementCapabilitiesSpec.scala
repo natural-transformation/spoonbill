@@ -4,9 +4,10 @@ import java.time.Instant
 import java.util.UUID
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+import spoonbill.core.auth.{CeremonyId, HostPrincipal}
 import spoonbill.Qsid
 import spoonbill.action.InvocationBinding
-import spoonbill.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
 
 class BrowserReplacementCapabilitiesSpec extends AnyFlatSpec with Matchers {
   private val expires               = Instant.parse("2026-10-16T12:00:00Z")

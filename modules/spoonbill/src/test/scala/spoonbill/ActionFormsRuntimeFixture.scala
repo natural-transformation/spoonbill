@@ -11,10 +11,11 @@ import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import spoonbill.action.*
+import spoonbill.core.sensitive.{DisclosureOutcome, Purpose, RegionId}
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Stream}
 import spoonbill.internal.{Frontend, SensitiveDisclosureScope}
-import spoonbill.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
 import spoonbill.sensitive.*
 import spoonbill.util.JsCode
 import spoonbill.web.FormData
@@ -133,6 +134,6 @@ private[spoonbill] final class ActionFormsRuntimeFixture[S](
     handoff: spoonbill.auth.CommittedReplacement,
     binding: InvocationBinding
   ): Future[Unit] = unexpected("completeReplacement")
-  override private[spoonbill] def recoverReplacement(id: spoonbill.auth.CeremonyId): Future[Unit] = unexpected(
+  override private[spoonbill] def recoverReplacement(id: spoonbill.core.auth.CeremonyId): Future[Unit] = unexpected(
     "recoverReplacement"
   )

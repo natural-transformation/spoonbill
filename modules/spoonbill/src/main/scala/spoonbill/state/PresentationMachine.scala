@@ -4,8 +4,8 @@ import BoundedPresentationStore.{Error, Limits}
 import avocet.Id
 import java.time.Instant
 import spoonbill.Qsid
-import spoonbill.security.Versions.*
-import spoonbill.security.ViewFence
+import spoonbill.core.security.Versions.*
+import spoonbill.core.security.ViewFence
 
 /**
  * Ownership rules over immutable metadata. Lifecycle changes carry ordinary

@@ -7,9 +7,9 @@ import java.util.UUID
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import spoonbill.Qsid
-import spoonbill.security.Identifiers.*
-import spoonbill.security.Versions.*
-import spoonbill.security.ViewFence
+import spoonbill.core.security.Identifiers.*
+import spoonbill.core.security.Versions.*
+import spoonbill.core.security.ViewFence
 
 class PresentationMachineSpec extends AnyFlatSpec with Matchers {
   import PresentationMachine.*

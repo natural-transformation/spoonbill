@@ -8,8 +8,9 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.util.Using
+import spoonbill.core.auth.{BrowserChallenge, BrowserPersistenceLimits}
 import spoonbill.Qsid
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.security.transaction.TransactionFailure
 
 /**

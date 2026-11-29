@@ -2,6 +2,7 @@ package spoonbill.security.transaction
 
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
+import spoonbill.core.security.InvocationDecisionMachine
 import spoonbill.effect.Effect
 import spoonbill.security.*
 import spoonbill.security.store.{GrantDefinition, InvocationStatus}

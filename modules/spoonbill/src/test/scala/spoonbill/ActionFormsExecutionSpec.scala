@@ -7,6 +7,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.action.*
+import spoonbill.core.sensitive.{DisclosureOutcome, Purpose, RegionId}
 import spoonbill.effect.Effect
 import spoonbill.sensitive.*
 

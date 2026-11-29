@@ -8,7 +8,7 @@ import scala.concurrent.duration.*
 import spoonbill.Qsid
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Stream}
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.{
   SessionAccessControl,
   SessionAccessDenied,

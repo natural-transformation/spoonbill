@@ -4,7 +4,7 @@ import java.util.concurrent.atomic.AtomicLong
 import scala.util.control.NonFatal
 import spoonbill.effect.Effect
 import spoonbill.effect.syntax.*
-import spoonbill.security.Versions.{ViewOwnershipEpoch, ViewRevision}
+import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
 import spoonbill.snapshot.*
 
 /** A snapshot of one binding's protocol counters; see PayloadSnapshotBinding.statistics. */

@@ -9,6 +9,7 @@ Aleksey Fomkin <a@fomkin.org>
 // The {code} links follow the release tag. From the 12.0 tag on, sources live in spoonbill/
 // directories, and KorolevApp.scala and KorolevServiceConfig.scala are SpoonbillApp.scala and
 // SpoonbillServiceConfig.scala: update these paths and the sentence about korolev directory names below.
+// 12.0 also moves packages (see CHANGELOG.md): SpoonbillApp and buildServer are in spoonbill.standalone.
 
 == What Spoonbill does
 

@@ -2,7 +2,7 @@ package spoonbill.auth
 
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
-import spoonbill.security.Versions.ViewRevision
+import spoonbill.core.security.Versions.ViewRevision
 
 /**
  * A provider's optional capability for the coordinator's queued top-level write

@@ -7,9 +7,18 @@ import java.util.UUID
 import javax.sql.DataSource
 import scala.util.Using
 import scala.util.control.NonFatal
+import spoonbill.core.security.{
+  GrantInvalidation,
+  OperationAuthorization,
+  OperationAuthorizationError,
+  OperationAuthorizationState,
+  OperationBinding,
+  ReservationDecision,
+  ReservationPolicy
+}
 import spoonbill.security.*
-import spoonbill.security.Identifiers.*
-import spoonbill.security.Versions.*
+import spoonbill.core.security.Identifiers.*
+import spoonbill.core.security.Versions.*
 import spoonbill.security.store.{GrantDefinition, InvocationStatus}
 
 /** Blocking PostgreSQL operation ledger. Schedule on a host blocking executor.
