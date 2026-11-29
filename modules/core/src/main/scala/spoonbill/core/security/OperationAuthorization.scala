@@ -103,8 +103,8 @@ final case class OperationAuthorization private[security] (
     invocationId: InvocationId,
     now: Instant
   ): Either[Error, ReservationResult] =
-    if (binding != presented) Left(Error.BindingMismatch)
-    else if (invocationId.toUuid == null) Left(Error.MissingInvocation)
+    if (missing(invocationId)) Left(Error.MissingInvocation)
+    else if (binding != presented) Left(Error.BindingMismatch)
     else
       state match {
         case Available =>
@@ -122,46 +122,60 @@ final case class OperationAuthorization private[security] (
    * late completion is necessary because invalidation cannot undo an in-flight
    * business transaction.
    */
-  def commit(invocationId: InvocationId): Either[Error, OperationAuthorization] = state match {
-    case Reserved(owner, _)  => owned(owner, invocationId).map(_ => copy(state = Committed(owner)))
-    case Unknown(owner, _)   => owned(owner, invocationId).map(_ => copy(state = Committed(owner)))
-    case Committed(owner)    => owned(owner, invocationId).map(_ => this)
-    case Available           => Left(Error.NotReserved)
-    case Invalidated(reason) => Left(invalidationError(reason))
-  }
+  def commit(invocationId: InvocationId): Either[Error, OperationAuthorization] =
+    if (missing(invocationId)) Left(Error.MissingInvocation)
+    else
+      state match {
+        case Reserved(owner, _)  => owned(owner, invocationId).map(_ => copy(state = Committed(owner)))
+        case Unknown(owner, _)   => owned(owner, invocationId).map(_ => copy(state = Committed(owner)))
+        case Committed(owner)    => owned(owner, invocationId).map(_ => this)
+        case Available           => Left(Error.NotReserved)
+        case Invalidated(reason) => Left(invalidationError(reason))
+      }
 
-  def markUnknown(invocationId: InvocationId): Either[Error, OperationAuthorization] = state match {
-    case Reserved(owner, invalidated) => owned(owner, invocationId).map(_ => copy(state = Unknown(owner, invalidated)))
-    case Unknown(owner, _)            => owned(owner, invocationId).map(_ => this)
-    case Committed(_)                 => Left(Error.AlreadyCommitted)
-    case Available                    => Left(Error.NotReserved)
-    case Invalidated(reason)          => Left(invalidationError(reason))
-  }
+  def markUnknown(invocationId: InvocationId): Either[Error, OperationAuthorization] =
+    if (missing(invocationId)) Left(Error.MissingInvocation)
+    else
+      state match {
+        case Reserved(owner, invalidated) =>
+          owned(owner, invocationId).map(_ => copy(state = Unknown(owner, invalidated)))
+        case Unknown(owner, _)   => owned(owner, invocationId).map(_ => this)
+        case Committed(_)        => Left(Error.AlreadyCommitted)
+        case Available           => Left(Error.NotReserved)
+        case Invalidated(reason) => Left(invalidationError(reason))
+      }
 
   /**
    * Caller must prove that no mutation occurred and no outstanding effect can
    * still commit.
    */
-  def release(invocationId: InvocationId, now: Instant): Either[Error, OperationAuthorization] = state match {
-    case Reserved(owner, invalidated) => owned(owner, invocationId).map(_ => afterDefiniteFailure(invalidated, now))
-    case Unknown(_, _)                => Left(Error.ReconciliationRequired)
-    case Committed(_)                 => Left(Error.AlreadyCommitted)
-    case Available                    => Left(Error.NotReserved)
-    case Invalidated(reason)          => Left(invalidationError(reason))
-  }
+  def release(invocationId: InvocationId, now: Instant): Either[Error, OperationAuthorization] =
+    if (missing(invocationId)) Left(Error.MissingInvocation)
+    else
+      state match {
+        case Reserved(owner, invalidated) =>
+          owned(owner, invocationId).map(_ => afterDefiniteFailure(invalidated, now))
+        case Unknown(_, _)       => Left(Error.ReconciliationRequired)
+        case Committed(_)        => Left(Error.AlreadyCommitted)
+        case Available           => Left(Error.NotReserved)
+        case Invalidated(reason) => Left(invalidationError(reason))
+      }
 
   /**
    * Explicit reconciliation evidence is required; elapsed time or cancellation
    * is insufficient.
    */
   def reconcileNotCommitted(invocationId: InvocationId, now: Instant): Either[Error, OperationAuthorization] =
-    state match {
-      case Unknown(owner, invalidated) => owned(owner, invocationId).map(_ => afterDefiniteFailure(invalidated, now))
-      case Reserved(_, _)              => Left(Error.ReconciliationRequired)
-      case Committed(_)                => Left(Error.AlreadyCommitted)
-      case Available                   => Left(Error.NotReserved)
-      case Invalidated(reason)         => Left(invalidationError(reason))
-    }
+    if (missing(invocationId)) Left(Error.MissingInvocation)
+    else
+      state match {
+        case Unknown(owner, invalidated) =>
+          owned(owner, invocationId).map(_ => afterDefiniteFailure(invalidated, now))
+        case Reserved(_, _)      => Left(Error.ReconciliationRequired)
+        case Committed(_)        => Left(Error.AlreadyCommitted)
+        case Available           => Left(Error.NotReserved)
+        case Invalidated(reason) => Left(invalidationError(reason))
+      }
 
   /**
    * Retain in-flight identity so a later authoritative commit outcome can be
@@ -189,9 +203,11 @@ final case class OperationAuthorization private[security] (
     owned(owner, invocationId).map(_ => ReservationResult(this, decision))
 
   private def owned(owner: InvocationId, invocationId: InvocationId): Either[Error, Unit] =
-    if (invocationId.toUuid == null) Left(Error.MissingInvocation)
-    else if (owner == invocationId) Right(())
-    else Left(Error.CompetingInvocation)
+    if (owner == invocationId) Right(()) else Left(Error.CompetingInvocation)
+
+  // Every transition that takes an invocation id refuses a missing one before
+  // any other check, so a caller gets the same answer whatever the state.
+  private def missing(invocationId: InvocationId): Boolean = invocationId.toUuid == null
 
   private def invalidationError(reason: GrantInvalidation): Error = reason match {
     case GrantInvalidation.Expired => Error.Expired

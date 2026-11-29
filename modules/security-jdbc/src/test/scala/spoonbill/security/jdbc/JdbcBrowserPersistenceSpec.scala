@@ -1089,6 +1089,9 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       ("Challenged", "subject", 0L, 0L, null),
       ("Challenged", null, 0L, 0L, "proof"),
       ("Begun", null, 5L, 0L, null),
+      // Only the two whole forms mean no challenge, not a mix of them.
+      ("Begun", null, null, 0L, null),
+      ("Begun", null, 0L, null, null),
       // A complete challenge that the model refuses.
       ("Challenged", "subject", -1L, 0L, "proof")
     )
@@ -1116,7 +1119,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       Right(None),
       Right(None),
       Right(Some(BrowserChallenge("subject", 0L, 0L, "proof")))
-    ) ++ Vector.fill(6)(storageFailure)
+    ) ++ Vector.fill(8)(storageFailure)
   }
 
   it should "retain close ownership when an operation rolls back staged reclamation" in Using.resource(new Fixture) { db =>

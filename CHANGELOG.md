@@ -80,8 +80,9 @@
     `burnedConditional(definition)` records a conditional attempt reconciled
     before it was prepared, `reconstitute(...)` reads a grant back and refuses
     a missing value, and `matchesDefinition(definition)` tells whether a grant
-    was issued from a definition. Every grant transition refuses a missing
-    invocation id with the new `OperationAuthorizationError.MissingInvocation`,
+    was issued from a definition. Every grant transition that takes an
+    invocation id refuses a missing one with the new
+    `OperationAuthorizationError.MissingInvocation`, before any other check,
     and `BrowserCeremonyRecord.bind` denies a missing challenge.
 
   The PostgreSQL provider reports a stored record that the factories refuse

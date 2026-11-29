@@ -151,16 +151,23 @@ class SecurityDecisionsSpec extends AnyFlatSpec with Matchers {
     grant.revoke.reserve(operationBinding, invocationA, now) shouldBe Left(OperationAuthorizationError.Revoked)
   }
 
-  it should "refuse a missing invocation id in every transition, never throw" in {
-    val missing = InvocationId.fromUuid(null)
-    grant.reserve(operationBinding, missing, now) shouldBe Left(OperationAuthorizationError.MissingInvocation)
+  it should "refuse a missing invocation id before any other check, in every state, never throw" in {
+    val missing  = InvocationId.fromUuid(null)
+    val refused  = Left(OperationAuthorizationError.MissingInvocation)
     val reserved = accepted(grant.reserve(operationBinding, invocationA, now)).authorization
-    reserved.reserve(operationBinding, missing, now) shouldBe Left(OperationAuthorizationError.MissingInvocation)
-    reserved.commit(missing) shouldBe Left(OperationAuthorizationError.MissingInvocation)
-    reserved.markUnknown(missing) shouldBe Left(OperationAuthorizationError.MissingInvocation)
-    reserved.release(missing, now) shouldBe Left(OperationAuthorizationError.MissingInvocation)
-    accepted(reserved.markUnknown(invocationA)).reconcileNotCommitted(missing, now) shouldBe
-      Left(OperationAuthorizationError.MissingInvocation)
+    val unknown  = accepted(reserved.markUnknown(invocationA))
+    val states   = Vector(grant, reserved, unknown, accepted(reserved.commit(invocationA)), grant.revoke)
+    states.foreach { authorization =>
+      withClue(authorization.state) {
+        authorization.reserve(operationBinding, missing, now) shouldBe refused
+        authorization.commit(missing) shouldBe refused
+        authorization.markUnknown(missing) shouldBe refused
+        authorization.release(missing, now) shouldBe refused
+        authorization.reconcileNotCommitted(missing, now) shouldBe refused
+      }
+    }
+    // Also before the binding and the clock.
+    grant.reserve(operationBinding.copy(sessionId = sessionB), missing, deadline) shouldBe refused
   }
 
   private val definition =

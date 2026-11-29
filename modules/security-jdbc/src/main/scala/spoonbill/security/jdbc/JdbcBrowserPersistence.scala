@@ -1168,7 +1168,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     val policy     = Option(rows.getLong(9)).filterNot(_ => rows.wasNull())
     val reference  = Option(rows.getString(10))
     (subject, credential, policy, reference) match {
-      case (None, None | Some(0L), None | Some(0L), None) => None
+      case (None, None, None, None) | (None, Some(0L), Some(0L), None) => None
       case (Some(name), Some(credentialVersion), Some(policyVersion), Some(proof)) =>
         Some(
           Try(BrowserChallenge(name, credentialVersion, policyVersion, proof))
