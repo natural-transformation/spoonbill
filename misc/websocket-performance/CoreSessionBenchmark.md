@@ -41,6 +41,11 @@ env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --comm
 
 Copy this fixture directory unchanged into the baseline export. For baseline use
 that checkout and the `baseline/CoreResponseAccess.scala` factory.
+The fixture uses the package names of 12.0. When
+`misc/performance-support/package-layout.sh` prints `before-12` for a checkout,
+copy `misc/performance-support/before-12/` into it too and add
+`file("misc/performance-support/before-12/CoreAliases.scala")` to the sources of
+that checkout.
 Save the exported classpath, source/artifact identities, fixture hashes, flake
 lock hash, JVM settings and Java version with the raw results. Run using matching
 JVM settings through Nix:

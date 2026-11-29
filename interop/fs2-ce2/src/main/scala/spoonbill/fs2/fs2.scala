@@ -52,4 +52,3 @@ implicit class SpoonbillStreamOps[F[_]: SpoonbillEffect, O](stream: SpoonbillStr
         .map(mv => mv.map(v => (v, ())))
     }
 }
-

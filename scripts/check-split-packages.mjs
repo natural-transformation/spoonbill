@@ -1,10 +1,10 @@
-import {existsSync, readFileSync, readdirSync} from 'node:fs';
-import {join, resolve} from 'node:path';
+import {readFileSync} from 'node:fs';
+import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
 // A package is split when two published modules that an application can
-// install together both compile classes into it. The Java module system
-// refuses such a classpath, and package-private members then cross artifact
+// install together both ship classes in it. The Java module system refuses
+// such a classpath, and package-private members then cross artifact
 // boundaries. Each pair below is a choice: an application installs one module
 // of the pair, never both, so the two may share their packages.
 export const alternatives = [
@@ -16,27 +16,28 @@ export const alternatives = [
 
 const defaultPackage = '(default package)';
 
-/** Reads the `name<TAB>directory` lines that sbt's `publishedClassDirectories` writes. */
+/** Reads the `[{module, entries}]` list that sbt's `publishedJarEntries` writes. */
 export function parseManifest(text) {
-  return text.split('\n').filter(line => line.trim() !== '').map(line => {
-    const fields = line.split('\t');
-    if (fields.length !== 2 || fields.some(field => field.trim() === ''))
-      throw new Error(`Malformed manifest line: ${JSON.stringify(line)}`);
-    return {name: fields[0], directory: fields[1]};
-  });
+  const modules = JSON.parse(text);
+  const valid = Array.isArray(modules) && modules.every(value =>
+    value !== null && typeof value === 'object' && typeof value.module === 'string' && value.module !== '' &&
+    Array.isArray(value.entries) && value.entries.every(entry => typeof entry === 'string'));
+  if (!valid) throw new Error('Malformed manifest: expected [{"module": string, "entries": [string]}]');
+  return modules.map(({module, entries}) => ({module, entries}));
 }
 
-/** The dotted names of the directories that directly hold a class file. */
-export function packagesOf(classDirectory) {
-  const visit = (directory, segments) => {
-    const entries = readdirSync(directory, {withFileTypes: true});
-    const holdsClasses = entries.some(entry => entry.isFile() && entry.name.endsWith('.class'));
-    const own = holdsClasses ? [segments.length ? segments.join('.') : defaultPackage] : [];
-    // META-INF holds metadata and versioned copies, not packages of their own.
-    const children = entries.filter(entry => entry.isDirectory() && !(segments.length === 0 && entry.name === 'META-INF'));
-    return [...own, ...children.flatMap(entry => visit(join(directory, entry.name), [...segments, entry.name]))];
-  };
-  return new Set(visit(classDirectory, []));
+/**
+ * The packages of the classes among a JAR's entries. META-INF holds metadata
+ * and versioned copies, and module-info.class describes a module; neither
+ * belongs to a package of its own.
+ */
+export function packagesOf(entries) {
+  const classes = entries.filter(entry =>
+    entry.endsWith('.class') && !entry.startsWith('META-INF/') && entry !== 'module-info.class');
+  return new Set(classes.map(entry => {
+    const directory = entry.split('/').slice(0, -1);
+    return directory.length ? directory.join('.') : defaultPackage;
+  }));
 }
 
 const isAlternative = (first, second, pairs) =>
@@ -53,28 +54,29 @@ export function splitPackages(modules, pairs = alternatives) {
   });
 }
 
-/** Checks the modules that a manifest lists; `scan` reads one class directory. */
-export function checkSplitPackages(manifestText, {pairs = alternatives, scan = packagesOf} = {}) {
+/** Checks the published modules that a manifest lists. */
+export function checkSplitPackages(manifestText, pairs = alternatives) {
   const entries = parseManifest(manifestText);
-  const names = entries.map(entry => entry.name);
+  const names = entries.map(entry => entry.module);
   const listed = new Set(names);
-  const modules = entries.map(entry => ({...entry, packages: existsSync(entry.directory) ? scan(entry.directory) : undefined}));
+  // A module listed twice is reported once as a duplicate, not as a split with itself.
+  const modules = entries.filter((entry, index) => names.indexOf(entry.module) === index)
+    .map(entry => ({name: entry.module, packages: packagesOf(entry.entries)}));
   const failures = [
     ...(entries.length ? [] : [{rule: 'no published modules listed'}]),
     ...names.filter((name, index) => names.indexOf(name) !== index).map(module => ({module, rule: 'module listed twice'})),
     // A stale exception must not stay behind after a module is renamed or removed.
     ...pairs.flat().filter(name => !listed.has(name)).map(module => ({module, rule: 'alternative is not a published module'})),
-    ...modules.filter(module => !module.packages).map(module => ({module: module.name, rule: 'class directory missing; compile first'})),
-    ...modules.filter(module => module.packages?.size === 0).map(module => ({module: module.name, rule: 'no compiled classes; compile first'})),
-    ...splitPackages(modules.filter(module => module.packages), pairs).map(split => ({...split, rule: 'split package'})),
+    ...modules.filter(module => module.packages.size === 0).map(module => ({module: module.name, rule: 'no classes in the JAR'})),
+    ...splitPackages(modules, pairs).map(split => ({...split, rule: 'split package'})),
   ];
-  return {modules: entries.length, failures};
+  return {modules: entries.length, packages: modules.reduce((sum, module) => sum + module.packages.size, 0), failures};
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const manifest = process.argv[2];
   if (!manifest) {
-    console.error('Usage: node scripts/check-split-packages.mjs target/published-class-directories.tsv');
+    console.error('Usage: node scripts/check-split-packages.mjs target/published-jar-entries.json');
     process.exit(2);
   }
   const result = checkSplitPackages(readFileSync(manifest, 'utf8'));

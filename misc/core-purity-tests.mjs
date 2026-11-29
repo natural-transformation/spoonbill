@@ -24,6 +24,14 @@ test('ambient runtime APIs and qualified calls cannot enter core', () => {
   ]) assert.ok(violations(value).length > 0, value);
 });
 
+test('a machine may live in the standalone package but refuses the standalone runtime', () => {
+  assert.deepEqual(violations('package spoonbill.standalone\nobject SetupInputMachine { case class State(open: Boolean) }'), []);
+  for (const source of [
+    'import spoonbill.standalone.buildServer', 'import spoonbill.standalone', 'import spoonbill.standalone.*',
+    'val server = spoonbill.standalone.buildServer(service, address, null, false)',
+  ]) assert.ok(violations(source).some(failure => failure.rule === 'runtime dependency'), source);
+});
+
 test('machine discovery covers modules and adapters but excludes tests and build output', () => {
   const root = mkdtempSync(join(tmpdir(), 'spoonbill-machines-'));
   try {

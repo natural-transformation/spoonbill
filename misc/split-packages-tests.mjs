@@ -1,36 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
-import {tmpdir} from 'node:os';
-import {join} from 'node:path';
 import {alternatives, checkSplitPackages, packagesOf, parseManifest, splitPackages} from '../scripts/check-split-packages.mjs';
 
-/** Builds class directories from `{module: [file paths]}` and runs the check against them. */
-function withModules(layout, run) {
-  const root = mkdtempSync(join(tmpdir(), 'spoonbill-split-packages-'));
-  try {
-    const manifest = Object.entries(layout).map(([name, files]) => {
-      const directory = join(root, name);
-      mkdirSync(directory, {recursive: true});
-      for (const file of files) {
-        mkdirSync(join(directory, file, '..'), {recursive: true});
-        writeFileSync(join(directory, file), '');
-      }
-      return `${name}\t${directory}`;
-    }).join('\n');
-    run({root, manifest});
-  } finally { rmSync(root, {recursive: true, force: true}); }
-}
-
+/** A manifest as sbt's `publishedJarEntries` writes it, from `{module: [entries]}`. */
+const manifest = layout => JSON.stringify(Object.entries(layout).map(([module, entries]) => ({module, entries})));
 const module = (name, ...packages) => ({name, packages: new Set(packages)});
+const rules = result => result.failures.map(failure => [failure.module ?? failure.package, failure.rule]);
 
-test('a package is a directory that holds a class file, not one with resources or subpackages only', () => {
-  withModules({core: [
-    'spoonbill/core/auth/BrowserModels.class', 'spoonbill/core/auth/BrowserModels.tasty',
-    'spoonbill/migrations/V1.sql', 'META-INF/versions/9/spoonbill/Shadow.class', 'Main.class',
-  ]}, ({root}) => {
-    assert.deepEqual(packagesOf(join(root, 'core')), new Set(['spoonbill.core.auth', '(default package)']));
-  });
+test('a package is the directory of a class entry, not of resources, metadata or the module descriptor', () => {
+  assert.deepEqual(packagesOf([
+    'spoonbill/core/auth/BrowserModels.class', 'spoonbill/core/auth/BrowserModels.tasty', 'spoonbill/migrations/V1.sql',
+    'META-INF/versions/9/spoonbill/Shadow.class', 'META-INF/MANIFEST.MF', 'module-info.class', 'Main.class',
+  ]), new Set(['spoonbill.core.auth', '(default package)']));
 });
 
 test('two co-installable modules may not share a package', () => {
@@ -48,40 +29,34 @@ test('alternatives may share a package, but no third module may join them', () =
   ], pairs), [{package: 'spoonbill.cats', modules: ['spoonbill-ce2', 'spoonbill-ce3', 'spoonbill-monix']}]);
 });
 
-test('the check passes a layout without split packages and reports each split one', () => {
+test('a package that one JAR gets only from packaging still collides with a compiled one', () => {
+  // The runtime JAR repackages upstream classes that its class directory never held.
   const pairs = [['zio', 'zio2']];
-  withModules({
+  const base = {
     zio: ['spoonbill/zio/ZioEffect.class'], zio2: ['spoonbill/zio/ZioEffect.class'],
-    runtime: ['spoonbill/server/Service.class'], standalone: ['spoonbill/standalone/App.class'],
-  }, ({manifest}) => {
-    assert.deepEqual(checkSplitPackages(manifest, {pairs}), {modules: 4, failures: []});
-  });
-  withModules({
-    zio: ['spoonbill/zio/ZioEffect.class'], zio2: ['spoonbill/zio/ZioEffect.class'],
-    runtime: ['spoonbill/server/Service.class'], standalone: ['spoonbill/server/App.class'],
-  }, ({manifest}) => {
-    assert.deepEqual(checkSplitPackages(manifest, {pairs}).failures, [
-      {package: 'spoonbill.server', modules: ['runtime', 'standalone'], rule: 'split package'},
-    ]);
-  });
+    'zio-http-runtime': ['zio/http/netty/Patched.class', 'zio/http/codec/HttpCodec.class', 'zio/http/Body.class'],
+  };
+  assert.deepEqual(checkSplitPackages(manifest({...base, other: ['spoonbill/other/Other.class']}), pairs),
+    {modules: 4, packages: 6, failures: []});
+  assert.deepEqual(rules(checkSplitPackages(manifest({...base, other: ['zio/http/codec/Extra.class']}), pairs)), [
+    ['zio.http.codec', 'split package'],
+  ]);
 });
 
 test('the check refuses an incomplete manifest instead of passing it', () => {
   const pairs = [['zio', 'zio2']];
-  withModules({zio: ['spoonbill/zio/A.class'], zio2: ['spoonbill/zio/A.class'], empty: []}, ({root, manifest}) => {
-    const missing = `${manifest}\nabsent\t${join(root, 'absent')}`;
-    assert.deepEqual(checkSplitPackages(missing, {pairs}).failures.map(failure => [failure.module, failure.rule]), [
-      ['absent', 'class directory missing; compile first'],
-      ['empty', 'no compiled classes; compile first'],
-    ]);
-    assert.deepEqual(checkSplitPackages(`${manifest}\n${manifest.split('\n')[0]}`, {pairs}).failures
-      .map(failure => failure.rule).filter(rule => rule === 'module listed twice'), ['module listed twice']);
-  });
-  assert.deepEqual(checkSplitPackages('', {pairs}).failures.map(failure => failure.rule), [
-    'no published modules listed', 'alternative is not a published module', 'alternative is not a published module',
+  const valid = {zio: ['spoonbill/zio/A.class'], zio2: ['spoonbill/zio/A.class']};
+  assert.deepEqual(rules(checkSplitPackages(manifest({...valid, empty: ['META-INF/MANIFEST.MF']}), pairs)), [
+    ['empty', 'no classes in the JAR'],
   ]);
-  assert.throws(() => parseManifest('spoonbill-core'), /Malformed manifest line/);
-  assert.throws(() => parseManifest('spoonbill-core\t\t/classes'), /Malformed manifest line/);
+  const twice = JSON.stringify([...JSON.parse(manifest(valid)), {module: 'zio', entries: ['spoonbill/zio/A.class']}]);
+  assert.deepEqual(rules(checkSplitPackages(twice, pairs)), [['zio', 'module listed twice']]);
+  assert.deepEqual(rules(checkSplitPackages('[]', pairs)), [
+    [undefined, 'no published modules listed'],
+    ['zio', 'alternative is not a published module'], ['zio2', 'alternative is not a published module'],
+  ]);
+  for (const text of ['{}', '[{"module": "core"}]', '[{"module": "", "entries": []}]', '[{"module": "core", "entries": [1]}]'])
+    assert.throws(() => parseManifest(text), /Malformed manifest/, text);
 });
 
 test('every repository alternative is a pair of two distinct modules', () => {

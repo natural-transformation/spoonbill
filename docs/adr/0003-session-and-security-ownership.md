@@ -97,7 +97,7 @@ The core module defines sensitive presentation metadata and error types in
 `spoonbill.core.sensitive`. The runtime owns the plaintext payload in
 `spoonbill.sensitive`. Machines may import the core package; the purity guard
 refuses the runtime package. No two modules that can be installed together
-share a package, and CI checks the compiled modules for it. Consumers
+share a package, and CI checks the published JARs for it. Consumers
 assembling JARs directly need matching core and runtime versions. [Metadata definition](../../modules/core/src/main/scala/spoonbill/core/sensitive/SensitivePresentation.scala) ·
 [Classpath boundary test](../../modules/core/src/test/scala/spoonbill/core/security/CoreBoundarySpec.scala) ·
 [Split-package check](../../scripts/check-split-packages.mjs)

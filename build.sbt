@@ -194,12 +194,14 @@ val misc     = file("misc")
 
 lazy val generateBrowserProtocol = taskKey[File]("Regenerate browser protocol constants from Scala")
 
-// One line per published module of the root aggregate: its artifact name, a
-// tab, and the directory of its compiled main classes. The task compiles the
-// modules first. scripts/check-split-packages.mjs reads the file and refuses a
-// package that two modules an application can install together both contain.
-lazy val publishedClassDirectories =
-  taskKey[File]("List the compiled main class directory of every published module")
+// The entries of every published JAR of the root aggregate, as JSON: one
+// object per module with its artifact name and the paths in its main JAR. The
+// entries come from the JAR's mappings, so they include what packaging adds to
+// the compiled classes (the ZIO HTTP runtime adds upstream classes).
+// scripts/check-split-packages.mjs reads the file and refuses a package that
+// two modules an application can install together both contain.
+lazy val publishedJarEntries =
+  taskKey[File]("List the entries of the main JAR of every published module")
 
 lazy val core = project
   .in(modules / "core")
@@ -679,14 +681,17 @@ lazy val root = project
   .settings(dontPublishSettings: _*)
   .settings(name := "Spoonbill Project")
   .settings(
-    publishedClassDirectories := {
+    publishedJarEntries := {
       val modules = Def.task {
-        (Compile / compile).value
-        (normalizedName.value, publishArtifact.value, (Compile / classDirectory).value)
+        (normalizedName.value, publishArtifact.value, (Compile / packageBin / mappings).value.map(_._2))
       }.all(ScopeFilter(inAggregates(ThisProject, includeRoot = false))).value
-      val lines = modules.collect { case (name, true, directory) => s"$name\t${directory.getAbsolutePath}" }.sorted
-      val output = target.value / "published-class-directories.tsv"
-      IO.writeLines(output, lines)
+      // Artifact names and JAR paths hold no quote or backslash; escape them anyway.
+      def json(value: String): String = "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+      val objects = modules.collect { case (name, true, entries) =>
+        s"""{"module":${json(name)},"entries":[${entries.sorted.map(json).mkString(",")}]}"""
+      }.sorted
+      val output = target.value / "published-jar-entries.json"
+      IO.write(output, objects.mkString("[\n", ",\n", "\n]\n"))
       output
     }
   )

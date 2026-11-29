@@ -15,6 +15,10 @@ env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --comm
   bash misc/presentation-cost/prepare.sh <checkout> <new-frozen-directory> <classpath-file>
 ```
 
+The fixture uses the package names of 12.0. For a checkout from before 12.0 the
+script also compiles `misc/performance-support/before-12/CoreAliases.scala`,
+which gives those names to the old packages.
+
 The script copies every classpath directory and locally built jar into a new
 frozen directory. Subsequent builds cannot silently replace the measured classes.
 External dependency jars remain at their resolved cache/store locations. Record

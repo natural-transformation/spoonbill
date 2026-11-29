@@ -38,9 +38,9 @@ jobs:
     - name: Verify that co-installable modules share no package
       run: |
         env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --command \
-          sbt --batch --supershell=false -Dsbt.server.autostart=false publishedClassDirectories
+          sbt --batch --supershell=false -Dsbt.server.autostart=false publishedJarEntries
         nix develop --no-write-lock-file --command node scripts/check-split-packages.mjs \
-          target/published-class-directories.tsv
+          target/published-jar-entries.json
 
     - name: Verify bounded ZIO HTTP runtime packaging
       run: |

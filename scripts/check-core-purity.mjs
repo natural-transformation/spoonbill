@@ -9,7 +9,7 @@ import {fileURLToPath, pathToFileURL} from 'node:url';
 // runtime package spoonbill.sensitive holds plaintext payloads and stays
 // forbidden, as do the other runtime packages below.
 const forbidden = [
-  ['runtime dependency', /\bspoonbill\.(?:effect|server|state|sensitive|snapshot|http|pekko)\b/],
+  ['runtime dependency', /\bspoonbill\.(?:effect|server|standalone|state|sensitive|snapshot|http|pekko)\b/],
   ['runtime security implementation', /\bspoonbill\.security\.(?:jdbc|store|transaction)\b/],
   ['I/O or concurrency infrastructure', /\b(?:java\.(?:io|nio\.file|sql|util\.concurrent)|javax\.(?:sql|crypto)|scala\.concurrent|org\.apache\.pekko)\b/],
   ['mutable collection', /\b(?:scala\.collection\.(?:mutable|concurrent)|TrieMap|ArrayBuffer|ListBuffer)\b/],

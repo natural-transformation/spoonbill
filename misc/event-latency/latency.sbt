@@ -8,8 +8,9 @@ val plainSources   = file("shared/plain").getAbsoluteFile
 val guardedSources = file("guarded").getAbsoluteFile
 // Working-tree-only sources: the concurrent-checks opt-in does not exist in 8.0.1.
 val localOnlySources = file("local-only").getAbsoluteFile
-// 8.0.1-only aliases for the types that 12.0 moved to spoonbill.core.*.
-val v8CompatSources = file("compat/v8").getAbsoluteFile
+// Aliases for the core types that 12.0 moved, so the guarded sources compile
+// against 8.0.1 too. Shared with the other benchmark preparers.
+val before12Aliases = file("../performance-support/before-12/CoreAliases.scala").getAbsoluteFile
 val jdbcDrivers = Seq(
   "org.postgresql" % "postgresql" % "42.7.13",
   "com.zaxxer"     % "HikariCP"   % "5.1.0"
@@ -24,8 +25,9 @@ lazy val v1 = project
 
 lazy val v8 = project
   .in(file("target/v8"))
-  .settings(variant(plainSources, guardedSources, v8CompatSources): _*)
+  .settings(variant(plainSources, guardedSources): _*)
   .settings(
+    Compile / unmanagedSources += before12Aliases,
     libraryDependencies ++= Seq(
       "com.natural-transformation" %% "spoonbill-pekko"         % "8.0.1",
       "com.natural-transformation" %% "spoonbill-security-jdbc" % "8.0.1"

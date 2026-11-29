@@ -44,6 +44,11 @@ Copy this fixture directory unchanged into the baseline export before compiling.
 For the baseline export, run the same command from `/tmp/spoonbill-ws-baseline`,
 replace `candidate/WebSocketBenchmarkResponse.scala` with
 `baseline/WebSocketBenchmarkResponse.scala`, and use baseline log/classpath names.
+The fixture uses the package names of 12.0. When
+`misc/performance-support/package-layout.sh` prints `before-12` for a checkout,
+copy `misc/performance-support/before-12/` into it too and add
+`file("misc/performance-support/before-12/StandaloneAliases.scala")` to the
+sources of that checkout.
 Check that the classpath file contains exactly one line. Record the source commit, dirty diff hash,
 fixture hashes, Java version, flake lock hash and JVM options alongside raw data.
 

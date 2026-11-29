@@ -27,6 +27,15 @@ values include timer overhead and can be quantized to 42 ns.
 ## Reproduction
 
 Use isolated baseline/candidate checkouts and the same fixture bytes for both.
+The fixtures use the package names of 12.0. A checkout from before 12.0 keeps
+the old names, so `prepare-input.sh` and `prepare-frontend.sh` ask
+`misc/performance-support/package-layout.sh` for the checkout's layout. The
+input fixture opens the package-private handoff through the matching file in
+`input-access/`, and runs as `spoonbill.performance.SetupInputPullBenchmark` on
+both sides; the frontend fixture gets the aliases in
+`misc/performance-support/before-12/`. To reproduce a recorded result, use the
+tool versions whose hashes it records.
+
 Run each preparer through its checkout's flake. All preparers accept
 `CHECKOUT OUTPUT_CLASSPATH [FIXTURE_SOURCE]`; runners accept
 `BASELINE_CLASSPATH CANDIDATE_CLASSPATH NEW_OUTPUT_DIRECTORY`. Only `run-text.sh`

@@ -1,4 +1,4 @@
-package spoonbill.standalone
+package spoonbill.performance
 
 import java.lang.management.ManagementFactory
 import java.util.Arrays
@@ -6,7 +6,11 @@ import scala.concurrent.{Await, Future}
 import scala.concurrent.duration.*
 import spoonbill.effect.{Effect, Stream}
 
-/** Isolates the direct coupled-input path; contains no network or scheduler load. */
+/**
+ * Isolates the direct coupled-input path; contains no network or scheduler load.
+ * The handoff is package-private, so `SetupInputAccess` opens it: prepare-input.sh
+ * compiles the access file of the checkout's package layout next to this one.
+ */
 object SetupInputPullBenchmark {
   private given Effect[Future] = Effect.futureEffect
   @volatile private var published = Array.empty[Stream[Future, Int]]
@@ -23,11 +27,7 @@ object SetupInputPullBenchmark {
       def pull(): Future[Option[Int]] = ready
       def cancel(): Future[Unit] = Future.unit
     }
-    val inputs = Array.fill(sources) {
-      val input = new SetupInput(upstream)
-      require(!Await.result(input.couple(), 5.seconds))
-      input.stream
-    }
+    val inputs = Array.fill(sources)(SetupInputAccess.coupled(upstream)(Await.result(_, 5.seconds)))
     published = inputs // Make the handoffs escape, retaining their real volatile-read cost.
     inputs.foreach(input => require(input.pull().eq(ready), "Coupled input changed the returned future identity"))
     if (args.drop(3).contains("--check-only")) {
