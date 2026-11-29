@@ -3,6 +3,7 @@ package example.browserauth
 import java.util.UUID
 import spoonbill.action.{AuthenticatedActionContext, UiOutcome}
 import spoonbill.auth.*
+import spoonbill.core.auth.CeremonyId
 import spoonbill.security.transaction.TransactionFailure
 import spoonbill.snapshot.*
 import spoonbill.web.PathAndQuery

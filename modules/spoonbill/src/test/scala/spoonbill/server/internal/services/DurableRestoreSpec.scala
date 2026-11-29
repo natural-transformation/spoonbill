@@ -8,8 +8,8 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Future, Promise}
 import spoonbill.Qsid
 import spoonbill.effect.{Effect, Queue}
-import spoonbill.security.Identifiers.ConnectionId
-import spoonbill.security.Versions.{ViewOwnershipEpoch, ViewRevision}
+import spoonbill.core.security.Identifiers.ConnectionId
+import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
 import spoonbill.server.*
 import spoonbill.snapshot.*
 import spoonbill.state.*

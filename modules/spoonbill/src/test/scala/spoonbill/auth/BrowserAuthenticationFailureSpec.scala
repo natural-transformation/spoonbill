@@ -10,11 +10,19 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.duration.*
+import spoonbill.core.auth.{
+  BrowserChallenge,
+  BrowserConfiguration,
+  BrowserOwnership,
+  BrowserProviderScope,
+  CeremonyId,
+  HostPrincipal
+}
 import spoonbill.Qsid
 import spoonbill.action.{AccessDenied, InvocationBinding}
 import spoonbill.data.Bytes
 import spoonbill.effect.Stream
-import spoonbill.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
 import spoonbill.server.*
 import spoonbill.state.BoundedPresentationStore
 import spoonbill.state.javaSerialization.*

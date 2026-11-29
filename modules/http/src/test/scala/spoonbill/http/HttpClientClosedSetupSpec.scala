@@ -8,7 +8,7 @@ import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import spoonbill.data.Bytes
 import spoonbill.effect.Effect
-import spoonbill.effect.io.{RawDataSocket, SocketCloseDispatcher}
+import spoonbill.http.io.{RawDataSocket, SocketCloseDispatcher}
 
 class HttpClientClosedSetupSpec extends AnyFlatSpec with Matchers {
   private given Effect[Future]              = Effect.futureEffect

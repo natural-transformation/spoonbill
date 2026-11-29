@@ -9,7 +9,7 @@ import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.action.*
 import spoonbill.effect.{Effect, Queue, Reporter}
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 
 class SensitiveDepartureAdmissionSpec extends AsyncFlatSpec with Matchers {
   private implicit val effect: Effect[Future] = Effect.futureEffect

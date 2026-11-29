@@ -19,13 +19,24 @@ import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import scala.util.Using
 import scala.jdk.CollectionConverters.*
+import spoonbill.core.auth.{
+  BrowserChallenge,
+  BrowserConfiguration,
+  BrowserOwnership,
+  BrowserPersistenceLimits,
+  BrowserProviderCapabilities,
+  BrowserProviderScope,
+  BrowserRetentionPolicy,
+  CeremonyId,
+  HostPrincipal
+}
 import spoonbill.Qsid
 import spoonbill.action.*
 import spoonbill.auth.*
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Stream}
-import spoonbill.security.Identifiers.{ConnectionId, InvocationId}
-import spoonbill.security.Versions.{SecurityGeneration, SlotGeneration, ViewOwnershipEpoch, ViewRevision}
+import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.core.security.Versions.{SecurityGeneration, SlotGeneration, ViewOwnershipEpoch, ViewRevision}
 import spoonbill.security.transaction.*
 import spoonbill.server.*
 import spoonbill.snapshot.{ObservedSnapshotWrites, SchemaId, SchemaVersion, SnapshotBinaryCodec, SnapshotFormat, SnapshotIdentity, SnapshotKeys, SnapshotLoad, ViewSnapshotError, ViewSnapshotException, ViewSnapshotSession}

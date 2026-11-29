@@ -4,7 +4,7 @@ import java.time.Instant
 import java.util.UUID
 import spoonbill.Qsid
 import spoonbill.recovery.*
-import spoonbill.security.Versions.{ViewOwnershipEpoch, ViewRevision}
+import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
 
 /**
  * Publication and cleanup metadata only. Fences, schema callbacks and entropy

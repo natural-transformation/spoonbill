@@ -9,7 +9,7 @@ import spoonbill.Qsid
 import spoonbill.auth.*
 import spoonbill.data.Bytes
 import spoonbill.effect.Stream
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.spoonbillService
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.{PathAndQuery, Request}

@@ -57,7 +57,7 @@ NODE
 fi
 # The JVM binds port zero itself; the readiness file carries its actual address.
 java -Xms128m -Xmx512m -XX:ActiveProcessorCount=2 -cp "$classpath" \
-  spoonbill.server.SensitiveAcknowledgementBrowserFixture "$test_root/origin" > "$test_root/server.log" 2>&1 &
+  spoonbill.standalone.SensitiveAcknowledgementBrowserFixture "$test_root/origin" > "$test_root/server.log" 2>&1 &
 server_pid=$!
 node - "$test_root/origin" <<'NODE'
 const fs = require('node:fs');

@@ -148,10 +148,10 @@ Run inside the repository's Nix environment:
 
 ```sh
 nix develop --no-write-lock-file -c sbt \
-  'http/testOnly spoonbill.http.protocol.WebSocketLimitsSpec spoonbill.effect.io.SocketCloseDispatcherSpec' \
+  'http/testOnly spoonbill.http.protocol.WebSocketLimitsSpec spoonbill.http.io.SocketCloseDispatcherSpec' \
   'pekko/testOnly spoonbill.pekko.PekkoWebSocketLimitsSpec' \
   'akka/testOnly spoonbill.akka.AkkaWebSocketLimitsSpec' \
-  'standalone/testOnly spoonbill.server.StandaloneWebSocketLimitsSpec spoonbill.server.StandaloneMessageDeadlineSpec spoonbill.server.StandaloneDeadlineIsolationSpec spoonbill.server.StandaloneSetupDeadlineSpec' \
+  'standalone/testOnly spoonbill.standalone.StandaloneWebSocketLimitsSpec spoonbill.standalone.StandaloneMessageDeadlineSpec spoonbill.standalone.StandaloneDeadlineIsolationSpec spoonbill.standalone.StandaloneSetupDeadlineSpec' \
   'zioHttp/testOnly spoonbill.zio.http.ZioHttpIngressLimitsSpec zio.http.netty.BoundedTransportSpec zio.http.netty.WebSocketUpgradeSocketSpec spoonbill.zio.http.ZioHttpTransportSocketSpec'
 ```
 

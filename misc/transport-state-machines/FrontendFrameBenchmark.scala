@@ -5,7 +5,7 @@ import java.lang.management.ManagementFactory
 import java.util.Arrays
 import scala.concurrent.{ExecutionContext, Future}
 import spoonbill.effect.{Effect, Queue, Reporter}
-import spoonbill.security.Versions.ViewOwnershipEpoch
+import spoonbill.core.security.Versions.ViewOwnershipEpoch
 
 /** Matched public frontend admission-to-pull fixture, with a live measuring thread. */
 object FrontendFrameBenchmark {

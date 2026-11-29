@@ -7,9 +7,20 @@ import scala.annotation.tailrec
 import scala.collection.mutable
 import scala.concurrent.duration.*
 import scala.util.control.NonFatal
+import spoonbill.core.sensitive.{
+  Audience,
+  ClearReason,
+  DisclosureOutcome,
+  PresentationBinding,
+  PresentationId,
+  PresentationPhase,
+  Purpose,
+  RegionId,
+  SensitivePresentation
+}
 import spoonbill.effect.Effect
 import spoonbill.effect.syntax.*
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.sensitive.*
 import spoonbill.server.SessionAccessDenied
 

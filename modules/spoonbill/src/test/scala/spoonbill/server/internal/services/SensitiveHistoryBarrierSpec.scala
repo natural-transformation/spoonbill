@@ -10,9 +10,10 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.{Qsid, Router, SensitiveRegion}
+import spoonbill.core.sensitive.{Audience, DisclosureOutcome, Purpose, RegionId, SensitiveError}
 import spoonbill.effect.{Effect, Queue}
 import spoonbill.internal.{ApplicationInstance, Frontend}
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.sensitive.*
 import spoonbill.server.*
 import spoonbill.state.javaSerialization.*

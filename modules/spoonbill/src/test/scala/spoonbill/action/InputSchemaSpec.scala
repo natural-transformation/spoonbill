@@ -84,7 +84,7 @@ class InputSchemaSpec extends AnyFlatSpec with Matchers:
   "Trusted contexts" should "not be constructible or implementable by application handlers" in {
     val forgedContext = typeCheckErrors("""
       new spoonbill.action.AuthenticatedActionContext[String] {
-        val invocationId = spoonbill.security.Identifiers.InvocationId.fromUuid(new java.util.UUID(0L, 1L))
+        val invocationId = spoonbill.core.security.Identifiers.InvocationId.fromUuid(new java.util.UUID(0L, 1L))
         val principal = "forged"
       }
     """)

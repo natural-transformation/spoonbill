@@ -27,6 +27,7 @@ the application's principal. This helper uses only public APIs:
 
 ```scala
 import spoonbill.auth.*
+import spoonbill.core.auth.BrowserConfiguration
 import spoonbill.effect.Effect
 import spoonbill.server.SpoonbillServiceConfig
 
@@ -275,7 +276,8 @@ from the typed-outcome example above:
 
 ```scala
 import scala.concurrent.duration.*
-import spoonbill.sensitive.*
+import spoonbill.core.sensitive.{DisclosureOutcome, Purpose, RegionId}
+import spoonbill.sensitive.SensitivePayload
 
 def disclose(
   context: PublicActionContext,

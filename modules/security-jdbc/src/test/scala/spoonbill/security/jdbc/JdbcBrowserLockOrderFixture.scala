@@ -12,10 +12,11 @@ import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
+import spoonbill.core.auth.{BrowserOwnership, HostPrincipal}
 import spoonbill.Qsid
 import spoonbill.auth.*
 import spoonbill.effect.Effect
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.BrowserSessionToken
 
 private[jdbc] object JdbcBrowserLockOrderFixture {

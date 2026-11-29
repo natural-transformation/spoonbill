@@ -7,10 +7,11 @@ import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import scala.concurrent.{ExecutionContext, Promise as ScalaPromise}
+import spoonbill.core.security.OperationBinding
 import spoonbill.effect.Effect
 import spoonbill.security.*
-import spoonbill.security.Identifiers.*
-import spoonbill.security.Versions.*
+import spoonbill.core.security.Identifiers.*
+import spoonbill.core.security.Versions.*
 import spoonbill.security.store.InvocationStatus
 import spoonbill.security.transaction.*
 

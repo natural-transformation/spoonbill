@@ -8,10 +8,18 @@ import scala.util.Try
 import scala.util.control.NonFatal
 import spoonbill.action.{AuthenticatedActionContext, UiOutcome}
 import spoonbill.auth.*
+import spoonbill.core.auth.{
+  BrowserChallenge,
+  BrowserConfiguration,
+  BrowserPersistenceLimits,
+  BrowserProviderScope,
+  HostPrincipal
+}
 import spoonbill.effect.Effect
 import spoonbill.effect.syntax.*
 import spoonbill.security.transaction.{OperationError, OperationProtocolException, TransactionFailure}
-import spoonbill.sensitive.{Audience, Purpose, SensitiveAccess}
+import spoonbill.sensitive.SensitiveAccess
+import spoonbill.core.sensitive.{Audience, Purpose}
 
 /**
  * Complete synthetic host policy for the non-durable provider. Only immutable

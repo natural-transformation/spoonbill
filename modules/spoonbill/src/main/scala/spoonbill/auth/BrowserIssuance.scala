@@ -6,6 +6,7 @@ import java.security.SecureRandom
 import java.util.{Base64, UUID}
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+import spoonbill.core.auth.BrowserProviderScope
 import spoonbill.server.BrowserSessionToken
 
 /** Compact permanent issuance state; callers serialize and persist the counter. */

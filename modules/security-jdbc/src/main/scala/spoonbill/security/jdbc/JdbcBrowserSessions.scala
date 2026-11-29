@@ -7,8 +7,8 @@ import java.util.UUID
 import javax.sql.DataSource
 import scala.util.Using
 import scala.util.control.NonFatal
-import spoonbill.auth.HostPrincipalStamp
-import spoonbill.security.Versions.{ViewOwnershipEpoch, ViewRevision}
+import spoonbill.core.auth.HostPrincipalStamp
+import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
 import spoonbill.snapshot.{SnapshotFormat, SnapshotIdentity, ViewSnapshotError}
 
 /**

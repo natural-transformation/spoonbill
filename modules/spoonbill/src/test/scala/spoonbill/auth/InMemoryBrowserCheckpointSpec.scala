@@ -7,9 +7,10 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, Future}
 import scala.concurrent.duration.*
+import spoonbill.core.auth.{BrowserPersistenceLimits, BrowserRetentionPolicy, HostPrincipal}
 import spoonbill.Qsid
 import spoonbill.effect.Effect
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 
 class InMemoryBrowserCheckpointSpec extends AnyFlatSpec with Matchers {
   private given Effect[Future]                       = Effect.futureEffect

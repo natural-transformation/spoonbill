@@ -11,7 +11,8 @@ import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import spoonbill.effect.Effect
-import spoonbill.server.{HttpRequest, HttpResponse, SpoonbillService, WebSocketRequest, WebSocketResponse, standalone}
+import spoonbill.server.{HttpRequest, HttpResponse, SpoonbillService, WebSocketRequest, WebSocketResponse}
+import spoonbill.standalone
 
 /** Identical connected echo workload for both source versions. The selected
   * WebSocketBenchmarkResponse factory is the only API-dependent source.

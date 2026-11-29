@@ -15,6 +15,7 @@ import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.util.Using
 import spoonbill.auth.*
+import spoonbill.core.auth.{BrowserConfiguration, BrowserOwnership}
 import spoonbill.pekko.*
 import spoonbill.recovery.{PayloadRecovery, PayloadSnapshotBinding, RecoveryStatistics}
 import spoonbill.security.jdbc.*

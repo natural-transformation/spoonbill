@@ -11,6 +11,7 @@ import javax.sql.DataSource
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.Using
 import spoonbill.auth.*
+import spoonbill.core.auth.{BrowserOwnership, HostPrincipal}
 import spoonbill.security.jdbc.*
 import spoonbill.snapshot.ViewSnapshotSession
 

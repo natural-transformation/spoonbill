@@ -16,7 +16,7 @@ for sources in 1 128; do
       [[ "$variant" != model ]] || classpath="$candidate"
       label="sources$sources-$variant-$round"
       java -Xms256m -Xmx256m -XX:+UseG1GC -XX:ActiveProcessorCount=8 \
-        -cp "$(cat "$classpath")" spoonbill.server.SetupInputPullBenchmark "$label" "$sources" 2 \
+        -cp "$(cat "$classpath")" spoonbill.standalone.SetupInputPullBenchmark "$label" "$sources" 2 \
         > "$output/$label.jsonl" 2> "$output/$label.stderr"
     done
   done

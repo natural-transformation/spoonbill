@@ -9,8 +9,8 @@ import scala.concurrent.{Future, Promise}
 import scala.jdk.CollectionConverters.*
 import spoonbill.Metrics
 import spoonbill.effect.{Effect, Queue, Reporter}
-import spoonbill.security.Identifiers.ConnectionId
-import spoonbill.security.Versions.ViewOwnershipEpoch
+import spoonbill.core.security.Identifiers.ConnectionId
+import spoonbill.core.security.Versions.ViewOwnershipEpoch
 import spoonbill.server.SessionAccessDenied
 
 /**

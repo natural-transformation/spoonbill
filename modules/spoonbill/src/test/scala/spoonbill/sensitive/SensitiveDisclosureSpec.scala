@@ -7,8 +7,9 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.action.*
+import spoonbill.core.sensitive.{DisclosureOutcome, Purpose, RegionId, SensitiveError}
 import spoonbill.effect.Effect
-import spoonbill.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
 
 class SensitiveDisclosureSpec extends AsyncFlatSpec with Matchers {
   private given Effect[Future] = Effect.futureEffect

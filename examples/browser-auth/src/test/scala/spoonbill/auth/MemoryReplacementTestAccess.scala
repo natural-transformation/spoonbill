@@ -5,11 +5,12 @@ import java.time.Instant
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.FiniteDuration
+import spoonbill.core.auth.HostPrincipal
 import spoonbill.Qsid
 import spoonbill.action.*
 import spoonbill.effect.Effect
 import spoonbill.internal.{Frontend, SensitiveDisclosureScope}
-import spoonbill.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
 
 /**
  * Builds a real invocation association for host-policy tests only. Cookie

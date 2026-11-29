@@ -8,10 +8,11 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import scala.util.control.NonFatal
+import spoonbill.core.auth.{CeremonyId, HostPrincipal}
 import spoonbill.Qsid
 import spoonbill.action.InvocationBinding
 import spoonbill.effect.Effect
-import spoonbill.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
 import spoonbill.security.transaction.*
 
 class BrowserReplacementPreparationSpec extends AnyFlatSpec with Matchers {

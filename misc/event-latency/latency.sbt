@@ -8,6 +8,8 @@ val plainSources   = file("shared/plain").getAbsoluteFile
 val guardedSources = file("guarded").getAbsoluteFile
 // Working-tree-only sources: the concurrent-checks opt-in does not exist in 8.0.1.
 val localOnlySources = file("local-only").getAbsoluteFile
+// 8.0.1-only aliases for the types that 12.0 moved to spoonbill.core.*.
+val v8CompatSources = file("compat/v8").getAbsoluteFile
 val jdbcDrivers = Seq(
   "org.postgresql" % "postgresql" % "42.7.13",
   "com.zaxxer"     % "HikariCP"   % "5.1.0"
@@ -22,7 +24,7 @@ lazy val v1 = project
 
 lazy val v8 = project
   .in(file("target/v8"))
-  .settings(variant(plainSources, guardedSources): _*)
+  .settings(variant(plainSources, guardedSources, v8CompatSources): _*)
   .settings(
     libraryDependencies ++= Seq(
       "com.natural-transformation" %% "spoonbill-pekko"         % "8.0.1",

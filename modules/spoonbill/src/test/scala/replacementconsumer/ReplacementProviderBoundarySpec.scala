@@ -9,6 +9,7 @@ class ReplacementProviderBoundarySpec extends AnyFlatSpec with Matchers {
   "The replacement provider boundary" should "expose the metadata and transport inputs needed by external providers" in {
     typeChecks("""
       import spoonbill.auth.*
+      import spoonbill.core.auth.*
       def inspect(
         request: BrowserReplacementRequest,
         invocation: BrowserReplacementInvocation,
@@ -19,11 +20,11 @@ class ReplacementProviderBoundarySpec extends AnyFlatSpec with Matchers {
         val token: Option[String] = request.token
         val lookup: Option[CeremonyId] = request.ceremonyId
         val original: BrowserAuthorityStamp = invocation.authority
-        val owner: spoonbill.security.ViewFence = invocation.fence
-        val connection: spoonbill.security.Identifiers.ConnectionId = invocation.connectionId
+        val owner: spoonbill.core.security.ViewFence = invocation.fence
+        val connection: spoonbill.core.security.Identifiers.ConnectionId = invocation.connectionId
         val committedOriginal: BrowserAuthorityStamp = handoff.authority
-        val committedOwner: spoonbill.security.ViewFence = handoff.fence
-        val committedConnection: spoonbill.security.Identifiers.ConnectionId = handoff.connectionId
+        val committedOwner: spoonbill.core.security.ViewFence = handoff.fence
+        val committedConnection: spoonbill.core.security.Identifiers.ConnectionId = handoff.connectionId
         val ceremony: CeremonyId = handoff.ceremonyId
         val completion: java.util.UUID = handoff.completionId
         val deadline: java.time.Instant = handoff.expiresAt
@@ -36,6 +37,7 @@ class ReplacementProviderBoundarySpec extends AnyFlatSpec with Matchers {
   it should "allow trusted provider issuance through its own capability scope" in {
     typeChecks("""
       import spoonbill.auth.*
+      import spoonbill.core.auth.*
       def issue(
         scope: BrowserCapabilityScope[String],
         view: BrowserView[String],

@@ -6,7 +6,7 @@ import java.time.Instant
 import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.spec.{GCMParameterSpec, SecretKeySpec}
-import spoonbill.auth.HostPrincipal
+import spoonbill.core.auth.HostPrincipal
 
 /**
  * Host-owned account/session policy. Both callbacks join the supplied JDBC

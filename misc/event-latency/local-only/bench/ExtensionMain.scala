@@ -8,6 +8,7 @@ import org.apache.pekko.http.scaladsl.Http
 import org.apache.pekko.http.scaladsl.server.Directives.*
 import org.apache.pekko.stream.Materializer
 import scala.concurrent.{ExecutionContext, Future}
+import spoonbill.core.auth.{BrowserConfiguration, HostPrincipal}
 import spoonbill.Extension
 import spoonbill.auth.*
 import spoonbill.pekko.*

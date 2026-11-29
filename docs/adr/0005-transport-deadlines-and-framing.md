@@ -22,7 +22,7 @@ job; scheduling, handle publication and cancellation remain serialized by the
 interpreter. Timer expiry closes the physical transport without waiting for the
 application executor. The wrappers retain their own result/error contracts.
 See [request deadline](../../modules/http/src/main/scala/spoonbill/http/RequestDeadline.scala),
-[message deadline](../../modules/standalone/src/main/scala/spoonbill/server/MessageDeadline.scala)
+[message deadline](../../modules/standalone/src/main/scala/spoonbill/standalone/MessageDeadline.scala)
 and [deadline laws](../../modules/effect/src/test/scala/spoonbill/effect/DeadlineMachineSpec.scala).
 
 Other timers are deliberately different:
@@ -34,14 +34,14 @@ Other timers are deliberately different:
 | Long-poll wait | The delivery machine settles each poll once, by the first event it sees: a frame, the wait limit or the end of the request. A frame that arrives after the bound still answers the poll. Expiry answers `204` and closes nothing; a callback for a settled poll is inert. |
 | Standalone upgrade setup | Attachment retains response cleanup until physical termination. Repeated attachment succeeds; rejection after attachment is inert. Timer expiry closes transport, while its reserved close notification performs application cleanup. |
 
-Keep [standalone SetupDeadline](../../modules/standalone/src/main/scala/spoonbill/server/SetupDeadline.scala)
+Keep [standalone SetupDeadline](../../modules/standalone/src/main/scala/spoonbill/standalone/SetupDeadline.scala)
 as its existing Pending/Attached/Expired/Finished ownership protocol rather than
 forcing it into the [shared adapter setup machine](../../modules/spoonbill/src/main/scala/spoonbill/internal/SetupOwnershipMachine.scala).
 Akka, Pekko and the zio-http adapter share Waiting/Prepared/Attached/Abandoned
 transfer decisions; their timers and failure policies stay adapter-owned.
 Attachment transfers ownership once in that machine, whereas standalone retains
 cleanup. The standalone
-[ownership tests](../../modules/standalone/src/test/scala/spoonbill/server/StandaloneSetupDeadlineSpec.scala),
+[ownership tests](../../modules/standalone/src/test/scala/spoonbill/standalone/StandaloneSetupDeadlineSpec.scala),
 the [session idle tests](../../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/SessionIdleTimingSpec.scala)
 and the long-poll wait tests
 ([machine](../../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/PollDeliveryMachineSpec.scala),
@@ -108,7 +108,7 @@ and [message-signal tests](../../modules/http/src/test/scala/spoonbill/http/prot
 An unread or canceled HTTP request body cannot become the next request's framing.
 The [server](../../modules/http/src/main/scala/spoonbill/http/HttpServer.scala)
 retains transport ownership long enough to send an early refusal, then closes
-instead of reusing that connection. [Active connection tracking](../../modules/http/src/main/scala/spoonbill/effect/io/ActiveConnectionsMachine.scala)
+instead of reusing that connection. [Active connection tracking](../../modules/http/src/main/scala/spoonbill/http/io/ActiveConnectionsMachine.scala)
 is a distinct drain: it retains the first failure and finishes only after
 acceptance stops and handlers settle; handler failure alone does not stop acceptance.
 
@@ -122,7 +122,7 @@ reused connection. See [client cancellation tests](../../interop/ce3/src/test/sc
 Standalone output preserves Close-frame-before-next-pull shutdown and physical
 close-before-response-cleanup order. Abort suppresses late output, including a
 successful attachment arriving after cancellation; it must not start another
-application pull. [Attachment tests](../../modules/standalone/src/test/scala/spoonbill/server/StandaloneOutputAttachmentSpec.scala)
+application pull. [Attachment tests](../../modules/standalone/src/test/scala/spoonbill/standalone/StandaloneOutputAttachmentSpec.scala)
 pin that boundary.
 
 ## Alternatives and consequences

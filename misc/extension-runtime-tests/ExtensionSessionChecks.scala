@@ -10,7 +10,7 @@ import scala.concurrent.duration.*
 import scala.util.{Failure, Try}
 import spoonbill.{Extension, Qsid}
 import spoonbill.effect.{AsyncTable, Effect, Queue, Reporter}
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.*
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.{PathAndQuery, Request}

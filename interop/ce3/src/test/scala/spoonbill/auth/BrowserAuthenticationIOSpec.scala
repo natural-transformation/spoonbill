@@ -12,11 +12,12 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.ExecutionContext
 import scala.concurrent.duration.*
+import spoonbill.core.auth.{BrowserChallenge, BrowserConfiguration, BrowserProviderScope, CeremonyId, HostPrincipal}
 import spoonbill.Qsid
 import spoonbill.cats.IO3Effect
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Stream}
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.*
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.{PathAndQuery, Request}

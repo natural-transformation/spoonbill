@@ -8,7 +8,7 @@ import scala.concurrent.duration.*
 import spoonbill.*
 import spoonbill.effect.{Effect, Queue, Reporter, Scheduler}
 import spoonbill.effect.syntax.*
-import spoonbill.security.Versions.ViewOwnershipEpoch
+import spoonbill.core.security.Versions.ViewOwnershipEpoch
 import spoonbill.state.StateManager
 import spoonbill.state.javaSerialization.*
 

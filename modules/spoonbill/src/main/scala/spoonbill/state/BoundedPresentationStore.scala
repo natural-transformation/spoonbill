@@ -4,8 +4,8 @@ import avocet.Id
 import java.time.Instant
 import spoonbill.Qsid
 import spoonbill.effect.Effect
-import spoonbill.security.Versions.*
-import spoonbill.security.ViewFence
+import spoonbill.core.security.Versions.*
+import spoonbill.core.security.ViewFence
 
 object BoundedPresentationStore {
   final case class Limits(

@@ -7,11 +7,12 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, Future}
 import scala.concurrent.duration.*
 import scala.util.Using
-import spoonbill.auth.{BrowserRetentionPolicy, BrowserView}
+import spoonbill.auth.BrowserView
+import spoonbill.core.auth.BrowserRetentionPolicy
 import spoonbill.effect.Effect
 import spoonbill.recovery.*
 import spoonbill.recovery.testkit.*
-import spoonbill.security.Versions.ViewRevision
+import spoonbill.core.security.Versions.ViewRevision
 import spoonbill.snapshot.{SnapshotFormat, SnapshotLoad, ViewSnapshotError, ViewSnapshotException}
 
 /** The protocol laws against real PostgreSQL with a fencing in-process adapter. */

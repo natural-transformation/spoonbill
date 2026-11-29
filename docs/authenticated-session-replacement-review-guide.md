@@ -17,10 +17,10 @@ the PR's file list and use the reading order below to inspect the changes.
    The [proposal](authenticated-session-replacement-proposal.md) explains why
    weakening ordinary preparation's final predecessor check is insufficient.
 2. Review the pure transition rules in
-   [BrowserReplacementModels.scala](../modules/core/src/main/scala/spoonbill/auth/BrowserReplacementModels.scala):
+   [BrowserReplacementModels.scala](../modules/core/src/main/scala/spoonbill/core/auth/BrowserReplacementModels.scala):
    `BrowserReplacementAttempt.prepare`, `BrowserReplacementSlot.reserve` and
    `activate`, and `BrowserReplacementReservation.recover`.
-   The [model spec](../modules/core/src/test/scala/spoonbill/auth/BrowserReplacementModelsSpec.scala)
+   The [model spec](../modules/core/src/test/scala/spoonbill/core/auth/BrowserReplacementModelsSpec.scala)
    exercises exact captured facts, successor validity and terminal fences.
 3. Review [BrowserReplacement.scala](../modules/spoonbill/src/main/scala/spoonbill/auth/BrowserReplacement.scala),
    [BrowserPersistence.scala](../modules/spoonbill/src/main/scala/spoonbill/auth/BrowserPersistence.scala),

@@ -12,7 +12,7 @@ import org.scalatest.flatspec.AsyncFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{ExecutionContext, Future, Promise, blocking}
 import scala.util.Using
-import spoonbill.security.Versions.*
+import spoonbill.core.security.Versions.*
 import spoonbill.snapshot.*
 
 class JdbcViewSnapshotsSpec extends AsyncFlatSpec with Matchers {

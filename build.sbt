@@ -194,6 +194,13 @@ val misc     = file("misc")
 
 lazy val generateBrowserProtocol = taskKey[File]("Regenerate browser protocol constants from Scala")
 
+// One line per published module of the root aggregate: its artifact name, a
+// tab, and the directory of its compiled main classes. The task compiles the
+// modules first. scripts/check-split-packages.mjs reads the file and refuses a
+// package that two modules an application can install together both contain.
+lazy val publishedClassDirectories =
+  taskKey[File]("List the compiled main class directory of every published module")
+
 lazy val core = project
   .in(modules / "core")
   .settings(commonSettings: _*)
@@ -671,6 +678,18 @@ lazy val root = project
   .disablePlugins(HeaderPlugin)
   .settings(dontPublishSettings: _*)
   .settings(name := "Spoonbill Project")
+  .settings(
+    publishedClassDirectories := {
+      val modules = Def.task {
+        (Compile / compile).value
+        (normalizedName.value, publishArtifact.value, (Compile / classDirectory).value)
+      }.all(ScopeFilter(inAggregates(ThisProject, includeRoot = false))).value
+      val lines = modules.collect { case (name, true, directory) => s"$name\t${directory.getAbsolutePath}" }.sorted
+      val output = target.value / "published-class-directories.tsv"
+      IO.writeLines(output, lines)
+      output
+    }
+  )
   .aggregate(
     core,
     spoonbill,

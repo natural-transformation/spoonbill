@@ -1,9 +1,22 @@
 package spoonbill.security.store
 
 import java.time.Instant
+import spoonbill.core.security.{
+  BrowserSessionSlot,
+  OperationAuthorization,
+  OperationAuthorizationError,
+  OperationBinding,
+  OwnershipError,
+  PendingActivation,
+  ReservationPolicy,
+  SlotBinding,
+  SlotError,
+  ViewFence,
+  ViewOwnership
+}
 import spoonbill.security.*
-import spoonbill.security.Identifiers.*
-import spoonbill.security.Versions.*
+import spoonbill.core.security.Identifiers.*
+import spoonbill.core.security.Versions.*
 
 enum RecordKind {
   case Slot, View, Grant, Invocation

@@ -5,10 +5,21 @@ import java.util.UUID
 import org.scalatest.flatspec.AsyncFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{ExecutionContext, Future, Promise}
+import spoonbill.core.security.{
+  GrantInvalidation,
+  OperationAuthorizationError,
+  OperationAuthorizationState,
+  OperationBinding,
+  OwnershipError,
+  PendingActivation,
+  ReservationPolicy,
+  SlotBinding,
+  SlotError
+}
 import spoonbill.effect.Effect
 import spoonbill.security.*
-import spoonbill.security.Identifiers.*
-import spoonbill.security.Versions.*
+import spoonbill.core.security.Identifiers.*
+import spoonbill.core.security.Versions.*
 
 class InMemorySecurityStoreSpec extends AsyncFlatSpec with Matchers {
   private given Effect[Future] = Effect.futureEffect

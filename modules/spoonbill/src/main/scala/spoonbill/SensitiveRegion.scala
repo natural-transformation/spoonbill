@@ -1,7 +1,7 @@
 package spoonbill
 
 import avocet.{Document, XmlNs}
-import spoonbill.sensitive.RegionId
+import spoonbill.core.sensitive.RegionId
 
 /** Empty renderer-owned host. Plaintext belongs to a transient closed shadow
   * root in the browser, never to this render node or a framework snapshot.

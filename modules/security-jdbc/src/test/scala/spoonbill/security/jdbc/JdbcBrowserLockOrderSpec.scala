@@ -11,7 +11,7 @@ import scala.util.Using
 import spoonbill.Qsid
 import spoonbill.action.InvocationBinding
 import spoonbill.auth.*
-import spoonbill.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
 
 /**
  * Verifies PostgreSQL lock order (`realm -> ceremony -> host -> slot -> view [-> material]`)

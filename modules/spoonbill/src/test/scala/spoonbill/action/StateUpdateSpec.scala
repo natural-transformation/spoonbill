@@ -63,8 +63,10 @@ class StateUpdateSpec extends AnyFlatSpec with Matchers:
     typeCheckErrors("""
       import spoonbill.action.*
       import spoonbill.ActionForms
-      import spoonbill.auth.{CeremonyId, CommittedReplacement}
+      import spoonbill.auth.CommittedReplacement
+      import spoonbill.core.auth.CeremonyId
       import spoonbill.sensitive.*
+      import spoonbill.core.sensitive.*
       import scala.concurrent.Future
       import scala.concurrent.ExecutionContext.Implicits.global
       import scala.concurrent.duration.*
@@ -94,8 +96,10 @@ class StateUpdateSpec extends AnyFlatSpec with Matchers:
     val errors = typeCheckErrors("""
       import spoonbill.action.*
       import spoonbill.ActionForms
-      import spoonbill.auth.{CeremonyId, CommittedReplacement}
+      import spoonbill.auth.CommittedReplacement
+      import spoonbill.core.auth.CeremonyId
       import spoonbill.sensitive.*
+      import spoonbill.core.sensitive.*
       import scala.concurrent.Future
       import scala.concurrent.ExecutionContext.Implicits.global
       import scala.concurrent.duration.*
@@ -116,8 +120,10 @@ class StateUpdateSpec extends AnyFlatSpec with Matchers:
     val errors = typeCheckErrors("""
       import spoonbill.action.*
       import spoonbill.ActionForms
-      import spoonbill.auth.{CeremonyId, CommittedReplacement}
+      import spoonbill.auth.CommittedReplacement
+      import spoonbill.core.auth.CeremonyId
       import spoonbill.sensitive.*
+      import spoonbill.core.sensitive.*
       import scala.concurrent.Future
       import scala.concurrent.ExecutionContext.Implicits.global
       import scala.concurrent.duration.*
@@ -138,8 +144,10 @@ class StateUpdateSpec extends AnyFlatSpec with Matchers:
     val errors = typeCheckErrors("""
       import spoonbill.action.*
       import spoonbill.ActionForms
-      import spoonbill.auth.{CeremonyId, CommittedReplacement}
+      import spoonbill.auth.CommittedReplacement
+      import spoonbill.core.auth.CeremonyId
       import spoonbill.sensitive.*
+      import spoonbill.core.sensitive.*
       import scala.concurrent.Future
       import scala.concurrent.ExecutionContext.Implicits.global
       import scala.concurrent.duration.*
@@ -160,8 +168,10 @@ class StateUpdateSpec extends AnyFlatSpec with Matchers:
     val errors = typeCheckErrors("""
       import spoonbill.action.*
       import spoonbill.ActionForms
-      import spoonbill.auth.{CeremonyId, CommittedReplacement}
+      import spoonbill.auth.CommittedReplacement
+      import spoonbill.core.auth.CeremonyId
       import spoonbill.sensitive.*
+      import spoonbill.core.sensitive.*
       import scala.concurrent.Future
       import scala.concurrent.ExecutionContext.Implicits.global
       import scala.concurrent.duration.*
@@ -182,8 +192,10 @@ class StateUpdateSpec extends AnyFlatSpec with Matchers:
     val errors = typeCheckErrors("""
       import spoonbill.action.*
       import spoonbill.ActionForms
-      import spoonbill.auth.{CeremonyId, CommittedReplacement}
+      import spoonbill.auth.CommittedReplacement
+      import spoonbill.core.auth.CeremonyId
       import spoonbill.sensitive.*
+      import spoonbill.core.sensitive.*
       import scala.concurrent.Future
       import scala.concurrent.ExecutionContext.Implicits.global
       import scala.concurrent.duration.*

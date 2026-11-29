@@ -5,12 +5,13 @@ import java.time.Instant
 import java.util.{Base64, UUID}
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.*
+import spoonbill.core.auth.{BrowserPersistenceLimits, BrowserRetentionPolicy, HostPrincipal}
 import spoonbill.Qsid
 import spoonbill.auth.*
 import spoonbill.effect.Effect
 import spoonbill.effect.syntax.*
 import spoonbill.recovery.*
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.BrowserSessionToken
 import spoonbill.snapshot.{SnapshotFormat, ViewSnapshotStore}
 

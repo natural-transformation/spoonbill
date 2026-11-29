@@ -5,9 +5,10 @@ import java.time.Instant
 import java.util.UUID
 import scala.util.Using
 import scala.util.control.NonFatal
+import spoonbill.core.security.{OperationBinding, ReservationPolicy}
 import spoonbill.security.*
-import spoonbill.security.Identifiers.*
-import spoonbill.security.Versions.*
+import spoonbill.core.security.Identifiers.*
+import spoonbill.core.security.Versions.*
 import spoonbill.security.store.{GrantDefinition, InvocationStatus}
 import spoonbill.security.transaction.*
 

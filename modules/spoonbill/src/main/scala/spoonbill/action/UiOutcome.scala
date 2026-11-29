@@ -46,13 +46,13 @@ object UiOutcome:
    * Non-bearer lookup for checked transport reconciliation. Ordinary output
    * authorization still applies; uncertainty never grants a handoff.
    */
-  final case class RecoverReplacement[S](ceremonyId: spoonbill.auth.CeremonyId) extends UiOutcome[S]
+  final case class RecoverReplacement[S](ceremonyId: spoonbill.core.auth.CeremonyId) extends UiOutcome[S]
 
   /** One-shot handoff; cached results retain no payload after transfer. */
   final case class PresentSensitive[S](
-    region: spoonbill.sensitive.RegionId,
-    purpose: spoonbill.sensitive.Purpose,
+    region: spoonbill.core.sensitive.RegionId,
+    purpose: spoonbill.core.sensitive.Purpose,
     disclosure: spoonbill.sensitive.SensitiveDisclosure,
     lifetime: scala.concurrent.duration.FiniteDuration,
-    onResult: spoonbill.sensitive.DisclosureOutcome => StateUpdate[S]
+    onResult: spoonbill.core.sensitive.DisclosureOutcome => StateUpdate[S]
   ) extends UiOutcome[S]

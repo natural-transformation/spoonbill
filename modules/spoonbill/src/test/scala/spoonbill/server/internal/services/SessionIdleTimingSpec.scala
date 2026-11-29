@@ -10,7 +10,7 @@ import scala.concurrent.duration.*
 import spoonbill.{Extension, Qsid}
 import spoonbill.effect.{Effect, Queue, Scheduler}
 import spoonbill.internal.TimerTestSupport.Reports
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.{
   ApplicationStateInitialization,
   SessionAccessControl,

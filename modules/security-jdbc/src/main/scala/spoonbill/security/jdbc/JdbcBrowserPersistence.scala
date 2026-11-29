@@ -12,12 +12,33 @@ import javax.sql.DataSource
 import scala.concurrent.{ExecutionContext, Promise}
 import scala.util.Using
 import scala.util.control.NonFatal
+import spoonbill.core.auth.{
+  BrowserAuthorityStamp,
+  BrowserCeremonyError,
+  BrowserCeremonyPhase,
+  BrowserCeremonyRecord,
+  BrowserChallenge,
+  BrowserContinuation,
+  BrowserOwnedView,
+  BrowserOwnedViewPage,
+  BrowserOwnership,
+  BrowserPersistenceLimits,
+  BrowserPersistenceUsage,
+  BrowserProviderCapabilities,
+  BrowserProviderScope,
+  BrowserReplacementAttempt,
+  BrowserReplacementPredecessor,
+  BrowserReplacementSuccessor,
+  CeremonyId,
+  HostPrincipal,
+  HostPrincipalStamp
+}
 import spoonbill.Qsid
 import spoonbill.auth.*
 import spoonbill.effect.{DrainGateMachine, Effect}
-import spoonbill.security.Identifiers.{ConnectionId, ViewOwnerId, ViewSessionId}
-import spoonbill.security.Versions.{ViewOwnershipEpoch, ViewRevision}
-import spoonbill.security.ViewFence
+import spoonbill.core.security.Identifiers.{ConnectionId, ViewOwnerId, ViewSessionId}
+import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
+import spoonbill.core.security.ViewFence
 import spoonbill.security.transaction.*
 import spoonbill.server.BrowserSessionToken
 

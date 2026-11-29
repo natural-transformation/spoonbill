@@ -6,9 +6,10 @@ import org.scalatest.flatspec.AsyncFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.Future
 import scala.concurrent.duration.*
+import spoonbill.core.sensitive.{DisclosureOutcome, Purpose, RegionId, SensitiveError}
 import spoonbill.effect.Effect
 import spoonbill.internal.{Frontend, SensitiveDisclosureScope}
-import spoonbill.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
 import spoonbill.sensitive.*
 import spoonbill.server.SessionAccessDenied
 

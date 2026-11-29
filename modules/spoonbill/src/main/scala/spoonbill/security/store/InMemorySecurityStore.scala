@@ -2,10 +2,23 @@ package spoonbill.security.store
 
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicReference
+import spoonbill.core.security.{
+  BrowserSessionSlot,
+  OperationAuthorization,
+  OperationAuthorizationError,
+  OperationAuthorizationState,
+  OperationBinding,
+  PendingActivation,
+  ReservationDecision,
+  SlotBinding,
+  SlotError,
+  ViewFence,
+  ViewOwnership
+}
 import spoonbill.effect.Effect
 import spoonbill.security.*
-import spoonbill.security.Identifiers.*
-import spoonbill.security.Versions.*
+import spoonbill.core.security.Identifiers.*
+import spoonbill.core.security.Versions.*
 
 /**
  * Bounded, process-local reference adapter. All decisions and their record

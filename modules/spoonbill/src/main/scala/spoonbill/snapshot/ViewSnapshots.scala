@@ -1,7 +1,7 @@
 package spoonbill.snapshot
 
 import java.util.UUID
-import spoonbill.security.Versions.{SecurityGeneration, SlotGeneration, ViewOwnershipEpoch, ViewRevision}
+import spoonbill.core.security.Versions.{SecurityGeneration, SlotGeneration, ViewOwnershipEpoch, ViewRevision}
 
 object SnapshotKeys {
   opaque type Subject = String

@@ -14,7 +14,7 @@ import scala.concurrent.duration.*
 import spoonbill.Qsid
 import spoonbill.cats.IO3Effect
 import spoonbill.effect.{Effect, Queue, Scheduler}
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.{
   ApplicationStateInitialization,
   SessionAccessControl,

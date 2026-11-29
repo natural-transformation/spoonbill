@@ -15,7 +15,7 @@ import spoonbill.data.BytesLike
 import spoonbill.data.syntax._
 import spoonbill.effect.{AsyncResourcePool, Close, Decoder, Effect, Reporter, Scheduler, Stream}
 import spoonbill.effect.AsyncResourcePool.Borrow
-import spoonbill.effect.io.{DataSocket, RawDataSocket, SecureDataSocket, SocketCloseDispatcher}
+import spoonbill.http.io.{DataSocket, RawDataSocket, SecureDataSocket, SocketCloseDispatcher}
 import spoonbill.effect.syntax._
 import spoonbill.http.protocol.{Http11, WebSocketProtocol}
 import spoonbill.http.protocol.WebSocketProtocol.Frame

@@ -28,11 +28,12 @@ import scala.concurrent.ExecutionContext
 import scala.concurrent.duration._
 import scala.util.control.NonFatal
 import spoonbill.Context.FileHandler
+import spoonbill.core.sensitive.{PresentationId, RegionId}
 import spoonbill.Metrics
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Queue, Reporter, Scheduler, Stream, StreamSortOverflowException}
 import spoonbill.effect.syntax._
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.SessionAccessDenied
 import spoonbill.web.{FormData, PathAndQuery}
 
@@ -48,8 +49,8 @@ final class Frontend[F[_]: Effect](
   captureOutputAuthorization: Option[() => F[() => F[Unit]]] = None,
   rpcSettings: Frontend.RpcSettings = Frontend.defaultRpcSettings,
   rpcDeadlineScheduler: Option[Frontend.RpcDeadlineScheduler] = None,
-  viewRecoveryEpoch: Option[spoonbill.security.Versions.ViewOwnershipEpoch] = None,
-  captureSensitiveAuthorization: Option[spoonbill.sensitive.Purpose => F[SensitiveAuthorization[F]]] = None,
+  viewRecoveryEpoch: Option[spoonbill.core.security.Versions.ViewOwnershipEpoch] = None,
+  captureSensitiveAuthorization: Option[spoonbill.core.sensitive.Purpose => F[SensitiveAuthorization[F]]] = None,
   expectedActionAuthority: Option[AnyRef] = None,
   outputAdmission: Option[Frontend.OutputAdmission[F]] = None,
   replacementCompletion: Option[
@@ -225,14 +226,14 @@ final class Frontend[F[_]: Effect](
     if (authorize.isEmpty) Effect[F].fail(new SessionAccessDenied)
     else
       sensitiveRuntime
-        .clearAll(spoonbill.sensitive.ClearReason.Navigation)
+        .clearAll(spoonbill.core.sensitive.ClearReason.Navigation)
         .flatMap(_ => send(Procedure.CompleteAuthentication.code, completionId.toString))
 
-  private[spoonbill] def recoverReplacement(id: spoonbill.auth.CeremonyId): F[Unit] =
+  private[spoonbill] def recoverReplacement(id: spoonbill.core.auth.CeremonyId): F[Unit] =
     if (!guarded || replacementCompletion.isEmpty) Effect[F].fail(new SessionAccessDenied)
     else
       sensitiveRuntime
-        .clearAll(spoonbill.sensitive.ClearReason.Navigation)
+        .clearAll(spoonbill.core.sensitive.ClearReason.Navigation)
         .flatMap(_ => send(Procedure.RecoverAuthentication.code, id.value.toString))
 
   private[spoonbill] def completeReplacement(
@@ -251,7 +252,7 @@ final class Frontend[F[_]: Effect](
           throw new SessionAccessDenied
         sensitiveOutcomes.close()
       }
-    }.flatMap(_ => sensitiveRuntime.clearAll(spoonbill.sensitive.ClearReason.Navigation))
+    }.flatMap(_ => sensitiveRuntime.clearAll(spoonbill.core.sensitive.ClearReason.Navigation))
       .flatMap(_ => outgoingQueue.enqueue(ReplacementOutgoing(handoff, binding)))
 
   /**
@@ -267,11 +268,11 @@ final class Frontend[F[_]: Effect](
     }
 
   private[spoonbill] def presentSensitive(
-    region: spoonbill.sensitive.RegionId,
-    purpose: spoonbill.sensitive.Purpose,
+    region: spoonbill.core.sensitive.RegionId,
+    purpose: spoonbill.core.sensitive.Purpose,
     payload: spoonbill.sensitive.SensitivePayload,
     lifetime: FiniteDuration
-  ): F[spoonbill.sensitive.DisclosureOutcome] =
+  ): F[spoonbill.core.sensitive.DisclosureOutcome] =
     captureSensitiveAuthorization.filter(_ => guarded) match {
       case None => Effect[F].fail(new SessionAccessDenied)
       case Some(capture) =>
@@ -289,7 +290,7 @@ final class Frontend[F[_]: Effect](
         }
     }
 
-  private[spoonbill] def clearSensitive(region: spoonbill.sensitive.RegionId): F[Unit] =
+  private[spoonbill] def clearSensitive(region: spoonbill.core.sensitive.RegionId): F[Unit] =
     sensitiveRuntime.clearRegion(region)
 
   /**
@@ -298,7 +299,7 @@ final class Frontend[F[_]: Effect](
    */
   private[spoonbill] def completeSensitiveNavigation(counter: Long): F[Unit] =
     sensitiveRuntime
-      .clearAll(spoonbill.sensitive.ClearReason.Navigation)
+      .clearAll(spoonbill.core.sensitive.ClearReason.Navigation)
       .flatMap(_ => sendRaw(s"[24,$counter]", protectedOutput = false, rejectIfFull = true))
       .recoverF { case error => close().flatMap(_ => Effect[F].fail(error)) }
 
@@ -495,7 +496,7 @@ final class Frontend[F[_]: Effect](
   ): F[spoonbill.action.InvocationBinding] =
     Effect[F].delay(
       new spoonbill.action.InvocationBinding(
-        spoonbill.security.Identifiers.InvocationId.fromUuid(java.util.UUID.randomUUID()),
+        spoonbill.core.security.Identifiers.InvocationId.fromUuid(java.util.UUID.randomUUID()),
         actionConnectionId,
         Option.when(guarded && captureSensitiveAuthorization.nonEmpty)(sensitiveOutcomes),
         browserAdmission(expectedDeparture.getOrElse(connection.departure)),
@@ -550,7 +551,7 @@ final class Frontend[F[_]: Effect](
     kind: FrameKind
   ) extends AuthorizedOutgoing
   private case class SensitiveOutgoing(
-    id: spoonbill.sensitive.PresentationId,
+    id: spoonbill.core.sensitive.PresentationId,
     producer: Option[() => F[Unit]],
     pending: () => Boolean
   ) extends AuthorizedOutgoing
@@ -698,7 +699,7 @@ final class Frontend[F[_]: Effect](
       }.flatMap { message =>
         // Retire before joining the user queue: an earlier disclosure may be
         // waiting for its acknowledgement and must be released first.
-        sensitiveRuntime.clearAll(spoonbill.sensitive.ClearReason.Navigation).as(message)
+        sensitiveRuntime.clearAll(spoonbill.core.sensitive.ClearReason.Navigation).as(message)
       }.recoverF { case _ =>
         val error = new IllegalArgumentException("Invalid browser history message")
         if (Connection.closesOnFailedInput(guarded, resumes)) close().flatMap(_ => Effect[F].fail(error))
@@ -722,7 +723,7 @@ final class Frontend[F[_]: Effect](
         // sequence numbers or publish a direct property mutation without a stamp.
         renderPublication.synchronized {
           if (!interactionIsLive) throw new SessionAccessDenied
-          import spoonbill.security.Versions.ViewOwnershipEpoch.*
+          import spoonbill.core.security.Versions.ViewOwnershipEpoch.*
           if (!Connection.canPublish(connection, resetView)) throw new SessionAccessDenied
           val frame = if (resetView) {
             val epoch = viewRecoveryEpoch.getOrElse(throw new SessionAccessDenied)
@@ -1253,13 +1254,13 @@ final class Frontend[F[_]: Effect](
       case None          => Effect[F].unit
       case Some(counter) =>
         // Release an outstanding disclosure before joining its execution queue.
-        sensitiveRuntime.clearAll(spoonbill.sensitive.ClearReason.Navigation).flatMap { _ =>
+        sensitiveRuntime.clearAll(spoonbill.core.sensitive.ClearReason.Navigation).flatMap { _ =>
           // Do not await the queued job on the control rack: the preceding user
           // action may still require an ordinary browser RPC reply from this rack.
           Effect[F].delay {
             runUserAction {
               sensitiveRuntime
-                .clearAll(spoonbill.sensitive.ClearReason.Navigation)
+                .clearAll(spoonbill.core.sensitive.ClearReason.Navigation)
                 .flatMap(_ => sendRaw(s"[25,$counter]", rejectIfFull = true))
             }.recoverF { case error => close().flatMap(_ => Effect[F].fail(error)) }.runAsyncForget
           }

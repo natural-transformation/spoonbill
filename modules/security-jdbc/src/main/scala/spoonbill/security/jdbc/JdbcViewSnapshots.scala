@@ -5,7 +5,7 @@ import java.time.Instant
 import java.util.UUID
 import scala.util.Using
 import scala.util.control.NonFatal
-import spoonbill.security.Versions.{ViewOwnershipEpoch, ViewRevision}
+import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
 import spoonbill.snapshot.*
 
 /** Trusted host policy for the identity-bound projection. Validate subject,

@@ -1,4 +1,4 @@
-package spoonbill.server
+package spoonbill.standalone
 
 import java.lang.management.ManagementFactory
 import java.util.Arrays

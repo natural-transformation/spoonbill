@@ -4,10 +4,11 @@ import java.util.UUID
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.util.Using
+import spoonbill.core.auth.BrowserChallenge
 import spoonbill.Qsid
 import spoonbill.action.InvocationBinding
 import spoonbill.effect.Effect
-import spoonbill.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
 import spoonbill.security.transaction.TransactionFailure
 
 object BrowserReplacementConformance {

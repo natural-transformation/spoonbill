@@ -11,12 +11,13 @@ import javax.sql.DataSource
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.util.Using
+import spoonbill.core.auth.{BrowserOwnership, BrowserPersistenceLimits, BrowserRetentionPolicy, HostPrincipal}
 import spoonbill.Qsid
 import spoonbill.auth.*
 import spoonbill.effect.Effect
 import spoonbill.recovery.*
 import spoonbill.recovery.testkit.*
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.security.transaction.{Direct, TransactionExecutor, TransactionFailure, TransactionProgram, TransactionScopePolicy}
 import spoonbill.server.BrowserSessionToken
 import spoonbill.snapshot.{SchemaId, SchemaVersion, SnapshotFormat, StateSchema, ViewSnapshotStore}

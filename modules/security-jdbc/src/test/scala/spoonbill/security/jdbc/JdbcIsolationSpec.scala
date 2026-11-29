@@ -16,7 +16,7 @@ import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
-import spoonbill.auth.{BrowserOwnership, HostPrincipal}
+import spoonbill.core.auth.{BrowserOwnership, HostPrincipal}
 import spoonbill.effect.Effect
 
 /**

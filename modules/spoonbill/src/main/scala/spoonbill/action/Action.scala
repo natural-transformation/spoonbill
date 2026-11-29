@@ -1,7 +1,7 @@
 package spoonbill.action
 
 import spoonbill.effect.Effect
-import spoonbill.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
 
 final class ActionName private (val value: String):
   override def toString: String = value
@@ -70,12 +70,12 @@ sealed trait PublicActionContext:
    * onResult must capture non-sensitive metadata only.
    */
   def presentSensitive[S](
-    region: spoonbill.sensitive.RegionId,
-    purpose: spoonbill.sensitive.Purpose,
+    region: spoonbill.core.sensitive.RegionId,
+    purpose: spoonbill.core.sensitive.Purpose,
     payload: spoonbill.sensitive.SensitivePayload,
     lifetime: scala.concurrent.duration.FiniteDuration
   )(
-    onResult: spoonbill.sensitive.DisclosureOutcome => StateUpdate[S]
+    onResult: spoonbill.core.sensitive.DisclosureOutcome => StateUpdate[S]
   ): UiOutcome[S]
 
 sealed trait AuthenticatedActionContext[P] extends PublicActionContext:
@@ -144,12 +144,12 @@ object ActionDispatcher:
     def invocationId: InvocationId                              = binding.invocationId
     def connectionId: ConnectionId                              = binding.connectionId
     def presentSensitive[S](
-      region: spoonbill.sensitive.RegionId,
-      purpose: spoonbill.sensitive.Purpose,
+      region: spoonbill.core.sensitive.RegionId,
+      purpose: spoonbill.core.sensitive.Purpose,
       payload: spoonbill.sensitive.SensitivePayload,
       lifetime: scala.concurrent.duration.FiniteDuration
     )(
-      onResult: spoonbill.sensitive.DisclosureOutcome => StateUpdate[S]
+      onResult: spoonbill.core.sensitive.DisclosureOutcome => StateUpdate[S]
     ): UiOutcome[S] =
       val scope = binding.sensitiveScope.getOrElse(throw new spoonbill.server.SessionAccessDenied)
       UiOutcome.PresentSensitive(region, purpose, scope.create(payload, binding.sensitiveOwner), lifetime, onResult)

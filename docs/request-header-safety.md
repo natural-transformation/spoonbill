@@ -103,7 +103,7 @@ and repeated Set-Cookie fields remain supported.
 Regression commands, from the repository's Nix environment:
 
 ```sh
-nix develop -c sbt 'web/testOnly spoonbill.web.RequestSpec spoonbill.web.HeadersSpec' 'http/testOnly spoonbill.http.protocol.Http11Spec' 'spoonbill/testOnly spoonbill.server.internal.services.DeviceIdSpec' 'standalone/testOnly spoonbill.server.StandaloneHeaderSafetySpec'
+nix develop -c sbt 'web/testOnly spoonbill.web.RequestSpec spoonbill.web.HeadersSpec' 'http/testOnly spoonbill.http.protocol.Http11Spec' 'spoonbill/testOnly spoonbill.server.internal.services.DeviceIdSpec' 'standalone/testOnly spoonbill.standalone.StandaloneHeaderSafetySpec'
 ```
 
 The standalone fixture uses real loopback TCP responses with both unguarded and

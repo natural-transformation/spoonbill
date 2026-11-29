@@ -4,7 +4,19 @@ import java.time.Instant
 import java.util.UUID
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
+import spoonbill.core.sensitive.{
+  Audience,
+  ClearReason,
+  DisclosureOutcome,
+  PresentationBinding,
+  PresentationId,
+  PresentationPhase,
+  Purpose,
+  RegionId,
+  SensitiveError,
+  SensitivePresentation
+}
 
 class SensitivePresentationSpec extends AnyFlatSpec with Matchers {
   private def accepted[A](result: Either[SensitiveError, A]): A = result.fold(error => fail(error.toString), identity)

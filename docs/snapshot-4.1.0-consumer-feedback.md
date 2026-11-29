@@ -55,7 +55,7 @@ source behavior and add an old-compiled consumer regression test. Alternatively,
 explicitly select and document a breaking release. The migration guide's
 requirement to recompile every module permits controlled source migrations; it
 does not make an unrecompiled consumer binary compatible. See the changed
-[capability model](../modules/core/src/main/scala/spoonbill/auth/BrowserConfiguration.scala)
+[capability model](../modules/core/src/main/scala/spoonbill/core/auth/BrowserConfiguration.scala)
 and the prior [major-version migration precedent](migration-3.0.md).
 
 ## Consumer correctness evidence

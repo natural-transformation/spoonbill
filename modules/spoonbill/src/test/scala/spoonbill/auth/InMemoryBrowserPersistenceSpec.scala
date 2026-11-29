@@ -7,9 +7,10 @@ import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.util.Using
+import spoonbill.core.auth.{BrowserChallenge, BrowserPersistenceLimits, BrowserReplacementPredecessor, HostPrincipal}
 import spoonbill.Qsid
 import spoonbill.action.InvocationBinding
-import spoonbill.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
 import spoonbill.security.transaction.{OperationError, OperationProtocolException, TransactionFailure}
 import spoonbill.server.BrowserSessionToken
 
@@ -664,6 +665,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
   "Memory transaction types" should "reject a transaction from another provider instance" in {
     scala.compiletime.testing.typeChecks("""
       import spoonbill.auth.*
+      import spoonbill.core.auth.*
       import scala.concurrent.Future
       import java.time.Instant
       import java.util.UUID

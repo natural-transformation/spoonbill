@@ -6,7 +6,7 @@ import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.control.NonFatal
 import spoonbill.auth.BrowserView
-import spoonbill.security.Versions.ViewOwnershipEpoch
+import spoonbill.core.security.Versions.ViewOwnershipEpoch
 import spoonbill.snapshot.ViewSnapshotSession
 
 /** A bounded, thread-safe set of durations with percentiles in milliseconds. */

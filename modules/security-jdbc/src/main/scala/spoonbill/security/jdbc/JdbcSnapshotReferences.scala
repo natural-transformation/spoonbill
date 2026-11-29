@@ -7,7 +7,7 @@ import scala.util.Using
 import spoonbill.auth.BrowserView
 import spoonbill.effect.Effect
 import spoonbill.recovery.*
-import spoonbill.security.Versions.{ViewOwnershipEpoch, ViewRevision}
+import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
 import spoonbill.security.transaction.{OperationError, OperationProtocolException, TransactionFailure}
 import spoonbill.snapshot.{SnapshotIdentity, SnapshotResetReason, ViewSnapshotError}
 
@@ -116,8 +116,8 @@ private[jdbc] final class JdbcSnapshotReferences[F[_], P](
           val identity = for {
             subject <- spoonbill.snapshot.SnapshotKeys.Subject.parse(rows.getString(2)).toOption
             scope   <- spoonbill.snapshot.SnapshotKeys.Scope.parse(rows.getString(3)).toOption
-            security <- spoonbill.security.Versions.SecurityGeneration.fromLong(rows.getLong(5)).toOption
-            slot     <- spoonbill.security.Versions.SlotGeneration.fromLong(rows.getLong(6)).toOption
+            security <- spoonbill.core.security.Versions.SecurityGeneration.fromLong(rows.getLong(5)).toOption
+            slot     <- spoonbill.core.security.Versions.SlotGeneration.fromLong(rows.getLong(6)).toOption
           } yield SnapshotIdentity(subject, scope, rows.getObject(4, classOf[UUID]), security, slot)
           identity.map(value =>
             Row(

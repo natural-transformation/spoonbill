@@ -12,9 +12,10 @@ import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.duration._
 import spoonbill.{Component, Context, Extension, Qsid, Router}
 import spoonbill.auth.*
+import spoonbill.core.auth.{BrowserConfiguration, BrowserProviderScope, HostPrincipal}
 import spoonbill.effect.{Effect, Queue, Stream}
 import spoonbill.internal.TimerTestSupport.{Reports, Worker}
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.{SessionAccessDenied, SpoonbillServiceConfig, StateLoader}
 import spoonbill.state.{StateManager, StateStorage}
 import spoonbill.state.javaSerialization._

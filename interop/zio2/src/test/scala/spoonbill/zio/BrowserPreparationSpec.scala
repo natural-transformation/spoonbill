@@ -7,10 +7,21 @@ import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import scala.concurrent.{ExecutionContext, Future, Promise as ScalaPromise}
 import scala.util.Try
+import spoonbill.core.auth.{
+  BrowserCeremonyPhase,
+  BrowserCeremonyRecord,
+  BrowserChallenge,
+  BrowserContinuation,
+  BrowserOwnership,
+  BrowserProviderCapabilities,
+  BrowserProviderScope,
+  CeremonyId,
+  HostPrincipal
+}
 import spoonbill.Qsid
 import spoonbill.auth.*
 import spoonbill.effect.Effect
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.security.transaction.*
 import spoonbill.server.BrowserSessionToken
 

@@ -2,7 +2,8 @@ package spoonbill.server.internal.services
 
 import java.security.SecureRandom
 import java.util.{Base64, UUID}
-import spoonbill.auth.{BrowserReplacementRequest, CeremonyId}
+import spoonbill.auth.BrowserReplacementRequest
+import spoonbill.core.auth.CeremonyId
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Stream}
 import spoonbill.effect.syntax.*

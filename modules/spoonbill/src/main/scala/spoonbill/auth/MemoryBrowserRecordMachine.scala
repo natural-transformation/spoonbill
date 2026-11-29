@@ -2,9 +2,17 @@ package spoonbill.auth
 
 import java.time.Instant
 import java.util.UUID
+import spoonbill.core.auth.{
+  BrowserCeremonyRecord,
+  BrowserPersistenceLimits,
+  BrowserReplacementPredecessor,
+  BrowserReplacementReservation,
+  BrowserReplacementSlot,
+  CeremonyId
+}
 import spoonbill.Qsid
-import spoonbill.security.Identifiers.ConnectionId
-import spoonbill.security.ViewFence
+import spoonbill.core.security.Identifiers.ConnectionId
+import spoonbill.core.security.ViewFence
 
 /** Immutable records and decisions over a supplied provider time. */
 private[auth] object MemoryBrowserRecordMachine {

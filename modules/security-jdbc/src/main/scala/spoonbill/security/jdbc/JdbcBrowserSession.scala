@@ -4,7 +4,7 @@ import java.security.MessageDigest
 import java.sql.Connection
 import java.time.Instant
 import java.util.UUID
-import spoonbill.auth.HostPrincipalStamp
+import spoonbill.core.auth.HostPrincipalStamp
 
 enum JdbcAuthError {
   case InvalidDigest, InvalidConfiguration, TransactionRequired, NotFound, BindingMismatch

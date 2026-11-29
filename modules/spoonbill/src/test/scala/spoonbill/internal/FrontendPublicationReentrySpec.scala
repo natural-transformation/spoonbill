@@ -4,7 +4,7 @@ import org.scalatest.flatspec.AsyncFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import spoonbill.effect.{Effect, Queue, Reporter}
-import spoonbill.security.Versions.ViewOwnershipEpoch
+import spoonbill.core.security.Versions.ViewOwnershipEpoch
 
 final class FrontendPublicationReentrySpec extends AsyncFlatSpec with Matchers {
   private given Effect[Future] = Effect.futureEffect

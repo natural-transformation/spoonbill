@@ -13,7 +13,7 @@ import scala.concurrent.duration.*
 import spoonbill.*
 import spoonbill.effect.{Effect, Queue, Reporter, Scheduler}
 import spoonbill.effect.syntax.*
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.state.StateManager
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.PathAndQuery

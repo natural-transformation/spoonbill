@@ -8,6 +8,7 @@ import scala.concurrent.ExecutionContext
 import spoonbill.{ActionForms, Context, Router, SensitiveRegion}
 import spoonbill.action.*
 import spoonbill.auth.*
+import spoonbill.core.auth.CeremonyId
 import spoonbill.effect.Effect
 import spoonbill.effect.syntax.*
 import spoonbill.security.transaction.TransactionFailure

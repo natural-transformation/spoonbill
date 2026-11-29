@@ -274,12 +274,12 @@ object Context {
     def focus(id: ElementId): F[Unit]
 
     def presentSensitive(
-      region: spoonbill.sensitive.RegionId,
-      purpose: spoonbill.sensitive.Purpose,
+      region: spoonbill.core.sensitive.RegionId,
+      purpose: spoonbill.core.sensitive.Purpose,
       payload: spoonbill.sensitive.SensitivePayload,
       lifetime: FiniteDuration
-    ): F[spoonbill.sensitive.DisclosureOutcome]
-    def clearSensitive(region: spoonbill.sensitive.RegionId): F[Unit]
+    ): F[spoonbill.core.sensitive.DisclosureOutcome]
+    def clearSensitive(region: spoonbill.core.sensitive.RegionId): F[Unit]
 
     /**
      * Publish message to environment.
@@ -468,7 +468,7 @@ object Context {
       binding: spoonbill.action.InvocationBinding
     ): F[Unit]
     private[spoonbill] def retireReplacement(binding: spoonbill.action.InvocationBinding): F[Unit]
-    private[spoonbill] def recoverReplacement(id: spoonbill.auth.CeremonyId): F[Unit]
+    private[spoonbill] def recoverReplacement(id: spoonbill.core.auth.CeremonyId): F[Unit]
 
     def eventDataAs[T: EventDataDecoder]: F[T]
 
@@ -484,13 +484,13 @@ object Context {
     import spoonbill.effect.syntax._
 
     def presentSensitive(
-      region: spoonbill.sensitive.RegionId,
-      purpose: spoonbill.sensitive.Purpose,
+      region: spoonbill.core.sensitive.RegionId,
+      purpose: spoonbill.core.sensitive.Purpose,
       payload: spoonbill.sensitive.SensitivePayload,
       lifetime: FiniteDuration
-    ): F[spoonbill.sensitive.DisclosureOutcome] =
+    ): F[spoonbill.core.sensitive.DisclosureOutcome] =
       Effect[F].fail(new IllegalStateException("Sensitive presentation requires a guarded browser runtime"))
-    def clearSensitive(region: spoonbill.sensitive.RegionId): F[Unit] =
+    def clearSensitive(region: spoonbill.core.sensitive.RegionId): F[Unit] =
       Effect[F].fail(new IllegalStateException("Sensitive presentation requires a guarded browser runtime"))
 
     private[spoonbill] def submittedFields: F[Vector[(String, String)]] =
@@ -507,7 +507,7 @@ object Context {
     ): F[Unit] =
       Effect[F].fail(new IllegalStateException("Replacement completion requires a guarded runtime"))
     private[spoonbill] def retireReplacement(binding: spoonbill.action.InvocationBinding): F[Unit] = Effect[F].unit
-    private[spoonbill] def recoverReplacement(id: spoonbill.auth.CeremonyId): F[Unit] =
+    private[spoonbill] def recoverReplacement(id: spoonbill.core.auth.CeremonyId): F[Unit] =
       Effect[F].fail(new IllegalStateException("Replacement recovery requires a guarded runtime"))
 
     def imap[S2](lens: Lens[S, S2]): Access[F, S2, M] = new MappedAccess[F, S, S2, M](this, lens)
@@ -559,13 +559,13 @@ object Context {
   class MappedAccess[F[_]: Effect, S1, SN, E](self: Access[F, S1, E], lens: Lens[S1, SN]) extends Access[F, SN, E] {
     mapped =>
     def presentSensitive(
-      region: spoonbill.sensitive.RegionId,
-      purpose: spoonbill.sensitive.Purpose,
+      region: spoonbill.core.sensitive.RegionId,
+      purpose: spoonbill.core.sensitive.Purpose,
       payload: spoonbill.sensitive.SensitivePayload,
       lifetime: FiniteDuration
-    ): F[spoonbill.sensitive.DisclosureOutcome] =
+    ): F[spoonbill.core.sensitive.DisclosureOutcome] =
       self.presentSensitive(region, purpose, payload, lifetime)
-    def clearSensitive(region: spoonbill.sensitive.RegionId): F[Unit]           = self.clearSensitive(region)
+    def clearSensitive(region: spoonbill.core.sensitive.RegionId): F[Unit]           = self.clearSensitive(region)
     private final val read                                                      = lens.read
     private final val write                                                     = lens.write
     def imap[S2](lens: Lens[SN, S2]): Access[F, S2, E]                          = new MappedAccess[F, SN, S2, E](this, lens)
@@ -582,7 +582,7 @@ object Context {
     ): F[Unit] = self.completeReplacement(handoff, binding)
     private[spoonbill] def retireReplacement(binding: spoonbill.action.InvocationBinding): F[Unit] =
       self.retireReplacement(binding)
-    private[spoonbill] def recoverReplacement(id: spoonbill.auth.CeremonyId): F[Unit] = self.recoverReplacement(id)
+    private[spoonbill] def recoverReplacement(id: spoonbill.core.auth.CeremonyId): F[Unit] = self.recoverReplacement(id)
     def eventDataAs[T: EventDataDecoder]: F[T]                                        = self.eventDataAs[T]
     def property(id: Context.ElementId): PropertyHandler[F]                           = self.property(id)
     def valueAs[T: ValueDecoder](id: Context.ElementId): F[T]                         = self.valueAs[T](id)

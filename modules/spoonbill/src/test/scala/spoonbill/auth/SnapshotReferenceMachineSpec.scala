@@ -6,7 +6,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import spoonbill.Qsid
 import spoonbill.recovery.*
-import spoonbill.security.Versions.{ViewOwnershipEpoch, ViewRevision}
+import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
 
 class SnapshotReferenceMachineSpec extends AnyFlatSpec with Matchers {
   import SnapshotReferenceMachine.*

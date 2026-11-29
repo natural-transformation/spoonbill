@@ -10,7 +10,7 @@ import spoonbill.*
 import spoonbill.action.StateUpdate
 import spoonbill.effect.{Effect, Queue, Reporter, Scheduler}
 import spoonbill.effect.syntax.*
-import spoonbill.security.Versions.ViewOwnershipEpoch
+import spoonbill.core.security.Versions.ViewOwnershipEpoch
 import spoonbill.state.{GuardedStateManager, StateDeserializer, StateManager, StateSerializer}
 import spoonbill.state.javaSerialization.*
 import spoonbill.timer.*

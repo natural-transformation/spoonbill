@@ -3,11 +3,19 @@ package spoonbill.auth
 import java.time.Instant
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import scala.annotation.tailrec
+import spoonbill.core.auth.{
+  BrowserAuthorityStamp,
+  BrowserCapacityWarning,
+  BrowserConfiguration,
+  BrowserContinuation,
+  BrowserOwnership,
+  CeremonyId
+}
 import spoonbill.Qsid
 import spoonbill.action.*
 import spoonbill.effect.Effect
 import spoonbill.effect.syntax.*
-import spoonbill.security.Identifiers.ConnectionId
+import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.sensitive.SensitiveAccess
 import spoonbill.server.*
 import spoonbill.snapshot.{ObservedSnapshotWrites, ViewSnapshotSession}
@@ -107,7 +115,7 @@ final class BrowserAuthentication[F[_], S, P](
   // uncertain release. The bound is enforced before dispatching provider claim.
   @volatile private var owned = Map.empty[ConnectionId, Attached]
   // Non-secret stamps live only while corresponding local presentation remains.
-  private var previous = Map.empty[Qsid, (BrowserAuthorityStamp, spoonbill.security.ViewFence)]
+  private var previous = Map.empty[Qsid, (BrowserAuthorityStamp, spoonbill.core.security.ViewFence)]
   private val stopped  = new AtomicBoolean()
   private var reporter: spoonbill.effect.Reporter = spoonbill.effect.Reporter.PrintReporter
   private var warned = Map.empty[String, Boolean]
@@ -371,7 +379,7 @@ final class BrowserAuthentication[F[_], S, P](
                     override val actionAuthority: Option[SessionAuthority[F, ?]] = Some(authority)
                     override val sensitive: Option[SensitiveAccess[F, S]] = sensitiveAccess(view).map { policy =>
                       new SensitiveAccess[F, S] {
-                        def authorize(purpose: spoonbill.sensitive.Purpose, state: S): F[spoonbill.sensitive.Audience] =
+                        def authorize(purpose: spoonbill.core.sensitive.Purpose, state: S): F[spoonbill.core.sensitive.Audience] =
                           withView(owner)(value => check(value).flatMap(_ => policy.authorize(purpose, state)))
                       }
                     }
@@ -400,7 +408,7 @@ final class BrowserAuthentication[F[_], S, P](
                         def commit(receipt: SnapshotRevisionReceipt, candidate: S): F[Unit] =
                           session.commitObserved(receipt, candidate)
                       }
-                    override val ownershipEpoch: Option[spoonbill.security.Versions.ViewOwnershipEpoch] =
+                    override val ownershipEpoch: Option[spoonbill.core.security.Versions.ViewOwnershipEpoch] =
                       Option.when(shared || lease.resetBrowser)(view.fence.epoch)
                     override val outputAdmission: Option[SessionOutputAdmission[F, S]] =
                       Option.when(shared)(new SessionOutputAdmission[F, S] {

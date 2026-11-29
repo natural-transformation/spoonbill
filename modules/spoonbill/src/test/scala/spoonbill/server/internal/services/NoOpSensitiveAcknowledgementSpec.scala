@@ -15,10 +15,11 @@ import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.{ActionForms, Context, Metrics, Qsid, SensitiveRegion}
 import spoonbill.action.*
+import spoonbill.core.sensitive.{Audience, DisclosureOutcome, Purpose, RegionId, SensitiveError}
 import spoonbill.effect.{Effect, Queue}
 import spoonbill.internal.{jsonEscape, ApplicationInstance, Frontend}
-import spoonbill.security.Identifiers.ConnectionId
-import spoonbill.security.Versions.ViewOwnershipEpoch
+import spoonbill.core.security.Identifiers.ConnectionId
+import spoonbill.core.security.Versions.ViewOwnershipEpoch
 import spoonbill.sensitive.*
 import spoonbill.server.*
 import spoonbill.state.javaSerialization.*
