@@ -4,8 +4,8 @@ import java.io.PrintWriter
 import java.lang.reflect.{InvocationTargetException, Method, Proxy}
 import java.sql.{Connection, PreparedStatement, SQLException, SQLFeatureNotSupportedException}
 import java.util.UUID
-import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue, LinkedBlockingQueue, TimeUnit}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue, CountDownLatch, LinkedBlockingQueue, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import java.util.logging.Logger
 import javax.sql.DataSource
 import org.scalatest.matchers.should.Matchers.*
@@ -34,7 +34,37 @@ private[jdbc] final case class LockEvent(stage: LockStage, kind: LockKind, rowKe
 
 private[jdbc] final case class TxRecord(committed: Boolean, backendPid: Int, events: Vector[LockEvent])
 
-private[jdbc] final case class LockProbe(table: String, sql: String, bind: PreparedStatement => Unit)
+private[jdbc] final case class LockProbe(table: String, sql: String, bind: PreparedStatement => Unit) {
+  // The stage that the trace gives statements on this table, so a LockBarrier can name the row lock.
+  def stage: LockStage = JdbcLockTrace.stageOf(table)
+}
+
+/**
+ * A one-use pause in traced statements. The first statement that locks a row of
+ * `stage` FOR UPDATE publishes its backend PID and waits, before it runs, until
+ * the test releases the barrier. Later statements pass at once, so a retry of
+ * the same check never stops here.
+ */
+private[jdbc] final class LockBarrier(stage: LockStage) {
+  private val fired    = new AtomicBoolean()
+  private val pid      = new AtomicInteger()
+  private val reached  = new CountDownLatch(1)
+  private val released = new CountDownLatch(1)
+
+  private def locksStage(event: LockEvent): Boolean = event.stage == stage && event.kind == LockKind.SelectForUpdate
+  def pass(backendPid: Int, event: Option[LockEvent]): Unit =
+    if (event.exists(locksStage) && fired.compareAndSet(false, true)) {
+      pid.set(backendPid)
+      reached.countDown()
+      // Bounded only so that a test which never releases cannot leave this thread behind.
+      if (!released.await(15, TimeUnit.SECONDS)) throw new IllegalStateException("Lock barrier timed out")
+    }
+  // The paused backend's PID. Fails the test when no provider statement reaches the barrier.
+  def awaitReached(): Int =
+    if (reached.await(10, TimeUnit.SECONDS)) pid.get()
+    else fail(s"No provider statement reached the $stage lock barrier")
+  def release(): Unit = released.countDown()
+}
 
 private[jdbc] object JdbcLockTrace {
   private final case class TraceState(held: Set[(LockStage, String)], maxRank: Int)
@@ -46,6 +76,7 @@ private[jdbc] object JdbcLockTrace {
     "spoonbill_browser_view"   -> (LockStage.View, "view_id"),
     "spoonbill_auth_material"  -> (LockStage.Material, "attempt")
   )
+  def stageOf(table: String): LockStage = tableInfo(table)._1
 
   private val insertRx = "(?i)^INSERT\\s+INTO\\s+([a-z_]+)\\s*\\(([^)]+)\\)\\s*VALUES\\s*\\(([^)]+)\\)".r
   private val updateRx = "(?i)^UPDATE\\s+([a-z_]+)\\b".r
@@ -151,8 +182,10 @@ private[jdbc] object JdbcLockTrace {
   private def wrapStatement(
     stmt: PreparedStatement,
     sql: String,
+    pid: Int,
     buf: AtomicReference[Option[Vector[LockEvent]]],
-    recording: AtomicBoolean
+    recording: AtomicBoolean,
+    barrier: AtomicReference[Option[LockBarrier]]
   ): PreparedStatement = {
     val params = new ConcurrentHashMap[Int, Any]()
     proxy(classOf[PreparedStatement]) { (m, argv) =>
@@ -164,8 +197,11 @@ private[jdbc] object JdbcLockTrace {
           }
         case "setNull" if argv.nonEmpty => params.remove(argv(0).asInstanceOf[Int])
         case "clearParameters"          => params.clear()
-        case "executeQuery" | "executeUpdate" | "execute" | "executeBatch" if recording.get() =>
-          classifyEvent(sql, params.asScala.toMap).foreach(ev => buf.updateAndGet(_.map(_ :+ ev)))
+        case "executeQuery" | "executeUpdate" | "execute" | "executeBatch" =>
+          lazy val event = classifyEvent(sql, params.asScala.toMap)
+          if (recording.get()) event.foreach(ev => buf.updateAndGet(_.map(_ :+ ev)))
+          // An armed barrier may hold this statement back before it runs.
+          barrier.get().foreach(_.pass(pid, event))
         case _ => ()
       }
       try m.invoke(stmt, argv*)
@@ -178,7 +214,8 @@ private[jdbc] object JdbcLockTrace {
     pid: Int,
     recording: AtomicBoolean,
     activeTxPids: LinkedBlockingQueue[Int],
-    txRecords: ConcurrentLinkedQueue[TxRecord]
+    txRecords: ConcurrentLinkedQueue[TxRecord],
+    barrier: AtomicReference[Option[LockBarrier]]
   ): Connection = {
     val buf = new AtomicReference(Option.empty[Vector[LockEvent]])
     proxy(classOf[Connection]) { (m, argv) =>
@@ -196,7 +233,7 @@ private[jdbc] object JdbcLockTrace {
         try m.invoke(raw, argv*)
         catch { case e: InvocationTargetException => throw e.getCause }
       if (m.getName == "prepareStatement" && argv.nonEmpty)
-        wrapStatement(res.asInstanceOf[PreparedStatement], argv(0).toString, buf, recording)
+        wrapStatement(res.asInstanceOf[PreparedStatement], argv(0).toString, pid, buf, recording, barrier)
       else res
     }
   }

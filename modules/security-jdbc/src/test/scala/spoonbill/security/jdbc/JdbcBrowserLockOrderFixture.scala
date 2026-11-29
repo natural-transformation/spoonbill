@@ -47,6 +47,7 @@ private[jdbc] class JdbcBrowserLockOrderFixture(using ec: ExecutionContext) exte
   val txRecords         = new ConcurrentLinkedQueue[TxRecord]()
   val recording         = new AtomicBoolean()
   val activeTxPids      = new LinkedBlockingQueue[Int]()
+  private val barrier   = new AtomicReference(Option.empty[LockBarrier])
   private val providers = new ConcurrentLinkedQueue[JdbcBrowserPersistence[Future, String]]()
 
   val sqlRealmShared = "SELECT pg_advisory_xact_lock_shared(hashtextextended(?,0))"
@@ -72,7 +73,7 @@ private[jdbc] class JdbcBrowserLockOrderFixture(using ec: ExecutionContext) exte
 
   val source: DataSource = JdbcLockTrace.dataSource {
     val raw = rawConnection()
-    JdbcLockTrace.traceConnection(raw, JdbcLockTrace.backendPid(raw), recording, activeTxPids, txRecords)
+    JdbcLockTrace.traceConnection(raw, JdbcLockTrace.backendPid(raw), recording, activeTxPids, txRecords, barrier)
   }
 
   private val vault = {
@@ -267,12 +268,21 @@ private[jdbc] class JdbcBrowserLockOrderFixture(using ec: ExecutionContext) exte
     reverseHolder.holding {
       reverseHolder.deferDeadlockDetection()
       reverseHolder.lock(second.sql)(second.bind)
-      val checking = p.authorize(view)
-      awaitBlocked(second.table, Some(reverseHolder.pid))
-      if (checkHoldsBeforeSecondLock) hostHolds.get() shouldBe beforeHolds + 1
-      reverseHolder.lock(first.sql)(first.bind)
-      reverseHolder.release()
-      accepted(await(checking))
+      // PostgreSQL checks a lock wait for deadlock only once, deadlock_timeout after it starts. The provider pauses
+      // before the second row until the test waits on the first, so the provider's one check sees the whole cycle.
+      val gate = new LockBarrier(second.stage)
+      barrier.set(Some(gate))
+      try {
+        val checking    = p.authorize(view)
+        val providerPid = gate.awaitReached()
+        if (checkHoldsBeforeSecondLock) hostHolds.get() shouldBe beforeHolds + 1
+        val locking = Future(reverseHolder.lock(first.sql)(first.bind))
+        awaitBlocked(first.table, Some(providerPid), waiterPid = Some(reverseHolder.pid))
+        gate.release()
+        await(locking)
+        reverseHolder.release()
+        accepted(await(checking))
+      } finally barrier.getAndSet(None).foreach(_.release())
     }
     hostHolds.get() shouldBe beforeHolds + 2
   }
