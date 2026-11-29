@@ -15,10 +15,11 @@ final case class BrowserReplacementPredecessor(
   viewFence: ViewFence
 ) {
   private[auth] def validAt(now: Instant): Boolean =
-    authority.generation >= 0 && authority.sessionId.nonEmpty && authority.host.exists(host =>
-      host.subject.nonEmpty && host.subject.length <= 256 && host.securityVersion >= 0 && host.policyVersion >= 0 &&
-        now.isBefore(host.expiresAt)
-    )
+    authority.bindingKey != null && credentialHash != null && authority.generation >= 0 &&
+      authority.sessionId.nonEmpty && authority.host.exists(host =>
+        host.subject.nonEmpty && host.subject.length <= 256 && host.securityVersion >= 0 && host.policyVersion >= 0 &&
+          now.isBefore(host.expiresAt)
+      )
 }
 
 final case class BrowserReplacementSuccessor(
@@ -53,7 +54,7 @@ final case class BrowserReplacementAttempt(
     val original = captured.host
     val validSuccessor = original.exists { host =>
       successor.principal.subject == host.subject && !captured.sessionId.contains(successor.sessionId) &&
-      successor.credentialHash != predecessor.credentialHash &&
+      successor.credentialHash != null && successor.credentialHash != predecessor.credentialHash &&
       successor.principal.securityVersion >= host.securityVersion &&
       successor.principal.policyVersion >= host.policyVersion &&
       !successor.expiresAt.isAfter(successor.principal.expiresAt)
@@ -159,8 +160,9 @@ final case class BrowserReplacementReservation private[auth] (
   ): Either[BrowserCeremonyError, BrowserReplacementAvailability] = {
     val predecessor = attempt.predecessor
     val captured    = predecessor.authority
-    val knownCredential =
-      suppliedCredentialHash.forall(hash => hash == predecessor.credentialHash || hash == successor.credentialHash)
+    val knownCredential = suppliedCredentialHash.forall(hash =>
+      hash != null && (hash == predecessor.credentialHash || hash == successor.credentialHash)
+    )
     if (scope != predecessor.scope || bindingKey != captured.bindingKey || !knownCredential)
       Left(BrowserCeremonyError.Denied)
     else {

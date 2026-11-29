@@ -22,6 +22,22 @@ class Sha256DigestSpec extends AnyFlatSpec with Matchers {
     Sha256Digest.fromBytes(new Array[Byte](32)).isRight shouldBe true
   }
 
+  it should "keep its length and its own bytes when JVM code calls the constructor" in {
+    // Scala's private constructor is public in bytecode, so Java code can call it.
+    val constructor = classOf[Sha256Digest].getDeclaredConstructor(classOf[Array[Byte]])
+    constructor.setAccessible(true)
+    for (input <- Vector(new Array[Byte](31), new Array[Byte](33), null)) {
+      val refused = intercept[java.lang.reflect.InvocationTargetException](constructor.newInstance(input))
+      refused.getCause shouldBe an[IllegalArgumentException]
+    }
+    val input  = Array.fill[Byte](32)(1)
+    val digest = constructor.newInstance(input)
+    val stored = Map(digest -> "stored")
+    input(0) = 9
+    digest shouldBe accepted(Sha256Digest.fromBytes(Array.fill[Byte](32)(1)))
+    stored.get(accepted(Sha256Digest.fromBytes(Array.fill[Byte](32)(1)))) shouldBe Some("stored")
+  }
+
   it should "compare by content, so it can key a map" in {
     val first = accepted(Sha256Digest.fromBytes(Array.fill[Byte](32)(1)))
     val same  = accepted(Sha256Digest.fromBytes(Array.fill[Byte](32)(1)))

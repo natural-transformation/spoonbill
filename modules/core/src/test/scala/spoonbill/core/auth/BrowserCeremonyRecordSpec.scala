@@ -27,6 +27,11 @@ class BrowserCeremonyRecordSpec extends AnyFlatSpec with Matchers {
     record.challenge shouldBe None
   }
 
+  it should "refuse a missing binding key, both in the record and in a presented binding" in {
+    an[IllegalArgumentException] should be thrownBy record.copy(bindingKey = null)
+    record.validate(null, 3L, "login", time) shouldBe Left(BrowserCeremonyError.Denied)
+  }
+
   it should "bind a challenge once without modifying the original or refreshing captured facts" in {
     val bound = accepted(record.bind(challenge))
     bound.id shouldBe record.id

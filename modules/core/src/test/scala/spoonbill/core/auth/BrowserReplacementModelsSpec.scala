@@ -95,15 +95,18 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "reject invalid captured authority and a predecessor still authorized after mutation" in {
-    // A binding key or credential hash of the wrong length cannot be built at all (Sha256DigestSpec).
+    // A binding key or credential hash of the wrong length cannot be built at all (Sha256DigestSpec);
+    // a missing one is refused here.
     val invalid = Vector(
+      predecessor.copy(authority = predecessor.authority.copy(bindingKey = null)),
       predecessor.copy(authority = predecessor.authority.copy(generation = -1L)),
       predecessor.copy(authority = predecessor.authority.copy(sessionId = None)),
       predecessor.copy(authority = predecessor.authority.copy(host = None)),
       predecessor.copy(authority = predecessor.authority.copy(host = Some(principal.copy(subject = "")))),
       predecessor.copy(authority = predecessor.authority.copy(host = Some(principal.copy(securityVersion = -1L)))),
       predecessor.copy(authority = predecessor.authority.copy(host = Some(principal.copy(policyVersion = -1L)))),
-      predecessor.copy(authority = predecessor.authority.copy(host = Some(principal.copy(expiresAt = now))))
+      predecessor.copy(authority = predecessor.authority.copy(host = Some(principal.copy(expiresAt = now)))),
+      predecessor.copy(credentialHash = null)
     )
     invalid.foreach { captured =>
       val value = attempt.copy(
@@ -133,10 +136,11 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "reject account switching, reused credentials or sessions, backward versions and invalid successor lifetime" in {
-    // A successor hash of the wrong length cannot be built at all (Sha256DigestSpec).
+    // A successor hash of the wrong length cannot be built at all (Sha256DigestSpec); a missing one is refused.
     Vector(
       successor.copy(sessionId = uuid(3)),
       successor.copy(credentialHash = oldCredential),
+      successor.copy(credentialHash = null),
       successor.copy(principal = successor.principal.copy(subject = "other")),
       successor.copy(principal = successor.principal.copy(securityVersion = 6L)),
       successor.copy(principal = successor.principal.copy(policyVersion = 1L)),
@@ -224,7 +228,7 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
     reservation.attempt.ceremony.phase shouldBe BrowserCeremonyPhase.Committed
   }
 
-  it should "deny foreign recovery and a supplied unrelated credential without a missing-cookie fallback" in {
+  it should "deny foreign recovery and supplied unrelated or missing credentials without a missing-cookie fallback" in {
     val reservation = accepted(prepare())
     recover(reservation, observedScope = scope.copy(cookieNamespace = "other")) shouldBe Left(
       BrowserCeremonyError.Denied
@@ -232,11 +236,13 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
     recover(reservation, observedBinding = Sha256Digest.ofUtf8("other binding")) shouldBe Left(
       BrowserCeremonyError.Denied
     )
-    // A malformed credential hash cannot reach this decision: a digest holds exactly 32 bytes.
-    val unrelated = Sha256Digest.ofUtf8("unrelated credential")
-    recover(reservation, credential = Some(unrelated)) shouldBe Left(BrowserCeremonyError.Denied)
-    recover(reservation, credential = Some(unrelated), material = false, remaining = 0) shouldBe Left(
-      BrowserCeremonyError.Denied
-    )
+    // A credential hash of the wrong length cannot reach this decision: a digest holds exactly 32 bytes.
+    // A supplied but missing one is refused like an unrelated one, never treated as no credential.
+    Vector(Sha256Digest.ofUtf8("unrelated credential"), null).foreach { hash =>
+      recover(reservation, credential = Some(hash)) shouldBe Left(BrowserCeremonyError.Denied)
+      recover(reservation, credential = Some(hash), material = false, remaining = 0) shouldBe Left(
+        BrowserCeremonyError.Denied
+      )
+    }
   }
 }

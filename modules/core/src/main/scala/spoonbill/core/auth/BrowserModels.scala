@@ -70,7 +70,7 @@ final case class BrowserCeremonyRecord(
   challenge: Option[BrowserChallenge] = None,
   phase: BrowserCeremonyPhase = BrowserCeremonyPhase.Begun
 ) {
-  require(generation >= 0)
+  require(bindingKey != null && generation >= 0)
   require(purpose.nonEmpty && purpose.length <= 96)
 
   def validate(

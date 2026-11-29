@@ -15,7 +15,12 @@ enum DigestError {
  * match. The length check does not establish entropy, and holding a digest
  * establishes no authority.
  */
-final class Sha256Digest private (private val value: Array[Byte]) {
+final class Sha256Digest private (input: Array[Byte]) {
+  // Scala's `private` does not reach the JVM: Java code can call this
+  // constructor. So the constructor itself checks the length and keeps its own
+  // copy; the factories only add the typed error.
+  require(input != null && input.length == Sha256Digest.Length, "A SHA-256 digest is exactly 32 bytes")
+  private val value: Array[Byte] = input.clone()
 
   /** A copy, so no caller can change the digest. */
   def bytes: Array[Byte]        = value.clone()
@@ -32,7 +37,7 @@ object Sha256Digest {
 
   /** A digest that was stored or received. The bytes are copied. */
   def fromBytes(value: Array[Byte]): Either[DigestError, Sha256Digest] =
-    if (value.length == Length) Right(new Sha256Digest(value.clone())) else Left(DigestError.InvalidLength)
+    if (value.length == Length) Right(new Sha256Digest(value)) else Left(DigestError.InvalidLength)
 
   /** The digest of the UTF-8 bytes of a text. */
   def ofUtf8(text: String): Sha256Digest =
