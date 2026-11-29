@@ -3,7 +3,7 @@
 Date: 2026-10-10.
 
 > [!NOTE]
-> Historical review record: the v3 `misc/browser-auth-baseline` reference and `scripts/test-browser-auth-baseline.sh` were retired in Spoonbill 12.0 Phase 0. File paths below are kept as inline code for historical context.
+> Historical review record: the v3 `misc/browser-auth-baseline` reference and `scripts/test-browser-auth-baseline.sh` were removed for Spoonbill 12.0. File paths below are kept as inline code for historical context.
 
 Current disposition: **all six original findings are closed**. The final
 `prependListener` change resolves the shutdown ordering edge case, and its

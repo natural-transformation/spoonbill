@@ -19,12 +19,16 @@ import spoonbill.security.Identifiers.{ConnectionId, InvocationId}
  * contention observed via `pg_stat_activity` and `pg_locks`.
  *
  * Scope of the traces: prepare (admission and settlement), recover, deliver, authorize (shared and
- * exclusive), prepareReplacement and recoverReplacement. Begin, capture (with the retention sweep it
- * may run), claim, release, logout and maintenance are not traced, and some of them issue statements
- * in an order the checker rejects. A trace records each statement when it is executed, before it
- * runs, so it shows statement order, not which rows were locked. The classifier reads only statements
- * that start with INSERT, UPDATE or DELETE, or select FOR UPDATE: DML inside a WITH clause and the
- * KEY SHARE locks that foreign keys take are not seen.
+ * exclusive), prepareReplacement and recoverReplacement. No other operation is traced, among them
+ * begin, beginReplacement, capture, claim, release, logout and maintenance. Begin, maintenance and
+ * the retention sweep that begin, capture and claim may run issue statements in an order the checker
+ * rejects. A trace records an event for each statement the classifier reads, when the statement is
+ * executed and before it runs, so it shows statement order, not which rows were locked. The
+ * classifier reads the realm's advisory-lock calls, statements that start with INSERT INTO, UPDATE
+ * or DELETE FROM one of the five ordered tables, and other statements that select from an ordered
+ * table FOR UPDATE. It does not see DML in a statement that starts with WITH, statements on other
+ * tables (session, completion, replacement and retention rows, for example), or the KEY SHARE locks
+ * that foreign keys take.
  */
 class JdbcBrowserLockOrderSpec extends AnyFlatSpec with Matchers {
   import JdbcBrowserLockOrderFixture.*
@@ -42,22 +46,22 @@ class JdbcBrowserLockOrderSpec extends AnyFlatSpec with Matchers {
   }
 
   "Row-key monotonic validator" should
-    "reject unscoped DML (MD), out-of-order DML (MF), and delayed successor FOR UPDATE (MH)" in {
-      val md = Vector(
+    "reject unscoped DML, out-of-order DML, and a delayed successor FOR UPDATE" in {
+      val unscopedDml = Vector(
         LockEvent(RealmExclusive, LockKind.Advisory, Some("r")),
         LockEvent(View, LockKind.Update, None),
         LockEvent(Ceremony, LockKind.SelectForUpdate, Some("c1"))
       )
-      JdbcLockTrace.checkMonotonicRowLocks(md).isLeft shouldBe true
+      JdbcLockTrace.checkMonotonicRowLocks(unscopedDml).isLeft shouldBe true
 
-      val mf = Vector(
+      val outOfOrderDml = Vector(
         LockEvent(RealmShared, LockKind.Advisory, Some("r")),
         LockEvent(View, LockKind.Update, Some("v1")),
         LockEvent(Host, LockKind.SelectForUpdate, Some("h1"))
       )
-      JdbcLockTrace.checkMonotonicRowLocks(mf).isLeft shouldBe true
+      JdbcLockTrace.checkMonotonicRowLocks(outOfOrderDml).isLeft shouldBe true
 
-      val mh = Vector(
+      val delayedSuccessorLock = Vector(
         LockEvent(RealmExclusive, LockKind.Advisory, Some("r")),
         LockEvent(Ceremony, LockKind.SelectForUpdate, Some("c1")),
         LockEvent(Host, LockKind.SelectForUpdate, Some("pred")),
@@ -66,7 +70,7 @@ class JdbcBrowserLockOrderSpec extends AnyFlatSpec with Matchers {
         LockEvent(View, LockKind.SelectForUpdate, Some("v1")),
         LockEvent(Host, LockKind.SelectForUpdate, Some("succ"))
       )
-      JdbcLockTrace.checkMonotonicRowLocks(mh).isLeft shouldBe true
+      JdbcLockTrace.checkMonotonicRowLocks(delayedSuccessorLock).isLeft shouldBe true
     }
 
   "Missing-row lock probe" should "fail instead of reporting locked or busy when a probe matches zero rows" in Using

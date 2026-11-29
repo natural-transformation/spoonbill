@@ -13,7 +13,7 @@
   stream only with fs2 3.2.13 or later; an older fs2 never ends such a stream.
 - Fix: `InMemoryBrowserPersistence` erases an ordinary login's delivery
   material at its last permitted delivery, as the JDBC provider does. Such
-  material no longer counts toward the `deliveryMaterials` limit until its
+  material used to count toward the `deliveryMaterials` limit until its
   deadline. A cookie that was already delivered can still be activated until
   that deadline.
 
