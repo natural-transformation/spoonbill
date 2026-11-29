@@ -7,7 +7,8 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 // A file URL percent-encodes a space in the checkout path; Bash needs the decoded path.
-const script = fileURLToPath(new URL('./performance-support/package-layout.sh', import.meta.url));
+const probeBeside = moduleUrl => fileURLToPath(new URL('./performance-support/package-layout.sh', moduleUrl));
+const script = probeBeside(import.meta.url);
 
 /** Builds a checkout from `{path: content}` and runs the layout probe on it. */
 function layoutOf(files) {
@@ -21,6 +22,14 @@ function layoutOf(files) {
     return {status: run.status, output: run.stdout.trim(), error: run.stderr.trim()};
   } finally { rmSync(root, {recursive: true, force: true}); }
 }
+
+test('the probe is found from a checkout whose path holds a space', () => {
+  // CI checks out to a path without a space, so this case keeps the decoding covered there too.
+  assert.equal(
+    probeBeside('file:///work/Spoonbill%20work/misc/package-layout-tests.mjs'),
+    '/work/Spoonbill work/misc/performance-support/package-layout.sh',
+  );
+});
 
 const build = {'build.sbt': 'lazy val root = project\n'};
 

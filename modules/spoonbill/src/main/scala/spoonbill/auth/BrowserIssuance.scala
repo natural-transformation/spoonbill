@@ -7,6 +7,7 @@ import java.util.{Base64, UUID}
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import spoonbill.core.auth.BrowserProviderScope
+import spoonbill.core.security.Sha256Digest
 import spoonbill.server.BrowserSessionToken
 
 /** Compact permanent issuance state; callers serialize and persist the counter. */
@@ -31,17 +32,16 @@ private[spoonbill] object BrowserIssuance {
     issuerKey: Array[Byte],
     raw: BrowserSessionToken,
     scope: BrowserProviderScope,
-    binding: Vector[Byte],
+    binding: Sha256Digest,
     attempt: UUID
   ): BrowserSessionToken = {
     require(issuerKey.length == 32, "Browser issuance key must be 32 bytes")
-    require(binding.size == 32, "Binding digest must be 32 bytes")
     val fields = Vector("spoonbill-browser-issuance-v2", scope.realm, scope.cookieNamespace).map(_.getBytes(UTF_8))
     val rawBytes = Base64.getUrlDecoder.decode(raw.value)
     val payload = ByteBuffer.allocate(fields.map(_.length + 4).sum + rawBytes.length + 32 + 16)
     fields.foreach { value => payload.putInt(value.length); payload.put(value) }
     payload.put(rawBytes)
-    payload.put(binding.toArray)
+    payload.put(binding.bytes)
     payload.putLong(attempt.getMostSignificantBits)
     payload.putLong(attempt.getLeastSignificantBits)
     val derived = try {

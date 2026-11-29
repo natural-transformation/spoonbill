@@ -10,6 +10,7 @@ import scala.util.control.NonFatal
 import spoonbill.core.auth.HostPrincipalStamp
 import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
 import spoonbill.snapshot.{SnapshotFormat, SnapshotIdentity, ViewSnapshotError}
+import spoonbill.core.security.Sha256Digest
 
 /**
  * PostgreSQL-backed, blocking JDBC adapter. Main sources depend only on JDBC.
@@ -66,7 +67,7 @@ final class JdbcBrowserSessions private[jdbc] (
     acknowledged: Boolean,
     replacement: Option[HostPrincipalStamp]
   )
-  private case class View(binding: Digest256, owner: Option[UUID], epoch: Long, snapshotRevision: Long)
+  private case class View(binding: Sha256Digest, owner: Option[UUID], epoch: Long, snapshotRevision: Long)
 
   private[jdbc] def snapshotRealm: String           = realm
   private[jdbc] def snapshotCookieNamespace: String = cookieNamespace
@@ -77,10 +78,10 @@ final class JdbcBrowserSessions private[jdbc] (
    */
   def snapshots[P](
     viewId: String,
-    bindingHash: Digest256,
+    bindingHash: Sha256Digest,
     ownerId: UUID,
     ownerEpoch: ViewOwnershipEpoch,
-    tokenHash: Digest256,
+    tokenHash: Sha256Digest,
     identity: SnapshotIdentity,
     format: SnapshotFormat[P],
     identityCheck: HostSnapshotIdentity
@@ -89,10 +90,10 @@ final class JdbcBrowserSessions private[jdbc] (
 
   private[jdbc] def withSnapshotView[A](
     viewId: String,
-    bindingHash: Digest256,
+    bindingHash: Sha256Digest,
     ownerId: UUID,
     ownerEpoch: ViewOwnershipEpoch,
-    tokenHash: Digest256,
+    tokenHash: Sha256Digest,
     identity: SnapshotIdentity,
     identityCheck: HostSnapshotIdentity
   )(
@@ -167,7 +168,7 @@ final class JdbcBrowserSessions private[jdbc] (
    * lineage; this initial adapter expects the stable host binding hash for that
    * lineage.
    */
-  def openSlot(bindingHash: Digest256): Either[JdbcAuthError, Long] = transaction { connection =>
+  def openSlot(bindingHash: Sha256Digest): Either[JdbcAuthError, Long] = transaction { connection =>
     checkManagedCreation(connection)
     statement(
       connection,
@@ -187,7 +188,7 @@ final class JdbcBrowserSessions private[jdbc] (
    * or retry it after verification to evade a racing logout. prepare MUST still
    * lock the slot and check expectedSlotGeneration in the host transaction.
    */
-  def captureExistingSlotGeneration(bindingHash: Digest256): Either[JdbcAuthError, Long] =
+  def captureExistingSlotGeneration(bindingHash: Sha256Digest): Either[JdbcAuthError, Long] =
     try {
       val connection = dataSource.getConnection
       // ALLOW-VAR: synchronous owner-thread observation used only for safe disposal.
@@ -320,7 +321,7 @@ final class JdbcBrowserSessions private[jdbc] (
    * A race after this decision can install a stale cookie; activation rejects
    * it.
    */
-  def delivery(completionId: UUID, bindingHash: Digest256): Either[JdbcAuthError, DeliveryPermit] = transaction {
+  def delivery(completionId: UUID, bindingHash: Sha256Digest): Either[JdbcAuthError, DeliveryPermit] = transaction {
     connection =>
       checkManagedCreation(connection)
       val now = clock()
@@ -343,11 +344,11 @@ final class JdbcBrowserSessions private[jdbc] (
    * The first successful slot activation CAS wins. An active-cookie retry
    * validates the existing session even after completion delivery has expired.
    */
-  def activate(tokenHash: Digest256, bindingHash: Digest256): Either[JdbcAuthError, ActiveBrowserSession] =
+  def activate(tokenHash: Sha256Digest, bindingHash: Sha256Digest): Either[JdbcAuthError, ActiveBrowserSession] =
     transaction(connection => Right(activateIn(connection, tokenHash, bindingHash)))
 
   /** Activate within a supplied outer transaction. Refusal must abort it. */
-  def activateIn(connection: Connection, tokenHash: Digest256, bindingHash: Digest256): ActiveBrowserSession = {
+  def activateIn(connection: Connection, tokenHash: Sha256Digest, bindingHash: Sha256Digest): ActiveBrowserSession = {
     checkManagedCreation(connection)
     if (connection.getAutoCommit) throw new JdbcAuthException(JdbcAuthError.TransactionRequired)
     val now = clock()
@@ -423,7 +424,7 @@ final class JdbcBrowserSessions private[jdbc] (
     result.fold(error => throw new JdbcAuthException(error), identity)
   }
 
-  def validate(tokenHash: Digest256, bindingHash: Digest256): Either[JdbcAuthError, ActiveBrowserSession] =
+  def validate(tokenHash: Sha256Digest, bindingHash: Sha256Digest): Either[JdbcAuthError, ActiveBrowserSession] =
     transaction { connection =>
       checkManagedCreation(connection)
       val now = clock()
@@ -447,8 +448,8 @@ final class JdbcBrowserSessions private[jdbc] (
    * refresh either from a newer request or browser cookie.
    */
   def authorize[P](
-    bindingHash: Digest256,
-    tokenHash: Option[Digest256],
+    bindingHash: Sha256Digest,
+    tokenHash: Option[Sha256Digest],
     authorization: HostSessionAuthorization[P],
     expectedGeneration: Option[Long] = None,
     viewFence: Option[JdbcViewFence] = None,
@@ -465,8 +466,8 @@ final class JdbcBrowserSessions private[jdbc] (
    */
   def authorizeIn[P](
     connection: Connection,
-    bindingHash: Digest256,
-    tokenHash: Option[Digest256],
+    bindingHash: Sha256Digest,
+    tokenHash: Option[Sha256Digest],
     authorization: HostSessionAuthorization[P],
     expectedGeneration: Option[Long] = None,
     viewFence: Option[JdbcViewFence] = None,
@@ -480,8 +481,8 @@ final class JdbcBrowserSessions private[jdbc] (
    */
   private[jdbc] def authorizeObservedIn[P](
     connection: Connection,
-    bindingHash: Digest256,
-    tokenHash: Option[Digest256],
+    bindingHash: Sha256Digest,
+    tokenHash: Option[Sha256Digest],
     authorization: HostSessionAuthorization[P],
     expectedGeneration: Option[Long],
     viewFence: Option[JdbcViewFence],
@@ -557,8 +558,8 @@ final class JdbcBrowserSessions private[jdbc] (
    */
   private[jdbc] def authorizeHeldIn[P](
     connection: Connection,
-    bindingHash: Digest256,
-    tokenHash: Digest256,
+    bindingHash: Sha256Digest,
+    tokenHash: Sha256Digest,
     expectedGeneration: Long,
     fence: JdbcViewFence,
     lockHost: UUID => Option[JdbcHeldResolution[P]],
@@ -609,10 +610,10 @@ final class JdbcBrowserSessions private[jdbc] (
    * Caller has validated the binding cookie and same-origin/CSRF contract.
    * Logout targets the slot, including all pending outcomes at its generation.
    */
-  def logout(bindingHash: Digest256): Either[JdbcAuthError, Long] =
+  def logout(bindingHash: Sha256Digest): Either[JdbcAuthError, Long] =
     transaction(connection => Right(logoutIn(connection, bindingHash)))
 
-  def logoutIn(connection: Connection, bindingHash: Digest256): Long = {
+  def logoutIn(connection: Connection, bindingHash: Sha256Digest): Long = {
     if (connection.getAutoCommit) throw new JdbcAuthException(JdbcAuthError.TransactionRequired)
     val result = slot(connection, bindingHash).toRight(JdbcAuthError.NotFound).flatMap { current =>
       nextGeneration(current).map { next =>
@@ -668,18 +669,18 @@ final class JdbcBrowserSessions private[jdbc] (
    * Inactive rows are retained as tombstones; retention/cleanup is a separate
    * operational policy, not a silent reset of replay/fencing history.
    */
-  def claimView(viewId: String, bindingHash: Digest256, ownerId: UUID): Either[JdbcAuthError, Long] =
+  def claimView(viewId: String, bindingHash: Sha256Digest, ownerId: UUID): Either[JdbcAuthError, Long] =
     claim(viewId, bindingHash, ownerId, existingOnly = false)
 
   /**
    * Resume an existing durable view without allocating arbitrary client IDs.
    */
-  def claimExistingView(viewId: String, bindingHash: Digest256, ownerId: UUID): Either[JdbcAuthError, Long] =
+  def claimExistingView(viewId: String, bindingHash: Sha256Digest, ownerId: UUID): Either[JdbcAuthError, Long] =
     claim(viewId, bindingHash, ownerId, existingOnly = true)
 
   private def claim(
     viewId: String,
-    bindingHash: Digest256,
+    bindingHash: Sha256Digest,
     ownerId: UUID,
     existingOnly: Boolean
   ): Either[JdbcAuthError, Long] =
@@ -726,7 +727,7 @@ final class JdbcBrowserSessions private[jdbc] (
    * Runtime state/output receivers must check the epoch when applying results;
    * in-flight domain writes require their own transaction/idempotency contract.
    */
-  def validateView(viewId: String, bindingHash: Digest256, ownerId: UUID, epoch: Long): Either[JdbcAuthError, Unit] =
+  def validateView(viewId: String, bindingHash: Sha256Digest, ownerId: UUID, epoch: Long): Either[JdbcAuthError, Unit] =
     if (!validViewId(viewId)) Left(JdbcAuthError.InvalidViewId)
     else
       transaction { connection =>
@@ -738,7 +739,7 @@ final class JdbcBrowserSessions private[jdbc] (
         }
       }
 
-  def releaseView(viewId: String, bindingHash: Digest256, ownerId: UUID, epoch: Long): Either[JdbcAuthError, Unit] =
+  def releaseView(viewId: String, bindingHash: Sha256Digest, ownerId: UUID, epoch: Long): Either[JdbcAuthError, Unit] =
     if (!validViewId(viewId)) Left(JdbcAuthError.InvalidViewId)
     else
       transaction { connection =>
@@ -765,7 +766,7 @@ final class JdbcBrowserSessions private[jdbc] (
   private def validViewId(value: String): Boolean =
     value.nonEmpty && value.length <= 192 && value.forall(character => character >= ' ' && character <= '~')
 
-  private def checkView(value: View, binding: Digest256, owner: UUID, epoch: Long): Either[JdbcAuthError, Unit] =
+  private def checkView(value: View, binding: Sha256Digest, owner: UUID, epoch: Long): Either[JdbcAuthError, Unit] =
     if (value.binding != binding) Left(JdbcAuthError.BindingMismatch)
     else if (value.epoch != epoch || !value.owner.contains(owner)) Left(JdbcAuthError.StaleViewFence)
     else Right(())
@@ -780,7 +781,7 @@ final class JdbcBrowserSessions private[jdbc] (
       Using.resource(query.executeQuery()) { result =>
         if (!result.next()) None
         else {
-          val binding = Digest256
+          val binding = Sha256Digest
             .fromBytes(result.getBytes(1))
             .fold(_ => throw new JdbcAuthException(JdbcAuthError.StorageFailure), identity)
           Some(View(binding, Option(result.getObject(2, classOf[UUID])), result.getLong(3), result.getLong(4)))
@@ -788,7 +789,7 @@ final class JdbcBrowserSessions private[jdbc] (
       }
     }
 
-  private def activeViewCount(connection: Connection, binding: Digest256): Long =
+  private def activeViewCount(connection: Connection, binding: Sha256Digest): Long =
     statement(
       connection,
       """SELECT COUNT(*) FROM spoonbill_browser_view
@@ -803,7 +804,7 @@ final class JdbcBrowserSessions private[jdbc] (
   private def checkHost(
     connection: Connection,
     row: Row,
-    binding: Digest256,
+    binding: Sha256Digest,
     now: Instant
   ): Either[JdbcAuthError, Unit] =
     if (row.prepared.bindingHash != binding) Left(JdbcAuthError.BindingMismatch)
@@ -835,7 +836,7 @@ final class JdbcBrowserSessions private[jdbc] (
     }
 
   /** Expired reservations remain fences until the slot generation advances. */
-  private[jdbc] def pendingReplacement(connection: Connection, binding: Digest256, generation: Long): Option[UUID] =
+  private[jdbc] def pendingReplacement(connection: Connection, binding: Sha256Digest, generation: Long): Option[UUID] =
     statement(
       connection,
       """SELECT successor_session_id FROM spoonbill_browser_replacement
@@ -864,7 +865,7 @@ final class JdbcBrowserSessions private[jdbc] (
   private def scope(query: PreparedStatement): Unit = { query.setString(1, realm); query.setString(2, cookieNamespace) }
   private def micros(value: Instant): Instant       = value.truncatedTo(ChronoUnit.MICROS)
 
-  private def slot(connection: Connection, binding: Digest256): Option[Slot] =
+  private def slot(connection: Connection, binding: Sha256Digest): Option[Slot] =
     statement(
       connection,
       """SELECT generation, current_session_id FROM spoonbill_browser_slot
@@ -878,7 +879,7 @@ final class JdbcBrowserSessions private[jdbc] (
 
   private def rowByCompletion(connection: Connection, id: UUID): Option[Row] =
     row(connection, "c.completion_id = ?")(_.setObject(3, id))
-  private def rowByToken(connection: Connection, hash: Digest256): Option[Row] =
+  private def rowByToken(connection: Connection, hash: Sha256Digest): Option[Row] =
     row(connection, "s.token_hash = ?")(_.setBytes(3, hash.bytes))
 
   private def row(connection: Connection, selector: String)(bind: PreparedStatement => Unit): Option[Row] =
@@ -898,7 +899,7 @@ final class JdbcBrowserSessions private[jdbc] (
       Using.resource(query.executeQuery()) { result =>
         if (!result.next()) None
         else {
-          def digest(column: String): Digest256 = Digest256
+          def digest(column: String): Sha256Digest = Sha256Digest
             .fromBytes(result.getBytes(column))
             .fold(_ => throw new JdbcAuthException(JdbcAuthError.StorageFailure), identity)
           val prepared = PreparedBrowserSession(

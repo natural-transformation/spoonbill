@@ -5,7 +5,7 @@ import java.time.Instant
 import java.util.UUID
 import scala.util.Using
 import scala.util.control.NonFatal
-import spoonbill.core.security.{GrantDefinition, InvocationStatus, OperationBinding, ReservationPolicy}
+import spoonbill.core.security.{GrantDefinition, InvocationStatus, OperationBinding, ReservationPolicy, Sha256Digest}
 import spoonbill.security.*
 import spoonbill.core.security.Identifiers.*
 import spoonbill.core.security.Versions.*
@@ -110,7 +110,7 @@ final class JdbcOperationOutcomes(maxOutcomesPerSubject: Int = 2048)
       Instant.ofEpochSecond(rows.getLong("expires_at_seconds"), rows.getInt("expires_at_nanos").toLong),
       ReservationPolicy.valueOf(rows.getString("policy")))
     val invocation = OperationInvocation(InvocationId.fromUuid(uuid("invocation_id")), grantId, binding,
-      RequestDigest.fromBytes(rows.getBytes("request_digest")).fold(_ => refuse(OperationError.StorageFailure), identity))
+      Sha256Digest.fromBytes(rows.getBytes("request_digest")).fold(_ => refuse(OperationError.StorageFailure), identity))
     StoredOperation(PreparedOperation(definition, invocation, PreparationKind.valueOf(rows.getString("kind"))),
       InvocationStatus.valueOf(rows.getString("status")))
   }

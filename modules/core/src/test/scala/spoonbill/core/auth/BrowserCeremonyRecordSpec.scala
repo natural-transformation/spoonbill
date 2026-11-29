@@ -4,10 +4,11 @@ import java.time.Instant
 import java.util.UUID
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+import spoonbill.core.security.Sha256Digest
 
 class BrowserCeremonyRecordSpec extends AnyFlatSpec with Matchers {
   private val time    = Instant.parse("2026-10-11T00:00:00Z")
-  private val binding = Vector.fill[Byte](32)(1)
+  private val binding = Sha256Digest.ofUtf8("binding")
   private val record =
     BrowserCeremonyRecord(CeremonyId(new UUID(0L, 1L)), new UUID(0L, 2L), binding, 3L, "login", time.plusSeconds(60))
   private val challenge = BrowserChallenge("subject", 7L, 2L, "factor")
@@ -17,13 +18,18 @@ class BrowserCeremonyRecordSpec extends AnyFlatSpec with Matchers {
   "Pure ceremony decisions" should "validate exact authority and reject the expiry boundary deterministically" in {
     (1 to 10).foreach { _ =>
       record.validate(binding, 3L, "login", time) shouldBe Right(())
-      record.validate(binding.updated(0, 2.toByte), 3L, "login", time) shouldBe Left(BrowserCeremonyError.Denied)
+      record.validate(Sha256Digest.ofUtf8("other binding"), 3L, "login", time) shouldBe Left(BrowserCeremonyError.Denied)
       record.validate(binding, 4L, "login", time) shouldBe Left(BrowserCeremonyError.Denied)
       record.validate(binding, 3L, "reset", time) shouldBe Left(BrowserCeremonyError.Denied)
       record.validate(binding, 3L, "login", record.expiresAt) shouldBe Left(BrowserCeremonyError.Expired)
     }
     record.phase shouldBe BrowserCeremonyPhase.Begun
     record.challenge shouldBe None
+  }
+
+  it should "refuse a missing binding key, both in the record and in a presented binding" in {
+    an[IllegalArgumentException] should be thrownBy record.copy(bindingKey = null)
+    record.validate(null, 3L, "login", time) shouldBe Left(BrowserCeremonyError.Denied)
   }
 
   it should "bind a challenge once without modifying the original or refreshing captured facts" in {

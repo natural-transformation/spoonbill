@@ -10,7 +10,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.compiletime.testing.typeChecks
 import scala.concurrent.{Await, ExecutionContext, Future, blocking}
 import scala.concurrent.duration.*
-import spoonbill.core.security.{InvocationStatus, OperationBinding}
+import spoonbill.core.security.{InvocationStatus, OperationBinding, Sha256Digest}
 import spoonbill.effect.Effect
 import spoonbill.core.security.Identifiers.*
 import spoonbill.core.security.Versions.*
@@ -24,7 +24,7 @@ class OneUseAuthoritySpec extends AnyFlatSpec with Matchers {
   private val binding = OperationBinding(SubjectId.fromUuid(id(1)), RealmId.fromUuid(id(2)),
     AuthSessionId.fromUuid(id(3)), SecurityGeneration.initial,
     OperationPurpose.fromUuid(id(4)), ResourceScope.fromUuid(id(5)))
-  private val digest = RequestDigest.fromBytes(Array.fill[Byte](32)(1)).toOption.getOrElse(fail("digest"))
+  private val digest = Sha256Digest.fromBytes(Array.fill[Byte](32)(1)).toOption.getOrElse(fail("digest"))
   private def accepted[E, A](value: Either[E, A]): A = value match {
     case Right(result) => result
     case Left(error) => fail(s"Unexpected rejection: $error")

@@ -16,7 +16,7 @@ import spoonbill.core.auth.{
 import spoonbill.Qsid
 import spoonbill.core.security.Identifiers.{ConnectionId, ViewOwnerId, ViewSessionId}
 import spoonbill.core.security.Versions.ViewOwnershipEpoch
-import spoonbill.core.security.ViewFence
+import spoonbill.core.security.{Sha256Digest, ViewFence}
 import spoonbill.security.transaction.TransactionFailure
 import spoonbill.server.BrowserSessionToken
 
@@ -38,10 +38,7 @@ final class BrowserIdentity[P] private[auth] (
 ) {
   def principal: Option[HostPrincipal[P]] = host
   lazy val authorityStamp: BrowserAuthorityStamp = BrowserAuthorityStamp(
-    java.security.MessageDigest
-      .getInstance("SHA-256")
-      .digest(binding.getBytes(java.nio.charset.StandardCharsets.UTF_8))
-      .toVector,
+    Sha256Digest.ofUtf8(binding),
     generation,
     sessionId,
     host.map(_.stamp)
@@ -92,7 +89,7 @@ final class BrowserCeremony private[auth] (
   private[auth] val admitted = new AtomicBoolean()
 
   /** Non-bearer lookup key for application rate policy; never a login proof. */
-  def browserKey: Vector[Byte]  = view.identity.authorityStamp.bindingKey
+  def browserKey: Sha256Digest  = view.identity.authorityStamp.bindingKey
   override def toString: String = "BrowserCeremony(<redacted>)"
 }
 

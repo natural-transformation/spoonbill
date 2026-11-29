@@ -1,7 +1,6 @@
 package spoonbill.security.jdbc
 
 import java.nio.charset.StandardCharsets.UTF_8
-import java.security.MessageDigest
 import java.sql.{Connection, PreparedStatement, SQLException, Timestamp}
 import java.time.Instant
 import java.time.temporal.ChronoUnit
@@ -38,7 +37,7 @@ import spoonbill.auth.*
 import spoonbill.effect.{DrainGateMachine, Effect}
 import spoonbill.core.security.Identifiers.{ConnectionId, ViewOwnerId, ViewSessionId}
 import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
-import spoonbill.core.security.ViewFence
+import spoonbill.core.security.{Sha256Digest, ViewFence}
 import spoonbill.security.transaction.*
 import spoonbill.server.BrowserSessionToken
 
@@ -220,7 +219,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
   private val realmKey = s"spoonbill-auth:${realm.length}:$realm$namespace"
   private var closeWaiters     = List.empty[Effect.Promise[Unit]]
   private val maintaining      = new AtomicBoolean()
-  private case class OwnedView(binding: Digest256, owner: UUID, epoch: Long)
+  private case class OwnedView(binding: Sha256Digest, owner: UUID, epoch: Long)
   private var ownedViews = Map.empty[(String, UUID), OwnedView]
   private val ownedViewLimit = limits.retainedViews.toLong + limits.pendingJobs.toLong
   private[jdbc] def ownedViewCount: Int = lifecycle.synchronized(ownedViews.size)
@@ -232,9 +231,10 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
   private def reject(error: OperationError = OperationError.HostDenied): Nothing = throw new OperationProtocolException(
     error
   )
-  private def digest(value: String): Digest256 =
-    Digest256.fromBytes(MessageDigest.getInstance("SHA-256").digest(value.getBytes(UTF_8))).toOption.get
-  private def key(value: String): Vector[Byte]    = digest(value).bytes.toVector
+  private def digest(value: String): Sha256Digest = Sha256Digest.ofUtf8(value)
+  // Every stored hash column holds 32 bytes; any other value is a storage fault, never a mismatch.
+  private def stored(bytes: Array[Byte]): Sha256Digest =
+    Sha256Digest.fromBytes(bytes).fold(_ => reject(OperationError.StorageFailure), identity)
   private def validSecret(value: String): Boolean = value.matches("[A-Za-z0-9_-]{43}")
   private def sql[A](connection: Connection, text: String)(body: PreparedStatement => A): A =
     Using.resource(connection.prepareStatement(text))(body)
@@ -741,7 +741,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
   private case class ClaimState(
     identity: BrowserIdentity[P],
     id: String,
-    previous: Option[(Vector[Byte], Long, Option[UUID])]
+    previous: Option[(Sha256Digest, Long, Option[UUID])]
   )
 
   private def claimState(
@@ -767,11 +767,11 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
       scope(query); query.setString(3, id)
       Using.resource(query.executeQuery()) { rows =>
         if (!rows.next()) None
-        else Some((rows.getBytes(1).toVector, rows.getLong(2), Option(rows.getObject(3, classOf[UUID]))))
+        else Some((stored(rows.getBytes(1)), rows.getLong(2), Option(rows.getObject(3, classOf[UUID]))))
       }
     }
     if (existingOnly && previous.isEmpty) reject(OperationError.NotPrepared)
-    if (previous.exists(_._1 != key(identity.binding))) reject()
+    if (previous.exists(_._1 != digest(identity.binding))) reject()
     ClaimState(fresh, id, previous)
   }
 
@@ -1145,7 +1145,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
         BrowserCeremonyRecord(
           id,
           rows.getObject(1, classOf[UUID]),
-          rows.getBytes(2).toVector,
+          stored(rows.getBytes(2)),
           rows.getLong(3),
           rows.getString(4),
           rows.getTimestamp(5).toInstant,
@@ -1169,7 +1169,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
       if (query.executeUpdate() != 1) reject(OperationError.NotPrepared)
     }
   private def validate(record: BrowserCeremonyRecord, view: BrowserView[P], purpose: String): Unit =
-    pureRequired(record.validate(key(view.identity.binding), view.identity.generation, purpose, now()))
+    pureRequired(record.validate(digest(view.identity.binding), view.identity.generation, purpose, now()))
   private def capability(view: BrowserView[P], record: BrowserCeremonyRecord): BrowserCeremony =
     issuer.ceremony(view, record.id, record.purpose, record.expiresAt, record.challenge)
   private def ceremonyView(value: BrowserCeremony): BrowserView[P] = {
@@ -1199,7 +1199,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     val record = BrowserCeremonyRecord(
       CeremonyId(retention.identifier(connection)),
       retention.identifier(connection),
-      key(view.identity.binding),
+      digest(view.identity.binding),
       view.identity.generation,
       purpose,
       now().plusSeconds(limits.ceremonySeconds).truncatedTo(ChronoUnit.MICROS)
@@ -1210,7 +1210,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
       VALUES (?,?,?,?,?,?,?,?,'Begun')"""
     ) { query =>
       scope(query); query.setObject(3, record.id.value); query.setObject(4, record.completionId);
-      query.setBytes(5, record.bindingKey.toArray)
+      query.setBytes(5, record.bindingKey.bytes)
       query.setLong(6, record.generation); query.setString(7, record.purpose);
       query.setTimestamp(8, Timestamp.from(record.expiresAt)); query.executeUpdate()
     }
@@ -1295,10 +1295,10 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
   // operational session/completion deadlines retain their timestamp columns.
   private case class Replacement(
     id: CeremonyId,
-    binding: Vector[Byte],
+    binding: Sha256Digest,
     generation: Long,
     predecessor: UUID,
-    credential: Vector[Byte],
+    credential: Sha256Digest,
     principal: HostPrincipalStamp,
     view: String,
     owner: UUID,
@@ -1333,10 +1333,10 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
         Some(
           Replacement(
             id,
-            rows.getBytes(1).toVector,
+            stored(rows.getBytes(1)),
             rows.getLong(2),
             rows.getObject(3, classOf[UUID]),
-            rows.getBytes(4).toVector,
+            stored(rows.getBytes(4)),
             HostPrincipalStamp(rows.getString(5), rows.getLong(6), rows.getLong(7), Instant.parse(rows.getString(8))),
             rows.getString(9),
             rows.getObject(10, classOf[UUID]),
@@ -1368,7 +1368,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
   private def matchReplacement(value: Replacement, view: BrowserView[P]): Unit =
     if (
       !issuer.owns(view) || value.authority != view.identity.authorityStamp ||
-      value.credential != view.identity.token.map(key).getOrElse(Vector.empty) || value.view != BrowserView.key(
+      !view.identity.token.map(digest).contains(value.credential) || value.view != BrowserView.key(
         view.qsid
       ) ||
       value.owner != view.ownerId || value.epoch != view.epoch || value.connection.toString != view.connectionId.toString
@@ -1379,7 +1379,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
       """SELECT generation,current_session_id FROM spoonbill_browser_slot
       WHERE realm=? AND cookie_namespace=? AND binding_hash=? FOR UPDATE"""
     ) { query =>
-      scope(query); query.setBytes(3, value.binding.toArray)
+      scope(query); query.setBytes(3, value.binding.bytes)
       Using.resource(query.executeQuery()) { rows =>
         if (
           !rows.next() || rows.getLong(1) != value.generation ||
@@ -1396,9 +1396,8 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
         scope(query); query.setString(3, value.view)
         Using.resource(query.executeQuery()) { rows =>
           if (
-            !rows.next() || rows
-              .getBytes(1)
-              .toVector != value.binding || rows.getObject(2, classOf[UUID]) != value.owner ||
+            !rows.next() || stored(rows.getBytes(1)) != value.binding ||
+            rows.getObject(2, classOf[UUID]) != value.owner ||
             rows.getLong(3) != value.epoch
           ) reject()
         }
@@ -1414,7 +1413,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     WHERE realm=? AND cookie_namespace=? AND view_id=?""") { query =>
     scope(query); query.setString(3, value.view)
     Using.resource(query.executeQuery()) { rows =>
-      if (!rows.next() || rows.getBytes(1).toVector != value.binding ||
+      if (!rows.next() || stored(rows.getBytes(1)) != value.binding ||
         rows.getObject(2, classOf[UUID]) != value.owner || rows.getLong(3) != value.epoch) reject()
       if (!now().isBefore(rows.getTimestamp(4).toInstant.plusSeconds(limits.retention.idleViewSeconds)))
         reject(OperationError.Expired)
@@ -1466,9 +1465,8 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     val captured = requiredReplacement(connection, id)
     current(connection, view); validate(record, view, purpose)
     if (
-      captured.authority != view.identity.authorityStamp || captured.credential != view.identity.token
-        .map(key)
-        .getOrElse(Vector.empty) ||
+      captured.authority != view.identity.authorityStamp ||
+      !view.identity.token.map(digest).contains(captured.credential) ||
       captured.view != BrowserView.key(view.qsid)
     ) reject()
     if (record.phase != BrowserCeremonyPhase.Begun && record.phase != BrowserCeremonyPhase.Challenged)
@@ -1525,7 +1523,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
         """SELECT active_generation,revoked FROM spoonbill_browser_session
         WHERE realm=? AND cookie_namespace=? AND host_session_id=? AND token_hash=?"""
       ) { query =>
-        scope(query); query.setObject(3, captured.predecessor); query.setBytes(4, captured.credential.toArray)
+        scope(query); query.setObject(3, captured.predecessor); query.setBytes(4, captured.credential.bytes)
         Using.resource(query.executeQuery()) { rows =>
           if (!rows.next() || rows.getBoolean(2) || rows.getLong(1) != captured.generation) reject()
         }
@@ -1544,7 +1542,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
         BrowserReplacementAttempt(record, captured.captured).prepare(
           BrowserReplacementSuccessor(
             prepared.sessionId,
-            key(credential.value),
+            digest(credential.value),
             successor.stamp,
             sessionExpiry
           ),
@@ -1575,7 +1573,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
         """UPDATE spoonbill_browser_session SET revoked=TRUE
         WHERE realm=? AND cookie_namespace=? AND host_session_id=? AND token_hash=? AND NOT revoked"""
       ) { query =>
-        scope(query); query.setObject(3, captured.predecessor); query.setBytes(4, captured.credential.toArray)
+        scope(query); query.setObject(3, captured.predecessor); query.setBytes(4, captured.credential.bytes)
         if (query.executeUpdate() != 1) reject()
       }
       sql(
@@ -1610,7 +1608,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     }
   }
 
-  private def replacementAssociated(attempt: UUID, binding: Vector[Byte], successor: UUID): Array[Byte] =
+  private def replacementAssociated(attempt: UUID, binding: Sha256Digest, successor: UUID): Array[Byte] =
     "replacement:v1:".getBytes(UTF_8) ++ associated(attempt, binding) ++ successor.toString.getBytes(UTF_8)
 
   private def replacementRequestRecord(
@@ -1641,14 +1639,14 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     )
     val record   = readCeremony(connection, id)
     val captured = requiredReplacement(connection, id)
-    if (captured.binding != key(request.binding)) reject()
+    if (captured.binding != digest(request.binding)) reject()
     (record, captured)
   }
 
   private def replacementSession(
     connection: Connection,
     successor: UUID
-  ): (Vector[Byte], Option[Long], Boolean, Instant) =
+  ): (Sha256Digest, Option[Long], Boolean, Instant) =
     sql(
       connection,
       """SELECT token_hash,active_generation,revoked,expires_at FROM spoonbill_browser_session
@@ -1658,7 +1656,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
       Using.resource(query.executeQuery()) { rows =>
         if (!rows.next()) reject()
         (
-          rows.getBytes(1).toVector,
+          stored(rows.getBytes(1)),
           Option(rows.getObject(2, classOf[java.lang.Long])).map(_.longValue),
           rows.getBoolean(3),
           rows.getTimestamp(4).toInstant
@@ -1673,7 +1671,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
   ): (BrowserReplacementRecovery, Boolean) = {
     val (record, captured) = replacementRequestRecord(connection, request)
     val successorRow       = captured.successor.map(replacementSession(connection, _))
-    val supplied           = request.token.map(key)
+    val supplied           = request.token.map(digest)
     if (supplied.exists(hash => hash != captured.credential && !successorRow.exists(_._1 == hash))) reject()
     if (record.phase != BrowserCeremonyPhase.Committed) {
       // Negative recovery is still bound to the captured slot generation and
@@ -1690,7 +1688,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
         """SELECT generation,current_session_id FROM spoonbill_browser_slot
         WHERE realm=? AND cookie_namespace=? AND binding_hash=? FOR UPDATE"""
       ) { query =>
-        scope(query); query.setBytes(3, captured.binding.toArray)
+        scope(query); query.setBytes(3, captured.binding.bytes)
         Using.resource(query.executeQuery()) { rows =>
           if (!rows.next()) reject()
           (rows.getLong(1), Option(rows.getObject(2, classOf[UUID])))
@@ -1916,8 +1914,8 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     else { save(connection, next); BrowserRecovery.NotCommitted }
   }
 
-  private def associated(attempt: UUID, binding: Vector[Byte]): Array[Byte] =
-    s"${realm.length}:$realm${namespace.length}:$namespace$attempt:".getBytes(UTF_8) ++ binding.toArray
+  private def associated(attempt: UUID, binding: Sha256Digest): Array[Byte] =
+    s"${realm.length}:$realm${namespace.length}:$namespace$attempt:".getBytes(UTF_8) ++ binding.bytes
 
   def deliver(completionId: UUID, binding: String): F[Option[BrowserSessionToken]] = F.map(run { connection =>
     val replacementId = sql(
@@ -1958,7 +1956,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     val record            = readCeremony(connection, recordId)
     val replacementRecord = replacement(connection, recordId)
     if (replacementOnly != replacementRecord.nonEmpty) reject()
-    if (record.bindingKey != key(binding) || record.phase != BrowserCeremonyPhase.Committed) reject()
+    if (record.bindingKey != digest(binding) || record.phase != BrowserCeremonyPhase.Committed) reject()
     val tokenRow = sql(
       connection,
       """SELECT s.host_session_id,s.token_hash,s.expires_at,c.expires_at,c.acknowledged_at,s.revoked
@@ -1971,7 +1969,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
         if (!rows.next()) reject(OperationError.NotPrepared)
         (
           rows.getObject(1, classOf[UUID]),
-          rows.getBytes(2).toVector,
+          stored(rows.getBytes(2)),
           rows.getTimestamp(3).toInstant,
           rows.getTimestamp(4).toInstant,
           rows.getTimestamp(5) != null || rows.getBoolean(6)
@@ -1990,7 +1988,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     }
     val time = now()
     if (browser.pendingReplacement(connection, digest(binding), generation).exists(_ != tokenRow._1)) reject()
-    pureRequired(record.validate(key(binding), generation, record.purpose, time))
+    pureRequired(record.validate(digest(binding), generation, record.purpose, time))
     if (
       tokenRow._5 || !time.isBefore(tokenRow._3) || !time.isBefore(tokenRow._4) || !time.isBefore(principal.expiresAt)
     ) reject(OperationError.Expired)
@@ -2018,7 +2016,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     val credential =
       try {
         val value = new String(plaintext, UTF_8)
-        if (key(value) != tokenRow._2) reject()
+        if (digest(value) != tokenRow._2) reject()
         BrowserSessionToken.fromString(value).fold(_ => reject(), identity)
       } finally java.util.Arrays.fill(plaintext, 0.toByte)
     if (encrypted._2 >= limits.maxDeliveries)

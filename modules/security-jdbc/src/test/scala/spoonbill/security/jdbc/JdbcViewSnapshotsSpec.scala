@@ -14,15 +14,16 @@ import scala.concurrent.{ExecutionContext, Future, Promise, blocking}
 import scala.util.Using
 import spoonbill.core.security.Versions.*
 import spoonbill.snapshot.*
+import spoonbill.core.security.Sha256Digest
 
 class JdbcViewSnapshotsSpec extends AsyncFlatSpec with Matchers {
   case class Counter(value: Int) derives StateSchema
   private val initialTime = Instant.parse("2026-10-06T12:00:00Z")
   private def accepted[E, A](value: Either[E, A]): A = value.fold(error => fail(error.toString), identity)
-  private def hash(): Digest256 = {
+  private def hash(): Sha256Digest = {
     val input = new Array[Byte](32)
     new SecureRandom().nextBytes(input)
-    accepted(Digest256.fromBytes(MessageDigest.getInstance("SHA-256").digest(input)))
+    accepted(Sha256Digest.fromBytes(MessageDigest.getInstance("SHA-256").digest(input)))
   }
 
   private class Fixture(val limits: SnapshotLimits = SnapshotLimits.default, isolatedSchema: Boolean = false) {

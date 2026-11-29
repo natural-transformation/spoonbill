@@ -36,6 +36,7 @@ import spoonbill.auth.*
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Stream}
 import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.core.security.Sha256Digest
 import spoonbill.core.security.Versions.{SecurityGeneration, SlotGeneration, ViewOwnershipEpoch, ViewRevision}
 import spoonbill.security.transaction.*
 import spoonbill.server.*
@@ -1010,7 +1011,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       def isCurrent(connection: Connection, sessionId: UUID, time: Instant): Boolean = true
       def acknowledge(connection: Connection, completionId: UUID, sessionId: UUID, time: Instant): Unit = ()
     })
-    def digest(value: String): Digest256 = Digest256.fromBytes(MessageDigest.getInstance("SHA-256").digest(value.getBytes("UTF-8"))).toOption.get
+    def digest(value: String): Sha256Digest = Sha256Digest.fromBytes(MessageDigest.getInstance("SHA-256").digest(value.getBytes("UTF-8"))).toOption.get
     try {
       val enrollment = provider.capture(binding, None, false)
       entered.await(5, TimeUnit.SECONDS) shouldBe true
@@ -1065,7 +1066,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
   }
 
   it should "clamp legacy browser lifetimes on enrollment and deny low-level authority and snapshots afterwards" in Using.resource(new Fixture(exclusive = false)) { db =>
-    def digest(value: String): Digest256 = accepted(Digest256.fromBytes(MessageDigest.getInstance("SHA-256").digest(value.getBytes("UTF-8"))))
+    def digest(value: String): Sha256Digest = accepted(Sha256Digest.fromBytes(MessageDigest.getInstance("SHA-256").digest(value.getBytes("UTF-8"))))
     val hooks = new HostSessionHooks {
       def isCurrent(connection: Connection, sessionId: UUID, time: Instant): Boolean = true
       def acknowledge(connection: Connection, completionId: UUID, sessionId: UUID, time: Instant): Unit = ()
@@ -2517,7 +2518,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
               }
             }
           )
-          def digest(value: String): Digest256 = Digest256
+          def digest(value: String): Sha256Digest = Sha256Digest
             .fromBytes(
               MessageDigest
                 .getInstance("SHA-256")
@@ -2845,7 +2846,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           applyMigrations(connection, "V4__browser_auth.sql", "V5__authenticated_session_replacement.sql", "V6__browser_retention.sql")
           val namespace   = "session"
           val viewId      = "legacy-inline-view"
-          val bindingHash = accepted(Digest256.fromBytes(Array.fill[Byte](32)(7)))
+          val bindingHash = accepted(Sha256Digest.fromBytes(Array.fill[Byte](32)(7)))
           val ownerId     = UUID.randomUUID()
           val ownerEpoch  = accepted(ViewOwnershipEpoch.fromLong(2))
           val revision    = accepted(ViewRevision.fromLong(7))

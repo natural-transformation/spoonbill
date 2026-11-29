@@ -1,43 +1,24 @@
 package spoonbill.security.jdbc
 
-import java.security.MessageDigest
 import java.sql.Connection
 import java.time.Instant
 import java.util.UUID
 import spoonbill.core.auth.HostPrincipalStamp
+import spoonbill.core.security.Sha256Digest
 
 enum JdbcAuthError {
-  case InvalidDigest, InvalidConfiguration, TransactionRequired, NotFound, BindingMismatch
+  case InvalidConfiguration, TransactionRequired, NotFound, BindingMismatch
   case Expired, Revoked, StaleGeneration, AlreadyAcknowledged, Conflict, HostDenied
   case GenerationExhausted, StorageFailure
   case InvalidViewId, StaleViewFence, ViewCapacityExceeded
-}
-
-/**
- * A hash of a host-issued high-entropy credential or browser-binding secret.
- * Length validation does not establish entropy or authority. Never log hashes.
- */
-final class Digest256 private (private val value: Array[Byte]) {
-  def bytes: Array[Byte]        = value.clone()
-  override def toString: String = "Digest256(<redacted>)"
-  override def equals(other: Any): Boolean = other match {
-    case that: Digest256 => MessageDigest.isEqual(value, that.value)
-    case _               => false
-  }
-  override def hashCode(): Int = java.util.Arrays.hashCode(value)
-}
-
-object Digest256 {
-  def fromBytes(value: Array[Byte]): Either[JdbcAuthError, Digest256] =
-    if (value.length == 32) Right(new Digest256(value.clone())) else Left(JdbcAuthError.InvalidDigest)
 }
 
 final case class PreparedBrowserSession(
   completionId: UUID,
   hostCompletionId: UUID,
   hostSessionId: UUID,
-  bindingHash: Digest256,
-  tokenHash: Digest256,
+  bindingHash: Sha256Digest,
+  tokenHash: Sha256Digest,
   expectedSlotGeneration: Long,
   sessionExpiresAt: Instant,
   completionExpiresAt: Instant

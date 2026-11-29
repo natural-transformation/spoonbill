@@ -1,7 +1,5 @@
 package spoonbill.auth
 
-import java.nio.charset.StandardCharsets.UTF_8
-import java.security.MessageDigest
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -29,6 +27,7 @@ import spoonbill.core.auth.{
 import spoonbill.Qsid
 import spoonbill.effect.{DrainGateMachine, Effect}
 import spoonbill.core.security.Identifiers.{ConnectionId, ViewOwnerId}
+import spoonbill.core.security.Sha256Digest
 import spoonbill.core.security.Versions.ViewOwnershipEpoch
 import spoonbill.security.transaction.{Direct, OperationError, OperationProtocolException, TransactionFailure}
 import spoonbill.server.BrowserSessionToken
@@ -136,7 +135,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
     store = MemoryBrowserStoreMachine.observe(store, time)
     store.observed
   }
-  private def digest(value: String): Key              = MessageDigest.getInstance("SHA-256").digest(value.getBytes(UTF_8)).toVector
+  private def digest(value: String): Key              = Sha256Digest.ofUtf8(value)
   private def validCredential(value: String): Boolean = value != null && value.matches("[A-Za-z0-9_-]{43}")
   private def next(value: Long): Long                 = if (value == Long.MaxValue) deny(BrowserFailure.Capacity) else value + 1
   private def nextIdentifier(): UUID = {

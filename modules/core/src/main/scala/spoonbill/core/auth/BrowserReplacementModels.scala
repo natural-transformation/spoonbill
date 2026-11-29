@@ -2,7 +2,7 @@ package spoonbill.core.auth
 
 import java.time.Instant
 import java.util.UUID
-import spoonbill.core.security.ViewFence
+import spoonbill.core.security.{Sha256Digest, ViewFence}
 
 /**
  * Captured before proof verification. Pure data, never an authorization
@@ -11,11 +11,11 @@ import spoonbill.core.security.ViewFence
 final case class BrowserReplacementPredecessor(
   scope: BrowserProviderScope,
   authority: BrowserAuthorityStamp,
-  credentialHash: Vector[Byte],
+  credentialHash: Sha256Digest,
   viewFence: ViewFence
 ) {
   private[auth] def validAt(now: Instant): Boolean =
-    authority.bindingKey.size == 32 && authority.generation >= 0 && credentialHash.size == 32 &&
+    authority.bindingKey != null && credentialHash != null && authority.generation >= 0 &&
       authority.sessionId.nonEmpty && authority.host.exists(host =>
         host.subject.nonEmpty && host.subject.length <= 256 && host.securityVersion >= 0 && host.policyVersion >= 0 &&
           now.isBefore(host.expiresAt)
@@ -24,7 +24,7 @@ final case class BrowserReplacementPredecessor(
 
 final case class BrowserReplacementSuccessor(
   sessionId: UUID,
-  credentialHash: Vector[Byte],
+  credentialHash: Sha256Digest,
   principal: HostPrincipalStamp,
   expiresAt: Instant
 )
@@ -54,7 +54,7 @@ final case class BrowserReplacementAttempt(
     val original = captured.host
     val validSuccessor = original.exists { host =>
       successor.principal.subject == host.subject && !captured.sessionId.contains(successor.sessionId) &&
-      successor.credentialHash.size == 32 && successor.credentialHash != predecessor.credentialHash &&
+      successor.credentialHash != null && successor.credentialHash != predecessor.credentialHash &&
       successor.principal.securityVersion >= host.securityVersion &&
       successor.principal.policyVersion >= host.policyVersion &&
       !successor.expiresAt.isAfter(successor.principal.expiresAt)
@@ -148,12 +148,12 @@ final case class BrowserReplacementReservation private[auth] (
    */
   def recover(
     scope: BrowserProviderScope,
-    bindingKey: Vector[Byte],
+    bindingKey: Sha256Digest,
     generation: Long,
     currentSessionId: Option[UUID],
     pendingAttempt: Option[CeremonyId],
     currentSuccessor: Option[HostPrincipalStamp],
-    suppliedCredentialHash: Option[Vector[Byte]],
+    suppliedCredentialHash: Option[Sha256Digest],
     materialAvailable: Boolean,
     deliveriesRemaining: Int,
     now: Instant
@@ -161,7 +161,7 @@ final case class BrowserReplacementReservation private[auth] (
     val predecessor = attempt.predecessor
     val captured    = predecessor.authority
     val knownCredential = suppliedCredentialHash.forall(hash =>
-      hash.size == 32 && (hash == predecessor.credentialHash || hash == successor.credentialHash)
+      hash != null && (hash == predecessor.credentialHash || hash == successor.credentialHash)
     )
     if (scope != predecessor.scope || bindingKey != captured.bindingKey || !knownCredential)
       Left(BrowserCeremonyError.Denied)

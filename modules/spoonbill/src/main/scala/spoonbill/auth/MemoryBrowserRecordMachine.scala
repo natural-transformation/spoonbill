@@ -12,11 +12,11 @@ import spoonbill.core.auth.{
 }
 import spoonbill.Qsid
 import spoonbill.core.security.Identifiers.ConnectionId
-import spoonbill.core.security.ViewFence
+import spoonbill.core.security.{Sha256Digest, ViewFence}
 
 /** Immutable records and decisions over a supplied provider time. */
 private[auth] object MemoryBrowserRecordMachine {
-  type Key  = Vector[Byte]
+  type Key  = Sha256Digest
   type Slot = BrowserReplacementSlot
   private val Slot = BrowserReplacementSlot
 

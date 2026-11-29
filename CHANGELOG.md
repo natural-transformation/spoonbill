@@ -31,6 +31,16 @@
   operation transactions keep their own records. `GrantDefinition` and
   `InvocationStatus` move to `spoonbill.core.security`, next to the
   `OperationAuthorization` that they describe.
+- Breaking: one SHA-256 digest type, `spoonbill.core.security.Sha256Digest`,
+  replaces `RequestDigest`, the JDBC module's `Digest256`, and the raw
+  `Vector[Byte]` hashes of the browser models: the `bindingKey` of
+  `BrowserAuthorityStamp` and `BrowserCeremonyRecord`, the `credentialHash` of
+  a replacement's predecessor and successor, and `BrowserCeremony.browserKey`.
+  A digest holds exactly 32 bytes, never prints them and compares in constant
+  time, so the core decisions no longer compare such hashes with `==` on a
+  byte vector, and no longer check their length. `RequestDigest.fromBytes` and
+  `Digest256.fromBytes` become `Sha256Digest.fromBytes`, and
+  `JdbcAuthError.InvalidDigest` is removed.
 - Fix: every run of the effect that `toSpoonbill` returns for an fs2 stream
   converts the stream anew. A second run used to give the stream of the first
   run again, which had ended. Two runs at the same time fed one queue, so one

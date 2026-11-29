@@ -1,13 +1,12 @@
 package spoonbill.security.jdbc
 
-import java.nio.charset.StandardCharsets.UTF_8
-import java.security.MessageDigest
 import java.sql.Connection
 import spoonbill.auth.BrowserView
 import spoonbill.effect.Effect
 import spoonbill.core.security.Versions.{SecurityGeneration, SlotGeneration, ViewOwnershipEpoch, ViewRevision}
 import spoonbill.security.transaction.{OperationError, TransactionFailure}
 import spoonbill.snapshot.*
+import spoonbill.core.security.Sha256Digest
 
 /** Ordinary coordinator integration. All projection operations join the
   * provider's bounded transaction admission and captured-authority check.
@@ -61,8 +60,7 @@ private[jdbc] object JdbcBrowserSnapshots {
       new JdbcInlineSnapshotStore(provider, view, data)
     }
 
-  private def digest(value: String): Digest256 =
-    Digest256.fromBytes(MessageDigest.getInstance("SHA-256").digest(value.getBytes(UTF_8))).toOption.get
+  private def digest(value: String): Sha256Digest = Sha256Digest.ofUtf8(value)
 }
 
 /**
