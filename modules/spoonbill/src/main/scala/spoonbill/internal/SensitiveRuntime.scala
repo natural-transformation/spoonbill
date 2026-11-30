@@ -30,8 +30,8 @@ private[spoonbill] final case class SensitiveAuthorization[F[_]](audience: Audie
 private[spoonbill] object SensitiveRuntime {
 
   /** Why `present` cannot prepare a presentation. The lifetime is checked
-    * before, so a refusal of the model names a missing part: the host's
-    * audience, the region or the purpose.
+    * before, so a refusal of the model means that a part is missing: the
+    * host's audience, the region or the purpose.
     */
   def refusal(error: SensitiveError): String = error match {
     case SensitiveError.WrongBinding => "A sensitive presentation needs an audience, a region and a connection"
