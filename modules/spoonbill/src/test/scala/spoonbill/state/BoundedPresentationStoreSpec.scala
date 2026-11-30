@@ -12,7 +12,7 @@ import scala.concurrent.duration.*
 import spoonbill.Qsid
 import spoonbill.core.security.Identifiers.*
 import spoonbill.core.security.Versions.*
-import spoonbill.core.security.ViewFence
+import spoonbill.core.security.{Sha256Digest, ViewFence, ViewOwnership}
 import spoonbill.state.BoundedPresentationStore.*
 import spoonbill.state.javaSerialization.*
 import spoonbill.testExecution.*
@@ -21,8 +21,9 @@ class BoundedPresentationStoreSpec extends AnyFlatSpec with Matchers {
   private val start   = Instant.parse("2026-10-11T00:00:00Z")
   private val viewKey = Qsid.of("device", "view")
   private val child   = Id("1_2")
-  private def fence(epoch: Long, view: Long = 1L): ViewFence = ViewFence(
-    ViewSessionId.fromUuid(new UUID(0L, view)),
+  // A fence names the view that it claims.
+  private def fence(epoch: Long, view: Qsid = viewKey): ViewFence = ViewFence(
+    view.viewKey,
     ViewOwnerId.fromUuid(new UUID(0L, epoch)),
     ViewOwnershipEpoch.fromLong(epoch).toOption.get
   )
@@ -85,7 +86,7 @@ class BoundedPresentationStoreSpec extends AnyFlatSpec with Matchers {
     val store = new BoundedPresentationStore[Future, String](Limits(active = 2, pending = 1), () => start)
     val other = Qsid.of("device", "other")
     await(store.bootstrap(other, "ordinary HTTP baseline"))
-    val pending = await(store.claim(other, fence(1, view = 2)))
+    val pending = await(store.claim(other, fence(1, other)))
     pending.resetBrowser shouldBe false
 
     val recovered = await(store.bootstrap(viewKey, "fresh recovery presentation", resetBrowser = true))
@@ -120,7 +121,7 @@ class BoundedPresentationStoreSpec extends AnyFlatSpec with Matchers {
     await(store.storage.exists(viewKey.deviceId, viewKey.sessionId)) shouldBe false
     await(store.bootstrap(viewKey, "fresh"))
     rejected(store.claim(viewKey, fence(1)), Error.StaleOwner)
-    rejected(store.claim(viewKey, fence(2, view = 2)), Error.WrongView)
+    rejected(store.claim(viewKey, fence(2, Qsid.of("device", "elsewhere"))), Error.WrongView)
     val next = await(store.claim(viewKey, fence(2)))
     await(next.manager.read[String](Id.TopLevel)) shouldBe Some("fresh")
   }
@@ -152,9 +153,9 @@ class BoundedPresentationStoreSpec extends AnyFlatSpec with Matchers {
     rejected(store.bootstrap(other, "other"), Error.Capacity)
     val first = await(store.claim(viewKey, fence(1)))
     await(store.bootstrap(other, "other"))
-    rejected(store.claim(other, fence(1, 2)), Error.Capacity)
+    rejected(store.claim(other, fence(1, other)), Error.Capacity)
     await(first.publish())
-    val second = await(store.claim(other, fence(1, 2)))
+    val second = await(store.claim(other, fence(1, other)))
     rejected(store.claim(viewKey, fence(2)), Error.Capacity)
     await(first.manager.read[String](Id.TopLevel)) shouldBe Some("root")
     await(first.manager.write(child, "child"))
@@ -162,12 +163,12 @@ class BoundedPresentationStoreSpec extends AnyFlatSpec with Matchers {
     await(first.manager.write(child, "updated"))
     await(second.publish())
     await(store.bootstrap(third, "third"))
-    rejected(store.claim(third, fence(1, 3)), Error.Capacity)
+    rejected(store.claim(third, fence(1, third)), Error.Capacity)
     await(first.release())
     await(second.release())
     await(store.resources).disconnected shouldBe 1
     await(store.resources).history shouldBe 2
-    rejected(store.claim(third, fence(1, 3)), Error.Capacity)
+    rejected(store.claim(third, fence(1, third)), Error.Capacity)
     await(store.close())
     await(store.close())
     await(store.resources) shouldBe Resources(0, 0, 0, 0, 0, 0)
@@ -239,23 +240,23 @@ class BoundedPresentationStoreSpec extends AnyFlatSpec with Matchers {
     val active = await(store.claim(viewKey, fence(1)))
     await(active.publish())
     await(store.bootstrap(disconnectedKey, "reconnectable"))
-    val disconnected = await(store.claim(disconnectedKey, fence(1, 2)))
+    val disconnected = await(store.claim(disconnectedKey, fence(1, disconnectedKey)))
     await(disconnected.publish())
     await(disconnected.release())
     await(store.bootstrap(expiredKey, "pending"))
-    val expired = await(store.claim(expiredKey, fence(1, 3)))
+    val expired = await(store.claim(expiredKey, fence(1, expiredKey)))
     clock.set(start.plusSeconds(2))
     await(store.reclaimAbsentHistory()) shouldBe Set(viewKey, disconnectedKey)
     await(store.resources).history shouldBe 2
     await(active.manager.read[String](Id.TopLevel)) shouldBe Some("active")
     rejected(store.claim(viewKey, fence(1)), Error.StaleOwner)
-    rejected(store.claim(disconnectedKey, fence(1, 2)), Error.StaleOwner)
+    rejected(store.claim(disconnectedKey, fence(1, disconnectedKey)), Error.StaleOwner)
     rejected(expired.publish(), Error.StaleOwner)
-    val reconnected = await(store.claim(disconnectedKey, fence(2, 2)))
+    val reconnected = await(store.claim(disconnectedKey, fence(2, disconnectedKey)))
     await(reconnected.manager.read[String](Id.TopLevel)) shouldBe Some("reconnectable")
     val freshKey = Qsid.of("device", "new")
     await(store.bootstrap(freshKey, "new"))
-    val fresh = await(store.claim(freshKey, fence(1, 4)))
+    val fresh = await(store.claim(freshKey, fence(1, freshKey)))
     await(fresh.publish())
     await(store.resources).history shouldBe 3
   }
@@ -328,5 +329,24 @@ class BoundedPresentationStoreSpec extends AnyFlatSpec with Matchers {
       await(Future(await(store.close()))(scala.concurrent.ExecutionContext.global))
     } finally release.countDown()
     rejected(reading, Error.Closed)
+  }
+
+  "A first claim" should "refuse a fence of another view and leave the view to its own fence" in {
+    val store = new BoundedPresentationStore[Future, Int](Limits(), () => start)
+    await(store.bootstrap(viewKey, 0))
+    val elsewhere = Qsid.of("device", "elsewhere")
+    val foreign   = ViewFence(elsewhere.viewKey, ViewOwnerId.fromUuid(new UUID(0L, 9L)), ViewOwnershipEpoch.fromLong(1L).toOption.get)
+    rejected(store.claim(viewKey, foreign), Error.WrongView)
+    val own = ViewFence(viewKey.viewKey, ViewOwnerId.fromUuid(new UUID(0L, 1L)), ViewOwnershipEpoch.fromLong(1L).toOption.get)
+    await(store.claim(viewKey, own))
+  }
+
+  it should "accept the first fence that the core ownership model gives, also from floor 0" in {
+    val store = new BoundedPresentationStore[Future, Int](Limits(), () => start)
+    await(store.bootstrap(viewKey, 0))
+    val binding = Sha256Digest.ofUtf8("binding")
+    val created = ViewOwnership.create(viewKey.viewKey, binding, ViewOwnershipEpoch.initial)
+    val first   = created.acquire(binding, ViewOwnershipEpoch.initial, ViewOwnerId.fromUuid(new UUID(0L, 1L)))
+    await(store.claim(viewKey, first.flatMap(_.fence).toOption.get))
   }
 }

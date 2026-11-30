@@ -4,9 +4,9 @@ import java.time.Instant
 import java.util.UUID
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import spoonbill.core.security.Identifiers.{ViewOwnerId, ViewSessionId}
+import spoonbill.core.security.Identifiers.ViewOwnerId
 import spoonbill.core.security.Versions.ViewOwnershipEpoch
-import spoonbill.core.security.{Sha256Digest, ViewFence}
+import spoonbill.core.security.{DeviceId, SessionId, Sha256Digest, ViewFence, ViewKey}
 
 class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
   private def uuid(value: Long): UUID = new UUID(0L, value)
@@ -17,7 +17,7 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
   private val newCredential           = Sha256Digest.ofUtf8("new credential")
   private val principal               = HostPrincipalStamp("subject", 7L, 2L, now.plusSeconds(600))
   private val fence = ViewFence(
-    ViewSessionId.fromUuid(uuid(1)),
+    ViewKey(DeviceId.fromString("device").get, SessionId.fromString("view").get),
     ViewOwnerId.fromUuid(uuid(2)),
     ViewOwnershipEpoch.fromLong(1L).toOption.get
   )
@@ -277,9 +277,6 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
   "Reconstituting a replacement reservation" should "rebuild what prepare built and nothing that it refuses" in {
     val reservation = accepted(prepare())
     val committed   = reservation.attempt.ceremony
-    // The fence's JVM constructor takes a plain long epoch.
-    val negativeEpoch =
-      classOf[ViewFence].getConstructors.head.newInstance(uuid(1), uuid(2), Long.box(-1L)).asInstanceOf[ViewFence]
     def rebuilt(
       value: BrowserReplacementAttempt = reservation.attempt,
       next: BrowserReplacementSuccessor = successor,
@@ -303,13 +300,8 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
       // The predecessor names its provider scope and its view owner.
       reservation.attempt.copy(predecessor = predecessor.copy(scope = BrowserProviderScope(null, "browser"))),
       reservation.attempt.copy(predecessor = predecessor.copy(scope = BrowserProviderScope("bad scope", "browser"))),
-      reservation.attempt.copy(predecessor =
-        predecessor.copy(viewFence = fence.copy(viewId = ViewSessionId.fromUuid(null)))
-      ),
-      reservation.attempt.copy(predecessor =
-        predecessor.copy(viewFence = fence.copy(ownerId = ViewOwnerId.fromUuid(null)))
-      ),
-      reservation.attempt.copy(predecessor = predecessor.copy(viewFence = negativeEpoch)),
+      // A fence checks its own fields, so a predecessor only needs one.
+      reservation.attempt.copy(predecessor = predecessor.copy(viewFence = null)),
       reservation.attempt.copy(predecessor = null),
       reservation.attempt.copy(ceremony = null),
       null

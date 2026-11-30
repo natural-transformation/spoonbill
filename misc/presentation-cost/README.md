@@ -21,7 +21,10 @@ from before 12.0 the script also compiles
 names to the old packages. For a checkout whose ids are strings, which
 `misc/performance-support/id-layout.sh` tells apart, it also compiles
 `misc/performance-support/string-ids/IdAliases.scala`. Main between the package
-move and the id types needs only the second.
+move and the id types needs only the second. The fixture builds its fences
+through `BenchmarkFences`; the script compiles the helper in
+`misc/performance-support/uuid-fences/` or `key-fences/`, as
+`misc/performance-support/fence-layout.sh` prints for the checkout.
 
 The script copies every classpath directory and locally built jar into a new
 frozen directory. Subsequent builds cannot silently replace the measured classes.

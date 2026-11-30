@@ -14,7 +14,7 @@ import spoonbill.core.auth.{
   HostPrincipal
 }
 import spoonbill.Qsid
-import spoonbill.core.security.Identifiers.{ConnectionId, ViewOwnerId, ViewSessionId}
+import spoonbill.core.security.Identifiers.{ConnectionId, ViewOwnerId}
 import spoonbill.core.security.Versions.ViewOwnershipEpoch
 import spoonbill.core.security.{Sha256Digest, ViewFence}
 import spoonbill.security.transaction.TransactionFailure
@@ -60,9 +60,7 @@ final class BrowserView[P] private[auth] (
 ) {
   def principal: Option[HostPrincipal[P]] = identity.principal
   def fence: ViewFence = ViewFence(
-    ViewSessionId.fromUuid(
-      UUID.nameUUIDFromBytes(BrowserView.key(qsid).getBytes(java.nio.charset.StandardCharsets.UTF_8))
-    ),
+    qsid.viewKey,
     ViewOwnerId.fromUuid(ownerId),
     ViewOwnershipEpoch.fromLong(epoch).toOption.get
   )

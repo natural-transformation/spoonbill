@@ -3,10 +3,24 @@ package spoonbill.core.security
 import Identifiers.*
 import Versions.*
 
-final case class ViewFence(viewId: ViewSessionId, ownerId: ViewOwnerId, epoch: ViewOwnershipEpoch)
+/**
+ * One owner of a view at one epoch. A receiver compares it with the view's
+ * current record, which fences an owner that has lost the view. An owner
+ * holds a view only after an acquisition, so the epoch is at least 1. The id
+ * types erase on the JVM, so the constructor checks every field; the case
+ * class mirror reads a missing epoch as 0, which it so refuses too.
+ */
+final case class ViewFence(view: ViewKey, ownerId: ViewOwnerId, epoch: ViewOwnershipEpoch) {
+  locally { require(ViewFence.valid(view, ownerId, epoch), "Not a view fence") }
+}
+
+object ViewFence {
+  private[security] def valid(view: ViewKey, owner: ViewOwnerId, epoch: ViewOwnershipEpoch): Boolean =
+    ViewKey.parse(view.value).isDefined && owner.toUuid != null && epoch.toLong >= 1
+}
 
 enum OwnershipError {
-  case StaleEpoch, WrongView, WrongOwner, Unowned, EpochExhausted
+  case StaleEpoch, WrongView, WrongOwner, WrongBinding, MissingOwner, Unowned, EpochExhausted
 }
 
 /**
@@ -14,20 +28,49 @@ enum OwnershipError {
  * receivers must check a current authoritative record at their linearization
  * boundary. A cached successful check cannot fence a later write; takeover
  * cannot roll back an already-running mutation.
+ *
+ * The record of one view: its key, the digest of the browser binding that the
+ * view belongs to, its epoch and its owner, if one holds it.
+ *
+ *  - A record starts unowned at the provider's epoch floor, which is above
+ *    every epoch of a record that the provider removed. A view that is created
+ *    again so never repeats a fence of its earlier record.
+ *  - Only the view's binding acquires it, and only at the epoch that it read.
+ *    Each acquisition raises the epoch, so the fence of an earlier owner no
+ *    longer validates, and an owned record has an epoch of at least 1. At the
+ *    last epoch the view cannot be acquired.
+ *  - The current owner's release clears the owner and raises the epoch, so the
+ *    released fence never validates again. At the last epoch a release only
+ *    clears the owner: it never fails for an exhausted counter.
  */
-final case class ViewOwnership(viewId: ViewSessionId, epoch: ViewOwnershipEpoch, owner: Option[ViewOwnerId]) {
-  def acquire(expectedEpoch: ViewOwnershipEpoch, newOwner: ViewOwnerId): Either[OwnershipError, ViewOwnership] =
-    if (epoch != expectedEpoch) Left(OwnershipError.StaleEpoch)
+final case class ViewOwnership private (
+  view: ViewKey,
+  binding: Sha256Digest,
+  epoch: ViewOwnershipEpoch,
+  owner: Option[ViewOwnerId]
+) {
+  // Scala's `private` does not reach the JVM, and the case class mirror can
+  // build any record: the constructor itself checks every field.
+  locally { require(ViewOwnership.valid(view, binding, epoch, owner), "Not a view ownership") }
+
+  def acquire(
+    binding: Sha256Digest,
+    expectedEpoch: ViewOwnershipEpoch,
+    newOwner: ViewOwnerId
+  ): Either[OwnershipError, ViewOwnership] =
+    if (newOwner.toUuid == null) Left(OwnershipError.MissingOwner)
+    else if (binding != this.binding) Left(OwnershipError.WrongBinding)
+    else if (epoch != expectedEpoch) Left(OwnershipError.StaleEpoch)
     else
       epoch.next.left.map(_ => OwnershipError.EpochExhausted).map { next =>
-        copy(epoch = next, owner = Some(newOwner))
+        new ViewOwnership(view, this.binding, next, Some(newOwner))
       }
 
   def fence: Either[OwnershipError, ViewFence] =
-    owner.toRight(OwnershipError.Unowned).map(ViewFence(viewId, _, epoch))
+    owner.toRight(OwnershipError.Unowned).map(ViewFence(view, _, epoch))
 
   def validate(presented: ViewFence): Either[OwnershipError, Unit] =
-    if (viewId != presented.viewId) Left(OwnershipError.WrongView)
+    if (presented == null || view != presented.view) Left(OwnershipError.WrongView)
     else if (epoch != presented.epoch) Left(OwnershipError.StaleEpoch)
     else
       owner match {
@@ -37,12 +80,39 @@ final case class ViewOwnership(viewId: ViewSessionId, epoch: ViewOwnershipEpoch,
       }
 
   def release(presented: ViewFence): Either[OwnershipError, ViewOwnership] =
-    validate(presented).flatMap { _ =>
-      epoch.next.left.map(_ => OwnershipError.EpochExhausted).map(next => copy(epoch = next, owner = None))
-    }
+    validate(presented).map(_ => new ViewOwnership(view, binding, epoch.next.getOrElse(epoch), None))
 }
 
 object ViewOwnership {
-  def unowned(viewId: ViewSessionId): ViewOwnership =
-    ViewOwnership(viewId, ViewOwnershipEpoch.initial, None)
+
+  /**
+   * A new, unowned record at the provider's epoch floor. Its first owner
+   * acquires it, which raises the epoch.
+   */
+  def create(view: ViewKey, binding: Sha256Digest, floor: ViewOwnershipEpoch): ViewOwnership =
+    new ViewOwnership(view, binding, floor, None)
+
+  /**
+   * A record read back from storage; `None` for a missing value or an owner at
+   * epoch 0, which no acquisition reaches. Any epoch without an owner is
+   * reachable, the last one by a release there. Decode stored records through
+   * this factory, from a typed epoch: the case class mirror reads a missing
+   * epoch as 0, which an unowned record may have.
+   */
+  def reconstitute(
+    view: ViewKey,
+    binding: Sha256Digest,
+    epoch: ViewOwnershipEpoch,
+    owner: Option[ViewOwnerId]
+  ): Option[ViewOwnership] =
+    Option.when(valid(view, binding, epoch, owner))(new ViewOwnership(view, binding, epoch, owner))
+
+  private def valid(
+    view: ViewKey,
+    binding: Sha256Digest,
+    epoch: ViewOwnershipEpoch,
+    owner: Option[ViewOwnerId]
+  ): Boolean =
+    ViewKey.parse(view.value).isDefined && binding != null && epoch.toLong >= 0 && owner != null &&
+      !owner.exists(_.toUuid == null) && (owner.isEmpty || epoch.toLong >= 1)
 }

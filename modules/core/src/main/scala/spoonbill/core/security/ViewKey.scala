@@ -60,6 +60,25 @@ object ViewKey {
     s"${deviceId.length},$deviceId$sessionId"
   }
 
+  /**
+   * A key read back, such as one that a provider stored. Accepts exactly the
+   * keys that `apply` builds, so each view has one stored form: `None` for a
+   * length with a sign or a leading zero, a length that does not end the device
+   * id, or an id that breaks its rule.
+   */
+  def parse(value: String): Option[ViewKey] =
+    Option(value).filter(_.length <= MaxLength).flatMap { text =>
+      val comma = text.indexOf(',')
+      for {
+        length  <- text.substring(0, math.max(comma, 0)).toIntOption.filter(_ >= 0)
+        rest     = text.substring(comma + 1)
+        device  <- DeviceId.fromString(rest.take(length))
+        session <- SessionId.fromString(rest.drop(length))
+        key      = ViewKey(device, session)
+        if key == text
+      } yield key
+    }
+
   extension (key: ViewKey) { def value: String = key }
 }
 

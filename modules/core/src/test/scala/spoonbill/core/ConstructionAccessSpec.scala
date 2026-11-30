@@ -36,5 +36,16 @@ class ConstructionAccessSpec extends AnyFlatSpec with Matchers {
     ) shouldBe true
     typeChecks("""(??? : spoonbill.core.security.OperationAuthorization).copy(expiresAt = null)""") shouldBe false
     typeChecks("""(??? : spoonbill.core.security.OperationAuthorization).expiresAt""") shouldBe true
+    // The ownership record's constructor is private to the record itself.
+    typeChecks(
+      """spoonbill.core.security.ViewOwnership(
+        ???, null, spoonbill.core.security.Versions.ViewOwnershipEpoch.initial, None)"""
+    ) shouldBe false
+    typeChecks(
+      """spoonbill.core.security.ViewOwnership.reconstitute(
+        ???, null, spoonbill.core.security.Versions.ViewOwnershipEpoch.initial, None)"""
+    ) shouldBe true
+    typeChecks("""(??? : spoonbill.core.security.ViewOwnership).copy(owner = None)""") shouldBe false
+    typeChecks("""(??? : spoonbill.core.security.ViewOwnership).owner""") shouldBe true
   }
 }

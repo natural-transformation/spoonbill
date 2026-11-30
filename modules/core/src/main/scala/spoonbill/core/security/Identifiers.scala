@@ -12,11 +12,6 @@ object Identifiers {
     def fromUuid(value: UUID): AuthSessionId = value
     extension (value: AuthSessionId) { def toUuid: UUID = value }
   }
-  opaque type ViewSessionId = UUID
-  object ViewSessionId {
-    def fromUuid(value: UUID): ViewSessionId = value
-    extension (value: ViewSessionId) { def toUuid: UUID = value }
-  }
   opaque type ConnectionId = UUID
   object ConnectionId { def fromUuid(value: UUID): ConnectionId = value }
   opaque type ViewOwnerId = UUID

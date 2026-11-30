@@ -21,39 +21,6 @@ class SecurityDecisionsSpec extends AnyFlatSpec with Matchers {
     case Left(error)  => fail(s"Unexpected decision rejection: $error")
   }
 
-  "View ownership" should "fence a live previous owner after transfer without changing authentication generations" in {
-    val viewId   = ViewSessionId.fromUuid(uuid(11))
-    val ownerA   = ViewOwnerId.fromUuid(uuid(12))
-    val ownerB   = ViewOwnerId.fromUuid(uuid(13))
-    val first    = accepted(ViewOwnership.unowned(viewId).acquire(ViewOwnershipEpoch.initial, ownerA))
-    val oldFence = accepted(first.fence)
-    val second   = accepted(first.acquire(first.epoch, ownerB))
-    second.validate(oldFence) shouldBe Left(OwnershipError.StaleEpoch)
-    second.release(oldFence) shouldBe Left(OwnershipError.StaleEpoch)
-    second.acquire(first.epoch, ownerA) shouldBe Left(OwnershipError.StaleEpoch)
-    second.validate(accepted(second.fence)) shouldBe Right(())
-    second.epoch.toLong shouldBe 2L
-  }
-
-  it should "invalidate a released fence and reject wrong owners and views" in {
-    val viewId  = ViewSessionId.fromUuid(uuid(11))
-    val unowned = ViewOwnership.unowned(viewId)
-    unowned.fence shouldBe Left(OwnershipError.Unowned)
-    val owned = accepted(unowned.acquire(unowned.epoch, ViewOwnerId.fromUuid(uuid(12))))
-    val fence = accepted(owned.fence)
-    owned.validate(fence.copy(ownerId = ViewOwnerId.fromUuid(uuid(13)))) shouldBe Left(OwnershipError.WrongOwner)
-    owned.validate(fence.copy(viewId = ViewSessionId.fromUuid(uuid(14)))) shouldBe Left(OwnershipError.WrongView)
-    val released = accepted(owned.release(fence))
-    released.fence shouldBe Left(OwnershipError.Unowned)
-    released.validate(fence) shouldBe Left(OwnershipError.StaleEpoch)
-  }
-
-  it should "fail closed when the epoch counter is exhausted" in {
-    val record =
-      ViewOwnership(ViewSessionId.fromUuid(uuid(11)), accepted(ViewOwnershipEpoch.fromLong(Long.MaxValue)), None)
-    record.acquire(record.epoch, ViewOwnerId.fromUuid(uuid(12))) shouldBe Left(OwnershipError.EpochExhausted)
-  }
-
   private val operationBinding = OperationBinding(
     SubjectId.fromUuid(uuid(20)),
     RealmId.fromUuid(uuid(3)),

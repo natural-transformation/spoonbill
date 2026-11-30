@@ -8,8 +8,6 @@ import scala.concurrent.{Await, Future}
 import scala.concurrent.duration.*
 import spoonbill.Qsid
 import spoonbill.effect.Effect
-import spoonbill.core.security.Identifiers.*
-import spoonbill.core.security.Versions.*
 import spoonbill.core.security.{DeviceId, SessionId, ViewFence}
 import spoonbill.state.javaSerialization.*
 
@@ -38,11 +36,8 @@ object PresentationBenchmark {
     )
     fixtureSink = store // Keep ordinary store synchronization observable to the JIT.
     val qsid = Qsid(DeviceId.fromString("benchmark").get, SessionId.fromString("view").get)
-    def fence(epoch: Long): ViewFence = ViewFence(
-      ViewSessionId.fromUuid(new UUID(0L, 1L)),
-      ViewOwnerId.fromUuid(new UUID(0L, epoch)),
-      ViewOwnershipEpoch.fromLong(epoch).toOption.get
-    )
+    // The fence's view is a UUID or the view key, depending on the checkout.
+    def fence(epoch: Long): ViewFence = BenchmarkFences.fence(qsid, new UUID(0L, epoch), epoch)
     await(store.bootstrap(qsid, 0))
     var epoch = 1L
     var value = 0

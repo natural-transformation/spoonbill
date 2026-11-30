@@ -26,6 +26,8 @@ function probe(files, probeScript) {
 
 const layoutOf = files => probe(files, script);
 const idsOf = files => probe(files, idScript);
+const fenceScript = fileURLToPath(new URL('./performance-support/fence-layout.sh', import.meta.url));
+const fencesOf = files => probe(files, fenceScript);
 
 test('the probe is found from a checkout whose path holds a space', () => {
   // CI checks out to a path without a space, so this case keeps the decoding covered there too.
@@ -100,4 +102,21 @@ test('the id probe refuses a directory that is not a checkout', () => {
   const result = idsOf({...typedIds});
   assert.equal(result.status, 1);
   assert.match(result.error, /Not a Spoonbill checkout/);
+});
+
+test('the fence probe tells fences by UUID from fences by view key', () => {
+  const uuidIds = 'package spoonbill.core.security\nobject Identifiers {\n  opaque type ViewSessionId = UUID\n}\n';
+  // 12.0 before the fence took the view key, and an older checkout without the core module.
+  assert.deepEqual(fencesOf({
+    ...build, ...runtime, 'modules/core/src/main/scala/spoonbill/core/security/Identifiers.scala': uuidIds,
+  }), {status: 0, output: 'uuid-fences', error: ''});
+  assert.equal(fencesOf({
+    ...build, 'modules/spoonbill/src/main/scala/korolev/security/Identifiers.scala': uuidIds,
+  }).output, 'uuid-fences');
+  // A mention in a comment is not the type.
+  assert.deepEqual(fencesOf({
+    ...build, ...runtime, ...corePackage,
+    'modules/core/src/main/scala/spoonbill/core/security/Notes.scala': '// opaque type ViewSessionId = UUID, before\n',
+  }), {status: 0, output: 'key-fences', error: ''});
+  assert.equal(fencesOf({...typedIds}).status, 1);
 });

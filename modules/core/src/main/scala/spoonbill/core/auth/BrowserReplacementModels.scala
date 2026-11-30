@@ -18,11 +18,10 @@ final case class BrowserReplacementPredecessor(
     complete && authority.host.exists(host => now.isBefore(host.expiresAt))
 
   // Everything that validAt checks except the clock. An opaque id cannot be
-  // compared with null; its UUID can.
+  // compared with null; its UUID can. A fence checks its own fields.
   private[auth] def complete: Boolean =
-    scope != null && scope.valid &&
-      viewFence != null && viewFence.viewId.toUuid != null && viewFence.ownerId.toUuid != null &&
-      viewFence.epoch.toLong >= 0 && credentialHash != null && authority != null && authority.bindingKey != null &&
+    scope != null && scope.valid && viewFence != null && credentialHash != null && authority != null &&
+      authority.bindingKey != null &&
       authority.generation >= 0 && authority.sessionId != null && authority.sessionId.exists(_ != null) &&
       authority.host != null && authority.host.exists(host =>
         host != null && host.subject != null && host.subject.nonEmpty && host.subject.length <= 256 &&
