@@ -73,9 +73,9 @@ final class SensitivePresentation private (
 ) {
   // Scala's `private` does not reach the JVM: Java code can call this
   // constructor. So it checks what `prepare` checks, which reports the same
-  // rules as values first.
+  // rules as values first, and that a closed phase has its reason and outcome.
   require(
-    SensitivePresentation.problem(binding, purpose, issuedAt, expiresAt).isEmpty && phase != null,
+    SensitivePresentation.problem(binding, purpose, issuedAt, expiresAt).isEmpty && SensitivePresentation.known(phase),
     "Not a sensitive presentation"
   )
 
@@ -94,8 +94,16 @@ final class SensitivePresentation private (
       case _ => Left(SensitiveError.InvalidTransition)
     }}
 
-  /** Idempotent terminal transition. Clearing cannot undo possible disclosure. */
-  def clear(reason: ClearReason): SensitivePresentation = phase match {
+  /** Idempotent terminal transition. Clearing cannot undo possible disclosure.
+    * The reason is trusted input, so a missing one is a programming error and
+    * throws `IllegalArgumentException`, also for a closed presentation.
+    */
+  def clear(reason: ClearReason): SensitivePresentation = {
+    require(reason != null, "Missing clear reason")
+    closed(reason)
+  }
+
+  private def closed(reason: ClearReason): SensitivePresentation = phase match {
     case PresentationPhase.Closed(_, _) => this
     case PresentationPhase.Prepared => next(PresentationPhase.Closed(reason, DisclosureOutcome.NotSent))
     case PresentationPhase.Emitted => next(PresentationPhase.Closed(reason, DisclosureOutcome.Uncertain))
@@ -145,4 +153,10 @@ object SensitivePresentation {
 
   // The ids are opaque types, which cannot be compared with null; as Any they can.
   private def present(value: Any): Boolean = value != null
+
+  // A closed phase keeps why it closed and what the browser may have received.
+  private def known(phase: PresentationPhase): Boolean = phase match {
+    case PresentationPhase.Closed(reason, outcome) => reason != null && outcome != null
+    case other                                     => other != null
+  }
 }

@@ -73,7 +73,8 @@ final case class ReservationResult(authorization: OperationAuthorization, decisi
  * principal, or provides persistence/linearizability. Committed state records
  * status only: it never stores/replays a sensitive operation result. A missing
  * time is past the expiry: it reserves nothing, and a release or
- * reconciliation at a missing time leaves the grant expired, not available.
+ * reconciliation at a missing time leaves the grant invalidated, never
+ * available.
  */
 final case class OperationAuthorization private[security] (
   id: OperationAuthorizationId,
@@ -221,9 +222,15 @@ final case class OperationAuthorization private[security] (
 object OperationAuthorization {
   import OperationAuthorizationState.*
 
-  /** A newly issued grant: available until it expires. */
-  def create(definition: GrantDefinition): OperationAuthorization =
+  /**
+   * A newly issued grant: available until it expires. Its definition is
+   * trusted input, so a missing one or a missing value is a programming error
+   * and throws `IllegalArgumentException`.
+   */
+  def create(definition: GrantDefinition): OperationAuthorization = {
+    require(definition != null, "Missing grant definition")
     new OperationAuthorization(definition.id, definition.binding, definition.expiresAt, definition.policy, Available)
+  }
 
   /**
    * The grant of a conditional attempt that is reconciled before it was ever

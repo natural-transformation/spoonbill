@@ -150,6 +150,8 @@ class SecurityDecisionsSpec extends AnyFlatSpec with Matchers {
 
   "Issuing operation grants" should "create, burn and recognise grants by their trusted definition" in {
     OperationAuthorization.create(definition) shouldBe grant
+    // A definition is trusted input: a missing one is a programming error.
+    an[IllegalArgumentException] should be thrownBy OperationAuthorization.create(null)
     val conditional = definition.copy(policy = ReservationPolicy.ConsumeOnAttempt)
     val burned      = OperationAuthorization.burnedConditional(conditional).getOrElse(fail("Not burned"))
     burned.state shouldBe OperationAuthorizationState.Invalidated(GrantInvalidation.Burned)

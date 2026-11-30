@@ -123,10 +123,20 @@ class SensitivePresentationSpec extends AnyFlatSpec with Matchers {
       Vector(whole, null, now, deadline, PresentationPhase.Prepared),
       Vector(whole, purpose, null, deadline, PresentationPhase.Prepared),
       Vector(whole, purpose, now, now, PresentationPhase.Prepared),
-      Vector(whole, purpose, now, deadline, null)
+      Vector(whole, purpose, now, deadline, null),
+      // A closed phase keeps its reason and its outcome.
+      Vector(whole, purpose, now, deadline, PresentationPhase.Closed(null, DisclosureOutcome.NotSent)),
+      Vector(whole, purpose, now, deadline, PresentationPhase.Closed(ClearReason.Requested, null))
     ).foreach { arguments =>
       val refused = intercept[java.lang.reflect.InvocationTargetException](build(arguments*))
       refused.getCause shouldBe an[IllegalArgumentException]
     }
+  }
+
+  it should "refuse to clear with a missing reason, also once closed" in {
+    val initial = prepared
+    an[IllegalArgumentException] should be thrownBy initial.clear(null)
+    an[IllegalArgumentException] should be thrownBy initial.clear(ClearReason.Requested).clear(null)
+    initial.phase shouldBe PresentationPhase.Prepared
   }
 }

@@ -196,7 +196,15 @@
   passed. `SensitivePresentation.prepare` refuses a missing binding or part of
   one (`WrongBinding`), purpose (`InvalidName`) or time (`InvalidDeadline`)
   instead of storing it or throwing, and its constructor checks the same
-  rules.
+  rules. `SensitivePresentation.clear` and `OperationAuthorization.create`
+  take trusted input, so they throw `IllegalArgumentException` for a missing
+  reason or definition, as the other factories of trusted input do.
+
+  A host can see one change: a sensitive presentation whose audience (from the
+  `SensitiveAccess` policy), region or purpose is missing now fails with an
+  `IllegalArgumentException` that names the missing part. A missing audience
+  used to be disclosed, and a missing region or purpose answered `Uncertain`
+  without sending the payload.
 
 ## 11.1.0 — 2026-11-26
 
