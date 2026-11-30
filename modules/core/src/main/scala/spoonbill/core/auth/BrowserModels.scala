@@ -2,7 +2,7 @@ package spoonbill.core.auth
 
 import java.time.Instant
 import java.util.UUID
-import spoonbill.core.security.Sha256Digest
+import spoonbill.core.security.{Deadlines, Sha256Digest}
 
 /** Decoded lookup metadata, never evidence that a proof was verified. */
 final case class CeremonyId(value: UUID)
@@ -87,7 +87,7 @@ final case class BrowserCeremonyRecord private[auth] (
   ): Either[BrowserCeremonyError, Unit] =
     if (binding != bindingKey || currentGeneration != generation || expectedPurpose != purpose)
       Left(BrowserCeremonyError.Denied)
-    else if (!now.isBefore(expiresAt)) Left(BrowserCeremonyError.Expired)
+    else if (!Deadlines.before(now, expiresAt)) Left(BrowserCeremonyError.Expired)
     else Right(())
 
   def bind(value: BrowserChallenge): Either[BrowserCeremonyError, BrowserCeremonyRecord] =

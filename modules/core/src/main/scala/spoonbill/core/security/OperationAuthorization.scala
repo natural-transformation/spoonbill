@@ -71,7 +71,9 @@ final case class ReservationResult(authorization: OperationAuthorization, decisi
  * mutation, and durable invocation deduplication in one transaction or a
  * specified recovery protocol. No method here performs a mutation, verifies a
  * principal, or provides persistence/linearizability. Committed state records
- * status only: it never stores/replays a sensitive operation result.
+ * status only: it never stores/replays a sensitive operation result. A missing
+ * time is past the expiry: it reserves nothing, and a release or
+ * reconciliation at a missing time leaves the grant expired, not available.
  */
 final case class OperationAuthorization private[security] (
   id: OperationAuthorizationId,
@@ -108,7 +110,7 @@ final case class OperationAuthorization private[security] (
     else
       state match {
         case Available =>
-          if (!now.isBefore(expiresAt)) Left(Error.Expired)
+          if (!Deadlines.before(now, expiresAt)) Left(Error.Expired)
           else Right(ReservationResult(copy(state = Reserved(invocationId, None)), ReservationDecision.Acquired))
         case Reserved(owner, _)  => retry(owner, invocationId, ReservationDecision.InProgress)
         case Unknown(owner, _)   => retry(owner, invocationId, ReservationDecision.Unknown)
@@ -190,7 +192,7 @@ final case class OperationAuthorization private[security] (
 
   private def afterDefiniteFailure(invalidated: Option[GrantInvalidation], now: Instant): OperationAuthorization = {
     val reason = invalidated
-      .orElse(Option.when(!now.isBefore(expiresAt))(GrantInvalidation.Expired))
+      .orElse(Option.when(!Deadlines.before(now, expiresAt))(GrantInvalidation.Expired))
       .orElse(Option.when(policy == ReservationPolicy.ConsumeOnAttempt)(GrantInvalidation.Burned))
     copy(state = reason.fold[OperationAuthorizationState](Available)(Invalidated.apply))
   }
@@ -226,18 +228,15 @@ object OperationAuthorization {
   /**
    * The grant of a conditional attempt that is reconciled before it was ever
    * prepared: burned at once, so it can never admit an attempt. `None` unless
-   * the definition's policy burns on attempt.
+   * the definition's policy burns on attempt, and `None` for a missing
+   * definition or one with a missing value, as `reconstitute` refuses it.
    */
   def burnedConditional(definition: GrantDefinition): Option[OperationAuthorization] =
-    Option.when(definition.policy == ReservationPolicy.ConsumeOnAttempt)(
-      new OperationAuthorization(
-        definition.id,
-        definition.binding,
-        definition.expiresAt,
-        definition.policy,
-        Invalidated(GrantInvalidation.Burned)
+    Option(definition)
+      .filter(_.policy == ReservationPolicy.ConsumeOnAttempt)
+      .flatMap(value =>
+        reconstitute(value.id, value.binding, value.expiresAt, value.policy, Invalidated(GrantInvalidation.Burned))
       )
-    )
 
   /**
    * A grant read back from storage. `None` when a value is missing: an id, a

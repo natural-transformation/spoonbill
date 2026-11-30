@@ -349,4 +349,28 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
     )
     refused.getCause shouldBe an[IllegalArgumentException]
   }
+
+  "Replacement decisions" should "refuse a missing input, never throw for it" in {
+    val denied = Left(BrowserCeremonyError.Denied)
+    // A missing ceremony or deadline is denied, as a missing successor is. So is a
+    // missing time: it cannot show that the predecessor's principal is still live.
+    prepare(value = attempt.copy(ceremony = null)) shouldBe denied
+    prepare(deadline = null) shouldBe denied
+    prepare(time = null) shouldBe denied
+    val reservation = accepted(prepare())
+    // A missing observation or credential option is denied.
+    Vector(
+      recover(reservation, currentSession = null),
+      recover(reservation, pending = null),
+      recover(reservation, host = null),
+      recover(reservation, credential = null)
+    ).foreach(_ shouldBe denied)
+    // A missing time is past every deadline.
+    recover(reservation, time = null) shouldBe Right(BrowserReplacementAvailability.Unavailable)
+    val original = slot(3L, Some(uuid(3)))
+    val pending  = accepted(original.reserve(reservation))
+    original.reserve(null) shouldBe Left(BrowserSlotError.Denied)
+    pending.activateReplacement(null, now) shouldBe Left(BrowserSlotError.Denied)
+    pending.activateReplacement(reservation, null) shouldBe Left(BrowserSlotError.Expired)
+  }
 }

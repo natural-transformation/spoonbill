@@ -30,6 +30,8 @@ class BrowserCeremonyRecordSpec extends AnyFlatSpec with Matchers {
       record.validate(binding, 3L, "reset", time) shouldBe Left(BrowserCeremonyError.Denied)
       record.validate(binding, 3L, "login", record.expiresAt) shouldBe Left(BrowserCeremonyError.Expired)
     }
+    // A missing time is past the deadline.
+    record.validate(binding, 3L, "login", null) shouldBe Left(BrowserCeremonyError.Expired)
     record.phase shouldBe BrowserCeremonyPhase.Begun
     record.challenge shouldBe None
   }

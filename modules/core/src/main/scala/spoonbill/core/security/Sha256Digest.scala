@@ -35,9 +35,12 @@ final class Sha256Digest private (input: Array[Byte]) {
 object Sha256Digest {
   val Length: Int = 32
 
-  /** A digest that was stored or received. The bytes are copied. */
+  /**
+   * A digest that was stored or received. The bytes are copied. Missing bytes
+   * have no length of 32, so they are refused like any other length.
+   */
   def fromBytes(value: Array[Byte]): Either[DigestError, Sha256Digest] =
-    if (value.length == Length) Right(new Sha256Digest(value)) else Left(DigestError.InvalidLength)
+    if (value != null && value.length == Length) Right(new Sha256Digest(value)) else Left(DigestError.InvalidLength)
 
   /** The digest of the UTF-8 bytes of a text. */
   def ofUtf8(text: String): Sha256Digest =

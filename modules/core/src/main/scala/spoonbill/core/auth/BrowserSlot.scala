@@ -2,6 +2,7 @@ package spoonbill.core.auth
 
 import java.time.Instant
 import java.util.UUID
+import spoonbill.core.security.Deadlines
 
 /** Why a slot refused a transition. */
 enum BrowserSlotError {
@@ -91,31 +92,37 @@ final case class BrowserSlot private (
    *
    * A reservation is valid by construction: its predecessor has a session and
    * its successor and ceremony ids are present, so an anonymous slot fails
-   * `holds` and nothing missing can reach the slot.
+   * `holds` and nothing missing can reach the slot. A missing reservation is
+   * denied.
    */
-  def reserve(value: BrowserReplacementReservation): Either[BrowserSlotError, BrowserSlot] = {
-    val original = value.attempt.predecessor.authority
-    if (replacement.nonEmpty || !holds(original.generation, original.sessionId))
-      Left(BrowserSlotError.Denied)
-    // The successor could never activate at the last generation.
-    else if (generation == Long.MaxValue) Left(BrowserSlotError.Exhausted)
-    else Right(new BrowserSlot(generation, current, Some(value.attempt.ceremony.id)))
-  }
+  def reserve(value: BrowserReplacementReservation): Either[BrowserSlotError, BrowserSlot] =
+    if (value == null) Left(BrowserSlotError.Denied)
+    else {
+      val original = value.attempt.predecessor.authority
+      if (replacement.nonEmpty || !holds(original.generation, original.sessionId))
+        Left(BrowserSlotError.Denied)
+      // The successor could never activate at the last generation.
+      else if (generation == Long.MaxValue) Left(BrowserSlotError.Exhausted)
+      else Right(new BrowserSlot(generation, current, Some(value.attempt.ceremony.id)))
+    }
 
   /**
    * Activates the exact successor of the pending reservation, before its
+   * deadline. A missing reservation is denied; a missing time is past the
    * deadline.
    */
   def activateReplacement(
     value: BrowserReplacementReservation,
     now: Instant
-  ): Either[BrowserSlotError, BrowserSlot] = {
-    val original = value.attempt.predecessor.authority
-    if (!now.isBefore(value.expiresAt)) Left(BrowserSlotError.Expired)
-    else if (!holds(original.generation, original.sessionId) || !replacement.contains(value.attempt.ceremony.id))
-      Left(BrowserSlotError.Denied)
-    else advance(Some(value.successor.sessionId))
-  }
+  ): Either[BrowserSlotError, BrowserSlot] =
+    if (value == null) Left(BrowserSlotError.Denied)
+    else {
+      val original = value.attempt.predecessor.authority
+      if (!Deadlines.before(now, value.expiresAt)) Left(BrowserSlotError.Expired)
+      else if (!holds(original.generation, original.sessionId) || !replacement.contains(value.attempt.ceremony.id))
+        Left(BrowserSlotError.Denied)
+      else advance(Some(value.successor.sessionId))
+    }
 
   /**
    * Logout, an expired current session, and an expired pending replacement:

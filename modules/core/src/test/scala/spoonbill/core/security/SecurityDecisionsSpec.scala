@@ -66,6 +66,8 @@ class SecurityDecisionsSpec extends AnyFlatSpec with Matchers {
       grant.reserve(wrong, invocationA, now) shouldBe Left(OperationAuthorizationError.BindingMismatch)
     }
     grant.reserve(operationBinding, invocationA, deadline) shouldBe Left(OperationAuthorizationError.Expired)
+    // A missing time is past the expiry.
+    grant.reserve(operationBinding, invocationA, null) shouldBe Left(OperationAuthorizationError.Expired)
     grant.commit(invocationA) shouldBe Left(OperationAuthorizationError.NotReserved)
   }
 
@@ -103,6 +105,12 @@ class SecurityDecisionsSpec extends AnyFlatSpec with Matchers {
     accepted(reserved.revoke.release(invocationA, now)).state shouldBe OperationAuthorizationState.Invalidated(
       GrantInvalidation.Revoked
     )
+    // A missing time is past the expiry, so neither path makes the grant available again.
+    accepted(reserved.release(invocationA, null)).state shouldBe OperationAuthorizationState.Invalidated(
+      GrantInvalidation.Expired
+    )
+    accepted(accepted(reserved.markUnknown(invocationA)).reconcileNotCommitted(invocationA, null)).state shouldBe
+      OperationAuthorizationState.Invalidated(GrantInvalidation.Expired)
     val unknown = accepted(reserved.markUnknown(invocationA)).revoke
     // A retry of the invocation in flight still learns its status after revocation and expiry.
     accepted(unknown.reserve(operationBinding, invocationA, deadline.plusSeconds(10))).decision shouldBe
@@ -148,6 +156,15 @@ class SecurityDecisionsSpec extends AnyFlatSpec with Matchers {
     burned.reserve(operationBinding, invocationA, now) shouldBe Left(OperationAuthorizationError.Burned)
     // Only a policy that burns on attempt can burn a grant that was never prepared.
     OperationAuthorization.burnedConditional(definition) shouldBe None
+    // A missing definition, or one with a missing value, burns nothing and throws nothing.
+    Vector(
+      null,
+      conditional.copy(id = OperationAuthorizationId.fromUuid(null)),
+      conditional.copy(binding = null),
+      conditional.copy(binding = operationBinding.copy(sessionId = AuthSessionId.fromUuid(null))),
+      conditional.copy(expiresAt = null),
+      conditional.copy(policy = null)
+    ).foreach(missing => OperationAuthorization.burnedConditional(missing) shouldBe None)
     // A grant matches its definition in every state.
     grant.matchesDefinition(definition) shouldBe true
     accepted(grant.reserve(operationBinding, invocationA, now)).authorization

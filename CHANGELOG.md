@@ -185,6 +185,18 @@
   material used to count toward the `deliveryMaterials` limit until its
   deadline. A cookie that was already delivered can still be activated until
   that deadline.
+- Fix: the core decisions refuse a missing (`null`) input instead of throwing
+  out of their `Either` or `Option`. `Sha256Digest.fromBytes(null)` is
+  `InvalidLength`; `BrowserSlot.reserve` and `activateReplacement` deny a
+  missing reservation; `OperationAuthorization.burnedConditional` is `None`
+  for a missing definition or one with a missing value; a replacement's
+  `prepare` denies a missing ceremony or deadline, and `recover` a missing
+  observation or credential option. A missing time is never before a
+  deadline, so each decision answers as it does once its deadlines have
+  passed. `SensitivePresentation.prepare` refuses a missing binding or part of
+  one (`WrongBinding`), purpose (`InvalidName`) or time (`InvalidDeadline`)
+  instead of storing it or throwing, and its constructor checks the same
+  rules.
 
 ## 11.1.0 — 2026-11-26
 

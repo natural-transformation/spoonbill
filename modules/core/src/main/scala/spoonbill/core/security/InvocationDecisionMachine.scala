@@ -14,8 +14,9 @@ private[spoonbill] object InvocationDecisionMachine {
   def exact(identityMatches: Boolean): Option[Rejection] =
     Option.when(!identityMatches)(Rejection.InvocationConflict)
 
+  // A missing time or deadline is expired.
   def fresh(expiresAt: Instant, now: Instant): Option[Rejection] =
-    Option.when(!now.isBefore(expiresAt))(Rejection.Expired)
+    Option.when(!Deadlines.before(now, expiresAt))(Rejection.Expired)
 
   def executePrepared(state: RecordState): Option[Rejection] = state match {
     case RecordState.InProgress => None
