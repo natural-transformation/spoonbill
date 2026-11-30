@@ -242,4 +242,22 @@ class SensitiveRuntimeSpec extends AsyncFlatSpec with Matchers {
       _ <- frontend.close()
     } yield error shouldBe a[spoonbill.server.SessionAccessDenied] }).map(_ => succeed)
   }
+
+  "A sensitive presentation with a missing part" should "fail and say what it needs, not blame the lifetime" in {
+    val runtime = new SensitiveRuntime[Future](connection, new Clock, (_, _) => Future.unit)
+    def failure(r: RegionId, p: Purpose, a: Audience): Future[Throwable] =
+      runtime.present(r, p, payload, 1.minute, SensitiveAuthorization(a, () => Future.unit))(_ => Future.unit).failed
+    for {
+      // The audience comes from the host's SensitiveAccess policy.
+      audienceMissing <- failure(region, purpose, Audience.fromUuid(null))
+      regionMissing   <- failure(null.asInstanceOf[RegionId], purpose, audience)
+      purposeMissing  <- failure(region, null.asInstanceOf[Purpose], audience)
+      _               <- runtime.close()
+    } yield {
+      Vector(audienceMissing, regionMissing, purposeMissing).foreach(_ shouldBe an[IllegalArgumentException])
+      audienceMissing.getMessage should include("audience")
+      regionMissing.getMessage should include("region")
+      purposeMissing.getMessage should include("purpose")
+    }
+  }
 }

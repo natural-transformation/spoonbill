@@ -2,7 +2,7 @@ package spoonbill.core.auth
 
 import java.time.Instant
 import java.util.UUID
-import spoonbill.core.security.{Sha256Digest, ViewFence}
+import spoonbill.core.security.{Deadlines, Sha256Digest, ViewFence}
 
 /**
  * Captured before proof verification. Pure data, never an authorization
@@ -15,7 +15,7 @@ final case class BrowserReplacementPredecessor(
   viewFence: ViewFence
 ) {
   private[auth] def validAt(now: Instant): Boolean =
-    complete && authority.host.exists(host => now.isBefore(host.expiresAt))
+    complete && authority.host.exists(host => Deadlines.before(now, host.expiresAt))
 
   // Everything that validAt checks except the clock. An opaque id cannot be
   // compared with null; its UUID can. A fence checks its own fields.
@@ -45,7 +45,9 @@ final case class BrowserReplacementSuccessor(
  * capture with itself here. The host verifies challenge.credentialVersion
  * against its own pre-transition credential version, which need not equal
  * HostPrincipalStamp.securityVersion. A successful pure decision does not
- * establish settlement or issue authority.
+ * establish settlement or issue authority. A missing ceremony, successor or
+ * deadline is denied, and so is a missing time, which cannot show that the
+ * predecessor's principal is still live.
  */
 final case class BrowserReplacementAttempt(
   ceremony: BrowserCeremonyRecord,
@@ -57,14 +59,14 @@ final case class BrowserReplacementAttempt(
     expiresAt: Instant,
     now: Instant
   ): Either[BrowserCeremonyError, BrowserReplacementReservation] =
-    if (ceremony.phase != BrowserCeremonyPhase.Admitted) Left(BrowserCeremonyError.Used)
+    if (ceremony != null && ceremony.phase != BrowserCeremonyPhase.Admitted) Left(BrowserCeremonyError.Used)
     else if (
-      !BrowserReplacementAttempt.consistent(ceremony, predecessor, successor) || !predecessor.validAt(now) ||
-      predecessorAuthorizedAfterMutation
+      expiresAt == null || !BrowserReplacementAttempt.consistent(ceremony, predecessor, successor) ||
+      !predecessor.validAt(now) || predecessorAuthorizedAfterMutation
     ) Left(BrowserCeremonyError.Denied)
     else if (
-      !now.isBefore(ceremony.expiresAt) || !now.isBefore(successor.expiresAt) ||
-      !now.isBefore(expiresAt) || expiresAt.isAfter(ceremony.expiresAt) ||
+      !Deadlines.before(now, ceremony.expiresAt) || !Deadlines.before(now, successor.expiresAt) ||
+      !Deadlines.before(now, expiresAt) || expiresAt.isAfter(ceremony.expiresAt) ||
       expiresAt.isAfter(successor.expiresAt)
     ) Left(BrowserCeremonyError.Expired)
     else
@@ -133,7 +135,9 @@ final case class BrowserReplacementReservation private[auth] (
    * atomically. Missing/known predecessor credentials may recover delivery; an
    * unrelated supplied credential must never fall back to that path. A
    * committed reservation can report availability only; it cannot establish
-   * that an attempt did not commit.
+   * that an attempt did not commit. A missing observation or a missing
+   * credential option is denied; a missing time is past every deadline, so the
+   * attempt is unavailable.
    */
   def recover(
     scope: BrowserProviderScope,
@@ -149,16 +153,17 @@ final case class BrowserReplacementReservation private[auth] (
   ): Either[BrowserCeremonyError, BrowserReplacementAvailability] = {
     val predecessor = attempt.predecessor
     val captured    = predecessor.authority
-    val knownCredential = suppliedCredentialHash.forall(hash =>
+    val knownCredential = suppliedCredentialHash != null && suppliedCredentialHash.forall(hash =>
       hash != null && (hash == predecessor.credentialHash || hash == successor.credentialHash)
     )
-    if (scope != predecessor.scope || bindingKey != captured.bindingKey || !knownCredential)
+    val observed = currentSessionId != null && pendingAttempt != null && currentSuccessor != null
+    if (scope != predecessor.scope || bindingKey != captured.bindingKey || !knownCredential || !observed)
       Left(BrowserCeremonyError.Denied)
     else {
       val pending = generation == captured.generation && currentSessionId == captured.sessionId &&
         pendingAttempt.contains(attempt.ceremony.id) && currentSuccessor.contains(successor.principal) &&
-        now.isBefore(expiresAt) && now.isBefore(attempt.ceremony.expiresAt) && now.isBefore(successor.expiresAt) &&
-        now.isBefore(successor.principal.expiresAt)
+        Deadlines.before(now, expiresAt) && Deadlines.before(now, attempt.ceremony.expiresAt) &&
+        Deadlines.before(now, successor.expiresAt) && Deadlines.before(now, successor.principal.expiresAt)
       val availability =
         if (!pending) BrowserReplacementAvailability.Unavailable
         else if (suppliedCredentialHash.contains(successor.credentialHash))

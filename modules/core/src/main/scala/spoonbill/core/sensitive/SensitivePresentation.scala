@@ -2,6 +2,7 @@ package spoonbill.core.sensitive
 
 import java.time.{Duration, Instant}
 import java.util.UUID
+import spoonbill.core.security.Deadlines
 import spoonbill.core.security.Identifiers.ConnectionId
 
 opaque type RegionId = String
@@ -60,6 +61,8 @@ enum PresentationPhase {
   * Runtime supplies a trusted clock and serializes transitions. Mark emitted
   * before handing bytes to transport: failure thereafter is uncertain. An ack
   * only proves browser protocol processing, never human reading or safe storage.
+  * A missing time is past the deadline: a transition at it is refused, and an
+  * expiry at it clears the presentation.
   */
 final class SensitivePresentation private (
   val binding: PresentationBinding,
@@ -68,6 +71,14 @@ final class SensitivePresentation private (
   val expiresAt: Instant,
   val phase: PresentationPhase
 ) {
+  // Scala's `private` does not reach the JVM: Java code can call this
+  // constructor. So it checks what `prepare` checks, which reports the same
+  // rules as values first, and that a closed phase has its reason and outcome.
+  require(
+    SensitivePresentation.problem(binding, purpose, issuedAt, expiresAt).isEmpty && SensitivePresentation.known(phase),
+    "Not a sensitive presentation"
+  )
+
   override def toString: String = "SensitivePresentation(<metadata>)"
 
   def emitted(presented: PresentationBinding, now: Instant): Either[SensitiveError, SensitivePresentation] =
@@ -83,8 +94,16 @@ final class SensitivePresentation private (
       case _ => Left(SensitiveError.InvalidTransition)
     }}
 
-  /** Idempotent terminal transition. Clearing cannot undo possible disclosure. */
-  def clear(reason: ClearReason): SensitivePresentation = phase match {
+  /** Idempotent terminal transition. Clearing cannot undo possible disclosure.
+    * The reason is trusted input, so a missing one is a programming error and
+    * throws `IllegalArgumentException`, also for a closed presentation.
+    */
+  def clear(reason: ClearReason): SensitivePresentation = {
+    require(reason != null, "Missing clear reason")
+    closed(reason)
+  }
+
+  private def closed(reason: ClearReason): SensitivePresentation = phase match {
     case PresentationPhase.Closed(_, _) => this
     case PresentationPhase.Prepared => next(PresentationPhase.Closed(reason, DisclosureOutcome.NotSent))
     case PresentationPhase.Emitted => next(PresentationPhase.Closed(reason, DisclosureOutcome.Uncertain))
@@ -92,14 +111,14 @@ final class SensitivePresentation private (
   }
 
   def expire(now: Instant): Either[SensitiveError, SensitivePresentation] =
-    if (now.isBefore(expiresAt)) Left(SensitiveError.NotExpired)
+    if (Deadlines.before(now, expiresAt)) Left(SensitiveError.NotExpired)
     else Right(clear(ClearReason.Expired))
 
   private def validate(presented: PresentationBinding, now: Instant): Either[SensitiveError, Unit] =
     if (binding != presented) Left(SensitiveError.WrongBinding)
     else phase match {
       case PresentationPhase.Closed(_, _) => Left(SensitiveError.Closed)
-      case _ if now.isBefore(issuedAt) || !now.isBefore(expiresAt) => Left(SensitiveError.DeadlineExceeded)
+      case _ if !Deadlines.before(now, expiresAt) || now.isBefore(issuedAt) => Left(SensitiveError.DeadlineExceeded)
       case _ => Right(())
     }
 
@@ -110,9 +129,34 @@ final class SensitivePresentation private (
 object SensitivePresentation {
   val maximumLifetime: Duration = Duration.ofMinutes(5)
 
+  /** A new presentation. A missing binding, or one with a missing part, is
+    * `WrongBinding`: no presentation can belong to it. A missing purpose is
+    * `InvalidName`, as `Purpose.parse(null)` is, and a missing time is
+    * `InvalidDeadline`.
+    */
   def prepare(binding: PresentationBinding, purpose: Purpose, issuedAt: Instant,
     expiresAt: Instant): Either[SensitiveError, SensitivePresentation] =
-    if (!expiresAt.isAfter(issuedAt) || Duration.between(issuedAt, expiresAt).compareTo(maximumLifetime) > 0)
-      Left(SensitiveError.InvalidDeadline)
-    else Right(new SensitivePresentation(binding, purpose, issuedAt, expiresAt, PresentationPhase.Prepared))
+    problem(binding, purpose, issuedAt, expiresAt)
+      .toLeft(new SensitivePresentation(binding, purpose, issuedAt, expiresAt, PresentationPhase.Prepared))
+
+  private def problem(binding: PresentationBinding, purpose: Purpose, issuedAt: Instant,
+    expiresAt: Instant): Option[SensitiveError] =
+    if (!complete(binding)) Some(SensitiveError.WrongBinding)
+    else if (!present(purpose)) Some(SensitiveError.InvalidName)
+    else if (issuedAt == null || expiresAt == null || !expiresAt.isAfter(issuedAt) ||
+      Duration.between(issuedAt, expiresAt).compareTo(maximumLifetime) > 0) Some(SensitiveError.InvalidDeadline)
+    else None
+
+  private def complete(binding: PresentationBinding): Boolean =
+    binding != null && present(binding.connectionId) && present(binding.regionId) &&
+      present(binding.presentationId) && present(binding.audience)
+
+  // The ids are opaque types, which cannot be compared with null; as Any they can.
+  private def present(value: Any): Boolean = value != null
+
+  // A closed phase keeps why it closed and what the browser may have received.
+  private def known(phase: PresentationPhase): Boolean = phase match {
+    case PresentationPhase.Closed(reason, outcome) => reason != null && outcome != null
+    case other                                     => other != null
+  }
 }

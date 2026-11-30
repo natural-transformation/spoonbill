@@ -16,6 +16,7 @@ import spoonbill.core.sensitive.{
   PresentationPhase,
   Purpose,
   RegionId,
+  SensitiveError,
   SensitivePresentation
 }
 import spoonbill.effect.Effect
@@ -25,6 +26,19 @@ import spoonbill.sensitive.*
 import spoonbill.server.SessionAccessDenied
 
 private[spoonbill] final case class SensitiveAuthorization[F[_]](audience: Audience, revalidate: () => F[Unit])
+
+private[spoonbill] object SensitiveRuntime {
+
+  /** Why `present` cannot prepare a presentation. The lifetime is checked
+    * before, so a refusal of the model means that a part is missing: the
+    * host's audience, the region or the purpose.
+    */
+  def refusal(error: SensitiveError): String = error match {
+    case SensitiveError.WrongBinding => "A sensitive presentation needs an audience, a region and a connection"
+    case SensitiveError.InvalidName  => "A sensitive presentation needs a purpose"
+    case _                           => "Invalid sensitive lifetime"
+  }
+}
 
 /** One connection's bounded disclosure resources. The ordinary outgoing queue
   * contains IDs only. Plaintext is detached on first pull, never cached for retry,
@@ -104,7 +118,7 @@ private[spoonbill] final class SensitiveRuntime[F[_]: Effect](
       if (lifetime.toMillis <= 0L || lifetime > 5.minutes) throw new IllegalArgumentException("Invalid sensitive lifetime")
       val binding = PresentationBinding(connection, region, PresentationId.fromUuid(UUID.randomUUID()), permit.audience)
       val model = SensitivePresentation.prepare(binding, purpose, issued, issued.plusMillis(lifetime.toMillis))
-        .fold(_ => throw new IllegalArgumentException("Invalid sensitive lifetime"), identity)
+        .fold(error => throw new IllegalArgumentException(SensitiveRuntime.refusal(error)), identity)
       val entry = new Entry(model, payload, permit, callback)
       entries.synchronized {
         registry = Machine.register(registry, binding, entry.token).getOrElse(throw new SessionAccessDenied)

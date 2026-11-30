@@ -74,6 +74,11 @@ class SensitivePresentationSpec extends AnyFlatSpec with Matchers {
     val emitted = accepted(initial.emitted(initial.binding, now))
     emitted.acknowledge(initial.binding, deadline) shouldBe Left(SensitiveError.DeadlineExceeded)
     accepted(emitted.expire(deadline)).phase shouldBe PresentationPhase.Closed(ClearReason.Expired, DisclosureOutcome.Uncertain)
+    // A missing time is past the deadline: it admits no transition and expires the presentation.
+    initial.emitted(initial.binding, null) shouldBe Left(SensitiveError.DeadlineExceeded)
+    emitted.acknowledge(initial.binding, null) shouldBe Left(SensitiveError.DeadlineExceeded)
+    accepted(emitted.expire(null)).phase shouldBe
+      PresentationPhase.Closed(ClearReason.Expired, DisclosureOutcome.Uncertain)
     val replacement = prepared
     replacement.acknowledge(initial.binding, now) shouldBe Left(SensitiveError.WrongBinding)
   }
@@ -85,5 +90,53 @@ class SensitivePresentationSpec extends AnyFlatSpec with Matchers {
     RegionId.parse("bad/name") shouldBe Left(SensitiveError.InvalidName)
     Purpose.parse("x" * 65) shouldBe Left(SensitiveError.InvalidName)
     prepared.toString shouldBe "SensitivePresentation(<metadata>)"
+  }
+
+  it should "refuse a missing binding, purpose or time instead of storing it" in {
+    val whole = binding
+    Vector(
+      null,
+      whole.copy(connectionId = ConnectionId.fromUuid(null)),
+      whole.copy(regionId = null.asInstanceOf[RegionId]),
+      whole.copy(presentationId = PresentationId.fromUuid(null)),
+      whole.copy(audience = Audience.fromUuid(null))
+    ).foreach { missing =>
+      SensitivePresentation.prepare(missing, purpose, now, deadline) shouldBe Left(SensitiveError.WrongBinding)
+    }
+    // As Purpose.parse(null) is.
+    SensitivePresentation.prepare(whole, null.asInstanceOf[Purpose], now, deadline) shouldBe
+      Left(SensitiveError.InvalidName)
+    SensitivePresentation.prepare(whole, purpose, null, deadline) shouldBe Left(SensitiveError.InvalidDeadline)
+    SensitivePresentation.prepare(whole, purpose, now, null) shouldBe Left(SensitiveError.InvalidDeadline)
+  }
+
+  it should "check the same rules when JVM code calls the constructor" in {
+    // Scala's private constructor is public in bytecode, so Java code can call it.
+    val constructor = classOf[SensitivePresentation].getDeclaredConstructors.head
+    constructor.setAccessible(true)
+    val whole = binding
+    def build(arguments: Any*) = constructor.newInstance(arguments.map(_.asInstanceOf[AnyRef])*)
+    build(whole, purpose, now, deadline, PresentationPhase.Prepared).asInstanceOf[SensitivePresentation]
+      .binding shouldBe whole
+    Vector(
+      Vector(null, purpose, now, deadline, PresentationPhase.Prepared),
+      Vector(whole, null, now, deadline, PresentationPhase.Prepared),
+      Vector(whole, purpose, null, deadline, PresentationPhase.Prepared),
+      Vector(whole, purpose, now, now, PresentationPhase.Prepared),
+      Vector(whole, purpose, now, deadline, null),
+      // A closed phase keeps its reason and its outcome.
+      Vector(whole, purpose, now, deadline, PresentationPhase.Closed(null, DisclosureOutcome.NotSent)),
+      Vector(whole, purpose, now, deadline, PresentationPhase.Closed(ClearReason.Requested, null))
+    ).foreach { arguments =>
+      val refused = intercept[java.lang.reflect.InvocationTargetException](build(arguments*))
+      refused.getCause shouldBe an[IllegalArgumentException]
+    }
+  }
+
+  it should "refuse to clear with a missing reason, also once closed" in {
+    val initial = prepared
+    an[IllegalArgumentException] should be thrownBy initial.clear(null)
+    an[IllegalArgumentException] should be thrownBy initial.clear(ClearReason.Requested).clear(null)
+    initial.phase shouldBe PresentationPhase.Prepared
   }
 }

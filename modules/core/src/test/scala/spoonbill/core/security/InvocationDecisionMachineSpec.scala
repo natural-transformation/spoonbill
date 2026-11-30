@@ -39,6 +39,9 @@ class InvocationDecisionMachineSpec extends AnyFlatSpec with Matchers {
     fresh(expiry, expiry.minusNanos(1)) shouldBe None
     fresh(expiry, expiry) shouldBe Some(Rejection.Expired)
     fresh(expiry, expiry.plusNanos(1)) shouldBe Some(Rejection.Expired)
+    // A missing time or deadline is expired.
+    fresh(expiry, null) shouldBe Some(Rejection.Expired)
+    fresh(null, expiry) shouldBe Some(Rejection.Expired)
     settle(RecordState.Committed) shouldBe Settlement.KeepOutcome
     settle(RecordState.NotCommitted) shouldBe Settlement.KeepOutcome
   }

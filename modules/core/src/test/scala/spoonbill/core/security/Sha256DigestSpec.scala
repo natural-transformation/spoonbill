@@ -19,6 +19,8 @@ class Sha256DigestSpec extends AnyFlatSpec with Matchers {
   it should "accept exactly 32 bytes" in {
     for (length <- Vector(0, 31, 33))
       Sha256Digest.fromBytes(new Array[Byte](length)) shouldBe Left(DigestError.InvalidLength)
+    // A missing value, such as a NULL column, is refused like any other length.
+    Sha256Digest.fromBytes(null) shouldBe Left(DigestError.InvalidLength)
     Sha256Digest.fromBytes(new Array[Byte](32)).isRight shouldBe true
   }
 
