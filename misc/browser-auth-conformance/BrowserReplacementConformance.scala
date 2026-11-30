@@ -10,6 +10,7 @@ import spoonbill.action.InvocationBinding
 import spoonbill.effect.Effect
 import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
 import spoonbill.security.transaction.TransactionFailure
+import spoonbill.server.BrowserSessionToken
 
 object BrowserReplacementConformance {
   trait Fixture extends BrowserPersistenceConformance.Fixture {
@@ -30,6 +31,7 @@ object BrowserReplacementConformance {
  */
 trait BrowserReplacementConformance extends BrowserPersistenceConformance {
   import BrowserPersistenceConformance.binding
+  import BrowserTestSecrets.{bindingSecret, sessionToken}
   import BrowserReplacementConformance.Fixture
   override protected def fixture(): Fixture
   private given ExecutionContext            = ExecutionContext.parasitic
@@ -46,11 +48,11 @@ trait BrowserReplacementConformance extends BrowserPersistenceConformance {
       new InvocationBinding(InvocationId.fromUuid(uuid(id)), view.connectionId)
     )
 
-  private def login(db: Fixture): (BrowserView[String], String) = {
+  private def login(db: Fixture): (BrowserView[String], BrowserSessionToken) = {
     val identity  = accepted(await(db.persistence.capture(binding, None, activate = false)))
     val anonymous = accepted(await(db.persistence.claim(identity, viewId, connection(1), existingOnly = false)))
     val receipt   = accepted(await(db.prepare(accepted(await(db.persistence.begin(anonymous, "login"))))))
-    val token     = await(db.persistence.deliver(receipt.completionId, binding)).get.value
+    val token     = await(db.persistence.deliver(receipt.completionId, binding)).get
     val active    = accepted(await(db.persistence.capture(binding, Some(token), activate = true)))
     accepted(await(db.persistence.claim(active, viewId, connection(2), existingOnly = true))) -> token
   }
@@ -78,7 +80,7 @@ trait BrowserReplacementConformance extends BrowserPersistenceConformance {
       await(db.replacementPersistence.admitReplacementCompletion(handoff, invocation(view))).isLeft shouldBe true
       await(db.replacementPersistence.admitReplacementCompletion(handoff, call)).isRight shouldBe true
       await(db.replacementPersistence.admitReplacementCompletion(handoff, call)).isLeft shouldBe true
-      val token = await(db.persistence.deliver(handoff.completionId, binding)).get.value
+      val token = await(db.persistence.deliver(handoff.completionId, binding)).get
       await(db.persistence.capture(binding, Some(token), activate = false)).isLeft shouldBe true
       val active = accepted(await(db.persistence.capture(binding, Some(token), activate = true)))
       active.principal.map(_.subject) shouldBe Some("subject")
@@ -101,11 +103,13 @@ trait BrowserReplacementConformance extends BrowserPersistenceConformance {
     val (ceremony, _, handoff) = prepare(db, view)
     val request                = new BrowserReplacementRequest(binding, Some(oldToken), Some(ceremony.id))
     await(
-      db.replacementPersistence.recoverReplacement(new BrowserReplacementRequest("x" * 43, None, Some(ceremony.id)))
+      db.replacementPersistence.recoverReplacement(
+        new BrowserReplacementRequest(bindingSecret("x" * 43), None, Some(ceremony.id))
+      )
     ).isLeft shouldBe true
     await(
       db.replacementPersistence.recoverReplacement(
-        new BrowserReplacementRequest(binding, Some("x" * 43), Some(ceremony.id))
+        new BrowserReplacementRequest(binding, Some(sessionToken("x" * 43)), Some(ceremony.id))
       )
     ).isLeft shouldBe true
     val delivery = accepted(await(db.replacementPersistence.recoverReplacement(request))) match {
@@ -118,7 +122,7 @@ trait BrowserReplacementConformance extends BrowserPersistenceConformance {
     val token = accepted(await(db.replacementPersistence.deliverReplacement(request, delivery)))
     await(db.replacementPersistence.deliverReplacement(request, delivery)).isLeft shouldBe true
     accepted(
-      await(db.persistence.capture(binding, Some(token.value), activate = true))
+      await(db.persistence.capture(binding, Some(token), activate = true))
     ).principal.nonEmpty shouldBe true
     db.committedSessions shouldBe 2
   }
@@ -128,7 +132,7 @@ trait BrowserReplacementConformance extends BrowserPersistenceConformance {
   ) { db =>
     val (view, oldToken)       = login(db)
     val (ceremony, _, handoff) = prepare(db, view)
-    val token                  = await(db.persistence.deliver(handoff.completionId, binding)).get.value
+    val token                  = await(db.persistence.deliver(handoff.completionId, binding)).get
     var deliveries             = 1
     while (deliveries <= 16 && await(db.persistence.deliver(handoff.completionId, binding)).nonEmpty) deliveries += 1
     deliveries should be <= 16
@@ -174,7 +178,7 @@ trait BrowserReplacementConformance extends BrowserPersistenceConformance {
           case other                                     => fail(s"Expected chained replacement delivery: $other")
         }
         delivery.completionId shouldBe handoff.completionId
-        token = accepted(await(db.replacementPersistence.deliverReplacement(request, delivery))).value
+        token = accepted(await(db.replacementPersistence.deliverReplacement(request, delivery)))
         val held = new BrowserReplacementRequest(binding, Some(token), None)
         if (index == 3) {
           var deliveries = 1

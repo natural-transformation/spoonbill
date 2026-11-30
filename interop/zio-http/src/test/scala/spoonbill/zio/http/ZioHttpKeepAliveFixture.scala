@@ -90,7 +90,7 @@ object ZioHttpKeepAliveFixture {
       cookieMaxAgeSeconds = 60L,
       deliver = (handle, binding) =>
         ZIO.succeed {
-          if (binding == Binding && consumed.add(handle)) BrowserSessionToken.fromString(Token).toOption
+          if (binding.reveal == Binding && consumed.add(handle)) BrowserSessionToken.fromString(Token).toOption
           else None
         },
       logout = (_, _) => ZIO.unit,

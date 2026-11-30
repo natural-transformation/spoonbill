@@ -22,7 +22,7 @@ import spoonbill.effect.Stream
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.security.jdbc.JdbcCredentialVault
 import spoonbill.security.transaction.{OperationError, TransactionFailure}
-import spoonbill.server.spoonbillService
+import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken, spoonbillService}
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.{PathAndQuery, Request}
 
@@ -32,7 +32,8 @@ import spoonbill.web.{PathAndQuery, Request}
  */
 class JdbcAccountsSpec extends AnyFlatSpec with Matchers {
   private given ExecutionContext            = ExecutionContext.global
-  private val binding                       = "b" * 43
+  private val bindingText                   = "b" * 43
+  private val binding                       = BrowserBindingSecret.fromString(bindingText).toOption.get
   private def await[A](value: Future[A]): A = Await.result(value, 15.seconds)
   private def accepted[E, A](value: Either[E, A]): A =
     value.fold(error => fail(s"Unexpected host rejection: $error"), identity)
@@ -128,7 +129,7 @@ class JdbcAccountsSpec extends AnyFlatSpec with Matchers {
     val initialized          = accounts.initialize()
     private lazy val service = spoonbillService(new Application[Future](accounts).config)
 
-    def cookie(completion: UUID): String = await {
+    def cookie(completion: UUID): BrowserSessionToken = await {
       Stream(Bytes.wrap(completion.toString.getBytes("UTF-8")))
         .mat[Future]()
         .flatMap { body =>
@@ -139,7 +140,7 @@ class JdbcAccountsSpec extends AnyFlatSpec with Matchers {
               Seq("Origin" -> "http://localhost:8080", "Content-Type" -> "text/plain"),
               Some(36L),
               body,
-              s"spoonbill_binding=$binding"
+              s"spoonbill_binding=$bindingText"
             )
           )
         }
@@ -148,7 +149,7 @@ class JdbcAccountsSpec extends AnyFlatSpec with Matchers {
           val value = response.headers.collectFirst {
             case ("Set-Cookie", value) if value.startsWith("spoonbill_session=") =>
               value.drop("spoonbill_session=".length).takeWhile(_ != ';')
-          }.getOrElse(fail("No delivered cookie"))
+          }.flatMap(BrowserSessionToken.fromString(_).toOption).getOrElse(fail("No delivered cookie"))
           response.body.cancel().map(_ => value)
         }
     }

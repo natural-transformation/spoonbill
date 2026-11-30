@@ -11,6 +11,7 @@ import spoonbill.action.*
 import spoonbill.effect.Effect
 import spoonbill.internal.{Frontend, SensitiveDisclosureScope}
 import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
 
 /**
  * Builds a real invocation association for host-policy tests only. Cookie
@@ -26,8 +27,8 @@ object MemoryReplacementTestAccess {
   def view(principal: Principal, session: UUID): BrowserView[Principal] = {
     val issuer = new BrowserCapabilityScope[Principal]
     val identity = issuer.identity(
-      "b" * 43,
-      Some("t" * 43),
+      BrowserBindingSecret.fromString("b" * 43).toOption.get,
+      BrowserSessionToken.fromString("t" * 43).toOption,
       1L,
       Some(HostPrincipal(principal, principal.subject.toString, 2L, 2L, Instant.MAX)),
       Some(session)

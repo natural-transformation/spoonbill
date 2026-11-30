@@ -17,7 +17,7 @@ final class ZioCookieFieldsSpec extends AnyFlatSpec with Matchers {
     val configured = base.copy(authenticationCompletion = base.authenticationCompletion.map(_.copy(
       deliver = (_, binding) => ZIO.succeed {
         deliveries.incrementAndGet()
-        if (binding == Binding) BrowserSessionToken.fromString(Token).toOption else None
+        if (binding.reveal == Binding) BrowserSessionToken.fromString(Token).toOption else None
       }
     )))
     val program = withServer(routes(configured)) { port =>

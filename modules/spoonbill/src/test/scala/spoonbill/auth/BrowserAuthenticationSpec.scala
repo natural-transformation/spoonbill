@@ -50,6 +50,8 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
   private val origin                              = "https://app.example"
   private val start                               = Instant.parse("2026-10-11T00:00:00Z")
   private val browserBinding                      = "b" * 43
+  private val bindingSecret                       = BrowserBindingSecret.fromString(browserBinding).toOption.get
+  private def sessionToken(text: String)          = BrowserSessionToken.fromString(text).toOption
   private val qsid                                = Qsid.of("device", "view")
   private val child                               = Id("1_2")
   private def await[A](value: Future[A]): A       = Await.result(value, 5.seconds)
@@ -152,7 +154,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       }))
     }
     def delivered(receipt: CommittedAuthentication): String =
-      await(provider.deliver(receipt.completionId, browserBinding)).get.value
+      await(provider.deliver(receipt.completionId, bindingSecret)).get.reveal
     def close(): Unit = await(browser.close())
   }
 
@@ -281,13 +283,13 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       await(staleManager.write(child, "anonymous component must not survive login"))
       val receipt = f.prepare(oldOwner)
       f.browser.complete(receipt) shouldBe UiOutcome.CommitAuthentication(receipt.completionId)
-      val delivered = await(f.configured.authenticationCompletion.get.deliver(receipt.completionId, browserBinding)).get
-      delivered.value should fullyMatch regex "[A-Za-z0-9_-]{43}"
-      delivered.value should not be ("t" * 43)
+      val delivered = await(f.configured.authenticationCompletion.get.deliver(receipt.completionId, bindingSecret)).get
+      delivered.reveal should fullyMatch regex "[A-Za-z0-9_-]{43}"
+      delivered.reveal should not be ("t" * 43)
       await(f.browser.authority.resolve(f.binding(oldOwner))) shouldBe Left(AccessDenied.Unauthenticated)
       await(oldGuard.close())
       val newOwner = f.connection()
-      val newGuard = f.open(newOwner, Some(delivered.value))
+      val newGuard = f.open(newOwner, Some(delivered.reveal))
       newGuard.ownershipEpoch shouldBe Some(right(await(f.browser.currentView(f.context(newOwner)))).fence.epoch)
       newGuard.viewSnapshots shouldBe None
       newGuard.applicationStateInitialization shouldBe a[ApplicationStateInitialization.Reconstructed[Future]]
@@ -295,7 +297,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       await(f.manager.read[Page](Id.TopLevel)) shouldBe Some(Page())
       await(newGuard.connected(Page())).user shouldBe Some("alice")
       await(newGuard.authorize(Page(protectedPage = true)))
-      await(f.access.authorizeHttp(f.request(Some(delivered.value)), Page(protectedPage = true)))
+      await(f.access.authorizeHttp(f.request(Some(delivered.reveal)), Page(protectedPage = true)))
       await(f.browser.authority.resolve(f.binding(newOwner))) shouldBe Right("alice")
       intercept[BoundedPresentationStore.Rejected](await(staleManager.write(child, "late")))
       await(oldGuard.close())
@@ -305,7 +307,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       await(f.manager.write(Id.TopLevel, authenticatedPage))
       await(f.manager.write(child, "authenticated component"))
       await(newGuard.close())
-      val resumed = await(f.access.resume(qsid, f.request(Some(delivered.value)), f.connection()).get)
+      val resumed = await(f.access.resume(qsid, f.request(Some(delivered.reveal)), f.connection()).get)
       resumed.ownershipEpoch should not be empty
       resumed.applicationStateInitialization shouldBe ApplicationStateInitialization.Retained[Future]()
       resumed.ownershipEpoch.get.toLong should be > newGuard.ownershipEpoch.get.toLong
@@ -423,7 +425,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
     val initialOwner = f.connection()
     val initial      = f.open(initialOwner)
     val receipt      = f.prepare(initialOwner)
-    val token        = await(f.configured.authenticationCompletion.get.deliver(receipt.completionId, browserBinding)).get.value
+    val token        = await(f.configured.authenticationCompletion.get.deliver(receipt.completionId, bindingSecret)).get.reveal
     await(initial.close())
     val owner   = f.connection()
     val guard   = f.open(owner, Some(token))
@@ -440,7 +442,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
     }
     val result = ActionDispatcher.authenticated(action, Vector.empty, f.binding(owner), f.browser.authority)
     await(started.future)
-    await(f.configured.authenticationCompletion.get.logout(browserBinding, Some(token)))
+    await(f.configured.authenticationCompletion.get.logout(bindingSecret, sessionToken(token)))
     finish.success(UiOutcome.modify[Page](_.copy(label = "must not publish")))
     await(result) shouldBe InvocationResult.OutputSuppressed(AccessDenied.StaleAuthority)
     await(guard.close())
@@ -467,13 +469,13 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       val anonymous      = f.open(anonymousOwner)
       val receipt        = f.prepare(anonymousOwner)
       val token =
-        await(f.configured.authenticationCompletion.get.deliver(receipt.completionId, browserBinding)).get.value
+        await(f.configured.authenticationCompletion.get.deliver(receipt.completionId, bindingSecret)).get.reveal
       await(anonymous.close())
       val authenticatedOwner = f.connection()
       val authenticated      = f.open(authenticatedOwner, Some(token))
       val old                = f.manager
       await(old.write(child, "authenticated-only component"))
-      await(f.configured.authenticationCompletion.get.logout(browserBinding, Some(token)))
+      await(f.configured.authenticationCompletion.get.logout(bindingSecret, sessionToken(token)))
       await(f.provider.resources).ownedViews shouldBe 0
       intercept[SessionAccessDenied](await(authenticated.authorize(Page())))
       intercept[BoundedPresentationStore.Rejected](await(old.read[String](child)))
@@ -744,7 +746,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       val successorSecret  = "r" * 43
       val guard            = f.open(owner, Some(predecessorToken))
       val predecessor =
-        right(await(f.provider.capture(browserBinding, Some(predecessorToken), activate = false))).sessionId.get
+        right(await(f.provider.capture(bindingSecret, sessionToken(predecessorToken), activate = false))).sessionId.get
       val binding   = f.binding(owner)
       val mutations = new AtomicInteger()
       val action = new Actions[Future, Page, String].authenticated(
@@ -805,9 +807,9 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       // Exhaust delivery while retaining the already accepted cookie. Bootstrap
       // must still reach activation without requiring another delivery allowance.
       (1 until BrowserPersistenceLimits().maxDeliveries).foreach { _ =>
-        await(f.provider.deliver(handoff.completionId, browserBinding)).nonEmpty shouldBe true
+        await(f.provider.deliver(handoff.completionId, bindingSecret)).nonEmpty shouldBe true
       }
-      await(f.provider.deliver(handoff.completionId, browserBinding)) shouldBe None
+      await(f.provider.deliver(handoff.completionId, bindingSecret)) shouldBe None
       responseText(await(service.http(f.request(Some(successorToken))))) should include("replacement-bootstrap.js")
       loads.get() shouldBe 0
       val recovered = await(service.http(recover.copy(renderedCookie = f.request(Some(successorToken)).renderedCookie)))

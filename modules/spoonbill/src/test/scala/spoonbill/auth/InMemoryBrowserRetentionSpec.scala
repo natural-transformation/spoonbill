@@ -13,13 +13,14 @@ import spoonbill.Qsid
 import spoonbill.action.InvocationBinding
 import spoonbill.effect.Effect
 import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
-import spoonbill.server.BrowserSessionToken
+import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
+import BrowserTestSecrets.bindingSecret
 
 class InMemoryBrowserRetentionSpec extends AnyFlatSpec with Matchers {
   private given Effect[Future] = Effect.futureEffect
   private given ExecutionContext = ExecutionContext.global
   private val start = Instant.parse("2026-01-01T00:00:00Z")
-  private val binding = "a" * 43
+  private val binding = bindingSecret("a" * 43)
   private val raw = BrowserSessionToken.fromString("s" * 43).toOption.get
   private val policy = BrowserRetentionPolicy(idleBindingSeconds = 3, idleViewSeconds = 4,
     historySeconds = 2, maxSessionSeconds = 600)
@@ -41,7 +42,7 @@ class InMemoryBrowserRetentionSpec extends AnyFlatSpec with Matchers {
           if (state.revoked(id) && !restoreRevokedHost.get()) None else state.sessions.get(id)
       }, () => clock.get(), () => new UUID(7L, 7L), limits)
     def advance(seconds: Long): Unit = { clock.updateAndGet(_.plusSeconds(seconds)); () }
-    def open(key: String = binding, qsid: Qsid = Qsid.of("device", "view")): BrowserView[String] = {
+    def open(key: BrowserBindingSecret = binding, qsid: Qsid = Qsid.of("device", "view")): BrowserView[String] = {
       val identity = accepted(await(provider.capture(key, None, activate = false)))
       accepted(await(provider.claim(identity, qsid, ConnectionId.fromUuid(id()), existingOnly = false)))
     }
@@ -58,10 +59,10 @@ class InMemoryBrowserRetentionSpec extends AnyFlatSpec with Matchers {
       receipt -> await(provider.deliver(receipt.completionId, view.identity.binding)).get
     }
     def activate(view: BrowserView[String], token: BrowserSessionToken): BrowserView[String] = {
-      val identity = accepted(await(provider.capture(view.identity.binding, Some(token.value), activate = true)))
+      val identity = accepted(await(provider.capture(view.identity.binding, Some(token), activate = true)))
       accepted(await(provider.claim(identity, view.qsid, ConnectionId.fromUuid(id()), existingOnly = true)))
     }
-    def login(key: String, qsid: Qsid, lifetime: Long, session: UUID): BrowserView[String] = {
+    def login(key: BrowserBindingSecret, qsid: Qsid, lifetime: Long, session: UUID): BrowserView[String] = {
       val initial = open(key, qsid)
       activate(initial, prepare(initial, lifetime, session)._2)
     }
@@ -87,7 +88,7 @@ class InMemoryBrowserRetentionSpec extends AnyFlatSpec with Matchers {
     val db = new Fixture(BrowserPersistenceLimits(retainedBindings = 2, retainedViews = 2, retainedCeremonies = 2,
       anonymousBindings = 1, ceremonySeconds = 2, retention = policy.copy(idleViewSeconds = 10)))
     try {
-      val keeper = db.login("k" * 43, Qsid.of("keeper", "view"), 500, new UUID(100, 100))
+      val keeper = db.login(bindingSecret("k" * 43), Qsid.of("keeper", "view"), 500, new UUID(100, 100))
       for (_ <- 1 to 25) {
         val temporary = db.login(binding, Qsid.of("temporary", "view"), 5, new UUID(42, 42))
         await(db.provider.release(temporary))
@@ -110,7 +111,7 @@ class InMemoryBrowserRetentionSpec extends AnyFlatSpec with Matchers {
     val db = new Fixture(BrowserPersistenceLimits(retainedBindings = 100, anonymousBindings = 1, retention = policy))
     try {
       accepted(await(db.provider.capture(binding, None, activate = false)))
-      await(db.provider.capture("b" * 43, None, activate = false)) shouldBe Left(BrowserFailure.Capacity)
+      await(db.provider.capture(bindingSecret("b" * 43), None, activate = false)) shouldBe Left(BrowserFailure.Capacity)
       val usage = accepted(await(db.provider.usage()))
       usage.anonymousBindings shouldBe 1L
       usage.warnings().filter(_.resource == "anonymousBindings") shouldBe
@@ -119,7 +120,7 @@ class InMemoryBrowserRetentionSpec extends AnyFlatSpec with Matchers {
       db.advance(policy.idleBindingSeconds)
       db.maintain()
       accepted(await(db.provider.usage())).anonymousBindings shouldBe 0L
-      accepted(await(db.provider.capture("b" * 43, None, activate = false)))
+      accepted(await(db.provider.capture(bindingSecret("b" * 43), None, activate = false)))
     } finally db.close()
   }
 
@@ -175,7 +176,7 @@ class InMemoryBrowserRetentionSpec extends AnyFlatSpec with Matchers {
       val first = db.open()
       val (firstReceipt, firstToken) = db.prepare(first, 2)
       val signedIn = db.activate(first, firstToken)
-      firstToken.value should not be raw.value
+      firstToken should not be raw
       await(db.provider.release(signedIn))
       db.advance(4)
       db.maintain()
@@ -185,8 +186,8 @@ class InMemoryBrowserRetentionSpec extends AnyFlatSpec with Matchers {
       val second = db.open()
       val (secondReceipt, secondToken) = db.prepare(second, 2)
       firstReceipt.completionId should not be secondReceipt.completionId
-      secondToken.value should not be firstToken.value
-      await(db.provider.capture(binding, Some(firstToken.value), activate = true)).isLeft shouldBe true
+      secondToken should not be firstToken
+      await(db.provider.capture(binding, Some(firstToken), activate = true)).isLeft shouldBe true
       await(db.provider.deliver(firstReceipt.completionId, binding)) shouldBe None
       db.activate(second, secondToken).identity.principal.map(_.value) shouldBe Some("name")
     } finally db.close()
@@ -225,14 +226,14 @@ class InMemoryBrowserRetentionSpec extends AnyFlatSpec with Matchers {
       db.resources.sessions shouldBe 0
       val second = db.open()
       val (receipt, issued) = db.prepare(second, 2, secret = exposed)
-      issued.value should not be exposed.value
+      issued should not be exposed
       // The attacker knows the retired cookie and every issuance context field,
       // but using that exposed value as the HMAC key cannot mint the new cookie.
-      val forged = BrowserIssuance.credential(Base64.getUrlDecoder.decode(exposed.value), exposed,
+      val forged = BrowserIssuance.credential(Base64.getUrlDecoder.decode(exposed.reveal), exposed,
         db.provider.scope, second.identity.authorityStamp.bindingKey, receipt.completionId)
-      issued.value should not be forged.value
-      await(db.provider.capture(binding, Some(exposed.value), activate = true)).isLeft shouldBe true
-      await(db.provider.capture(binding, Some(forged.value), activate = true)).isLeft shouldBe true
+      issued should not be forged
+      await(db.provider.capture(binding, Some(exposed), activate = true)).isLeft shouldBe true
+      await(db.provider.capture(binding, Some(forged), activate = true)).isLeft shouldBe true
       db.activate(second, issued).identity.principal.map(_.value) shouldBe Some("name")
     } finally db.close()
   }
@@ -241,12 +242,12 @@ class InMemoryBrowserRetentionSpec extends AnyFlatSpec with Matchers {
     val db = new Fixture(BrowserPersistenceLimits(retainedBindings = 3, anonymousBindings = 1,
       retention = policy.copy(idleViewSeconds = 10)))
     try {
-      val keeper = db.login("k" * 43, Qsid.of("keeper", "view"), 100, new UUID(99, 99))
+      val keeper = db.login(bindingSecret("k" * 43), Qsid.of("keeper", "view"), 100, new UUID(99, 99))
       accepted(await(db.provider.capture(binding, None, activate = false)))
-      await(db.provider.capture("b" * 43, None, activate = false)) shouldBe Left(BrowserFailure.Capacity)
+      await(db.provider.capture(bindingSecret("b" * 43), None, activate = false)) shouldBe Left(BrowserFailure.Capacity)
       accepted(await(db.provider.authorize(keeper)))
       db.advance(3)
-      accepted(await(db.provider.capture("b" * 43, None, activate = false)))
+      accepted(await(db.provider.capture(bindingSecret("b" * 43), None, activate = false)))
       accepted(await(db.provider.authorize(keeper)))
       db.resources.bindings shouldBe 2
     } finally db.close()

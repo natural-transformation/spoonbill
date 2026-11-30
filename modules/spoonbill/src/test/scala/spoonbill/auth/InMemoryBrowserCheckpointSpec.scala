@@ -11,6 +11,7 @@ import spoonbill.core.auth.{BrowserPersistenceLimits, BrowserRetentionPolicy, Ho
 import spoonbill.Qsid
 import spoonbill.effect.Effect
 import spoonbill.core.security.Identifiers.ConnectionId
+import BrowserTestSecrets.bindingSecret
 
 class InMemoryBrowserCheckpointSpec extends AnyFlatSpec with Matchers {
   private given Effect[Future]                       = Effect.futureEffect
@@ -31,7 +32,7 @@ class InMemoryBrowserCheckpointSpec extends AnyFlatSpec with Matchers {
       BrowserPersistenceLimits(retention = policy)
     )
     def open(): BrowserView[String] = {
-      val identity = accepted(await(provider.capture("b" * 43, None, activate = false)))
+      val identity = accepted(await(provider.capture(bindingSecret("b" * 43), None, activate = false)))
       accepted(
         await(
           provider.claim(
@@ -71,7 +72,8 @@ class InMemoryBrowserCheckpointSpec extends AnyFlatSpec with Matchers {
         if (failListener) { failListener = false; throw new IllegalStateException("listener after reclamation") }
       }
       f.clock.set(f.start.plusSeconds(10))
-      await(f.provider.capture("c" * 43, None, activate = false)) shouldBe Left(BrowserFailure.StorageFailure)
+      await(f.provider.capture(bindingSecret("c" * 43), None, activate = false)) shouldBe
+        Left(BrowserFailure.StorageFailure)
       val swept = await(f.provider.resources)
       swept.views shouldBe 0
       swept.bindings shouldBe 0

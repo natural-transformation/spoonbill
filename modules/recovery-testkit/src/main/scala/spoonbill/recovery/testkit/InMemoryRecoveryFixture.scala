@@ -12,7 +12,7 @@ import spoonbill.effect.Effect
 import spoonbill.effect.syntax.*
 import spoonbill.recovery.*
 import spoonbill.core.security.Identifiers.ConnectionId
-import spoonbill.server.BrowserSessionToken
+import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
 import spoonbill.snapshot.{SnapshotFormat, ViewSnapshotStore}
 
 object InMemoryRecoveryFixture {
@@ -40,8 +40,8 @@ final class InMemoryRecoveryFixture[F[_], D](
   import InMemoryRecoveryFixture.*
 
   final class View private[InMemoryRecoveryFixture] (
-    private[InMemoryRecoveryFixture] val binding: String,
-    private[InMemoryRecoveryFixture] val token: String,
+    private[InMemoryRecoveryFixture] val binding: BrowserBindingSecret,
+    private[InMemoryRecoveryFixture] val token: BrowserSessionToken,
     val view: BrowserView[String]
   )
 
@@ -82,18 +82,19 @@ final class InMemoryRecoveryFixture[F[_], D](
   }
 
   /** Anonymous attachment, sign-in, delivery and activation on the given browser and view. */
-  private def login(binding: String, qsid: Qsid): F[View] =
+  private def login(binding: BrowserBindingSecret, qsid: Qsid): F[View] =
     for {
       identity  <- required(persistence.capture(binding, None, activate = false))
       anonymous <- required(persistence.claim(identity, qsid, connection(), existingOnly = false))
       ceremony  <- required(persistence.begin(anonymous, "login"))
       receipt   <- required(persistence.prepare(ceremony)(stage))
       token     <- persistence.deliver(receipt.completionId, binding).map(_.getOrElse(throw new IllegalStateException("No cookie")))
-      active    <- required(persistence.capture(binding, Some(token.value), activate = true))
+      active    <- required(persistence.capture(binding, Some(token), activate = true))
       view      <- required(persistence.claim(active, qsid, connection(), existingOnly = true))
-    } yield new View(binding, token.value, view)
+    } yield new View(binding, token, view)
 
-  def open(): F[View] = login(secret(), Qsid.of("device", UUID.randomUUID().toString))
+  def open(): F[View] =
+    login(BrowserBindingSecret.fromString(secret()).toOption.get, Qsid.of("device", UUID.randomUUID().toString))
 
   def takeOver(previous: View): F[View] =
     for {

@@ -7,7 +7,7 @@ import spoonbill.core.auth.{BrowserAuthorityStamp, BrowserChallenge, CeremonyId}
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.core.security.{Sha256Digest, ViewFence}
 import spoonbill.security.transaction.TransactionFailure
-import spoonbill.server.BrowserSessionToken
+import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
 
 /**
  * A distinct provider-issued ceremony; ordinary ceremonies cannot substitute
@@ -112,8 +112,8 @@ final class BrowserReplacementControl private[auth] (private[spoonbill] val comp
  * neither a caller-selected request ID nor a ceremony lookup is authority.
  */
 final class BrowserReplacementRequest private[spoonbill] (
-  val binding: String,
-  val token: Option[String],
+  val binding: BrowserBindingSecret,
+  val token: Option[BrowserSessionToken],
   val ceremonyId: Option[CeremonyId]
 ) {
   private[auth] val requestKey  = new Object

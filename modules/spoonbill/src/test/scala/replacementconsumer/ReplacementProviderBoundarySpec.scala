@@ -16,8 +16,12 @@ class ReplacementProviderBoundarySpec extends AnyFlatSpec with Matchers {
         handoff: CommittedReplacement,
         delivery: BrowserReplacementDelivery
       ): Unit = {
-        val binding: String = request.binding
-        val token: Option[String] = request.token
+        val binding: spoonbill.server.BrowserBindingSecret = request.binding
+        val token: Option[spoonbill.server.BrowserSessionToken] = request.token
+        // A host may hash the texts with its own scheme.
+        val bindingText: String = request.binding.reveal
+        val tokenText: Option[String] = request.token.map(_.reveal)
+        val bindingKey: spoonbill.core.security.Sha256Digest = request.binding.digest
         val lookup: Option[CeremonyId] = request.ceremonyId
         val original: BrowserAuthorityStamp = invocation.authority
         val owner: spoonbill.core.security.ViewFence = invocation.fence
@@ -60,7 +64,7 @@ class ReplacementProviderBoundarySpec extends AnyFlatSpec with Matchers {
 
   it should "keep capability constructors and the invocation factory inaccessible" in {
     typeChecks("""
-      new spoonbill.auth.BrowserReplacementRequest("binding", None, None)
+      new spoonbill.auth.BrowserReplacementRequest(null, None, None)
     """) shouldBe false
     typeChecks("""
       new spoonbill.auth.BrowserReplacementCeremony(null, null, null, "replace", null, None)

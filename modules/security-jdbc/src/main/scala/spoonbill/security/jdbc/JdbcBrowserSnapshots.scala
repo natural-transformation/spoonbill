@@ -51,7 +51,7 @@ private[jdbc] object JdbcBrowserSnapshots {
         provider.realm,
         provider.namespace,
         spoonbill.auth.BrowserView.key(view.qsid),
-        digest(view.identity.binding),
+        view.identity.binding.digest,
         view.ownerId,
         view.fence.epoch,
         identity,

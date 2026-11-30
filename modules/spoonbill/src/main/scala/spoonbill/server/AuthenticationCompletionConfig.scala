@@ -18,22 +18,8 @@ enum AuthenticationReplacementRecovery {
 final case class AuthenticationReplacementConfig[F[_]](
   pending: BrowserReplacementRequest => F[Boolean],
   recover: BrowserReplacementRequest => F[AuthenticationReplacementRecovery],
-  activate: (String, Option[String]) => F[Boolean]
+  activate: (BrowserBindingSecret, Option[BrowserSessionToken]) => F[Boolean]
 )
-
-/**
- * A transport-only opaque credential. Deliberately not a Product or
- * serializable UI value.
- */
-final class BrowserSessionToken private (private[spoonbill] val value: String) {
-  override def toString: String = "BrowserSessionToken([redacted])"
-}
-
-object BrowserSessionToken {
-  def fromString(value: String): Either[String, BrowserSessionToken] =
-    if (BrowserPolicyValidation.token(value)) Right(new BrowserSessionToken(value))
-    else Left("Invalid browser credential encoding")
-}
 
 /**
  * Cookie delivery is deliberately separate from session activation. The host
@@ -43,6 +29,10 @@ object BrowserSessionToken {
  * Callbacks receive sensitive transport values: never store them in UI state,
  * include them in logs, or return them in action outcomes. Insecure cookies are
  * restricted to explicitly configured loopback origins for local testing.
+ *
+ * Logout receives the session token when the session cookie holds one. A
+ * session cookie that is no token is no credential, so it arrives as None:
+ * logout stays binding-wide and still clears that cookie.
  */
 final case class AuthenticationCompletionConfig[F[_]](
   bindingCookieName: String,
@@ -50,8 +40,8 @@ final case class AuthenticationCompletionConfig[F[_]](
   allowedOrigins: Set[String],
   secureCookies: Boolean,
   cookieMaxAgeSeconds: Long,
-  deliver: (UUID, String) => F[Option[BrowserSessionToken]],
-  logout: (String, Option[String]) => F[Unit],
+  deliver: (UUID, BrowserBindingSecret) => F[Option[BrowserSessionToken]],
+  logout: (BrowserBindingSecret, Option[BrowserSessionToken]) => F[Unit],
   logoutRedirect: Option[String] = None,
   replacement: Option[AuthenticationReplacementConfig[F]] = None
 ) {

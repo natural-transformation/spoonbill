@@ -50,6 +50,10 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
     // Holds one view's observation open so other coordinator work can be queued behind it.
     val authorizeHold  = new AtomicReference(Option.empty[(ConnectionId, Promise[Unit])])
     val authorizeLog   = new AtomicReference(Vector.empty[ConnectionId])
+    // Holds the captures of one binding cookie open; captureLog lists the
+    // binding cookies whose capture reached the provider.
+    val captureHold    = new AtomicReference(Option.empty[(String, Promise[Unit])])
+    val captureLog     = new AtomicReference(Vector.empty[String])
     val releaseError   = new IllegalStateException("Synthetic release failure")
     val authorizeError = new IllegalStateException("Synthetic authority storage failure")
     val config = BrowserConfiguration.create(
@@ -71,8 +75,11 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
       def capabilities                              = underlying.capabilities.copy(ownership = ownership)
       override def checkConcurrency = concurrency
       def accepts(receipt: CommittedAuthentication) = underlying.accepts(receipt)
-      def capture(binding: String, token: Option[String], activate: Boolean) =
-        underlying.capture(binding, token, activate)
+      def capture(binding: BrowserBindingSecret, token: Option[BrowserSessionToken], activate: Boolean) = {
+        captureLog.updateAndGet(_ :+ binding.reveal)
+        val held = captureHold.get().filter(_._1 == binding.reveal).fold(Future.unit)(_._2.future)
+        held.flatMap(_ => underlying.capture(binding, token, activate))
+      }
       def claim(identity: BrowserIdentity[String], qsid: Qsid, id: ConnectionId, existingOnly: Boolean) =
         underlying.claim(identity, qsid, id, existingOnly)
       def authorize(view: BrowserView[String]) = {
@@ -99,8 +106,8 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
       def resume(view: BrowserView[String], id: CeremonyId, purpose: String) = underlying.resume(view, id, purpose)
       def pending(view: BrowserView[String])                                 = underlying.pending(view)
       def recover(view: BrowserView[String], id: CeremonyId)                 = underlying.recover(view, id)
-      def deliver(id: UUID, binding: String)                                 = underlying.deliver(id, binding)
-      def logout(binding: String, token: Option[String])                     = underlying.logout(binding, token)
+      def deliver(id: UUID, binding: BrowserBindingSecret)                   = underlying.deliver(id, binding)
+      def logout(binding: BrowserBindingSecret, token: Option[BrowserSessionToken]) = underlying.logout(binding, token)
       def maintenance()                                                      = underlying.maintenance()
       def close()                                                            = underlying.close()
     }
@@ -122,13 +129,13 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
       )
     )
     val viewKey = Qsid.of("device", "view")
-    def request(binding: String = "b" * 43): HttpRequest[Future] = Request(
+    def request(binding: String = "b" * 43, session: Option[String] = None): HttpRequest[Future] = Request(
       Request.Method.Get,
       PathAndQuery.Root,
       Seq("Origin" -> "https://example.test"),
       None,
       Stream.empty[Future, Bytes],
-      "spoonbill_binding=" + binding
+      "spoonbill_binding=" + binding + session.fold("")("; spoonbill_session=" + _)
     )
     def open(qsid: Qsid = viewKey): SessionGuard[Future, String] = openOwned(qsid)._1
     def openOwned(qsid: Qsid, binding: String = "b" * 43): (SessionGuard[Future, String], ConnectionId) = {
@@ -145,6 +152,7 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
       releaseFails.set(false); authorizeFails.set(false); factoryFails.set(false)
       releaseDelay.get().foreach(_.trySuccess(())); authorizeDelay.get().foreach(_.trySuccess(()))
       authorizeHold.get().foreach(_._2.trySuccess(()))
+      captureHold.get().foreach(_._2.trySuccess(()))
       await(browser.close())
     }
   }
@@ -371,6 +379,30 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
     } finally f.close()
   }
 
+  it should "serialize HTTP checks of one binding cookie that separate requests parse" in {
+    val f = new Fixture(concurrency = Some(BrowserCheckConcurrency(2)))
+    try {
+      val held = Promise[Unit]()
+      f.captureHold.set(Some("a" * 43 -> held))
+      f.captureLog.set(Vector.empty)
+      // Each request parses its own cookie: the checks share no secret object,
+      // only the binding's digest, which keys their read turns.
+      val one = f.browser.currentPrincipal(f.request("a" * 43))
+      one.isCompleted shouldBe false
+      // Another binding's check runs beside the held one.
+      await(f.browser.currentPrincipal(f.request("c" * 43))) shouldBe Right(None)
+      // The same binding's check waits for its turn before it reaches the provider.
+      val more = f.browser.currentPrincipal(f.request("a" * 43))
+      f.captureLog.get() shouldBe Vector("a" * 43, "c" * 43)
+      held.success(())
+      await(one) shouldBe Right(None)
+      await(more) shouldBe Right(None)
+      f.captureLog.get() shouldBe Vector("a" * 43, "c" * 43, "a" * 43)
+      // A session token that does not belong to the binding is denied.
+      await(f.browser.currentPrincipal(f.request("a" * 43, Some("x" * 43)))) shouldBe Left(BrowserFailure.Denied)
+    } finally f.close()
+  }
+
   it should "deny a queued check of a view denied in a read turn without another observation" in {
     val f = new Fixture(concurrency = Some(BrowserCheckConcurrency(2)))
     try {
@@ -457,5 +489,15 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
       await(closing)
       f.releaseCalls.get() shouldBe 1
     } finally f.close()
+  }
+
+  "An HTTP check" should "deny a session cookie that is no token instead of checking anonymously" in withFixture { f =>
+    f.open()
+    // The same binding without a session cookie is an anonymous browser.
+    await(f.browser.currentPrincipal(f.request())) shouldBe Right(None)
+    await(f.browser.currentPrincipal(f.request(session = Some("malformed")))) shouldBe Left(BrowserFailure.Denied)
+    val access = f.configured.sessionAccessControl.get
+    await(access.authorizeHttp(f.request(), "fresh"))
+    intercept[SessionAccessDenied](await(access.authorizeHttp(f.request(session = Some("malformed")), "fresh")))
   }
 }

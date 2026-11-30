@@ -10,6 +10,7 @@ import spoonbill.Qsid
 import spoonbill.auth.*
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.security.jdbc.{JdbcBrowserPersistence, JdbcHostSessions}
+import spoonbill.server.BrowserBindingSecret
 
 /**
  * Sign-in without UI for the harness client. The server provisions a session
@@ -67,7 +68,9 @@ object BenchLogin {
     val binding = freshBinding()
     val qsid    = Qsid.of("bench-login", UUID.randomUUID().toString)
     for {
-      identity <- persistence.capture(binding, None, activate = false).flatMap(accepted(_, "capture"))
+      identity <- persistence
+                    .capture(BrowserBindingSecret.fromString(binding).toOption.get, None, activate = false)
+                    .flatMap(accepted(_, "capture"))
       view <- persistence
                 .claim(identity, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = false)
                 .flatMap(accepted(_, "claim"))

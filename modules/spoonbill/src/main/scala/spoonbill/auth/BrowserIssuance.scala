@@ -37,7 +37,7 @@ private[spoonbill] object BrowserIssuance {
   ): BrowserSessionToken = {
     require(issuerKey.length == 32, "Browser issuance key must be 32 bytes")
     val fields = Vector("spoonbill-browser-issuance-v2", scope.realm, scope.cookieNamespace).map(_.getBytes(UTF_8))
-    val rawBytes = Base64.getUrlDecoder.decode(raw.value)
+    val rawBytes = Base64.getUrlDecoder.decode(raw.reveal)
     val payload = ByteBuffer.allocate(fields.map(_.length + 4).sum + rawBytes.length + 32 + 16)
     fields.foreach { value => payload.putInt(value.length); payload.put(value) }
     payload.put(rawBytes)

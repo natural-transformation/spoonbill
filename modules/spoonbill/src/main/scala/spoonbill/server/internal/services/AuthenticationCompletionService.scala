@@ -10,6 +10,8 @@ import spoonbill.effect.syntax.*
 import spoonbill.server.{
   AuthenticationCompletionConfig,
   AuthenticationReplacementRecovery,
+  BrowserBindingSecret,
+  BrowserSessionToken,
   HttpRequest,
   HttpResponse,
   SessionAccessDenied,
@@ -33,14 +35,15 @@ private[spoonbill] final class AuthenticationCompletionService[F[_]: Effect](
   private def replacementRequest(request: Request.Head, lookup: Option[CeremonyId]): Option[BrowserReplacementRequest] =
     if (!unambiguousCookies(request)) None
     else {
-      val token = request.cookie(config.sessionCookieName)
-      if (token.exists(value => !BrowserPolicyValidation.token(value))) None
+      val token = request.cookie(config.sessionCookieName).map(BrowserSessionToken.fromString)
+      // A session cookie that is no token refuses the request, as before.
+      if (token.exists(_.isLeft)) None
       else
-        request
-          .cookie(config.bindingCookieName)
-          .filter(BrowserPolicyValidation.token)
-          .map(binding => new BrowserReplacementRequest(binding, token, lookup))
+        bindingOf(request).map(binding => new BrowserReplacementRequest(binding, token.flatMap(_.toOption), lookup))
     }
+
+  private def bindingOf(request: Request.Head): Option[BrowserBindingSecret] =
+    request.cookie(config.bindingCookieName).flatMap(BrowserBindingSecret.fromString(_).toOption)
 
   def acceptsOrigin(request: Request.Head): Boolean =
     request.headers.collect { case (name, value) if name.equalsIgnoreCase("Origin") => value } match {
@@ -108,7 +111,7 @@ private[spoonbill] final class AuthenticationCompletionService[F[_]: Effect](
     }
 
   def complete(request: HttpRequest[F]): F[HttpResponse[F]] = {
-    val binding = request.cookie(config.bindingCookieName).filter(BrowserPolicyValidation.token)
+    val binding = bindingOf(request)
     if (
       request.method != Request.Method.Post || !acceptsOrigin(request) || !unambiguousCookies(
         request
@@ -127,7 +130,7 @@ private[spoonbill] final class AuthenticationCompletionService[F[_]: Effect](
                 HttpResponse(
                   Response.Status(204, "No Content"),
                   "",
-                  noStore :+ cookie(config.sessionCookieName, token.value, config.cookieMaxAgeSeconds)
+                  noStore :+ cookie(config.sessionCookieName, token.reveal, config.cookieMaxAgeSeconds)
                 )
             }
           }
@@ -160,7 +163,7 @@ private[spoonbill] final class AuthenticationCompletionService[F[_]: Effect](
                   HttpResponse(
                     Response.Status(204, "No Content"),
                     "",
-                    noStore :+ cookie(config.sessionCookieName, token.value, config.cookieMaxAgeSeconds)
+                    noStore :+ cookie(config.sessionCookieName, token.reveal, config.cookieMaxAgeSeconds)
                   )
                 case AuthenticationReplacementRecovery.Unavailable => HttpResponse(forbidden, "", noStore)
               }
@@ -248,7 +251,7 @@ private[spoonbill] final class AuthenticationCompletionService[F[_]: Effect](
     }
 
   def logout(request: HttpRequest[F]): F[HttpResponse[F]] = {
-    val binding = request.cookie(config.bindingCookieName).filter(BrowserPolicyValidation.token)
+    val binding = bindingOf(request)
     if (
       request.method != Request.Method.Post || !acceptsOrigin(request) || !unambiguousCookies(
         request
@@ -257,7 +260,10 @@ private[spoonbill] final class AuthenticationCompletionService[F[_]: Effect](
     else
       binding.fold(reject(request)) { secret =>
         request.body.cancel().flatMap { _ =>
-          F.delayAsync(config.logout(secret, request.cookie(config.sessionCookieName))).flatMap { _ =>
+          // A session cookie that is no token is no credential: it arrives as
+          // None, so logout stays binding-wide and still clears it.
+          val token = request.cookie(config.sessionCookieName).flatMap(BrowserSessionToken.fromString(_).toOption)
+          F.delayAsync(config.logout(secret, token)).flatMap { _ =>
             val headers = noStore :+ cookie(config.sessionCookieName, "", 0)
             config.logoutRedirect match {
               case Some(path) => HttpResponse(Response.Status(303, "See Other"), "", headers :+ ("Location" -> path))

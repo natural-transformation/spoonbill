@@ -27,8 +27,8 @@ class ReplacementOutputSpec extends AnyFlatSpec with Matchers {
     val connection = ConnectionId.fromUuid(UUID.randomUUID())
     val binding    = new InvocationBinding(InvocationId.fromUuid(UUID.randomUUID()), connection)
     val identity = issuer.identity(
-      "binding",
-      Some("credential"),
+      BrowserTestSecrets.bindingSecret("b" * 43),
+      Some(BrowserTestSecrets.sessionToken("t" * 43)),
       1L,
       Some(HostPrincipal("user", "subject", 1L, 1L, Instant.MAX)),
       Some(UUID.randomUUID())

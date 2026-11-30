@@ -13,7 +13,6 @@ import spoonbill.core.auth.{
   BrowserOwnership,
   BrowserPersistenceLimits,
   BrowserPersistenceUsage,
-  BrowserPolicyValidation,
   BrowserProviderCapabilities,
   BrowserProviderScope,
   BrowserReplacementAttempt,
@@ -28,10 +27,9 @@ import spoonbill.core.auth.{
 import spoonbill.Qsid
 import spoonbill.effect.{DrainGateMachine, Effect}
 import spoonbill.core.security.Identifiers.{ConnectionId, ViewOwnerId}
-import spoonbill.core.security.Sha256Digest
 import spoonbill.core.security.Versions.ViewOwnershipEpoch
 import spoonbill.security.transaction.{Direct, OperationError, OperationProtocolException, TransactionFailure}
-import spoonbill.server.BrowserSessionToken
+import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
 
 object InMemoryBrowserPersistence {
 
@@ -135,8 +133,8 @@ final class InMemoryBrowserPersistence[F[_], H, P](
     store = MemoryBrowserStoreMachine.observe(store, time)
     store.observed
   }
-  private def digest(value: String): Key              = Sha256Digest.ofUtf8(value)
-  private def validCredential(value: String): Boolean = BrowserPolicyValidation.token(value)
+  private def digest(value: BrowserBindingSecret): Key = value.digest
+  private def digest(value: BrowserSessionToken): Key  = value.digest
   private def nextIdentifier(): UUID = {
     store = MemoryBrowserStoreMachine.issue(store, BrowserIssuance.MaxSequence).getOrElse(deny(BrowserFailure.Capacity))
     BrowserIssuance.identifier(issuancePrefix, store.issuanceSequence)
@@ -229,8 +227,8 @@ final class InMemoryBrowserPersistence[F[_], H, P](
   }
   private def identityFor(
     s: State,
-    binding: String,
-    token: Option[String],
+    binding: BrowserBindingSecret,
+    token: Option[BrowserSessionToken],
     pending: Boolean = false
   ): BrowserIdentity[P] = {
     val key  = digest(binding)
@@ -312,20 +310,18 @@ final class InMemoryBrowserPersistence[F[_], H, P](
   }
   def accepts(receipt: CommittedAuthentication): Boolean = issuer.owns(receipt)
 
-  override def inspectPrincipal(binding: String, token: Option[String])(using
+  override def inspectPrincipal(binding: BrowserBindingSecret, token: Option[BrowserSessionToken])(using
     Effect[F]
   ): F[Either[BrowserFailure, Option[P]]] = result {
-    if (!validCredential(binding) || token.exists(value => !validCredential(value))) deny()
     if (token.isEmpty && !state.slots.contains(digest(binding))) None
     else identityFor(state, binding, token, pending = true).principal.map(_.value)
   }
 
   def capture(
-    binding: String,
-    token: Option[String],
+    binding: BrowserBindingSecret,
+    token: Option[BrowserSessionToken],
     activate: Boolean
   ): F[Either[BrowserFailure, BrowserIdentity[P]]] = result {
-    if (!validCredential(binding) || token.exists(value => !validCredential(value))) deny()
     reap()
     val key    = digest(binding)
     var staged = MemoryBrowserRecordMachine.captureBinding(state, key, token.nonEmpty, limits, store.bindingGenerationFloor)
@@ -475,10 +471,10 @@ final class InMemoryBrowserPersistence[F[_], H, P](
             val prepared = prepareHost(tx)
             ceremony(state, value)
             if (prepared.expiresAt.isAfter(now().plusSeconds(limits.retention.maxSessionSeconds))) deny(BrowserFailure.Expired)
-            val suppliedCredential = digest(prepared.credential.value)
+            val suppliedCredential = digest(prepared.credential)
             if (state.sessions.valuesIterator.exists(_.credential == suppliedCredential)) deny()
             val browserCredential = BrowserIssuance.credential(issuanceKey, prepared.credential, scope, admitted.bindingKey, admitted.completionId)
-            val credential = digest(browserCredential.value)
+            val credential = digest(browserCredential)
             if (
               state.sessions.contains(prepared.sessionId) || state.sessions.valuesIterator
                 .exists(_.credential == credential) ||
@@ -644,10 +640,10 @@ final class InMemoryBrowserPersistence[F[_], H, P](
           try {
             val prepared   = prepareHost(tx)
             if (prepared.expiresAt.isAfter(now().plusSeconds(limits.retention.maxSessionSeconds))) deny(BrowserFailure.Expired)
-            val suppliedCredential = digest(prepared.credential.value)
+            val suppliedCredential = digest(prepared.credential)
             if (state.sessions.valuesIterator.exists(_.credential == suppliedCredential)) deny()
             val browserCredential = BrowserIssuance.credential(issuanceKey, prepared.credential, scope, admitted.bindingKey, admitted.completionId)
-            val credential = digest(browserCredential.value)
+            val credential = digest(browserCredential)
             if (
               state.sessions.contains(prepared.sessionId) || state.sessions.valuesIterator
                 .exists(_.credential == credential) ||
@@ -743,7 +739,6 @@ final class InMemoryBrowserPersistence[F[_], H, P](
   }
 
   private def requestReplacement(request: BrowserReplacementRequest): (Replacement, BrowserCeremonyRecord) = {
-    if (!validCredential(request.binding) || request.token.exists(t => !validCredential(t))) deny()
     val key    = digest(request.binding)
     val slot   = state.slots.getOrElse(key, deny())
     val id     = request.ceremonyId.orElse(slot.replacement).getOrElse(deny())
@@ -779,7 +774,6 @@ final class InMemoryBrowserPersistence[F[_], H, P](
     }
 
   def replacementPending(request: BrowserReplacementRequest): F[Either[BrowserFailure, Boolean]] = result {
-    if (!validCredential(request.binding) || request.token.exists(t => !validCredential(t))) deny()
     state.slots.get(digest(request.binding)).exists { slot =>
       slot.replacement.exists { id =>
         if (request.ceremonyId.exists(_ != id)) deny()
@@ -926,8 +920,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
         )
       }
   }
-  def deliver(completionId: UUID, binding: String): F[Option[BrowserSessionToken]] = F.map(result {
-    if (!validCredential(binding)) deny()
+  def deliver(completionId: UUID, binding: BrowserBindingSecret): F[Option[BrowserSessionToken]] = F.map(result {
     val completion = state.completions.getOrElse(completionId, deny(BrowserFailure.Missing))
     val session    = state.sessions(completion.sessionId)
     val slot       = state.slots.getOrElse(session.binding, deny())
@@ -954,8 +947,10 @@ final class InMemoryBrowserPersistence[F[_], H, P](
     save(state.copy(completions = state.completions.updated(completionId, updated)))
     material
   })(_.toOption)
-  def logout(binding: String, token: Option[String]): F[Either[BrowserFailure, Unit]] = result {
-    if (!validCredential(binding)) deny()
+  def logout(
+    binding: BrowserBindingSecret,
+    token: Option[BrowserSessionToken]
+  ): F[Either[BrowserFailure, Unit]] = result {
     val key = digest(binding)
     // A fresh non-durable instance has no old authority to revoke. A confirmed
     // absence is a successful no-op, allowing transport to clear a stale cookie.

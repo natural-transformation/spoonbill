@@ -57,7 +57,7 @@ final class BrowserAuthenticationIOSpec extends AnyFlatSpec with Matchers {
           def capabilities                                           = underlying.capabilities
           override def checkConcurrency                              = Some(BrowserCheckConcurrency(2))
           def accepts(receipt: CommittedAuthentication)              = underlying.accepts(receipt)
-          def capture(binding: String, token: Option[String], activate: Boolean) =
+          def capture(binding: BrowserBindingSecret, token: Option[BrowserSessionToken], activate: Boolean) =
             underlying.capture(binding, token, activate)
           def claim(identity: BrowserIdentity[String], qsid: Qsid, owner: ConnectionId, existingOnly: Boolean) =
             underlying.claim(identity, qsid, owner, existingOnly)
@@ -75,8 +75,9 @@ final class BrowserAuthenticationIOSpec extends AnyFlatSpec with Matchers {
           def resume(view: BrowserView[String], id: CeremonyId, purpose: String) = underlying.resume(view, id, purpose)
           def pending(view: BrowserView[String])                                 = underlying.pending(view)
           def recover(view: BrowserView[String], id: CeremonyId)                 = underlying.recover(view, id)
-          def deliver(id: UUID, binding: String)                                 = underlying.deliver(id, binding)
-          def logout(binding: String, token: Option[String])                     = underlying.logout(binding, token)
+          def deliver(id: UUID, binding: BrowserBindingSecret)                   = underlying.deliver(id, binding)
+          def logout(binding: BrowserBindingSecret, token: Option[BrowserSessionToken]) =
+            underlying.logout(binding, token)
           def maintenance()                                                      = underlying.maintenance()
           def close()                                                            = underlying.close()
         }

@@ -4,6 +4,7 @@ import scala.concurrent.Future
 import spoonbill.Qsid
 import spoonbill.auth.*
 import spoonbill.effect.Effect
+import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
 
 /**
  * An application's provider decorator, outside Spoonbill's packages, as a host
@@ -19,7 +20,7 @@ final class ConcurrencyForwarding[P](inner: BrowserPersistence[Future, P], forwa
   override def checkConcurrency: Option[BrowserCheckConcurrency] = if (forward) inner.checkConcurrency else None
   override def guardedWriteObservations: Option[BrowserWriteObservations[Future, P]] = inner.guardedWriteObservations
 
-  override def inspectPrincipal(binding: String, token: Option[String])(using
+  override def inspectPrincipal(binding: BrowserBindingSecret, token: Option[BrowserSessionToken])(using
     effect: Effect[Future]
   ): Future[Either[BrowserFailure, Option[P]]] = inner.inspectPrincipal(binding, token)
 

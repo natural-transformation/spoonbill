@@ -13,6 +13,7 @@ import spoonbill.server.{
   AuthenticationCompletionConfig,
   AuthenticationReplacementConfig,
   AuthenticationReplacementRecovery,
+  BrowserBindingSecret,
   BrowserSessionToken,
   HttpRequest,
   WebSocketRequest,
@@ -35,8 +36,9 @@ class AuthenticationCompletionServiceSpec extends AnyFlatSpec with Matchers {
   private def config(
     allowedOrigins: Set[String] = Set(origin),
     secureCookies: Boolean = true,
-    deliver: (UUID, String) => Future[Option[BrowserSessionToken]] = (_, _) => Future.successful(Some(token)),
-    logout: (String, Option[String]) => Future[Unit] = (_, _) => Future.successful(())
+    deliver: (UUID, BrowserBindingSecret) => Future[Option[BrowserSessionToken]] = (_, _) =>
+      Future.successful(Some(token)),
+    logout: (BrowserBindingSecret, Option[BrowserSessionToken]) => Future[Unit] = (_, _) => Future.successful(())
   ): AuthenticationCompletionConfig[Future] =
     AuthenticationCompletionConfig[Future](
       bindingCookieName = bindingName,
@@ -139,7 +141,7 @@ class AuthenticationCompletionServiceSpec extends AnyFlatSpec with Matchers {
   it should "return 204 with a no-store HttpOnly cookie and no token body" in {
     val delivered = new AtomicReference[Option[(UUID, String)]](None)
     val service = new AuthenticationCompletionService[Future](config(deliver = (id, binding) => {
-      delivered.set(Some(id -> binding))
+      delivered.set(Some(id -> binding.reveal))
       Future.successful(Some(token))
     }))
     val response = run(
@@ -237,24 +239,38 @@ class AuthenticationCompletionServiceSpec extends AnyFlatSpec with Matchers {
   }
 
   "logout" should "invoke the browser-bound callback before clearing the session cookie" in {
-    val callback  = new AtomicReference[Option[(String, Option[String])]](None)
+    val callback  = new AtomicReference[Option[(String, Option[BrowserSessionToken])]](None)
     val completed = new AtomicBoolean(false)
     val service = new AuthenticationCompletionService[Future](config(logout = (binding, session) => {
-      callback.set(Some(binding -> session))
+      callback.set(Some(binding.reveal -> session))
       Future.successful(()).map { _ =>
         completed.set(true); ()
       }
     }))
-    val response    = run(service.logout(request(chunks = Seq("ignored"), contentLength = Some(7L))))
+    val response =
+      run(service.logout(request(chunks = Seq("ignored"), contentLength = Some(7L), session = Some(tokenValue))))
     val clearCookie = response.header("Set-Cookie").getOrElse(fail("Missing session clear cookie"))
 
     response.status.code shouldBe 204
     completed.get() shouldBe true
-    callback.get() shouldBe Some(bindingValue -> Some("old-session-token"))
+    callback.get() shouldBe Some(bindingValue -> Some(token))
     clearCookie should include(s"$sessionName=; Path=/")
     clearCookie should include("HttpOnly")
     clearCookie should include("Max-Age=0")
     responseBody(response) shouldBe ""
+  }
+
+  it should "pass a session cookie that is no token as none, and still clear it" in {
+    val callback = new AtomicReference[Option[Option[BrowserSessionToken]]](None)
+    val service = new AuthenticationCompletionService[Future](config(logout = (_, session) => {
+      callback.set(Some(session))
+      Future.successful(())
+    }))
+    val response = run(service.logout(request(session = Some("old-session-token"))))
+    response.status.code shouldBe 204
+    callback.get() shouldBe Some(None)
+    val clearCookie = response.header("Set-Cookie").getOrElse(fail("Missing session clear cookie"))
+    clearCookie should include(s"$sessionName=; Path=/")
   }
 
   it should "redirect native HTML forms only after acknowledged logout" in {
@@ -271,7 +287,7 @@ class AuthenticationCompletionServiceSpec extends AnyFlatSpec with Matchers {
     val replacement = AuthenticationReplacementConfig[Future](
       _ => Future.successful(true),
       bound => {
-        bound.binding shouldBe bindingValue
+        bound.binding.reveal shouldBe bindingValue
         bound.ceremonyId.map(_.value) shouldBe Some(completionId)
         calls.incrementAndGet()
         Future.successful(AuthenticationReplacementRecovery.Deliver(token))
@@ -307,14 +323,14 @@ class AuthenticationCompletionServiceSpec extends AnyFlatSpec with Matchers {
     val replacement = AuthenticationReplacementConfig[Future](
       _ => { probes.incrementAndGet(); Future.successful(true) },
       bound => {
-        bound.token shouldBe Some(tokenValue)
+        bound.token shouldBe Some(token)
         bound.ceremonyId shouldBe None
         recoveries.incrementAndGet()
         Future.successful(AuthenticationReplacementRecovery.ActivateExistingCookie)
       },
       (binding, supplied) => {
-        binding shouldBe bindingValue
-        supplied shouldBe Some(tokenValue)
+        binding.reveal shouldBe bindingValue
+        supplied shouldBe Some(token)
         activations.incrementAndGet()
         Future.successful(true)
       }

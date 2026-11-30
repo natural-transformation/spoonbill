@@ -44,7 +44,7 @@ final class AkkaCookieFieldsSpec extends AnyFlatSpec with Matchers with BeforeAn
         "binding", "session", Set("http://localhost"), false, 60,
         (_, binding) => Future.successful {
           deliveries.incrementAndGet()
-          if (binding == expected) BrowserSessionToken.fromString("T" * 43).toOption else None
+          if (binding.reveal == expected) BrowserSessionToken.fromString("T" * 43).toOption else None
         },
         (_, _) => Future.unit
       ))

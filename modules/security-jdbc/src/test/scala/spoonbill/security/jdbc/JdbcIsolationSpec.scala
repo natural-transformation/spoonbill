@@ -18,6 +18,7 @@ import scala.jdk.CollectionConverters.*
 import scala.util.Using
 import spoonbill.core.auth.{BrowserOwnership, HostPrincipal}
 import spoonbill.effect.Effect
+import spoonbill.server.BrowserBindingSecret
 
 /**
  * Certified READ COMMITTED sources skip the isolation setter; ordinary sources
@@ -42,10 +43,10 @@ class JdbcIsolationSpec extends AnyFlatSpec with Matchers {
     sys.env.get("SPOONBILL_JDBC_TEST_PASSWORD").foreach(properties.setProperty("password", _))
     Option(driver.connect(url, properties)).getOrElse(throw new SQLException("Unsupported PostgreSQL test URL"))
   }
-  private def binding(): String = {
+  private def binding(): BrowserBindingSecret = {
     val bytes = new Array[Byte](32)
     random.nextBytes(bytes)
-    Base64.getUrlEncoder.withoutPadding().encodeToString(bytes)
+    BrowserBindingSecret.fromString(Base64.getUrlEncoder.withoutPadding().encodeToString(bytes)).toOption.get
   }
 
   private abstract class TestSource extends DataSource {

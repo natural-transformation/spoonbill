@@ -47,8 +47,8 @@ class BrowserReplacementPreparationSpec extends AnyFlatSpec with Matchers {
     val issuer     = new BrowserCapabilityScope[String]
     val connection = ConnectionId.fromUuid(id(2))
     val identity = issuer.identity(
-      "binding",
-      Some("predecessor"),
+      BrowserTestSecrets.bindingSecret("b" * 43),
+      Some(BrowserTestSecrets.sessionToken("p" * 43)),
       3L,
       Some(HostPrincipal("name", "subject", 7L, 2L, now.plusSeconds(300))),
       Some(id(1))

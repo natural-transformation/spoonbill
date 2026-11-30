@@ -110,7 +110,7 @@ class JdbcBrowserLockOrderSpec extends AnyFlatSpec with Matchers {
         assertTxOrder(delTxs.head, Vector(RealmExclusive, Ceremony, Host, Slot, Material))
 
         val token  = await(p.deliver(receipt.completionId, binding)).get
-        val active = accepted(await(p.capture(binding, Some(token.value), activate = true)))
+        val active = accepted(await(p.capture(binding, Some(token), activate = true)))
         val v1Conn = ConnectionId.fromUuid(UUID.randomUUID())
         val v1     = accepted(await(p.claim(active, qsid, v1Conn, existingOnly = true)))
         p.isEnrolled shouldBe true
@@ -151,14 +151,14 @@ class JdbcBrowserLockOrderSpec extends AnyFlatSpec with Matchers {
         succLockIdx should be >= 0
         firstSlotOrViewIdx should be > succLockIdx
 
-        val replReq    = new BrowserReplacementRequest(binding, Some(token.value), Some(replCeremony.id))
+        val replReq    = new BrowserReplacementRequest(binding, Some(token), Some(replCeremony.id))
         val replRecTxs = db.observeDomainTxs(accepted(await(p.recoverReplacement(replReq))))
         replRecTxs.size shouldBe 1
         assertTxOrder(replRecTxs.head, Vector(RealmExclusive, Ceremony, Host, Slot))
       }
       Using.resource(new JdbcBrowserLockOrderFixture) { exclusiveDb =>
         val (_, token, _) = exclusiveDb.signIn(exclusiveDb.provider)
-        val active        = accepted(await(exclusiveDb.provider.capture(binding, Some(token.value), activate = false)))
+        val active        = accepted(await(exclusiveDb.provider.capture(binding, Some(token), activate = false)))
         val connId        = ConnectionId.fromUuid(UUID.randomUUID())
         val vExclusive    = accepted(await(exclusiveDb.provider.claim(active, qsid, connId, existingOnly = false)))
         val legacyTxs     = exclusiveDb.observeDomainTxs(accepted(await(exclusiveDb.provider.authorize(vExclusive))))
@@ -180,7 +180,7 @@ class JdbcBrowserLockOrderSpec extends AnyFlatSpec with Matchers {
           val beforeHosts = db.hostResolutions.get()
           val beforeHolds = db.hostHolds.get()
           db.activeTxPids.clear()
-          val loggingOut = p.logout(binding, Some(tok.value))
+          val loggingOut = p.logout(binding, Some(tok))
           db.awaitBlocked("pg_advisory_xact_lock(", Some(held.pid), Some("advisory"))
           val writerPid = db.awaitTxPid("Logout writer did not open a transaction")
           val lateCheck = p.authorize(view)

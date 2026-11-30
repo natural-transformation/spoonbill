@@ -12,7 +12,8 @@ import spoonbill.Qsid
 import spoonbill.action.InvocationBinding
 import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
 import spoonbill.security.transaction.{OperationError, OperationProtocolException, TransactionFailure}
-import spoonbill.server.BrowserSessionToken
+import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
+import BrowserTestSecrets.{bindingSecret, sessionToken}
 
 class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
   private case class HostState(
@@ -102,7 +103,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       val receipt   = accepted(await(prepare(accepted(await(persistence.begin(anonymous, "login"))))))
       val token     = await(persistence.deliver(receipt.completionId, BrowserPersistenceConformance.binding)).get
       val identity = accepted(
-        await(persistence.capture(BrowserPersistenceConformance.binding, Some(token.value), activate = true))
+        await(persistence.capture(BrowserPersistenceConformance.binding, Some(token), activate = true))
       )
       accepted(await(persistence.claim(identity, anonymous.qsid, ConnectionId.fromUuid(nextId()), existingOnly = true)))
     }
@@ -126,7 +127,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
     def request(
       view: BrowserView[String],
       ceremony: BrowserReplacementCeremony,
-      token: Option[String] = None
+      token: Option[BrowserSessionToken] = None
     ): BrowserReplacementRequest =
       new BrowserReplacementRequest(
         BrowserPersistenceConformance.binding,
@@ -141,7 +142,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
   "Memory HTTP principal observation" should "leave history unchanged under repeated misses and preserve current authority" in
     Using.resource(new MemoryFixture(BrowserPersistenceLimits(retainedBindings = 1))) { db =>
       (1 to 1000).foreach { index =>
-        val binding = f"$index%043d"
+        val binding = bindingSecret(f"$index%043d")
         accepted(await(db.persistence.inspectPrincipal(binding, None))) shouldBe None
       }
       accepted(await(db.persistence.usage())).retainedBindings shouldBe 0
@@ -149,10 +150,12 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       val binding  = BrowserPersistenceConformance.binding
       accepted(await(db.persistence.inspectPrincipal(binding, signedIn.identity.token))) shouldBe Some("name")
       await(db.persistence.inspectPrincipal(binding, None)).isLeft shouldBe true
-      await(db.persistence.inspectPrincipal("invalid", None)).isLeft shouldBe true
-      await(db.persistence.inspectPrincipal("x" * 43, Some("t" * 43))).isLeft shouldBe true
-      accepted(await(db.persistence.inspectPrincipal("x" * 43, None))) shouldBe None
-      await(db.persistence.capture("x" * 43, None, activate = false)) shouldBe Left(BrowserFailure.Capacity)
+      // A text that is no token never reaches the provider: the type refuses it.
+      BrowserBindingSecret.fromString("invalid").isLeft shouldBe true
+      await(db.persistence.inspectPrincipal(bindingSecret("x" * 43), Some(sessionToken("t" * 43)))).isLeft shouldBe true
+      accepted(await(db.persistence.inspectPrincipal(bindingSecret("x" * 43), None))) shouldBe None
+      await(db.persistence.capture(bindingSecret("x" * 43), None, activate = false)) shouldBe
+        Left(BrowserFailure.Capacity)
       accepted(await(db.persistence.authorize(signedIn))).principal.map(_.value) shouldBe Some("name")
       val usage = accepted(await(db.persistence.usage()))
       usage.retainedBindings shouldBe 1
@@ -218,18 +221,18 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       await(db.persistence.deliverReplacement(request, delivery)).isLeft shouldBe true
       await(db.persistence.resources).deliveryMaterials shouldBe 0
       await(
-        db.persistence.capture(BrowserPersistenceConformance.binding, Some(token.value), activate = false)
+        db.persistence.capture(BrowserPersistenceConformance.binding, Some(token), activate = false)
       ).isLeft shouldBe true
       accepted(
         await(db.persistence.recoverReplacement(request))
       ) shouldBe BrowserReplacementRecovery.CommittedUnavailable
-      val held = db.request(view, ceremony, Some(token.value))
+      val held = db.request(view, ceremony, Some(token))
       accepted(await(db.persistence.replacementPending(held))) shouldBe true
       accepted(
         await(db.persistence.recoverReplacement(held))
       ) shouldBe BrowserReplacementRecovery.ActivateExistingCookie
       val activated = accepted(
-        await(db.persistence.capture(BrowserPersistenceConformance.binding, Some(token.value), activate = true))
+        await(db.persistence.capture(BrowserPersistenceConformance.binding, Some(token), activate = true))
       )
       activated.generation shouldBe view.identity.generation + 1
       accepted(await(db.persistence.replacementPending(held))) shouldBe false
@@ -293,7 +296,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
               prepared.sessionId,
               prepared.completionId,
               prepared.expiresAt,
-              BrowserSessionToken.fromString(view.identity.token.get).toOption.get
+              view.identity.token.get
             )
           else prepared
         })
@@ -422,7 +425,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
           val receipt  = accepted(await(db.prepare(ordinary)))
           val token    = await(db.persistence.deliver(receipt.completionId, BrowserPersistenceConformance.binding)).get
           accepted(
-            await(db.persistence.capture(BrowserPersistenceConformance.binding, Some(token.value), activate = true))
+            await(db.persistence.capture(BrowserPersistenceConformance.binding, Some(token), activate = true))
           )
         }
         await(db.persistence.recoverReplacement(request)).isLeft shouldBe true
@@ -444,7 +447,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       await(db.persistence.resources).ownedViews shouldBe 1
       // The old process/page never released its physical owner.
       val active = accepted(
-        await(db.persistence.capture(BrowserPersistenceConformance.binding, Some(token.value), activate = true))
+        await(db.persistence.capture(BrowserPersistenceConformance.binding, Some(token), activate = true))
       )
       await(db.persistence.resources).ownedViews shouldBe 0
       val fresh = accepted(
@@ -457,7 +460,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       await(db.persistence.authorize(fresh)).isRight shouldBe true
       // An idempotent activation must not clear owners of the already-active
       // successor generation.
-      accepted(await(db.persistence.capture(BrowserPersistenceConformance.binding, Some(token.value), activate = true)))
+      accepted(await(db.persistence.capture(BrowserPersistenceConformance.binding, Some(token), activate = true)))
       await(db.persistence.resources).ownedViews shouldBe 1
       await(db.persistence.authorize(fresh)).isRight shouldBe true
       await(db.persistence.release(fresh))
@@ -477,14 +480,14 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       val receipt     = accepted(await(db.prepare(ordinary)))
       val token       = await(db.persistence.deliver(receipt.completionId, BrowserPersistenceConformance.binding)).get
       val active = accepted(
-        await(db.persistence.capture(BrowserPersistenceConformance.binding, Some(token.value), activate = true))
+        await(db.persistence.capture(BrowserPersistenceConformance.binding, Some(token), activate = true))
       )
       await(db.persistence.resources).ownedViews shouldBe 1
       await(
         db.persistence
           .claim(active, Qsid.of("device", "fresh-page"), ConnectionId.fromUuid(db.nextId()), existingOnly = false)
       ) shouldBe Left(BrowserFailure.Capacity)
-      accepted(await(db.persistence.logout(BrowserPersistenceConformance.binding, Some(token.value))))
+      accepted(await(db.persistence.logout(BrowserPersistenceConformance.binding, Some(token))))
       await(db.persistence.resources).ownedViews shouldBe 1
       val anonymous =
         accepted(await(db.persistence.capture(BrowserPersistenceConformance.binding, None, activate = false)))
@@ -509,14 +512,14 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       )
       val token = await(db.persistence.deliver(receipt.completionId, BrowserPersistenceConformance.binding)).get
       val active = accepted(
-        await(db.persistence.capture(BrowserPersistenceConformance.binding, Some(token.value), activate = true))
+        await(db.persistence.capture(BrowserPersistenceConformance.binding, Some(token), activate = true))
       )
       val successor = accepted(
         await(db.persistence.claim(active, predecessor.qsid, ConnectionId.fromUuid(db.nextId()), existingOnly = true))
       )
       await(db.persistence.resources).ownedViews shouldBe 1
       // No coordinator release occurs before the provider-level logout.
-      accepted(await(db.persistence.logout(BrowserPersistenceConformance.binding, Some(token.value))))
+      accepted(await(db.persistence.logout(BrowserPersistenceConformance.binding, Some(token))))
       await(db.persistence.resources).ownedViews shouldBe 0
       val anonymous =
         accepted(await(db.persistence.capture(BrowserPersistenceConformance.binding, None, activate = false)))
@@ -557,7 +560,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       accepted(await(db.persistence.prepareReplacement(resumed, db.invocation(taken))(tx => db.replace(tx, taken))))
       await(db.persistence.deliver(competing.completionId, BrowserPersistenceConformance.binding)) shouldBe None
       await(
-        db.persistence.capture(BrowserPersistenceConformance.binding, Some(competingToken.value), activate = true)
+        db.persistence.capture(BrowserPersistenceConformance.binding, Some(competingToken), activate = true)
       ).isLeft shouldBe true
     }
 
@@ -631,7 +634,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
           BrowserReplacementRecovery.NotCommitted
         val token = await(db.persistence.deliver(winner.completionId, BrowserPersistenceConformance.binding)).get
         val successor = accepted(
-          await(db.persistence.capture(BrowserPersistenceConformance.binding, Some(token.value), activate = true))
+          await(db.persistence.capture(BrowserPersistenceConformance.binding, Some(token), activate = true))
         )
         successor.sessionId should not be view.identity.sessionId
         successor.principal.map(_.subject) shouldBe Some("subject")
@@ -693,8 +696,8 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       intercept[OperationProtocolException](escaped.hostState)
       intercept[OperationProtocolException](escaped.modify(identity))
       val token = await(db.persistence.deliver(receipt.completionId, BrowserPersistenceConformance.binding)).get
-      accepted(await(db.persistence.capture(BrowserPersistenceConformance.binding, Some(token.value), activate = true)))
-      accepted(await(db.persistence.capture(BrowserPersistenceConformance.binding, Some(token.value), activate = true)))
+      accepted(await(db.persistence.capture(BrowserPersistenceConformance.binding, Some(token), activate = true)))
+      accepted(await(db.persistence.capture(BrowserPersistenceConformance.binding, Some(token), activate = true)))
       db.hostState.acknowledgments shouldBe 1
     }
 
@@ -716,7 +719,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       val receipt = accepted(await(db.prepare(accepted(await(db.persistence.begin(view, "login"))))))
       val token   = await(db.persistence.deliver(receipt.completionId, BrowserPersistenceConformance.binding)).get
       val identity = accepted(
-        await(db.persistence.capture(BrowserPersistenceConformance.binding, Some(token.value), activate = true))
+        await(db.persistence.capture(BrowserPersistenceConformance.binding, Some(token), activate = true))
       )
       val active = accepted(
         await(db.persistence.claim(identity, view.qsid, ConnectionId.fromUuid(new UUID(0L, 2L)), existingOnly = true))
@@ -736,7 +739,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
         second.persistence.accepts(receipt) shouldBe false
         await(second.persistence.authorize(view)).isLeft shouldBe true
         await(
-          second.persistence.capture(BrowserPersistenceConformance.binding, Some(token.value), activate = true)
+          second.persistence.capture(BrowserPersistenceConformance.binding, Some(token), activate = true)
         ).isLeft shouldBe true
         first.close()
         first.persistence.accepts(receipt) shouldBe false
@@ -767,7 +770,8 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       await(db.persistence.maintenance())
       await(db.persistence.resources).deliveryMaterials shouldBe 0
       await(db.persistence.resources).ceremonies shouldBe 1
-      await(db.persistence.capture("x" * 43, None, activate = false)) shouldBe Left(BrowserFailure.Capacity)
+      await(db.persistence.capture(bindingSecret("x" * 43), None, activate = false)) shouldBe
+        Left(BrowserFailure.Capacity)
     }
 
   it should "clear a stale restart cookie through idempotent absent-binding logout before a fresh login" in
@@ -777,14 +781,15 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       val receipt  = accepted(await(first.prepare(ceremony)))
       val binding  = BrowserPersistenceConformance.binding
       val token    = await(first.persistence.deliver(receipt.completionId, binding)).get
-      accepted(await(first.persistence.capture(binding, Some(token.value), activate = true)))
+      accepted(await(first.persistence.capture(binding, Some(token), activate = true)))
       first.close()
       Using.resource(new MemoryFixture) { restarted =>
-        await(restarted.persistence.capture(binding, Some(token.value), activate = true)).isLeft shouldBe true
+        await(restarted.persistence.capture(binding, Some(token), activate = true)).isLeft shouldBe true
         await(restarted.persistence.resources).bindings shouldBe 0
-        await(restarted.persistence.logout(binding, Some(token.value))) shouldBe Right(())
-        await(restarted.persistence.logout(binding, Some(token.value))) shouldBe Right(())
-        await(restarted.persistence.logout("invalid", Some(token.value))) shouldBe Left(BrowserFailure.Denied)
+        await(restarted.persistence.logout(binding, Some(token))) shouldBe Right(())
+        await(restarted.persistence.logout(binding, Some(token))) shouldBe Right(())
+        // A binding text that is no token is refused before any provider sees it.
+        BrowserBindingSecret.fromString("invalid").isLeft shouldBe true
         await(restarted.persistence.resources) shouldBe InMemoryBrowserPersistence.Resources(0, 0, 0, 0, 0, 0)
         val anonymous = accepted(await(restarted.persistence.capture(binding, None, activate = false)))
         anonymous.principal shouldBe None
@@ -860,7 +865,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
     Using.resource(new MemoryFixture) { db =>
       val view1     = db.login()
       val sessionId = view1.identity.sessionId.get
-      val otherBind = "c" * 43
+      val otherBind = bindingSecret("c" * 43)
       val id2       = accepted(await(db.persistence.capture(otherBind, None, activate = false)))
       val view2 = accepted(
         await(

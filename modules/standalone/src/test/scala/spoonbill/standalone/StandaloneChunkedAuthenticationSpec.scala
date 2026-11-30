@@ -57,7 +57,7 @@ final class StandaloneChunkedAuthenticationSpec extends AnyFlatSpec with Matcher
         (handle, supplied) => Future.successful {
           delivered.incrementAndGet()
           deliveredHandle.set(handle)
-          if (supplied == binding) BrowserSessionToken.fromString(token).toOption else None
+          if (supplied.reveal == binding) BrowserSessionToken.fromString(token).toOption else None
         },
         (_, _) => Future.unit
       )),
