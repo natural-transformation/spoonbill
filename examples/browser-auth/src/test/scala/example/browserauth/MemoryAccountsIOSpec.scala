@@ -26,7 +26,8 @@ import spoonbill.web.{PathAndQuery, Request}
 /**
  * Executes the actual generic account implementation and shared Application in
  * native IO. Credential extraction is only through the real HTTP endpoint;
- * application code has no access to BrowserSessionToken's private contents.
+ * application code never reads a BrowserSessionToken's text, which only a
+ * provider may read, through BrowserSecretAccess.
  */
 class MemoryAccountsIOSpec extends AnyFlatSpec with Matchers {
   private given ExecutionContext = ExecutionContext.global

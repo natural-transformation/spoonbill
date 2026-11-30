@@ -5,7 +5,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import spoonbill.server.BrowserSessionToken
+import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
 import zio.{Unsafe, ZIO}
 
 final class ZioCookieFieldsSpec extends AnyFlatSpec with Matchers {
@@ -17,7 +17,9 @@ final class ZioCookieFieldsSpec extends AnyFlatSpec with Matchers {
     val configured = base.copy(authenticationCompletion = base.authenticationCompletion.map(_.copy(
       deliver = (_, binding) => ZIO.succeed {
         deliveries.incrementAndGet()
-        if (binding.reveal == Binding) BrowserSessionToken.fromString(Token).toOption else None
+        if (BrowserBindingSecret.fromString(Binding).contains(binding))
+          BrowserSessionToken.fromString(Token).toOption
+        else None
       }
     )))
     val program = withServer(routes(configured)) { port =>

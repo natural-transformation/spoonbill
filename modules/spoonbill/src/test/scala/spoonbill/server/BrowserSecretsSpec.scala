@@ -3,6 +3,7 @@ package spoonbill.server
 import java.lang.reflect.InvocationTargetException
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+import spoonbill.auth.{BrowserCapabilityScope, BrowserReplacementRequest, BrowserSecretAccess}
 import spoonbill.core.security.Sha256Digest
 
 /**
@@ -22,9 +23,9 @@ class BrowserSecretsSpec extends AnyFlatSpec with Matchers {
   "The browser secrets" should "accept exactly the token texts, and reveal and digest the text" in {
     val texts = Seq(bindingText, "A-z_09" + "x" * 37)
     texts.foreach { text =>
-      binding(text).reveal shouldBe text
+      BrowserSecretAccess.reveal(binding(text)) shouldBe text
       binding(text).digest shouldBe Sha256Digest.ofUtf8(text)
-      token(text).reveal shouldBe text
+      BrowserSecretAccess.reveal(token(text)) shouldBe text
       token(text).digest shouldBe Sha256Digest.ofUtf8(text)
     }
     refused.foreach { text =>
@@ -62,14 +63,17 @@ class BrowserSecretsSpec extends AnyFlatSpec with Matchers {
     (binding(tokenText): Any) should not be token(tokenText)
     (token(tokenText): Any) should not be binding(tokenText)
     binding().equals(null) shouldBe false
+    token().equals(null) shouldBe false
+    // A secret never equals its own text.
+    (binding(): Any) should not be bindingText
+    (token(): Any) should not be tokenText
   }
 
   it should "never print the text, and be neither a Product nor serializable" in {
     binding().toString shouldBe "BrowserBindingSecret([redacted])"
     token().toString shouldBe "BrowserSessionToken([redacted])"
     s"${binding()} ${token()}" should (not include bindingText and not include tokenText)
-    Seq(binding(), token()).foreach { secret =>
-      secret shouldBe a[AnyRef]
+    Seq[Any](binding(), token()).foreach { secret =>
       secret.isInstanceOf[Product] shouldBe false
       secret.isInstanceOf[java.io.Serializable] shouldBe false
     }
@@ -96,5 +100,20 @@ class BrowserSecretsSpec extends AnyFlatSpec with Matchers {
     typeChecks("""new BrowserBindingSecret("b" * 43)""") shouldBe false
     typeChecks("""new BrowserSessionToken("t" * 43)""") shouldBe false
     typeChecks("""BrowserBindingSecret.fromString("b" * 43)""") shouldBe true
+  }
+
+  it should "be present in every identity and replacement request" in {
+    // Both constructors are public on the JVM, and the capability scope's
+    // factory passes its arguments on, so each checks that its secrets exist.
+    val scope = new BrowserCapabilityScope[String]
+    scope.identity(binding(), Some(token()), 1L, None).generation shouldBe 1L
+    intercept[IllegalArgumentException](scope.identity(null, None, 1L, None))
+    intercept[IllegalArgumentException](scope.identity(binding(), null, 1L, None))
+    intercept[IllegalArgumentException](scope.identity(binding(), Some(null), 1L, None))
+    new BrowserReplacementRequest(binding(), Some(token()), None).ceremonyId shouldBe None
+    intercept[IllegalArgumentException](new BrowserReplacementRequest(null, None, None))
+    intercept[IllegalArgumentException](new BrowserReplacementRequest(binding(), null, None))
+    intercept[IllegalArgumentException](new BrowserReplacementRequest(binding(), Some(null), None))
+    intercept[IllegalArgumentException](new BrowserReplacementRequest(binding(), None, null))
   }
 }

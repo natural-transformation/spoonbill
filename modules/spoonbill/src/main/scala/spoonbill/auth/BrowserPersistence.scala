@@ -18,7 +18,7 @@ import spoonbill.core.security.Identifiers.{ConnectionId, ViewOwnerId}
 import spoonbill.core.security.Versions.ViewOwnershipEpoch
 import spoonbill.core.security.{Sha256Digest, ViewFence}
 import spoonbill.security.transaction.TransactionFailure
-import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
+import spoonbill.server.{BrowserBindingSecret, BrowserSecrets, BrowserSessionToken}
 
 enum BrowserFailure {
   case Denied, Missing, Expired, Used, Capacity, Closed, StorageFailure
@@ -36,6 +36,9 @@ final class BrowserIdentity[P] private[auth] (
   val host: Option[HostPrincipal[P]],
   val sessionId: Option[UUID]
 ) {
+  // Checked here too: the JVM can call this constructor, and the capability
+  // scope's public factory passes its arguments on.
+  require(BrowserSecrets.present(binding, token), "Missing browser secret")
   def principal: Option[HostPrincipal[P]] = host
   lazy val authorityStamp: BrowserAuthorityStamp = BrowserAuthorityStamp(
     binding.digest,

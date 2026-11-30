@@ -29,7 +29,7 @@ import spoonbill.effect.{DrainGateMachine, Effect}
 import spoonbill.core.security.Identifiers.{ConnectionId, ViewOwnerId}
 import spoonbill.core.security.Versions.ViewOwnershipEpoch
 import spoonbill.security.transaction.{Direct, OperationError, OperationProtocolException, TransactionFailure}
-import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
+import spoonbill.server.{BrowserBindingSecret, BrowserSecrets, BrowserSessionToken}
 
 object InMemoryBrowserPersistence {
 
@@ -313,6 +313,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
   override def inspectPrincipal(binding: BrowserBindingSecret, token: Option[BrowserSessionToken])(using
     Effect[F]
   ): F[Either[BrowserFailure, Option[P]]] = result {
+    if (!BrowserSecrets.present(binding, token)) deny()
     if (token.isEmpty && !state.slots.contains(digest(binding))) None
     else identityFor(state, binding, token, pending = true).principal.map(_.value)
   }
@@ -322,6 +323,8 @@ final class InMemoryBrowserPersistence[F[_], H, P](
     token: Option[BrowserSessionToken],
     activate: Boolean
   ): F[Either[BrowserFailure, BrowserIdentity[P]]] = result {
+    // A missing (null) secret is a caller's error, refused before any change.
+    if (!BrowserSecrets.present(binding, token)) deny()
     reap()
     val key    = digest(binding)
     var staged = MemoryBrowserRecordMachine.captureBinding(state, key, token.nonEmpty, limits, store.bindingGenerationFloor)
@@ -921,6 +924,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
       }
   }
   def deliver(completionId: UUID, binding: BrowserBindingSecret): F[Option[BrowserSessionToken]] = F.map(result {
+    if (!BrowserSecrets.present(binding, None)) deny()
     val completion = state.completions.getOrElse(completionId, deny(BrowserFailure.Missing))
     val session    = state.sessions(completion.sessionId)
     val slot       = state.slots.getOrElse(session.binding, deny())
@@ -951,6 +955,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
     binding: BrowserBindingSecret,
     token: Option[BrowserSessionToken]
   ): F[Either[BrowserFailure, Unit]] = result {
+    if (!BrowserSecrets.present(binding, token)) deny()
     val key = digest(binding)
     // A fresh non-durable instance has no old authority to revoke. A confirmed
     // absence is a successful no-op, allowing transport to clear a stale cookie.

@@ -261,4 +261,16 @@ trait BrowserPersistenceConformance extends AnyFlatSpec with Matchers {
     accepted(await(db.persistence.capture(binding, Some(first), activate = true)))
       .principal.map(_.subject) shouldBe Some("subject")
   }
+
+  it should "refuse a missing binding or token as denied" in Using.resource(fixture()) { db =>
+    // A null secret is a caller's error, not a storage failure.
+    await(db.persistence.capture(null, None, activate = false)) shouldBe Left(BrowserFailure.Denied)
+    await(db.persistence.capture(binding, null, activate = false)) shouldBe Left(BrowserFailure.Denied)
+    await(db.persistence.capture(binding, Some(null), activate = true)) shouldBe Left(BrowserFailure.Denied)
+    await(db.persistence.inspectPrincipal(null, None)) shouldBe Left(BrowserFailure.Denied)
+    await(db.persistence.inspectPrincipal(binding, Some(null))) shouldBe Left(BrowserFailure.Denied)
+    await(db.persistence.deliver(UUID.randomUUID(), null)) shouldBe None
+    await(db.persistence.logout(null, None)) shouldBe Left(BrowserFailure.Denied)
+    await(db.persistence.logout(binding, Some(null))) shouldBe Left(BrowserFailure.Denied)
+  }
 }

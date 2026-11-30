@@ -11,9 +11,9 @@ import spoonbill.core.security.Sha256Digest
  *
  * Two parses of the same cookie are equal: equality compares the SHA-256
  * digests in constant time, and the hash code comes from the digest. `digest`
- * is the non-bearer form, for keys, locks and stored lookups. `reveal` returns
- * the cookie text, for a host that must hash it with its own scheme; never log,
- * store or display that text.
+ * is the non-bearer form, for keys, locks and stored lookups. Outside
+ * Spoonbill, a provider that must hash the cookie text with its own scheme
+ * reads it through [[spoonbill.auth.BrowserSecretAccess]].
  */
 final class BrowserBindingSecret private (text: String) {
   // Scala's `private` does not reach the JVM: Java code can call this
@@ -24,7 +24,7 @@ final class BrowserBindingSecret private (text: String) {
   val digest: Sha256Digest = Sha256Digest.ofUtf8(text)
 
   /** The cookie text. Never log, store or display it. */
-  def reveal: String = text
+  private[spoonbill] def reveal: String = text
 
   override def equals(other: Any): Boolean = other match {
     case that: BrowserBindingSecret => digest == that.digest
@@ -47,9 +47,10 @@ object BrowserBindingSecret {
  * A transport-only bearer secret, deliberately not a Product or serializable
  * UI value, and never printed.
  *
- * Equality and `digest` work as for [[BrowserBindingSecret]], so two parses of
- * the same cookie are equal. A token and a binding are different types, so one
- * cannot be passed where the other is expected.
+ * Equality, `digest` and the access to the text work as for
+ * [[BrowserBindingSecret]], so two parses of the same cookie are equal. A token
+ * and a binding are different types, so one cannot be passed where the other
+ * is expected.
  */
 final class BrowserSessionToken private (text: String) {
   // Checked here for the same reason as the binding's constructor.
@@ -59,7 +60,7 @@ final class BrowserSessionToken private (text: String) {
   val digest: Sha256Digest = Sha256Digest.ofUtf8(text)
 
   /** The cookie text. Never log, store or display it. */
-  def reveal: String = text
+  private[spoonbill] def reveal: String = text
 
   override def equals(other: Any): Boolean = other match {
     case that: BrowserSessionToken => digest == that.digest
@@ -75,4 +76,14 @@ object BrowserSessionToken {
   def fromString(value: String): Either[String, BrowserSessionToken] =
     if (BrowserPolicyValidation.token(value)) Right(new BrowserSessionToken(value))
     else Left(InvalidEncoding)
+}
+
+/**
+ * Spoonbill's check that the secrets of a call are present: a binding, a
+ * token option, and no missing token inside it. The types guarantee the text
+ * of every secret that exists; this refuses a null that a caller passed.
+ */
+private[spoonbill] object BrowserSecrets {
+  def present(binding: BrowserBindingSecret, token: Option[BrowserSessionToken]): Boolean =
+    binding != null && token != null && !token.contains(null)
 }

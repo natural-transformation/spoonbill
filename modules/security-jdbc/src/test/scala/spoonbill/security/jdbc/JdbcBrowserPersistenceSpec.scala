@@ -258,6 +258,9 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     new SecureRandom().nextBytes(key)
     val failNextSeal       = new AtomicBoolean()
     val openFailures       = new ConcurrentLinkedQueue[(Vector[Byte], Throwable)]()
+    // When set, the vault opens every envelope to this text, as a vault that
+    // ignored its associated data could answer with another credential.
+    val openOverride       = new AtomicReference(Option.empty[String])
     private val encryption = JdbcCredentialVault.aesGcm(key)
     private val vault = new JdbcCredentialVault {
       def seal(plaintext: Array[Byte], associatedData: Array[Byte]): Array[Byte] = {
@@ -266,7 +269,10 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         encryption.seal(plaintext, associatedData)
       }
       def open(ciphertext: Array[Byte], associatedData: Array[Byte]): Array[Byte] =
-        try encryption.open(ciphertext, associatedData)
+        try
+          openOverride.get().fold(encryption.open(ciphertext, associatedData))(
+            _.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+          )
         catch {
           case error: Throwable =>
             openFailures.add(associatedData.toVector -> error)
@@ -1522,6 +1528,17 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     intercept[javax.crypto.AEADBadTagException](
       vault.open(envelope, "browser B".getBytes(java.nio.charset.StandardCharsets.UTF_8))
     )
+  }
+
+  it should "refuse a delivered credential whose text does not match its stored hash" in Using.resource(new Fixture) {
+    db =>
+      val view    = open(db.persistence)
+      val receipt = accepted(await(db.prepare(accepted(await(db.persistence.begin(view, "login"))))))
+      db.openOverride.set(Some("x" * 43))
+      await(db.persistence.deliver(receipt.completionId, binding)) shouldBe None
+      db.openOverride.set(None)
+      // The refusal used no delivery: the real credential is still delivered.
+      await(db.persistence.deliver(receipt.completionId, binding)).isDefined shouldBe true
   }
 
   it should "reject encrypted delivery ciphertext transplanted between completion rows" in Using.resource(new Fixture) {
@@ -4682,6 +4699,17 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         } finally await(browser.close())
       }
     }
+  }
+
+  "A missing secret" should "be refused without taking a connection" in Using.resource(new Fixture) { db =>
+    val provider = db.persistence
+    // Each provider transaction opens its own connection, and nothing here renews in the background.
+    val before = db.openedConnections.get()
+    await(provider.capture(null, None, activate = false)) shouldBe Left(BrowserFailure.Denied)
+    await(provider.inspectPrincipal(binding, Some(null))) shouldBe Left(BrowserFailure.Denied)
+    await(provider.deliver(UUID.randomUUID(), null)) shouldBe None
+    await(provider.logout(null, None)) shouldBe Left(BrowserFailure.Denied)
+    db.openedConnections.get() shouldBe before
   }
 }
 

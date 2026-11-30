@@ -148,15 +148,18 @@
     Base64 characters) and returns a message otherwise; the constructor checks
     the text too. Both are redacted, and neither a Product nor serializable.
   - Two parses of the same cookie are equal: equality compares the SHA-256
-    digests in constant time. `digest` is that digest. `reveal` returns the
-    cookie text, for a host that must hash it with its own scheme; it replaces
-    the token's `value`, which only Spoonbill could read.
+    digests in constant time. `digest` is that digest.
+  - The text of a secret is readable only through one object,
+    `spoonbill.auth.BrowserSecretAccess.reveal`, for a provider or a provider
+    decorator that must hash it with its own scheme. Application code never
+    needs it. The token's `value` is gone; only Spoonbill could read it.
   - The providers no longer check the text of a binding or a token, since the
-    type does: a text that is no token is refused where it is parsed.
+    type does: a text that is no token is refused where it is parsed. A
+    missing (null) binding or token is refused as `Denied`, before any change.
+  - Concurrent checks take turns by the binding's digest instead of its text.
   - Logout receives the session token when the session cookie holds one. A
     session cookie that is no token arrives as `None`, so logout stays
     binding-wide; the callback used to receive the cookie's text.
-  - Concurrent checks take turns by the binding's digest instead of its text.
 - Fix: two views with different ids could share one state storage entry and
   one development render file, since both keys joined the ids with a hyphen:
   device `a-b` with session `c` and device `a` with session `b-c` gave the same

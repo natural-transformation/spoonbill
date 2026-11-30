@@ -15,6 +15,7 @@ import spoonbill.effect.{Effect, Stream}
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.{
   AuthenticationCompletionConfig,
+  BrowserBindingSecret,
   BrowserSessionToken,
   HttpRequest,
   HttpResponse,
@@ -57,7 +58,9 @@ final class StandaloneChunkedAuthenticationSpec extends AnyFlatSpec with Matcher
         (handle, supplied) => Future.successful {
           delivered.incrementAndGet()
           deliveredHandle.set(handle)
-          if (supplied.reveal == binding) BrowserSessionToken.fromString(token).toOption else None
+          if (BrowserBindingSecret.fromString(binding).contains(supplied))
+            BrowserSessionToken.fromString(token).toOption
+          else None
         },
         (_, _) => Future.unit
       )),
