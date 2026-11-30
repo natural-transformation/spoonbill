@@ -1537,8 +1537,10 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       db.openOverride.set(Some("x" * 43))
       await(db.persistence.deliver(receipt.completionId, binding)) shouldBe None
       db.openOverride.set(None)
-      // The refusal used no delivery: the real credential is still delivered.
-      await(db.persistence.deliver(receipt.completionId, binding)).isDefined shouldBe true
+      // The refusal used no delivery: every allowed delivery is still left.
+      val delivered =
+        Iterator.continually(await(db.persistence.deliver(receipt.completionId, binding))).takeWhile(_.isDefined).size
+      delivered shouldBe BrowserPersistenceLimits().maxDeliveries
   }
 
   it should "reject encrypted delivery ciphertext transplanted between completion rows" in Using.resource(new Fixture) {

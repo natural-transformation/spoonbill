@@ -43,7 +43,8 @@ object BrowserBindingSecret {
 }
 
 /**
- * The browser session token: the cookie that a completed sign-in delivers.
+ * The session credential: the cookie that a completed sign-in delivers, and
+ * the host's preparation material that the delivered cookie is derived from.
  * A transport-only bearer secret, deliberately not a Product or serializable
  * UI value, and never printed.
  *

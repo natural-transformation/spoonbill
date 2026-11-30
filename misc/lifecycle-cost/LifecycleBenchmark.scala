@@ -29,7 +29,8 @@ object LifecycleBenchmark {
   private def fixture(scenario: String): Work = scenario match {
     case "write" | "read" =>
       val gate = new BrowserCoordinatorGate[Future](64, 4)
-      val key = new Object
+      // A binding's digest, as the coordinator keys its read turns.
+      val key = spoonbill.core.security.Sha256Digest.ofUtf8("key")
       val inBody = new java.util.concurrent.atomic.AtomicInteger()
       def operation: Future[Unit] = {
         require(inBody.incrementAndGet() == 1, "Overlapping same-owner turns")

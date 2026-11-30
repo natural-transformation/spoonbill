@@ -149,7 +149,7 @@
     the text too. Both are redacted, and neither a Product nor serializable.
   - Two parses of the same cookie are equal: equality compares the SHA-256
     digests in constant time. `digest` is that digest.
-  - The text of a secret is readable only through one object,
+  - The one public Scala API for a secret's text is
     `spoonbill.auth.BrowserSecretAccess.reveal`, for a provider or a provider
     decorator that must hash it with its own scheme. Application code never
     needs it. The token's `value` is gone; only Spoonbill could read it.

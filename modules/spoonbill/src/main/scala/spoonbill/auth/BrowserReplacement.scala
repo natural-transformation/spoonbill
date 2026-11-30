@@ -117,7 +117,8 @@ final class BrowserReplacementRequest private[spoonbill] (
   val ceremonyId: Option[CeremonyId]
 ) {
   // Scala's private constructor is public on the JVM, so it checks its values.
-  require(BrowserSecrets.present(binding, token) && ceremonyId != null, "Missing browser secret")
+  require(BrowserSecrets.present(binding, token), "Missing browser secret")
+  require(ceremonyId != null, "Missing ceremony lookup")
   private[auth] val requestKey  = new Object
   override def toString: String = "BrowserReplacementRequest(<redacted>)"
 }

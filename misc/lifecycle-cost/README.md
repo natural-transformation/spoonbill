@@ -37,6 +37,11 @@ in each cell. Medians/ranges of three trials are observations, not confidence
 intervals. Do not rebuild a frozen classpath or run other builds during matched
 collection.
 
+The fixture keys its read turns by a `Sha256Digest`, as the coordinator does, so it
+compiles against checkouts that have that type (12.0 development from #55 on). The
+2026-11-17 evidence used the earlier fixture, which keyed them by a plain object;
+its `provenance.json` records that fixture's hash, and git history keeps it.
+
 The initial one-second warmup/measurement smoke and known-allocation controls ran
 while other development builds could run. They establish correctness/counter
 invariants only; their timing or allocation ratios must not guide acceptance.
