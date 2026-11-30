@@ -17,12 +17,12 @@ import spoonbill.Qsid
 import spoonbill.auth.*
 import spoonbill.effect.Effect
 import spoonbill.core.security.Identifiers.ConnectionId
-import spoonbill.server.BrowserSessionToken
+import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
 
 private[jdbc] object JdbcBrowserLockOrderFixture {
   final case class WriterPause(pid: AtomicInteger, entered: CountDownLatch, release: CountDownLatch)
   val start   = Instant.parse("2026-10-11T00:00:00Z")
-  val binding = "b" * 43
+  val binding = BrowserBindingSecret.fromString("b" * 43).toOption.get
   val qsid    = Qsid.of("lock-device", "lock-view")
 }
 
@@ -203,7 +203,7 @@ private[jdbc] class JdbcBrowserLockOrderFixture(using ec: ExecutionContext) exte
     val (_, c)  = beginLogin(p)
     val receipt = accepted(await(prepare(p, c)))
     val token   = await(p.deliver(receipt.completionId, binding)).getOrElse(fail("Missing delivered session token"))
-    val active  = accepted(await(p.capture(binding, Some(token.value), activate = true)))
+    val active  = accepted(await(p.capture(binding, Some(token), activate = true)))
     val view    = accepted(await(p.claim(active, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true)))
     (view, token, receipt)
   }

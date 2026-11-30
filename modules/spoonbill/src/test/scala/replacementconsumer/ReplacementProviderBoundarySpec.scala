@@ -16,8 +16,12 @@ class ReplacementProviderBoundarySpec extends AnyFlatSpec with Matchers {
         handoff: CommittedReplacement,
         delivery: BrowserReplacementDelivery
       ): Unit = {
-        val binding: String = request.binding
-        val token: Option[String] = request.token
+        val binding: spoonbill.server.BrowserBindingSecret = request.binding
+        val token: Option[spoonbill.server.BrowserSessionToken] = request.token
+        // A provider may hash the texts with its own scheme, through one access object.
+        val bindingText: String = BrowserSecretAccess.reveal(request.binding)
+        val tokenText: Option[String] = request.token.map(BrowserSecretAccess.reveal)
+        val bindingKey: spoonbill.core.security.Sha256Digest = request.binding.digest
         val lookup: Option[CeremonyId] = request.ceremonyId
         val original: BrowserAuthorityStamp = invocation.authority
         val owner: spoonbill.core.security.ViewFence = invocation.fence
@@ -60,7 +64,7 @@ class ReplacementProviderBoundarySpec extends AnyFlatSpec with Matchers {
 
   it should "keep capability constructors and the invocation factory inaccessible" in {
     typeChecks("""
-      new spoonbill.auth.BrowserReplacementRequest("binding", None, None)
+      new spoonbill.auth.BrowserReplacementRequest(null, None, None)
     """) shouldBe false
     typeChecks("""
       new spoonbill.auth.BrowserReplacementCeremony(null, null, null, "replace", null, None)
@@ -86,6 +90,21 @@ class ReplacementProviderBoundarySpec extends AnyFlatSpec with Matchers {
     typeChecks("""
       spoonbill.auth.BrowserReplacementInvocation.capture(null, null)
     """) shouldBe false
+  }
+
+  it should "give a secret's text only through the access object" in {
+    typeChecks("""
+      def text(value: spoonbill.server.BrowserBindingSecret): String = value.reveal
+    """) shouldBe false
+    typeChecks("""
+      def text(value: spoonbill.server.BrowserSessionToken): String = value.reveal
+    """) shouldBe false
+    typeChecks("""
+      def text(value: spoonbill.server.BrowserBindingSecret): String = spoonbill.auth.BrowserSecretAccess.reveal(value)
+    """) shouldBe true
+    typeChecks("""
+      def text(value: spoonbill.server.BrowserSessionToken): String = spoonbill.auth.BrowserSecretAccess.reveal(value)
+    """) shouldBe true
   }
 
   it should "keep provenance keys and use flags inaccessible" in {

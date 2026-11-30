@@ -8,17 +8,20 @@ import spoonbill.core.auth.{CeremonyId, HostPrincipal}
 import spoonbill.Qsid
 import spoonbill.action.InvocationBinding
 import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
+import BrowserTestSecrets.{bindingSecret, sessionToken}
 
 class BrowserReplacementCapabilitiesSpec extends AnyFlatSpec with Matchers {
   private val expires               = Instant.parse("2026-10-16T12:00:00Z")
   private def id(value: Long): UUID = new UUID(0L, value)
   private val connection            = ConnectionId.fromUuid(id(1))
+  private val bindingCookie         = bindingSecret("b" * 43)
+  private val credentialCookie      = sessionToken("c" * 43)
 
   private class Fixture {
     val issuer = new BrowserCapabilityScope[String]
     val identity = issuer.identity(
-      "binding-cookie",
-      Some("credential-cookie"),
+      bindingCookie,
+      Some(credentialCookie),
       1L,
       Some(HostPrincipal("display", "subject", 1L, 1L, expires)),
       Some(id(2))
@@ -37,7 +40,7 @@ class BrowserReplacementCapabilitiesSpec extends AnyFlatSpec with Matchers {
 
   "Replacement capabilities" should "reject anonymous, foreign and wrong-connection invocation construction" in {
     val f             = new Fixture
-    val anonymous     = f.issuer.identity("binding", None, 1L, None)
+    val anonymous     = f.issuer.identity(bindingCookie, None, 1L, None)
     val anonymousView = f.issuer.view(anonymous, Qsid.of("device", "view"), connection, id(3), 1L)
     intercept[IllegalArgumentException] {
       f.issuer.replacementInvocation(anonymousView, f.binding)
@@ -70,7 +73,7 @@ class BrowserReplacementCapabilitiesSpec extends AnyFlatSpec with Matchers {
   it should "reject changed authority even for the same physical owner" in {
     val f           = new Fixture
     val attempt     = f.ceremony
-    val changed     = f.issuer.identity("binding-cookie", Some("another-credential"), 2L, f.identity.host, Some(id(7)))
+    val changed     = f.issuer.identity(bindingCookie, Some(sessionToken("a" * 43)), 2L, f.identity.host, Some(id(7)))
     val changedView = f.issuer.view(changed, f.view.qsid, connection, id(3), 1L)
     f.issuer.admitReplacement(attempt, f.issuer.replacementInvocation(changedView, f.binding)) shouldBe false
     f.issuer.admitReplacement(attempt, f.invocation) shouldBe true
@@ -112,9 +115,9 @@ class BrowserReplacementCapabilitiesSpec extends AnyFlatSpec with Matchers {
 
   it should "bind recovered delivery to one exact request without consuming it for another request" in {
     val f       = new Fixture
-    val request = new BrowserReplacementRequest("binding-cookie", Some("credential-cookie"), Some(CeremonyId(id(5))))
+    val request = new BrowserReplacementRequest(bindingCookie, Some(credentialCookie), Some(CeremonyId(id(5))))
     val sameCookies =
-      new BrowserReplacementRequest("binding-cookie", Some("credential-cookie"), Some(CeremonyId(id(5))))
+      new BrowserReplacementRequest(bindingCookie, Some(credentialCookie), Some(CeremonyId(id(5))))
     val delivery = f.issuer.replacementDelivery(request, id(6))
     f.issuer.consumeReplacementDelivery(delivery, sameCookies) shouldBe false
     new BrowserCapabilityScope[String].consumeReplacementDelivery(delivery, request) shouldBe false
@@ -126,7 +129,7 @@ class BrowserReplacementCapabilitiesSpec extends AnyFlatSpec with Matchers {
     val f        = new Fixture
     val ceremony = f.ceremony
     val handoff  = f.handoff
-    val request  = new BrowserReplacementRequest("binding-cookie", None, None)
+    val request  = new BrowserReplacementRequest(bindingCookie, None, None)
     val delivery = f.issuer.replacementDelivery(request, id(6))
     f.issuer.close()
     f.issuer.owns(ceremony) shouldBe false
@@ -141,7 +144,7 @@ class BrowserReplacementCapabilitiesSpec extends AnyFlatSpec with Matchers {
   it should "keep capabilities redacted and free of structural serialization and retained request objects" in {
     val f                   = new Fixture
     val handoff             = f.handoff
-    val request             = new BrowserReplacementRequest("binding-cookie", Some("credential-cookie"), None)
+    val request             = new BrowserReplacementRequest(bindingCookie, Some(credentialCookie), None)
     val delivery            = f.issuer.replacementDelivery(request, id(6))
     val control             = f.issuer.replacementControl(handoff, f.invocation).get
     val metadata            = f.issuer.successorCompletion(id(20), id(21))

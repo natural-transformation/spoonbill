@@ -19,19 +19,21 @@ import spoonbill.cats.IO3Effect
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Stream}
 import spoonbill.core.security.Identifiers.ConnectionId
-import spoonbill.server.spoonbillService
+import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken, spoonbillService}
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.{PathAndQuery, Request}
 
 /**
  * Executes the actual generic account implementation and shared Application in
  * native IO. Credential extraction is only through the real HTTP endpoint;
- * application code has no access to BrowserSessionToken's private contents.
+ * application code never reads a BrowserSessionToken's text, which only a
+ * provider may read, through BrowserSecretAccess.
  */
 class MemoryAccountsIOSpec extends AnyFlatSpec with Matchers {
   private given ExecutionContext = ExecutionContext.global
   private given Effect[IO]       = new IO3Effect(global)
-  private val binding            = "b" * 43
+  private val bindingText        = "b" * 43
+  private val binding            = BrowserBindingSecret.fromString(bindingText).toOption.get
   private def accepted[E, A](value: Either[E, A]): A =
     value.fold(error => fail(s"Unexpected refusal: $error"), identity)
   private def receipt(value: SignIn): CommittedAuthentication = value match {
@@ -49,9 +51,9 @@ class MemoryAccountsIOSpec extends AnyFlatSpec with Matchers {
         .map(accepted)
     ceremony <- accounts.browser.persistence.begin(view, "sign-in").map(accepted)
   } yield view -> ceremony
-  private def cookie(accounts: MemoryAccounts[IO], receipt: CommittedAuthentication): IO[String] =
+  private def cookie(accounts: MemoryAccounts[IO], receipt: CommittedAuthentication): IO[BrowserSessionToken] =
     cookie(accounts, receipt.completionId)
-  private def cookie(accounts: MemoryAccounts[IO], completionId: UUID): IO[String] = {
+  private def cookie(accounts: MemoryAccounts[IO], completionId: UUID): IO[BrowserSessionToken] = {
     val service = spoonbillService(new Application[IO](accounts).config)
     Stream(Bytes.wrap(completionId.toString.getBytes(java.nio.charset.StandardCharsets.UTF_8)))
       .mat[IO]()
@@ -63,7 +65,7 @@ class MemoryAccountsIOSpec extends AnyFlatSpec with Matchers {
             Seq("Origin" -> "http://localhost:8080", "Sec-Fetch-Site" -> "same-origin", "Content-Type" -> "text/plain"),
             Some(36L),
             body,
-            "spoonbill_binding=" + binding
+            "spoonbill_binding=" + bindingText
           )
         )
       }
@@ -73,7 +75,8 @@ class MemoryAccountsIOSpec extends AnyFlatSpec with Matchers {
           response.headers.collectFirst {
             case ("Set-Cookie", value) if value.startsWith("spoonbill_session=") =>
               value.drop("spoonbill_session=".length).takeWhile(_ != ';')
-          }.getOrElse(fail("The HTTP endpoint did not issue a session cookie"))
+          }.flatMap(BrowserSessionToken.fromString(_).toOption)
+            .getOrElse(fail("The HTTP endpoint did not issue a session cookie"))
         }.guarantee(response.body.cancel())
       }
   }
@@ -241,7 +244,7 @@ class MemoryAccountsIOSpec extends AnyFlatSpec with Matchers {
     val now       = new AtomicReference(start)
     val hashed    = new AtomicInteger()
     val counting  = new AtomicBoolean()
-    val otherBind = "c" * 43
+    val otherBind = BrowserBindingSecret.fromString("c" * 43).toOption.get
     val effect = new IO3Effect(global) {
       override def blocking[A](body: => A)(implicit ec: ExecutionContext): IO[A] =
         super.blocking {

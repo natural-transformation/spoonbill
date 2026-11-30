@@ -12,6 +12,7 @@ import spoonbill.Qsid
 import spoonbill.auth.*
 import spoonbill.effect.Effect
 import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
 
 class ReplacementDispatchSpec extends AnyFlatSpec with Matchers {
   private given ExecutionContext            = ExecutionContext.global
@@ -25,8 +26,8 @@ class ReplacementDispatchSpec extends AnyFlatSpec with Matchers {
     val binding    = new InvocationBinding(InvocationId.fromUuid(id()), connection)
     val view = issuer.view(
       issuer.identity(
-        "binding",
-        Some("credential"),
+        BrowserBindingSecret.fromString("b" * 43).toOption.get,
+        BrowserSessionToken.fromString("t" * 43).toOption,
         1L,
         Some(HostPrincipal("user", "subject", 1L, 1L, Instant.MAX)),
         Some(id())

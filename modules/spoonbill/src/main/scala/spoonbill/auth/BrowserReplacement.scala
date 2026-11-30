@@ -7,7 +7,7 @@ import spoonbill.core.auth.{BrowserAuthorityStamp, BrowserChallenge, CeremonyId}
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.core.security.{Sha256Digest, ViewFence}
 import spoonbill.security.transaction.TransactionFailure
-import spoonbill.server.BrowserSessionToken
+import spoonbill.server.{BrowserBindingSecret, BrowserSecrets, BrowserSessionToken}
 
 /**
  * A distinct provider-issued ceremony; ordinary ceremonies cannot substitute
@@ -112,10 +112,13 @@ final class BrowserReplacementControl private[auth] (private[spoonbill] val comp
  * neither a caller-selected request ID nor a ceremony lookup is authority.
  */
 final class BrowserReplacementRequest private[spoonbill] (
-  val binding: String,
-  val token: Option[String],
+  val binding: BrowserBindingSecret,
+  val token: Option[BrowserSessionToken],
   val ceremonyId: Option[CeremonyId]
 ) {
+  // Scala's private constructor is public on the JVM, so it checks its values.
+  require(BrowserSecrets.present(binding, token), "Missing browser secret")
+  require(ceremonyId != null, "Missing ceremony lookup")
   private[auth] val requestKey  = new Object
   override def toString: String = "BrowserReplacementRequest(<redacted>)"
 }

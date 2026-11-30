@@ -9,7 +9,6 @@ import spoonbill.core.auth.{
   BrowserConfiguration,
   BrowserContinuation,
   BrowserOwnership,
-  BrowserPolicyValidation,
   CeremonyId
 }
 import spoonbill.Qsid
@@ -138,19 +137,20 @@ final class BrowserAuthentication[F[_], S, P](
   private def denied[A]: F[A]                                           = F.fail(new SessionAccessDenied)
   private def requireResult[A](result: Either[BrowserFailure, A]): F[A] = result.fold(_ => denied, F.pure)
   private def principal(identity: BrowserIdentity[P]): Option[P]        = identity.principal.map(_.value)
-  private def tokens(request: Request.Head): Option[(String, Option[String])] = {
+  private def tokens(request: Request.Head): Option[(BrowserBindingSecret, Option[BrowserSessionToken])] = {
     val names = Set(configuration.bindingCookieName, configuration.sessionCookieName)
     val pairs = Option(request.renderedCookie).toSeq.flatMap(_.split(';')).map(_.trim).filter(_.nonEmpty)
     val decoded =
       pairs.map(pair => scala.util.Try(java.net.URLDecoder.decode(pair.takeWhile(_ != '='), "UTF-8")).toOption)
     val duplicates = names.exists(name => decoded.count(_.contains(name)) > 1)
-    val token      = request.cookie(configuration.sessionCookieName)
-    if (duplicates || decoded.exists(_.isEmpty) || token.exists(value => !BrowserPolicyValidation.token(value))) None
+    val token      = request.cookie(configuration.sessionCookieName).map(BrowserSessionToken.fromString)
+    // A session cookie that is no token denies the request, as before.
+    if (duplicates || decoded.exists(_.isEmpty) || token.exists(_.isLeft)) None
     else
       request
         .cookie(configuration.bindingCookieName)
-        .filter(BrowserPolicyValidation.token)
-        .map(_ -> request.cookie(configuration.sessionCookieName))
+        .flatMap(BrowserBindingSecret.fromString(_).toOption)
+        .map(_ -> token.flatMap(_.toOption))
   }
   private def capture(request: Request.Head, activate: Boolean): F[BrowserIdentity[P]] =
     tokens(request).fold(denied[BrowserIdentity[P]]) { case (binding, token) =>
@@ -227,7 +227,7 @@ final class BrowserAuthentication[F[_], S, P](
         case None => denied
         case Some(value) =>
           val observation = new Observation(value, read = true)
-          val turn = gate.read(value.view.identity.binding) {
+          val turn = gate.read(value.view.identity.binding.digest) {
             attached.get(id) match {
               case Some(current) if (current eq value) && value.live => run(observation)
               case _                                                             => denied
@@ -244,9 +244,13 @@ final class BrowserAuthentication[F[_], S, P](
           }
       }
 
-  /** A turn for a check with no attachment, such as an HTTP check keyed by the binding cookie. */
-  private def checkTurn[A](binding: String)(operation: => F[A]): F[A] =
-    if (concurrency.isEmpty) gate(operation) else gate.read(binding)(operation)
+  /**
+   * A turn for a check with no attachment, such as an HTTP check keyed by the
+   * binding cookie. The key is the binding's digest: separate parses of one
+   * cookie share it, and the gate never holds the secret itself.
+   */
+  private def checkTurn[A](binding: BrowserBindingSecret)(operation: => F[A]): F[A] =
+    if (concurrency.isEmpty) gate(operation) else gate.read(binding.digest)(operation)
 
   val authority: SessionAuthority[F, P] = new SessionAuthority[F, P] {
     override private[spoonbill] val replacement = replacementSupport.map {

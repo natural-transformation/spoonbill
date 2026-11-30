@@ -12,6 +12,7 @@ import spoonbill.core.auth.{BrowserChallenge, BrowserPersistenceLimits}
 import spoonbill.Qsid
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.security.transaction.TransactionFailure
+import spoonbill.server.BrowserBindingSecret
 
 /**
  * Provider-independent laws, compiled into both provider test projects.
@@ -20,7 +21,8 @@ import spoonbill.security.transaction.TransactionFailure
  */
 object BrowserPersistenceConformance {
   val start: Instant  = Instant.parse("2026-10-11T00:00:00Z")
-  val binding: String = "b" * 43
+  val bindingText: String           = "b" * 43
+  val binding: BrowserBindingSecret = BrowserTestSecrets.bindingSecret(bindingText)
   trait Fixture extends AutoCloseable {
     def persistence: BrowserPersistence[Future, String]
     def clock: AtomicReference[Instant]
@@ -36,6 +38,7 @@ object BrowserPersistenceConformance {
 
 trait BrowserPersistenceConformance extends AnyFlatSpec with Matchers {
   import BrowserPersistenceConformance.*
+  import BrowserTestSecrets.bindingSecret
   protected def fixture(): Fixture
   protected def fixture(limits: BrowserPersistenceLimits): Fixture
   private def await[A](value: Future[A]): A = Await.result(value, 10.seconds)
@@ -55,13 +58,13 @@ trait BrowserPersistenceConformance extends AnyFlatSpec with Matchers {
       val receipt  = accepted(await(db.prepare(ceremony)))
       db.persistence.accepts(receipt) shouldBe true
       db.committedSessions shouldBe 1
-      await(db.persistence.deliver(receipt.completionId, "x" * 43)) shouldBe None
+      await(db.persistence.deliver(receipt.completionId, bindingSecret("x" * 43))) shouldBe None
       val credential = await(db.persistence.deliver(receipt.completionId, binding)).get
-      accepted(await(db.persistence.capture(binding, Some(credential.value), activate = false))).principal shouldBe None
+      accepted(await(db.persistence.capture(binding, Some(credential), activate = false))).principal shouldBe None
       accepted(await(db.persistence.authorize(view))).principal shouldBe None
-      val active = accepted(await(db.persistence.capture(binding, Some(credential.value), activate = true)))
+      val active = accepted(await(db.persistence.capture(binding, Some(credential), activate = true)))
       active.principal.map(_.subject) shouldBe Some("subject")
-      accepted(await(db.persistence.capture(binding, Some(credential.value), activate = true)))
+      accepted(await(db.persistence.capture(binding, Some(credential), activate = true)))
         .sameAuthority(active) shouldBe true
       await(db.persistence.authorize(view)).isLeft shouldBe true
       await(db.persistence.capture(binding, None, activate = false)).isLeft shouldBe true
@@ -119,7 +122,7 @@ trait BrowserPersistenceConformance extends AnyFlatSpec with Matchers {
     val credential = await(db.persistence.deliver(receipt.completionId, binding)).get
     accepted(await(db.persistence.logout(binding, None)))
     await(db.persistence.deliver(receipt.completionId, binding)) shouldBe None
-    await(db.persistence.capture(binding, Some(credential.value), activate = true)).isLeft shouldBe true
+    await(db.persistence.capture(binding, Some(credential), activate = true)).isLeft shouldBe true
     db.committedSessions shouldBe 1
   }
 
@@ -167,7 +170,7 @@ trait BrowserPersistenceConformance extends AnyFlatSpec with Matchers {
   it should "bound active views per binding while permitting takeover, release, and other bindings" in Using.resource(
     fixture(BrowserPersistenceLimits(activeViewsPerBinding = 1, retainedViews = 4, retainedBindings = 2))
   ) { db =>
-    val secondBinding = "c" * 43
+    val secondBinding = bindingSecret("c" * 43)
     val firstId       = accepted(await(db.persistence.capture(binding, None, activate = false)))
     val firstView     = accepted(await(db.persistence.claim(firstId, qsid, owner(1), existingOnly = false)))
     val secondQsid    = Qsid.of("device", "second-view")
@@ -189,8 +192,8 @@ trait BrowserPersistenceConformance extends AnyFlatSpec with Matchers {
       fixture(BrowserPersistenceLimits(retainedCeremonies = 4, ceremoniesPerBinding = 2, retainedBindings = 3))
     ) { db =>
       given ExecutionContext = ExecutionContext.global
-      val secondBinding      = "c" * 43
-      val thirdBinding       = "d" * 43
+      val secondBinding      = bindingSecret("c" * 43)
+      val thirdBinding       = bindingSecret("d" * 43)
       val firstView          = open(db)
       val secondView = accepted(
         await(
@@ -230,11 +233,11 @@ trait BrowserPersistenceConformance extends AnyFlatSpec with Matchers {
     val receiptB = accepted(await(db.prepare(b)))
     val credA    = await(db.persistence.deliver(receiptA.completionId, binding)).get
     val credB    = await(db.persistence.deliver(receiptB.completionId, binding)).get
-    val active   = accepted(await(db.persistence.capture(binding, Some(credA.value), activate = true)))
+    val active   = accepted(await(db.persistence.capture(binding, Some(credA), activate = true)))
     active.principal.map(_.subject) shouldBe Some("subject")
-    await(db.persistence.capture(binding, Some(credB.value), activate = true)).isLeft shouldBe true
+    await(db.persistence.capture(binding, Some(credB), activate = true)).isLeft shouldBe true
     await(db.persistence.deliver(receiptB.completionId, binding)) shouldBe None
-    accepted(await(db.persistence.capture(binding, Some(credA.value), activate = true)))
+    accepted(await(db.persistence.capture(binding, Some(credA), activate = true)))
       .sameAuthority(active) shouldBe true
   }
 
@@ -248,14 +251,26 @@ trait BrowserPersistenceConformance extends AnyFlatSpec with Matchers {
     val first = await(db.persistence.deliver(receipt.completionId, binding)).get
     db.deliveryMaterials shouldBe 1L
     val second = await(db.persistence.deliver(receipt.completionId, binding)).get
-    second.value shouldBe first.value
+    second shouldBe first
     db.deliveryMaterials shouldBe 0L
     await(db.persistence.deliver(receipt.completionId, binding)) shouldBe None
-    val pending = accepted(await(db.persistence.capture(binding, Some(first.value), activate = false)))
+    val pending = accepted(await(db.persistence.capture(binding, Some(first), activate = false)))
     pending.principal shouldBe None
-    accepted(await(db.persistence.inspectPrincipal(binding, Some(first.value)))) shouldBe None
+    accepted(await(db.persistence.inspectPrincipal(binding, Some(first)))) shouldBe None
     await(db.persistence.recover(view, ceremony.id)) shouldBe Left(db.exhaustedRecoveryFailure)
-    accepted(await(db.persistence.capture(binding, Some(first.value), activate = true)))
+    accepted(await(db.persistence.capture(binding, Some(first), activate = true)))
       .principal.map(_.subject) shouldBe Some("subject")
+  }
+
+  it should "refuse a missing binding or token as denied" in Using.resource(fixture()) { db =>
+    // A null secret is a caller's error, not a storage failure.
+    await(db.persistence.capture(null, None, activate = false)) shouldBe Left(BrowserFailure.Denied)
+    await(db.persistence.capture(binding, null, activate = false)) shouldBe Left(BrowserFailure.Denied)
+    await(db.persistence.capture(binding, Some(null), activate = true)) shouldBe Left(BrowserFailure.Denied)
+    await(db.persistence.inspectPrincipal(null, None)) shouldBe Left(BrowserFailure.Denied)
+    await(db.persistence.inspectPrincipal(binding, Some(null))) shouldBe Left(BrowserFailure.Denied)
+    await(db.persistence.deliver(UUID.randomUUID(), null)) shouldBe None
+    await(db.persistence.logout(null, None)) shouldBe Left(BrowserFailure.Denied)
+    await(db.persistence.logout(binding, Some(null))) shouldBe Left(BrowserFailure.Denied)
   }
 }

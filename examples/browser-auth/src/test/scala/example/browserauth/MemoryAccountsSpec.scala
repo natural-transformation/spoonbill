@@ -10,7 +10,7 @@ import spoonbill.auth.*
 import spoonbill.data.Bytes
 import spoonbill.effect.Stream
 import spoonbill.core.security.Identifiers.ConnectionId
-import spoonbill.server.spoonbillService
+import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken, spoonbillService}
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.{PathAndQuery, Request}
 
@@ -20,6 +20,8 @@ import spoonbill.web.{PathAndQuery, Request}
  */
 class MemoryAccountsSpec extends AnyFlatSpec with Matchers {
   private given ExecutionContext            = ExecutionContext.global
+  private val bindingText                   = "b" * 43
+  private val binding                       = BrowserBindingSecret.fromString(bindingText).toOption.get
   private def await[A](value: Future[A]): A = Await.result(value, 10.seconds)
   private def accepted[E, A](value: Either[E, A]): A =
     value.fold(error => fail(s"Unexpected refusal: $error"), identity)
@@ -28,7 +30,7 @@ class MemoryAccountsSpec extends AnyFlatSpec with Matchers {
     val provider = accounts.browser.persistence
     try {
       await(accounts.initialize())
-      val identity = accepted(await(provider.capture("b" * 43, None, activate = false)))
+      val identity = accepted(await(provider.capture(binding, None, activate = false)))
       val view = accepted(
         await(
           provider.claim(
@@ -46,9 +48,9 @@ class MemoryAccountsSpec extends AnyFlatSpec with Matchers {
     case SignIn.Completed(receipt) => receipt
     case other                     => fail(s"Sign-in did not complete: $other")
   }
-  private def cookie(accounts: MemoryAccounts[Future], receipt: CommittedAuthentication): Future[String] =
+  private def cookie(accounts: MemoryAccounts[Future], receipt: CommittedAuthentication): Future[BrowserSessionToken] =
     cookie(accounts, receipt.completionId)
-  private def cookie(accounts: MemoryAccounts[Future], completionId: UUID): Future[String] = {
+  private def cookie(accounts: MemoryAccounts[Future], completionId: UUID): Future[BrowserSessionToken] = {
     val service = spoonbillService(new Application[Future](accounts).config)
     Stream(Bytes.wrap(completionId.toString.getBytes(java.nio.charset.StandardCharsets.UTF_8)))
       .mat[Future]()
@@ -60,7 +62,7 @@ class MemoryAccountsSpec extends AnyFlatSpec with Matchers {
             Seq("Origin" -> "http://localhost:8080", "Sec-Fetch-Site" -> "same-origin", "Content-Type" -> "text/plain"),
             Some(36L),
             body,
-            "spoonbill_binding=" + "b" * 43
+            "spoonbill_binding=" + bindingText
           )
         )
       }
@@ -69,7 +71,8 @@ class MemoryAccountsSpec extends AnyFlatSpec with Matchers {
         val token = response.headers.collectFirst {
           case ("Set-Cookie", value) if value.startsWith("spoonbill_session=") =>
             value.drop("spoonbill_session=".length).takeWhile(_ != ';')
-        }.getOrElse(fail("The completion endpoint did not deliver a session cookie"))
+        }.flatMap(BrowserSessionToken.fromString(_).toOption)
+          .getOrElse(fail("The completion endpoint did not deliver a session cookie"))
         response.body.cancel().map(_ => token)
       }
   }
@@ -79,7 +82,7 @@ class MemoryAccountsSpec extends AnyFlatSpec with Matchers {
       val provider = accounts.browser.persistence
       val receipt  = completed(await(accounts.signIn(ceremony, "alice", "password")))
       val token    = await(cookie(accounts, receipt))
-      val identity = accepted(await(provider.capture("b" * 43, Some(token), activate = true)))
+      val identity = accepted(await(provider.capture(binding, Some(token), activate = true)))
       identity.principal.map(_.value.name) shouldBe Some("alice")
       await(provider.authorize(oldView)).isLeft shouldBe true
       val view = accepted(
@@ -87,7 +90,7 @@ class MemoryAccountsSpec extends AnyFlatSpec with Matchers {
       )
       accepted(await(accounts.increment(view))) shouldBe 1
       await(accounts.signIn(ceremony, "alice", "password")) shouldBe a[SignIn.Unresolved]
-      accepted(await(provider.logout("b" * 43, Some(token))))
+      accepted(await(provider.logout(binding, Some(token))))
       await(accounts.increment(view)).isLeft shouldBe true
   }
 
@@ -112,7 +115,7 @@ class MemoryAccountsSpec extends AnyFlatSpec with Matchers {
 
   it should "reject password failure and an original ceremony fenced by logout" in fixture { (accounts, _, ceremony) =>
     await(accounts.signIn(ceremony, "alice", "incorrect")) shouldBe a[SignIn.Rejected]
-    accepted(await(accounts.browser.persistence.logout("b" * 43, None)))
+    accepted(await(accounts.browser.persistence.logout(binding, None)))
     await(accounts.signIn(ceremony, "alice", "password")) shouldBe a[SignIn.Rejected]
   }
 
@@ -131,7 +134,7 @@ class MemoryAccountsSpec extends AnyFlatSpec with Matchers {
       val provider    = accounts.browser.persistence
       val support     = provider.asInstanceOf[BrowserReplacementSupport[Future, Principal]]
       val oldToken    = await(cookie(accounts, completed(await(accounts.signIn(login, "alice", "password")))))
-      val oldIdentity = accepted(await(provider.capture("b" * 43, Some(oldToken), activate = true)))
+      val oldIdentity = accepted(await(provider.capture(binding, Some(oldToken), activate = true)))
       val oldView = accepted(
         await(
           provider.claim(oldIdentity, anonymous.qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true)
@@ -153,8 +156,8 @@ class MemoryAccountsSpec extends AnyFlatSpec with Matchers {
       await(accounts.consumeRecovery(oldView, MemoryReplacementTestAccess.invocation(oldView))).isLeft shouldBe true
       await(accounts.replace(ceremony, invocation, "password")) should not be a[SessionReplacement.Completed]
       val newToken = await(cookie(accounts, handoff.completionId))
-      await(provider.capture("b" * 43, Some(newToken), activate = false)).isLeft shouldBe true
-      val active = accepted(await(provider.capture("b" * 43, Some(newToken), activate = true)))
+      await(provider.capture(binding, Some(newToken), activate = false)).isLeft shouldBe true
+      val active = accepted(await(provider.capture(binding, Some(newToken), activate = true)))
       active.principal.map(_.value.name) shouldBe Some("alice")
       active.principal.get.securityVersion shouldBe oldIdentity.principal.get.securityVersion + 1
       val successor = accepted(
@@ -177,7 +180,7 @@ class MemoryAccountsSpec extends AnyFlatSpec with Matchers {
         await(accounts.consumeRecovery(successor, MemoryReplacementTestAccess.invocation(successor)))
       ) shouldBe None
       accepted(await(accounts.increment(successor))) shouldBe 1
-      await(provider.capture("b" * 43, Some(oldToken), activate = true)).isLeft shouldBe true
+      await(provider.capture(binding, Some(oldToken), activate = true)).isLeft shouldBe true
   }
 
   it should "apply enrollment, factor replacement and disabling through the same atomic replacement protocol" in {
@@ -194,7 +197,7 @@ class MemoryAccountsSpec extends AnyFlatSpec with Matchers {
             case value => completed(value)
           }
           val oldToken    = await(cookie(accounts, signedIn))
-          val oldIdentity = accepted(await(provider.capture("b" * 43, Some(oldToken), activate = true)))
+          val oldIdentity = accepted(await(provider.capture(binding, Some(oldToken), activate = true)))
           val predecessor = accepted(
             await(
               provider.claim(oldIdentity, anonymous.qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true)
@@ -207,15 +210,15 @@ class MemoryAccountsSpec extends AnyFlatSpec with Matchers {
               case other                               => fail(s"$operation did not complete: $other")
             }
           val token  = await(cookie(accounts, handoff.completionId))
-          val active = accepted(await(provider.capture("b" * 43, Some(token), activate = true)))
+          val active = accepted(await(provider.capture(binding, Some(token), activate = true)))
           val successor = accepted(
             await(provider.claim(active, anonymous.qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true))
           )
           accepted(
             await(accounts.consumeRecovery(successor, MemoryReplacementTestAccess.invocation(successor)))
           ).nonEmpty shouldBe (operation != SecurityChange.DisableFactor)
-          accepted(await(provider.logout("b" * 43, Some(token))))
-          val freshIdentity = accepted(await(provider.capture("b" * 43, None, activate = false)))
+          accepted(await(provider.logout(binding, Some(token))))
+          val freshIdentity = accepted(await(provider.capture(binding, None, activate = false)))
           val freshView = accepted(
             await(
               provider.claim(

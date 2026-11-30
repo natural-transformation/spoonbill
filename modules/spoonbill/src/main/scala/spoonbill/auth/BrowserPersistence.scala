@@ -18,7 +18,7 @@ import spoonbill.core.security.Identifiers.{ConnectionId, ViewOwnerId}
 import spoonbill.core.security.Versions.ViewOwnershipEpoch
 import spoonbill.core.security.{Sha256Digest, ViewFence}
 import spoonbill.security.transaction.TransactionFailure
-import spoonbill.server.BrowserSessionToken
+import spoonbill.server.{BrowserBindingSecret, BrowserSecrets, BrowserSessionToken}
 
 enum BrowserFailure {
   case Denied, Missing, Expired, Used, Capacity, Closed, StorageFailure
@@ -30,19 +30,24 @@ enum BrowserFailure {
  */
 final class BrowserIdentity[P] private[auth] (
   private[spoonbill] val issuer: AnyRef,
-  private[spoonbill] val binding: String,
-  private[spoonbill] val token: Option[String],
+  private[spoonbill] val binding: BrowserBindingSecret,
+  private[spoonbill] val token: Option[BrowserSessionToken],
   val generation: Long,
   val host: Option[HostPrincipal[P]],
   val sessionId: Option[UUID]
 ) {
+  // Checked here too: the JVM can call this constructor, and the capability
+  // scope's public factory passes its arguments on.
+  require(BrowserSecrets.present(binding, token), "Missing browser secret")
   def principal: Option[HostPrincipal[P]] = host
   lazy val authorityStamp: BrowserAuthorityStamp = BrowserAuthorityStamp(
-    Sha256Digest.ofUtf8(binding),
+    binding.digest,
     generation,
     sessionId,
     host.map(_.stamp)
   )
+  // The secrets compare by value in constant time, so separate parses of the
+  // same cookies have the same authority.
   def sameAuthority(other: BrowserIdentity[?]): Boolean =
     (issuer eq other.issuer) && binding == other.binding && token == other.token &&
       generation == other.generation && sessionId == other.sessionId && host.map(_.stamp) == other.host.map(_.stamp)
@@ -151,7 +156,11 @@ trait BrowserPersistence[F[_], P] {
    */
   def checkConcurrency: Option[BrowserCheckConcurrency] = None
   def accepts(receipt: CommittedAuthentication): Boolean
-  def capture(binding: String, token: Option[String], activate: Boolean): F[Either[BrowserFailure, BrowserIdentity[P]]]
+  def capture(
+    binding: BrowserBindingSecret,
+    token: Option[BrowserSessionToken],
+    activate: Boolean
+  ): F[Either[BrowserFailure, BrowserIdentity[P]]]
   /**
    * Aggregate monitoring only. None means no new sample (unsupported or
    * deliberately throttled); consumers preserve their previous warning state.
@@ -166,7 +175,7 @@ trait BrowserPersistence[F[_], P] {
    * retaining history for ordinary public/denied HTTP requests. The fallback
    * preserves the contract of existing third-party providers.
    */
-  def inspectPrincipal(binding: String, token: Option[String])(using
+  def inspectPrincipal(binding: BrowserBindingSecret, token: Option[BrowserSessionToken])(using
     F: spoonbill.effect.Effect[F]
   ): F[Either[BrowserFailure, Option[P]]] =
     F.map(capture(binding, token, activate = false))(_.map(_.principal.map(_.value)))
@@ -228,8 +237,8 @@ trait BrowserPersistence[F[_], P] {
   def resume(view: BrowserView[P], id: CeremonyId, purpose: String): F[Either[BrowserFailure, BrowserCeremony]]
   def pending(view: BrowserView[P]): F[Either[BrowserFailure, Option[BrowserContinuation]]]
   def recover(view: BrowserView[P], id: CeremonyId): F[Either[BrowserFailure, BrowserRecovery]]
-  def deliver(completionId: UUID, binding: String): F[Option[BrowserSessionToken]]
-  def logout(binding: String, token: Option[String]): F[Either[BrowserFailure, Unit]]
+  def deliver(completionId: UUID, binding: BrowserBindingSecret): F[Option[BrowserSessionToken]]
+  def logout(binding: BrowserBindingSecret, token: Option[BrowserSessionToken]): F[Either[BrowserFailure, Unit]]
   def maintenance(): F[Unit]
   def close(): F[Unit]
 }
@@ -267,8 +276,8 @@ final class BrowserCapabilityScope[P] {
   def owns(value: BrowserCeremony): Boolean         = !isClosed && (value.issuer eq owner)
   def owns(value: CommittedAuthentication): Boolean = !isClosed && (value.issuer eq owner)
   def identity(
-    binding: String,
-    token: Option[String],
+    binding: BrowserBindingSecret,
+    token: Option[BrowserSessionToken],
     generation: Long,
     host: Option[HostPrincipal[P]],
     sessionId: Option[UUID] = None

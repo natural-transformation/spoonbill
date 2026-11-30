@@ -23,7 +23,7 @@ import spoonbill.auth.*
 import spoonbill.effect.Effect
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.security.transaction.*
-import spoonbill.server.BrowserSessionToken
+import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
 
 /**
  * A small native transaction adapter fixture: outer Future, inner ZIO Task. It
@@ -36,7 +36,7 @@ object BrowserPreparationSpec extends ZIOSpecDefault {
   private given Effect[Future]   = Effect.futureEffect
   private given ExecutionContext = ExecutionContext.parasitic
   private val time               = Instant.parse("2026-10-11T00:00:00Z")
-  private val binding            = "b" * 43
+  private val binding            = BrowserBindingSecret.fromString("b" * 43).toOption.get
   private val credential         = BrowserSessionToken.fromString("t" * 43).toOption.get
   private def accepted[E, A](value: Either[E, A]): A =
     value.fold(error => throw new IllegalStateException(error.toString), identity)
@@ -152,13 +152,13 @@ object BrowserPreparationSpec extends ZIOSpecDefault {
         Zio2TransactionProgram.flatMap(host(transaction))(prepared => ZIO.attempt(transaction.browser(prepared)))
       }
     def capture(
-      secret: String,
-      token: Option[String],
+      secret: BrowserBindingSecret,
+      token: Option[BrowserSessionToken],
       activate: Boolean
     ): Future[Either[BrowserFailure, BrowserIdentity[String]]] = outer {
       if (secret != binding || issuer.isClosed) reject()
       val current = durable.get()
-      token.foreach(value => if (!current.prepared.exists(_.credential.value == value)) reject())
+      token.foreach(value => if (!current.prepared.exists(_.credential == value)) reject())
       if (activate && token.nonEmpty && !current.activated)
         durable.set(current.copy(generation = current.generation + 1, activated = true))
       val next = durable.get()
@@ -245,7 +245,7 @@ object BrowserPreparationSpec extends ZIOSpecDefault {
         BrowserRecovery.Committed(issuer.committed(record.completionId))
       else { durable.set(durable.get().copy(record = Some(record.reconciled))); BrowserRecovery.NotCommitted }
     }
-    def deliver(id: UUID, secret: String): Future[Option[BrowserSessionToken]] = Future.successful {
+    def deliver(id: UUID, secret: BrowserBindingSecret): Future[Option[BrowserSessionToken]] = Future.successful {
       synchronized {
         val current = durable.get()
         if (
@@ -256,7 +256,10 @@ object BrowserPreparationSpec extends ZIOSpecDefault {
         else None
       }
     }
-    def logout(secret: String, token: Option[String]): Future[Either[BrowserFailure, Unit]] = outer {
+    def logout(
+      secret: BrowserBindingSecret,
+      token: Option[BrowserSessionToken]
+    ): Future[Either[BrowserFailure, Unit]] = outer {
       if (secret != binding) reject()
       durable.set(durable.get().copy(generation = durable.get().generation + 1, activated = false, prepared = None)); ()
     }

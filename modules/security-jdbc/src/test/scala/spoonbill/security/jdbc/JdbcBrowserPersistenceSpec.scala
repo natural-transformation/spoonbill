@@ -44,6 +44,7 @@ import spoonbill.snapshot.{ObservedSnapshotWrites, SchemaId, SchemaVersion, Snap
 import spoonbill.state.BoundedPresentationStore
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.{PathAndQuery, Request}
+import BrowserTestSecrets.{bindingSecret, sessionToken}
 
 class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
   private given Effect[Future]              = Effect.futureEffect
@@ -257,6 +258,9 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     new SecureRandom().nextBytes(key)
     val failNextSeal       = new AtomicBoolean()
     val openFailures       = new ConcurrentLinkedQueue[(Vector[Byte], Throwable)]()
+    // When set, the vault opens every envelope to this text, as a vault that
+    // ignored its associated data could answer with another credential.
+    val openOverride       = new AtomicReference(Option.empty[String])
     private val encryption = JdbcCredentialVault.aesGcm(key)
     private val vault = new JdbcCredentialVault {
       def seal(plaintext: Array[Byte], associatedData: Array[Byte]): Array[Byte] = {
@@ -265,7 +269,10 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         encryption.seal(plaintext, associatedData)
       }
       def open(ciphertext: Array[Byte], associatedData: Array[Byte]): Array[Byte] =
-        try encryption.open(ciphertext, associatedData)
+        try
+          openOverride.get().fold(encryption.open(ciphertext, associatedData))(
+            _.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+          )
         catch {
           case error: Throwable =>
             openFailures.add(associatedData.toVector -> error)
@@ -734,14 +741,15 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     retention = BrowserRetentionPolicy(idleBindingSeconds = 5, idleViewSeconds = 5, historySeconds = 2, maxSessionSeconds = 1000)
   )
 
-  private def retentionLogin(db: Fixture, provider: JdbcBrowserPersistence[Future, String], rawBinding: String,
+  private def retentionLogin(db: Fixture, provider: JdbcBrowserPersistence[Future, String],
+    rawBinding: BrowserBindingSecret,
     id: Qsid, seconds: Long, credential: Option[String] = None): (BrowserView[String], BrowserSessionToken, CommittedAuthentication) = {
     val anonymous = withClue("anonymous capture: ")(accepted(await(provider.capture(rawBinding, None, activate = false))))
     val initial = withClue("initial claim: ")(accepted(await(provider.claim(anonymous, id, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = false))))
     val ceremony = withClue("begin login: ")(accepted(await(provider.begin(initial, "login"))))
     val receipt = withClue("prepare login: ")(accepted(await(db.prepareWith(provider, ceremony, sessionSeconds = seconds, rawCredential = credential))))
     val token = await(provider.deliver(receipt.completionId, rawBinding)).get
-    val identity = withClue("activation: ")(accepted(await(provider.capture(rawBinding, Some(token.value), activate = true))))
+    val identity = withClue("activation: ")(accepted(await(provider.capture(rawBinding, Some(token), activate = true))))
     val view = withClue("authenticated claim: ")(accepted(await(provider.claim(identity, id, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true))))
     (view, token, receipt)
   }
@@ -772,11 +780,11 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
   "JDBC retention" should "sustain more login cycles than every tiny capacity while preserving an active keeper" in Using.resource(new Fixture(exclusive = false)) { db =>
     val provider = db.withLimits(tinyRetention)
     try {
-      val (keeper, _, _) = retentionLogin(db, provider, "k" * 43, Qsid.of("keeper", "view"), 600)
+      val (keeper, _, _) = retentionLogin(db, provider, bindingSecret("k" * 43), Qsid.of("keeper", "view"), 600)
       for (index <- 0 until 8) {
-        val rawBinding = (('a' + index).toChar.toString * 43)
+        val rawBinding = bindingSecret(('a' + index).toChar.toString * 43)
         val (view, token, _) = retentionLogin(db, provider, rawBinding, Qsid.of("cycling", s"view-$index"), 1)
-        accepted(await(provider.logout(rawBinding, Some(token.value))))
+        accepted(await(provider.logout(rawBinding, Some(token))))
         await(provider.release(view))
         for (_ <- 0 until 2) {
           db.clock.set(db.clock.get().plusSeconds(3))
@@ -803,8 +811,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       val login = accepted(await(provider.begin(oldView, "login")))
       val receipt = accepted(await(db.prepareWith(provider, login, sessionSeconds = 1)))
       val oldToken = await(provider.deliver(receipt.completionId, binding)).get
-      accepted(await(provider.capture(binding, Some(oldToken.value), activate = true)))
-      accepted(await(provider.logout(binding, Some(oldToken.value))))
+      accepted(await(provider.capture(binding, Some(oldToken), activate = true)))
+      accepted(await(provider.logout(binding, Some(oldToken))))
       await(provider.release(oldView))
       db.clock.set(db.clock.get().plusSeconds(8))
       await(provider.maintenance())
@@ -820,7 +828,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       await(provider.prepare(oldCeremony) { _ => callbacks.incrementAndGet(); throw new AssertionError("Stale proof ran") }).isLeft shouldBe true
       callbacks.get() shouldBe 0
       await(provider.deliver(receipt.completionId, binding)) shouldBe None
-      await(provider.capture(binding, Some(oldToken.value), activate = true)).isLeft shouldBe true
+      await(provider.capture(binding, Some(oldToken), activate = true)).isLeft shouldBe true
     } finally await(provider.close())
   }
 
@@ -832,7 +840,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     val originalIds = retainedCeremonyIds(db)
     originalIds.size shouldBe 2
     val before = retentionCounters(db)
-    accepted(await(first.logout(binding, Some(token.value))))
+    accepted(await(first.logout(binding, Some(token))))
     await(first.release(view))
     db.clock.set(initialTime.plusSeconds(8))
     await(first.maintenance())
@@ -853,9 +861,9 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       fresh.epoch should be >= reclaimed._4
       freshReceipt.completionId should not be receipt.completionId
       retainedCeremonyIds(db).intersect(originalIds) shouldBe empty
-      freshToken.value should not be token.value
-      freshToken.value should not be ("r" * 43)
-      await(second.capture(binding, Some(token.value), activate = true)).isLeft shouldBe true
+      freshToken should not be token
+      freshToken should not be sessionToken("r" * 43)
+      await(second.capture(binding, Some(token), activate = true)).isLeft shouldBe true
       await(second.deliver(receipt.completionId, binding)) shouldBe None
     } finally await(second.close())
   }
@@ -865,10 +873,10 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     try {
       val identity = accepted(await(provider.capture(binding, None, false)))
       val old = accepted(await(provider.claim(identity, qsid, ConnectionId.fromUuid(UUID.randomUUID()), false)))
-      await(provider.capture("z" * 43, None, false)) shouldBe Left(BrowserFailure.Capacity)
+      await(provider.capture(bindingSecret("z" * 43), None, false)) shouldBe Left(BrowserFailure.Capacity)
       db.clock.set(db.clock.get().plusSeconds(6))
       await(provider.maintenance())
-      val next = accepted(await(provider.capture("z" * 43, None, false)))
+      val next = accepted(await(provider.capture(bindingSecret("z" * 43), None, false)))
       val view = accepted(await(provider.claim(next, qsid, ConnectionId.fromUuid(UUID.randomUUID()), false)))
       await(provider.authorize(old)).isLeft shouldBe true
       await(provider.release(old))
@@ -933,7 +941,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       await(maintenance)
       callbacks.get() shouldBe 1
       db.retained("spoonbill_auth_ceremony") shouldBe 0
-      await(other.capture("z" * 43, None, false)).isRight shouldBe true
+      await(other.capture(bindingSecret("z" * 43), None, false)).isRight shouldBe true
     } finally { release.countDown(); await(provider.close()); await(other.close()) }
   }
 
@@ -941,13 +949,13 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     val first = db.withLimits(tinyRetention)
     val second = db.withLimits(tinyRetention)
     try {
-      val attempts = await(Future.sequence(Vector(first.capture(binding, None, false), second.capture("z" * 43, None, false))))
+      val attempts = await(Future.sequence(Vector(first.capture(binding, None, false), second.capture(bindingSecret("z" * 43), None, false))))
       attempts.count(_.isRight) shouldBe 1
       attempts.count(_ == Left(BrowserFailure.Capacity)) shouldBe 1
       accepted(await(first.usage())).anonymousBindings shouldBe 1L
       db.clock.set(db.clock.get().plusSeconds(6))
       await(second.maintenance())
-      await(first.capture("y" * 43, None, false)).isRight shouldBe true
+      await(first.capture(bindingSecret("y" * 43), None, false)).isRight shouldBe true
       accepted(await(second.usage())).anonymousBindings shouldBe 1L
     } finally { await(first.close()); await(second.close()) }
   }
@@ -963,26 +971,26 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           val ceremony = accepted(await(provider.beginReplacement(view, "replace")))
           accepted(await(db.replaceWith(provider, ceremony, replacementInvocation(view), view.identity.sessionId.get,
             sessionSeconds = successorSeconds)))
-          val request = new BrowserReplacementRequest(binding, Some(oldToken.value), Some(ceremony.id))
+          val request = new BrowserReplacementRequest(binding, Some(oldToken), Some(ceremony.id))
           val delivery = accepted(await(provider.recoverReplacement(request))) match {
             case BrowserReplacementRecovery.Deliver(value) => value
             case result => fail(s"Expected replacement delivery: $result")
           }
           val successor = accepted(await(provider.deliverReplacement(request, delivery)))
-          if (successorLivesLonger) accepted(await(provider.capture(binding, Some(successor.value), true)))
+          if (successorLivesLonger) accepted(await(provider.capture(binding, Some(successor), true)))
           db.clock.set(db.clock.get().plusSeconds(8))
           await(provider.maintenance())
           db.retained("spoonbill_browser_replacement") shouldBe 1
-          await(provider.capture(binding, Some(oldToken.value), true)).isLeft shouldBe true
+          await(provider.capture(binding, Some(oldToken), true)).isLeft shouldBe true
           if (successorLivesLonger) {
-            accepted(await(provider.capture(binding, Some(successor.value), true))).principal.map(_.subject) shouldBe Some("subject")
-          } else await(provider.capture(binding, Some(successor.value), true)).isLeft shouldBe true
+            accepted(await(provider.capture(binding, Some(successor), true))).principal.map(_.subject) shouldBe Some("subject")
+          } else await(provider.capture(binding, Some(successor), true)).isLeft shouldBe true
           db.clock.set(db.clock.get().plusSeconds(100))
           await(provider.maintenance())
           db.retained("spoonbill_browser_replacement") shouldBe 0
           db.retained("spoonbill_auth_ceremony") shouldBe 0
-          await(provider.capture(binding, Some(oldToken.value), true)).isLeft shouldBe true
-          await(provider.capture(binding, Some(successor.value), true)).isLeft shouldBe true
+          await(provider.capture(binding, Some(oldToken), true)).isLeft shouldBe true
+          await(provider.capture(binding, Some(successor), true)).isLeft shouldBe true
           await(provider.capture(binding, None, false)).isRight shouldBe true
         } finally await(provider.close())
       }
@@ -1022,12 +1030,12 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       release.countDown()
       await(enrollment).isRight shouldBe true
       await(lowWrite) shouldBe Left(JdbcAuthError.HostDenied)
-      lower.claimView("external-view", digest(binding), UUID.randomUUID()) shouldBe Left(JdbcAuthError.HostDenied)
+      lower.claimView("external-view", binding.digest, UUID.randomUUID()) shouldBe Left(JdbcAuthError.HostDenied)
       Using.resource(db.source.getConnection) { connection =>
         connection.setAutoCommit(false)
         try {
           val prepared = PreparedBrowserSession(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
-            digest(binding), digest("q" * 43), 0L, db.clock.get().plusSeconds(100), db.clock.get().plusSeconds(10))
+            binding.digest, digest("q" * 43), 0L, db.clock.get().plusSeconds(100), db.clock.get().plusSeconds(10))
           intercept[JdbcAuthException](lower.prepareNew(connection, prepared)).error shouldBe JdbcAuthError.HostDenied
         } finally connection.rollback()
       }
@@ -1144,7 +1152,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     }
     val lower = new JdbcBrowserSessions(db.source, db.realm, "session", () => db.clock.get(), hooks)
     val tokenHash = digest("r" * 43)
-    val bindingHash = digest(binding)
+    val bindingHash = binding.digest
     val session = UUID.randomUUID()
     val completion = UUID.randomUUID()
     val hostCompletion = UUID.randomUUID()
@@ -1203,9 +1211,9 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       }
       lower.authorize(bindingHash, Some(tokenHash), authority) shouldBe Left(JdbcAuthError.HostDenied)
       snapshot().isLeft shouldBe true
-      accepted(await(provider.capture(binding, Some("r" * 43), true))).principal.map(_.expiresAt) shouldBe Some(legacyExpiry)
+      accepted(await(provider.capture(binding, Some(sessionToken("r" * 43)), true))).principal.map(_.expiresAt) shouldBe Some(legacyExpiry)
       db.clock.set(started.plusSeconds(1001))
-      await(provider.capture(binding, Some("r" * 43), true)).isLeft shouldBe true
+      await(provider.capture(binding, Some(sessionToken("r" * 43)), true)).isLeft shouldBe true
     } finally await(provider.close())
   }
 
@@ -1248,8 +1256,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     val peer   = db.withLimits(limits)
     try {
       val attempts = Vector(
-        first.capture("a" * 43, None, activate = true),
-        peer.capture("b" * 43, None, activate = true)
+        first.capture(bindingSecret("a" * 43), None, activate = true),
+        peer.capture(bindingSecret("b" * 43), None, activate = true)
       )
       val outcomes = await(Future.sequence(attempts))
       outcomes.count(_.isRight) shouldBe 1
@@ -1266,23 +1274,26 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         val provider = db.withLimits(limits)
         try {
           (1 to 100).foreach { index =>
-            accepted(await(provider.inspectPrincipal(f"$index%043d", None))) shouldBe None
+            accepted(await(provider.inspectPrincipal(bindingSecret(f"$index%043d"), None))) shouldBe None
           }
           accepted(await(provider.usage())).retainedBindings shouldBe 0
           val (view, token) = signedIn(db, provider)
-          accepted(await(provider.inspectPrincipal(binding, Some(token.value)))).isDefined shouldBe true
+          accepted(await(provider.inspectPrincipal(binding, Some(token)))).isDefined shouldBe true
           await(provider.inspectPrincipal(binding, None)).isLeft shouldBe true
-          await(provider.inspectPrincipal("bad", None)).isLeft shouldBe true
-          await(provider.inspectPrincipal("x" * 43, Some("t" * 43))).isLeft shouldBe true
-          accepted(await(provider.inspectPrincipal("x" * 43, None))) shouldBe None
-          await(provider.capture("x" * 43, None, activate = false)) shouldBe Left(BrowserFailure.Capacity)
+          // A text that is no token never reaches the provider: the type refuses it.
+          BrowserBindingSecret.fromString("bad").isLeft shouldBe true
+          await(provider.inspectPrincipal(bindingSecret("x" * 43), Some(sessionToken("t" * 43)))).isLeft shouldBe true
+          accepted(await(provider.inspectPrincipal(bindingSecret("x" * 43), None))) shouldBe None
+          await(provider.capture(bindingSecret("x" * 43), None, activate = false)) shouldBe
+            Left(BrowserFailure.Capacity)
           accepted(await(provider.authorize(view))).principal.isDefined shouldBe true
           accepted(await(provider.usage())).retainedBindings shouldBe 1
         } finally await(provider.close())
         val restarted = db.withLimits(limits)
         try {
-          accepted(await(restarted.inspectPrincipal("y" * 43, None))) shouldBe None
-          await(restarted.capture("y" * 43, None, activate = false)) shouldBe Left(BrowserFailure.Capacity)
+          accepted(await(restarted.inspectPrincipal(bindingSecret("y" * 43), None))) shouldBe None
+          await(restarted.capture(bindingSecret("y" * 43), None, activate = false)) shouldBe
+            Left(BrowserFailure.Capacity)
           val usage = accepted(await(restarted.usage()))
           usage.retainedBindings shouldBe 1
           usage.retainedCeremonies shouldBe 1
@@ -1302,7 +1313,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     val anonymous = open(provider)
     val login     = accepted(await(db.prepareWith(provider, accepted(await(provider.begin(anonymous, "login"))))))
     val token     = await(provider.deliver(login.completionId, binding)).get
-    val identity  = accepted(await(provider.capture(binding, Some(token.value), activate = true)))
+    val identity  = accepted(await(provider.capture(binding, Some(token), activate = true)))
     val view = accepted(
       await(provider.claim(identity, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true))
     )
@@ -1339,7 +1350,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       val access                = configured.sessionAccessControl.get
       def owner(): ConnectionId = ConnectionId.fromUuid(UUID.randomUUID())
       def request(token: Option[String] = None): HttpRequest[Future] = {
-        val cookies = Seq(browser.configuration.bindingCookieName + "=" + binding) ++
+        val cookies = Seq(browser.configuration.bindingCookieName + "=" + binding.reveal) ++
           token.toSeq.map(browser.configuration.sessionCookieName + "=" + _)
         Request(
           Request.Method.Get,
@@ -1398,7 +1409,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         val staleManager = manager
         await(sameAnonymous.close())
         val authenticatedOwner = owner()
-        val authenticated      = await(access.resume(qsid, request(Some(credential.value)), authenticatedOwner).get)
+        val authenticated      = await(access.resume(qsid, request(Some(credential.reveal)), authenticatedOwner).get)
         val activeView         = accepted(await(browser.currentView(context(authenticatedOwner))))
         authenticated.ownershipEpoch shouldBe Some(activeView.fence.epoch)
         authenticated.viewSnapshots shouldBe None
@@ -1419,7 +1430,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           case ApplicationStateInitialization.Retained()                 => fail("Credential delivery must reconstruct presentation")
         }
         await(authenticated.close())
-        val resumed = await(access.resume(qsid, request(Some(credential.value)), owner()).get)
+        val resumed = await(access.resume(qsid, request(Some(credential.reveal)), owner()).get)
         resumed.ownershipEpoch should not be empty
         resumed.ownershipEpoch.get.toLong should be > authenticated.ownershipEpoch.get.toLong
         await(manager.read[String](Id.TopLevel)) shouldBe Some("recovery codes")
@@ -1433,7 +1444,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         try {
           val nextConfig = restarted.configure(base)
           val nextAccess = nextConfig.sessionAccessControl.get
-          val next       = await(nextAccess.resume(qsid, request(Some(credential.value)), owner()).get)
+          val next       = await(nextAccess.resume(qsid, request(Some(credential.reveal)), owner()).get)
           next.ownershipEpoch should not be empty
           next.ownershipEpoch.get.toLong should be > resumed.ownershipEpoch.get.toLong
           val nextManager = await(nextConfig.stateStorage.get(qsid.deviceId, qsid.sessionId))
@@ -1467,7 +1478,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         recovered.completionId shouldBe receipt.completionId
         restarted.accepts(recovered) shouldBe true
         val credential = await(restarted.deliver(recovered.completionId, binding)).get
-        accepted(await(restarted.capture(binding, Some(credential.value), activate = true))).principal
+        accepted(await(restarted.capture(binding, Some(credential), activate = true))).principal
           .map(_.subject) shouldBe Some("subject")
         db.committedSessions shouldBe 1
       } finally await(restarted.close())
@@ -1519,6 +1530,19 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     )
   }
 
+  it should "refuse a delivered credential whose text does not match its stored hash" in Using.resource(new Fixture) {
+    db =>
+      val view    = open(db.persistence)
+      val receipt = accepted(await(db.prepare(accepted(await(db.persistence.begin(view, "login"))))))
+      db.openOverride.set(Some("x" * 43))
+      await(db.persistence.deliver(receipt.completionId, binding)) shouldBe None
+      db.openOverride.set(None)
+      // The refusal used no delivery: every allowed delivery is still left.
+      val delivered =
+        Iterator.continually(await(db.persistence.deliver(receipt.completionId, binding))).takeWhile(_.isDefined).size
+      delivered shouldBe BrowserPersistenceLimits().maxDeliveries
+  }
+
   it should "reject encrypted delivery ciphertext transplanted between completion rows" in Using.resource(new Fixture) {
     db =>
       val view   = open(db.persistence)
@@ -1554,13 +1578,13 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     val view       = open(db.persistence)
     val receipt    = accepted(await(db.prepare(accepted(await(db.persistence.begin(view, "login"))))))
     val credential = await(db.persistence.deliver(receipt.completionId, binding)).get
-    val active     = accepted(await(db.persistence.capture(binding, Some(credential.value), activate = true)))
+    val active     = accepted(await(db.persistence.capture(binding, Some(credential), activate = true)))
     db.clock.set(active.principal.get.expiresAt)
-    await(db.persistence.capture(binding, Some(credential.value), activate = false)).isLeft shouldBe true
+    await(db.persistence.capture(binding, Some(credential), activate = false)).isLeft shouldBe true
     await(db.persistence.close())
     db.clock.set(BrowserPersistenceConformance.start)
     val restarted = db.fresh()
-    try await(restarted.capture(binding, Some(credential.value), activate = true)).isLeft shouldBe true
+    try await(restarted.capture(binding, Some(credential), activate = true)).isLeft shouldBe true
     finally await(restarted.close())
   }
 
@@ -1791,7 +1815,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         case _                                => fail("Expected committed recovery on the replacement node")
       }
       val credential = await(second.deliver(receipt.completionId, binding)).get
-      accepted(await(second.capture(binding, Some(credential.value), activate = true))).principal
+      accepted(await(second.capture(binding, Some(credential), activate = true))).principal
         .map(_.subject) shouldBe
         Some("subject")
       await(db.prepare(ceremony)).isLeft shouldBe true
@@ -1805,13 +1829,13 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     val first      = open(db.persistence)
     val receipt    = accepted(await(db.prepare(accepted(await(db.persistence.begin(first, "login"))))))
     val credential = await(db.persistence.deliver(receipt.completionId, binding)).get
-    val active     = accepted(await(db.persistence.capture(binding, Some(credential.value), activate = true)))
+    val active     = accepted(await(db.persistence.capture(binding, Some(credential), activate = true)))
     val second     = db.fresh()
     try {
       db.clock.set(active.principal.get.expiresAt)
-      await(second.capture(binding, Some(credential.value), activate = false)).isLeft shouldBe true
+      await(second.capture(binding, Some(credential), activate = false)).isLeft shouldBe true
       db.clock.set(BrowserPersistenceConformance.start)
-      await(db.persistence.capture(binding, Some(credential.value), activate = false)).isLeft shouldBe true
+      await(db.persistence.capture(binding, Some(credential), activate = false)).isLeft shouldBe true
     } finally await(second.close())
   }
 
@@ -1827,7 +1851,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       val anonymous  = open(db.persistence)
       val receipt    = accepted(await(db.prepare(accepted(await(db.persistence.begin(anonymous, "login"))))))
       val credential = await(db.persistence.deliver(receipt.completionId, binding)).get
-      val identity   = accepted(await(db.persistence.capture(binding, Some(credential.value), activate = true)))
+      val identity   = accepted(await(db.persistence.capture(binding, Some(credential), activate = true)))
       val first      = accepted(await(db.persistence.claim(identity, qsid, ConnectionId.fromUuid(UUID.randomUUID()), true)))
       val oldSnapshot = db.persistence
         .projectedSnapshots[Screen, String](
@@ -1840,7 +1864,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       await(oldSnapshot.commit(Screen("acknowledged draft", "node A")))
       val second = db.fresh()
       try {
-        val captured = accepted(await(second.capture(binding, Some(credential.value), activate = true)))
+        val captured = accepted(await(second.capture(binding, Some(credential), activate = true)))
         val next     = accepted(await(second.claim(captured, qsid, ConnectionId.fromUuid(UUID.randomUUID()), true)))
         val restored = second
           .projectedSnapshots[Screen, String](
@@ -1882,7 +1906,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     val anonymous   = open(db.persistence)
     val receipt     = accepted(await(db.prepare(accepted(await(db.persistence.begin(anonymous, "login"))))))
     val token       = await(db.persistence.deliver(receipt.completionId, binding)).get
-    val identity    = accepted(await(db.persistence.capture(binding, Some(token.value), activate = true)))
+    val identity    = accepted(await(db.persistence.capture(binding, Some(token), activate = true)))
     val view        = accepted(await(db.persistence.claim(identity, qsid, ConnectionId.fromUuid(UUID.randomUUID()), true)))
     val output      = "immutable protected frame"
     val policyCalls = new AtomicInteger()
@@ -1957,7 +1981,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
 
     val successor = db.fresh()
     try {
-      val captured = accepted(await(successor.capture(binding, Some(token.value), activate = true)))
+      val captured = accepted(await(successor.capture(binding, Some(token), activate = true)))
       val next     = accepted(await(successor.claim(captured, qsid, ConnectionId.fromUuid(UUID.randomUUID()), true)))
       val before   = policyCalls.get()
       await(earlier()).isLeft shouldBe true
@@ -2006,7 +2030,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     val anonymous = open(db.persistence)
     val receipt   = accepted(await(db.prepare(accepted(await(db.persistence.begin(anonymous, "login"))))))
     val token     = await(db.persistence.deliver(receipt.completionId, binding)).get
-    val identity  = accepted(await(db.persistence.capture(binding, Some(token.value), activate = true)))
+    val identity  = accepted(await(db.persistence.capture(binding, Some(token), activate = true)))
     val first     = accepted(await(db.persistence.claim(identity, qsid, ConnectionId.fromUuid(UUID.randomUUID()), true)))
     val format =
       new SnapshotFormat[String](accepted(SchemaId.parse("retired-draft")), accepted(SchemaVersion.fromInt(1)))
@@ -2086,7 +2110,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       val anonymous  = open(db.persistence)
       val login      = accepted(await(db.prepare(accepted(await(db.persistence.begin(anonymous, "login"))))))
       val credential = await(db.persistence.deliver(login.completionId, binding)).get
-      val identity   = accepted(await(db.persistence.capture(binding, Some(credential.value), activate = true)))
+      val identity   = accepted(await(db.persistence.capture(binding, Some(credential), activate = true)))
       val authenticated = accepted(
         await(db.persistence.claim(identity, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true))
       )
@@ -2147,7 +2171,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       val (view, token) = signedIn(db, provider)
       val ceremony      = accepted(await(provider.beginReplacement(view, "replace-factor")))
       oldViewForm(db, ceremony.id)
-      val request = new BrowserReplacementRequest(binding, Some(token.value), Some(ceremony.id))
+      val request = new BrowserReplacementRequest(binding, Some(token), Some(ceremony.id))
       await(provider.recoverReplacement(request)) shouldBe storageFailure
       ceremonyPhase(db, ceremony.id) shouldBe "Begun"
   }
@@ -2211,7 +2235,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         await(provider.admitReplacementCompletion(handoff, invocation))
       ).completionId shouldBe handoff.completionId
       await(provider.admitReplacementCompletion(handoff, invocation)).isLeft shouldBe true
-      val request = new BrowserReplacementRequest(binding, Some(oldToken.value), Some(ceremony.id))
+      val request = new BrowserReplacementRequest(binding, Some(oldToken), Some(ceremony.id))
       accepted(await(provider.replacementPending(request))) shouldBe true
       val delivery = accepted(await(provider.recoverReplacement(request))) match {
         case BrowserReplacementRecovery.Deliver(value) => value
@@ -2219,8 +2243,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       }
       val successorToken = accepted(await(provider.deliverReplacement(request, delivery)))
       await(provider.deliverReplacement(request, delivery)).isLeft shouldBe true
-      await(provider.capture(binding, Some(successorToken.value), activate = false)).isLeft shouldBe true
-      val successor = accepted(await(provider.capture(binding, Some(successorToken.value), activate = true)))
+      await(provider.capture(binding, Some(successorToken), activate = false)).isLeft shouldBe true
+      val successor = accepted(await(provider.capture(binding, Some(successorToken), activate = true)))
       val successorView =
         accepted(await(provider.claim(successor, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true)))
       val metadata = accepted(await(provider.withSuccessorCompletion(successorView)((_, value) => value)))
@@ -2230,7 +2254,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       accepted(
         await(
           provider.replacementPending(
-            new BrowserReplacementRequest(binding, Some(successorToken.value), Some(ceremony.id))
+            new BrowserReplacementRequest(binding, Some(successorToken), Some(ceremony.id))
           )
         )
       ) shouldBe false
@@ -2275,13 +2299,13 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       val handoff =
         accepted(measure("prepare", 2, 1)(db.replaceWith(provider, bound, invocation, view.identity.sessionId.get)))
       accepted(measure("frame-admission", 1)(provider.admitReplacementCompletion(handoff, invocation)))
-      val request = new BrowserReplacementRequest(binding, Some(oldToken.value), Some(bound.id))
+      val request = new BrowserReplacementRequest(binding, Some(oldToken), Some(bound.id))
       val delivery = accepted(measure("recover", 1)(provider.recoverReplacement(request))) match {
         case BrowserReplacementRecovery.Deliver(value) => value
         case other                                     => fail(s"Expected delivery: $other")
       }
       val token     = accepted(measure("delivery", 1)(provider.deliverReplacement(request, delivery)))
-      val successor = accepted(measure("activation", 1)(provider.capture(binding, Some(token.value), activate = true)))
+      val successor = accepted(measure("activation", 1)(provider.capture(binding, Some(token), activate = true)))
       val successorView = accepted(
         measure("successor-claim", 2)(
           provider.claim(successor, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true)
@@ -2298,7 +2322,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       ).isLeft shouldBe true
       accepted(
         measure("activated-recovery", 1)(
-          provider.recoverReplacement(new BrowserReplacementRequest(binding, Some(token.value), Some(bound.id)))
+          provider.recoverReplacement(new BrowserReplacementRequest(binding, Some(token), Some(bound.id)))
         )
       ) shouldBe BrowserReplacementRecovery.ActivateExistingCookie
       measure("maintenance", 1)(provider.maintenance())
@@ -2318,7 +2342,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       val token    = await(db.persistence.deliver(handoff.completionId, binding)).get
       val provider = db.deferred()
       try {
-        val identity = accepted(await(provider.capture(binding, Some(token.value), activate = true)()))
+        val identity = accepted(await(provider.capture(binding, Some(token), activate = true)()))
         val successor = accepted(
           await(provider.claim(identity, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true)())
         )
@@ -2350,14 +2374,14 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       await(provider.close())
       val next = db.fresh()
       try {
-        val request = new BrowserReplacementRequest(binding, Some(oldToken.value), None)
+        val request = new BrowserReplacementRequest(binding, Some(oldToken), None)
         val delivery = accepted(await(next.recoverReplacement(request))) match {
           case BrowserReplacementRecovery.Deliver(value) => value
           case other                                     => fail(s"Expected recovered delivery, got $other")
         }
         val token = accepted(await(next.deliverReplacement(request, delivery)))
         accepted(
-          await(next.capture(binding, Some(token.value), activate = true))
+          await(next.capture(binding, Some(token), activate = true))
         ).sessionId should not be view.identity.sessionId
         db.committedSessions shouldBe 2
       } finally await(next.close())
@@ -2382,16 +2406,16 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           db.retained("spoonbill_browser_replacement", "successor_session_id IS NOT NULL") shouldBe index
           db.committedSessions shouldBe index + 1
           db.replacementCallbacks.get() shouldBe index
-          val request = new BrowserReplacementRequest(binding, Some(token.value), None)
+          val request = new BrowserReplacementRequest(binding, Some(token), None)
           accepted(await(peer.replacementPending(request))) shouldBe true
           accepted(await(peer.replacementPending(request))) shouldBe true
-          await(peer.capture(binding, Some(token.value), activate = true)).isLeft shouldBe true
+          await(peer.capture(binding, Some(token), activate = true)).isLeft shouldBe true
           await(
-            peer.replacementPending(new BrowserReplacementRequest(binding, Some("z" * 43), None))
+            peer.replacementPending(new BrowserReplacementRequest(binding, Some(sessionToken("z" * 43)), None))
           ).isLeft shouldBe true
           previousToken.foreach { stale =>
             await(
-              peer.recoverReplacement(new BrowserReplacementRequest(binding, Some(stale.value), None))
+              peer.recoverReplacement(new BrowserReplacementRequest(binding, Some(stale), None))
             ).isLeft shouldBe true
           }
           val delivery = accepted(await(peer.recoverReplacement(request))) match {
@@ -2403,12 +2427,12 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           token = accepted(await(peer.deliverReplacement(request, delivery)))
           await(original.deliver(handoff.completionId, binding)) shouldBe None
           accepted(await(peer.recoverReplacement(request))) shouldBe BrowserReplacementRecovery.CommittedUnavailable
-          val held = new BrowserReplacementRequest(binding, Some(token.value), None)
+          val held = new BrowserReplacementRequest(binding, Some(token), None)
           accepted(await(peer.replacementPending(held))) shouldBe true
           accepted(await(peer.recoverReplacement(held))) shouldBe BrowserReplacementRecovery.ActivateExistingCookie
-          val active = accepted(await(peer.capture(binding, Some(token.value), activate = true)))
+          val active = accepted(await(peer.capture(binding, Some(token), activate = true)))
           active.sessionId should not be predecessor.identity.sessionId
-          val local = accepted(await(original.capture(binding, Some(token.value), activate = false)))
+          val local = accepted(await(original.capture(binding, Some(token), activate = false)))
           local.sessionId shouldBe active.sessionId
           view = accepted(
             await(original.claim(local, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true))
@@ -2442,13 +2466,13 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       await(provider.close())
       val restarted = db.fresh()
       try {
-        val request = new BrowserReplacementRequest(binding, Some(oldToken.value), Some(bound.id))
+        val request = new BrowserReplacementRequest(binding, Some(oldToken), Some(bound.id))
         val delivery = accepted(await(restarted.recoverReplacement(request))) match {
           case BrowserReplacementRecovery.Deliver(value) => value
           case other                                     => fail(s"Expected durable delivery: $other")
         }
         val token    = accepted(await(restarted.deliverReplacement(request, delivery)))
-        val identity = accepted(await(restarted.capture(binding, Some(token.value), activate = true)))
+        val identity = accepted(await(restarted.capture(binding, Some(token), activate = true)))
         identity.host.get.expiresAt.getNano shouldBe 123
         val successor = accepted(
           await(restarted.claim(identity, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true))
@@ -2470,13 +2494,13 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           accepted(await(db.replaceWith(provider, ceremony, replacementInvocation(view), view.identity.sessionId.get)))
         val token = await(provider.deliver(handoff.completionId, binding)).get
         await(provider.deliver(handoff.completionId, binding)) shouldBe None
-        val absent = new BrowserReplacementRequest(binding, Some(oldToken.value), Some(ceremony.id))
+        val absent = new BrowserReplacementRequest(binding, Some(oldToken), Some(ceremony.id))
         accepted(await(provider.recoverReplacement(absent))) shouldBe BrowserReplacementRecovery.CommittedUnavailable
         accepted(await(provider.replacementPending(absent))) shouldBe false
-        val held = new BrowserReplacementRequest(binding, Some(token.value), Some(ceremony.id))
+        val held = new BrowserReplacementRequest(binding, Some(token), Some(ceremony.id))
         accepted(await(provider.replacementPending(held))) shouldBe true
         accepted(await(provider.recoverReplacement(held))) shouldBe BrowserReplacementRecovery.ActivateExistingCookie
-        accepted(await(provider.capture(binding, Some(token.value), activate = true))).principal.nonEmpty shouldBe true
+        accepted(await(provider.capture(binding, Some(token), activate = true))).principal.nonEmpty shouldBe true
       } finally await(provider.close())
     }
 
@@ -2493,7 +2517,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         val token = await(original.deliver(handoff.completionId, binding)).get
         db.retained("spoonbill_browser_view", "owner_id IS NOT NULL") shouldBe 1
         // No release/close from the predecessor node: its durable owner remains.
-        val identity = accepted(await(recovered.capture(binding, Some(token.value), activate = true)))
+        val identity = accepted(await(recovered.capture(binding, Some(token), activate = true)))
         db.retained("spoonbill_browser_view", "owner_id IS NOT NULL") shouldBe 0
         val freshPage = Qsid.of(qsid.deviceId.value, "replacement-recovery-fresh-page")
         accepted(await(recovered.registerView(identity, freshPage)))
@@ -2505,13 +2529,13 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         await(original.release(view))
         await(recovered.authorize(successor)).isRight shouldBe true
         // A lost activation response may retry after the new owner has attached.
-        accepted(await(recovered.capture(binding, Some(token.value), activate = true)))
+        accepted(await(recovered.capture(binding, Some(token), activate = true)))
           .sameAuthority(identity) shouldBe true
         await(recovered.authorize(successor)).isRight shouldBe true
         db.retained("spoonbill_browser_view", "owner_id IS NOT NULL") shouldBe 1
         // Activation can win before another node's logout. That successor owner
         // is obsolete too once the authoritative slot is reset.
-        accepted(await(original.logout(binding, Some(token.value))))
+        accepted(await(original.logout(binding, Some(token))))
         db.retained("spoonbill_browser_view", "owner_id IS NOT NULL") shouldBe 0
         val anonymous = accepted(await(original.capture(binding, None, activate = false)))
         val resetPage = Qsid.of(qsid.deviceId.value, "replacement-active-reset-page")
@@ -2536,10 +2560,10 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         accepted(await(db.replaceWith(original, ceremony, replacementInvocation(view), view.identity.sessionId.get)))
         db.clock.set(db.clock.get().plusSeconds(limits.deliverySeconds))
         await(recovered.maintenance())
-        val request = new BrowserReplacementRequest(binding, Some(oldToken.value), Some(ceremony.id))
+        val request = new BrowserReplacementRequest(binding, Some(oldToken), Some(ceremony.id))
         accepted(await(recovered.recoverReplacement(request))) shouldBe BrowserReplacementRecovery.CommittedUnavailable
         db.retained("spoonbill_browser_view", "owner_id IS NOT NULL") shouldBe 1
-        accepted(await(recovered.logout(binding, Some(oldToken.value))))
+        accepted(await(recovered.logout(binding, Some(oldToken))))
         db.retained("spoonbill_browser_view", "owner_id IS NOT NULL") shouldBe 0
         val anonymous = accepted(await(recovered.capture(binding, None, activate = false)))
         anonymous.principal shouldBe None
@@ -2568,18 +2592,18 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       accepted(await(db.replaceWith(provider, ceremony, replacementInvocation(view), view.identity.sessionId.get)))
     val token = await(provider.deliver(handoff.completionId, binding)).get
     await(provider.deliver(competing.completionId, binding)) shouldBe None
-    await(provider.capture(binding, Some(competingToken.value), activate = true)).isLeft shouldBe true
+    await(provider.capture(binding, Some(competingToken), activate = true)).isLeft shouldBe true
     db.clock.set(db.clock.get().plusSeconds(60))
     await(provider.maintenance())
-    val request = new BrowserReplacementRequest(binding, Some(token.value), Some(ceremony.id))
+    val request = new BrowserReplacementRequest(binding, Some(token), Some(ceremony.id))
     accepted(await(provider.recoverReplacement(request))) shouldBe BrowserReplacementRecovery.CommittedUnavailable
     accepted(await(provider.replacementPending(request))) shouldBe false
-    await(provider.capture(binding, Some(token.value), activate = true)).isLeft shouldBe true
-    await(provider.capture(binding, Some(competingToken.value), activate = true)).isLeft shouldBe true
-    await(provider.capture(binding, Some(oldToken.value), activate = true)).isLeft shouldBe true
-    accepted(await(provider.logout(binding, Some(oldToken.value))))
+    await(provider.capture(binding, Some(token), activate = true)).isLeft shouldBe true
+    await(provider.capture(binding, Some(competingToken), activate = true)).isLeft shouldBe true
+    await(provider.capture(binding, Some(oldToken), activate = true)).isLeft shouldBe true
+    accepted(await(provider.logout(binding, Some(oldToken))))
     accepted(await(provider.capture(binding, None, activate = false))).principal shouldBe None
-    await(provider.capture(binding, Some(competingToken.value), activate = true)).isLeft shouldBe true
+    await(provider.capture(binding, Some(competingToken), activate = true)).isLeft shouldBe true
   }
 
   it should "roll back a switched subject or a successor whose predecessor remains host-authorized" in {
@@ -2613,8 +2637,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       await(
         db.replaceWith(provider, ceremony, replacementInvocation(view), view.identity.sessionId.get, fail = true)
       ).isLeft shouldBe true
-      accepted(await(provider.logout(binding, Some(oldToken.value))))
-      val request = new BrowserReplacementRequest(binding, Some(oldToken.value), Some(ceremony.id))
+      accepted(await(provider.logout(binding, Some(oldToken))))
+      val request = new BrowserReplacementRequest(binding, Some(oldToken), Some(ceremony.id))
       await(provider.recoverReplacement(request)) shouldBe Left(BrowserFailure.Denied)
       Using.resource(db.source.getConnection) { connection =>
         Using.resource(
@@ -2642,20 +2666,23 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         accepted(await(db.replaceWith(provider, ceremony, replacementInvocation(view), view.identity.sessionId.get)))
       val token = await(provider.deliver(handoff.completionId, binding)).get
       await(
-        provider.recoverReplacement(new BrowserReplacementRequest("z" * 43, Some(oldToken.value), Some(ceremony.id)))
+        provider.recoverReplacement(
+          new BrowserReplacementRequest(bindingSecret("z" * 43), Some(oldToken), Some(ceremony.id))
+        )
       ).isLeft shouldBe true
       await(
-        provider.recoverReplacement(new BrowserReplacementRequest(binding, Some("z" * 43), Some(ceremony.id)))
+        provider.recoverReplacement(
+          new BrowserReplacementRequest(binding, Some(sessionToken("z" * 43)), Some(ceremony.id))
+        )
       ).isLeft shouldBe true
-      await(
-        provider.recoverReplacement(new BrowserReplacementRequest(binding, Some("malformed"), Some(ceremony.id)))
-      ).isLeft shouldBe true
+      // A malformed credential never reaches the provider: the type refuses it.
+      BrowserSessionToken.fromString("malformed").isLeft shouldBe true
       db.disable()
       accepted(
-        await(provider.recoverReplacement(new BrowserReplacementRequest(binding, Some(token.value), Some(ceremony.id))))
+        await(provider.recoverReplacement(new BrowserReplacementRequest(binding, Some(token), Some(ceremony.id))))
       ) shouldBe
         BrowserReplacementRecovery.CommittedUnavailable
-      await(provider.capture(binding, Some(token.value), activate = true)).isLeft shouldBe true
+      await(provider.capture(binding, Some(token), activate = true)).isLeft shouldBe true
     }
 
   it should "reject activation after the pending successor stamp changes and deny Boolean-only adapter bypass" in {
@@ -2691,7 +2718,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
             .toOption
             .get
           // Legacy Boolean hooks cannot authorize a replacement even before a host change.
-          lower.activate(digest(token.value), digest(binding)) shouldBe Left(JdbcAuthError.HostDenied)
+          lower.activate(digest(token.reveal), binding.digest) shouldBe Left(JdbcAuthError.HostDenied)
           Using.resource(db.source.getConnection) { connection =>
             Using.resource(
               connection.prepareStatement(s"UPDATE spoonbill_auth_test_host SET $change WHERE realm=? AND enabled=TRUE")
@@ -2699,10 +2726,10 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
               query.setString(1, db.realm); query.executeUpdate() shouldBe 1
             }
           }
-          val request = new BrowserReplacementRequest(binding, Some(token.value), Some(ceremony.id))
+          val request = new BrowserReplacementRequest(binding, Some(token), Some(ceremony.id))
           accepted(await(provider.recoverReplacement(request))) shouldBe BrowserReplacementRecovery.CommittedUnavailable
-          await(provider.capture(binding, Some(token.value), activate = true)).isLeft shouldBe true
-          lower.activate(digest(token.value), digest(binding)) shouldBe Left(JdbcAuthError.HostDenied)
+          await(provider.capture(binding, Some(token), activate = true)).isLeft shouldBe true
+          lower.activate(digest(token.reveal), binding.digest) shouldBe Left(JdbcAuthError.HostDenied)
           acknowledgements.get() shouldBe 0
           await(provider.capture(binding, None, activate = false)).isLeft shouldBe true
           db.committedSessions shouldBe 2
@@ -2779,7 +2806,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     val other = db.fresh()
     try {
       val recovery =
-        other.recoverReplacement(new BrowserReplacementRequest(binding, Some(oldToken.value), Some(ceremony.id)))
+        other.recoverReplacement(new BrowserReplacementRequest(binding, Some(oldToken), Some(ceremony.id)))
       // The reader cannot finish while the mutation owns the realm/ceremony fence.
       recovery.isCompleted shouldBe false
       release.countDown()
@@ -2810,7 +2837,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     await(provider.authorize(view)).isRight shouldBe true
     accepted(
       await(
-        provider.recoverReplacement(new BrowserReplacementRequest(binding, Some(oldToken.value), Some(ceremony.id)))
+        provider.recoverReplacement(new BrowserReplacementRequest(binding, Some(oldToken), Some(ceremony.id)))
       )
     ) shouldBe BrowserReplacementRecovery.NotCommitted
     await(db.replaceWith(provider, ceremony, invocation, view.identity.sessionId.get)).isLeft shouldBe true
@@ -2839,7 +2866,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         await(provider.authorize(view)).isRight shouldBe true
         accepted(
           await(
-            provider.recoverReplacement(new BrowserReplacementRequest(binding, Some(oldToken.value), Some(ceremony.id)))
+            provider.recoverReplacement(new BrowserReplacementRequest(binding, Some(oldToken), Some(ceremony.id)))
           )
         ) shouldBe BrowserReplacementRecovery.NotCommitted
         await(provider.deliver(competing.completionId, binding)).nonEmpty shouldBe true
@@ -2871,7 +2898,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       await(provider.authorize(view)).isRight shouldBe true
       accepted(
         await(
-          provider.recoverReplacement(new BrowserReplacementRequest(binding, Some(oldToken.value), Some(ceremony.id)))
+          provider.recoverReplacement(new BrowserReplacementRequest(binding, Some(oldToken), Some(ceremony.id)))
         )
       ) shouldBe BrowserReplacementRecovery.NotCommitted
       await(db.replaceWith(provider, ceremony, invocation, view.identity.sessionId.get)).isLeft shouldBe true
@@ -2899,7 +2926,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       val second = db.withRunner(runner)
       try {
         val (firstView, oldToken) = signedIn(db, first)
-        val identity              = accepted(await(second.capture(binding, Some(oldToken.value), activate = true)))
+        val identity              = accepted(await(second.capture(binding, Some(oldToken), activate = true)))
         val secondView = accepted(
           await(
             second.claim(
@@ -2937,13 +2964,13 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         accepted(
           await(
             loser.recoverReplacement(
-              new BrowserReplacementRequest(binding, Some(oldToken.value), Some(failedCeremony.id))
+              new BrowserReplacementRequest(binding, Some(oldToken), Some(failedCeremony.id))
             )
           )
         ) shouldBe BrowserReplacementRecovery.NotCommitted
         val token = await(winner.deliver(handoff.completionId, binding)).get
         accepted(
-          await(winner.capture(binding, Some(token.value), activate = true))
+          await(winner.capture(binding, Some(token), activate = true))
         ).sessionId should not be identity.sessionId
         db.replacementCallbacks.get() shouldBe 1
       } finally { release.trySuccess(()); await(first.close()); await(second.close()) }
@@ -2974,7 +3001,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         assertSuccessorIndex(frameworkSchema(connection))
       }
       val token = await(provider.deliver(receipt.completionId, binding)).get
-      accepted(await(provider.capture(binding, Some(token.value), activate = true))).principal
+      accepted(await(provider.capture(binding, Some(token), activate = true))).principal
         .map(_.subject) shouldBe Some("subject")
       db.committedSessions shouldBe 1
     }
@@ -3365,7 +3392,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       db.clock.set(BrowserPersistenceConformance.start.plusSeconds(31))
       db.recordSql.set(true)
       (1 to 20).foreach { _ =>
-        await(provider.capture("z" * 43, None, activate = false)) shouldBe Left(BrowserFailure.Capacity)
+        await(provider.capture(bindingSecret("z" * 43), None, activate = false)) shouldBe Left(BrowserFailure.Capacity)
       }
       db.recordSql.set(false)
       db.statements.asScala.count(_.startsWith("UPDATE spoonbill_browser_slot b SET generation=b.generation+1")) shouldBe 1
@@ -3374,7 +3401,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       db.clock.set(BrowserPersistenceConformance.start.plusSeconds(599))
       await(provider.maintenance())
       db.clock.set(BrowserPersistenceConformance.start.plusSeconds(600))
-      val fresh = accepted(await(provider.capture("z" * 43, None, activate = false)))
+      val fresh = accepted(await(provider.capture(bindingSecret("z" * 43), None, activate = false)))
       fresh.generation should be > old.generation
       db.retained("spoonbill_browser_slot") shouldBe 1
       await(provider.claim(old, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = false)).isLeft shouldBe true
@@ -3574,7 +3601,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     try {
       provider.isEnrolled shouldBe false
       // A rejected first transaction rolls its enrollment back and leaves the flag unset.
-      await(provider.inspectPrincipal("!" * 43, None)).isLeft shouldBe true
+      BrowserBindingSecret.fromString("!" * 43).isLeft shouldBe true
       provider.isEnrolled shouldBe false
       // The first accepted transaction inserts the row; the flag is never set on insert.
       accepted(await(provider.inspectPrincipal(binding, None))) shouldBe None
@@ -3601,7 +3628,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         try {
           // A shared holder admits a check and blocks a writer until it unlocks.
           accepted(Await.result(provider.authorize(view), 3.seconds))
-          val writer = provider.capture("z" * 43, None, activate = false)
+          val writer = provider.capture(bindingSecret("z" * 43), None, activate = false)
           intercept[TimeoutException](Await.result(writer, 500.millis))
           advisory("pg_advisory_unlock_shared")
           accepted(await(writer))
@@ -3667,7 +3694,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           "SELECT 1 FROM spoonbill_browser_slot WHERE realm=? AND cookie_namespace=? AND binding_hash=? FOR UPDATE"
         )) { query =>
           query.setString(1, db.realm); query.setString(2, "session")
-          query.setBytes(3, MessageDigest.getInstance("SHA-256").digest(binding.getBytes("UTF-8")))
+          query.setBytes(3, MessageDigest.getInstance("SHA-256").digest(binding.reveal.getBytes("UTF-8")))
           Using.resource(query.executeQuery())(_.next()) shouldBe true
         }
         held.rollback()
@@ -3856,7 +3883,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     db.clock.set(start)
     await(db.persistence.authorize(view)) shouldBe Left(BrowserFailure.Expired)
     val restarted = db.fresh()
-    try await(restarted.capture(binding, Some(token.value), activate = false)) shouldBe Left(BrowserFailure.Expired)
+    try await(restarted.capture(binding, Some(token), activate = false)) shouldBe Left(BrowserFailure.Expired)
     finally await(restarted.close())
   }
 
@@ -3896,9 +3923,9 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
             val (entered, resume, written) = change match {
               case "logout" =>
                 val (entered, resume) = pausing.arm()
-                (entered, resume, writer.logout(binding, Some(token.value)).map(_.isRight))
+                (entered, resume, writer.logout(binding, Some(token)).map(_.isRight))
               case "takeover" =>
-                val identity          = accepted(await(writer.capture(binding, Some(token.value), activate = false)))
+                val identity          = accepted(await(writer.capture(binding, Some(token), activate = false)))
                 // A shared claim reads its admission first and writes in its second transaction.
                 val (entered, resume) = pausing.arm(skip = 1)
                 val claimed           = writer.claim(identity, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true)
@@ -3998,7 +4025,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       (db.domainTransactions.get() - before, db.viewRevision()) shouldBe (4, seeded + 1)
       val second = db.fresh()
       try {
-        val captured = accepted(await(second.capture(binding, Some(token.value), activate = true)))
+        val captured = accepted(await(second.capture(binding, Some(token), activate = true)))
         val next     = accepted(await(second.claim(captured, qsid, ConnectionId.fromUuid(UUID.randomUUID()), true)))
         await(ifChanged(second, next).initialize(Page("", "node B"))) shouldBe Page("typed", "node B")
       } finally await(second.close())
@@ -4023,7 +4050,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       val changed   = observation(db.persistence, view)
       val takeover  = db.fresh()
       try {
-        val captured = accepted(await(takeover.capture(binding, Some(token.value), activate = true)))
+        val captured = accepted(await(takeover.capture(binding, Some(token), activate = true)))
         accepted(await(takeover.claim(captured, qsid, ConnectionId.fromUuid(UUID.randomUUID()), true)))
         // Before an observation, the takeover denies it.
         await(db.persistence.guardedWriteObservations.get.observeWrite(view)).isLeft shouldBe true
@@ -4089,7 +4116,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       val (view, token) = signedIn(db, db.persistence)
       val session       = ifChanged(db.persistence, view)
       await(session.initialize(Page("", "a")))
-      val identity  = accepted(await(db.persistence.capture(binding, Some(token.value), activate = false)))
+      val identity  = accepted(await(db.persistence.capture(binding, Some(token), activate = false)))
       val otherView = accepted(await(db.persistence.claim(identity, Qsid.of("provider-device", "other-view"), ConnectionId.fromUuid(UUID.randomUUID()), false)))
       snapshotError(await(paired(session).commitObserved(observation(db.persistence, otherView).receipt, Page("", "a")))) shouldBe
         ViewSnapshotError.AccessDenied
@@ -4143,7 +4170,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       val configured = browser.configure(
         SpoonbillServiceConfig[Future, String, Any](stateLoader = StateLoader.default("fresh"), document = page => Html(body(div(page))))
       )
-      val cookies = Seq(browser.configuration.bindingCookieName + "=" + binding, browser.configuration.sessionCookieName + "=" + token.value)
+      val cookies = Seq(browser.configuration.bindingCookieName + "=" + binding.reveal, browser.configuration.sessionCookieName + "=" + token.reveal)
       val request = Request(Request.Method.Get, PathAndQuery.Root, Seq("Origin" -> origin), None, Stream.empty[Future, Bytes], cookies.mkString("; "))
       await(configured.sessionAccessControl.get.open(qsid, request, ConnectionId.fromUuid(UUID.randomUUID()))) -> browser
     }
@@ -4289,7 +4316,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     val provider   = ioProvider(db, Some(runner))
     // A held result is handed back first, so closing never waits for it, also when a check below failed.
     closing { runner.delivery.trySuccess(()); await(provider.close().unsafeToFuture()) } {
-      val identity       = accepted(provider.capture(binding, Some(token.value), activate = true).unsafeRunSync())
+      val identity       = accepted(provider.capture(binding, Some(token), activate = true).unsafeRunSync())
       val view           = accepted(provider.claim(identity, qsid, ConnectionId.fromUuid(UUID.randomUUID()), true).unsafeRunSync())
       val session        = ifChangedIO(provider, view)
       val initialization = session.initialize(Page("", "draft"))
@@ -4316,7 +4343,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       val (_, token) = signedIn(db, db.persistence)
       val provider   = ioProvider(db)
       closing(await(provider.close().unsafeToFuture())) {
-        val identity = accepted(provider.capture(binding, Some(token.value), activate = true).unsafeRunSync())
+        val identity = accepted(provider.capture(binding, Some(token), activate = true).unsafeRunSync())
         def claimed(id: Qsid, existingOnly: Boolean): BrowserView[String] =
           accepted(provider.claim(identity, id, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly).unsafeRunSync())
         val fresh = Page("", "draft")
@@ -4386,7 +4413,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     val provider   = ioProvider(db, Some(runner))
     // A held result is handed back first, so closing never waits for it, also when a check below failed.
     closing { runner.delivery.trySuccess(()); await(provider.close().unsafeToFuture()) } {
-      val identity = accepted(provider.capture(binding, Some(token.value), activate = true).unsafeRunSync())
+      val identity = accepted(provider.capture(binding, Some(token), activate = true).unsafeRunSync())
       val view     = accepted(provider.claim(identity, qsid, ConnectionId.fromUuid(UUID.randomUUID()), true).unsafeRunSync())
       val session  = ifChangedIO(provider, view)
       session.initialize(Page("", "draft")).unsafeRunSync()
@@ -4423,7 +4450,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         JdbcConcurrentChecks(db.source, 4), existingRunner = Some(runner)
       )
       closing(await(provider.close().apply())) {
-        val identity = accepted(await(provider.capture(binding, Some(token.value), activate = true)()))
+        val identity = accepted(await(provider.capture(binding, Some(token), activate = true)()))
         val view     = accepted(await(provider.claim(identity, qsid, ConnectionId.fromUuid(UUID.randomUUID()), true)()))
         val session = provider
           .projectedSnapshotsIfChanged[Page, String](draftFormat, _.draft, (page, draft) => page.copy(draft = draft))(view)
@@ -4441,7 +4468,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       }
     }
 
-  private val secondBinding = "B" * 43
+  private val secondBinding = bindingSecret("B" * 43)
   private val secondView    = Qsid.of("provider-device", "second-view")
   private def realmKey(db: Fixture): String = s"spoonbill-auth:${db.realm.length}:${db.realm}session"
 
@@ -4507,7 +4534,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         val (one, token, _) = retentionLogin(db, first, binding, qsid, 600)
         val (two, _, _)     = retentionLogin(db, second, secondBinding, secondView, 600)
         val olderView = accepted(await(older.claim(
-          accepted(await(older.capture("C" * 43, None, activate = false))), Qsid.of("provider-device", "older-view"),
+          accepted(await(older.capture(bindingSecret("C" * 43), None, activate = false))),
+          Qsid.of("provider-device", "older-view"),
           ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = false
         )))
         val clockRow = new db.HeldLock("SELECT 1 FROM spoonbill_auth_clock WHERE realm=? AND namespace='session' FOR UPDATE", _.setString(1, db.realm))
@@ -4515,7 +4543,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           val running = first.authorize(one)
           db.awaitLockWait("spoonbill_auth_clock")
           // A writer and an older exclusive check queue behind the running check; a later check queues behind them.
-          val logout = second.logout(binding, Some(token.value))
+          val logout = second.logout(binding, Some(token))
           db.awaitLockWait("pg_advisory_xact_lock")
           val exclusive = older.authorize(olderView)
           db.awaitLockWait("pg_advisory_xact_lock", count = 2)
@@ -4539,7 +4567,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     val (first, second) = (db.sharedConcurrent(4), db.sharedConcurrent(4))
     try {
       val (view, token, _) = retentionLogin(db, first, binding, qsid, 600)
-      val captured = accepted(await(second.capture(binding, Some(token.value), activate = true)))
+      val captured = accepted(await(second.capture(binding, Some(token), activate = true)))
       val next     = accepted(await(second.claim(captured, qsid, ConnectionId.fromUuid(UUID.randomUUID()), true)))
       await(first.authorize(view)) shouldBe Left(BrowserFailure.Denied)
       await(first.admitOutputIf(view, "frame")(_ => true)) shouldBe Left(BrowserFailure.Denied)
@@ -4645,9 +4673,9 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           val configured = browser.configure(
             SpoonbillServiceConfig[Future, String, Any](stateLoader = StateLoader.default("fresh"), document = page => Html(body(div(page))))
           )
-          def guard(rawBinding: String, id: Qsid): SessionGuard[Future, String] = {
+          def guard(rawBinding: BrowserBindingSecret, id: Qsid): SessionGuard[Future, String] = {
             val (_, token, _) = retentionLogin(db, provider, rawBinding, id, 600)
-            val cookies = Seq(browser.configuration.bindingCookieName + "=" + rawBinding, browser.configuration.sessionCookieName + "=" + token.value)
+            val cookies = Seq(browser.configuration.bindingCookieName + "=" + rawBinding.reveal, browser.configuration.sessionCookieName + "=" + token.reveal)
             val request = Request(Request.Method.Get, PathAndQuery.Root, Seq("Origin" -> origin), None, Stream.empty[Future, Bytes], cookies.mkString("; "))
             await(configured.sessionAccessControl.get.open(id, request, ConnectionId.fromUuid(UUID.randomUUID())))
           }
@@ -4674,6 +4702,17 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       }
     }
   }
+
+  "A missing secret" should "be refused without taking a connection" in Using.resource(new Fixture) { db =>
+    val provider = db.persistence
+    // Each provider transaction opens its own connection, and nothing here renews in the background.
+    val before = db.openedConnections.get()
+    await(provider.capture(null, None, activate = false)) shouldBe Left(BrowserFailure.Denied)
+    await(provider.inspectPrincipal(binding, Some(null))) shouldBe Left(BrowserFailure.Denied)
+    await(provider.deliver(UUID.randomUUID(), null)) shouldBe None
+    await(provider.logout(null, None)) shouldBe Left(BrowserFailure.Denied)
+    db.openedConnections.get() shouldBe before
+  }
 }
 
 /** A provider decorator that forwards, or hides, the inner provider's guarded write observations. */
@@ -4682,8 +4721,11 @@ private final class Forwarding(inner: JdbcBrowserPersistence[Future, String], fo
   def scope: BrowserProviderScope                                    = inner.scope
   def capabilities: BrowserProviderCapabilities                      = inner.capabilities
   def accepts(receipt: CommittedAuthentication): Boolean             = inner.accepts(receipt)
-  def capture(binding: String, token: Option[String], activate: Boolean) = inner.capture(binding, token, activate)
-  override def inspectPrincipal(binding: String, token: Option[String])(using Effect[Future]) =
+  def capture(binding: BrowserBindingSecret, token: Option[BrowserSessionToken], activate: Boolean) =
+    inner.capture(binding, token, activate)
+  override def inspectPrincipal(binding: BrowserBindingSecret, token: Option[BrowserSessionToken])(using
+    Effect[Future]
+  ) =
     inner.inspectPrincipal(binding, token)
   override def registerView(identity: BrowserIdentity[String], qsid: Qsid)(using Effect[Future]) =
     inner.registerView(identity, qsid)
@@ -4701,8 +4743,8 @@ private final class Forwarding(inner: JdbcBrowserPersistence[Future, String], fo
   def resume(view: BrowserView[String], id: CeremonyId, purpose: String) = inner.resume(view, id, purpose)
   def pending(view: BrowserView[String])                            = inner.pending(view)
   def recover(view: BrowserView[String], id: CeremonyId)            = inner.recover(view, id)
-  def deliver(completionId: UUID, binding: String)                  = inner.deliver(completionId, binding)
-  def logout(binding: String, token: Option[String])                = inner.logout(binding, token)
+  def deliver(completionId: UUID, binding: BrowserBindingSecret)    = inner.deliver(completionId, binding)
+  def logout(binding: BrowserBindingSecret, token: Option[BrowserSessionToken]) = inner.logout(binding, token)
   def maintenance(): Future[Unit]                                   = inner.maintenance()
   def close(): Future[Unit]                                         = inner.close()
 }

@@ -44,7 +44,9 @@ final class PekkoCookieFieldsSpec extends AnyFlatSpec with Matchers with BeforeA
         "binding", "session", Set("http://localhost"), false, 60,
         (_, binding) => Future.successful {
           deliveries.incrementAndGet()
-          if (binding == expected) BrowserSessionToken.fromString("T" * 43).toOption else None
+          if (BrowserBindingSecret.fromString(expected).contains(binding))
+            BrowserSessionToken.fromString("T" * 43).toOption
+          else None
         },
         (_, _) => Future.unit
       ))

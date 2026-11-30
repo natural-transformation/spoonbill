@@ -2,6 +2,7 @@ package spoonbill.auth
 
 import scala.concurrent.ExecutionContext
 import scala.util.control.NonFatal
+import spoonbill.core.security.Sha256Digest
 import spoonbill.effect.Effect
 
 /**
@@ -31,7 +32,7 @@ private[auth] final class BrowserCoordinatorGate[F[_]](capacity: Int, readCapaci
    */
   private enum Entry {
     case Writer(callback: Effect.Promise[Boolean], since: Long)
-    case Reader(callback: Effect.Promise[Boolean], key: Any, waited: Boolean)
+    case Reader(callback: Effect.Promise[Boolean], key: Sha256Digest, waited: Boolean)
   }
   private val lock      = new Object
   private var pending   = Vector.empty[Entry]
@@ -167,9 +168,10 @@ private[auth] final class BrowserCoordinatorGate[F[_]](capacity: Int, readCapaci
   /**
    * A read turn: concurrent with other read turns, exclusive with write turns,
    * and one at a time per key. Over the cap it waits in the queue; only the
-   * queue bound or a requested close rejects it.
+   * queue bound or a requested close rejects it. The key is a binding's digest,
+   * so the gate never holds a bearer secret.
    */
-  def read[A](key: Any)(operation: => F[A]): F[A] = F.uncancelable {
+  def read[A](key: Sha256Digest)(operation: => F[A]): F[A] = F.uncancelable {
     F.flatMap(acquire(Admission.Read(key)))(_ => execute(operation, Turn.Read(key), closeOwner = false))
   }
 

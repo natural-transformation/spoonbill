@@ -5,8 +5,12 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.duration.*
+import spoonbill.core.security.Sha256Digest
 
 class BrowserCoordinatorGateSpec extends AnyFlatSpec with Matchers {
+  // A read key is a binding's digest.
+  private def k(name: String): Sha256Digest = Sha256Digest.ofUtf8(name)
+
   private def await[A](value: Future[A]): A = Await.result(value, 2.seconds)
 
   "The browser coordinator gate" should "reserve cleanup when ordinary admission is full and drain both before close" in {
@@ -90,13 +94,13 @@ class BrowserCoordinatorGateSpec extends AnyFlatSpec with Matchers {
     def mark(value: String): Unit = { order.updateAndGet(_ :+ value); () }
     val heldA                     = Promise[Int]()
     val heldB                     = Promise[Int]()
-    val readA                     = gate.read("a") { mark("a"); heldA.future }
-    val readB                     = gate.read("b") { mark("b"); heldB.future }
+    val readA                     = gate.read(k("a")) { mark("a"); heldA.future }
+    val readB                     = gate.read(k("b")) { mark("b"); heldB.future }
     order.get() shouldBe Vector("a", "b")
     gate.stats.runningReads shouldBe 2
     val write = gate { mark("write"); Future.successful(3) }
     // The queued write turn blocks a later read even though a read slot is free.
-    val readC = gate.read("c") { mark("c"); Future.successful(4) }
+    val readC = gate.read(k("c")) { mark("c"); Future.successful(4) }
     order.get() shouldBe Vector("a", "b")
     gate.stats.queuedWrites shouldBe 1
     gate.stats.queuedReads shouldBe 1
@@ -114,12 +118,12 @@ class BrowserCoordinatorGateSpec extends AnyFlatSpec with Matchers {
   it should "queue reads past the cap and reject only at the queue bound" in {
     val gate   = new BrowserCoordinatorGate[Future](capacity = 1, readCapacity = 1)
     val held   = Promise[Int]()
-    val first  = gate.read("a")(held.future)
+    val first  = gate.read(k("a"))(held.future)
     val ran    = new AtomicBoolean()
-    val second = gate.read("b") { ran.set(true); Future.successful(2) }
+    val second = gate.read(k("b")) { ran.set(true); Future.successful(2) }
     ran.get() shouldBe false
     second.isCompleted shouldBe false
-    await(gate.read("c")(Future.successful(3)).failed)
+    await(gate.read(k("c"))(Future.successful(3)).failed)
     gate.stats.rejections shouldBe 1L
     held.success(1)
     await(first) shouldBe 1
@@ -135,9 +139,9 @@ class BrowserCoordinatorGateSpec extends AnyFlatSpec with Matchers {
     val write                     = gate { mark("write"); heldWrite.future }
     val heldA                     = Promise[Unit]()
     val heldB                     = Promise[Unit]()
-    val readA                     = gate.read("a") { mark("a"); heldA.future }
-    val readB                     = gate.read("b") { mark("b"); heldB.future }
-    val readC                     = gate.read("c") { mark("c"); Future.unit }
+    val readA                     = gate.read(k("a")) { mark("a"); heldA.future }
+    val readB                     = gate.read(k("b")) { mark("b"); heldB.future }
+    val readC                     = gate.read(k("c")) { mark("c"); Future.unit }
     order.get() shouldBe Vector("write")
     heldWrite.success(())
     await(write)
@@ -158,9 +162,9 @@ class BrowserCoordinatorGateSpec extends AnyFlatSpec with Matchers {
     val order                     = new AtomicReference(Vector.empty[String])
     def mark(value: String): Unit = { order.updateAndGet(_ :+ value); () }
     val held                      = Promise[Unit]()
-    val first                     = gate.read("k") { mark("k1"); held.future }
-    val second                    = gate.read("k") { mark("k2"); Future.unit }
-    val other                     = gate.read("m") { mark("m"); Future.unit }
+    val first                     = gate.read(k("k")) { mark("k1"); held.future }
+    val second                    = gate.read(k("k")) { mark("k2"); Future.unit }
+    val other                     = gate.read(k("m")) { mark("m"); Future.unit }
     // The second read of the key waits in place without a slot; the other key passes it.
     order.get() shouldBe Vector("k1", "m")
     gate.stats.runningReads shouldBe 1
@@ -177,8 +181,8 @@ class BrowserCoordinatorGateSpec extends AnyFlatSpec with Matchers {
   it should "not classify a read-cap wait as a key-conflict wait" in {
     val gate = new BrowserCoordinatorGate[Future](capacity = 4, readCapacity = 1)
     val held = Promise[Unit]()
-    val first = gate.read("same-key")(held.future)
-    val next = gate.read("same-key")(Future.unit)
+    val first = gate.read(k("same-key"))(held.future)
+    val next = gate.read(k("same-key"))(Future.unit)
     next.isCompleted shouldBe false
     held.success(())
     await(first)
@@ -190,16 +194,30 @@ class BrowserCoordinatorGateSpec extends AnyFlatSpec with Matchers {
   it should "let close wait for running reads and reject reads requested after it" in {
     val gate    = new BrowserCoordinatorGate[Future](capacity = 4, readCapacity = 2)
     val held    = Promise[Unit]()
-    val read    = gate.read("a")(held.future)
+    val read    = gate.read(k("a"))(held.future)
     val closed  = new AtomicBoolean()
     val closing = gate.close { closed.set(true); Future.unit }
     gate.isClosing shouldBe true
     closed.get() shouldBe false
-    await(gate.read("b")(Future.unit).failed)
+    await(gate.read(k("b"))(Future.unit).failed)
     held.success(())
     await(read)
     await(closing)
     closed.get() shouldBe true
-    await(gate.read("c")(Future.unit).failed)
+    await(gate.read(k("c"))(Future.unit).failed)
+  }
+
+  it should "take a binding's digest as a read key, never the binding" in {
+    import scala.compiletime.testing.typeChecks
+    // typeChecks runs when this file compiles: after changing the key type,
+    // clean this module before trusting the result.
+    typeChecks(
+      """(gate: BrowserCoordinatorGate[Future], binding: spoonbill.server.BrowserBindingSecret) =>
+        gate.read(binding)(Future.unit)"""
+    ) shouldBe false
+    typeChecks(
+      """(gate: BrowserCoordinatorGate[Future], binding: spoonbill.server.BrowserBindingSecret) =>
+        gate.read(binding.digest)(Future.unit)"""
+    ) shouldBe true
   }
 }

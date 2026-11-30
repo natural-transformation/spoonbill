@@ -19,7 +19,7 @@ import spoonbill.recovery.*
 import spoonbill.recovery.testkit.*
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.security.transaction.{Direct, TransactionExecutor, TransactionFailure, TransactionProgram, TransactionScopePolicy}
-import spoonbill.server.BrowserSessionToken
+import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
 import spoonbill.snapshot.{SchemaId, SchemaVersion, SnapshotFormat, StateSchema, ViewSnapshotStore}
 
 final case class RecoveryCounter(value: Int) derives StateSchema
@@ -48,8 +48,8 @@ final class JdbcRecoveryFixture(
   private given ExecutionContext = ExecutionContext.global
 
   final class View private[JdbcRecoveryFixture] (
-    private[JdbcRecoveryFixture] val binding: String,
-    private[JdbcRecoveryFixture] val token: String,
+    private[JdbcRecoveryFixture] val binding: BrowserBindingSecret,
+    private[JdbcRecoveryFixture] val token: BrowserSessionToken,
     val view: BrowserView[String]
   )
 
@@ -166,18 +166,19 @@ final class JdbcRecoveryFixture(
       new HostSessionPrepared(session, completion, expiry, BrowserSessionToken.fromString(secret()).toOption.get)
     }
 
-  private def login(binding: String, qsid: Qsid): Future[View] =
+  private def login(binding: BrowserBindingSecret, qsid: Qsid): Future[View] =
     for {
       identity  <- required(persistence.capture(binding, None, activate = false))
       anonymous <- required(persistence.claim(identity, qsid, connection(), existingOnly = false))
       ceremony  <- required(persistence.begin(anonymous, "login"))
       receipt   <- required(prepare(ceremony))
       token     <- persistence.deliver(receipt.completionId, binding).map(_.getOrElse(throw new IllegalStateException("No cookie")))
-      active    <- required(persistence.capture(binding, Some(token.value), activate = true))
+      active    <- required(persistence.capture(binding, Some(token), activate = true))
       view      <- required(persistence.claim(active, qsid, connection(), existingOnly = true))
-    } yield new View(binding, token.value, view)
+    } yield new View(binding, token, view)
 
-  def open(): Future[View] = login(secret(), Qsid.of("device", UUID.randomUUID().toString))
+  def open(): Future[View] =
+    login(BrowserBindingSecret.fromString(secret()).toOption.get, Qsid.of("device", UUID.randomUUID().toString))
 
   def takeOver(previous: View): Future[View] =
     for {

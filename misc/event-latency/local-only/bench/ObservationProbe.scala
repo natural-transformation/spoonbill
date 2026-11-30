@@ -12,6 +12,7 @@ import spoonbill.core.auth.BrowserConfiguration
 import spoonbill.Qsid
 import spoonbill.auth.*
 import spoonbill.core.security.Identifiers.ConnectionId
+import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
 
 /** Pauses scheduled maintenance for a measurement and waits for a sweep in progress to finish. */
 final class MaintenanceSwitch {
@@ -64,9 +65,9 @@ final class ObservationProbe(
 
   private lazy val fixture: BrowserView[String] = {
     val provisioned = await(BenchLogin.provision(setup.persistence, hostSession = SharedHost.insert))
-    val token       = deliver(provisioned)
-    val identity =
-      accepted(await(setup.persistence.capture(provisioned.binding, Some(token), activate = true)), "capture")
+    val token       = BrowserSessionToken.fromString(deliver(provisioned)).toOption
+    val binding     = BrowserBindingSecret.fromString(provisioned.binding).toOption.get
+    val identity    = accepted(await(setup.persistence.capture(binding, token, activate = true)), "capture")
     require(identity.principal.nonEmpty, "The fixture session did not activate")
     val qsid = Qsid.of("bench-probe", UUID.randomUUID().toString)
     accepted(

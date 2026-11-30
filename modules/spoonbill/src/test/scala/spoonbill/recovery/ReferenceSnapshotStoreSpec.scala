@@ -8,7 +8,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.Qsid
-import spoonbill.auth.{BrowserCapabilityScope, BrowserView}
+import spoonbill.auth.{BrowserCapabilityScope, BrowserTestSecrets, BrowserView}
 import spoonbill.core.auth.HostPrincipal
 import spoonbill.effect.Effect
 import spoonbill.core.security.Identifiers.ConnectionId
@@ -384,8 +384,13 @@ class ReferenceSnapshotStoreSpec extends AnyFlatSpec with Matchers {
     bound.publications = List(PublicationOutcome.Published(revision(1)), PublicationOutcome.Published(revision(1)))
     val target = binding(maintenance, payloads, bound)
     val scope  = new BrowserCapabilityScope[String]
-    val identity =
-      scope.identity("b" * 43, None, 1L, Some(HostPrincipal("alice", "subject", 1L, 1L, Instant.MAX)), Some(UUID.randomUUID()))
+    val identity = scope.identity(
+      BrowserTestSecrets.bindingSecret("b" * 43),
+      None,
+      1L,
+      Some(HostPrincipal("alice", "subject", 1L, 1L, Instant.MAX)),
+      Some(UUID.randomUUID())
+    )
     val view    = scope.view(identity, Qsid.of("device", "view"), ConnectionId.fromUuid(UUID.randomUUID()), UUID.randomUUID(), 1L)
     val session = target.snapshots(view).getOrElse(fail("No session"))
     await(session.initialize(Draft("fresh"))) shouldBe Draft("fresh")

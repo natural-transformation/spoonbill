@@ -23,7 +23,6 @@ import spoonbill.core.auth.{
   BrowserOwnership,
   BrowserPersistenceLimits,
   BrowserPersistenceUsage,
-  BrowserPolicyValidation,
   BrowserProviderCapabilities,
   BrowserProviderScope,
   BrowserReplacementAttempt,
@@ -40,7 +39,7 @@ import spoonbill.core.security.Identifiers.{ConnectionId, ViewOwnerId}
 import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
 import spoonbill.core.security.{Sha256Digest, ViewFence, ViewKey}
 import spoonbill.security.transaction.*
-import spoonbill.server.BrowserSessionToken
+import spoonbill.server.{BrowserBindingSecret, BrowserSecrets, BrowserSessionToken}
 
 /**
  * Generic durable browser authority, with no account model or proof verifier.
@@ -232,11 +231,17 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
   private def reject(error: OperationError = OperationError.HostDenied): Nothing = throw new OperationProtocolException(
     error
   )
-  private def digest(value: String): Sha256Digest = Sha256Digest.ofUtf8(value)
+  private def digest(value: BrowserBindingSecret): Sha256Digest = value.digest
+  private def digest(value: BrowserSessionToken): Sha256Digest  = value.digest
   // Every stored hash column holds 32 bytes; any other value is a storage fault, never a mismatch.
   private def stored(bytes: Array[Byte]): Sha256Digest =
     Sha256Digest.fromBytes(bytes).fold(_ => reject(OperationError.StorageFailure), identity)
-  private def validSecret(value: String): Boolean = BrowserPolicyValidation.token(value)
+  // A missing (null) secret is a caller's error: it is refused before any
+  // connection is taken, never reported as a storage failure.
+  private def present[A](binding: BrowserBindingSecret, token: Option[BrowserSessionToken])(
+    body: => F[Either[BrowserFailure, A]]
+  ): F[Either[BrowserFailure, A]] =
+    if (BrowserSecrets.present(binding, token)) body else F.pure(Left(BrowserFailure.Denied))
   private def sql[A](connection: Connection, text: String)(body: PreparedStatement => A): A =
     Using.resource(connection.prepareStatement(text))(body)
   private def scope(query: PreparedStatement): Unit = { query.setString(1, realm); query.setString(2, namespace) }
@@ -509,8 +514,13 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     true
   }
 
-  private def touchBinding(connection: Connection, binding: String): Unit = touchBindingAt(connection, binding, now())
-  private def touchBindingAt(connection: Connection, binding: String, time: Instant): Unit = sql(connection,
+  private def touchBinding(connection: Connection, binding: BrowserBindingSecret): Unit =
+    touchBindingAt(connection, binding, now())
+  private def touchBindingAt(
+    connection: Connection,
+    binding: BrowserBindingSecret,
+    time: Instant
+  ): Unit = sql(connection,
     "UPDATE spoonbill_browser_slot SET last_seen=GREATEST(last_seen,?) WHERE realm=? AND cookie_namespace=? AND binding_hash=?") { query =>
     query.setTimestamp(1, Timestamp.from(time)); query.setString(2, realm); query.setString(3, namespace)
     query.setBytes(4, digest(binding).bytes); query.executeUpdate(); ()
@@ -520,7 +530,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     // Never accept an already exposed browser cookie as a new host secret.
     val exposed = sql(connection,
       "SELECT 1 FROM spoonbill_browser_session WHERE realm=? AND cookie_namespace=? AND token_hash=?") { query =>
-      scope(query); query.setBytes(3, digest(prepared.credential.value).bytes)
+      scope(query); query.setBytes(3, digest(prepared.credential).bytes)
       Using.resource(query.executeQuery())(_.next())
     }
     if (exposed) reject()
@@ -539,8 +549,8 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
 
   private def captureIn(
     connection: Connection,
-    binding: String,
-    token: Option[String],
+    binding: BrowserBindingSecret,
+    token: Option[BrowserSessionToken],
     activate: Boolean,
     generation: Option[Long] = None,
     fence: Option[JdbcViewFence] = None
@@ -549,13 +559,12 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
   /** captureIn, also returning the fenced view's snapshot revision, read under its lock. */
   private def captureObservedIn(
     connection: Connection,
-    binding: String,
-    token: Option[String],
+    binding: BrowserBindingSecret,
+    token: Option[BrowserSessionToken],
     activate: Boolean,
     generation: Option[Long],
     fence: Option[JdbcViewFence]
   ): (BrowserIdentity[P], Option[Long]) = {
-    if (!validSecret(binding) || token.exists(value => !validSecret(value))) reject()
     val bindingHash = digest(binding)
     if (activate) token.foreach(value => browser.activateIn(connection, digest(value), bindingHash))
     val (decided, revision) = browser.authorizeObservedIn(
@@ -647,7 +656,6 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
   ): (BrowserIdentity[P], Long) = {
     val captured = view.identity
     val token    = captured.token.getOrElse(reject())
-    if (!validSecret(captured.binding) || !validSecret(token)) reject()
     val viewKey = BrowserView.key(view.qsid)
     val decided = browser.authorizeHeldIn(
       connection,
@@ -689,10 +697,10 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     if (renewed != 1) reject(OperationError.Expired)
   }
 
-  override def inspectPrincipal(binding: String, token: Option[String])(using
+  override def inspectPrincipal(binding: BrowserBindingSecret, token: Option[BrowserSessionToken])(using
     Effect[F]
-  ): F[Either[BrowserFailure, Option[P]]] = readRun(ownership == BrowserOwnership.ExclusiveScope) { (connection, _) =>
-    if (!validSecret(binding) || token.exists(value => !validSecret(value))) reject()
+  ): F[Either[BrowserFailure, Option[P]]] =
+    present(binding, token)(readRun(ownership == BrowserOwnership.ExclusiveScope) { (connection, _) =>
     val exists = sql(
       connection,
       "SELECT 1 FROM spoonbill_browser_slot WHERE realm=? AND cookie_namespace=? AND binding_hash=?"
@@ -701,14 +709,13 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     }
     if (token.isEmpty && !exists) None
     else captureIn(connection, binding, token, activate = false).principal.map(_.value)
-  }
+  })
 
   def capture(
-    binding: String,
-    token: Option[String],
+    binding: BrowserBindingSecret,
+    token: Option[BrowserSessionToken],
     activate: Boolean
-  ): F[Either[BrowserFailure, BrowserIdentity[P]]] = admission { connection =>
-    if (!validSecret(binding) || token.exists(value => !validSecret(value))) reject()
+  ): F[Either[BrowserFailure, BrowserIdentity[P]]] = present(binding, token)(admission { connection =>
     reap(connection)
     if (token.isEmpty) {
       val exists = sql(
@@ -737,7 +744,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     val captured = captureIn(connection, binding, token, activate)
     touchBinding(connection, binding)
     captured
-  }
+  })
 
   private case class ClaimState(
     identity: BrowserIdentity[P],
@@ -1561,7 +1568,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
         BrowserReplacementAttempt(record, captured.captured).prepare(
           BrowserReplacementSuccessor(
             prepared.sessionId,
-            digest(credential.value),
+            digest(credential),
             successor.stamp,
             sessionExpiry
           ),
@@ -1581,7 +1588,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
           prepared.completionId,
           prepared.sessionId,
           digest(view.identity.binding),
-          digest(credential.value),
+          digest(credential),
           record.generation,
           sessionExpiry,
           deadline
@@ -1606,7 +1613,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
         query.setString(6, realm); query.setString(7, namespace); query.setObject(8, record.id.value);
         query.executeUpdate()
       }
-      val plaintext = credential.value.getBytes(UTF_8)
+      val plaintext = credential.reveal.getBytes(UTF_8)
       val encrypted =
         try
           Array(1.toByte) ++ vault.seal(
@@ -1634,7 +1641,6 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     connection: Connection,
     request: BrowserReplacementRequest
   ): (BrowserCeremonyRecord, Replacement) = {
-    if (!validSecret(request.binding) || request.token.exists(token => !validSecret(token))) reject()
     val id = request.ceremonyId.getOrElse(
       sql(
         connection,
@@ -1872,13 +1878,13 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
           prepared.completionId,
           prepared.sessionId,
           digest(view.identity.binding),
-          digest(credential.value),
+          digest(credential),
           record.generation,
           sessionExpiry,
           deadline
         )
       )
-      val plaintext = credential.value.getBytes(UTF_8)
+      val plaintext = credential.reveal.getBytes(UTF_8)
       val ciphertext =
         try vault.seal(plaintext, associated(record.completionId, record.bindingKey))
         finally java.util.Arrays.fill(plaintext, 0.toByte)
@@ -1936,7 +1942,10 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
   private def associated(attempt: UUID, binding: Sha256Digest): Array[Byte] =
     s"${realm.length}:$realm${namespace.length}:$namespace$attempt:".getBytes(UTF_8) ++ binding.bytes
 
-  def deliver(completionId: UUID, binding: String): F[Option[BrowserSessionToken]] = F.map(run { connection =>
+  def deliver(
+    completionId: UUID,
+    binding: BrowserBindingSecret
+  ): F[Option[BrowserSessionToken]] = F.map(present(binding, None)(run { connection =>
     val replacementId = sql(
       connection,
       """SELECT r.ceremony_id FROM spoonbill_browser_replacement r
@@ -1956,15 +1965,14 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
       }
     }
     deliverIn(connection, completionId, binding, replacementOnly = replacementId.nonEmpty)
-  })(_.toOption)
+  }))(_.toOption)
 
   private def deliverIn(
     connection: Connection,
     completionId: UUID,
-    binding: String,
+    binding: BrowserBindingSecret,
     replacementOnly: Boolean
   ): BrowserSessionToken = {
-    if (!validSecret(binding)) reject()
     val recordId =
       sql(connection, "SELECT id FROM spoonbill_auth_ceremony WHERE realm=? AND namespace=? AND attempt=?") { query =>
         scope(query); query.setObject(3, completionId)
@@ -2034,9 +2042,10 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     }
     val credential =
       try {
-        val value = new String(plaintext, UTF_8)
-        if (digest(value) != tokenRow._2) reject()
-        BrowserSessionToken.fromString(value).fold(_ => reject(), identity)
+        // The token hashes its text once, when it is parsed.
+        val token = BrowserSessionToken.fromString(new String(plaintext, UTF_8)).fold(_ => reject(), identity)
+        if (token.digest != tokenRow._2) reject()
+        token
       } finally java.util.Arrays.fill(plaintext, 0.toByte)
     if (encrypted._2 >= limits.maxDeliveries)
       sql(connection, "DELETE FROM spoonbill_auth_material WHERE realm=? AND namespace=? AND attempt=?") { query =>
@@ -2051,8 +2060,10 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     credential
   }
 
-  def logout(binding: String, token: Option[String]): F[Either[BrowserFailure, Unit]] = run { connection =>
-    if (!validSecret(binding)) reject()
+  def logout(
+    binding: BrowserBindingSecret,
+    token: Option[BrowserSessionToken]
+  ): F[Either[BrowserFailure, Unit]] = present(binding, token)(run { connection =>
     browser.logoutIn(connection, digest(binding))
     sql(
       connection,
@@ -2061,7 +2072,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     ) { query =>
       scope(query); query.setBytes(3, digest(binding).bytes); query.executeUpdate(); ()
     }
-  }
+  })
   private def retire(connection: Connection, time: Instant): Unit = sql(
     connection,
     """DELETE FROM spoonbill_auth_material m USING spoonbill_browser_completion c,spoonbill_browser_session s,spoonbill_browser_slot b

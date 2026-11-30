@@ -12,6 +12,7 @@ import spoonbill.effect.{Reporter, Stream}
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.{
   AuthenticationCompletionConfig,
+  BrowserBindingSecret,
   BrowserSessionToken,
   HttpRequest,
   HttpResponse,
@@ -90,7 +91,8 @@ object ZioHttpKeepAliveFixture {
       cookieMaxAgeSeconds = 60L,
       deliver = (handle, binding) =>
         ZIO.succeed {
-          if (binding == Binding && consumed.add(handle)) BrowserSessionToken.fromString(Token).toOption
+          if (BrowserBindingSecret.fromString(Binding).contains(binding) && consumed.add(handle))
+            BrowserSessionToken.fromString(Token).toOption
           else None
         },
       logout = (_, _) => ZIO.unit,
