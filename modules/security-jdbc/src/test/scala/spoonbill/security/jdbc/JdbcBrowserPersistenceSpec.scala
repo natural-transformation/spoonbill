@@ -2128,22 +2128,74 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       val invocation = replacementInvocation(view)
       val handoff =
         accepted(await(db.replaceWith(provider, ceremony, invocation, view.identity.sessionId.get, version = 2L)))
-      // Admission reads the fence from the row before it compares the view; the
-      // colon form is the key that releases before 12.0 stored.
+      oldViewForm(db, ceremony.id)
+      await(provider.admitReplacementCompletion(handoff, invocation)) shouldBe storageFailure
+  }
+
+  it should "report it at a resume, and leave the ceremony as it was" in Using.resource(new Fixture) { db =>
+    val provider  = db.persistence
+    val (view, _) = signedIn(db, provider)
+    val ceremony  = accepted(await(provider.beginReplacement(view, "replace-factor")))
+    oldViewForm(db, ceremony.id)
+    await(provider.resumeReplacement(view, ceremony.id, "replace-factor")) shouldBe storageFailure
+    ceremonyPhase(db, ceremony.id) shouldBe "Begun"
+  }
+
+  it should "report it at the recovery of an uncommitted replacement, and leave its phase" in Using.resource(new Fixture) {
+    db =>
+      val provider      = db.persistence
+      val (view, token) = signedIn(db, provider)
+      val ceremony      = accepted(await(provider.beginReplacement(view, "replace-factor")))
+      oldViewForm(db, ceremony.id)
+      val request = new BrowserReplacementRequest(binding, Some(token.value), Some(ceremony.id))
+      await(provider.recoverReplacement(request)) shouldBe storageFailure
+      ceremonyPhase(db, ceremony.id) shouldBe "Begun"
+  }
+
+  it should "report a stored owner epoch below 1, which no fence has, as a storage failure" in Using.resource(new Fixture) {
+    db =>
+      val provider  = db.persistence
+      val (view, _) = signedIn(db, provider)
+      val ceremony  = accepted(await(provider.beginReplacement(view, "replace-factor")))
       Using.resource(db.source.getConnection) { connection =>
         Using.resource(
           connection.prepareStatement(
-            "UPDATE spoonbill_browser_replacement SET view_id=? WHERE realm=? AND namespace='session' AND ceremony_id=?"
+            "UPDATE spoonbill_browser_replacement SET owner_epoch=0 WHERE realm=? AND namespace='session' AND ceremony_id=?"
           )
         ) { query =>
-          query.setString(1, BrowserView.key(qsid).replaceFirst(",", ":")); query.setString(2, db.realm)
-          query.setObject(3, ceremony.id.value)
+          query.setString(1, db.realm); query.setObject(2, ceremony.id.value)
           query.executeUpdate() shouldBe 1
         }
       }
-      await(provider.admitReplacementCompletion(handoff, invocation)) shouldBe
-        Left(BrowserFailure.Settlement(TransactionFailure.Rejected(OperationError.StorageFailure)))
+      await(provider.resumeReplacement(view, ceremony.id, "replace-factor")) shouldBe storageFailure
+      ceremonyPhase(db, ceremony.id) shouldBe "Begun"
   }
+
+  private val storageFailure = Left(BrowserFailure.Settlement(TransactionFailure.Rejected(OperationError.StorageFailure)))
+
+  /** Rewrites a replacement's stored view id to the colon form that releases before 12.0 stored. */
+  private def oldViewForm(db: Fixture, id: CeremonyId): Unit =
+    Using.resource(db.source.getConnection) { connection =>
+      Using.resource(
+        connection.prepareStatement(
+          "UPDATE spoonbill_browser_replacement SET view_id=? WHERE realm=? AND namespace='session' AND ceremony_id=?"
+        )
+      ) { query =>
+        query.setString(1, BrowserView.key(qsid).replaceFirst(",", ":")); query.setString(2, db.realm)
+        query.setObject(3, id.value)
+        query.executeUpdate() shouldBe 1
+      }
+    }
+
+  private def ceremonyPhase(db: Fixture, id: CeremonyId): String =
+    Using.resource(db.source.getConnection) { connection =>
+      Using.resource(
+        connection.prepareStatement("SELECT phase FROM spoonbill_auth_ceremony WHERE realm=? AND namespace='session' AND id=?")
+      ) { query =>
+        query.setString(1, db.realm); query.setObject(2, id.value)
+        Using.resource(query.executeQuery()) { rows => rows.next() shouldBe true; rows.getString(1) }
+      }
+    }
 
   "Authenticated JDBC replacement" should "commit once, fence predecessor authority, and resolve the activated successor's host completion" in Using
     .resource(new Fixture) { db =>

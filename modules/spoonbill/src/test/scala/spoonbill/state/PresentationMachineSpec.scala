@@ -15,8 +15,9 @@ class PresentationMachineSpec extends AnyFlatSpec with Matchers {
   import PresentationMachine.*
   private val now     = Instant.parse("2026-10-11T00:00:00Z")
   private val viewKey = Qsid.of("device", "view")
-  private def fence(epoch: Long, view: Long = 1): ViewFence = ViewFence(
-    Qsid.of("device", s"view-$view").viewKey,
+  // A fence names the view that it claims.
+  private def fence(epoch: Long, view: Qsid = viewKey): ViewFence = ViewFence(
+    view.viewKey,
     ViewOwnerId.fromUuid(new UUID(0, epoch)),
     ViewOwnershipEpoch.fromLong(epoch).toOption.get
   )
@@ -52,10 +53,13 @@ class PresentationMachineSpec extends AnyFlatSpec with Matchers {
 
   "Presentation history" should "preserve rejection precedence and never reopen after close" in {
     val held = remember(initial, viewKey, fence(2))
-    claimFenceError(held, viewKey, fence(2, view = 2), 1) shouldBe Some(Error.WrongView)
+    val other = Qsid.of("device", "other")
+    // A wrong view comes first, also before a stale epoch and full capacity.
+    claimFenceError(held, viewKey, fence(1, other), 1) shouldBe Some(Error.WrongView)
+    claimFenceError(held, other, fence(1), 1) shouldBe Some(Error.WrongView)
     claimFenceError(held, viewKey, fence(2), 1) shouldBe Some(Error.StaleOwner)
     claimFenceError(held, viewKey, fence(3), 1) shouldBe None
-    claimFenceError(held, Qsid.of("device", "other"), fence(0), 1) shouldBe Some(Error.Capacity)
+    claimFenceError(held, other, fence(1, other), 1) shouldBe Some(Error.Capacity)
     val stopped = close(held)
     history(stopped) shouldBe empty
     remember(stopped, viewKey, fence(3)) shouldBe stopped

@@ -1322,7 +1322,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     predecessor: UUID,
     credential: Sha256Digest,
     principal: HostPrincipalStamp,
-    view: String,
+    view: ViewKey,
     owner: UUID,
     epoch: Long,
     connection: UUID,
@@ -1330,12 +1330,8 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     successorPrincipal: Option[HostPrincipalStamp],
     deadline: Option[Instant]
   ) {
-    // The stored view id is the view key; a row with any other is a storage failure.
-    def fence: ViewFence = ViewFence(
-      ViewKey.parse(view).getOrElse(reject(OperationError.StorageFailure)),
-      ViewOwnerId.fromUuid(owner),
-      ViewOwnershipEpoch.fromLong(epoch).getOrElse(reject(OperationError.StorageFailure))
-    )
+    // The reader checked the epoch, so it is a fence's.
+    def fence: ViewFence = ViewFence(view, ViewOwnerId.fromUuid(owner), ViewOwnershipEpoch.fromLong(epoch).toOption.get)
     def authority: BrowserAuthorityStamp =
       BrowserAuthorityStamp(binding, generation, Some(predecessor), Some(principal))
     def captured: BrowserReplacementPredecessor = BrowserReplacementPredecessor(scope, authority, credential, fence)
@@ -1361,9 +1357,11 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
             rows.getObject(3, classOf[UUID]),
             stored(rows.getBytes(4)),
             HostPrincipalStamp(rows.getString(5), rows.getLong(6), rows.getLong(7), Instant.parse(rows.getString(8))),
-            rows.getString(9),
+            // Every path reads the row here, so a view id that is no key, or an
+            // owner epoch below 1, which no fence has, fails the same on all.
+            ViewKey.parse(rows.getString(9)).getOrElse(reject(OperationError.StorageFailure)),
             rows.getObject(10, classOf[UUID]),
-            rows.getLong(11),
+            Some(rows.getLong(11)).filter(_ >= 1).getOrElse(reject(OperationError.StorageFailure)),
             rows.getObject(12, classOf[UUID]),
             successor,
             successor.map(_ =>
@@ -1391,9 +1389,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
   private def matchReplacement(value: Replacement, view: BrowserView[P]): Unit =
     if (
       !issuer.owns(view) || value.authority != view.identity.authorityStamp ||
-      !view.identity.token.map(digest).contains(value.credential) || value.view != BrowserView.key(
-        view.qsid
-      ) ||
+      !view.identity.token.map(digest).contains(value.credential) || value.view != view.qsid.viewKey ||
       value.owner != view.ownerId || value.epoch != view.epoch || value.connection.toString != view.connectionId.toString
     ) reject()
   private def replacementStructure(connection: Connection, value: Replacement, checkOwner: Boolean): Unit = {
@@ -1416,7 +1412,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
         """SELECT binding_hash,owner_id,epoch FROM spoonbill_browser_view
       WHERE realm=? AND cookie_namespace=? AND view_id=? FOR UPDATE"""
       ) { query =>
-        scope(query); query.setString(3, value.view)
+        scope(query); query.setString(3, value.view.value)
         Using.resource(query.executeQuery()) { rows =>
           if (
             !rows.next() || stored(rows.getBytes(1)) != value.binding ||
@@ -1426,7 +1422,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
         }
       }
       // Same authoritative renewal as ordinary output, sampled after row locks.
-      renewOwnerLease(connection, value.view, value.owner, value.epoch)
+      renewOwnerLease(connection, value.view.value, value.owner, value.epoch)
     }
   }
 
@@ -1434,7 +1430,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
   private def requireReplacementOwnerLease(connection: Connection, value: Replacement): Unit = sql(connection,
     """SELECT binding_hash,owner_id,epoch,last_seen FROM spoonbill_browser_view
     WHERE realm=? AND cookie_namespace=? AND view_id=?""") { query =>
-    scope(query); query.setString(3, value.view)
+    scope(query); query.setString(3, value.view.value)
     Using.resource(query.executeQuery()) { rows =>
       if (!rows.next() || stored(rows.getBytes(1)) != value.binding ||
         rows.getObject(2, classOf[UUID]) != value.owner || rows.getLong(3) != value.epoch) reject()
@@ -1490,7 +1486,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     if (
       captured.authority != view.identity.authorityStamp ||
       !view.identity.token.map(digest).contains(captured.credential) ||
-      captured.view != BrowserView.key(view.qsid)
+      captured.view != view.qsid.viewKey
     ) reject()
     if (record.phase != BrowserCeremonyPhase.Begun && record.phase != BrowserCeremonyPhase.Challenged)
       reject(OperationError.PermitUsed)
@@ -1801,7 +1797,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
       Using.resource(query.executeQuery())(rows => if (!rows.next()) reject())
     }
     if (!captured.deadline.exists(now().isBefore)) reject(OperationError.Expired)
-    renewOwnerLease(connection, captured.view, captured.owner, captured.epoch)
+    renewOwnerLease(connection, captured.view.value, captured.owner, captured.epoch)
     issuer.replacementControl(handoff, invocation).getOrElse(reject())
   }
   def withSuccessorCompletion[A](

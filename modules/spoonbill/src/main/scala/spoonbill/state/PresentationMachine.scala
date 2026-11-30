@@ -74,15 +74,17 @@ private[state] object PresentationMachine {
     else if (bootstrapCount >= limit) Some(Error.Capacity)
     else None
 
+  // A fence names its view by the view key, so it must name the view claimed,
+  // also on the first claim, which has no earlier fence to compare. Its epoch
+  // is at least 1, so a first claim needs no epoch check.
   def claimFenceError(registry: Registry, qsid: Qsid, fence: ViewFence, historyLimit: Int): Option[Error] = {
     val prior = history(registry)
     if (closed(registry)) Some(Error.Closed)
+    else if (fence.view != qsid.viewKey) Some(Error.WrongView)
     else
       prior.get(qsid) match {
-        case Some(value) if value.view != fence.view                 => Some(Error.WrongView)
         case Some(value) if fence.epoch.toLong <= value.epoch.toLong => Some(Error.StaleOwner)
         case None if prior.size >= historyLimit                      => Some(Error.Capacity)
-        case _ if fence.epoch.toLong <= 0                            => Some(Error.StaleOwner)
         case _                                                       => None
       }
   }
