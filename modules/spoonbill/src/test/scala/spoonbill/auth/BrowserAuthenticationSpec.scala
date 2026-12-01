@@ -23,8 +23,9 @@ import spoonbill.core.auth.{
 import spoonbill.Qsid
 import spoonbill.action.*
 import spoonbill.data.Bytes
-import spoonbill.effect.{Effect, Stream}
+import spoonbill.effect.{Effect, Reporter, Stream}
 import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.internal.TimerTestSupport.Reports
 import spoonbill.server.*
 import spoonbill.state.{BoundedPresentationStore, StateStorage}
 import spoonbill.state.javaSerialization.*
@@ -66,7 +67,8 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
     providerLimits: BrowserPersistenceLimits = BrowserPersistenceLimits(),
     presentationLimits: BoundedPresentationStore.Limits = BoundedPresentationStore.Limits(),
     warningPercent: Int = 80,
-    warning: BrowserCapacityWarning => Unit = _ => ()
+    warning: BrowserCapacityWarning => Unit = _ => (),
+    reporter: Reporter = Reporter.PrintReporter
   ) {
     private val ids                = new AtomicLong()
     def id(): UUID                 = new UUID(0L, ids.incrementAndGet())
@@ -101,14 +103,15 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       configuration,
       storageLimits = presentationLimits.copy(reconnectSeconds = reconnectSeconds),
       clock = () => time.get(),
-      onCapacityWarning = warning
+      onCapacityWarning = warning,
+      reporter = reporter
     )
     val base = SpoonbillServiceConfig[Future, Page, Any](
       stateLoader = StateLoader.default(Page()),
       document = page => Html(body(div(page.label)))
     )
-    val configured = browser.configure(base)
-    val access     = configured.sessionAccessControl.get
+    lazy val configured = browser.configure(base)
+    lazy val access     = configured.sessionAccessControl.get
 
     def request(
       token: Option[String] = None,
@@ -607,6 +610,31 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       await(f.provider.resources).ownedViews shouldBe 1
       await(f.browser.localHistoryUsage) shouldBe ((1, 1))
       await(fresh.close())
+    } finally f.close()
+  }
+
+  it should "send capacity warnings to the browser reporter before and after service configuration" in {
+    val browserReports = new Reports
+    val serviceReports = new Reports
+    val f = new Fixture(
+      providerLimits = BrowserPersistenceLimits(retainedBindings = 2),
+      warningPercent = 50,
+      reporter = browserReports
+    )
+    try {
+      right(await(f.provider.capture(bindingSecret, None, activate = false)))
+      await(f.browser.maintenance())
+      browserReports.warnings should have size 1
+      browserReports.warnings.head should include("retainedBindings")
+
+      val configured = f.browser.configure(f.base.copy(reporter = serviceReports))
+      (configured.reporter eq serviceReports) shouldBe true
+      val second = right(BrowserBindingSecret.fromString("c" * 43))
+      right(await(f.provider.capture(second, None, activate = false)))
+      await(f.browser.maintenance())
+      browserReports.warnings should have size 2
+      browserReports.warnings.last should include("retainedBindings")
+      serviceReports.warnings shouldBe empty
     } finally f.close()
   }
 

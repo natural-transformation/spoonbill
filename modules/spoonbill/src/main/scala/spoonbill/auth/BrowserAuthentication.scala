@@ -13,7 +13,7 @@ import spoonbill.core.auth.{
 }
 import spoonbill.Qsid
 import spoonbill.action.*
-import spoonbill.effect.Effect
+import spoonbill.effect.{Effect, Reporter}
 import spoonbill.effect.syntax.*
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.sensitive.SensitiveAccess
@@ -44,7 +44,9 @@ trait BrowserSecurityInstallation[F[_], S] {
  * One local coordinator for a provider's fenced view ownership domain.
  * Password/factor policy and the atomic host transaction remain application
  * concerns. Construction performs no I/O or starts any background work. The
- * application owns close(), including on startup failure.
+ * application owns close(), including on startup failure. The constructor's
+ * reporter receives coordinator diagnostics from the first operation. Pass the
+ * service's reporter here too when both should use the same destination.
  */
 final class BrowserAuthentication[F[_], S, P](
   val persistence: BrowserPersistence[F, P],
@@ -57,7 +59,8 @@ final class BrowserAuthentication[F[_], S, P](
   snapshots: BrowserView[P] => Option[ViewSnapshotSession[F, S]] = (_: BrowserView[P]) =>
     Option.empty[ViewSnapshotSession[F, S]],
   samePrincipal: (P, P) => Boolean = (left: P, right: P) => left == right,
-  onCapacityWarning: BrowserCapacityWarning => Unit = (_: BrowserCapacityWarning) => ()
+  onCapacityWarning: BrowserCapacityWarning => Unit = (_: BrowserCapacityWarning) => (),
+  reporter: Reporter = Reporter.PrintReporter
 )(using F: Effect[F]) {
   require(configuration.scope == persistence.scope, "Browser/provider scope mismatch")
   require(persistence.capabilities.atomicHostPreparation, "Provider cannot atomically prepare with the host store")
@@ -116,7 +119,6 @@ final class BrowserAuthentication[F[_], S, P](
   // Non-secret stamps live only while corresponding local presentation remains.
   private var previous = Map.empty[Qsid, (BrowserAuthorityStamp, spoonbill.core.security.ViewFence)]
   private val stopped  = new AtomicBoolean()
-  private var reporter: spoonbill.effect.Reporter = spoonbill.effect.Reporter.PrintReporter
   private var warned = Map.empty[String, Boolean]
 
   private def observeCapacity(): F[Unit] = persistence.capacity.flatMap {
@@ -539,7 +541,6 @@ final class BrowserAuthentication[F[_], S, P](
         base.browserSecurityInstallation.isEmpty,
       "Browser security must be installed once as one coherent bundle"
     )
-    reporter = base.reporter
     val result = base.copy(
       sessionAccessControl = Some(access),
       authenticationCompletion = Some(completion),

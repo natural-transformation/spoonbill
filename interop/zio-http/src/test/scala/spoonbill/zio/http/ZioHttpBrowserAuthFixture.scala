@@ -83,7 +83,8 @@ object ZioHttpBrowserAuthFixture {
       ),
       BrowserConfiguration.create(provider.scope, Set(origin), secureCookies = false)
         .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity),
-      sensitiveAccess = view => Option.when(view.principal.nonEmpty)(sensitive)
+      sensitiveAccess = view => Option.when(view.principal.nonEmpty)(sensitive),
+      reporter = ZioHttpKeepAliveFixture.silentReporter
     )
 
     private val actions = new Actions[AppTask, Page, Principal]
