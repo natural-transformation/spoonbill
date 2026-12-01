@@ -65,9 +65,41 @@ class MemoryBrowserRecordMachineSpec extends AnyFlatSpec with Matchers {
     later.sessions shouldBe empty
     later.completions shouldBe empty
     later.credentials shouldBe empty
-    // Expired authority at the last generation cannot be retired, so the sweep changes nothing.
-    val exhausted = authenticated.copy(slots = Map(bindingKey -> slot(Long.MaxValue, Some(id))))
-    reap(exhausted, start.plusSeconds(1), limits, 0, 1) shouldBe Left(BrowserFailure.Capacity)
+  }
+
+  it should "release the views of an expired final-generation slot while reclaiming other bindings" in {
+    val sessionId = new UUID(3L, 3L)
+    val completionId = new UUID(4L, 4L)
+    val credential = Sha256Digest.ofUtf8("credential")
+    val otherBinding = Sha256Digest.ofUtf8("idle binding")
+    val expires = start.plusSeconds(limits.retention.idleBindingSeconds)
+    val exhausted = slot(Long.MaxValue, Some(sessionId))
+    val records = original.copy(
+      slots = Map(bindingKey -> exhausted, otherBinding -> slot(4L, None)),
+      sessions = Map(sessionId ->
+        Session(sessionId, bindingKey, credential, Long.MaxValue - 1L, expires, completionId, Some(Long.MaxValue))),
+      credentials = Map(credential -> sessionId),
+      completions = Map(completionId -> Completion(sessionId, completionId, expires, Delivery.Acknowledged)),
+      bindingActivity = Map(bindingKey -> start, otherBinding -> start),
+      views = Map(qsid -> view(qsid, 7L).copy(touchedAt = expires))
+    )
+    val swept = reap(records, expires, limits, 0, 1).toOption.get
+    swept.records.slots shouldBe Map(bindingKey -> exhausted)
+    swept.records.bindingActivity shouldBe Map(bindingKey -> start)
+    swept.records.views(qsid).owner shouldBe None
+    swept.records.views(qsid).epoch shouldBe 8L
+    swept.bindingFloor shouldBe 5L
+    swept.removedViews shouldBe empty
+    val repeated = reap(swept.records, expires.plusSeconds(1), limits, swept.bindingFloor, swept.viewFloor)
+    repeated shouldBe Right(swept)
+
+    val afterHistory = reap(swept.records, expires.plusSeconds(limits.retention.historySeconds), limits,
+      swept.bindingFloor, swept.viewFloor).toOption.get
+    afterHistory.records.slots shouldBe Map(bindingKey -> exhausted)
+    afterHistory.records.sessions shouldBe empty
+    afterHistory.records.credentials shouldBe empty
+    afterHistory.records.completions shouldBe empty
+    afterHistory.records.views shouldBe swept.records.views
   }
 
   it should "retain exhausted idle bindings while reclaiming eligible views and bindings" in {

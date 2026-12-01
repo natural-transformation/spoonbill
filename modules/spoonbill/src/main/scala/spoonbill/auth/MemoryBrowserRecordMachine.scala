@@ -227,8 +227,11 @@ private[auth] object MemoryBrowserRecordMachine {
             ) =>
         key
     }.toSet
-    val retired = expiredCurrent.iterator.map(key => key -> before.slots(key).retire).toMap
-    // One slot that cannot retire refuses the whole sweep: no partial state.
+    // At the last generation the slot remains as a fence. Its expired
+    // authority still releases view owners, and other slots can retire.
+    val retired = expiredCurrent.iterator.collect {
+      case key if before.slots(key).generation < Long.MaxValue => key -> before.slots(key).retire
+    }.toMap
     val refused = retired.valuesIterator.collectFirst { case Left(error) => failure(error) }
     if (refused.nonEmpty) Left(refused.get)
     else {
@@ -257,7 +260,7 @@ private[auth] object MemoryBrowserRecordMachine {
           elapsed(view.touchedAt, limits.retention.idleViewSeconds, time)
       }
       val views    = retiredViews -- removedViews.keySet
-      val activity = before.bindingActivity ++ expiredCurrent.iterator.map(_ -> time)
+      val activity = before.bindingActivity ++ retired.keysIterator.map(_ -> time)
       val referencedBindings = sessions.valuesIterator.map(_.binding).toSet ++
         ceremonies.valuesIterator.map(_.bindingKey) ++ views.valuesIterator.map(_.binding)
       val removedBindings = slots.filter { case (key, slot) =>

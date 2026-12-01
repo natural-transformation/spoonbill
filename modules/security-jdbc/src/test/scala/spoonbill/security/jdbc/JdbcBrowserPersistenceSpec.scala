@@ -878,6 +878,38 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     } finally await(provider.close())
   }
 
+  it should "release a fresh view at the last slot generation only when its current session expires" in Using.resource(
+    new Fixture(exclusive = false, limits = BrowserPersistenceLimits(retention = BrowserRetentionPolicy(workIntervalSeconds = 1)))
+  ) { db =>
+    val provider = db.persistence
+    val start = db.clock.get()
+    val (_, oldToken, _) = retentionLogin(db, provider, binding, qsid, 2)
+    accepted(await(provider.logout(binding, Some(oldToken))))
+    // Reach the last generation via a normal activation, keeping the previous session in history.
+    Using.resource(db.source.getConnection) { connection =>
+      Using.resource(connection.prepareStatement(
+        "UPDATE spoonbill_browser_slot SET generation=? WHERE realm=? AND cookie_namespace='session' AND binding_hash=?"
+      )) { query =>
+        query.setLong(1, Long.MaxValue - 1)
+        query.setString(2, db.realm)
+        query.setBytes(3, binding.digest.bytes)
+        query.executeUpdate() shouldBe 1
+      }
+    }
+    val (current, token, _) = retentionLogin(db, provider, binding, qsid, 10)
+    current.identity.generation shouldBe Long.MaxValue
+    db.clock.set(start.plusSeconds(2))
+    await(provider.maintenance())
+    db.storedViewOwnership(current) shouldBe Some((current.epoch, true))
+    accepted(await(provider.authorize(current)))
+
+    db.clock.set(start.plusSeconds(10))
+    await(provider.maintenance())
+    db.storedViewOwnership(current) shouldBe Some((current.epoch + 1, false))
+    await(provider.capture(binding, Some(token), activate = false)).isLeft shouldBe true
+    accepted(await(provider.capture(bindingSecret("z" * 43), None, activate = false)))
+  }
+
   it should "reject old same-binding identities views ceremonies delivery and late release after reclamation" in Using.resource(new Fixture) { db =>
     val repeated = UUID.fromString("00000000-0000-4000-8000-000000000001")
     val provider = db.withLimits(tinyRetention.copy(retainedCeremonies = 4), () => repeated)

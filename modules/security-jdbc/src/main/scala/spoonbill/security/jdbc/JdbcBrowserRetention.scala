@@ -143,13 +143,16 @@ private[jdbc] final class JdbcBrowserRetention(realm: String, namespace: String,
     // Set-based ViewOwnership.release: advance below the maximum and still
     // clear the owner at the maximum. Keep the eligibility test and transition
     // in one statement so concurrent renewals cannot release a changed row.
+    // At the last slot generation retirement keeps the current session ID.
+    // Only that session's expiry can release a fresh view on the binding.
     execute(connection, """UPDATE spoonbill_browser_view v SET owner_id=NULL,
       epoch=CASE WHEN epoch<9223372036854775807 THEN epoch+1 ELSE epoch END
       WHERE v.realm=? AND v.cookie_namespace=? AND v.owner_id IS NOT NULL AND
       (v.last_seen<=? OR EXISTS (SELECT 1 FROM spoonbill_browser_session s JOIN spoonbill_browser_slot b
         ON b.realm=s.realm AND b.cookie_namespace=s.cookie_namespace AND b.binding_hash=s.binding_hash
         WHERE s.realm=v.realm AND s.cookie_namespace=v.cookie_namespace AND s.binding_hash=v.binding_hash
-        AND s.active_generation IS NOT NULL AND b.current_session_id IS NULL AND s.expires_at<=?))""", viewCut, time)
+        AND s.active_generation IS NOT NULL AND s.expires_at<=? AND (b.current_session_id IS NULL OR
+          (b.generation=9223372036854775807 AND b.current_session_id=s.host_session_id))))""", viewCut, time)
 
     execute(connection, """DELETE FROM spoonbill_auth_material WHERE realm=? AND namespace=? AND expires_at<=?""", time)
     execute(connection, """DELETE FROM spoonbill_browser_replacement r WHERE r.realm=? AND r.namespace=?
