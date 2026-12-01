@@ -2165,38 +2165,58 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
       scope(query); query.setBytes(3, digest(binding).bytes); query.executeUpdate(); ()
     }
   })
+
+  private val slotRetiresMaterial =
+    """b.realm=s.realm AND b.cookie_namespace=s.cookie_namespace AND b.binding_hash=s.binding_hash
+      AND (m.expires_at<=? OR c.expires_at<=? OR s.expires_at<=? OR s.revoked
+        OR c.acknowledged_at IS NOT NULL OR b.generation<>s.origin_generation)"""
+
+  private def bindRetirementCutoff(query: PreparedStatement, cutoff: Instant): Unit = {
+    scope(query)
+    val timestamp = Timestamp.from(cutoff)
+    (3 to 5).foreach(index => query.setTimestamp(index, timestamp))
+  }
+
   private def retire(connection: Connection, time: Instant): Unit = sql(
     connection,
-    """DELETE FROM spoonbill_auth_material m USING spoonbill_browser_completion c,spoonbill_browser_session s,spoonbill_browser_slot b
+    s"""DELETE FROM spoonbill_auth_material m
+      USING spoonbill_browser_completion c,spoonbill_browser_session s,spoonbill_browser_slot b
       WHERE m.realm=? AND m.namespace=? AND c.realm=m.realm AND c.cookie_namespace=m.namespace AND c.completion_id=m.attempt
       AND s.realm=c.realm AND s.cookie_namespace=c.cookie_namespace AND s.token_hash=c.token_hash
-      AND b.realm=s.realm AND b.cookie_namespace=s.cookie_namespace AND b.binding_hash=s.binding_hash
-      AND (m.expires_at<=? OR c.expires_at<=? OR s.expires_at<=? OR s.revoked OR c.acknowledged_at IS NOT NULL OR b.generation<>s.origin_generation)"""
+      AND $slotRetiresMaterial"""
   ) { query =>
-    scope(query); (3 to 5).foreach(index => query.setTimestamp(index, Timestamp.from(time))); query.executeUpdate(); ()
+    bindRetirementCutoff(query, time)
+    query.executeUpdate()
+    ()
   }
-  private def retirePolicy(connection: Connection): Unit = {
+
+  private def retireMaintenanceMaterial(connection: Connection, cutoff: Instant): Unit = {
     val candidates = sql(
       connection,
-      """SELECT m.attempt,s.host_session_id FROM spoonbill_auth_material m
+      s"""SELECT m.attempt,s.host_session_id FROM spoonbill_auth_material m
       JOIN spoonbill_browser_completion c ON c.realm=m.realm AND c.cookie_namespace=m.namespace AND c.completion_id=m.attempt
       JOIN spoonbill_browser_session s ON s.realm=c.realm AND s.cookie_namespace=c.cookie_namespace AND s.token_hash=c.token_hash
-      WHERE m.realm=? AND m.namespace=?"""
+      WHERE m.realm=? AND m.namespace=?
+        AND NOT EXISTS (SELECT 1 FROM spoonbill_browser_slot b WHERE $slotRetiresMaterial)"""
     ) { query =>
-      scope(query)
+      bindRetirementCutoff(query, cutoff)
       Using.resource(query.executeQuery()) { rows =>
         val result = Vector.newBuilder[(UUID, UUID)]
         while (rows.next()) result += rows.getObject(1, classOf[UUID]) -> rows.getObject(2, classOf[UUID])
         result.result()
       }
     }
-    candidates.foreach { case (attempt, session) =>
+    // A host lookup may wait on an independent transaction. Finish every lookup before locking material.
+    val denied = candidates.filter { case (_, session) =>
       val principal = host.resolve(connection, session, now())
       val time      = now()
-      if (!principal.exists(value => time.isBefore(value.expiresAt)))
-        sql(connection, "DELETE FROM spoonbill_auth_material WHERE realm=? AND namespace=? AND attempt=?") { query =>
-          scope(query); query.setObject(3, attempt); query.executeUpdate()
-        }
+      !principal.exists(value => time.isBefore(value.expiresAt))
+    }
+    retire(connection, cutoff)
+    denied.foreach { case (attempt, _) =>
+      sql(connection, "DELETE FROM spoonbill_auth_material WHERE realm=? AND namespace=? AND attempt=?") { query =>
+        scope(query); query.setObject(3, attempt); query.executeUpdate()
+      }
     }
   }
   def maintenance(): F[Unit] = F.flatMap(F.delay(maintaining.compareAndSet(false, true))) {
@@ -2204,7 +2224,8 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     case true =>
       F.recoverF(F.map(owned(Lane.Cleanup)(transaction { connection =>
         reconcileOwnedViews(connection)
-        retire(connection, now()); retirePolicy(connection); reap(connection)
+        retireMaintenanceMaterial(connection, now())
+        reap(connection)
       })) { result =>
         maintaining.set(false)
         result match {
