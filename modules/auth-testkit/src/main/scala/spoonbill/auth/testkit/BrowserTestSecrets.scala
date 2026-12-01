@@ -1,4 +1,4 @@
-package spoonbill.auth
+package spoonbill.auth.testkit
 
 import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
 

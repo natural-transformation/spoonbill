@@ -33,6 +33,7 @@ import spoonbill.core.auth.{
 import spoonbill.Qsid
 import spoonbill.action.*
 import spoonbill.auth.*
+import spoonbill.auth.testkit.{BrowserPersistenceConformance, BrowserReplacementConformance, BrowserTestSecrets}
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Stream}
 import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
@@ -731,7 +732,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     }
   }
   protected def fixture(): BrowserReplacementConformance.Fixture = new Fixture
-  override protected def fixture(limits: BrowserPersistenceLimits): BrowserPersistenceConformance.Fixture =
+  override protected def fixture(limits: BrowserPersistenceLimits): BrowserReplacementConformance.Fixture =
     new Fixture(limits = limits)
   private val qsid                                               = Qsid.of("provider-device", "provider-view")
 

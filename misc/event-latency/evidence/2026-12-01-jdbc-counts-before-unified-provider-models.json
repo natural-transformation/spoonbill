@@ -1,0 +1,304 @@
+{
+  "description": "PostgreSQL round trips per click and statements per observation on main at ce01f209, before both browser persistence providers move onto the unified core models. Later changes to the provider check path compare their counts with the reference counts here; a higher count needs a reason that the pull request names.",
+  "date": "2026-12-01",
+  "revision": "ce01f209",
+  "note": "Two measures. dbRoundTripsPerClick (run.sh) divides every round trip after the observation probe by users x (clicks + warmup), so setting up the views and the warmup clicks are in it: anonymous views in the jdbc and jdbc-concurrent modes, which do not sign in, and sign-in plus opening the view in the shared modes. It is the only count of the jdbc and jdbc-concurrent modes, whose harness has no warmup boundary. roundTripsPerClick (the shared modes' click report, as in the 2026-11-25 record) counts the round trips from the warmup barrier to the drain, per measured click. The reference for the exclusive modes runs with maintenance outside the counted window (BENCH_MAINTENANCE_MS=600000): maintenance passes are timed, so inside the window their round trips grow with the run's length, and the count with the harness README's cadence (withReadmeMaintenance) moves with the machine's speed. Clicks per second are given to show each run's speed; latencies are not recorded. The shared runs and the first two exclusive runs overlapped another build on the machine.",
+  "environment": {
+    "machine": "Apple M4 Max, 16 cores, 128 GiB, macOS 27.2.1",
+    "postgresql": "14.20, loopback",
+    "jdk": "OpenJDK 21.0.8",
+    "node": "24.12.0",
+    "pgDelayMs": 0.25
+  },
+  "runs": {
+    "jdbc": {
+      "reference": {
+        "command": "nix develop --no-write-lock-file --command bash scripts/with-test-postgres.sh env PG_DELAY_MS=0.25 BENCH_MAINTENANCE_MS=600000 bash misc/event-latency/run.sh local jdbc 8 60 10 <thinkMs>",
+        "users": 8,
+        "clicksPerUser": 60,
+        "warmup": 10,
+        "maintenanceMs": 600000,
+        "runs": [
+          {
+            "thinkMs": 200,
+            "clicksPerSecond": 28,
+            "samples": 480,
+            "reconnects": 0,
+            "dbRoundTripsPerClick": 47.9
+          },
+          {
+            "thinkMs": 200,
+            "clicksPerSecond": 28,
+            "samples": 480,
+            "reconnects": 0,
+            "dbRoundTripsPerClick": 47.9
+          },
+          {
+            "thinkMs": 200,
+            "clicksPerSecond": 28,
+            "samples": 480,
+            "reconnects": 0,
+            "dbRoundTripsPerClick": 47.9
+          },
+          {
+            "thinkMs": 400,
+            "clicksPerSecond": 15,
+            "samples": 480,
+            "reconnects": 0,
+            "dbRoundTripsPerClick": 48
+          }
+        ]
+      },
+      "withReadmeMaintenance": {
+        "command": "nix develop --no-write-lock-file --command bash scripts/with-test-postgres.sh env PG_DELAY_MS=0.25 bash misc/event-latency/run.sh local jdbc 8 60 10 200",
+        "maintenanceMs": 30000,
+        "runs": [
+          {
+            "thinkMs": 200,
+            "clicksPerSecond": 28,
+            "samples": 480,
+            "reconnects": 0,
+            "dbRoundTripsPerClick": 47.9
+          }
+        ]
+      }
+    },
+    "jdbc-concurrent": {
+      "reference": {
+        "command": "nix develop --no-write-lock-file --command bash scripts/with-test-postgres.sh env PG_DELAY_MS=0.25 BENCH_CAP=8 BENCH_MAINTENANCE_MS=600000 bash misc/event-latency/run.sh local jdbc-concurrent 16 60 10 <thinkMs>",
+        "users": 16,
+        "clicksPerUser": 60,
+        "warmup": 10,
+        "cap": 8,
+        "maintenanceMs": 600000,
+        "runs": [
+          {
+            "thinkMs": 200,
+            "clicksPerSecond": 55,
+            "samples": 960,
+            "reconnects": 0,
+            "dbRoundTripsPerClick": 42.6,
+            "rejections": 0
+          },
+          {
+            "thinkMs": 200,
+            "clicksPerSecond": 55,
+            "samples": 960,
+            "reconnects": 0,
+            "dbRoundTripsPerClick": 42.6,
+            "rejections": 0
+          },
+          {
+            "thinkMs": 200,
+            "clicksPerSecond": 55,
+            "samples": 960,
+            "reconnects": 0,
+            "dbRoundTripsPerClick": 42.6,
+            "rejections": 0
+          },
+          {
+            "thinkMs": 400,
+            "clicksPerSecond": 30,
+            "samples": 960,
+            "reconnects": 0,
+            "dbRoundTripsPerClick": 42.7,
+            "rejections": 0
+          }
+        ]
+      },
+      "withReadmeMaintenance": {
+        "command": "nix develop --no-write-lock-file --command bash scripts/with-test-postgres.sh env PG_DELAY_MS=0.25 BENCH_CAP=8 BENCH_MAINTENANCE_MS=1000 bash misc/event-latency/run.sh local jdbc-concurrent 16 60 10 <thinkMs>",
+        "maintenanceMs": 1000,
+        "runs": [
+          {
+            "thinkMs": 200,
+            "clicksPerSecond": 54,
+            "samples": 960,
+            "reconnects": 0,
+            "rejections": 0,
+            "dbRoundTripsPerClick": 44.8
+          },
+          {
+            "thinkMs": 400,
+            "clicksPerSecond": 30,
+            "samples": 960,
+            "reconnects": 0,
+            "dbRoundTripsPerClick": 46.7,
+            "rejections": 0
+          }
+        ]
+      }
+    },
+    "jdbc-shared legacy": {
+      "command": "nix develop --no-write-lock-file --command env SPOONBILL_BENCH_SQL_PROFILE=1 bash scripts/with-test-postgres.sh env PG_DELAY_MS=0.25 BENCH_SHARED_HOST=legacy BENCH_SHARED_CAP=0 bash misc/event-latency/run.sh local jdbc-shared 1 100 30",
+      "switches": {
+        "host": "legacy",
+        "isolation": "neither",
+        "lock": "session",
+        "snapshots": "ordinary",
+        "projection": "constant",
+        "cap": 0
+      },
+      "observationProbe": {
+        "ok": true,
+        "observations": 20,
+        "budget": {
+          "resolves": 2,
+          "clockTransactions": 5,
+          "clockStatementsPerTransaction": 3,
+          "framework": 8,
+          "hostStatements": 2,
+          "isolationSets": 6,
+          "statements": 33
+        },
+        "statementsPerObservation": {
+          "min": 33.0,
+          "max": 33.0,
+          "mean": 33.0
+        },
+        "hostResolvesPerObservation": {
+          "min": 2.0,
+          "max": 2.0,
+          "mean": 2.0
+        },
+        "clockCommitsPerObservation": {
+          "min": 5.0,
+          "max": 5.0,
+          "mean": 5.0
+        }
+      },
+      "clicks": {
+        "ok": true,
+        "completedClicks": 100,
+        "failures": 0,
+        "reconnects": 0,
+        "perClick": {
+          "providerTransactions": 6,
+          "snapshotSaves": 1,
+          "clockTransactions": 30,
+          "otherClockPoolTransactions": 0,
+          "hostResolves": 12,
+          "rollbacks": 0,
+          "maintenanceRuns": 0,
+          "roundTrips": 202
+        }
+      },
+      "dbRoundTripsPerClick": 210.3,
+      "roundTripsPerClick": 202
+    },
+    "jdbc-shared held serial": {
+      "command": "nix develop --no-write-lock-file --command env SPOONBILL_BENCH_SQL_PROFILE=1 bash scripts/with-test-postgres.sh env PG_DELAY_MS=0.25 BENCH_SHARED_HOST=held BENCH_SHARED_CAP=0 bash misc/event-latency/run.sh local jdbc-shared 1 100 30",
+      "switches": {
+        "host": "held",
+        "isolation": "neither",
+        "lock": "session",
+        "snapshots": "ordinary",
+        "projection": "constant",
+        "cap": 0
+      },
+      "observationProbe": {
+        "ok": true,
+        "observations": 20,
+        "budget": {
+          "resolves": 1,
+          "clockTransactions": 1,
+          "clockStatementsPerTransaction": 4,
+          "framework": 8,
+          "hostStatements": 1,
+          "isolationSets": 2,
+          "statements": 17
+        },
+        "statementsPerObservation": {
+          "min": 17.0,
+          "max": 17.0,
+          "mean": 17.0
+        },
+        "hostResolvesPerObservation": {
+          "min": 1.0,
+          "max": 1.0,
+          "mean": 1.0
+        },
+        "clockCommitsPerObservation": {
+          "min": 1.0,
+          "max": 1.0,
+          "mean": 1.0
+        }
+      },
+      "clicks": {
+        "ok": true,
+        "completedClicks": 100,
+        "failures": 0,
+        "reconnects": 0,
+        "perClick": {
+          "providerTransactions": 6,
+          "snapshotSaves": 1,
+          "clockTransactions": 6,
+          "otherClockPoolTransactions": 0,
+          "hostResolves": 6,
+          "rollbacks": 0,
+          "maintenanceRuns": 0,
+          "roundTrips": 106
+        }
+      },
+      "dbRoundTripsPerClick": 112.5,
+      "roundTripsPerClick": 106
+    },
+    "jdbc-shared held concurrent": {
+      "command": "nix develop --no-write-lock-file --command env SPOONBILL_BENCH_SQL_PROFILE=1 bash scripts/with-test-postgres.sh env PG_DELAY_MS=0.25 BENCH_SHARED_HOST=held BENCH_SHARED_CAP=8 bash misc/event-latency/run.sh local jdbc-shared 1 100 30",
+      "switches": {
+        "host": "held",
+        "isolation": "neither",
+        "lock": "session",
+        "snapshots": "ordinary",
+        "projection": "constant",
+        "cap": 8
+      },
+      "observationProbe": {
+        "ok": true,
+        "observations": 20,
+        "budget": {
+          "resolves": 1,
+          "clockTransactions": 1,
+          "clockStatementsPerTransaction": 4,
+          "framework": 7,
+          "hostStatements": 1,
+          "isolationSets": 2,
+          "statements": 16
+        },
+        "statementsPerObservation": {
+          "min": 16.0,
+          "max": 16.0,
+          "mean": 16.0
+        },
+        "hostResolvesPerObservation": {
+          "min": 1.0,
+          "max": 1.0,
+          "mean": 1.0
+        },
+        "clockCommitsPerObservation": {
+          "min": 1.0,
+          "max": 1.0,
+          "mean": 1.0
+        }
+      },
+      "clicks": {
+        "ok": true,
+        "completedClicks": 100,
+        "failures": 0,
+        "reconnects": 0,
+        "perClick": {
+          "providerTransactions": 6,
+          "snapshotSaves": 1,
+          "clockTransactions": 6,
+          "otherClockPoolTransactions": 0,
+          "hostResolves": 6,
+          "rollbacks": 0,
+          "maintenanceRuns": 0,
+          "roundTrips": 101
+        }
+      },
+      "dbRoundTripsPerClick": 107.5,
+      "roundTripsPerClick": 101
+    }
+  }
+}

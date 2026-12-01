@@ -10,6 +10,7 @@ import scala.util.Using
 import spoonbill.core.auth.{BrowserChallenge, BrowserPersistenceLimits, BrowserReplacementPredecessor, HostPrincipal}
 import spoonbill.Qsid
 import spoonbill.action.InvocationBinding
+import spoonbill.auth.testkit.{BrowserPersistenceConformance, BrowserReplacementConformance, BrowserTestSecrets}
 import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
 import spoonbill.security.transaction.{OperationError, OperationProtocolException, TransactionFailure}
 import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
@@ -136,7 +137,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       )
   }
   protected def fixture(): BrowserReplacementConformance.Fixture = new MemoryFixture
-  override protected def fixture(limits: BrowserPersistenceLimits): BrowserPersistenceConformance.Fixture =
+  override protected def fixture(limits: BrowserPersistenceLimits): BrowserReplacementConformance.Fixture =
     new MemoryFixture(limits)
 
   "Memory HTTP principal observation" should "leave history unchanged under repeated misses and preserve current authority" in

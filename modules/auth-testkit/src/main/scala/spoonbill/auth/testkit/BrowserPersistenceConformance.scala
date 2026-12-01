@@ -1,4 +1,4 @@
-package spoonbill.auth
+package spoonbill.auth.testkit
 
 import java.time.Instant
 import java.util.UUID
@@ -10,12 +10,15 @@ import scala.concurrent.duration.*
 import scala.util.Using
 import spoonbill.core.auth.{BrowserChallenge, BrowserPersistenceLimits}
 import spoonbill.Qsid
+import spoonbill.auth.*
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.security.transaction.TransactionFailure
 import spoonbill.server.BrowserBindingSecret
 
 /**
- * Provider-independent laws, compiled into both provider test projects.
+ * Provider-independent laws. A provider's test project mixes them into a spec
+ * and supplies a fixture: this kit's own tests do so for the in-memory
+ * provider, and the PostgreSQL module's tests for theirs.
  * Fixtures use synthetic host sessions for subject "subject", policy version 1.
  * Actual host mutation and rollback are implemented by each provider fixture.
  */
