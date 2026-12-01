@@ -771,18 +771,14 @@ final class JdbcBrowserSessions private[jdbc] (
       transaction { connection =>
         slotPosition(connection, bindingHash).toRight(JdbcAuthError.NotFound).flatMap { _ =>
           view(connection, viewId).toRight(JdbcAuthError.NotFound).flatMap { current =>
-            checkView(current, bindingHash, ownerId, epoch).flatMap { _ =>
-              if (current.epoch == Long.MaxValue) Left(JdbcAuthError.GenerationExhausted)
-              else {
-                statement(
-                  connection,
-                  """UPDATE spoonbill_browser_view SET owner_id = NULL, epoch = ?
+            checkView(current, bindingHash, ownerId, epoch).map { _ =>
+              statement(
+                connection,
+                """UPDATE spoonbill_browser_view SET owner_id = NULL,
+                epoch=CASE WHEN epoch<9223372036854775807 THEN epoch+1 ELSE epoch END
                 WHERE realm = ? AND cookie_namespace = ? AND view_id = ?"""
-                ) { query =>
-                  query.setLong(1, epoch + 1L); query.setString(2, realm); query.setString(3, cookieNamespace)
-                  query.setString(4, viewId); query.executeUpdate()
-                }
-                Right(())
+              ) { query =>
+                scope(query); query.setString(3, viewId); query.executeUpdate(); ()
               }
             }
           }

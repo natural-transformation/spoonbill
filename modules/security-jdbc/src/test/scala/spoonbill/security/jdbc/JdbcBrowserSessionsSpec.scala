@@ -810,4 +810,28 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
     store.validateView("first", binding, newOwner, newEpoch) shouldBe Right(())
     store.claimView("bad\nview", binding, UUID.randomUUID()) shouldBe Left(JdbcAuthError.InvalidViewId)
   }
+
+  it should "release the final view epoch only for its current owner and retain the exhausted fence" in {
+    val db = new Fixture
+    val binding = digest()
+    val owner = UUID.randomUUID()
+    val other = UUID.randomUUID()
+    val store = new JdbcBrowserSessions(db.dataSource, db.realm, "session", () => db.clock.get(), db.hooks, maxActiveViews = 1)
+    accepted(store.openSlot(binding))
+    val firstEpoch = accepted(store.claimView("last-epoch", binding, owner))
+    Using.resource(db.dataSource.getConnection) { connection =>
+      Using.resource(connection.prepareStatement("""UPDATE spoonbill_browser_view SET epoch = ?
+        WHERE realm = ? AND cookie_namespace = 'session' AND view_id = 'last-epoch'""")) { query =>
+        query.setLong(1, Long.MaxValue); query.setString(2, db.realm)
+        query.executeUpdate() shouldBe 1
+      }
+    }
+
+    store.releaseView("last-epoch", binding, other, Long.MaxValue) shouldBe Left(JdbcAuthError.StaleViewFence)
+    store.releaseView("last-epoch", binding, owner, firstEpoch) shouldBe Left(JdbcAuthError.StaleViewFence)
+    store.releaseView("last-epoch", binding, owner, Long.MaxValue) shouldBe Right(())
+    store.validateView("last-epoch", binding, owner, Long.MaxValue) shouldBe Left(JdbcAuthError.StaleViewFence)
+    store.claimView("last-epoch", binding, other) shouldBe Left(JdbcAuthError.GenerationExhausted)
+    store.claimView("another-view", binding, other) shouldBe Right(1L)
+  }
 }
