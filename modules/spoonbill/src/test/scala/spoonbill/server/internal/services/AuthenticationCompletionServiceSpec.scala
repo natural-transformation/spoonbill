@@ -75,7 +75,7 @@ class AuthenticationCompletionServiceSpec extends AnyFlatSpec with Matchers {
       binding.toSeq.map(bindingName   -> _) ++
         session.toSeq.map(sessionName -> _)
     val renderedCookies = cookies.map { case (name, value) => s"$name=$value" }.mkString(";")
-    Request(method, PathAndQuery.Root, headers, contentLength, body(chunks), renderedCookies)
+    Request(method, PathAndQuery.Root, headers, contentLength, body(chunks), Some(renderedCookies))
   }
 
   private def run[A](result: Future[A]): A = Await.result(result, 3.seconds)
@@ -196,7 +196,7 @@ class AuthenticationCompletionServiceSpec extends AnyFlatSpec with Matchers {
   "prepareInitial" should "give the loader the issued binding and remove orphaned authority" in {
     val service = new AuthenticationCompletionService[Future](config())
     val original = request(binding = None, session = Some(tokenValue))
-      .copy(renderedCookie = s"theme=dark; $sessionName=$tokenValue")
+      .copy(renderedCookie = Some(s"theme=dark; $sessionName=$tokenValue"))
     val (prepared, cookies) = run(service.prepareInitial(original))
     val issued = cookies
       .find(_._2.startsWith(s"$bindingName="))
@@ -207,7 +207,7 @@ class AuthenticationCompletionServiceSpec extends AnyFlatSpec with Matchers {
     prepared.cookie(bindingName) shouldBe Some(issued)
     prepared.cookie(sessionName) shouldBe None
     prepared.cookie("theme") shouldBe Some("dark")
-    prepared.header("Cookie") shouldBe Some(prepared.renderedCookie)
+    prepared.header("Cookie") shouldBe prepared.renderedCookie
   }
 
   "completion endpoints" should "reject duplicate origin, fetch-site, and authority cookies" in {
@@ -222,8 +222,8 @@ class AuthenticationCompletionServiceSpec extends AnyFlatSpec with Matchers {
     val variants: Seq[HttpRequest[Future] => HttpRequest[Future]] = Seq(
       request => request.copy(headers = request.headers :+ ("origin" -> origin)),
       request => request.copy(headers = request.headers :+ ("Sec-Fetch-Site" -> "same-origin")),
-      request => request.copy(renderedCookie = request.renderedCookie + s"; $bindingName=$bindingValue"),
-      request => request.copy(renderedCookie = request.renderedCookie + s"; $sessionName=$tokenValue")
+      request => request.copy(renderedCookie = request.renderedCookie.map(_ + s"; $bindingName=$bindingValue")),
+      request => request.copy(renderedCookie = request.renderedCookie.map(_ + s"; $sessionName=$tokenValue"))
     )
     variants.foreach { modify =>
       run(service.complete(modify(valid))).status.code shouldBe 403

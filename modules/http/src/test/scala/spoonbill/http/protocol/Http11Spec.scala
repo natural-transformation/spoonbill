@@ -47,6 +47,15 @@ class Http11Spec extends AnyFlatSpec with Matchers with ScalaCheckPropertyChecks
     request.cookie("deviceId") shouldBe None
   }
 
+  it should "distinguish absent and empty cookie fields while omitting both from outgoing requests" in {
+    Seq("" -> None, "Cookie: \r\n" -> Some("")).foreach { case (field, expected) =>
+      val bytes = Bytes.wrap(s"GET / HTTP/1.1\r\n${field}\r\n".getBytes("US-ASCII"))
+      val (_, request) = http11.parseRequest(bytes, http11.findLastHeaderEnd(bytes))
+      request.renderedCookie shouldBe expected
+      http11.renderRequestHead(request) should not include "Cookie:"
+    }
+  }
+
   it should "reject malformed request lines and fields without scanning another line as their value" in {
     val malformed = Seq(
       "garbage\r\n\r\n",

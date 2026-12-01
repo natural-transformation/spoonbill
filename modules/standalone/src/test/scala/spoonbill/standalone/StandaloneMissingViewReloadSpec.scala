@@ -78,7 +78,7 @@ final class StandaloneMissingViewReloadSpec extends AnyFlatSpec with Matchers {
       buildServer[Future, Array[Byte]](
         spoonbillService(config),
         new InetSocketAddress("127.0.0.1", 0),
-        null,
+        None,
         gracefulShutdown = false
       ),
       timeout

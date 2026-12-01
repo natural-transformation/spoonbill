@@ -354,7 +354,7 @@ object SensitiveAcknowledgementBrowserFixture {
         buildServer[Future, Array[Byte]](
           service,
           new InetSocketAddress("127.0.0.1", 0),
-          group,
+          Some(group),
           gracefulShutdown = false
         ),
         15.seconds

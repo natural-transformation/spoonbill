@@ -134,7 +134,7 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
       Seq("Origin" -> "https://example.test"),
       None,
       Stream.empty[Future, Bytes],
-      "spoonbill_binding=" + binding + session.fold("")("; spoonbill_session=" + _)
+      Some("spoonbill_binding=" + binding + session.fold("")("; spoonbill_session=" + _))
     )
     def open(qsid: Qsid = viewKey): SessionGuard[Future, String] = openOwned(qsid)._1
     def openOwned(qsid: Qsid, binding: String = "b" * 43): (SessionGuard[Future, String], ConnectionId) = {

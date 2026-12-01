@@ -65,7 +65,7 @@ class MemoryAccountsIOSpec extends AnyFlatSpec with Matchers {
             Seq("Origin" -> "http://localhost:8080", "Sec-Fetch-Site" -> "same-origin", "Content-Type" -> "text/plain"),
             Some(36L),
             body,
-            "spoonbill_binding=" + bindingText
+            Some("spoonbill_binding=" + bindingText)
           )
         )
       }

@@ -20,7 +20,10 @@ class ComponentOwnershipSpec extends AnyFlatSpec with Matchers {
     val write        = Promise[Unit]()
     val notification = Promise[Unit]()
     val deletion     = Promise[Unit]()
-    val storage      = StateManager.cached[Future](onWrite = (_, _) => write.future, onDelete = _ => deletion.future)
+    val storage = StateManager.cached[Future](
+      onWrite = Some((_, _) => write.future),
+      onDelete = Some(_ => deletion.future)
+    )
     val owners       = new ComponentOwnership(storage, new Reports, worker)
     val address      = Id("1_2")
     val old          = owners.bind(address, true)
@@ -134,10 +137,10 @@ class ComponentOwnershipSpec extends AnyFlatSpec with Matchers {
     val failure       = new IllegalStateException("delete failed")
     var deletions     = Set.empty[Id]
     val failedAddress = Id("1_2")
-    val storage = StateManager.cached[Future](onDelete = id => {
+    val storage = StateManager.cached[Future](onDelete = Some(id => {
       deletions += id
       if (id == failedAddress) Future.failed(failure) else Future.unit
-    })
+    }))
     val owners = new ComponentOwnership(storage, new Reports, worker)
     val old    = owners.bind(failedAddress, true)
     val other  = owners.bind(Id("1_3"), true)
@@ -186,7 +189,7 @@ class ComponentOwnershipSpec extends AnyFlatSpec with Matchers {
   it should "drain whole-view shutdown without deleting through a closed guarded store" in {
     val worker = new Worker
     val storage =
-      StateManager.cached[Future](onDelete = _ => fail("Whole-view cleanup attempted a guarded node delete"))
+      StateManager.cached[Future](onDelete = Some(_ => fail("Whole-view cleanup attempted a guarded node delete")))
     val owners = new ComponentOwnership(storage, new Reports, worker)
     val child  = owners.bind(Id("1_2"), true)
     val lease  = child.admit().get

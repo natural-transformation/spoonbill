@@ -67,7 +67,7 @@ final class StandaloneLifecycleSpec extends AnyFlatSpec with Matchers {
       buildServer[Future, Array[Byte]](
         probe.service,
         new InetSocketAddress("127.0.0.1", 0),
-        group,
+        Some(group),
         gracefulShutdown = false
       ),
       timeout
@@ -128,7 +128,7 @@ final class StandaloneLifecycleSpec extends AnyFlatSpec with Matchers {
     val (requested, output) = pendingOutput()
     val response = WebSocketResponse.SendThenClose(output, "json", release)
     val handler = Await.result(
-      buildServer[Future, Array[Byte]](service(response), new InetSocketAddress("127.0.0.1", 0), null, false),
+      buildServer[Future, Array[Byte]](service(response), new InetSocketAddress("127.0.0.1", 0), None, false),
       timeout
     )
     val port = handler.localAddress.asInstanceOf[InetSocketAddress].getPort
@@ -157,7 +157,7 @@ final class StandaloneLifecycleSpec extends AnyFlatSpec with Matchers {
     }
     val response = WebSocketResponse.SendThenClose(output, "json", release)
     val handler = Await.result(
-      buildServer[Future, Array[Byte]](service(response), new InetSocketAddress("127.0.0.1", 0), null, false),
+      buildServer[Future, Array[Byte]](service(response), new InetSocketAddress("127.0.0.1", 0), None, false),
       timeout
     )
     val port = handler.localAddress.asInstanceOf[InetSocketAddress].getPort
@@ -279,7 +279,7 @@ final class StandaloneLifecycleSpec extends AnyFlatSpec with Matchers {
     }
     val group = AsynchronousChannelGroup.withFixedThreadPool(2, Executors.defaultThreadFactory())
     val server = Await.result(
-      buildServer[Future, Array[Byte]](failing, new InetSocketAddress("127.0.0.1", 0), group, false),
+      buildServer[Future, Array[Byte]](failing, new InetSocketAddress("127.0.0.1", 0), Some(group), false),
       timeout
     )
     val port = server.localAddress.asInstanceOf[InetSocketAddress].getPort

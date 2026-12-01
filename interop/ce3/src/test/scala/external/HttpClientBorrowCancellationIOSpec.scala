@@ -112,7 +112,7 @@ class HttpClientBorrowCancellationIOSpec extends AnyFlatSpec with Matchers {
     serving.start()
     try {
       val client = run(HttpClient.create[IO, Bytes](
-        name = "canceled-acquisition", group = group, maxConnectionsPerAddress = 1,
+        name = Some("canceled-acquisition"), group = Some(group), maxConnectionsPerAddress = 1,
         maxTotalConnections = 1, maxIdleTime = 1.hour, poolCleanupInterval = 1.hour))
       val address = new InetSocketAddress(InetAddress.getLoopbackAddress, listener.getLocalPort)
       def request = client.http(address,
@@ -208,7 +208,7 @@ class HttpClientBorrowCancellationIOSpec extends AnyFlatSpec with Matchers {
     serving.start()
     try {
       val client = run(HttpClient.create[IO, Bytes](
-        name = "active-cancellation", group = group, maxConnectionsPerAddress = 1,
+        name = Some("active-cancellation"), group = Some(group), maxConnectionsPerAddress = 1,
         maxTotalConnections = 1, maxIdleTime = 1.hour, poolCleanupInterval = 1.hour))
       val address = new InetSocketAddress(InetAddress.getLoopbackAddress, listener.getLocalPort)
       val upload = new Stream[IO, Bytes] {

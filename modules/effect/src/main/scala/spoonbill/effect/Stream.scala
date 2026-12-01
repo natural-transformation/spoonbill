@@ -412,7 +412,7 @@ object Stream {
 //    }
 //  }
 
-  def unfold[F[_]: Effect, S, T](default: S, doCancel: () => F[Unit] = null)(
+  def unfold[F[_]: Effect, S, T](default: S, doCancel: Option[() => F[Unit]] = None)(
     loop: S => F[(S, Option[T])]
   ): Stream[F, T] =
     new Stream[F, T] {
@@ -426,8 +426,7 @@ object Stream {
           maybeElem
       }
       def cancel(): F[Unit] =
-        if (doCancel != null) doCancel()
-        else Effect[F].unit
+        doCancel.fold(Effect[F].unit)(_.apply())
     }
 
   def unfoldResource[F[_]: Effect, R <: Closeable, S, T](

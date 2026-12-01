@@ -1313,7 +1313,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
             )
           )
           (1 to 50).foreach { _ =>
-            val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, Stream.empty[Future, Bytes], "")
+            val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, Stream.empty[Future, Bytes])
             intercept[SessionAccessDenied](await(service.http(request)))
           }
           val usage = accepted(await(provider.usage()))
@@ -1430,7 +1430,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           Seq("Origin" -> origin),
           None,
           Stream.empty[Future, Bytes],
-          cookies.mkString("; ")
+          Some(cookies.mkString("; "))
         )
       }
       def manager = await(bundle.presentationStore.get(qsid.deviceId, qsid.sessionId))
@@ -4783,7 +4783,10 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       )
       val access = browser.bundle().access
       val cookies = Seq(browser.configuration.bindingCookieName + "=" + binding.reveal, browser.configuration.sessionCookieName + "=" + token.reveal)
-      val request = Request(Request.Method.Get, PathAndQuery.Root, Seq("Origin" -> origin), None, Stream.empty[Future, Bytes], cookies.mkString("; "))
+      val request = Request(
+        Request.Method.Get, PathAndQuery.Root, Seq("Origin" -> origin), None,
+        Stream.empty[Future, Bytes], Some(cookies.mkString("; "))
+      )
       await(access.open(qsid, request, ConnectionId.fromUuid(UUID.randomUUID()))) -> browser
     }
     def offered(provider: JdbcBrowserPersistence[Future, String], snapshots: BrowserView[String] => Option[ViewSnapshotSession[Future, String]],
@@ -5286,7 +5289,10 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           def guard(rawBinding: BrowserBindingSecret, id: Qsid): SessionGuard[Future, String] = {
             val (_, token, _) = retentionLogin(db, provider, rawBinding, id, 600)
             val cookies = Seq(browser.configuration.bindingCookieName + "=" + rawBinding.reveal, browser.configuration.sessionCookieName + "=" + token.reveal)
-            val request = Request(Request.Method.Get, PathAndQuery.Root, Seq("Origin" -> origin), None, Stream.empty[Future, Bytes], cookies.mkString("; "))
+            val request = Request(
+              Request.Method.Get, PathAndQuery.Root, Seq("Origin" -> origin), None,
+              Stream.empty[Future, Bytes], Some(cookies.mkString("; "))
+            )
             await(access.open(id, request, ConnectionId.fromUuid(UUID.randomUUID())))
           }
           val (one, two) = (guard(binding, qsid), guard(secondBinding, secondView))

@@ -151,7 +151,7 @@ final class BrowserAuthentication[F[_], S, P](
   private def principal(identity: BrowserIdentity[P]): Option[P]        = identity.principal.map(_.value)
   private def tokens(request: Request.Head): Option[(BrowserBindingSecret, Option[BrowserSessionToken])] = {
     val names = Set(configuration.bindingCookieName, configuration.sessionCookieName)
-    val pairs = Option(request.renderedCookie).toSeq.flatMap(_.split(';')).map(_.trim).filter(_.nonEmpty)
+    val pairs = request.renderedCookie.toSeq.flatMap(_.split(';')).map(_.trim).filter(_.nonEmpty)
     val decoded =
       pairs.map(pair => scala.util.Try(java.net.URLDecoder.decode(pair.takeWhile(_ != '='), "UTF-8")).toOption)
     val duplicates = names.exists(name => decoded.count(_.contains(name)) > 1)
@@ -545,22 +545,6 @@ final class BrowserAuthentication[F[_], S, P](
       case _: SessionAccessDenied => Left(BrowserFailure.Denied)
     }
 
-  /**
-   * Ordinary sign-in stays supported; authenticated security changes use
-   * beginReplacement.
-   */
-  @deprecated("Use beginReplacement for authenticated security changes; begin is for ordinary sign-in", "5.1.0")
-  def begin(context: AuthenticatedActionContext[P]): F[Either[BrowserFailure, BrowserCeremony]] =
-    begin(context: PublicActionContext, "sign-in")
-
-  /**
-   * Ordinary sign-in stays supported; authenticated security changes use
-   * beginReplacement.
-   */
-  @deprecated("Use beginReplacement for authenticated security changes; begin is for ordinary sign-in", "5.1.0")
-  def begin(context: AuthenticatedActionContext[P], purpose: String): F[Either[BrowserFailure, BrowserCeremony]] =
-    begin(context: PublicActionContext, purpose)
-
   def resume(
     context: PublicActionContext,
     id: CeremonyId,
@@ -570,38 +554,10 @@ final class BrowserAuthentication[F[_], S, P](
       check(value).flatMap(_ => persistence.resume(value.view, id, purpose))
     ).recover { case _: SessionAccessDenied => Left(BrowserFailure.Denied) }
 
-  /**
-   * Resume a replacement through resumeReplacement instead of an ordinary
-   * ceremony.
-   */
-  @deprecated("Use resumeReplacement for authenticated security changes; resume is for ordinary sign-in", "5.1.0")
-  def resume(context: AuthenticatedActionContext[P], id: CeremonyId): F[Either[BrowserFailure, BrowserCeremony]] =
-    resume(context: PublicActionContext, id, "sign-in")
-
-  /**
-   * Resume a replacement through resumeReplacement instead of an ordinary
-   * ceremony.
-   */
-  @deprecated("Use resumeReplacement for authenticated security changes; resume is for ordinary sign-in", "5.1.0")
-  def resume(
-    context: AuthenticatedActionContext[P],
-    id: CeremonyId,
-    purpose: String
-  ): F[Either[BrowserFailure, BrowserCeremony]] =
-    resume(context: PublicActionContext, id, purpose)
-
   def recover(context: PublicActionContext, id: CeremonyId): F[Either[BrowserFailure, BrowserRecovery]] =
     withView(context.connectionId)(value => check(value).flatMap(_ => persistence.recover(value.view, id))).recover {
       case _: SessionAccessDenied => Left(BrowserFailure.Denied)
     }
-
-  /**
-   * Replacement reconciliation uses the fixed recovery outcome and transport
-   * boundary.
-   */
-  @deprecated("Use recoverReplacementOutcome for authenticated replacement; recover is for ordinary sign-in", "5.1.0")
-  def recover(context: AuthenticatedActionContext[P], id: CeremonyId): F[Either[BrowserFailure, BrowserRecovery]] =
-    recover(context: PublicActionContext, id)
 
   /**
    * Resolve a server-owned view for a host transaction. The provider must

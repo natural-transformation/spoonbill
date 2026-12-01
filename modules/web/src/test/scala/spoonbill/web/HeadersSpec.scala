@@ -9,7 +9,7 @@ final class HeadersSpec extends AnyFlatSpec with Matchers {
       val (_, field) = Headers.setCookie("test-cookie", value, "/", 60)
       field should not include "\r"
       field should not include "\n"
-      val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, (), field.takeWhile(_ != ';'))
+      val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, (), Some(field.takeWhile(_ != ';')))
       request.cookie("test-cookie") shouldBe Some(value)
     }
   }

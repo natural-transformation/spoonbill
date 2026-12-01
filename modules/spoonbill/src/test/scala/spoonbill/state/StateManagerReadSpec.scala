@@ -39,7 +39,7 @@ class StateManagerReadSpec extends AnyFlatSpec with Matchers {
     val initial = Array[Byte](1, 2)
     val manager = StateManager.serialized[Future](
       Map(node -> initial, other -> Array[Byte](7)),
-      onWrite = (_, bytes) => { java.util.Arrays.fill(bytes, 88.toByte); Future.unit }
+      onWrite = Some((_, bytes) => { java.util.Arrays.fill(bytes, 88.toByte); Future.unit })
     )
     initial(0) = 42
     val snapshot = await(manager.snapshot)

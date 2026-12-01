@@ -27,7 +27,7 @@ final class HttpClientBodylessResponseSpec extends AnyFlatSpec with Matchers {
     private val group = AsynchronousChannelGroup.withFixedThreadPool(2, Executors.defaultThreadFactory())
     private val address = new InetSocketAddress("127.0.0.1", listener.getLocalPort)
     private val client = await(HttpClient.create[Future, Bytes](
-      group = group, maxConnectionsPerAddress = 1, maxTotalConnections = 1,
+      group = Some(group), maxConnectionsPerAddress = 1, maxTotalConnections = 1,
       responseHeaderTimeout = deadline))
 
     def accept(): Socket = {

@@ -91,7 +91,7 @@ final class BrowserAuthenticationIOSpec extends AnyFlatSpec with Matchers {
           Seq("Origin" -> "https://example.test"),
           None,
           Stream.empty[IO, Bytes],
-          "spoonbill_binding=" + ("b" * 43)
+          Some("spoonbill_binding=" + ("b" * 43))
         )
         val owner = ConnectionId.fromUuid(new UUID(1L, 1L))
         val exercise = for {

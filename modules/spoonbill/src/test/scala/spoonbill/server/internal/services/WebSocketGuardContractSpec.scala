@@ -147,7 +147,7 @@ final class WebSocketGuardContractSpec extends AnyFlatSpec with Matchers {
       Seq("Origin" -> "http://evil.example", "Sec-Fetch-Site" -> "cross-site"),
       None,
       Stream.endless[Future, Bytes],
-      renderedCookie = "deviceId=device"
+      renderedCookie = Some("deviceId=device")
     )
     val failure = Await.result(server.ws(WebSocketRequest(request, Seq("json"))).failed, 3.seconds)
     failure shouldBe a[BadRequestException]

@@ -302,8 +302,8 @@ object StateStorage {
       private def repositoryStateManager(storageKey: String, initialSnapshot: Map[Id, Array[Byte]]): StateManager[F] =
         StateManager.serialized[F](
           initial = initialSnapshot,
-          onWrite = (nodeId, bytes) => writeNode(storageKey, nodeId, bytes),
-          onDelete = nodeId => deleteNode(storageKey, nodeId)
+          onWrite = Some((nodeId, bytes) => writeNode(storageKey, nodeId, bytes)),
+          onDelete = Some(nodeId => deleteNode(storageKey, nodeId))
         )
     }
 

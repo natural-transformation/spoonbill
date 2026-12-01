@@ -36,15 +36,15 @@ object StateManager {
 
   def cached[F[_]: Effect](
     initial: Map[Id, Any] = Map.empty,
-    onWrite: (Id, Any) => F[Unit] = null,
-    onDelete: Id => F[Unit] = null
+    onWrite: Option[(Id, Any) => F[Unit]] = None,
+    onDelete: Option[Id => F[Unit]] = None
   ): StateManager[F] =
     new StateManager[F] {
 
       private val actualOnWrite =
-        if (onWrite == null) (_: Id, _: Any) => Effect[F].unit else onWrite
+        onWrite.getOrElse((_: Id, _: Any) => Effect[F].unit)
       private val actualOnDelete =
-        if (onDelete == null) (_: Id) => Effect[F].unit else onDelete
+        onDelete.getOrElse((_: Id) => Effect[F].unit)
       private val cache = TrieMap.from(initial)
 
       def snapshot: F[Snapshot] =
@@ -73,15 +73,15 @@ object StateManager {
 
   def serialized[F[_]: Effect](
     initial: Map[Id, Array[Byte]] = Map.empty,
-    onWrite: (Id, Array[Byte]) => F[Unit] = null,
-    onDelete: Id => F[Unit] = null
+    onWrite: Option[(Id, Array[Byte]) => F[Unit]] = None,
+    onDelete: Option[Id => F[Unit]] = None
   ): StateManager[F] =
     new StateManager[F] {
 
       private val actualOnWrite =
-        if (onWrite == null) (_: Id, _: Array[Byte]) => Effect[F].unit else onWrite
+        onWrite.getOrElse((_: Id, _: Array[Byte]) => Effect[F].unit)
       private val actualOnDelete =
-        if (onDelete == null) (_: Id) => Effect[F].unit else onDelete
+        onDelete.getOrElse((_: Id) => Effect[F].unit)
       private val cache = TrieMap.from(initial.view.mapValues(_.clone()).toMap)
 
       def snapshot: F[Snapshot] =

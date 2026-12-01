@@ -31,7 +31,7 @@ class HttpClient[F[_]: Effect, B: BytesLike] private (
   maxIdleTime: FiniteDuration,
   maxConnectionsPerAddress: Int,
   blockingExecutor: Executor,
-  group: AsynchronousChannelGroup,
+  group: Option[AsynchronousChannelGroup],
   bufferSize: Int,
   sslContext: SSLContext,
   cleanupTicks: Stream[F, Unit],
@@ -449,12 +449,12 @@ object HttpClient {
     * failure is published without waiting for user cleanup.
     */
   def create[F[_]: Effect: Scheduler, B: BytesLike](
-    name: String = null,
+    name: Option[String] = None,
     maxIdleTime: FiniteDuration = 10.seconds,
     maxConnectionsPerAddress: Int = 8,
     poolCleanupInterval: FiniteDuration = 11.seconds,
-    blockingExecutor: Executor = null,
-    group: AsynchronousChannelGroup = null,
+    blockingExecutor: Option[Executor] = None,
+    group: Option[AsynchronousChannelGroup] = None,
     incomingBufferSize: Int = 8096,
     sslContext: SSLContext = SSLContext.getDefault,
     maxWebSocketMessageBytes: Int = 16 * 1024 * 1024,
@@ -475,15 +475,12 @@ object HttpClient {
       }
       ticks <- Scheduler[F].schedule(poolCleanupInterval)
     } yield {
-      val safeName = Option(name).getOrElse(s"${Random.alphanumeric.take(5).mkString}-http-client")
-      val updatedExecutor =
-        if (blockingExecutor != null) blockingExecutor
-        else defaultBlockingExecutor
+      val safeName = name.getOrElse(s"${Random.alphanumeric.take(5).mkString}-http-client")
       new HttpClient(
         safeName,
         maxIdleTime,
         maxConnectionsPerAddress,
-        updatedExecutor,
+        blockingExecutor.getOrElse(defaultBlockingExecutor),
         group,
         incomingBufferSize,
         sslContext,

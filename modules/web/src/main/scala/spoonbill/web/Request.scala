@@ -28,25 +28,22 @@ final case class Request[Body](
   headers: Seq[(String, String)],
   contentLength: Option[Long],
   body: Body,
-  renderedCookie: String = null
+  renderedCookie: Option[String] = None
 ) extends Request.Head {
 
   private lazy val parsedCookie = {
-    if (renderedCookie == null || renderedCookie.isEmpty) Map.empty[String, String]
-    else {
-      val pairs = renderedCookie
-        .split(';')
-        .iterator
-        .flatMap { pair =>
-          val parts = pair.split("=", 2)
-          Request.decodeCookiePart(parts(0)).map { name =>
-            name -> Request.decodeCookiePart(if (parts.length == 2) parts(1) else "")
-          }
+    val pairs = renderedCookie.iterator
+      .filter(_.nonEmpty)
+      .flatMap(_.split(';'))
+      .flatMap { pair =>
+        val parts = pair.split("=", 2)
+        Request.decodeCookiePart(parts(0)).map { name =>
+          name -> Request.decodeCookiePart(if (parts.length == 2) parts(1) else "")
         }
-        .toVector
-      // Ambiguous names never select an authority based on transport ordering.
-      pairs.groupMap(_._1)(_._2).collect { case (name, Vector(Some(value))) => name -> value }
-    }
+      }
+      .toVector
+    // Ambiguous names never select an authority based on transport ordering.
+    pairs.groupMap(_._1)(_._2).collect { case (name, Vector(Some(value))) => name -> value }
   }
 
   def param(name: String): Option[String] =
@@ -66,10 +63,10 @@ final case class Request[Body](
   def withCookie(name: String, value: String): Request[Body] = {
     val ek = URLEncoder.encode(name, "UTF-8")
     val ev = URLEncoder.encode(value, "UTF-8")
-    val retained = Option(renderedCookie).toSeq.flatMap(_.split(';')).filterNot { pair =>
+    val retained = renderedCookie.toSeq.flatMap(_.split(';')).filterNot { pair =>
       Request.decodeCookiePart(pair.takeWhile(_ != '=')).contains(name)
     }
-    copy(renderedCookie = (retained :+ s"$ek=$ev").mkString(";"))
+    copy(renderedCookie = Some((retained :+ s"$ek=$ev").mkString(";")))
   }
 
   def withHeader(key: String, value: String): Request[Body] =
@@ -98,7 +95,7 @@ object Request {
     def cookie(name: String): Option[String] = current.cookie(name)
     def header(name: String): Option[String] = current.header(name)
     def headers: Seq[(String, String)] = current.headers
-    def renderedCookie: String = current.renderedCookie
+    def renderedCookie: Option[String] = current.renderedCookie
   }
 
   def unapply[Body](method: Request.Method, req: Request[Body]): Option[(Request.Method, PathAndQuery)] =
@@ -114,7 +111,7 @@ object Request {
       */
     def headers: Seq[(String, String)]
 
-    def renderedCookie: String
+    def renderedCookie: Option[String]
 
     def method: Method
 

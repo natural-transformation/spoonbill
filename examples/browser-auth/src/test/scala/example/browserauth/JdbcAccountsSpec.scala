@@ -140,7 +140,7 @@ class JdbcAccountsSpec extends AnyFlatSpec with Matchers {
               Seq("Origin" -> "http://localhost:8080", "Content-Type" -> "text/plain"),
               Some(36L),
               body,
-              s"spoonbill_binding=$bindingText"
+              Some(s"spoonbill_binding=$bindingText")
             )
           )
         }

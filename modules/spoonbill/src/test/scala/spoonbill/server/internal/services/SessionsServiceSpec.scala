@@ -271,7 +271,9 @@ class SessionsServiceSpec extends AnyFlatSpec with Matchers {
       def exists(deviceId: DeviceId, sessionId: SessionId): Future[Boolean] =
         Future.successful(manager != null)
       def create(deviceId: DeviceId, sessionId: SessionId, state: Int): Future[StateManager[Future]] = {
-        manager = StateManager.cached[Future](Map(Id.TopLevel -> state), onDelete = _ => Future.failed(deleteFailure))
+        manager = StateManager.cached[Future](
+          Map(Id.TopLevel -> state), onDelete = Some(_ => Future.failed(deleteFailure))
+        )
         Future.successful(manager)
       }
       def get(deviceId: DeviceId, sessionId: SessionId): Future[StateManager[Future]] = Future.successful(manager)

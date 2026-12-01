@@ -122,7 +122,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
     ): HttpRequest[Future] = {
       val cookies = binding.toSeq.map(configuration.bindingCookieName + "=" + _) ++
         token.toSeq.map(configuration.sessionCookieName + "=" + _)
-      Request(method, PathAndQuery.Root, headers, None, Stream.empty[Future, Bytes], cookies.mkString("; "))
+      Request(method, PathAndQuery.Root, headers, None, Stream.empty[Future, Bytes], Some(cookies.mkString("; ")))
     }
     def open(owner: ConnectionId, token: Option[String] = None): SessionGuard[Future, Page] = {
       val guard = await(access.open(qsid, request(token), owner))

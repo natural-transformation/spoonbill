@@ -71,6 +71,10 @@ object StandaloneTransportBenchmark {
       val value = method.invoke(allocationBean).asInstanceOf[java.lang.Long].longValue
       Option.when(value >= 0)(value)
     }
+    // Older checkouts take the group directly. Newer checkouts take an Option.
+    // In both cases the benchmark owns and shuts down the same dedicated group.
+    import scala.language.implicitConversions
+    given Conversion[AsynchronousChannelGroup, Option[AsynchronousChannelGroup]] = Some(_)
     val server = try Await.result(standalone.buildServer[Future, Array[Byte]](service, address, group, false), 10.seconds)
     catch {
       case error: Throwable =>

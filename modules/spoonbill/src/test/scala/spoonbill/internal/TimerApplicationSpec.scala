@@ -249,10 +249,10 @@ class TimerApplicationSpec extends AnyFlatSpec with Matchers {
       def render(parameters: Unit, state: Int): context.Node = div(state.toString)
     }
     val second = Component[Future, Int, Unit, Unit](20)((_, _, state) => div(state.toString))
-    val storage = StateManager.cached[Future](onWrite = (id, value) => {
+    val storage = StateManager.cached[Future](onWrite = Some((id, value) => {
       if (id != Id.TopLevel) values :+= value.asInstanceOf[Int]
       Future.unit
-    })
+    }))
     val f = new App(state => Html(body(if (state == 0) first(()) else second(()))), storage)
     f.start()
     f.change(1)
@@ -272,11 +272,11 @@ class TimerApplicationSpec extends AnyFlatSpec with Matchers {
     }
     val second = Component[Future, Int, Unit, Unit](20)((_, _, state) => div(state.toString))
     val storage = StateManager.cached[Future](
-      onWrite = (id, value) => {
+      onWrite = Some((id, value) => {
         if (id == Id.TopLevel) Future.unit
         else { trace :+= s"write:$value"; if (value == 10) write.future else Future.unit }
-      },
-      onDelete = _ => { trace :+= "delete"; Future.unit }
+      }),
+      onDelete = Some(_ => { trace :+= "delete"; Future.unit })
     )
     val f = new App(state => Html(body(if (state == 0) first(()) else second(()))), storage)
     f.start()
@@ -345,10 +345,10 @@ class TimerApplicationSpec extends AnyFlatSpec with Matchers {
       def render(parameter: Int, state: Int): context.Node = div(state.toString)
     }
     val second = Component[Future, Int, Int, Unit](20)((_, _, state) => div(state.toString))
-    val storage = StateManager.cached[Future](onWrite = (id, value) => {
+    val storage = StateManager.cached[Future](onWrite = Some((id, value) => {
       if (id != Id.TopLevel) written :+= value.asInstanceOf[Int]
       Future.unit
-    })
+    }))
     val f = new App(state => Html(body(if (state < 2) first(state) else second(state))), storage)
     f.start()
     parameters shouldBe Vector(0)
@@ -369,7 +369,7 @@ class TimerApplicationSpec extends AnyFlatSpec with Matchers {
       rendered :+= value
       div(value.toString)
     }
-    val storage = StateManager.cached[Future](onWrite = (_, _) => { writes += 1; Future.unit })
+    val storage = StateManager.cached[Future](onWrite = Some((_, _) => { writes += 1; Future.unit }))
     val f       = new App(_ => Html(body(child(()))), storage)
     result(f.app.initialize()(f.worker))
     rendered shouldBe Vector(10)
@@ -410,7 +410,9 @@ class TimerApplicationSpec extends AnyFlatSpec with Matchers {
 
   it should "report a failed ownership gate once across unrelated renders without clearing its fence" in {
     import ctx.*
-    val storage = StateManager.cached[Future](onDelete = _ => Future.failed(new IllegalStateException("delete failed")))
+    val storage = StateManager.cached[Future](
+      onDelete = Some(_ => Future.failed(new IllegalStateException("delete failed")))
+    )
     val first   = Component[Future, Int, Unit, Unit](10)((_, _, state) => div(state.toString))
     val second  = Component[Future, Int, Unit, Unit](20)((_, _, state) => div(state.toString))
     val f       = new App(state => Html(body(if (state == 0) first(()) else second(()))), storage)
@@ -432,8 +434,8 @@ class TimerApplicationSpec extends AnyFlatSpec with Matchers {
     var deletes = 0
     val raw = StateManager.cached[Future](
       Map(Id.TopLevel -> 0),
-      onWrite = (id, _) => if (id == Id.TopLevel) Future.unit else write.future,
-      onDelete = _ => { deletes += 1; Future.unit }
+      onWrite = Some((id, _) => if (id == Id.TopLevel) Future.unit else write.future),
+      onDelete = Some(_ => { deletes += 1; Future.unit })
     )
     val guarded = new GuardedStateManager[Future, Int](raw, _ => Future.unit)
     val child = new Component[Future, Int, Unit, Unit]((_: Unit) => Future.successful(10)) {
@@ -485,13 +487,13 @@ class TimerApplicationSpec extends AnyFlatSpec with Matchers {
     var snapshotCaptured = false
     var writes           = Vector.empty[Int]
     var prepared         = Vector.empty[Int]
-    val raw = StateManager.cached[Future](onWrite = (id, value) => {
+    val raw = StateManager.cached[Future](onWrite = Some((id, value) => {
       if (id == Id.TopLevel) Future.unit
       else {
         writes :+= value.asInstanceOf[Int]
         if (value == 10) oldWrite.future else Future.unit
       }
-    })
+    }))
     val storage = new StateManager[Future] {
       def snapshot = Effect[Future].flatMap(raw.snapshot) { captured =>
         if (!pauseSnapshot) Future.successful(captured)
@@ -560,7 +562,7 @@ class TimerApplicationSpec extends AnyFlatSpec with Matchers {
 
   it should "still drain a transition whose storage write was already admitted" in {
     val write = Promise[Unit]()
-    val raw   = StateManager.cached[Future](onWrite = (_, _) => write.future)
+    val raw   = StateManager.cached[Future](onWrite = Some((_, _) => write.future))
     val f     = new App(_ => Html(body("no timer")), raw)
     f.start()
     result(f.app.topLevelComponentInstance.browserAccess.transition(_ => 1))
@@ -577,7 +579,7 @@ class TimerApplicationSpec extends AnyFlatSpec with Matchers {
 
   it should "fail a transitionForce whose render can no longer happen, so nothing waits for it" in {
     val write = Promise[Unit]()
-    val raw   = StateManager.cached[Future](onWrite = (_, _) => write.future)
+    val raw   = StateManager.cached[Future](onWrite = Some((_, _) => write.future))
     val f     = new App(_ => Html(body("no timer")), raw)
     f.start()
     // The write is admitted and waits for the storage.
@@ -781,7 +783,7 @@ class TimerApplicationSpec extends AnyFlatSpec with Matchers {
   it should "complete a no-update render promise once without writing or requesting a render" in {
     var writes  = 0
     var renders = 0
-    val storage = StateManager.cached[Future](onWrite = (_, _) => { writes += 1; Future.unit })
+    val storage = StateManager.cached[Future](onWrite = Some((_, _) => { writes += 1; Future.unit }))
     val f       = new App(state => { renders += 1; Html(body(state.toString)) }, storage)
     f.start()
     val initialRenders = renders

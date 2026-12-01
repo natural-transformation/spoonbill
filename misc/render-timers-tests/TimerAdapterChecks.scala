@@ -79,7 +79,7 @@ object TimerAdapterChecks {
     val writes     = new LinkedBlockingQueue[S]()
     // What the instance announces to its observer, from its creation on.
     val notified   = new LinkedBlockingQueue[S]()
-    val storage    = StateManager.cached[F](onWrite = (_, value) => F.delay { writes.add(value.asInstanceOf[S]); () })
+    val storage = StateManager.cached[F](onWrite = Some((_, value) => F.delay { writes.add(value.asInstanceOf[S]); () }))
     val frontend   = new Frontend[F](Queue[F, String]().stream, None)
     def proxy(
       rc: StatefulRenderContext[Context.Binding[F, S, Any]],
