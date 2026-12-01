@@ -264,7 +264,6 @@ lazy val spoonbill = project
   .settings(commonSettings: _*)
   .settings(
     normalizedName := "spoonbill",
-    Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "browser-auth-conformance",
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "extension-runtime-tests",
     libraryDependencies ++= Seq(
       "com.natural-transformation" %% "avocet-core"   % avocetVersion,
@@ -296,14 +295,27 @@ lazy val securityJdbc = project
   .settings(commonSettings: _*)
   .settings(
     normalizedName := "spoonbill-security-jdbc",
-    Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "browser-auth-conformance",
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "performance-support" / "scala",
     // These integration suites bootstrap shared tables in one disposable database.
     Test / parallelExecution := false,
     libraryDependencies += "org.postgresql" % "postgresql" % "42.7.13" % Test
   )
   // Cats Effect for the tests that cancel a provider call; a test dependency only.
-  .dependsOn(spoonbill, recoveryTestkit % "test->compile", ce3 % "test->compile")
+  .dependsOn(spoonbill, authTestkit % "test->compile", recoveryTestkit % "test->compile", ce3 % "test->compile")
+
+// Conformance kit for browser persistence providers: the provider-independent
+// laws and their fixture contract live in main sources, in a package of their
+// own, so a provider project runs them in test scope. The kit's own tests run
+// them against the in-memory provider, which lives in the module it depends on.
+lazy val authTestkit = project
+  .in(modules / "auth-testkit")
+  .settings(commonSettings: _*)
+  .settings(
+    normalizedName := "spoonbill-auth-testkit",
+    description    := "Conformance laws and the fixture contract for browser persistence providers",
+    libraryDependencies += "org.scalatest" %% "scalatest" % "3.2.9"
+  )
+  .dependsOn(spoonbill)
 
 // Published conformance kit for portable UI recovery adapters: payload laws,
 // the fixture contract and the in-memory reference host live in main sources
@@ -699,6 +711,7 @@ lazy val root = project
     core,
     spoonbill,
     securityJdbc,
+    authTestkit,
     recoveryTestkit,
     browserAuthExample,
     effect,

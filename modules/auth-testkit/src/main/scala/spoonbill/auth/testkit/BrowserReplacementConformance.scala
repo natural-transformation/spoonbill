@@ -1,4 +1,4 @@
-package spoonbill.auth
+package spoonbill.auth.testkit
 
 import java.util.UUID
 import scala.concurrent.{Await, ExecutionContext, Future}
@@ -7,6 +7,7 @@ import scala.util.Using
 import spoonbill.core.auth.BrowserChallenge
 import spoonbill.Qsid
 import spoonbill.action.InvocationBinding
+import spoonbill.auth.*
 import spoonbill.effect.Effect
 import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
 import spoonbill.security.transaction.TransactionFailure

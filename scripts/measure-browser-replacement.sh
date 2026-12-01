@@ -95,7 +95,7 @@ function visit(relative) {
     hash.update(relative); hash.update('\0'); hash.update(fs.readFileSync(file)); hash.update('\0');
   }
 }
-for (const item of ['modules', 'interop', 'examples/browser-auth', 'misc/browser-auth-conformance', 'misc/replacement-performance-tests.cjs',
+for (const item of ['modules', 'interop', 'examples/browser-auth', 'misc/replacement-performance-tests.cjs',
   'scripts/measure-browser-replacement.sh', 'project', 'build.sbt', 'flake.nix', 'flake.lock']) visit(item);
 const metadata=path.dirname(output);
 const version=file=>fs.readFileSync(path.join(metadata,file),'utf8').trim();
@@ -254,7 +254,7 @@ function visit(relative){
     hash.update(relative);hash.update('\0');hash.update(fs.readFileSync(file));hash.update('\0');
   }
 }
-for(const item of ['modules','interop','examples/browser-auth','misc/browser-auth-conformance','misc/replacement-performance-tests.cjs',
+for(const item of ['modules','interop','examples/browser-auth','misc/replacement-performance-tests.cjs',
   'scripts/measure-browser-replacement.sh','project','build.sbt','flake.nix','flake.lock'])visit(item);
 if(hash.digest('hex')!==protocol.candidateSourceSha256)throw new Error('Candidate source changed during collection; this attempt is invalid');
 const rows=[];

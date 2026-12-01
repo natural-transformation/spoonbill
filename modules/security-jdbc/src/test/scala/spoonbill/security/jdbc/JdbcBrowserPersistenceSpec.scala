@@ -33,6 +33,7 @@ import spoonbill.core.auth.{
 import spoonbill.Qsid
 import spoonbill.action.*
 import spoonbill.auth.*
+import spoonbill.auth.testkit.{BrowserPersistenceConformance, BrowserReplacementConformance, BrowserTestSecrets}
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Stream}
 import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}

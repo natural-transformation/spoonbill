@@ -485,8 +485,8 @@ introducing parallel abstractions; new files should have focused purposes.
 | --- | --- |
 | Pure model and tests | `modules/core/src/main/scala/spoonbill/core/auth/BrowserReplacementModels.scala` and corresponding core spec |
 | Portable SPI and settlement | `modules/spoonbill/src/main/scala/spoonbill/auth/BrowserReplacement.scala`, `BrowserReplacementPreparation.scala`, `BrowserPersistence.scala`, `BrowserPreparation.scala` |
-| Memory provider | `modules/spoonbill/src/main/scala/spoonbill/auth/InMemoryBrowserPersistence.scala`, `modules/spoonbill/src/test/scala/spoonbill/auth/InMemoryBrowserPersistenceSpec.scala` |
-| Provider laws | `misc/browser-auth-conformance/BrowserReplacementConformance.scala`, both provider fixtures and existing ordinary laws |
+| Memory provider | `modules/spoonbill/src/main/scala/spoonbill/auth/InMemoryBrowserPersistence.scala`, `modules/auth-testkit/src/test/scala/spoonbill/auth/InMemoryBrowserPersistenceSpec.scala` |
+| Provider laws | `modules/auth-testkit/src/main/scala/spoonbill/auth/testkit/BrowserReplacementConformance.scala`, both provider fixtures and existing ordinary laws |
 | JDBC provider / host contract | `modules/security-jdbc/src/main/scala/spoonbill/security/jdbc/JdbcBrowserPersistence.scala`, `JdbcBrowserSessions.scala`, `JdbcHostSessions.scala`, JDBC provider/session specs |
 | Schema | `modules/security-jdbc/src/main/resources/spoonbill/migrations/postgresql/`, provider initialization DDL, `scripts/export-browser-auth-schema.mjs` |
 | Coordinator / actions | `modules/spoonbill/src/main/scala/spoonbill/auth/BrowserAuthentication.scala`, `action/Action.scala`, `ActionForms.scala`, related action and coordinator specs |

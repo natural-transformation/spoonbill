@@ -160,6 +160,11 @@
   - Logout receives the session token when the session cookie holds one. A
     session cookie that is no token arrives as `None`, so logout stays
     binding-wide; the callback used to receive the cookie's text.
+- New module `spoonbill-auth-testkit` (package `spoonbill.auth.testkit`): the
+  provider-independent laws of browser persistence
+  (`BrowserPersistenceConformance`, `BrowserReplacementConformance`) and their
+  fixture contract, which the tests of both providers run. They used to be test
+  sources that each provider's test project compiled in, in `spoonbill.auth`.
 - Fix: two views with different ids could share one state storage entry and
   one development render file, since both keys joined the ids with a hyphen:
   device `a-b` with session `c` and device `a` with session `b-c` gave the same

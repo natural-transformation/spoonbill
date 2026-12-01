@@ -159,7 +159,7 @@ Useful focused specs are
 [external provider compilation](../modules/spoonbill/src/test/scala/replacementconsumer/ReplacementProviderBoundarySpec.scala),
 [dispatch](../modules/spoonbill/src/test/scala/spoonbill/action/ReplacementDispatchSpec.scala),
 [fixed output](../modules/spoonbill/src/test/scala/spoonbill/internal/ReplacementOutputSpec.scala),
-[shared provider laws](../misc/browser-auth-conformance/BrowserReplacementConformance.scala),
+[shared provider laws](../modules/auth-testkit/src/main/scala/spoonbill/auth/testkit/BrowserReplacementConformance.scala),
 [deferred retirement in native IO](../examples/browser-auth/src/test/scala/spoonbill/internal/ReplacementRetirementIOSpec.scala),
 [native IO coordinator coverage](../interop/ce3/src/test/scala/spoonbill/auth/BrowserCoordinatorGateIOSpec.scala),
 and [native IO example coverage](../examples/browser-auth/src/test/scala/example/browserauth/MemoryAccountsIOSpec.scala).

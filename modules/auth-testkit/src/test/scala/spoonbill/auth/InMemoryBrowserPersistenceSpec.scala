@@ -10,6 +10,7 @@ import scala.util.Using
 import spoonbill.core.auth.{BrowserChallenge, BrowserPersistenceLimits, BrowserReplacementPredecessor, HostPrincipal}
 import spoonbill.Qsid
 import spoonbill.action.InvocationBinding
+import spoonbill.auth.testkit.{BrowserPersistenceConformance, BrowserReplacementConformance, BrowserTestSecrets}
 import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
 import spoonbill.security.transaction.{OperationError, OperationProtocolException, TransactionFailure}
 import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
