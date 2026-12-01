@@ -1,6 +1,6 @@
 # ADR 0008 — Browser authority and provider boundaries
 
-**Status** — Proposed for 12.0. The domain laws below describe the current models. The PostgreSQL lock-order exceptions await a database run against the maintenance change in `495c3cd4`. V8 is a planned migration.
+**Status** — Proposed for 12.0. The domain laws describe the current models. PostgreSQL verification covers the lock-order rules and exceptions below. V8 remains a planned migration.
 
 ## Context
 
@@ -46,20 +46,20 @@ A view record has a canonical view key, a binding digest, a nonnegative epoch an
 
 Admission, output and snapshot writes check the current authoritative record at their own operation boundary. Reclamation must preserve floors above values that a removed row reached. Otherwise recreation could make a previously released fence or a retired generation valid again.
 
-### PostgreSQL lock order under review
+### PostgreSQL lock order
 
 For managed `JdbcBrowserPersistence` domain transactions, the intended order is **realm admission → ceremony → host → slot → view**, followed by delivery material where used. Each operation takes the stages it needs. The provider's `transaction` helper takes exclusive admission for the realm and namespace before checking enrollment. After enrollment, an eligible concurrent check may take shared admission when configured. Such a check can update `last_seen` on locked slot and view rows. A transaction can revisit an exact row it holds. A first lock on another row still has to respect the order. Preserve explicit `FOR UPDATE` reads and generation-conditional writes. [JDBC provider](../../modules/security-jdbc/src/main/scala/spoonbill/security/jdbc/JdbcBrowserPersistence.scala) · [Contention tests](../../modules/security-jdbc/src/test/scala/spoonbill/security/jdbc/JdbcBrowserLockOrderSpec.scala)
 
 The public `JdbcBrowserSessions.logout`, `revoke` and `releaseView` methods use a separate transaction helper. They rely on row locks and skip realm admission and enrollment. Holding the realm advisory lock therefore excludes conflicting admissions on that key. These cleanup calls can still reach the affected rows and contend there. [Low-level session operations](../../modules/security-jdbc/src/main/scala/spoonbill/security/jdbc/JdbcBrowserSessions.scala)
 
-| Path | Scope and evidence required for acceptance |
+| Path | Scope and evidence |
 | --- | --- |
 | Ordinary and replacement begin | These paths may insert a freshly issued ceremony after locking current authority. The plain insert must use the returned key and finish while a previous ceremony on the same view is locked. The exception depends on the absence of an outgoing foreign key on the ceremony or replacement table. An upsert can lock a conflicting row and needs its own analysis. [Admission tests](../../modules/security-jdbc/src/test/scala/spoonbill/security/jdbc/JdbcBrowserAdmissionLockSpec.scala) · [Fresh-key test](../../modules/security-jdbc/src/test/scala/spoonbill/security/jdbc/JdbcBrowserForeignKeyLockSpec.scala) |
 | Due admission sweep | A due sweep takes set-based locks and reclaims children before parents under exclusive realm admission. It may precede the request's own host or slot locks. While the view delete is blocked, an independent shared advisory probe on the same realm and namespace key must fail. After commit the probe must succeed, and the recreated slot generation and first owned view epoch must reflect reclamation. [Retention implementation](../../modules/security-jdbc/src/main/scala/spoonbill/security/jdbc/JdbcBrowserRetention.scala) · [Sweep test](../../modules/security-jdbc/src/test/scala/spoonbill/security/jdbc/JdbcBrowserAdmissionLockSpec.scala) |
 | Child inserts | Account for the implicit parent lock on each edge. Session and view reference slot, material references ceremony, completion references session, and snapshot references view. On each parent an independent transaction must be able to take `FOR NO KEY UPDATE`, see a conflict on `FOR UPDATE NOWAIT`, then take `FOR UPDATE` after the child transaction commits. [Foreign-key tests](../../modules/security-jdbc/src/test/scala/spoonbill/security/jdbc/JdbcBrowserForeignKeyLockSpec.scala) |
 | Maintenance | Resolve all eligible hosts before deleting delivery material. While maintenance waits on the live host, all four material rows must be independently lockable. After commit, the expired row and both host-denied rows must be gone and the live credential must still be deliverable. The fixture runs between retention sweeps to isolate the cause of deletion. [Maintenance test](../../modules/security-jdbc/src/test/scala/spoonbill/security/jdbc/JdbcBrowserLockOrderSpec.scala) |
 
-Acceptance requires the lock suites and JDBC provider suite to execute against PostgreSQL. Per-transaction traces give statement order. Independent lock probes and committed effects establish which rows were held or removed.
+On `c6f6f6fc`, all 193 cases in the four lock suites and JDBC browser persistence suite passed against disposable PostgreSQL. The fresh-insert exception covers ordinary and replacement begin under the tested foreign-key layout. The due-sweep exception applies while exclusive realm admission is held. During mixed-material maintenance, independent transactions could lock all four material rows while maintenance waited for the live host. [PostgreSQL CI run](https://github.com/natural-transformation/spoonbill/actions/runs/46729919941/job/142938132749#step:4:1)
 
 ### Planned V8 schema
 
