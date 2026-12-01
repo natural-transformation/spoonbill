@@ -13,13 +13,13 @@ import spoonbill.core.auth.{
 }
 import spoonbill.Qsid
 import spoonbill.action.*
-import spoonbill.effect.Effect
+import spoonbill.effect.{Effect, Reporter}
 import spoonbill.effect.syntax.*
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.sensitive.SensitiveAccess
 import spoonbill.server.*
 import spoonbill.snapshot.{ObservedSnapshotWrites, ViewSnapshotSession}
-import spoonbill.state.{BoundedPresentationStore, StateStorage}
+import spoonbill.state.{BoundedPresentationStore, PresentationStore}
 import spoonbill.web.Request
 
 /**
@@ -35,16 +35,24 @@ final case class BrowserPresentation[S, P](
   connected: (S, Option[P], Option[BrowserContinuation]) => S
 )
 
-/** Validates that a service still uses the exact coherent installation. */
-trait BrowserSecurityInstallation[F[_], S] {
-  private[spoonbill] def validate[M](config: SpoonbillServiceConfig[F, S, M]): Unit
+/**
+ * The runtime receives access control, completion and presentation from a single
+ * coordinator. A bundle has no independently replaceable components.
+ */
+final class BrowserSecurityBundle[F[_], S] private[auth] (coordinator: BrowserAuthentication[F, S, ?]) {
+  require(coordinator != null, "Missing browser authentication coordinator")
+  private[spoonbill] def access: SessionAccessControl[F, S] = coordinator.access
+  private[spoonbill] def completion: AuthenticationCompletionConfig[F] = coordinator.completion
+  private[spoonbill] def presentationStore: PresentationStore[F, S] = coordinator.store
 }
 
 /**
  * One local coordinator for a provider's fenced view ownership domain.
  * Password/factor policy and the atomic host transaction remain application
  * concerns. Construction performs no I/O or starts any background work. The
- * application owns close(), including on startup failure.
+ * application owns close(), including on startup failure. The constructor's
+ * reporter receives coordinator diagnostics from the first operation. Pass the
+ * service's reporter here too when both should use the same destination.
  */
 final class BrowserAuthentication[F[_], S, P](
   val persistence: BrowserPersistence[F, P],
@@ -57,8 +65,10 @@ final class BrowserAuthentication[F[_], S, P](
   snapshots: BrowserView[P] => Option[ViewSnapshotSession[F, S]] = (_: BrowserView[P]) =>
     Option.empty[ViewSnapshotSession[F, S]],
   samePrincipal: (P, P) => Boolean = (left: P, right: P) => left == right,
-  onCapacityWarning: BrowserCapacityWarning => Unit = (_: BrowserCapacityWarning) => ()
+  onCapacityWarning: BrowserCapacityWarning => Unit = (_: BrowserCapacityWarning) => (),
+  reporter: Reporter = Reporter.PrintReporter
 )(using F: Effect[F]) {
+  require(reporter != null, "Missing browser authentication reporter")
   require(configuration.scope == persistence.scope, "Browser/provider scope mismatch")
   require(persistence.capabilities.atomicHostPreparation, "Provider cannot atomically prepare with the host store")
   private val shared = persistence.capabilities.ownership == BrowserOwnership.SharedViews
@@ -75,7 +85,7 @@ final class BrowserAuthentication[F[_], S, P](
     // One slot beyond the cap for maintenance, which revalidates one view at a time.
     readCapacity = concurrency.fold(1)(_.maxConcurrentChecks + 1)
   )
-  private val store = new BoundedPresentationStore[F, S](storageLimits, clock)
+  private[auth] val store = new BoundedPresentationStore[F, S](storageLimits, clock)
   private final class Attached(val view: BrowserView[P]) {
     var lease = Option.empty[store.Lease]
     private val lifecycle = new AtomicReference(BrowserViewMachine.initial)
@@ -116,7 +126,6 @@ final class BrowserAuthentication[F[_], S, P](
   // Non-secret stamps live only while corresponding local presentation remains.
   private var previous = Map.empty[Qsid, (BrowserAuthorityStamp, spoonbill.core.security.ViewFence)]
   private val stopped  = new AtomicBoolean()
-  private var reporter: spoonbill.effect.Reporter = spoonbill.effect.Reporter.PrintReporter
   private var warned = Map.empty[String, Boolean]
 
   private def observeCapacity(): F[Unit] = persistence.capacity.flatMap {
@@ -134,12 +143,18 @@ final class BrowserAuthentication[F[_], S, P](
     case Left(_) => F.delay(reporter.warning("Browser capacity observation unavailable"))
   }.recover { case scala.util.control.NonFatal(error) => reporter.error("Browser capacity observer failed", error) }
 
-  private def denied[A]: F[A]                                           = F.fail(new SessionAccessDenied)
-  private def requireResult[A](result: Either[BrowserFailure, A]): F[A] = result.fold(_ => denied, F.pure)
+  private val refusals = new BrowserRefusalDiagnostics(reporter)
+  private def denied[A]: F[A] = F.fail(new SessionAccessDenied)
+  private def onProviderRefusal[A](operation: String, failure: BrowserFailure)(fallback: => F[A]): F[A] =
+    F.delay(refusals.record(operation, failure)).flatMap(_ => fallback)
+  private def requireResult[A](result: Either[BrowserFailure, A], operation: String): F[A] = result match {
+    case Right(value)  => F.pure(value)
+    case Left(failure) => onProviderRefusal(operation, failure)(denied[A])
+  }
   private def principal(identity: BrowserIdentity[P]): Option[P]        = identity.principal.map(_.value)
   private def tokens(request: Request.Head): Option[(BrowserBindingSecret, Option[BrowserSessionToken])] = {
     val names = Set(configuration.bindingCookieName, configuration.sessionCookieName)
-    val pairs = Option(request.renderedCookie).toSeq.flatMap(_.split(';')).map(_.trim).filter(_.nonEmpty)
+    val pairs = request.renderedCookie.toSeq.flatMap(_.split(';')).map(_.trim).filter(_.nonEmpty)
     val decoded =
       pairs.map(pair => scala.util.Try(java.net.URLDecoder.decode(pair.takeWhile(_ != '='), "UTF-8")).toOption)
     val duplicates = names.exists(name => decoded.count(_.contains(name)) > 1)
@@ -154,7 +169,7 @@ final class BrowserAuthentication[F[_], S, P](
   }
   private def capture(request: Request.Head, activate: Boolean): F[BrowserIdentity[P]] =
     tokens(request).fold(denied[BrowserIdentity[P]]) { case (binding, token) =>
-      persistence.capture(binding, token, activate).flatMap(requireResult)
+      persistence.capture(binding, token, activate).flatMap(requireResult(_, "capture"))
     }
   private def invalidate(value: Attached): F[Unit] = value.lease.fold(F.unit)(_.invalidate())
   private def reclaimLocalHistory(): F[Unit] = store.reclaimAbsentHistory().map { retained =>
@@ -202,7 +217,8 @@ final class BrowserAuthentication[F[_], S, P](
     def authority: F[BrowserIdentity[P]] =
       persistence.authorize(value.view).recoverF { case error => fail(error) }.flatMap {
         case Right(identity) if value.view.identity.sameAuthority(identity) => F.pure(identity)
-        case _                                                              => deny
+        case Right(_) => deny
+        case Left(failure) => onProviderRefusal("authorize", failure)(deny[BrowserIdentity[P]])
       }
   }
   private def check(value: Attached): F[BrowserIdentity[P]] = new Observation(value, read = false).authority
@@ -277,13 +293,12 @@ final class BrowserAuthentication[F[_], S, P](
     }
   }
 
-  private val access: SessionAccessControl[F, S] = new SessionAccessControl[F, S] {
-    override private[spoonbill] def securityInstallation: Option[BrowserSecurityInstallation[F, S]] = Some(installation)
+  private[auth] val access: SessionAccessControl[F, S] = new BrowserSessionAccessControl[F, S] {
     def authorizeHttp(request: Request.Head, state: S): F[Unit] = tokens(request) match {
       case None => denied
       case Some((binding, token)) =>
         checkTurn(binding) {
-          persistence.inspectPrincipal(binding, token).flatMap(requireResult).flatMap { current =>
+          persistence.inspectPrincipal(binding, token).flatMap(requireResult(_, "inspectPrincipal")).flatMap { current =>
             if (presentation.allowed(state, current)) F.unit else denied
           }
         }
@@ -292,14 +307,15 @@ final class BrowserAuthentication[F[_], S, P](
       Option.when(shared)(gate {
         tokens(request)
           .fold(denied[Option[P]]) { case (binding, token) =>
-            persistence.inspectPrincipal(binding, token).flatMap(requireResult)
+            persistence.inspectPrincipal(binding, token).flatMap(requireResult(_, "inspectPrincipal"))
           }
           .flatMap { observed =>
             if (!presentation.allowed(state, observed)) denied
             else
               capture(request, activate = false).flatMap { identity =>
                 if (!presentation.allowed(state, principal(identity))) denied
-                else persistence.registerView(identity, qsid).flatMap(requireResult).flatMap(_ => observeCapacity())
+                else persistence.registerView(identity, qsid)
+                  .flatMap(requireResult(_, "registerView")).flatMap(_ => observeCapacity())
               }
           }
       })
@@ -321,7 +337,7 @@ final class BrowserAuthentication[F[_], S, P](
       denied
     else
       reclaimLocalHistory().flatMap(_ => capture(request, activate = true)).flatMap { identity =>
-        persistence.claim(identity, qsid, owner, existingOnly).flatMap(requireResult).flatMap { view =>
+        persistence.claim(identity, qsid, owner, existingOnly).flatMap(requireResult(_, "claim")).flatMap { view =>
           val value = new Attached(view)
           owned += owner -> value
           val old     = attached.values.find(_.view.qsid == qsid)
@@ -335,7 +351,7 @@ final class BrowserAuthentication[F[_], S, P](
           val retire = if (discard) old.fold(F.unit)(previous => detach(previous)) else F.unit
           val prepare = retire.flatMap { _ =>
             if (discard) prior.fold(F.unit)(value => store.invalidate(qsid, value._2)) else F.unit
-          }.flatMap(_ => store.storage.exists(qsid.deviceId, qsid.sessionId)).flatMap { exists =>
+          }.flatMap(_ => store.exists(qsid.deviceId, qsid.sessionId)).flatMap { exists =>
             if (!exists || discard) {
               // A changed identity cannot inherit any previous presentation nodes.
               if (exists) denied[Boolean]
@@ -352,7 +368,7 @@ final class BrowserAuthentication[F[_], S, P](
               old
                 .fold(F.unit)(previous => detach(previous))
                 .flatMap(_ => persistence.authorize(view))
-                .flatMap(requireResult)
+                .flatMap(requireResult(_, "authorize"))
                 .flatMap { current =>
                   if (!identity.sameAuthority(current)) denied[Unit] else lease.publish()
                 }
@@ -373,7 +389,7 @@ final class BrowserAuthentication[F[_], S, P](
                                 handoff,
                                 BrowserReplacementInvocation.capture(actual.view, binding)
                               )
-                              .flatMap(requireResult)
+                              .flatMap(requireResult(_, "admitReplacementCompletion"))
                               .map { control =>
                                 actual.markRetiring(BrowserViewMachine.Retirement.ReplacementCompleted)
                                 control
@@ -406,7 +422,9 @@ final class BrowserAuthentication[F[_], S, P](
                               if (presentation.allowed(current, who) && presentation.allowed(candidate, who))
                                 F.pure(result.receipt)
                               else observation.deny
-                            case _ => observation.deny
+                            case Right(_) => observation.deny
+                            case Left(failure) =>
+                              onProviderRefusal("observeWrite", failure)(observation.deny[SnapshotRevisionReceipt])
                           }
                         }
                         def commit(receipt: SnapshotRevisionReceipt, candidate: S): F[Unit] =
@@ -424,7 +442,7 @@ final class BrowserAuthentication[F[_], S, P](
                               actual.view.identity.sameAuthority(identity) &&
                               presentation.allowed(produced, who) && presentation.allowed(current, who)
                             }
-                            .flatMap(requireResult)
+                            .flatMap(requireResult(_, "admitOutputIf"))
                             .recoverF { case error => observation.fail(error) }
                         }
                       })
@@ -445,7 +463,7 @@ final class BrowserAuthentication[F[_], S, P](
                       }
                     def connected(state: S): F[S] = withView(owner) { actual =>
                       check(actual).flatMap { fresh =>
-                        persistence.pending(view).flatMap(requireResult).flatMap { continuation =>
+                        persistence.pending(view).flatMap(requireResult(_, "pending")).flatMap { continuation =>
                           F.delay(presentation.connected(state, principal(fresh), continuation)).flatMap { result =>
                             if (presentation.allowed(result, principal(fresh))) F.pure(result) else denied
                           }
@@ -481,7 +499,7 @@ final class BrowserAuthentication[F[_], S, P](
       }
   }
 
-  private val completion = AuthenticationCompletionConfig[F](
+  private[auth] val completion = AuthenticationCompletionConfig[F](
     configuration.bindingCookieName,
     configuration.sessionCookieName,
     configuration.allowedOrigins,
@@ -490,7 +508,7 @@ final class BrowserAuthentication[F[_], S, P](
     (id, binding) => gate(persistence.deliver(id, binding)),
     (binding, token) =>
       gate {
-        persistence.logout(binding, token).flatMap(requireResult).flatMap { _ =>
+        persistence.logout(binding, token).flatMap(requireResult(_, "logout")).flatMap { _ =>
           val revoked = attached.values.filter(_.view.identity.binding == binding).toVector
           revoked.foldLeft(F.unit)((done, value) => done.flatMap(_ => detach(value)))
         }
@@ -498,7 +516,7 @@ final class BrowserAuthentication[F[_], S, P](
     logoutRedirect = Some(configuration.logoutRedirect),
     replacement = replacementSupport.map { provider =>
       AuthenticationReplacementConfig[F](
-        request => gate(provider.replacementPending(request).flatMap(requireResult)),
+        request => gate(provider.replacementPending(request).flatMap(requireResult(_, "replacementPending"))),
         request =>
           gate {
             provider.recoverReplacement(request).flatMap {
@@ -507,69 +525,40 @@ final class BrowserAuthentication[F[_], S, P](
               case Right(BrowserReplacementRecovery.NotCommitted) =>
                 F.pure(AuthenticationReplacementRecovery.NotCommitted)
               case Right(BrowserReplacementRecovery.Deliver(delivery)) =>
-                provider.deliverReplacement(request, delivery).map {
-                  case Right(token) => AuthenticationReplacementRecovery.Deliver(token)
-                  case _            => AuthenticationReplacementRecovery.Unavailable
+                provider.deliverReplacement(request, delivery).flatMap {
+                  case Right(token) => F.pure(AuthenticationReplacementRecovery.Deliver(token))
+                  case Left(failure) =>
+                    onProviderRefusal("deliverReplacement", failure) {
+                      F.pure(AuthenticationReplacementRecovery.Unavailable)
+                    }
                 }
-              case _ => F.pure(AuthenticationReplacementRecovery.Unavailable)
+              case Right(BrowserReplacementRecovery.CommittedUnavailable) =>
+                F.pure(AuthenticationReplacementRecovery.Unavailable)
+              case Left(failure) =>
+                onProviderRefusal("recoverReplacement", failure)(F.pure(AuthenticationReplacementRecovery.Unavailable))
             }
           },
         (binding, token) =>
           gate {
             if (token.isEmpty) F.pure(false)
-            else persistence.capture(binding, token, activate = true).map(_.exists(_.host.nonEmpty))
+            else persistence.capture(binding, token, activate = true).flatMap {
+              case Right(identity) => F.pure(identity.host.nonEmpty)
+              case Left(failure)   => onProviderRefusal("capture", failure)(F.pure(false))
+            }
           }
       )
     }
   )
-  private val installation = new BrowserSecurityInstallation[F, S] {
-    def validate[M](config: SpoonbillServiceConfig[F, S, M]): Unit = {
-      require(config.sessionAccessControl.exists(_ eq access), "Browser access control was replaced")
-      require(config.authenticationCompletion.exists(_ eq completion), "Browser completion configuration was replaced")
-      require(config.stateStorage eq store.storage, "Browser presentation storage was replaced")
-      require(
-        config.webSocketEnabled && !config.webSocketCompressionEnabled,
-        "Browser authentication requires uncompressed WebSocket"
-      )
-    }
-  }
-  def configure[M](base: SpoonbillServiceConfig[F, S, M]): SpoonbillServiceConfig[F, S, M] = {
-    require(
-      base.sessionAccessControl.isEmpty && base.authenticationCompletion.isEmpty && base.stateStorage == null &&
-        base.browserSecurityInstallation.isEmpty,
-      "Browser security must be installed once as one coherent bundle"
-    )
-    reporter = base.reporter
-    val result = base.copy(
-      sessionAccessControl = Some(access),
-      authenticationCompletion = Some(completion),
-      stateStorage = store.storage,
-      browserSecurityInstallation = Some(installation)
-    )(base.executionContext)
-    installation.validate(result)
-    result
-  }
+  private val securityBundle = new BrowserSecurityBundle(this)
+
+  /** Service wiring for this coordinator. The caller retains responsibility for close(), including on startup failure. */
+  def bundle(): BrowserSecurityBundle[F, S] = securityBundle
+
   def begin(context: PublicActionContext, purpose: String = "sign-in"): F[Either[BrowserFailure, BrowserCeremony]] =
     withView(context.connectionId)(value => check(value).flatMap(_ => persistence.begin(value.view, purpose))
       .flatMap(result => observeCapacity().map(_ => result))).recover {
       case _: SessionAccessDenied => Left(BrowserFailure.Denied)
     }
-
-  /**
-   * Ordinary sign-in stays supported; authenticated security changes use
-   * beginReplacement.
-   */
-  @deprecated("Use beginReplacement for authenticated security changes; begin is for ordinary sign-in", "5.1.0")
-  def begin(context: AuthenticatedActionContext[P]): F[Either[BrowserFailure, BrowserCeremony]] =
-    begin(context: PublicActionContext, "sign-in")
-
-  /**
-   * Ordinary sign-in stays supported; authenticated security changes use
-   * beginReplacement.
-   */
-  @deprecated("Use beginReplacement for authenticated security changes; begin is for ordinary sign-in", "5.1.0")
-  def begin(context: AuthenticatedActionContext[P], purpose: String): F[Either[BrowserFailure, BrowserCeremony]] =
-    begin(context: PublicActionContext, purpose)
 
   def resume(
     context: PublicActionContext,
@@ -580,38 +569,10 @@ final class BrowserAuthentication[F[_], S, P](
       check(value).flatMap(_ => persistence.resume(value.view, id, purpose))
     ).recover { case _: SessionAccessDenied => Left(BrowserFailure.Denied) }
 
-  /**
-   * Resume a replacement through resumeReplacement instead of an ordinary
-   * ceremony.
-   */
-  @deprecated("Use resumeReplacement for authenticated security changes; resume is for ordinary sign-in", "5.1.0")
-  def resume(context: AuthenticatedActionContext[P], id: CeremonyId): F[Either[BrowserFailure, BrowserCeremony]] =
-    resume(context: PublicActionContext, id, "sign-in")
-
-  /**
-   * Resume a replacement through resumeReplacement instead of an ordinary
-   * ceremony.
-   */
-  @deprecated("Use resumeReplacement for authenticated security changes; resume is for ordinary sign-in", "5.1.0")
-  def resume(
-    context: AuthenticatedActionContext[P],
-    id: CeremonyId,
-    purpose: String
-  ): F[Either[BrowserFailure, BrowserCeremony]] =
-    resume(context: PublicActionContext, id, purpose)
-
   def recover(context: PublicActionContext, id: CeremonyId): F[Either[BrowserFailure, BrowserRecovery]] =
     withView(context.connectionId)(value => check(value).flatMap(_ => persistence.recover(value.view, id))).recover {
       case _: SessionAccessDenied => Left(BrowserFailure.Denied)
     }
-
-  /**
-   * Replacement reconciliation uses the fixed recovery outcome and transport
-   * boundary.
-   */
-  @deprecated("Use recoverReplacementOutcome for authenticated replacement; recover is for ordinary sign-in", "5.1.0")
-  def recover(context: AuthenticatedActionContext[P], id: CeremonyId): F[Either[BrowserFailure, BrowserRecovery]] =
-    recover(context: PublicActionContext, id)
 
   /**
    * Resolve a server-owned view for a host transaction. The provider must

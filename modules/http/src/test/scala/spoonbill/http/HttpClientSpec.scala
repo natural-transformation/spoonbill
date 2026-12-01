@@ -47,7 +47,7 @@ class HttpClientSpec extends AsyncFreeSpec {
 
     "should properly send GET requests over TLS" in withTlsServer { (port, context, group) =>
       for {
-        client             <- HttpClient.create[Future, Array[Byte]](sslContext = context, group = group)
+        client             <- HttpClient.create[Future, Array[Byte]](sslContext = context, group = Some(group))
         response           <- client(Method.Get, URI.create(s"https://127.0.0.1:$port/hello"), Seq.empty, Some(0L), Stream.empty)
         strictResponseBody <- response.body.fold(Array.empty[Byte])(_ ++ _)
         utf8Body            = strictResponseBody.asUtf8String

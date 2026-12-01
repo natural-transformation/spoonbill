@@ -17,7 +17,7 @@ import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.effect.{Effect, Queue, Stream}
 import spoonbill.internal.TimerTestSupport.{Reports, Worker}
 import spoonbill.core.security.Identifiers.ConnectionId
-import spoonbill.server.{SessionAccessDenied, SpoonbillServiceConfig, StateLoader}
+import spoonbill.server.{SessionAccessDenied, SessionMode, SpoonbillServiceConfig, StateLoader}
 import spoonbill.state.{StateManager, StateStorage}
 import spoonbill.state.javaSerialization._
 import spoonbill.testExecution.defaultExecutor
@@ -50,24 +50,24 @@ class SessionsServiceSpec extends AnyFlatSpec with Matchers {
       configuration,
       clock = () => time.get()
     )
-    val config = browser.configure(
-      SpoonbillServiceConfig[Future, String, Any](
-        stateLoader = (_, request) => {
-          loaded.incrementAndGet()
-          if (failLoad.get()) Future.failed(new IllegalStateException("Synthetic loader failure"))
-          else Future.successful("loaded:" + request.header("X-Marker").getOrElse("missing"))
-        },
-        router = Router[Future, String](
-          PartialFunction.empty,
-          {
-            case path if path.asPath.mkString == "/login" =>
-              state => Future.successful("login:" + path.param("continue").getOrElse("") + ":" + state)
-            case path if path.asPath.mkString == "/help"    => state => Future.successful("help:" + state)
-            case path if path.asPath.mkString == "/private" => _ => Future.successful("private")
-          }
-        ),
-        document = state => Html(body(div(state)))
-      )
+    val bundle = browser.bundle()
+    val config = SpoonbillServiceConfig[Future, String, Any](
+      sessionMode = SessionMode.BrowserAuth(bundle),
+      stateLoader = (_, request) => {
+        loaded.incrementAndGet()
+        if (failLoad.get()) Future.failed(new IllegalStateException("Synthetic loader failure"))
+        else Future.successful("loaded:" + request.header("X-Marker").getOrElse("missing"))
+      },
+      router = Router[Future, String](
+        PartialFunction.empty,
+        {
+          case path if path.asPath.mkString == "/login" =>
+            state => Future.successful("login:" + path.param("continue").getOrElse("") + ":" + state)
+          case path if path.asPath.mkString == "/help"    => state => Future.successful("help:" + state)
+          case path if path.asPath.mkString == "/private" => _ => Future.successful("private")
+        }
+      ),
+      document = state => Html(body(div(state)))
     )
     val service = new SessionsService(config, new PageService(config))
     def request(path: String, marker: String = "current", origin: String = "https://app.example") =
@@ -85,11 +85,11 @@ class SessionsServiceSpec extends AnyFlatSpec with Matchers {
       await(service.initAppState(qsid, request(path, "http")))
     def losePresentation(): Unit = {
       val guard = await(
-        config.sessionAccessControl.get.open(qsid, request("/"), ConnectionId.fromUuid(UUID.randomUUID()))
+        bundle.access.open(qsid, request("/"), ConnectionId.fromUuid(UUID.randomUUID()))
       )
       await(guard.close())
       time.set(time.get().plusSeconds(121))
-      await(config.stateStorage.exists(qsid.deviceId, qsid.sessionId)) shouldBe false
+      await(bundle.presentationStore.exists(qsid.deviceId, qsid.sessionId)) shouldBe false
     }
     def attach(location: String): SessionStart.Attached[Future] =
       await(service.createAppIfNeeded(qsid, handshake(location), Stream.endless[Future, String])) match {
@@ -105,7 +105,7 @@ class SessionsServiceSpec extends AnyFlatSpec with Matchers {
       frames
     }
     def state: String = await(
-      await(config.stateStorage.get(qsid.deviceId, qsid.sessionId)).read[String](Id.TopLevel)
+      await(bundle.presentationStore.get(qsid.deviceId, qsid.sessionId)).read[String](Id.TopLevel)
     ).get
     def close(): Unit = await(browser.close())
   }
@@ -132,6 +132,22 @@ class SessionsServiceSpec extends AnyFlatSpec with Matchers {
     // An attach never builds a state. The page reloads and is rendered again.
     Await.result(sessionsService.createAppIfNeeded(qsid, request, incomingStream), 3.seconds) shouldBe SessionStart.Reload()
     Await.result(sessionsService.getApp(qsid), 3.seconds) shouldBe None
+  }
+
+  it should "allocate independent default legacy storage for services that reuse a configuration" in {
+    spoonbill.SystemPropertyFixture.withSystemProperty("spoonbill.dev", "false") {
+      val config = SpoonbillServiceConfig[Future, String, Any](stateLoader = StateLoader.default("first page"))
+      val first  = new SessionsService(config, new PageService(config))
+      val second = new SessionsService(config, new PageService(config))
+      val qsid   = Qsid.of("device", UUID.randomUUID().toString)
+      val head   = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
+      await(first.initAppState(qsid, head)) shouldBe "first page"
+      await(second.createAppIfNeeded(qsid, head, Stream.endless[Future, String])) shouldBe SessionStart.Reload()
+      await(first.createAppIfNeeded(qsid, head, Stream.endless[Future, String])) match {
+        case attached: SessionStart.Attached[Future] => await(attached.release())
+        case _ => fail("The service that rendered the page must still be able to attach it")
+      }
+    }
   }
 
   it should "reconstruct an anonymous login route and continuation before the full DOM baseline and readiness" in withAnonymous {
@@ -214,7 +230,7 @@ class SessionsServiceSpec extends AnyFlatSpec with Matchers {
           intercept[IllegalStateException](f.attach("/login?continue=account"))
           f.failLoad.set(false)
         } else intercept[SessionAccessDenied](f.attach("//outside.example/login"))
-        await(f.config.stateStorage.exists(f.qsid.deviceId, f.qsid.sessionId)) shouldBe false
+        await(f.bundle.presentationStore.exists(f.qsid.deviceId, f.qsid.sessionId)) shouldBe false
         val attached = f.attach("/login?continue=account")
         try {
           f.ready(attached).find(_.startsWith("[19,")).get should include("login:account:loaded:current")
@@ -255,7 +271,9 @@ class SessionsServiceSpec extends AnyFlatSpec with Matchers {
       def exists(deviceId: DeviceId, sessionId: SessionId): Future[Boolean] =
         Future.successful(manager != null)
       def create(deviceId: DeviceId, sessionId: SessionId, state: Int): Future[StateManager[Future]] = {
-        manager = StateManager.cached[Future](Map(Id.TopLevel -> state), onDelete = _ => Future.failed(deleteFailure))
+        manager = StateManager.cached[Future](
+          Map(Id.TopLevel -> state), onDelete = Some(_ => Future.failed(deleteFailure))
+        )
         Future.successful(manager)
       }
       def get(deviceId: DeviceId, sessionId: SessionId): Future[StateManager[Future]] = Future.successful(manager)
@@ -265,7 +283,7 @@ class SessionsServiceSpec extends AnyFlatSpec with Matchers {
     import context.*
     val child = Component[Future, Int, Unit, Any](10)((_, _, state) => div(state.toString))
     val config = SpoonbillServiceConfig[Future, Int, Any](
-      stateStorage = storage,
+      sessionMode = SessionMode.Legacy(Some(storage)),
       stateLoader = StateLoader.default(0),
       document = state => Html(body(if (state == 0) child(()) else div("removed"))),
       reporter = reports,

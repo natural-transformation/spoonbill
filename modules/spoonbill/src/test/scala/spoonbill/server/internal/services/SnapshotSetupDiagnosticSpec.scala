@@ -70,8 +70,7 @@ class SnapshotSetupDiagnosticSpec extends AsyncFlatSpec with Matchers {
       }
       val config = SpoonbillServiceConfig[Future, String, Any](
         stateLoader = StateLoader.default(privateValue),
-        stateStorage = storage,
-        sessionAccessControl = Some(control),
+        sessionMode = SessionMode.CustomGuard(control, bootstrapStorage = Some(storage)),
         reporter = reporter
       )(executionContext)
       val service = new SessionsService(config, new PageService(config))

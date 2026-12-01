@@ -71,7 +71,7 @@ object ServerSocket {
     address: SocketAddress,
     backlog: Int = 0,
     bufferSize: Int = 8096,
-    group: AsynchronousChannelGroup = null,
+    group: Option[AsynchronousChannelGroup] = None,
     gracefulShutdown: Boolean = false
   )(f: RawDataSocket[F, B] => F[Unit])(implicit ec: ExecutionContext): F[ServerSocketHandler[F]] =
     bind(address, backlog, bufferSize, group = group).flatMap { server =>
@@ -163,11 +163,11 @@ object ServerSocket {
     socketAddress: SocketAddress,
     backlog: Int = 0,
     bufferSize: Int = 8096,
-    group: AsynchronousChannelGroup = null
+    group: Option[AsynchronousChannelGroup] = None
   ): F[ServerSocket[F, B]] =
     Effect[F].delay {
       val channel = AsynchronousServerSocketChannel
-        .open(group)
+        .open(group.orNull)
         .bind(socketAddress, backlog)
       new ServerSocket[F, B](channel, bufferSize)
     }

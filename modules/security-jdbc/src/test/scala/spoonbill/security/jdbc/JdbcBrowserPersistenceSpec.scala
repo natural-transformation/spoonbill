@@ -177,7 +177,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     hostExpiryNanos: Int = 0,
     held: Boolean = false,
     refreshSeconds: Long = 0,
-    limits: BrowserPersistenceLimits = BrowserPersistenceLimits()
+    val limits: BrowserPersistenceLimits = BrowserPersistenceLimits(),
+    successorSessionSeconds: Long = 600
   ) extends BrowserReplacementConformance.Fixture {
     private val url =
       sys.env.getOrElse("SPOONBILL_JDBC_TEST_URL", cancel("Use the owned disposable PostgreSQL test database"))
@@ -530,7 +531,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       predecessorSessionId: UUID,
       fail: Boolean = false
     ): Future[Either[TransactionFailure, CommittedReplacement]] =
-      replaceWith(persistence, ceremony, invocation, predecessorSessionId, fail = fail)
+      replaceWith(persistence, ceremony, invocation, predecessorSessionId, fail = fail,
+        sessionSeconds = successorSessionSeconds)
 
     def replaceWith(
       provider: JdbcBrowserPersistence[Future, String],
@@ -581,6 +583,14 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       view: BrowserView[String]
     ): Future[Either[TransactionFailure, VerifiedSuccessorCompletion]] =
       persistence.withSuccessorCompletion(view)((_, completion) => completion)
+    def revokeHost(view: BrowserView[String]): Unit = Using.resource(source.getConnection) { connection =>
+      Using.resource(connection.prepareStatement(
+        "UPDATE spoonbill_auth_test_host SET enabled=FALSE WHERE realm=? AND id=?"
+      )) { query =>
+        query.setString(1, realm); query.setObject(2, view.identity.sessionId.get)
+        query.executeUpdate() shouldBe 1
+      }
+    }
     def deliveryMaterials: Long                  = retained("spoonbill_auth_material").toLong
     def exhaustedRecoveryFailure: BrowserFailure = BrowserFailure.Expired
     def committedSessions: Int = Using.resource(source.getConnection) { connection =>
@@ -592,6 +602,20 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           }
       }
     }
+    def committedReplacements(bindingHash: Sha256Digest, generation: Long): Int =
+      Using.resource(source.getConnection) { connection =>
+        Using.resource(connection.prepareStatement(
+          """SELECT count(*) FROM spoonbill_browser_replacement
+            WHERE realm=? AND namespace=? AND binding_hash=? AND generation=?
+              AND successor_session_id IS NOT NULL"""
+        )) { query =>
+          query.setString(1, realm); query.setString(2, "session")
+          query.setBytes(3, bindingHash.bytes); query.setLong(4, generation)
+          Using.resource(query.executeQuery()) { rows =>
+            rows.next(); rows.getInt(1)
+          }
+        }
+      }
     def retained(table: String, condition: String = "TRUE"): Int = {
       require(
         Set(
@@ -635,6 +659,26 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           Using.resource(query.executeQuery()) { rows => rows.next() shouldBe true; rows.getTimestamp(1).toInstant }
       }
     }
+    def seedViewEpoch(view: BrowserView[String], epoch: Long): Unit =
+      Using.resource(source.getConnection) { connection =>
+        Using.resource(connection.prepareStatement(
+          "UPDATE spoonbill_browser_view SET epoch=? WHERE realm=? AND cookie_namespace='session' AND view_id=?"
+        )) { query =>
+          query.setLong(1, epoch); query.setString(2, realm); query.setString(3, BrowserView.key(view.qsid))
+          query.executeUpdate() shouldBe 1
+        }
+      }
+    def storedViewOwnership(view: BrowserView[String]): Option[(Long, Boolean)] =
+      Using.resource(source.getConnection) { connection =>
+        Using.resource(connection.prepareStatement(
+          "SELECT epoch,owner_id FROM spoonbill_browser_view WHERE realm=? AND cookie_namespace='session' AND view_id=?"
+        )) { query =>
+          query.setString(1, realm); query.setString(2, BrowserView.key(view.qsid))
+          Using.resource(query.executeQuery()) { rows =>
+            if (rows.next()) Some((rows.getLong(1), rows.getObject(2) != null)) else None
+          }
+        }
+      }
     /** The stored snapshot revision of a view. */
     def viewRevision(id: Qsid = qsid): Long = Using.resource(source.getConnection) { connection =>
       Using.resource(connection.prepareStatement(
@@ -700,26 +744,53 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     /**
      * A runner that holds its next transaction open after its body, before it
      * settles, once armed: skip transactions pass first. The transaction keeps
-     * its realm lock and staged writes while paused.
+     * its realm lock and staged writes while paused. An optional failure after
+     * resuming rolls back those staged writes.
      */
-    final class PausingRunner {
-      private val armed   = new AtomicReference(Option.empty[(Int, CountDownLatch, CountDownLatch)])
-      def arm(skip: Int = 0): (CountDownLatch, CountDownLatch) = {
+    final class PausingRunner(onPause: Connection => Unit = _ => ()) {
+      private val armed   = new AtomicReference(Option.empty[(Int, CountDownLatch, CountDownLatch, Boolean)])
+      def arm(skip: Int = 0, rollback: Boolean = false): (CountDownLatch, CountDownLatch) = {
         val latches = (new CountDownLatch(1), new CountDownLatch(1))
-        armed.set(Some((skip, latches._1, latches._2))); latches
+        armed.set(Some((skip, latches._1, latches._2, rollback))); latches
       }
       val runner: TransactionExecutor[Future, Direct, Connection] = new TransactionExecutor[Future, Direct, Connection] {
         val program     = TransactionProgram.direct
         val scopePolicy = TransactionScopePolicy.ThreadConfined
         def transact[A](body: Connection => A): Future[Either[TransactionFailure, A]] = outer.transact { connection =>
           val value = body(connection)
-          armed.getAndUpdate(_.map { case (skip, entered, resume) => (skip - 1, entered, resume) }) match {
-            case Some((0, entered, resume)) =>
-              armed.set(None); entered.countDown(); resume.await(15, TimeUnit.SECONDS)
+          val pending = armed.getAndUpdate(_.map { case (skip, entered, resume, rollback) =>
+            (skip - 1, entered, resume, rollback)
+          })
+          pending match {
+            case Some((0, entered, resume, rollback)) =>
+              armed.set(None)
+              onPause(connection)
+              entered.countDown()
+              resume.await(15, TimeUnit.SECONDS)
+              if (rollback) throw new IllegalStateException("Synthetic rollback after paused transaction body")
             case _ => ()
           }
           value
         }
+      }
+    }
+    /** Pause shared acquisition after its admission transaction has committed. */
+    final class ClaimPausingRunner {
+      val entered = new CountDownLatch(1)
+      val resume  = new CountDownLatch(1)
+      private val armed = new AtomicBoolean()
+      private val calls = new AtomicInteger()
+      def arm(): Unit = armed.set(true)
+      val runner = new TransactionExecutor[Future, Direct, Connection] {
+        val program     = TransactionProgram.direct
+        val scopePolicy = TransactionScopePolicy.ThreadConfined
+        def transact[A](body: Connection => A): Future[Either[TransactionFailure, A]] =
+          if (armed.get() && calls.incrementAndGet() == 2)
+            Future {
+              entered.countDown()
+              if (!resume.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("Acquisition barrier timed out")
+            }.flatMap(_ => outer.transact(body))
+          else outer.transact(body)
       }
     }
     def close(): Unit = {
@@ -734,6 +805,11 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
   protected def fixture(): BrowserReplacementConformance.Fixture = new Fixture
   override protected def fixture(limits: BrowserPersistenceLimits): BrowserReplacementConformance.Fixture =
     new Fixture(limits = limits)
+  override protected def fixture(
+    limits: BrowserPersistenceLimits,
+    successorSessionSeconds: Long
+  ): BrowserReplacementConformance.Fixture =
+    new Fixture(limits = limits, successorSessionSeconds = successorSessionSeconds)
   private val qsid                                               = Qsid.of("provider-device", "provider-view")
 
   private val tinyRetention = BrowserPersistenceLimits(
@@ -800,6 +876,38 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       db.committedSessions shouldBe 9
       accepted(await(provider.authorize(keeper))).principal.map(_.subject) shouldBe Some("subject")
     } finally await(provider.close())
+  }
+
+  it should "release a fresh view at the last slot generation only when its current session expires" in Using.resource(
+    new Fixture(exclusive = false, limits = BrowserPersistenceLimits(retention = BrowserRetentionPolicy(workIntervalSeconds = 1)))
+  ) { db =>
+    val provider = db.persistence
+    val start = db.clock.get()
+    val (_, oldToken, _) = retentionLogin(db, provider, binding, qsid, 2)
+    accepted(await(provider.logout(binding, Some(oldToken))))
+    // Reach the last generation via a normal activation, keeping the previous session in history.
+    Using.resource(db.source.getConnection) { connection =>
+      Using.resource(connection.prepareStatement(
+        "UPDATE spoonbill_browser_slot SET generation=? WHERE realm=? AND cookie_namespace='session' AND binding_hash=?"
+      )) { query =>
+        query.setLong(1, Long.MaxValue - 1)
+        query.setString(2, db.realm)
+        query.setBytes(3, binding.digest.bytes)
+        query.executeUpdate() shouldBe 1
+      }
+    }
+    val (current, token, _) = retentionLogin(db, provider, binding, qsid, 10)
+    current.identity.generation shouldBe Long.MaxValue
+    db.clock.set(start.plusSeconds(2))
+    await(provider.maintenance())
+    db.storedViewOwnership(current) shouldBe Some((current.epoch, true))
+    accepted(await(provider.authorize(current)))
+
+    db.clock.set(start.plusSeconds(10))
+    await(provider.maintenance())
+    db.storedViewOwnership(current) shouldBe Some((current.epoch + 1, false))
+    await(provider.capture(binding, Some(token), activate = false)).isLeft shouldBe true
+    accepted(await(provider.capture(bindingSecret("z" * 43), None, activate = false)))
   }
 
   it should "reject old same-binding identities views ceremonies delivery and late release after reclamation" in Using.resource(new Fixture) { db =>
@@ -1230,15 +1338,14 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         )
         try {
           val service = spoonbillService(
-            browser.configure(
-              SpoonbillServiceConfig[Future, Int, Any](
-                stateLoader = StateLoader.default(0),
-                document = _ => Html(body(div("denied")))
-              )
+            SpoonbillServiceConfig[Future, Int, Any](
+              stateLoader = StateLoader.default(0),
+              sessionMode = SessionMode.BrowserAuth(browser.bundle()),
+              document = _ => Html(body(div("denied")))
             )
           )
           (1 to 50).foreach { _ =>
-            val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, Stream.empty[Future, Bytes], "")
+            val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, Stream.empty[Future, Bytes])
             intercept[SessionAccessDenied](await(service.http(request)))
           }
           val usage = accepted(await(provider.usage()))
@@ -1343,12 +1450,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           clock = () => db.clock.get()
         )
       val browser = coordinator(db.persistence)
-      val base = SpoonbillServiceConfig[Future, String, Any](
-        stateLoader = StateLoader.default("fresh"),
-        document = page => Html(body(div(page)))
-      )
-      val configured            = browser.configure(base)
-      val access                = configured.sessionAccessControl.get
+      val bundle = browser.bundle()
+      val access = bundle.access
       def owner(): ConnectionId = ConnectionId.fromUuid(UUID.randomUUID())
       def request(token: Option[String] = None): HttpRequest[Future] = {
         val cookies = Seq(browser.configuration.bindingCookieName + "=" + binding.reveal) ++
@@ -1359,10 +1462,10 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           Seq("Origin" -> origin),
           None,
           Stream.empty[Future, Bytes],
-          cookies.mkString("; ")
+          Some(cookies.mkString("; "))
         )
       }
-      def manager = await(configured.stateStorage.get(qsid.deviceId, qsid.sessionId))
+      def manager = await(bundle.presentationStore.get(qsid.deviceId, qsid.sessionId))
       def invocation(connection: ConnectionId): InvocationBinding =
         new InvocationBinding(
           InvocationId.fromUuid(UUID.randomUUID()),
@@ -1387,7 +1490,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       }
       try {
         db.persistence.capabilities.ownership shouldBe BrowserOwnership.ExclusiveScope
-        await(configured.stateStorage.create(qsid.deviceId, qsid.sessionId, "fresh"))
+        await(bundle.presentationStore.create(qsid.deviceId, qsid.sessionId, "fresh"))
         val first = await(access.open(qsid, request(), owner()))
         first.ownershipEpoch shouldBe None
         val anonymous = manager
@@ -1405,7 +1508,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         val ceremony = accepted(await(browser.begin(context(anonymousOwner))))
         val receipt  = accepted(await(db.prepare(ceremony)))
         browser.complete(receipt) shouldBe UiOutcome.CommitAuthentication(receipt.completionId)
-        val credential = await(configured.authenticationCompletion.get.deliver(receipt.completionId, binding)).get
+        val credential = await(bundle.completion.deliver(receipt.completionId, binding)).get
         await(browser.authority.resolve(invocation(anonymousOwner))) shouldBe Left(AccessDenied.Unauthenticated)
         val staleManager = manager
         await(sameAnonymous.close())
@@ -1443,12 +1546,12 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         await(browser.close())
         val restarted = coordinator(db.fresh())
         try {
-          val nextConfig = restarted.configure(base)
-          val nextAccess = nextConfig.sessionAccessControl.get
+          val nextBundle = restarted.bundle()
+          val nextAccess = nextBundle.access
           val next       = await(nextAccess.resume(qsid, request(Some(credential.reveal)), owner()).get)
           next.ownershipEpoch should not be empty
           next.ownershipEpoch.get.toLong should be > resumed.ownershipEpoch.get.toLong
-          val nextManager = await(nextConfig.stateStorage.get(qsid.deviceId, qsid.sessionId))
+          val nextManager = await(nextBundle.presentationStore.get(qsid.deviceId, qsid.sessionId))
           await(nextManager.read[String](Id.TopLevel)) shouldBe Some("fresh")
           await(nextManager.read[String](child)) shouldBe None
           await(next.connected("fresh")) shouldBe "recovery codes"
@@ -1654,6 +1757,176 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     } finally await(provider.close())
   }
 
+  it should "preserve a winning takeover when an old release or retirement waits on another connection" in {
+    for (retire <- Vector(false, true)) Using.resource(new Fixture(exclusive = false)) { db =>
+      val pause = new db.PausingRunner
+      val peer  = db.withRunner(pause.runner)
+      val first = open(db.persistence)
+      val target = accepted(await(db.persistence.ownedViewPage())).views.head
+      val identity = accepted(await(peer.capture(binding, None, activate = false)))
+      // The first transaction admits the claim; hold the acquisition's writes
+      // and realm lock until the competing cleanup is demonstrably waiting.
+      val (entered, resume) = pause.arm(skip = 1)
+      try {
+        val claiming = peer.claim(identity, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true)
+        entered.await(10, TimeUnit.SECONDS) shouldBe true
+        val cleaning: Future[Unit] =
+          if (retire) db.persistence.retireView(target)(_ => true).map { result =>
+            result shouldBe Right(false)
+            ()
+          }
+          else db.persistence.release(first)
+        db.awaitLockWait("pg_advisory_xact_lock")
+        resume.countDown()
+        val next = accepted(await(claiming))
+        await(cleaning)
+        next.epoch shouldBe first.epoch + 1
+        db.storedViewOwnership(next) shouldBe Some((next.epoch, true))
+        accepted(await(peer.authorize(next)))
+        await(db.persistence.authorize(first)) shouldBe Left(BrowserFailure.Denied)
+      } finally { resume.countDown(); await(peer.close()) }
+    }
+  }
+
+  it should "claim beyond the released epoch when release or retirement wins on another connection" in {
+    for (retire <- Vector(false, true)) Using.resource(new Fixture(exclusive = false)) { db =>
+      val pause = new db.PausingRunner
+      val owner = db.withRunner(pause.runner)
+      val first = open(owner)
+      val target = accepted(await(owner.ownedViewPage())).views.head
+      val identity = accepted(await(db.persistence.capture(binding, None, activate = false)))
+      val (entered, resume) = pause.arm()
+      try {
+        val cleaning: Future[Unit] =
+          if (retire) owner.retireView(target)(_ => true).map { result =>
+            result shouldBe Right(true)
+            ()
+          }
+          else owner.release(first)
+        entered.await(10, TimeUnit.SECONDS) shouldBe true
+        val claiming = db.persistence.claim(
+          identity, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true)
+        db.awaitLockWait("pg_advisory_xact_lock")
+        resume.countDown()
+        await(cleaning)
+        val next = accepted(await(claiming))
+        next.epoch shouldBe first.epoch + 2
+        db.storedViewOwnership(next) shouldBe Some((next.epoch, true))
+        // A duplicate cleanup after the competing acquisition is still stale.
+        await(owner.release(first))
+        accepted(await(owner.retireView(target)(_ => true))) shouldBe false
+        accepted(await(db.persistence.authorize(next)))
+      } finally { resume.countDown(); await(owner.close()) }
+    }
+  }
+
+  it should "keep the renewed owner when a sweep waits for a winning claim on another connection" in Using.resource(
+    new Fixture(exclusive = false, limits = BrowserPersistenceLimits(
+      retention = BrowserRetentionPolicy(idleBindingSeconds = 60, idleViewSeconds = 5)))
+  ) { db =>
+    val pause = new db.PausingRunner
+    val peer = db.withRunner(pause.runner, db.limits)
+    val first = open(db.persistence)
+    val identity = accepted(await(peer.capture(binding, None, activate = false)))
+    db.clock.set(BrowserPersistenceConformance.start.plusSeconds(4))
+    val (entered, resume) = pause.arm(skip = 1)
+    try {
+      val claiming = peer.claim(identity, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true)
+      entered.await(10, TimeUnit.SECONDS) shouldBe true
+      // The old timestamp is expired at equality; the winning claim refreshed it.
+      db.clock.set(BrowserPersistenceConformance.start.plusSeconds(5))
+      val sweeping = db.persistence.maintenance()
+      db.awaitLockWait("pg_advisory_xact_lock")
+      resume.countDown()
+      val next = accepted(await(claiming))
+      await(sweeping)
+      next.epoch shouldBe first.epoch + 1
+      db.storedViewOwnership(next) shouldBe Some((next.epoch, true))
+      accepted(await(peer.authorize(next)))
+      await(db.persistence.release(first))
+      accepted(await(peer.authorize(next)))
+    } finally { resume.countDown(); await(peer.close()) }
+  }
+
+  it should "claim at the final floor after a winning sweep reaps the old view on another connection" in Using.resource(
+    new Fixture(exclusive = false, limits = BrowserPersistenceLimits(
+      retention = BrowserRetentionPolicy(idleBindingSeconds = 60, idleViewSeconds = 5)))
+  ) { db =>
+    val pause = new db.PausingRunner
+    val sweeper = db.withRunner(pause.runner, db.limits)
+    val first = open(db.persistence)
+    // Expiring this owner increments to MaxValue - 1, then reaping raises the
+    // scope's first available epoch to MaxValue in the same transaction.
+    db.seedViewEpoch(first, Long.MaxValue - 2)
+    db.clock.set(BrowserPersistenceConformance.start.plusSeconds(5))
+    val (entered, resume) = pause.arm()
+    try {
+      val sweeping = sweeper.maintenance()
+      entered.await(10, TimeUnit.SECONDS) shouldBe true
+      val claiming = db.persistence.claim(
+        first.identity, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = false)
+      db.awaitLockWait("pg_advisory_xact_lock")
+      resume.countDown()
+      await(sweeping)
+      val next = accepted(await(claiming))
+      next.epoch shouldBe Long.MaxValue
+      db.storedViewOwnership(next) shouldBe Some((Long.MaxValue, true))
+      await(db.persistence.release(first))
+      accepted(await(db.persistence.authorize(next)))
+      await(db.persistence.release(next))
+      db.storedViewOwnership(next) shouldBe Some((Long.MaxValue, false))
+      await(db.persistence.claim(
+        next.identity, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true
+      )) shouldBe Left(BrowserFailure.Capacity)
+
+      // HTTP bootstrap reserves an unowned row before its existing-only
+      // socket claim. The reservation must leave the final epoch available.
+      val registeredId = Qsid.of("provider-device", "registered-final-epoch")
+      accepted(await(db.persistence.registerView(next.identity, registeredId)))
+      val registered = accepted(await(db.persistence.claim(
+        next.identity, registeredId, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true)))
+      registered.epoch shouldBe Long.MaxValue
+      accepted(await(db.persistence.authorize(registered)))
+      await(db.persistence.release(registered))
+      db.storedViewOwnership(registered) shouldBe Some((Long.MaxValue, false))
+      accepted(await(db.persistence.registerView(next.identity, registeredId)))
+      db.storedViewOwnership(registered) shouldBe Some((Long.MaxValue, false))
+      await(db.persistence.claim(
+        next.identity, registeredId, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true
+      )) shouldBe Left(BrowserFailure.Capacity)
+    } finally { resume.countDown(); await(sweeper.close()) }
+  }
+
+  it should "retire a live owner at the maximum epoch without wrapping or admitting another owner" in Using.resource(
+    new Fixture(exclusive = false)
+  ) { db =>
+    val first = open(db.persistence)
+    db.seedViewEpoch(first, Long.MaxValue - 1)
+    val last = accepted(await(db.persistence.claim(
+      first.identity, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true)))
+    last.epoch shouldBe Long.MaxValue
+    accepted(await(db.persistence.authorize(last)))
+    val target = accepted(await(db.persistence.ownedViewPage())).views.head
+    target.epoch.toLong shouldBe Long.MaxValue
+    accepted(await(db.persistence.retireView(target)(_ => true))) shouldBe true
+    db.storedViewOwnership(last) shouldBe Some((Long.MaxValue, false))
+    await(db.persistence.authorize(last)) shouldBe Left(BrowserFailure.Denied)
+    accepted(await(db.persistence.retireView(target)(_ => true))) shouldBe false
+    await(db.persistence.release(last))
+    db.storedViewOwnership(last) shouldBe Some((Long.MaxValue, false))
+    await(db.persistence.claim(
+      last.identity, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true
+    )) shouldBe Left(BrowserFailure.Capacity)
+    val failingOwnerIds = db.withLimits(db.limits,
+      newId = () => throw new IllegalStateException("Exhausted claim must not generate an owner ID"))
+    try {
+      val identity = accepted(await(failingOwnerIds.capture(binding, None, activate = false)))
+      await(failingOwnerIds.claim(
+        identity, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true
+      )) shouldBe Left(BrowserFailure.Capacity)
+    } finally await(failingOwnerIds.close())
+  }
+
   it should "reject transaction handles from another provider at compile time" in {
     assertDoesNotCompile("""
       import scala.concurrent.Future
@@ -1696,6 +1969,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       val second = db.fresh()
       try {
         val next = open(second, existing = true)
+        next.epoch shouldBe 2L
         accepted(await(db.persistence.registerView(identity, qsid)))
         await(second.authorize(next)).isRight shouldBe true
         await(
@@ -1713,29 +1987,14 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
   it should "reject a paused shared acquisition when a newer owner wins after admission" in Using.resource(
     new Fixture(exclusive = false)
   ) { db =>
-    val entered = new CountDownLatch(1)
-    val release = new CountDownLatch(1)
-    val armed   = new AtomicBoolean()
-    val calls   = new AtomicInteger()
-    val outer   = new JdbcTransactionExecutor[Future](db.source, ExecutionContext.global)
-    val runner = new TransactionExecutor[Future, Direct, Connection] {
-      val program     = TransactionProgram.direct
-      val scopePolicy = TransactionScopePolicy.ThreadConfined
-      def transact[A](body: Connection => A): Future[Either[TransactionFailure, A]] =
-        if (armed.get() && calls.incrementAndGet() == 2)
-          Future {
-            entered.countDown()
-            if (!release.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("Acquisition barrier timed out")
-          }.flatMap(_ => outer.transact(body))
-        else outer.transact(body)
-    }
-    val paused = db.withRunner(runner)
+    val pause = new db.ClaimPausingRunner
+    val paused = db.withRunner(pause.runner)
     try {
       val original = open(db.persistence)
       val captured = accepted(await(paused.capture(binding, None, activate = false)))
-      armed.set(true)
+      pause.arm()
       val pending = paused.claim(captured, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true)
-      entered.await(5, TimeUnit.SECONDS) shouldBe true
+      pause.entered.await(5, TimeUnit.SECONDS) shouldBe true
       val next = accepted(
         await(
           db.persistence.claim(
@@ -1746,11 +2005,46 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           )
         )
       )
-      release.countDown()
+      pause.resume.countDown()
       await(pending) shouldBe Left(BrowserFailure.Denied)
       await(paused.close())
       await(db.persistence.authorize(next)).isRight shouldBe true
-    } finally { release.countDown(); await(paused.close()) }
+    } finally { pause.resume.countDown(); await(paused.close()) }
+  }
+
+  it should "reject a paused claim after reaping and registering the same key and epoch" in Using.resource(
+    new Fixture(exclusive = false, limits = BrowserPersistenceLimits(
+      retention = BrowserRetentionPolicy(idleBindingSeconds = 60, idleViewSeconds = 5)))
+  ) { db =>
+    val pause = new db.ClaimPausingRunner
+    val paused = db.withRunner(pause.runner, db.limits)
+    try {
+      val old = open(db.persistence)
+      await(db.persistence.release(old))
+      val epoch = 42L
+      db.seedViewEpoch(old, epoch)
+      db.storedViewOwnership(old) shouldBe Some((epoch, false))
+      val captured = accepted(await(paused.capture(binding, None, activate = false)))
+      pause.arm()
+      val pending = paused.claim(captured, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true)
+      pause.entered.await(5, TimeUnit.SECONDS) shouldBe true
+
+      // The admitted row is gone. Registering the same key reserves floor - 1,
+      // numerically identical to the old unowned row but a different lifetime.
+      db.clock.set(BrowserPersistenceConformance.start.plusSeconds(5))
+      await(db.persistence.maintenance())
+      db.storedViewOwnership(old) shouldBe None
+      accepted(await(db.persistence.registerView(old.identity, qsid)))
+      db.storedViewOwnership(old) shouldBe Some((epoch, false))
+      pause.resume.countDown()
+      await(pending) shouldBe Left(BrowserFailure.Denied)
+      db.storedViewOwnership(old) shouldBe Some((epoch, false))
+
+      val next = accepted(await(paused.claim(
+        captured, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true)))
+      next.epoch shouldBe epoch + 1
+      accepted(await(paused.authorize(next)))
+    } finally { pause.resume.countDown(); await(paused.close()) }
   }
 
   it should "withhold shared output on unknown settlement and reject another node's logout" in Using.resource(
@@ -2131,6 +2425,21 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       committedHostSessions shouldBe 1
     }
 
+  it should "report a conflicting prepared session id and keep the original session usable" in Using.resource(
+    new Fixture
+  ) { db =>
+    val (view, _) = signedIn(db, db.persistence)
+    val existing = view.identity.sessionId.get
+    val ceremony = accepted(await(db.persistence.begin(view, "login")))
+    val result = await(db.persistence.prepare(ceremony) { _ =>
+      new HostSessionPrepared(existing, UUID.randomUUID(), view.identity.host.get.expiresAt, sessionToken("x" * 43))
+    })
+    result shouldBe Left(TransactionFailure.Rejected(OperationError.CapacityOrConflict))
+    db.committedSessions shouldBe 1
+    await(db.persistence.authorize(view)).isRight shouldBe true
+    accepted(await(db.persistence.recover(view, ceremony.id))) shouldBe BrowserRecovery.NotCommitted
+  }
+
   it should "close host transaction handles after preparation even when retained by the callback" in Using.resource(
     new Fixture
   ) { db =>
@@ -2455,6 +2764,38 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       }
     }
 
+  it should "refuse active recovery at browser-session expiry while the host principal remains live" in Using
+    .resource(new Fixture(exclusive = false, hostExpiryNanos = 1)) { db =>
+      val provider = db.persistence
+      val (view, _) = signedIn(db, provider)
+      val ceremony = accepted(await(provider.beginReplacement(view, "replace-factor")))
+      val sessionExpiry = db.clock.get().plusSeconds(30)
+      val handoff = accepted(await(db.replaceWith(
+        provider, ceremony, replacementInvocation(view), view.identity.sessionId.get, sessionSeconds = 30
+      )))
+      val token = await(provider.deliver(handoff.completionId, binding)).get
+      val active = accepted(await(provider.capture(binding, Some(token), activate = true)))
+      active.principal.get.expiresAt shouldBe sessionExpiry.plusNanos(1)
+      db.clock.set(sessionExpiry.minusNanos(1000))
+      for (id <- Seq(Some(ceremony.id), None)) {
+        val request = new BrowserReplacementRequest(binding, Some(token), id)
+        accepted(await(provider.recoverReplacement(request))) shouldBe BrowserReplacementRecovery.ActivateExistingCookie
+        accepted(await(provider.replacementPending(request))) shouldBe false
+      }
+      db.clock.set(sessionExpiry)
+      db.clock.get().isBefore(active.principal.get.expiresAt) shouldBe true
+      accepted(await(provider.recoverReplacement(
+        new BrowserReplacementRequest(binding, Some(token), Some(ceremony.id))
+      ))) shouldBe BrowserReplacementRecovery.CommittedUnavailable
+      Set[Either[BrowserFailure, BrowserReplacementRecovery]](
+        Left(BrowserFailure.Missing), Right(BrowserReplacementRecovery.CommittedUnavailable)
+      ) should contain(await(provider.recoverReplacement(new BrowserReplacementRequest(binding, Some(token), None))))
+      for (id <- Seq(Some(ceremony.id), None)) {
+        val request = new BrowserReplacementRequest(binding, Some(token), id)
+        accepted(await(provider.replacementPending(request))) shouldBe false
+      }
+    }
+
   it should "preserve exact nanosecond host stamps through preparation, restart, activation and successor lookup" in Using
     .resource(new Fixture(exclusive = false, hostExpiryNanos = 123)) { db =>
       val provider         = db.persistence
@@ -2505,8 +2846,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       } finally await(provider.close())
     }
 
-  it should "retire crashed predecessor owners atomically so a fresh recovery page can claim at the active-view limit" in Using
-    .resource(new Fixture(exclusive = false)) { db =>
+  it should "retire crashed predecessor owners atomically so recovery can claim at the active-view limit" in {
+    for (exhausted <- Seq(false, true)) Using.resource(new Fixture(exclusive = false)) { db =>
       val limits    = BrowserPersistenceLimits(activeViewsPerBinding = 1)
       val original  = db.withLimits(limits)
       val recovered = db.withLimits(limits)
@@ -2517,9 +2858,12 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           accepted(await(db.replaceWith(original, ceremony, replacementInvocation(view), view.identity.sessionId.get)))
         val token = await(original.deliver(handoff.completionId, binding)).get
         db.retained("spoonbill_browser_view", "owner_id IS NOT NULL") shouldBe 1
+        if (exhausted) db.seedViewEpoch(view, Long.MaxValue)
+        val predecessorReleasedEpoch = if (exhausted) Long.MaxValue else view.epoch + 1
         // No release/close from the predecessor node: its durable owner remains.
         val identity = accepted(await(recovered.capture(binding, Some(token), activate = true)))
         db.retained("spoonbill_browser_view", "owner_id IS NOT NULL") shouldBe 0
+        db.storedViewOwnership(view) shouldBe Some((predecessorReleasedEpoch, false))
         val freshPage = Qsid.of(qsid.deviceId.value, "replacement-recovery-fresh-page")
         accepted(await(recovered.registerView(identity, freshPage)))
         val successor = accepted(
@@ -2534,10 +2878,16 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           .sameAuthority(identity) shouldBe true
         await(recovered.authorize(successor)).isRight shouldBe true
         db.retained("spoonbill_browser_view", "owner_id IS NOT NULL") shouldBe 1
+        db.storedViewOwnership(view) shouldBe Some((predecessorReleasedEpoch, false))
+        db.storedViewOwnership(successor) shouldBe Some((successor.epoch, true))
         // Activation can win before another node's logout. That successor owner
         // is obsolete too once the authoritative slot is reset.
+        if (exhausted) db.seedViewEpoch(successor, Long.MaxValue)
+        val successorReleasedEpoch = if (exhausted) Long.MaxValue else successor.epoch + 1
         accepted(await(original.logout(binding, Some(token))))
         db.retained("spoonbill_browser_view", "owner_id IS NOT NULL") shouldBe 0
+        db.storedViewOwnership(successor) shouldBe Some((successorReleasedEpoch, false))
+        db.storedViewOwnership(view) shouldBe Some((predecessorReleasedEpoch, false))
         val anonymous = accepted(await(original.capture(binding, None, activate = false)))
         val resetPage = Qsid.of(qsid.deviceId.value, "replacement-active-reset-page")
         accepted(await(original.registerView(anonymous, resetPage)))
@@ -2549,6 +2899,202 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         db.retained("spoonbill_browser_view", "owner_id IS NOT NULL") shouldBe 1
       } finally { await(original.close()); await(recovered.close()) }
     }
+  }
+
+  for {
+    kind <- Vector("ordinary", "replacement")
+    first <- Vector("logout", "activation")
+    rollback <- if (kind == "replacement" && first == "activation") Vector(false, true) else Vector(false)
+  } {
+    val replacement = kind == "replacement"
+    val activationFirst = first == "activation"
+    val settlement = if (rollback) "rolls back" else "commits"
+    it should s"fence $kind activation against logout when $first $settlement first on another connection" in Using
+      .resource(new Fixture(exclusive = false)) { db =>
+        val pause = new db.PausingRunner
+        val writer = db.withRunner(pause.runner)
+        val peer = db.persistence
+        val (view, oldToken) = signedIn(db, peer)
+        val completion = if (replacement) {
+          val ceremony = accepted(await(peer.beginReplacement(view, "replace-factor")))
+          accepted(await(
+            db.replaceWith(peer, ceremony, replacementInvocation(view), view.identity.sessionId.get)
+          )).completionId
+        } else {
+          val ceremony = accepted(await(peer.begin(view, "ordinary-login")))
+          accepted(await(db.prepareWith(peer, ceremony))).completionId
+        }
+        val token = await(peer.deliver(completion, binding)).get
+        case class Stored(
+          generation: Long,
+          current: Option[UUID],
+          successor: UUID,
+          activeGeneration: Option[Long],
+          browserAcknowledged: Boolean,
+          hostAcknowledged: Boolean,
+          replacementLink: Option[(Long, UUID, UUID)]
+        )
+        def stored(): Stored = Using.resource(db.source.getConnection) { connection =>
+          Using.resource(connection.prepareStatement(
+            """SELECT b.generation,b.current_session_id,s.host_session_id,s.active_generation,
+              c.acknowledged_at,h.acknowledged,r.generation,r.predecessor_session_id,r.successor_session_id
+              FROM spoonbill_browser_completion c
+              JOIN spoonbill_browser_session s ON s.realm=c.realm
+                AND s.cookie_namespace=c.cookie_namespace AND s.token_hash=c.token_hash
+              JOIN spoonbill_browser_slot b ON b.realm=s.realm
+                AND b.cookie_namespace=s.cookie_namespace AND b.binding_hash=s.binding_hash
+              JOIN spoonbill_auth_test_host h ON h.realm=s.realm AND h.id=s.host_session_id
+              LEFT JOIN spoonbill_browser_replacement r ON r.realm=s.realm
+                AND r.namespace=s.cookie_namespace AND r.successor_session_id=s.host_session_id
+              WHERE c.realm=? AND c.cookie_namespace='session' AND c.completion_id=?"""
+          )) { query =>
+            query.setString(1, db.realm); query.setObject(2, completion)
+            Using.resource(query.executeQuery()) { rows =>
+              rows.next() shouldBe true
+              val result = Stored(
+                rows.getLong(1), Option(rows.getObject(2, classOf[UUID])), rows.getObject(3, classOf[UUID]),
+                Option(rows.getObject(4)).map(_ => rows.getLong(4)),
+                rows.getTimestamp(5) != null, rows.getBoolean(6),
+                Option(rows.getObject(7)).map(_ =>
+                  (rows.getLong(7), rows.getObject(8, classOf[UUID]), rows.getObject(9, classOf[UUID])))
+              )
+              rows.next() shouldBe false
+              result
+            }
+          }
+        }
+        val before = stored()
+        before.generation shouldBe view.identity.generation
+        before.current shouldBe view.identity.sessionId
+        before.activeGeneration shouldBe None
+        before.browserAcknowledged shouldBe false
+        before.hostAcknowledged shouldBe false
+        before.replacementLink shouldBe (if (replacement)
+          Some((before.generation, view.identity.sessionId.get, before.successor)) else None)
+        db.committedReplacements(binding.digest, before.generation) shouldBe (if (replacement) 1 else 0)
+        val (entered, resume) = pause.arm(rollback = rollback)
+        try {
+          val (activating, loggingOut) = if (activationFirst) {
+            val activating = writer.capture(binding, Some(token), activate = true)
+            entered.await(10, TimeUnit.SECONDS) shouldBe true
+            (activating, peer.logout(binding, Some(oldToken)))
+          } else {
+            val loggingOut = writer.logout(binding, Some(oldToken))
+            entered.await(10, TimeUnit.SECONDS) shouldBe true
+            (peer.capture(binding, Some(token), activate = true), loggingOut)
+          }
+          db.awaitLockWait("pg_advisory_xact_lock")
+          activating.isCompleted shouldBe false
+          loggingOut.isCompleted shouldBe false
+          // Both provider calls are live, but the winning transaction has not
+          // published its slot, acknowledgement or owner-retirement writes.
+          stored() shouldBe before
+          resume.countDown()
+          val activated = activationFirst && !rollback
+          if (rollback)
+            await(activating) shouldBe Left(BrowserFailure.Settlement(TransactionFailure.RolledBack))
+          else if (activated) {
+            val identity = accepted(await(activating))
+            identity.sessionId shouldBe Some(before.successor)
+            identity.generation shouldBe before.generation + 1
+            identity.principal.nonEmpty shouldBe true
+          } else await(activating) shouldBe Left(BrowserFailure.Denied)
+          accepted(await(loggingOut))
+          val expected = before.copy(
+            generation = before.generation + (if (activated) 2L else 1L),
+            current = None,
+            activeGeneration = if (activated) Some(before.generation + 1) else None,
+            browserAcknowledged = activated,
+            hostAcknowledged = activated
+          )
+          stored() shouldBe expected
+          val anonymous = accepted(await(peer.capture(binding, None, activate = false)))
+          anonymous.generation shouldBe expected.generation
+          anonymous.principal shouldBe None
+          await(peer.authorize(view)) shouldBe Left(BrowserFailure.Denied)
+          await(peer.capture(binding, Some(oldToken), activate = false)) shouldBe Left(BrowserFailure.Denied)
+          await(writer.capture(binding, Some(token), activate = true)) shouldBe Left(BrowserFailure.Denied)
+          await(peer.capture(binding, Some(token), activate = false)) shouldBe Left(BrowserFailure.Denied)
+          await(peer.deliver(completion, binding)) shouldBe None
+          // Retained replacement history cannot fence or revive the new generation.
+          expected.replacementLink.foreach(link => link._1 should be < expected.generation)
+          db.committedReplacements(binding.digest, expected.generation) shouldBe 0
+          if (replacement) {
+            db.retained("spoonbill_browser_view", "owner_id IS NOT NULL") shouldBe 0
+            db.storedViewOwnership(view) shouldBe Some((view.epoch + 1, false))
+            db.replacementCallbacks.get() shouldBe 1
+          }
+          stored() shouldBe expected
+        } finally { resume.countDown(); await(writer.close()) }
+      }
+  }
+
+  it should "load only the committed ceremony as pending when two replacements share a generation" in
+    Using.resource(new Fixture) { db =>
+      val provider = db.persistence
+      val (view, predecessor) = signedIn(db, provider)
+      val tentative = accepted(await(provider.beginReplacement(view, "first-factor")))
+      val chosen = accepted(await(provider.beginReplacement(view, "second-factor")))
+      def pending(ceremony: BrowserReplacementCeremony): Boolean = {
+        val request = new BrowserReplacementRequest(binding, Some(predecessor), Some(ceremony.id))
+        accepted(await(provider.replacementPending(request)))
+      }
+
+      pending(tentative) shouldBe false
+      val handoff =
+        accepted(await(db.replaceWith(provider, chosen, replacementInvocation(view), view.identity.sessionId.get)))
+      pending(tentative) shouldBe false
+      pending(chosen) shouldBe true
+      val successor = await(provider.deliver(handoff.completionId, binding)).get
+      val active = accepted(await(provider.capture(binding, Some(successor), activate = true)))
+      active.generation shouldBe view.identity.generation + 1
+      pending(chosen) shouldBe false
+    }
+
+  it should "see a reservation committed while a reader waits for the slot row" in Using.resource(new Fixture) { db =>
+    val writerPid = new AtomicInteger()
+    val pause = new db.PausingRunner(connection => writerPid.set(JdbcLockTrace.backendPid(connection)))
+    val writer = db.withRunner(pause.runner)
+    val sessions = new JdbcBrowserSessions(db.source, db.realm, "session", () => db.clock.get(), new HostSessionHooks {
+      def isCurrent(connection: Connection, sessionId: UUID, now: Instant): Boolean = fail("Slot read consulted the host")
+      def acknowledge(connection: Connection, completionId: UUID, sessionId: UUID, now: Instant): Unit =
+        fail("Slot read acknowledged a completion")
+    })
+    try {
+      val (view, _) = signedIn(db, writer)
+      val chosen = accepted(await(writer.beginReplacement(view, "replace-factor")))
+      Using.resource(db.source.getConnection) { reader =>
+        reader.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED)
+        reader.setAutoCommit(false)
+        val readerPid = JdbcLockTrace.backendPid(reader)
+        // Admission commits first. Pause settlement with the reservation written and the slot row locked.
+        val (entered, resume) = pause.arm(skip = 1)
+        val preparing = db.replaceWith(writer, chosen, replacementInvocation(view), view.identity.sessionId.get)
+        try {
+          entered.await(10, TimeUnit.SECONDS) shouldBe true
+          val observing = Future {
+            scala.concurrent.blocking {
+              try JdbcLockTrace.awaitBlocked(
+                db.source.getConnection, "FROM spoonbill_browser_slot",
+                holderPid = Some(writerPid.get()), waiterPid = Some(readerPid)
+              )
+              finally resume.countDown()
+            }
+          }
+          val slot = try sessions.slot(reader, binding.digest) finally await(observing)
+          accepted(await(preparing))
+          val reserved = slot.getOrElse(fail("Expected the reserved slot"))
+          reserved.generation shouldBe view.identity.generation
+          reserved.current shouldBe view.identity.sessionId
+          reserved.replacement shouldBe Some(chosen.id)
+        } finally {
+          resume.countDown()
+          reader.rollback()
+          Await.ready(preparing, 20.seconds)
+        }
+      }
+    } finally await(writer.close())
+  }
 
   it should "free expired replacement owners on logout so a fresh login can claim at the active-view limit" in Using
     .resource(new Fixture(exclusive = false)) { db =>
@@ -2566,6 +3112,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         db.retained("spoonbill_browser_view", "owner_id IS NOT NULL") shouldBe 1
         accepted(await(recovered.logout(binding, Some(oldToken))))
         db.retained("spoonbill_browser_view", "owner_id IS NOT NULL") shouldBe 0
+        db.storedViewOwnership(view) shouldBe Some((view.epoch + 1, false))
         val anonymous = accepted(await(recovered.capture(binding, None, activate = false)))
         anonymous.principal shouldBe None
         val freshPage = Qsid.of(qsid.deviceId.value, "replacement-reset-fresh-page")
@@ -2658,6 +3205,90 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       db.committedSessions shouldBe 1
     }
 
+  it should "report missing replacement linkage even while its committed ceremony survives" in Using
+    .resource(new Fixture) { db =>
+      val provider        = db.persistence
+      val (view, oldToken) = signedIn(db, provider)
+      val ceremony        = accepted(await(provider.beginReplacement(view, "replace-factor")))
+      val handoff =
+        accepted(await(db.replaceWith(provider, ceremony, replacementInvocation(view), view.identity.sessionId.get)))
+      val token = await(provider.deliver(handoff.completionId, binding)).get
+      accepted(await(provider.capture(binding, Some(token), activate = true)))
+      val request = new BrowserReplacementRequest(binding, Some(token), Some(ceremony.id))
+      accepted(await(provider.recoverReplacement(request))) shouldBe BrowserReplacementRecovery.ActivateExistingCookie
+      // Isolate reaped linkage from the ceremony: retained outcome history is not replacement authority.
+      Using.resource(db.source.getConnection) { connection =>
+        Using.resource(
+          connection.prepareStatement(
+            "DELETE FROM spoonbill_browser_replacement WHERE realm=? AND namespace='session' AND ceremony_id=?"
+          )
+        ) { query =>
+          query.setString(1, db.realm); query.setObject(2, ceremony.id.value)
+          query.executeUpdate() shouldBe 1
+        }
+      }
+      ceremonyPhase(db, ceremony.id) shouldBe "Committed"
+      for (credential <- Vector(oldToken, token); id <- Vector(Some(ceremony.id), None)) {
+        val missing = new BrowserReplacementRequest(binding, Some(credential), id)
+        await(provider.recoverReplacement(missing)) shouldBe Left(BrowserFailure.Missing)
+        accepted(await(provider.replacementPending(missing))) shouldBe false
+      }
+      ceremonyPhase(db, ceremony.id) shouldBe "Committed"
+      accepted(await(provider.capture(binding, Some(token), activate = false))).principal.nonEmpty shouldBe true
+    }
+
+  Vector(
+    "a mismatched active generation" -> "active_generation=active_generation+1",
+    "a missing active generation" -> "active_generation=NULL",
+    "browser-only revocation" -> "revoked=TRUE"
+  ).foreach { case (change, mutation) =>
+    it should s"refuse active successor recovery with $change despite a live matching host and slot" in Using
+      .resource(new Fixture) { db =>
+        val provider  = db.persistence
+        val (view, _) = signedIn(db, provider)
+        val ceremony  = accepted(await(provider.beginReplacement(view, "replace-factor")))
+        val handoff =
+          accepted(await(db.replaceWith(provider, ceremony, replacementInvocation(view), view.identity.sessionId.get)))
+        val token    = await(provider.deliver(handoff.completionId, binding)).get
+        val identity = accepted(await(provider.capture(binding, Some(token), activate = true)))
+        val request  = new BrowserReplacementRequest(binding, Some(token), Some(ceremony.id))
+        accepted(await(provider.recoverReplacement(request))) shouldBe BrowserReplacementRecovery.ActivateExistingCookie
+        Using.resource(db.source.getConnection) { connection =>
+          Using.resource(
+            connection.prepareStatement(
+              s"""UPDATE spoonbill_browser_session SET $mutation
+                WHERE realm=? AND cookie_namespace='session' AND host_session_id=?"""
+            )
+          ) { query =>
+            query.setString(1, db.realm); query.setObject(2, identity.sessionId.get)
+            query.executeUpdate() shouldBe 1
+          }
+          Using.resource(
+            connection.prepareStatement(
+              """SELECT s.generation,h.enabled,h.expires_at FROM spoonbill_browser_slot s
+                JOIN spoonbill_auth_test_host h ON h.realm=s.realm AND h.id=s.current_session_id
+                WHERE s.realm=? AND s.cookie_namespace='session' AND s.current_session_id=?"""
+            )
+          ) { query =>
+            query.setString(1, db.realm); query.setObject(2, identity.sessionId.get)
+            Using.resource(query.executeQuery()) { rows =>
+              rows.next() shouldBe true
+              rows.getLong(1) shouldBe identity.generation
+              rows.getBoolean(2) shouldBe true
+              db.clock.get().isBefore(rows.getTimestamp(3).toInstant) shouldBe true
+            }
+          }
+        }
+        accepted(await(provider.recoverReplacement(request))) shouldBe BrowserReplacementRecovery.CommittedUnavailable
+        accepted(await(provider.replacementPending(request))) shouldBe false
+        val unnamed = new BrowserReplacementRequest(binding, Some(token), None)
+        await(provider.recoverReplacement(unnamed)) shouldBe Left(BrowserFailure.Missing)
+        accepted(await(provider.replacementPending(unnamed))) shouldBe false
+        await(provider.capture(binding, Some(token), activate = false)).isLeft shouldBe true
+        ceremonyPhase(db, ceremony.id) shouldBe "Committed"
+      }
+  }
+
   it should "deny foreign, unrelated-cookie and revoked-successor recovery without granting anonymous access" in Using
     .resource(new Fixture) { db =>
       val provider         = db.persistence
@@ -2671,11 +3302,20 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           new BrowserReplacementRequest(bindingSecret("z" * 43), Some(oldToken), Some(ceremony.id))
         )
       ).isLeft shouldBe true
-      await(
-        provider.recoverReplacement(
-          new BrowserReplacementRequest(binding, Some(sessionToken("z" * 43)), Some(ceremony.id))
+      val unrelated = new BrowserReplacementRequest(binding, Some(sessionToken("z" * 43)), Some(ceremony.id))
+      val resolutionsBefore = db.hostResolutions.get()
+      db.statements.clear()
+      db.recordSql.set(true)
+      try {
+        await(provider.recoverReplacement(unrelated)) shouldBe Left(BrowserFailure.Denied)
+        db.hostResolutions.get() shouldBe resolutionsBefore
+        await(provider.replacementPending(unrelated)) shouldBe Left(BrowserFailure.Denied)
+        db.hostResolutions.get() shouldBe resolutionsBefore
+        val slotLock = db.statements.asScala.exists(sql =>
+          sql.contains("spoonbill_browser_slot") && sql.contains("FOR UPDATE")
         )
-      ).isLeft shouldBe true
+        slotLock shouldBe false
+      } finally db.recordSql.set(false)
       // A malformed credential never reaches the provider: the type refuses it.
       BrowserSessionToken.fromString("malformed").isLeft shouldBe true
       db.disable()
@@ -3422,8 +4062,13 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity),
       clock = () => db.clock.get())
     val browsers = Vector(coordinator(first), coordinator(second))
-    val services = browsers.map(browser => spoonbillService(browser.configure(SpoonbillServiceConfig[Future, Int, Any](
-      stateLoader = StateLoader.default(0), document = _ => Html(body(div("public")))))))
+    val services = browsers.map { browser =>
+      spoonbillService(SpoonbillServiceConfig[Future, Int, Any](
+        stateLoader = StateLoader.default(0),
+        sessionMode = SessionMode.BrowserAuth(browser.bundle()),
+        document = _ => Html(body(div("public")))
+      ))
+    }
     def get(index: Int): Double = {
       val started = System.nanoTime()
       val response = await(services(index % services.size).http(Request(Request.Method.Get, PathAndQuery.Root,
@@ -4168,12 +4813,13 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         clock = () => db.clock.get(),
         snapshots = snapshots
       )
-      val configured = browser.configure(
-        SpoonbillServiceConfig[Future, String, Any](stateLoader = StateLoader.default("fresh"), document = page => Html(body(div(page))))
-      )
+      val access = browser.bundle().access
       val cookies = Seq(browser.configuration.bindingCookieName + "=" + binding.reveal, browser.configuration.sessionCookieName + "=" + token.reveal)
-      val request = Request(Request.Method.Get, PathAndQuery.Root, Seq("Origin" -> origin), None, Stream.empty[Future, Bytes], cookies.mkString("; "))
-      await(configured.sessionAccessControl.get.open(qsid, request, ConnectionId.fromUuid(UUID.randomUUID()))) -> browser
+      val request = Request(
+        Request.Method.Get, PathAndQuery.Root, Seq("Origin" -> origin), None,
+        Stream.empty[Future, Bytes], Some(cookies.mkString("; "))
+      )
+      await(access.open(qsid, request, ConnectionId.fromUuid(UUID.randomUUID()))) -> browser
     }
     def offered(provider: JdbcBrowserPersistence[Future, String], snapshots: BrowserView[String] => Option[ViewSnapshotSession[Future, String]],
       decorated: Option[Boolean] = None): Boolean = {
@@ -4671,14 +5317,15 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           clock = () => db.clock.get()
         )
         try {
-          val configured = browser.configure(
-            SpoonbillServiceConfig[Future, String, Any](stateLoader = StateLoader.default("fresh"), document = page => Html(body(div(page))))
-          )
+          val access = browser.bundle().access
           def guard(rawBinding: BrowserBindingSecret, id: Qsid): SessionGuard[Future, String] = {
             val (_, token, _) = retentionLogin(db, provider, rawBinding, id, 600)
             val cookies = Seq(browser.configuration.bindingCookieName + "=" + rawBinding.reveal, browser.configuration.sessionCookieName + "=" + token.reveal)
-            val request = Request(Request.Method.Get, PathAndQuery.Root, Seq("Origin" -> origin), None, Stream.empty[Future, Bytes], cookies.mkString("; "))
-            await(configured.sessionAccessControl.get.open(id, request, ConnectionId.fromUuid(UUID.randomUUID())))
+            val request = Request(
+              Request.Method.Get, PathAndQuery.Root, Seq("Origin" -> origin), None,
+              Stream.empty[Future, Bytes], Some(cookies.mkString("; "))
+            )
+            await(access.open(id, request, ConnectionId.fromUuid(UUID.randomUUID())))
           }
           val (one, two) = (guard(binding, qsid), guard(secondBinding, secondView))
           val clockRow   = new db.HeldLock("SELECT 1 FROM spoonbill_auth_clock WHERE realm=? AND namespace='session' FOR UPDATE", _.setString(1, db.realm))

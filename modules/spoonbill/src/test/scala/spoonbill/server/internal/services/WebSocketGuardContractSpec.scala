@@ -15,6 +15,7 @@ import spoonbill.server.{
   SessionAccessControl,
   SessionAccessDenied,
   SessionGuard,
+  SessionMode,
   SpoonbillServiceConfig,
   StateLoader,
   WebSocketRequest,
@@ -56,7 +57,7 @@ final class WebSocketGuardContractSpec extends AnyFlatSpec with Matchers {
   private def messaging(control: SessionAccessControl[Future, String]): (SessionsService[Future, String, Any], MessagingService[Future]) = {
     val config = SpoonbillServiceConfig[Future, String, Any](
       stateLoader = StateLoader.default[Future, String]("initial"),
-      sessionAccessControl = Some(control)
+      sessionMode = SessionMode.CustomGuard(control)
     )
     val sessions = new SessionsService[Future, String, Any](config, new PageService[Future, String, Any](config))
     val service = new MessagingService[Future](config.reporter, new CommonService[Future], sessions, None, 1.second)
@@ -80,6 +81,26 @@ final class WebSocketGuardContractSpec extends AnyFlatSpec with Matchers {
     app shouldBe None
     control.opened.get() shouldBe 1
     control.closed.get() shouldBe 1
+  }
+
+  it should "reject disabled WebSockets at service startup" in {
+    val config = SpoonbillServiceConfig[Future, String, Any](
+      stateLoader = StateLoader.default("initial"),
+      sessionMode = SessionMode.CustomGuard(new Probe(Future.unit)),
+      webSocketEnabled = false
+    )
+    intercept[IllegalArgumentException](spoonbill.server.spoonbillService(config))
+      .getMessage should include("uncompressed WebSocket")
+  }
+
+  it should "reject compressed WebSockets at service startup" in {
+    val config = SpoonbillServiceConfig[Future, String, Any](
+      stateLoader = StateLoader.default("initial"),
+      sessionMode = SessionMode.CustomGuard(new Probe(Future.unit)),
+      webSocketCompressionEnabled = true
+    )
+    intercept[IllegalArgumentException](spoonbill.server.spoonbillService(config))
+      .getMessage should include("uncompressed WebSocket")
   }
 
   it should "release a live session without delivering queued output when the response is discarded" in {
@@ -109,8 +130,7 @@ final class WebSocketGuardContractSpec extends AnyFlatSpec with Matchers {
     val control = new Probe(Future.unit)
     val config = SpoonbillServiceConfig[Future, String, Any](
       stateLoader = StateLoader.default[Future, String]("initial"),
-      sessionAccessControl = Some(control),
-      authenticationCompletion = Some(AuthenticationCompletionConfig[Future](
+      sessionMode = SessionMode.CustomGuard(control, completion = Some(AuthenticationCompletionConfig[Future](
         bindingCookieName = "test-binding",
         sessionCookieName = "test-session",
         allowedOrigins = Set("http://localhost"),
@@ -118,7 +138,7 @@ final class WebSocketGuardContractSpec extends AnyFlatSpec with Matchers {
         cookieMaxAgeSeconds = 60L,
         deliver = (_, _) => Future.successful(None),
         logout = (_, _) => Future.unit
-      ))
+      )))
     )
     val server = spoonbill.server.spoonbillService(config)
     val request = Request(
@@ -127,7 +147,7 @@ final class WebSocketGuardContractSpec extends AnyFlatSpec with Matchers {
       Seq("Origin" -> "http://evil.example", "Sec-Fetch-Site" -> "cross-site"),
       None,
       Stream.endless[Future, Bytes],
-      renderedCookie = "deviceId=device"
+      renderedCookie = Some("deviceId=device")
     )
     val failure = Await.result(server.ws(WebSocketRequest(request, Seq("json"))).failed, 3.seconds)
     failure shouldBe a[BadRequestException]

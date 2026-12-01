@@ -11,6 +11,10 @@ val localOnlySources = file("local-only").getAbsoluteFile
 // Aliases for the core types that 12.0 moved, so the guarded sources compile
 // against 8.0.1 too. Shared with the other benchmark preparers.
 val before12Aliases = file("../performance-support/before-12/AuthAliases.scala").getAbsoluteFile
+val sessionSupport = file("../performance-support").getAbsoluteFile
+val localSessionLayout =
+  if (file("../../modules/spoonbill/src/main/scala/spoonbill/server/SessionMode.scala").isFile) "session-mode"
+  else "separate-session-fields"
 val jdbcDrivers = Seq(
   "org.postgresql" % "postgresql" % "42.7.13",
   "com.zaxxer"     % "HikariCP"   % "5.1.0"
@@ -27,7 +31,10 @@ lazy val v8 = project
   .in(file("target/v8"))
   .settings(variant(plainSources, guardedSources): _*)
   .settings(
-    Compile / unmanagedSources += before12Aliases,
+    Compile / unmanagedSources ++= Seq(
+      before12Aliases,
+      sessionSupport / "separate-session-fields" / "configureBrowser.scala"
+    ),
     libraryDependencies ++= Seq(
       "com.natural-transformation" %% "spoonbill-pekko"         % "8.0.1",
       "com.natural-transformation" %% "spoonbill-security-jdbc" % "8.0.1"
@@ -39,6 +46,7 @@ lazy val local = project
   .in(file("target/local"))
   .settings(variant(plainSources, guardedSources, localOnlySources): _*)
   .settings(
+    Compile / unmanagedSources += sessionSupport / localSessionLayout / "configureBrowser.scala",
     Compile / unmanagedClasspath ++= {
       val listing = file("target/local-classpath.txt").getAbsoluteFile
       IO.read(listing).trim.split(java.io.File.pathSeparator).toSeq.distinct.map(path => Attributed.blank(file(path)))

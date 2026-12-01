@@ -172,7 +172,7 @@ class NoOpSensitiveAcknowledgementSpec extends AsyncFlatSpec with Matchers {
             SensitiveRegion[Context.Binding[Future, String, Any]](region)
           )
         ),
-      sessionAccessControl = Some(control)
+      sessionMode = SessionMode.CustomGuard(control)
     )(executionContext)
     val service  = new SessionsService(config, new PageService(config))
     val qsid     = Qsid.of("noop-ack-device", UUID.randomUUID().toString)

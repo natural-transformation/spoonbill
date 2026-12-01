@@ -11,7 +11,6 @@ import spoonbill.web.Request
  * must release any partially acquired resources when it fails.
  */
 trait SessionAccessControl[F[_], S] {
-  private[spoonbill] def securityInstallation: Option[spoonbill.auth.BrowserSecurityInstallation[F, S]] = None
   def authorizeHttp(request: Request.Head, state: S): F[Unit]
 
   /**
@@ -29,6 +28,9 @@ trait SessionAccessControl[F[_], S] {
    */
   def resume(qsid: Qsid, request: Request.Head, connectionId: ConnectionId): Option[F[SessionGuard[F, S]]] = None
 }
+
+/** This guard operates on the presenting coordinator's own store and completion configuration. */
+private[spoonbill] trait BrowserSessionAccessControl[F[_], S] extends SessionAccessControl[F, S]
 
 /** Admission of a materialized immutable frame/chunk, not a reusable permit. */
 trait SessionOutputAdmission[F[_], S] {

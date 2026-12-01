@@ -245,7 +245,7 @@ class Http11[B: BytesLike](
     val request = Request(
       method = Request.Method.fromString(method),
       pq = PathAndQuery.fromString(path).withParams(Option(params)),
-      renderedCookie = cookie,
+      renderedCookie = Option(cookie),
       headers = headers.toVector,
       body = (),
       contentLength = length
@@ -355,12 +355,13 @@ class Http11[B: BytesLike](
       .append(' ')
       .appendAll("HTTP/1.1")
       .newLine()
-    if (request.renderedCookie != null && request.renderedCookie.nonEmpty)
+    request.renderedCookie.filter(_.nonEmpty).foreach { cookie =>
       sb
         .appendAll(Headers.Cookie)
         .appendAll(": ")
-        .appendAll(request.renderedCookie)
+        .appendAll(cookie)
         .newLine()
+    }
     request.contentLength match {
       case None => ()
       case Some(contentLength) =>

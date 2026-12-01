@@ -14,7 +14,7 @@ import org.scalatest.freespec.AnyFreeSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
-import spoonbill.server.{SpoonbillServiceConfig, StateLoader}
+import spoonbill.server.{SessionMode, SpoonbillServiceConfig, StateLoader}
 import spoonbill.state.StateStorage
 import spoonbill.state.javaSerialization.*
 
@@ -49,7 +49,7 @@ final class PekkoLongPollWaitSpec extends AnyFreeSpec with Matchers with BeforeA
       val config = SpoonbillServiceConfig[Future, String, Any](
         stateLoader = StateLoader.default("quiet"),
         document = state => Html(body(p(state))),
-        stateStorage = StateStorage.ephemeral[Future, String](16),
+        sessionMode = SessionMode.Legacy(Some(StateStorage.ephemeral[Future, String](16))),
         // A poll waits at most half the idle timeout: 2 s here, above the 1 s
         // request timeout of this server.
         sessionIdleTimeout = 4.seconds,
@@ -101,7 +101,7 @@ final class PekkoLongPollWaitSpec extends AnyFreeSpec with Matchers with BeforeA
           }
         ),
         document = state => Html(body(p(state))),
-        stateStorage = StateStorage.ephemeral[Future, String](16),
+        sessionMode = SessionMode.Legacy(Some(StateStorage.ephemeral[Future, String](16))),
         sessionIdleTimeout = 4.seconds,
         heartbeatLimit = None
       )

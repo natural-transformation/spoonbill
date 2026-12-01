@@ -78,7 +78,7 @@ class SensitiveDomAdmissionSpec extends AsyncFlatSpec with Matchers {
         })
       ))),
       heartbeatLimit = Some(2),
-      sessionAccessControl = Some(control)
+      sessionMode = SessionMode.CustomGuard(control)
     )(executionContext)
     val service = new SessionsService(config, new PageService(config))
     val qsid = Qsid.of("dom-admission-device", UUID.randomUUID().toString)

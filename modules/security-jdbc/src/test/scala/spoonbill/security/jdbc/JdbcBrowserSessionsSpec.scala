@@ -1,6 +1,7 @@
 package spoonbill.security.jdbc
 
 import java.io.PrintWriter
+import java.lang.reflect.{InvocationTargetException, Method, Proxy}
 import java.security.{MessageDigest, SecureRandom}
 import java.sql.{Connection, DriverManager, SQLException, SQLFeatureNotSupportedException}
 import java.time.Instant
@@ -126,6 +127,25 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
     val running = operations.map(operation => start.future.map(_ => blocking(operation()))(ExecutionContext.global))
     start.success(())
     Future.sequence(running)
+  }
+
+  private def beforeStatements(source: DataSource)(before: (Connection, String) => Unit): DataSource = {
+    def invoke(target: AnyRef, method: Method, arguments: Array[Object]): Object =
+      try method.invoke(target, arguments*)
+      catch { case error: InvocationTargetException => throw error.getCause }
+    def proxy[A](kind: Class[A])(run: (Method, Array[Object]) => Object): A =
+      Proxy.newProxyInstance(getClass.getClassLoader, Array(kind),
+        (_, method, arguments) => run(method, Option(arguments).getOrElse(Array.empty[Object]))).asInstanceOf[A]
+    proxy(classOf[DataSource]) { (method, arguments) =>
+      val result = invoke(source, method, arguments)
+      if (method.getName == "getConnection") {
+        val connection = result.asInstanceOf[Connection]
+        proxy(classOf[Connection]) { (method, arguments) =>
+          if (method.getName == "prepareStatement") before(connection, arguments(0).asInstanceOf[String])
+          invoke(connection, method, arguments)
+        }
+      } else result
+    }
   }
 
   private def bounded[A](promise: Promise[A]): Future[A] = {
@@ -610,6 +630,45 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
     }
   }
 
+  it should "reject a zero-row logout generation fence before dependent writes and roll back the transaction" in {
+    val db = new Fixture
+    val binding = digest()
+    val prepared = db.prepared(binding, accepted(db.store.openSlot(binding)))
+    db.persist(prepared)
+    val active = accepted(db.store.activate(prepared.tokenHash, binding))
+    val owner = UUID.randomUUID()
+    val epoch = accepted(db.store.claimView("logout-fence", binding, owner))
+    var changedGeneration = false
+    var dependentWrite = false
+    val source = beforeStatements(db.dataSource) { (connection, sql) =>
+      val normalized = sql.replaceAll("\\s+", " ").trim
+      if (normalized.startsWith("UPDATE spoonbill_browser_slot SET generation")) {
+        // Fault injection after the slot read: real contenders cannot change
+        // this locked row, so a race alone cannot exercise the SQL fence miss.
+        Using.resource(connection.prepareStatement("""UPDATE spoonbill_browser_slot SET generation = ?
+          WHERE realm = ? AND cookie_namespace = ? AND binding_hash = ?""")) { query =>
+          query.setLong(1, active.generation + 7L); query.setString(2, db.realm)
+          query.setString(3, "session"); query.setBytes(4, binding.bytes)
+          query.executeUpdate() shouldBe 1
+        }
+        changedGeneration = true
+      }
+      if (normalized.startsWith("UPDATE spoonbill_browser_view")) dependentWrite = true
+    }
+    val probe = new PerformanceProbe(source)
+    val store = new JdbcBrowserSessions(probe.dataSource, db.realm, "session", () => db.clock.get(), db.hooks)
+    val (result, measured) = probe.measure(store.logout(binding))
+    changedGeneration shouldBe true
+    result shouldBe Left(JdbcAuthError.StaleGeneration)
+    dependentWrite shouldBe false
+    measured.counts.commits shouldBe 0L
+    measured.counts.rollbacks shouldBe 1L
+    measured.activeConnectionsAfter shouldBe 0L
+    db.store.captureExistingSlotGeneration(binding) shouldBe Right(active.generation)
+    db.store.validate(prepared.tokenHash, binding) shouldBe Right(active)
+    db.store.validateView("logout-fence", binding, owner, epoch) shouldBe Right(())
+  }
+
   it should "roll back host evidence and framework preparation together" in {
     val db = new Fixture
     val binding = digest()
@@ -750,5 +809,29 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
     store.validateView("first", binding, owner, epoch) shouldBe Left(JdbcAuthError.StaleViewFence)
     store.validateView("first", binding, newOwner, newEpoch) shouldBe Right(())
     store.claimView("bad\nview", binding, UUID.randomUUID()) shouldBe Left(JdbcAuthError.InvalidViewId)
+  }
+
+  it should "release the final view epoch only for its current owner and retain the exhausted fence" in {
+    val db = new Fixture
+    val binding = digest()
+    val owner = UUID.randomUUID()
+    val other = UUID.randomUUID()
+    val store = new JdbcBrowserSessions(db.dataSource, db.realm, "session", () => db.clock.get(), db.hooks, maxActiveViews = 1)
+    accepted(store.openSlot(binding))
+    val firstEpoch = accepted(store.claimView("last-epoch", binding, owner))
+    Using.resource(db.dataSource.getConnection) { connection =>
+      Using.resource(connection.prepareStatement("""UPDATE spoonbill_browser_view SET epoch = ?
+        WHERE realm = ? AND cookie_namespace = 'session' AND view_id = 'last-epoch'""")) { query =>
+        query.setLong(1, Long.MaxValue); query.setString(2, db.realm)
+        query.executeUpdate() shouldBe 1
+      }
+    }
+
+    store.releaseView("last-epoch", binding, other, Long.MaxValue) shouldBe Left(JdbcAuthError.StaleViewFence)
+    store.releaseView("last-epoch", binding, owner, firstEpoch) shouldBe Left(JdbcAuthError.StaleViewFence)
+    store.releaseView("last-epoch", binding, owner, Long.MaxValue) shouldBe Right(())
+    store.validateView("last-epoch", binding, owner, Long.MaxValue) shouldBe Left(JdbcAuthError.StaleViewFence)
+    store.claimView("last-epoch", binding, other) shouldBe Left(JdbcAuthError.GenerationExhausted)
+    store.claimView("another-view", binding, other) shouldBe Right(1L)
   }
 }

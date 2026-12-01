@@ -34,9 +34,9 @@ final class PageService[F[_]: Effect, S, M](config: SpoonbillServiceConfig[F, S,
     val wsFlag            = if (config.webSocketEnabled) "" else ",ws:false"
     val wsProtocolsFlag   = if (config.webSocketProtocolsEnabled) "" else ",wsp:false"
     val wsCompressionFlag = if (config.webSocketCompressionEnabled) ",wsc:true" else ""
-    val authFlag          = if (config.sessionAccessControl.nonEmpty) ",auth:true" else ""
+    val authFlag          = if (config.sessionMode.accessControl.nonEmpty) ",auth:true" else ""
     val replacementFlag =
-      if (config.authenticationCompletion.exists(_.replacement.nonEmpty)) ",replacement:true" else ""
+      if (config.sessionMode.completionConfig.exists(_.replacement.nonEmpty)) ",replacement:true" else ""
     // How long a long poll waits at most, in milliseconds. The client gives a
     // poll this long and a margin before it counts it as failed.
     val pollWait = s",lpw:${PollAdmissionMachine.pollWaitMillis(config.longPollingWait.toMillis, config.sessionIdleTimeout.toMillis)}"

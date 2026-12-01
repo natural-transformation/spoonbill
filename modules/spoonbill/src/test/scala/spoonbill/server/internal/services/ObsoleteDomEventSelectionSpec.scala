@@ -112,7 +112,7 @@ class ObsoleteDomEventSelectionSpec extends AsyncFlatSpec with Matchers {
             )
           )
         ),
-      sessionAccessControl = Some(control),
+      sessionMode = SessionMode.CustomGuard(control),
       reporter = reporter
     )(executionContext)
     val service        = new SessionsService(config, new PageService(config))

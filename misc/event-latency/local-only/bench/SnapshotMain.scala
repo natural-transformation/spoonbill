@@ -126,7 +126,8 @@ object SnapshotMain {
         .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity),
       snapshots = counters.wrap(projected)
     )
-    val config = browser.configure(
+    val config = configureBrowser(
+      browser,
       SpoonbillServiceConfig[Future, Counter, Any](
         stateLoader = StateLoader.default(Counter(0)),
         document = CounterPage.document

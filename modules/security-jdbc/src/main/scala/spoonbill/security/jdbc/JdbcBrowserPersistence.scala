@@ -27,7 +27,10 @@ import spoonbill.core.auth.{
   BrowserProviderScope,
   BrowserReplacementAttempt,
   BrowserReplacementPredecessor,
+  BrowserReplacementReservation,
   BrowserReplacementSuccessor,
+  BrowserSlot,
+  BrowserSlotError,
   CeremonyId,
   HostPrincipal,
   HostPrincipalStamp
@@ -37,7 +40,7 @@ import spoonbill.auth.*
 import spoonbill.effect.{DrainGateMachine, Effect}
 import spoonbill.core.security.Identifiers.{ConnectionId, ViewOwnerId}
 import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
-import spoonbill.core.security.{Sha256Digest, ViewFence, ViewKey}
+import spoonbill.core.security.{OwnershipError, Sha256Digest, ViewFence, ViewKey, ViewOwnership}
 import spoonbill.security.transaction.*
 import spoonbill.server.{BrowserBindingSecret, BrowserSecrets, BrowserSessionToken}
 
@@ -236,6 +239,29 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
   // Every stored hash column holds 32 bytes; any other value is a storage fault, never a mismatch.
   private def stored(bytes: Array[Byte]): Sha256Digest =
     Sha256Digest.fromBytes(bytes).fold(_ => reject(OperationError.StorageFailure), identity)
+  private def viewOwnership(
+    key: ViewKey,
+    binding: Sha256Digest,
+    epoch: Long,
+    owner: Option[UUID]
+  ): ViewOwnership =
+    (for {
+      version <- ViewOwnershipEpoch.fromLong(epoch).toOption
+      value <- ViewOwnership.reconstitute(key, binding, version, owner.map(ViewOwnerId.fromUuid))
+    } yield value).getOrElse(reject(OperationError.StorageFailure))
+
+  private def ownershipDecision(value: Either[OwnershipError, ViewOwnership]): ViewOwnership =
+    value.fold({
+      case OwnershipError.EpochExhausted => reject(OperationError.CapacityExceeded)
+      case _                            => reject()
+    }, identity)
+
+  // The UPDATE's complete fence makes this candidate authoritative only when
+  // it still matches storage. A stale release remains a single-statement no-op.
+  private def releasedEpoch(key: ViewKey, binding: Sha256Digest, owner: UUID, epoch: Long): Long = {
+    val candidate = viewOwnership(key, binding, epoch, Some(owner))
+    ownershipDecision(candidate.release(candidate.fence.toOption.get)).epoch.toLong
+  }
   // A missing (null) secret is a caller's error: it is refused before any
   // connection is taken, never reported as a storage failure.
   private def present[A](binding: BrowserBindingSecret, token: Option[BrowserSessionToken])(
@@ -261,7 +287,12 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     case JdbcAuthError.NotFound                                                 => OperationError.NotPrepared
     case JdbcAuthError.StorageFailure                                           => OperationError.StorageFailure
     case JdbcAuthError.ViewCapacityExceeded | JdbcAuthError.GenerationExhausted => OperationError.CapacityExceeded
-    case _                                                                      => OperationError.HostDenied
+    case JdbcAuthError.InvalidConfiguration | JdbcAuthError.InvalidViewId       => OperationError.InvalidDefinition
+    case JdbcAuthError.TransactionRequired                                      => OperationError.TransactionRequired
+    case JdbcAuthError.AlreadyAcknowledged                                      => OperationError.PermitUsed
+    case JdbcAuthError.Conflict                                                 => OperationError.CapacityOrConflict
+    case JdbcAuthError.BindingMismatch | JdbcAuthError.Revoked | JdbcAuthError.StaleGeneration |
+        JdbcAuthError.StaleViewFence | JdbcAuthError.HostDenied => OperationError.HostDenied
   }
   private def failure(value: TransactionFailure): BrowserFailure = value match {
     case TransactionFailure.Rejected(OperationError.Expired)                                   => BrowserFailure.Expired
@@ -736,7 +767,8 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
           connection,
           "INSERT INTO spoonbill_browser_slot(realm,cookie_namespace,binding_hash,generation,last_seen) VALUES (?,?,?,?,?)"
         ) { query =>
-          scope(query); query.setBytes(3, digest(binding).bytes); query.setLong(4, retention.bindingFloor(connection))
+          val initial = BrowserSlot.initial(retention.bindingFloor(connection))
+          scope(query); query.setBytes(3, digest(binding).bytes); query.setLong(4, initial.generation)
           query.setTimestamp(5, Timestamp.from(now())); query.executeUpdate()
         }
       }
@@ -746,11 +778,16 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     captured
   })
 
+  private case class ClaimAdmission(epoch: ViewOwnershipEpoch, unownedSince: Option[Instant])
+
   private case class ClaimState(
     identity: BrowserIdentity[P],
-    id: String,
-    previous: Option[(Sha256Digest, Long, Option[UUID])]
-  )
+    key: ViewKey,
+    previous: Option[ViewOwnership],
+    unownedSince: Option[Instant]
+  ) {
+    def admission: Option[ClaimAdmission] = previous.map(value => ClaimAdmission(value.epoch, unownedSince))
+  }
 
   private def claimState(
     connection: Connection,
@@ -766,20 +803,25 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     reap(connection)
     val fresh = captureIn(connection, identity.binding, identity.token, false, Some(identity.generation))
     if (!identity.sameAuthority(fresh)) reject()
-    val id = BrowserView.key(qsid)
-    val previous = sql(
+    val key = qsid.viewKey
+    val (previous, unownedSince) = sql[(Option[ViewOwnership], Option[Instant])](
       connection,
-      "SELECT binding_hash,epoch,owner_id FROM spoonbill_browser_view WHERE realm=? AND cookie_namespace=? AND view_id=? FOR UPDATE"
+      """SELECT binding_hash,epoch,owner_id,last_seen FROM spoonbill_browser_view
+      WHERE realm=? AND cookie_namespace=? AND view_id=? FOR UPDATE"""
     ) { query =>
-      scope(query); query.setString(3, id)
+      scope(query); query.setString(3, key.value)
       Using.resource(query.executeQuery()) { rows =>
-        if (!rows.next()) None
-        else Some((stored(rows.getBytes(1)), rows.getLong(2), Option(rows.getObject(3, classOf[UUID]))))
+        if (!rows.next()) (None, None)
+        else {
+          val current = viewOwnership(key, stored(rows.getBytes(1)), rows.getLong(2),
+            Option(rows.getObject(3, classOf[UUID])))
+          (Some(current), Option.when(current.owner.isEmpty)(rows.getTimestamp(4).toInstant))
+        }
       }
     }
     if (existingOnly && previous.isEmpty) reject(OperationError.NotPrepared)
-    if (previous.exists(_._1 != digest(identity.binding))) reject()
-    ClaimState(fresh, id, previous)
+    if (previous.exists(_.binding != digest(identity.binding))) reject()
+    ClaimState(fresh, key, previous, unownedSince)
   }
 
   /**
@@ -793,13 +835,19 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
       if (state.previous.isEmpty) {
         if (count(connection, "spoonbill_browser_view", "cookie_namespace") >= limits.retainedViews)
           reject(OperationError.CapacityExceeded)
+        // A reservation owns no fence: its first acquisition reaches the
+        // raised floor, including the final epoch. V4 requires epoch > 0, so
+        // the default floor 1 retains the first registered claim at epoch 2.
+        val reservedEpoch = ViewOwnershipEpoch.fromLong(math.max(1L, retention.viewFloor(connection) - 1L))
+          .fold(_ => reject(OperationError.StorageFailure), value => value)
+        val registered = ViewOwnership.create(state.key, digest(identity.binding), reservedEpoch)
         sql(
           connection,
           """INSERT INTO spoonbill_browser_view(realm,cookie_namespace,view_id,binding_hash,owner_id,epoch,last_seen)
           VALUES (?,?,?,?,NULL,?,?)"""
         ) { query =>
-          scope(query); query.setString(3, state.id); query.setBytes(4, digest(identity.binding).bytes)
-          query.setLong(5, retention.viewFloor(connection)); query.setTimestamp(6, Timestamp.from(now()))
+          scope(query); query.setString(3, registered.view.value); query.setBytes(4, registered.binding.bytes)
+          query.setLong(5, registered.epoch.toLong); query.setTimestamp(6, Timestamp.from(now()))
           query.executeUpdate(); ()
         }
       }
@@ -811,18 +859,22 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     connectionId: ConnectionId,
     existingOnly: Boolean
   ): F[Either[BrowserFailure, BrowserView[P]]] = {
-    def acquire(admitted: Option[Option[Long]]): F[Either[BrowserFailure, BrowserView[P]]] = admission { connection =>
-      val state = claimState(connection, identity, qsid, existingOnly)
-      if (admitted.exists(_ != state.previous.map(_._2))) reject()
-      claimIn(connection, state, connectionId, qsid)
-    }
+    def acquire(admitted: Option[Option[ClaimAdmission]]): F[Either[BrowserFailure, BrowserView[P]]] =
+      admission { connection =>
+        val state = claimState(connection, identity, qsid, existingOnly)
+        if (admitted.exists(_ != state.admission)) reject()
+        claimIn(connection, state, connectionId, qsid)
+      }
     if (ownership == BrowserOwnership.ExclusiveScope) acquire(None)
     else
-      F.flatMap(run(connection => claimState(connection, identity, qsid, existingOnly).previous.map(_._2))) {
+      F.flatMap(run(connection => claimState(connection, identity, qsid, existingOnly).admission)) {
         case Left(error) => F.pure(Left(error))
         // This read is the durable admission boundary. If a takeover or release
         // wins before acquisition, a paused request may not steal ownership back.
-        case Right(epoch) => acquire(Some(epoch))
+        // Recreated reservations can reuse an unowned predecessor epoch, but
+        // their last_seen advances across the positive idle retention window.
+        // Owned renewals keep the same fence and do not invalidate admission.
+        case Right(observed) => acquire(Some(observed))
       }
   }
 
@@ -832,11 +884,11 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     connectionId: ConnectionId,
     qsid: Qsid
   ): BrowserView[P] = {
-    val ClaimState(identity, id, previous) = state
-    if (previous.exists(_._2 == Long.MaxValue)) reject(OperationError.CapacityExceeded)
+    val ClaimState(identity, key, previous, _) = state
+    if (previous.exists(_.epoch.next.isLeft)) reject(OperationError.CapacityExceeded)
     if (previous.isEmpty && count(connection, "spoonbill_browser_view", "cookie_namespace") >= limits.retainedViews)
       reject(OperationError.CapacityExceeded)
-    if (!previous.exists(_._3.nonEmpty)) {
+    if (!previous.exists(_.owner.nonEmpty)) {
       val active = sql(
         connection,
         "SELECT count(*) FROM spoonbill_browser_view WHERE realm=? AND cookie_namespace=? AND binding_hash=? AND owner_id IS NOT NULL"
@@ -848,8 +900,15 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
       }
       if (active >= limits.activeViewsPerBinding) reject(OperationError.CapacityExceeded)
     }
-    val epoch = previous.fold(retention.viewFloor(connection))(_._2 + 1)
     val owner = newId()
+    val acquired = ownershipDecision(previous match {
+      case Some(current) => current.acquire(digest(identity.binding), current.epoch, ViewOwnerId.fromUuid(owner))
+      case None =>
+        val floor = ViewOwnershipEpoch.fromLong(retention.viewFloor(connection))
+          .fold(_ => reject(OperationError.StorageFailure), value => value)
+        ViewOwnership.firstClaim(key, digest(identity.binding), floor, ViewOwnerId.fromUuid(owner))
+    })
+    val epoch = acquired.epoch.toLong
     lifecycle.synchronized {
       // Keep the predecessor until settlement is known: a same-view takeover
       // needs one pending tuple without consuming another durable view slot.
@@ -857,14 +916,14 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
         reject(OperationError.CapacityExceeded)
       // Register before dispatch so unknown commit can still be conditionally
       // released. Failed claims are harmless candidates for final cleanup.
-      ownedViews += (id -> owner) -> OwnedView(digest(identity.binding), owner, epoch)
+      ownedViews += (key.value -> owner) -> OwnedView(acquired.binding, owner, epoch)
     }
     sql(
       connection,
       """INSERT INTO spoonbill_browser_view(realm,cookie_namespace,view_id,binding_hash,owner_id,epoch,last_seen)
       VALUES (?,?,?,?,?,?,?) ON CONFLICT(realm,cookie_namespace,view_id) DO UPDATE SET owner_id=EXCLUDED.owner_id,epoch=EXCLUDED.epoch,last_seen=EXCLUDED.last_seen"""
     ) { query =>
-      scope(query); query.setString(3, id); query.setBytes(4, digest(identity.binding).bytes);
+      scope(query); query.setString(3, acquired.view.value); query.setBytes(4, acquired.binding.bytes);
       query.setObject(5, owner); query.setLong(6, epoch); query.setTimestamp(7, Timestamp.from(now())); query.executeUpdate()
     }
     issuer.view(identity, qsid, connectionId, owner, epoch)
@@ -1064,8 +1123,8 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
    * attempt); false or a thrown rejection rolls all writes back. Target
    * metadata is never sufficient authorization. Returning false means its fence
    * was no longer current. A successful retirement retains the snapshot and
-   * permanent view row while advancing the epoch; it does not reclaim history
-   * capacity.
+   * permanent view row while advancing the epoch when possible; at the final
+   * epoch it still clears ownership. It does not reclaim history capacity.
    */
   def retireView(target: BrowserOwnedView)(authorize: Tx => Boolean): F[Either[TransactionFailure, Boolean]] =
     F.map(owned(Lane.Cleanup) {
@@ -1076,27 +1135,33 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
         )
           reject(OperationError.InvalidDefinition)
         if (!withHostTransaction(connection)(authorize)) reject()
-        val epoch = sql(
+        val observed = sql(
           connection,
-          """SELECT epoch FROM spoonbill_browser_view WHERE realm=? AND cookie_namespace=?
+          """SELECT view_id,binding_hash,epoch,owner_id FROM spoonbill_browser_view WHERE realm=? AND cookie_namespace=?
           AND view_id=? AND owner_id=? AND epoch=? FOR UPDATE"""
         ) { query =>
           scope(query); query.setString(3, target.viewId); query.setObject(4, target.ownerId)
           query.setLong(5, target.epoch.toLong)
           Using.resource(query.executeQuery()) { rows =>
-            if (rows.next()) Some(rows.getLong(1)) else None
+            if (rows.next()) Some((rows.getString(1), stored(rows.getBytes(2)), rows.getLong(3),
+              rows.getObject(4, classOf[UUID]))) else None
           }
         }
-        epoch match {
-          case None                => false
-          case Some(Long.MaxValue) => reject(OperationError.CapacityExceeded)
-          case Some(currentEpoch) =>
+        observed match {
+          case None => false
+          case Some((id, binding, currentEpoch, owner)) =>
+            // Adopted low-level rows may predate canonical ViewKey IDs. Keep
+            // their retirement supported without inventing a domain key.
+            val nextEpoch = ViewKey.parse(id) match {
+              case Some(key) => releasedEpoch(key, binding, owner, currentEpoch)
+              case None     => if (currentEpoch < Long.MaxValue) currentEpoch + 1 else currentEpoch
+            }
             sql(
               connection,
               """UPDATE spoonbill_browser_view SET owner_id=NULL,epoch=?,last_seen=? WHERE realm=? AND cookie_namespace=?
               AND view_id=? AND owner_id=? AND epoch=?"""
             ) { query =>
-              query.setLong(1, currentEpoch + 1); query.setTimestamp(2, Timestamp.from(now()))
+              query.setLong(1, nextEpoch); query.setTimestamp(2, Timestamp.from(now()))
               query.setString(3, realm); query.setString(4, namespace)
               query.setString(5, target.viewId); query.setObject(6, target.ownerId); query.setLong(7, currentEpoch)
               if (query.executeUpdate() != 1) reject(OperationError.StorageFailure)
@@ -1114,17 +1179,21 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
 
   def release(view: BrowserView[P]): F[Unit] = F.map(owned(Lane.Cleanup) {
     transaction { connection =>
-      if (issuer.owns(view))
+      if (issuer.owns(view)) {
+        val key = view.qsid.viewKey
+        val binding = digest(view.identity.binding)
+        val nextEpoch = releasedEpoch(key, binding, view.ownerId, view.epoch)
         sql(
           connection,
-          """UPDATE spoonbill_browser_view SET owner_id=NULL,
-        epoch=CASE WHEN epoch<9223372036854775807 THEN epoch+1 ELSE epoch END,last_seen=?
+          """UPDATE spoonbill_browser_view SET owner_id=NULL,epoch=?,last_seen=?
         WHERE realm=? AND cookie_namespace=? AND view_id=? AND binding_hash=? AND owner_id=? AND epoch=?"""
         ) { query =>
-          query.setTimestamp(1, Timestamp.from(now())); query.setString(2, realm); query.setString(3, namespace)
-          query.setString(4, BrowserView.key(view.qsid)); query.setBytes(5, digest(view.identity.binding).bytes)
-          query.setObject(6, view.ownerId); query.setLong(7, view.epoch); query.executeUpdate()
+          query.setLong(1, nextEpoch); query.setTimestamp(2, Timestamp.from(now()))
+          query.setString(3, realm); query.setString(4, namespace)
+          query.setString(5, key.value); query.setBytes(6, binding.bytes)
+          query.setObject(7, view.ownerId); query.setLong(8, view.epoch); query.executeUpdate()
         }
+      }
       ()
     }
   }) {
@@ -1344,45 +1413,47 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     def captured: BrowserReplacementPredecessor = BrowserReplacementPredecessor(scope, authority, credential, fence)
   }
 
+  private val replacementColumns =
+    """binding_hash,generation,predecessor_session_id,predecessor_token_hash,subject_key,security_version,
+      policy_version,predecessor_expires_at,view_id,owner_id,owner_epoch,connection_id,successor_session_id,
+      successor_security_version,successor_policy_version,successor_expires_at,completion_expires_at"""
+
+  private def replacementRow(rows: ResultSet, id: CeremonyId): Replacement = {
+    val successor = Option(rows.getObject(13, classOf[UUID]))
+    Replacement(
+      id,
+      stored(rows.getBytes(1)),
+      rows.getLong(2),
+      rows.getObject(3, classOf[UUID]),
+      stored(rows.getBytes(4)),
+      HostPrincipalStamp(rows.getString(5), rows.getLong(6), rows.getLong(7), Instant.parse(rows.getString(8))),
+      // Every path reads the row here, so a view id that is no key, or an
+      // owner epoch below 1, which no fence has, fails the same on all.
+      ViewKey.parse(rows.getString(9)).getOrElse(reject(OperationError.StorageFailure)),
+      rows.getObject(10, classOf[UUID]),
+      Some(rows.getLong(11)).filter(_ >= 1).getOrElse(reject(OperationError.StorageFailure)),
+      rows.getObject(12, classOf[UUID]),
+      successor,
+      successor.map(_ =>
+        HostPrincipalStamp(
+          rows.getString(5),
+          rows.getLong(14),
+          rows.getLong(15),
+          Instant.parse(rows.getString(16))
+        )
+      ),
+      Option(rows.getTimestamp(17)).map(_.toInstant)
+    )
+  }
+
   private def replacement(connection: Connection, id: CeremonyId): Option[Replacement] = sql(
     connection,
-    """SELECT binding_hash,generation,predecessor_session_id,predecessor_token_hash,subject_key,security_version,
-      policy_version,predecessor_expires_at,view_id,owner_id,owner_epoch,connection_id,successor_session_id,
-      successor_security_version,successor_policy_version,successor_expires_at,completion_expires_at
+    s"""SELECT $replacementColumns
       FROM spoonbill_browser_replacement WHERE realm=? AND namespace=? AND ceremony_id=?"""
   ) { query =>
     scope(query); query.setObject(3, id.value)
     Using.resource(query.executeQuery()) { rows =>
-      if (!rows.next()) None
-      else {
-        val successor = Option(rows.getObject(13, classOf[UUID]))
-        Some(
-          Replacement(
-            id,
-            stored(rows.getBytes(1)),
-            rows.getLong(2),
-            rows.getObject(3, classOf[UUID]),
-            stored(rows.getBytes(4)),
-            HostPrincipalStamp(rows.getString(5), rows.getLong(6), rows.getLong(7), Instant.parse(rows.getString(8))),
-            // Every path reads the row here, so a view id that is no key, or an
-            // owner epoch below 1, which no fence has, fails the same on all.
-            ViewKey.parse(rows.getString(9)).getOrElse(reject(OperationError.StorageFailure)),
-            rows.getObject(10, classOf[UUID]),
-            Some(rows.getLong(11)).filter(_ >= 1).getOrElse(reject(OperationError.StorageFailure)),
-            rows.getObject(12, classOf[UUID]),
-            successor,
-            successor.map(_ =>
-              HostPrincipalStamp(
-                rows.getString(5),
-                rows.getLong(14),
-                rows.getLong(15),
-                Instant.parse(rows.getString(16))
-              )
-            ),
-            Option(rows.getTimestamp(17)).map(_.toInstant)
-          )
-        )
-      }
+      Option.when(rows.next())(replacementRow(rows, id))
     }
   }
   private def requireOrdinary(connection: Connection, id: CeremonyId): Unit =
@@ -1399,20 +1470,9 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
       !view.identity.token.map(digest).contains(value.credential) || value.view != view.qsid.viewKey ||
       value.owner != view.ownerId || value.epoch != view.epoch || value.connection.toString != view.connectionId.toString
     ) reject()
-  private def replacementStructure(connection: Connection, value: Replacement, checkOwner: Boolean): Unit = {
-    sql(
-      connection,
-      """SELECT generation,current_session_id FROM spoonbill_browser_slot
-      WHERE realm=? AND cookie_namespace=? AND binding_hash=? FOR UPDATE"""
-    ) { query =>
-      scope(query); query.setBytes(3, value.binding.bytes)
-      Using.resource(query.executeQuery()) { rows =>
-        if (
-          !rows.next() || rows.getLong(1) != value.generation ||
-          rows.getObject(2, classOf[UUID]) != value.predecessor
-        ) reject()
-      }
-    }
+  private def replacementStructure(connection: Connection, value: Replacement, checkOwner: Boolean): BrowserSlot = {
+    val current = browser.slot(connection, value.binding).getOrElse(reject())
+    if (!current.holds(value.generation, Some(value.predecessor))) reject()
     if (checkOwner) {
       sql(
         connection,
@@ -1431,6 +1491,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
       // Same authoritative renewal as ordinary output, sampled after row locks.
       renewOwnerLease(connection, value.view.value, value.owner, value.epoch)
     }
+    current
   }
 
   /** Before host work, inspect the lease without reversing host -> slot -> view lock order. */
@@ -1564,7 +1625,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
       val credential = issueCredential(connection, prepared, record)
       val deadline = Vector(record.expiresAt, sessionExpiry, time.plusSeconds(limits.deliverySeconds)).min
         .truncatedTo(ChronoUnit.MICROS)
-      pureRequired(
+      val reservation = pureRequired(
         BrowserReplacementAttempt(record, captured.captured).prepare(
           BrowserReplacementSuccessor(
             prepared.sessionId,
@@ -1577,7 +1638,15 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
           time
         )
       )
-      replacementStructure(connection, captured, checkOwner = true)
+      val current = replacementStructure(connection, captured, checkOwner = true)
+      val reserved = current.reserve(reservation).fold(
+        {
+          case BrowserSlotError.Exhausted => reject(OperationError.CapacityExceeded)
+          case BrowserSlotError.Expired   => reject(OperationError.Expired)
+          case BrowserSlotError.Denied    => reject()
+        },
+        identity
+      )
       retire(connection, time)
       if (count(connection, "spoonbill_auth_material") >= limits.deliveryMaterials)
         reject(OperationError.CapacityExceeded)
@@ -1605,13 +1674,15 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
       sql(
         connection,
         """UPDATE spoonbill_browser_replacement SET successor_session_id=?,successor_security_version=?,
-        successor_policy_version=?,successor_expires_at=?,completion_expires_at=? WHERE realm=? AND namespace=? AND ceremony_id=?"""
+        successor_policy_version=?,successor_expires_at=?,completion_expires_at=?
+        WHERE realm=? AND namespace=? AND ceremony_id=? AND successor_session_id IS NULL"""
       ) { query =>
         query.setObject(1, prepared.sessionId); query.setLong(2, successor.securityVersion);
         query.setLong(3, successor.policyVersion)
         query.setString(4, successor.expiresAt.toString); query.setTimestamp(5, Timestamp.from(deadline))
-        query.setString(6, realm); query.setString(7, namespace); query.setObject(8, record.id.value);
-        query.executeUpdate()
+        query.setString(6, realm); query.setString(7, namespace)
+        query.setObject(8, reserved.replacement.getOrElse(reject(OperationError.StorageFailure)).value)
+        if (query.executeUpdate() != 1) reject(OperationError.PermitUsed)
       }
       val plaintext = credential.reveal.getBytes(UTF_8)
       val encrypted =
@@ -1648,7 +1719,8 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
       JOIN spoonbill_browser_slot s ON s.realm=r.realm AND s.cookie_namespace=r.namespace AND s.binding_hash=r.binding_hash
       WHERE r.realm=? AND r.namespace=? AND r.binding_hash=? AND r.successor_session_id IS NOT NULL AND
       ((r.generation=s.generation AND r.predecessor_session_id=s.current_session_id) OR
-       (r.successor_session_id=s.current_session_id AND EXISTS (SELECT 1 FROM spoonbill_browser_session b
+       (s.generation>0 AND r.generation=s.generation-1 AND r.successor_session_id=s.current_session_id
+         AND EXISTS (SELECT 1 FROM spoonbill_browser_session b
          WHERE b.realm=r.realm AND b.cookie_namespace=r.namespace AND b.host_session_id=r.successor_session_id
          AND NOT b.revoked AND b.active_generation=s.generation AND b.token_hash=?)))"""
       ) { query =>
@@ -1662,29 +1734,64 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
         }
       }
     )
-    val record   = readCeremony(connection, id)
-    val captured = requiredReplacement(connection, id)
+    val record = readCeremony(connection, id)
+    // Read only credential membership before any host or slot locks. The
+    // session's mutable authority is still read afresh under the slot lock.
+    // This recovery-only projection leaves ordinary linkage lookups unchanged.
+    val (captured, successorCredential) = sql(
+      connection,
+      s"""SELECT $replacementColumns,
+        (SELECT s.token_hash FROM spoonbill_browser_session s
+          WHERE s.realm=r.realm AND s.cookie_namespace=r.namespace AND s.host_session_id=r.successor_session_id)
+        FROM spoonbill_browser_replacement r WHERE r.realm=? AND r.namespace=? AND r.ceremony_id=?"""
+    ) { query =>
+      scope(query); query.setObject(3, id.value)
+      Using.resource(query.executeQuery()) { rows =>
+        if (!rows.next()) reject(OperationError.NotPrepared)
+        (replacementRow(rows, id), Option(rows.getBytes(18)).map(stored))
+      }
+    }
     if (captured.binding != digest(request.binding)) reject()
+    if (request.token.map(digest).exists(hash => hash != captured.credential && !successorCredential.contains(hash)))
+      reject()
     (record, captured)
   }
 
+  private case class ReplacementSession(
+    credential: Sha256Digest,
+    binding: Sha256Digest,
+    originGeneration: Long,
+    activeGeneration: Option[Long],
+    revoked: Boolean,
+    expiresAt: Instant,
+    material: Option[(Int, Instant)]
+  )
+
   private def replacementSession(
     connection: Connection,
-    successor: UUID
-  ): (Sha256Digest, Option[Long], Boolean, Instant) =
+    successor: UUID,
+    completion: UUID
+  ): ReplacementSession =
     sql(
       connection,
-      """SELECT token_hash,active_generation,revoked,expires_at FROM spoonbill_browser_session
-        WHERE realm=? AND cookie_namespace=? AND host_session_id=?"""
+      """SELECT s.token_hash,s.binding_hash,s.origin_generation,s.active_generation,s.revoked,s.expires_at,
+          m.deliveries,m.expires_at
+        FROM spoonbill_browser_session s LEFT JOIN spoonbill_auth_material m
+          ON m.realm=s.realm AND m.namespace=s.cookie_namespace AND m.attempt=? AND s.active_generation IS NULL
+        WHERE s.realm=? AND s.cookie_namespace=? AND s.host_session_id=?"""
     ) { query =>
-      scope(query); query.setObject(3, successor)
+      query.setObject(1, completion); query.setString(2, realm); query.setString(3, namespace)
+      query.setObject(4, successor)
       Using.resource(query.executeQuery()) { rows =>
         if (!rows.next()) reject()
-        (
+        ReplacementSession(
           stored(rows.getBytes(1)),
-          Option(rows.getObject(2, classOf[java.lang.Long])).map(_.longValue),
-          rows.getBoolean(3),
-          rows.getTimestamp(4).toInstant
+          stored(rows.getBytes(2)),
+          rows.getLong(3),
+          Option(rows.getObject(4, classOf[java.lang.Long])).map(_.longValue),
+          rows.getBoolean(5),
+          rows.getTimestamp(6).toInstant,
+          Option(rows.getTimestamp(8)).map(expiry => (rows.getInt(7), expiry.toInstant))
         )
       }
     }
@@ -1695,9 +1802,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     reconcile: Boolean
   ): (BrowserReplacementRecovery, Boolean) = {
     val (record, captured) = replacementRequestRecord(connection, request)
-    val successorRow       = captured.successor.map(replacementSession(connection, _))
     val supplied           = request.token.map(digest)
-    if (supplied.exists(hash => hash != captured.credential && !successorRow.exists(_._1 == hash))) reject()
     if (record.phase != BrowserCeremonyPhase.Committed) {
       // Negative recovery is still bound to the captured slot generation and
       // predecessor. Logout cannot authorize a stale request to reconcile it.
@@ -1708,49 +1813,47 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     } else {
       val successor = captured.successor.getOrElse(reject())
       host.resolve(connection, successor, now()) // Acquire host locks before the slot.
-      val slot = sql(
-        connection,
-        """SELECT generation,current_session_id FROM spoonbill_browser_slot
-        WHERE realm=? AND cookie_namespace=? AND binding_hash=? FOR UPDATE"""
-      ) { query =>
-        scope(query); query.setBytes(3, captured.binding.bytes)
-        Using.resource(query.executeQuery()) { rows =>
-          if (!rows.next()) reject()
-          (rows.getLong(1), Option(rows.getObject(2, classOf[UUID])))
-        }
-      }
+      val current = browser.slot(connection, captured.binding).getOrElse(reject())
       // Direct session-adapter activation/revocation also owns the slot lock.
       // Observe its winner after that lock, rather than retaining a stale row.
-      val row       = replacementSession(connection, successor)
+      val row       = replacementSession(connection, successor, record.completionId)
       val principal = host.resolve(connection, successor, now())
       val time      = now()
-      val hostCurrent = !row._3 && time.isBefore(row._4) && principal.exists(value =>
-        captured.successorPrincipal.contains(value.stamp) && time.isBefore(value.expiresAt)
-      )
-      val held = supplied.contains(row._1)
-      if (hostCurrent && held && row._2.contains(slot._1) && slot._2.contains(successor))
-        (BrowserReplacementRecovery.ActivateExistingCookie, false)
-      else {
-        val pending = hostCurrent && slot._1 == captured.generation && slot._2.contains(captured.predecessor) &&
-          row._2.isEmpty && time.isBefore(record.expiresAt) && captured.deadline.exists(time.isBefore)
-        if (!pending) (BrowserReplacementRecovery.CommittedUnavailable, false)
-        else if (held) (BrowserReplacementRecovery.ActivateExistingCookie, true)
-        else {
-          val available = sql(
-            connection,
-            """SELECT deliveries,expires_at FROM spoonbill_auth_material
-            WHERE realm=? AND namespace=? AND attempt=?"""
-          ) { query =>
-            scope(query); query.setObject(3, record.completionId)
-            Using.resource(query.executeQuery()) { rows =>
-              rows.next() && rows.getInt(1) < limits.maxDeliveries && time.isBefore(rows.getTimestamp(2).toInstant)
-            }
-          }
-          if (available)
-            (BrowserReplacementRecovery.Deliver(issuer.replacementDelivery(request, record.completionId)), true)
-          else (BrowserReplacementRecovery.CommittedUnavailable, false)
-        }
-      }
+      val reservation = BrowserReplacementReservation.reconstitute(
+        BrowserReplacementAttempt(record, captured.captured),
+        BrowserReplacementSuccessor(
+          successor,
+          row.credential,
+          captured.successorPrincipal.getOrElse(reject(OperationError.StorageFailure)),
+          row.expiresAt
+        ),
+        captured.deadline.getOrElse(reject(OperationError.StorageFailure))
+      ).getOrElse(reject(OperationError.StorageFailure))
+      // The core compares captured facts and deadlines. Only the provider can
+      // verify that this session has not been revoked or activated elsewhere.
+      // The slot reads the pending ceremony id from the committed linkage at
+      // its generation, independently of the recovery request's ceremony id.
+      // A later reservation revokes this successor, excluding active recovery.
+      val pending = row.activeGeneration.isEmpty && current.holds(captured.generation, Some(captured.predecessor)) &&
+        current.replacement.contains(captured.id)
+      val active = row.activeGeneration.contains(current.generation) && current.current.contains(successor)
+      val currentSuccessor = principal.filter(_ =>
+        !row.revoked && row.binding == captured.binding && row.originGeneration == captured.generation &&
+          (pending || active)
+      ).map(_.stamp)
+      val available = pureRequired(reservation.recover(
+        scope,
+        digest(request.binding),
+        current.generation,
+        current.current,
+        current.replacement,
+        currentSuccessor,
+        supplied,
+        row.material.exists { case (_, expiry) => time.isBefore(expiry) },
+        row.material.fold(0) { case (deliveries, _) => limits.maxDeliveries - deliveries },
+        time
+      ))
+      BrowserReplacementRecovery.fromAvailability(available, issuer.replacementDelivery(request, record.completionId))
     }
   }
   def recoverReplacement(request: BrowserReplacementRequest): F[Either[BrowserFailure, BrowserReplacementRecovery]] =
@@ -1787,7 +1890,8 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     if (
       !principal.exists(value => captured.successorPrincipal.contains(value.stamp) && now().isBefore(value.expiresAt))
     ) reject()
-    replacementStructure(connection, captured, checkOwner = true)
+    val current = replacementStructure(connection, captured, checkOwner = true)
+    if (!current.replacement.contains(record.id)) reject()
     if (
       !captured.successor
         .flatMap(host.resolve(connection, _, now()))
@@ -2004,18 +2108,11 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
       }
     }
     val principal = host.resolve(connection, tokenRow._1, now()).getOrElse(reject())
-    val generation = sql(
-      connection,
-      "SELECT generation FROM spoonbill_browser_slot WHERE realm=? AND cookie_namespace=? AND binding_hash=? FOR UPDATE"
-    ) { query =>
-      scope(query); query.setBytes(3, digest(binding).bytes)
-      Using.resource(query.executeQuery()) { rows =>
-        if (!rows.next()) reject(); rows.getLong(1)
-      }
-    }
+    val current = browser.slot(connection, digest(binding)).getOrElse(reject())
     val time = now()
-    if (browser.pendingReplacement(connection, digest(binding), generation).exists(_ != tokenRow._1)) reject()
-    pureRequired(record.validate(digest(binding), generation, record.purpose, time))
+    if (current.replacement != replacementRecord.map(_.id) ||
+      replacementRecord.exists(row => !row.successor.contains(tokenRow._1))) reject()
+    pureRequired(record.validate(digest(binding), current.generation, record.purpose, time))
     if (
       tokenRow._5 || !time.isBefore(tokenRow._3) || !time.isBefore(tokenRow._4) || !time.isBefore(principal.expiresAt)
     ) reject(OperationError.Expired)
@@ -2073,38 +2170,58 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
       scope(query); query.setBytes(3, digest(binding).bytes); query.executeUpdate(); ()
     }
   })
+
+  private val slotRetiresMaterial =
+    """b.realm=s.realm AND b.cookie_namespace=s.cookie_namespace AND b.binding_hash=s.binding_hash
+      AND (m.expires_at<=? OR c.expires_at<=? OR s.expires_at<=? OR s.revoked
+        OR c.acknowledged_at IS NOT NULL OR b.generation<>s.origin_generation)"""
+
+  private def bindRetirementCutoff(query: PreparedStatement, cutoff: Instant): Unit = {
+    scope(query)
+    val timestamp = Timestamp.from(cutoff)
+    (3 to 5).foreach(index => query.setTimestamp(index, timestamp))
+  }
+
   private def retire(connection: Connection, time: Instant): Unit = sql(
     connection,
-    """DELETE FROM spoonbill_auth_material m USING spoonbill_browser_completion c,spoonbill_browser_session s,spoonbill_browser_slot b
+    s"""DELETE FROM spoonbill_auth_material m
+      USING spoonbill_browser_completion c,spoonbill_browser_session s,spoonbill_browser_slot b
       WHERE m.realm=? AND m.namespace=? AND c.realm=m.realm AND c.cookie_namespace=m.namespace AND c.completion_id=m.attempt
       AND s.realm=c.realm AND s.cookie_namespace=c.cookie_namespace AND s.token_hash=c.token_hash
-      AND b.realm=s.realm AND b.cookie_namespace=s.cookie_namespace AND b.binding_hash=s.binding_hash
-      AND (m.expires_at<=? OR c.expires_at<=? OR s.expires_at<=? OR s.revoked OR c.acknowledged_at IS NOT NULL OR b.generation<>s.origin_generation)"""
+      AND $slotRetiresMaterial"""
   ) { query =>
-    scope(query); (3 to 5).foreach(index => query.setTimestamp(index, Timestamp.from(time))); query.executeUpdate(); ()
+    bindRetirementCutoff(query, time)
+    query.executeUpdate()
+    ()
   }
-  private def retirePolicy(connection: Connection): Unit = {
+
+  private def retireMaintenanceMaterial(connection: Connection, cutoff: Instant): Unit = {
     val candidates = sql(
       connection,
-      """SELECT m.attempt,s.host_session_id FROM spoonbill_auth_material m
+      s"""SELECT m.attempt,s.host_session_id FROM spoonbill_auth_material m
       JOIN spoonbill_browser_completion c ON c.realm=m.realm AND c.cookie_namespace=m.namespace AND c.completion_id=m.attempt
       JOIN spoonbill_browser_session s ON s.realm=c.realm AND s.cookie_namespace=c.cookie_namespace AND s.token_hash=c.token_hash
-      WHERE m.realm=? AND m.namespace=?"""
+      WHERE m.realm=? AND m.namespace=?
+        AND NOT EXISTS (SELECT 1 FROM spoonbill_browser_slot b WHERE $slotRetiresMaterial)"""
     ) { query =>
-      scope(query)
+      bindRetirementCutoff(query, cutoff)
       Using.resource(query.executeQuery()) { rows =>
         val result = Vector.newBuilder[(UUID, UUID)]
         while (rows.next()) result += rows.getObject(1, classOf[UUID]) -> rows.getObject(2, classOf[UUID])
         result.result()
       }
     }
-    candidates.foreach { case (attempt, session) =>
+    // A host lookup may wait on an independent transaction. Finish every lookup before locking material.
+    val denied = candidates.filter { case (_, session) =>
       val principal = host.resolve(connection, session, now())
       val time      = now()
-      if (!principal.exists(value => time.isBefore(value.expiresAt)))
-        sql(connection, "DELETE FROM spoonbill_auth_material WHERE realm=? AND namespace=? AND attempt=?") { query =>
-          scope(query); query.setObject(3, attempt); query.executeUpdate()
-        }
+      !principal.exists(value => time.isBefore(value.expiresAt))
+    }
+    retire(connection, cutoff)
+    denied.foreach { case (attempt, _) =>
+      sql(connection, "DELETE FROM spoonbill_auth_material WHERE realm=? AND namespace=? AND attempt=?") { query =>
+        scope(query); query.setObject(3, attempt); query.executeUpdate()
+      }
     }
   }
   def maintenance(): F[Unit] = F.flatMap(F.delay(maintaining.compareAndSet(false, true))) {
@@ -2112,7 +2229,8 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     case true =>
       F.recoverF(F.map(owned(Lane.Cleanup)(transaction { connection =>
         reconcileOwnedViews(connection)
-        retire(connection, now()); retirePolicy(connection); reap(connection)
+        retireMaintenanceMaterial(connection, now())
+        reap(connection)
       })) { result =>
         maintaining.set(false)
         result match {
@@ -2145,14 +2263,16 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
                   connection =>
                     realmLock(connection)
                     retained.foreach { case ((id, _), value) =>
+                      val key = ViewKey.parse(id).getOrElse(reject(OperationError.StorageFailure))
+                      val nextEpoch = releasedEpoch(key, value.binding, value.owner, value.epoch)
                       sql(
                         connection,
-                        """UPDATE spoonbill_browser_view SET owner_id=NULL,
-                  epoch=CASE WHEN epoch<9223372036854775807 THEN epoch+1 ELSE epoch END
+                        """UPDATE spoonbill_browser_view SET owner_id=NULL,epoch=?
                   WHERE realm=? AND cookie_namespace=? AND view_id=? AND binding_hash=? AND owner_id=? AND epoch=?"""
                       ) { query =>
-                        scope(query); query.setString(3, id); query.setBytes(4, value.binding.bytes)
-                        query.setObject(5, value.owner); query.setLong(6, value.epoch); query.executeUpdate()
+                        query.setLong(1, nextEpoch); query.setString(2, realm); query.setString(3, namespace)
+                        query.setString(4, id); query.setBytes(5, value.binding.bytes)
+                        query.setObject(6, value.owner); query.setLong(7, value.epoch); query.executeUpdate()
                       }
                     }
                     Right(())

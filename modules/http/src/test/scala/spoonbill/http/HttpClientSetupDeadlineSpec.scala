@@ -61,7 +61,7 @@ final class HttpClientSetupDeadlineSpec extends AnyFlatSpec with Matchers {
       socket
     }
     def client(): HttpClient[Future, Bytes] = await(HttpClient.create[Future, Bytes](
-      group = group, sslContext = context._2, maxConnectionsPerAddress = 1,
+      group = Some(group), sslContext = context._2, maxConnectionsPerAddress = 1,
       maxTotalConnections = 1, closeNotificationWorkers = 1,
       connectionSetupTimeout = 1.second, responseHeaderTimeout = 3.seconds))
     def close(): Unit = {

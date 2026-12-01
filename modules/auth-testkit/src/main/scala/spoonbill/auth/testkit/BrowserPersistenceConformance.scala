@@ -8,7 +8,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.util.Using
-import spoonbill.core.auth.{BrowserChallenge, BrowserPersistenceLimits}
+import spoonbill.core.auth.{BrowserChallenge, BrowserPersistenceLimits, BrowserRetentionPolicy}
 import spoonbill.Qsid
 import spoonbill.auth.*
 import spoonbill.core.security.Identifiers.ConnectionId
@@ -36,6 +36,9 @@ object BrowserPersistenceConformance {
     def committedSessions: Int
     def deliveryMaterials: Long
     def exhaustedRecoveryFailure: BrowserFailure
+    /** Seed only the counter; laws exercise release and reclamation through the provider. */
+    def seedViewEpoch(view: BrowserView[String], epoch: Long): Unit
+    def storedViewOwnership(view: BrowserView[String]): Option[(Long, Boolean)]
   }
 }
 
@@ -158,6 +161,57 @@ trait BrowserPersistenceConformance extends AnyFlatSpec with Matchers {
     val identity = accepted(await(db.persistence.capture(binding, None, activate = false)))
     await(db.persistence.claim(identity, Qsid.of("device", "missing"), owner(1), existingOnly = true)).isLeft shouldBe true
     accepted(await(db.persistence.claim(identity, qsid, owner(2), existingOnly = false)))
+  }
+
+  it should "advance a released epoch and fence a stale release after takeover" in Using.resource(fixture()) { db =>
+    val first = open(db)
+    first.epoch shouldBe 1L
+    await(db.persistence.release(first))
+    db.storedViewOwnership(first) shouldBe Some((first.epoch + 1L, false))
+    await(db.persistence.authorize(first)).isLeft shouldBe true
+    val next = accepted(await(db.persistence.claim(first.identity, qsid, owner(2), existingOnly = true)))
+    next.epoch shouldBe first.epoch + 2L
+    await(db.persistence.release(first))
+    db.storedViewOwnership(next) shouldBe Some((next.epoch, true))
+    await(db.persistence.authorize(next)).isRight shouldBe true
+    await(db.persistence.release(next))
+    db.storedViewOwnership(next) shouldBe Some((next.epoch + 1L, false))
+  }
+
+  Vector(42L, Long.MaxValue).foreach { floor =>
+    it should s"claim a fresh view at the persisted floor $floor after real reclamation" in Using.resource(
+      fixture(BrowserPersistenceLimits(retention = BrowserRetentionPolicy(idleViewSeconds = 1)))
+    ) { db =>
+      val retired = open(db)
+      await(db.persistence.release(retired))
+      // Reaching this counter naturally would require billions of acquisitions.
+      // Seed the idle record, never the floor: maintenance must derive the floor.
+      db.seedViewEpoch(retired, floor - 1L)
+      db.clock.set(start.plusSeconds(1))
+      await(db.persistence.maintenance())
+      db.storedViewOwnership(retired) shouldBe None
+      val identity = accepted(await(db.persistence.capture(binding, None, activate = false)))
+      val fresh = accepted(await(db.persistence.claim(identity, qsid, owner(2), existingOnly = false)))
+      fresh.epoch shouldBe floor
+      await(db.persistence.release(retired))
+      await(db.persistence.authorize(fresh)).isRight shouldBe true
+      await(db.persistence.release(fresh))
+      db.storedViewOwnership(fresh) shouldBe Some((if (floor == Long.MaxValue) floor else floor + 1L, false))
+      await(db.persistence.authorize(fresh)).isLeft shouldBe true
+      if (floor == Long.MaxValue) {
+        for (existingOnly <- Seq(true, false))
+          await(db.persistence.claim(identity, qsid, owner(3), existingOnly)) shouldBe Left(BrowserFailure.Capacity)
+        val otherKey = Qsid.of("device", "fresh-at-final-epoch")
+        val other = accepted(await(db.persistence.claim(identity, otherKey, owner(4), existingOnly = false)))
+        other.epoch shouldBe Long.MaxValue
+        await(db.persistence.authorize(other)).isRight shouldBe true
+      } else {
+        val reclaimed = accepted(await(db.persistence.claim(identity, qsid, owner(3), existingOnly = true)))
+        reclaimed.epoch shouldBe floor + 2L
+        await(db.persistence.release(fresh))
+        await(db.persistence.authorize(reclaimed)).isRight shouldBe true
+      }
+    }
   }
 
   it should "own a view whose key has the full 192 characters and every punctuation mark" in Using.resource(fixture()) {

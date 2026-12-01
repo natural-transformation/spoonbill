@@ -3,7 +3,7 @@ package spoonbill.auth
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
-import spoonbill.core.auth.{BrowserAuthorityStamp, BrowserChallenge, CeremonyId}
+import spoonbill.core.auth.{BrowserAuthorityStamp, BrowserChallenge, BrowserReplacementAvailability, CeremonyId}
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.core.security.{Sha256Digest, ViewFence}
 import spoonbill.security.transaction.TransactionFailure
@@ -147,6 +147,19 @@ enum BrowserReplacementRecovery {
   case CommittedUnavailable
 }
 
+object BrowserReplacementRecovery {
+  /** The recovery response and whether the same observation offers a pending handoff. */
+  private[spoonbill] def fromAvailability(
+    availability: BrowserReplacementAvailability,
+    delivery: => BrowserReplacementDelivery
+  ): (BrowserReplacementRecovery, Boolean) = availability match {
+    case BrowserReplacementAvailability.DeliveryAvailable   => (Deliver(delivery), true)
+    case BrowserReplacementAvailability.ActivationAvailable => (ActivateExistingCookie, true)
+    case BrowserReplacementAvailability.AlreadyActive       => (ActivateExistingCookie, false)
+    case BrowserReplacementAvailability.Unavailable         => (CommittedUnavailable, false)
+  }
+}
+
 /**
  * Verified metadata exposed inside a provider-owned transaction callback. These
  * IDs identify host records; retaining them grants no execution authority.
@@ -194,7 +207,10 @@ trait BrowserReplacementSupport[F[_], P] extends BrowserPersistence[F, P] {
 
   /**
    * Validate storage without requiring an ordinary view. A valid existing
-   * successor cookie takes precedence over delivery budget. Only a serialized
+   * successor cookie takes precedence over delivery budget. An activated
+   * successor with retained linkage can recover with or without a ceremony ID
+   * for as long as its session and host authority are current. If no linkage
+   * matches, recovery returns Missing. Only a serialized
    * ceremony fence excluding its writer may establish NotCommitted; recovery
    * never invokes the preparation callback or repeats proof consumption.
    */
@@ -204,6 +220,7 @@ trait BrowserReplacementSupport[F[_], P] extends BrowserPersistence[F, P] {
    * Read-only HTTP bootstrap eligibility. Never delivers credentials, grants
    * ordinary authority, or reconciles an unsettled attempt. A held valid
    * pending successor remains eligible after delivery budget is exhausted.
+   * After activation this returns false, including for a recoverable active cookie.
    */
   def replacementPending(request: BrowserReplacementRequest): F[Either[BrowserFailure, Boolean]]
 

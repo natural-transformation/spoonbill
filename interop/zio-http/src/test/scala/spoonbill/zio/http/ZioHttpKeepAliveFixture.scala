@@ -18,6 +18,7 @@ import spoonbill.server.{
   HttpResponse,
   SessionAccessControl,
   SessionGuard,
+  SessionMode,
   SpoonbillServiceConfig,
   StateLoader
 }
@@ -81,7 +82,10 @@ object ZioHttpKeepAliveFixture {
    * Each handle can be delivered once; a replay is the consumed-handle 403
    * path.
    */
-  private def completion(logoutRedirect: Option[String]): AuthenticationCompletionConfig[AppTask] = {
+  private def completion(
+    logoutRedirect: Option[String],
+    onDelivery: () => Unit
+  ): AuthenticationCompletionConfig[AppTask] = {
     val consumed = ConcurrentHashMap.newKeySet[UUID]()
     AuthenticationCompletionConfig[AppTask](
       bindingCookieName = BindingCookie,
@@ -91,6 +95,7 @@ object ZioHttpKeepAliveFixture {
       cookieMaxAgeSeconds = 60L,
       deliver = (handle, binding) =>
         ZIO.succeed {
+          onDelivery()
           if (BrowserBindingSecret.fromString(Binding).contains(binding) && consumed.add(handle))
             BrowserSessionToken.fromString(Token).toOption
           else None
@@ -158,15 +163,15 @@ object ZioHttpKeepAliveFixture {
   def config(
     resource: TrackedResource = new TrackedResource,
     logoutRedirect: Option[String] = Some("/"),
-    http: Option[PartialFunction[HttpRequest[AppTask], AppTask[HttpResponse[AppTask]]]] = None
+    http: Option[PartialFunction[HttpRequest[AppTask], AppTask[HttpResponse[AppTask]]]] = None,
+    onDelivery: () => Unit = () => ()
   ): SpoonbillServiceConfig[AppTask, String, Any] =
     SpoonbillServiceConfig[AppTask, String, Any](
       stateLoader = StateLoader.default("initial"),
       http = http.getOrElse(handlers(resource)),
       reporter = silentReporter,
       webSocketProtocolsEnabled = false,
-      sessionAccessControl = Some(permissiveControl),
-      authenticationCompletion = Some(completion(logoutRedirect))
+      sessionMode = SessionMode.CustomGuard(permissiveControl, Some(completion(logoutRedirect, onDelivery)))
     )
 
   def routes(config: SpoonbillServiceConfig[AppTask, String, Any]): Routes[Any, Response] =

@@ -293,15 +293,15 @@ object RawDataSocket {
   private[spoonbill] def open[F[_]: Effect, B: BytesLike](
     readBuffer: ByteBuffer,
     writeBuffer: ByteBuffer,
-    group: AsynchronousChannelGroup
+    group: Option[AsynchronousChannelGroup]
   ): RawDataSocket[F, B] =
-    new RawDataSocket[F, B](AsynchronousSocketChannel.open(group), readBuffer, writeBuffer)
+    new RawDataSocket[F, B](AsynchronousSocketChannel.open(group.orNull), readBuffer, writeBuffer)
 
   def connect[F[_]: Effect, B: BytesLike](
     address: SocketAddress,
     readBuffer: ByteBuffer = ByteBuffer.allocate(8096),
     writeBuffer: ByteBuffer = ByteBuffer.allocate(8096),
-    group: AsynchronousChannelGroup = null
+    group: Option[AsynchronousChannelGroup] = None
   ): F[RawDataSocket[F, B]] =
     Effect[F].delayAsync {
       val socket = open[F, B](readBuffer, writeBuffer, group)

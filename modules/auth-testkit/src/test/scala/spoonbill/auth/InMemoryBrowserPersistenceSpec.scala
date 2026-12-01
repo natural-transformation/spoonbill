@@ -3,7 +3,7 @@ package spoonbill.auth
 import java.time.Instant
 import java.util.{Base64, UUID}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
-import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.util.Using
@@ -12,6 +12,8 @@ import spoonbill.Qsid
 import spoonbill.action.InvocationBinding
 import spoonbill.auth.testkit.{BrowserPersistenceConformance, BrowserReplacementConformance, BrowserTestSecrets}
 import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.core.security.Versions.ViewOwnershipEpoch
+import spoonbill.core.security.ViewOwnership
 import spoonbill.security.transaction.{OperationError, OperationProtocolException, TransactionFailure}
 import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
 import BrowserTestSecrets.{bindingSecret, sessionToken}
@@ -28,17 +30,23 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
   private def await[A](value: Future[A]): A = Await.result(value, 5.seconds)
   private def accepted[E, A](value: Either[E, A]): A =
     value.fold(error => fail(s"Unexpected rejection: $error"), identity)
-  private class MemoryFixture(limits: BrowserPersistenceLimits = BrowserPersistenceLimits())
-      extends BrowserReplacementConformance.Fixture {
+  private class MemoryFixture(
+    limits: BrowserPersistenceLimits = BrowserPersistenceLimits(),
+    successorSessionSeconds: Long = 300
+  ) extends BrowserReplacementConformance.Fixture {
     val clock          = new AtomicReference(BrowserPersistenceConformance.start)
+    private val resolveClock = new AtomicReference(Option.empty[Instant])
+    def advanceClockOnNextResolve(time: Instant): Unit = resolveClock.set(Some(time))
     private val ids    = new AtomicLong()
     def nextId(): UUID = new UUID(0L, ids.incrementAndGet())
     val persistence: InMemoryBrowserPersistence[Future, HostState, String] =
       new InMemoryBrowserPersistence[Future, HostState, String](
         HostState(),
         new InMemoryBrowserPersistence.Host[HostState, String] {
-          def resolve(state: HostState, id: UUID, now: Instant): Option[HostPrincipal[String]] =
+          def resolve(state: HostState, id: UUID, now: Instant): Option[HostPrincipal[String]] = {
+            resolveClock.getAndSet(None).foreach(clock.set)
             if (state.disabled || state.revoked.contains(id)) None else state.sessions.get(id)
+          }
           override def acknowledge(state: HostState, completion: UUID, session: UUID, now: Instant): HostState =
             state.copy(acknowledgments = state.acknowledgments + 1)
         },
@@ -46,9 +54,12 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
         () => nextId(),
         limits
       )
-    def stage(tx: InMemoryBrowserPersistence.Transaction[HostState]): HostSessionPrepared = {
+    def stage(
+      tx: InMemoryBrowserPersistence.Transaction[HostState],
+      sessionSeconds: Long = 300
+    ): HostSessionPrepared = {
       val id        = nextId()
-      val deadline  = clock.get().plusSeconds(300)
+      val deadline  = clock.get().plusSeconds(sessionSeconds)
       val principal = HostPrincipal("name", "subject", 1L, 1L, deadline)
       tx.modify(s => s.copy(sessions = s.sessions.updated(id, principal), proofs = s.proofs + 1, audits = s.audits + 1))
       val bytes = Array.tabulate[Byte](32)(index => (index + id.getLeastSignificantBits).toByte)
@@ -72,7 +83,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       fail: Boolean = false
     ): Future[Either[TransactionFailure, CommittedReplacement]] =
       persistence.prepareReplacement(ceremony, invocation) { tx =>
-        val prepared = stage(tx)
+        val prepared = stage(tx, successorSessionSeconds)
         tx.modify(s => s.copy(revoked = s.revoked + predecessorSessionId))
         if (fail) throw new IllegalStateException("Synthetic replacement host failure after staging")
         prepared
@@ -81,10 +92,38 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       view: BrowserView[String]
     ): Future[Either[TransactionFailure, VerifiedSuccessorCompletion]] =
       persistence.withSuccessorCompletion(view)((_, completion) => completion)
+    def revokeHost(view: BrowserView[String]): Unit = {
+      accepted(await(persistence.transact(view) { tx =>
+        tx.modify(state => state.copy(revoked = state.revoked + view.identity.sessionId.get))
+      }))
+      ()
+    }
     def hostState: HostState                   = accepted(await(persistence.inspectHost))
     def committedSessions: Int                 = hostState.sessions.size
     def deliveryMaterials: Long                = await(persistence.resources).deliveryMaterials
     def exhaustedRecoveryFailure: BrowserFailure = BrowserFailure.Used
+    private type Records = MemoryBrowserRecordMachine.Records[HostState, BrowserSessionToken]
+    private type Store = MemoryBrowserStoreMachine.State[Records]
+    // Test-only access keeps counter exhaustion setup out of the provider API.
+    private def storeField: java.lang.reflect.Field = {
+      val field = persistence.getClass.getDeclaredField("store")
+      field.setAccessible(true)
+      field
+    }
+    def seedViewEpoch(view: BrowserView[String], epoch: Long): Unit = {
+      val field   = storeField
+      val store   = field.get(persistence).asInstanceOf[Store]
+      val records = store.records.get
+      val row = records.views(view.qsid)
+      val ownership = ViewOwnership.reconstitute(row.ownership.view, row.binding,
+        accepted(ViewOwnershipEpoch.fromLong(epoch)), row.owner).getOrElse(fail("Not a view ownership"))
+      val updated = records.copy(views = records.views.updated(view.qsid, row.copy(ownership = ownership)))
+      field.set(persistence, store.copy(records = Some(updated)))
+    }
+    def storedViewOwnership(view: BrowserView[String]): Option[(Long, Boolean)] = {
+      val records = storeField.get(persistence).asInstanceOf[Store].records.get
+      records.views.get(view.qsid).map(row => (row.epoch, row.owner.nonEmpty))
+    }
     def open(connection: Long = 1L): BrowserView[String] = {
       val identity = accepted(await(persistence.capture(BrowserPersistenceConformance.binding, None, activate = false)))
       accepted(
@@ -139,6 +178,55 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
   protected def fixture(): BrowserReplacementConformance.Fixture = new MemoryFixture
   override protected def fixture(limits: BrowserPersistenceLimits): BrowserReplacementConformance.Fixture =
     new MemoryFixture(limits)
+  override protected def fixture(
+    limits: BrowserPersistenceLimits,
+    successorSessionSeconds: Long
+  ): BrowserReplacementConformance.Fixture = new MemoryFixture(limits, successorSessionSeconds)
+
+  "Memory view claims" should "generate owners only after admitting a claim" in {
+    val calls = new AtomicLong()
+    val failGeneration = new AtomicBoolean(true)
+    val owner = new UUID(9L, 1L)
+    Using.resource(new MemoryFixture {
+      override def nextId(): UUID = {
+        calls.incrementAndGet()
+        if (failGeneration.get()) throw new IllegalStateException("Synthetic owner generator failure")
+        owner
+      }
+    }) { db =>
+      val identity = accepted(
+        await(db.persistence.capture(BrowserPersistenceConformance.binding, None, activate = false))
+      )
+      val qsid = Qsid.of("device", "view")
+      val connection = ConnectionId.fromUuid(new UUID(0L, 1L))
+      await(db.persistence.claim(identity, qsid, connection, existingOnly = true)) shouldBe Left(BrowserFailure.Missing)
+      calls.get() shouldBe 0L
+      failGeneration.set(false)
+      val claimed = accepted(await(db.persistence.claim(identity, qsid, connection, existingOnly = false)))
+      calls.get() shouldBe 1L
+      claimed.ownerId shouldBe owner
+      accepted(await(db.persistence.authorize(claimed)))
+      db.seedViewEpoch(claimed, Long.MaxValue)
+      failGeneration.set(true)
+      val otherConnection = ConnectionId.fromUuid(new UUID(0L, 2L))
+      await(db.persistence.claim(identity, qsid, otherConnection, existingOnly = true)) shouldBe
+        Left(BrowserFailure.Capacity)
+      calls.get() shouldBe 1L
+      db.storedViewOwnership(claimed) shouldBe Some((Long.MaxValue, true))
+    }
+  }
+
+  "A memory transaction" should "report a reclaimed view as missing before calling the host" in {
+    val limits = BrowserPersistenceLimits()
+    Using.resource(new MemoryFixture(limits)) { db =>
+      val view = db.open()
+      db.clock.set(db.clock.get().plusSeconds(limits.retention.idleViewSeconds))
+      await(db.persistence.maintenance())
+      await(db.persistence.authorize(view)) shouldBe Left(BrowserFailure.Missing)
+      await(db.persistence.transact(view)(_ => fail("A reclaimed view reached the host"))) shouldBe
+        Left(TransactionFailure.Rejected(OperationError.NotPrepared))
+    }
+  }
 
   "Memory HTTP principal observation" should "leave history unchanged under repeated misses and preserve current authority" in
     Using.resource(new MemoryFixture(BrowserPersistenceLimits(retainedBindings = 1))) { db =>
@@ -193,7 +281,37 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       inspectedPredecessors should be > 0
     }
 
-  "Memory replacement" should "commit revocation and successor atomically and disclose only through an activated successor" in
+  "Memory replacement" should "refuse delivery when host resolution reaches the deadline without spending its budget" in
+    Using.resource(new MemoryFixture(BrowserPersistenceLimits(deliverySeconds = 30, maxDeliveries = 1))) { db =>
+      val view     = db.login()
+      val ceremony = db.replacement(view)
+      val deadline = db.clock.get().plusSeconds(30)
+      accepted(await(db.persistence.prepareReplacement(ceremony, db.invocation(view))(tx => db.replace(tx, view))))
+      val request = db.request(view, ceremony)
+      db.clock.set(deadline.minusNanos(1))
+      val delivery = accepted(await(db.persistence.recoverReplacement(request))) match {
+        case BrowserReplacementRecovery.Deliver(value) => value
+        case other                                     => fail(s"Unexpected recovery $other")
+      }
+      db.deliveryMaterials shouldBe 1L
+      db.advanceClockOnNextResolve(deadline)
+      await(db.persistence.deliverReplacement(request, delivery)) shouldBe Left(BrowserFailure.Denied)
+      db.clock.get() shouldBe deadline
+      // With a one-delivery budget, spending even once would erase the material.
+      db.deliveryMaterials shouldBe 1L
+      accepted(await(db.persistence.recoverReplacement(request))) shouldBe
+        BrowserReplacementRecovery.CommittedUnavailable
+    }
+
+  it should "report no replacement for an ordinary signed-in reconnect" in
+    Using.resource(new MemoryFixture) { db =>
+      val view = db.login()
+      val request = new BrowserReplacementRequest(BrowserPersistenceConformance.binding, view.identity.token, None)
+      await(db.persistence.recoverReplacement(request)) shouldBe Left(BrowserFailure.Missing)
+      accepted(await(db.persistence.replacementPending(request))) shouldBe false
+    }
+
+  it should "commit revocation and successor atomically and disclose only through an activated successor" in
     Using.resource(new MemoryFixture(BrowserPersistenceLimits(maxDeliveries = 1))) { db =>
       val view                 = db.login()
       val ceremony             = db.replacement(view)
@@ -397,7 +515,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       val reclaimed = accepted(
         await(db.persistence.claim(anonymous, view.qsid, ConnectionId.fromUuid(db.nextId()), existingOnly = true))
       )
-      reclaimed.epoch shouldBe view.epoch + 1L
+      reclaimed.epoch shouldBe view.epoch + 2L
       await(db.persistence.release(view))
       await(db.persistence.authorize(reclaimed)).isRight shouldBe true
       accepted(
@@ -468,7 +586,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       val reused = accepted(
         await(db.persistence.claim(active, predecessor.qsid, ConnectionId.fromUuid(db.nextId()), existingOnly = true))
       )
-      reused.epoch shouldBe predecessor.epoch + 1L
+      reused.epoch shouldBe predecessor.epoch + 2L
       await(db.persistence.release(predecessor))
       await(db.persistence.authorize(reused)).isRight shouldBe true
       await(db.persistence.resources).ownedViews shouldBe 1
@@ -887,7 +1005,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
         tx.modify(s => s.copy(sessions = s.sessions.updated(sessionId, collidingPrincipal), proofs = s.proofs + 1))
         new HostSessionPrepared(sessionId, db.nextId(), deadline, token2)
       })
-      outcome shouldBe Left(TransactionFailure.Rejected(OperationError.HostDenied))
+      outcome shouldBe Left(TransactionFailure.Rejected(OperationError.CapacityOrConflict))
       db.committedSessions shouldBe 1
       db.hostState.proofs shouldBe 1
       await(db.persistence.authorize(view1)).isRight shouldBe true

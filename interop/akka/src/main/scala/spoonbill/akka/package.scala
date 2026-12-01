@@ -368,12 +368,13 @@ package object akka {
       }
     }
 
-  private def mkSpoonbillRequest[F[_], Body](request: HttpRequest, path: String, body: Body): SpoonbillRequest[Body] =
+  private def mkSpoonbillRequest[F[_], Body](request: HttpRequest, path: String, body: Body): SpoonbillRequest[Body] = {
+    val cookies = request.headers.filter(_.is("cookie")).map(_.value())
     SpoonbillRequest(
       pq = PathAndQuery.fromString(path).withParams(request.uri.rawQueryString),
       method = SpoonbillRequest.Method.fromString(request.method.value),
       contentLength = request.entity.contentLengthOption,
-      renderedCookie = request.headers.filter(_.is("cookie")).map(_.value()).mkString("; "),
+      renderedCookie = Option.when(cookies.nonEmpty)(cookies.mkString("; ")),
       headers = {
         val contentType = request.entity.contentType
         val contentTypeHeaders =
@@ -382,6 +383,7 @@ package object akka {
       },
       body = body
     )
+  }
 
   private def handleHttpResponse[F[_]: Effect](spoonbillServer: SpoonbillService[F], spoonbillRequest: SpoonbillHttpRequest[F])(
     implicit ec: ExecutionContext

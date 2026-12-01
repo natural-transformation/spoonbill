@@ -3,7 +3,7 @@ package spoonbill.auth
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
-import scala.util.control.NonFatal
+import scala.util.control.{NoStackTrace, NonFatal}
 import spoonbill.core.auth.{
   BrowserCeremonyError,
   BrowserCeremonyPhase,
@@ -28,6 +28,7 @@ import spoonbill.Qsid
 import spoonbill.effect.{DrainGateMachine, Effect}
 import spoonbill.core.security.Identifiers.{ConnectionId, ViewOwnerId}
 import spoonbill.core.security.Versions.ViewOwnershipEpoch
+import spoonbill.core.security.ViewOwnership
 import spoonbill.security.transaction.{Direct, OperationError, OperationProtocolException, TransactionFailure}
 import spoonbill.server.{BrowserBindingSecret, BrowserSecrets, BrowserSessionToken}
 
@@ -110,7 +111,8 @@ final class InMemoryBrowserPersistence[F[_], H, P](
   // identity would keep the revoked predecessor's raw transport cookie alive.
   private def replacementView(view: BrowserView[P]): ReplacementView =
     ReplacementView(view.qsid, view.fence, view.connectionId)
-  private final class Refused(val failure: BrowserFailure) extends RuntimeException("Browser operation refused")
+  private final class Refused(val failure: BrowserFailure)
+      extends RuntimeException("Browser operation refused") with NoStackTrace
   private val monitor           = new Object
   private val admission         = new Object
   private var operationGate = DrainGateMachine.initial
@@ -261,7 +263,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
     if (!issuer.owns(view)) deny()
     val found = s.views.getOrElse(view.qsid, deny(BrowserFailure.Missing))
     if (
-      !found.owner.contains(view.ownerId) || found.epoch != view.epoch ||
+      found.ownership.validate(view.fence).isLeft ||
       found.connectionId != view.connectionId || found.binding != digest(view.identity.binding) ||
       elapsed(found.touchedAt, limits.retention.idleViewSeconds, now())
     ) deny()
@@ -287,8 +289,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
     val authority = replacement.predecessor.authority
     val found     = s.views.getOrElse(expected.qsid, deny(BrowserFailure.Missing))
     if (
-      !found.owner.exists(id => ViewOwnerId.fromUuid(id) == expected.fence.ownerId) ||
-      !ViewOwnershipEpoch.fromLong(found.epoch).contains(expected.fence.epoch) ||
+      found.ownership.validate(expected.fence).isLeft ||
       found.connectionId != expected.connectionId || found.binding != authority.bindingKey ||
       elapsed(found.touchedAt, limits.retention.idleViewSeconds, now())
     ) deny()
@@ -360,13 +361,13 @@ final class InMemoryBrowserPersistence[F[_], H, P](
           completions =
             staged.completions.updated(session.completion, MemoryBrowserRecordMachine.acknowledge(completion)),
           // Replacement activation fences every old owner at the same atomic
-          // generation boundary. Preserve history/epochs so delayed releases
+          // generation boundary. Advance ownership so delayed releases
           // cannot release a subsequently claimed successor view.
           views =
             if (slot.replacement.isEmpty) staged.views
             else
               staged.views.map { case (id, view) =>
-                id -> (if (view.binding == key) view.copy(owner = None) else view)
+                id -> (if (view.binding == key) view.released else view)
               }
         )
       }
@@ -384,13 +385,19 @@ final class InMemoryBrowserPersistence[F[_], H, P](
   ): F[Either[BrowserFailure, BrowserView[P]]] = result {
     reap()
     val authorized = authorizeIdentity(state, value)
-    val binding  = digest(authorized.binding)
-    val epoch = MemoryBrowserRecordMachine.claimEpoch(state, qsid, binding, connectionId, existingOnly, limits, store.viewEpochFloor)
+    val binding = digest(authorized.binding)
+    val previous = MemoryBrowserRecordMachine.admitClaim(state, qsid, binding, connectionId, existingOnly, limits)
       .fold(deny, identity)
-    val owner = newId()
-    save(state.copy(views = state.views.updated(qsid, View(binding, Some(owner), epoch, connectionId, now())),
+    val owner = ViewOwnerId.fromUuid(newId())
+    val ownership = (previous match {
+      case Some(current) => current.acquire(binding, current.epoch, owner)
+      case None =>
+        val floor = ViewOwnershipEpoch.fromLong(store.viewEpochFloor).toOption.get
+        ViewOwnership.firstClaim(qsid.viewKey, binding, floor, owner)
+    }).fold(error => deny(MemoryBrowserRecordMachine.failure(error)), identity)
+    save(state.copy(views = state.views.updated(qsid, View(ownership, connectionId, now())),
       bindingActivity = state.bindingActivity.updated(binding, now())))
-    issuer.view(authorized, qsid, connectionId, owner, epoch)
+    issuer.view(authorized, qsid, connectionId, owner.toUuid, ownership.epoch.toLong)
   }
   def authorize(view: BrowserView[P]): F[Either[BrowserFailure, BrowserIdentity[P]]] = result {
     authorizeView(state, view)
@@ -399,8 +406,9 @@ final class InMemoryBrowserPersistence[F[_], H, P](
     monitor.synchronized {
       if (inTransaction.get()) throw new OperationProtocolException(OperationError.TransactionRequired)
       if (issuer.owns(view)) state.views.get(view.qsid).foreach { row =>
-        if (row.owner.contains(view.ownerId) && row.epoch == view.epoch)
-          save(state.copy(views = state.views.updated(view.qsid, row.copy(owner = None, touchedAt = now()))))
+        row.ownership.release(view.fence).foreach { released =>
+          save(state.copy(views = state.views.updated(view.qsid, row.copy(ownership = released, touchedAt = now()))))
+        }
       }
     }
   }
@@ -444,22 +452,30 @@ final class InMemoryBrowserPersistence[F[_], H, P](
         deny(BrowserFailure.Used)
       issuer.ceremony(view, id, purpose, record.expiresAt, record.challenge)
     }
+  private def requireNewSession(sessionId: UUID, credential: Key, completionId: UUID): Unit =
+    if (state.sessions.contains(sessionId) || state.sessions.valuesIterator.exists(_.credential == credential) ||
+        state.completions.contains(completionId))
+      throw new OperationProtocolException(OperationError.CapacityOrConflict)
+
+  private def refusedTransaction(failure: BrowserFailure): TransactionFailure = failure match {
+    case BrowserFailure.Denied            => TransactionFailure.Rejected(OperationError.HostDenied)
+    case BrowserFailure.Missing           => TransactionFailure.Rejected(OperationError.NotPrepared)
+    case BrowserFailure.Expired           => TransactionFailure.Rejected(OperationError.Expired)
+    case BrowserFailure.Used              => TransactionFailure.Rejected(OperationError.PermitUsed)
+    case BrowserFailure.Capacity          => TransactionFailure.Rejected(OperationError.CapacityExceeded)
+    case BrowserFailure.Closed            => TransactionFailure.Rejected(OperationError.ScopeClosed)
+    case BrowserFailure.StorageFailure    => TransactionFailure.StorageFailure
+    case BrowserFailure.Settlement(value) => value
+  }
   private def transactionFailure(error: Throwable): TransactionFailure = error match {
     case protocol: OperationProtocolException => TransactionFailure.Rejected(protocol.error)
-    case refusal: Refused =>
-      TransactionFailure.Rejected(refusal.failure match {
-        case BrowserFailure.Expired  => OperationError.Expired
-        case BrowserFailure.Used     => OperationError.PermitUsed
-        case BrowserFailure.Capacity => OperationError.CapacityExceeded
-        case BrowserFailure.Closed   => OperationError.ScopeClosed
-        case _                       => OperationError.HostDenied
-      })
-    case _ => TransactionFailure.RolledBack
+    case refusal: Refused                     => refusedTransaction(refusal.failure)
+    case _                                    => TransactionFailure.RolledBack
   }
   def prepare(
     value: BrowserCeremony
   )(prepareHost: Tx => HostSessionPrepared): F[Either[TransactionFailure, CommittedAuthentication]] = F.delay(
-    owned[Either[TransactionFailure, CommittedAuthentication]](error => Left(transactionFailure(new Refused(error)))) {
+    owned[Either[TransactionFailure, CommittedAuthentication]](error => Left(refusedTransaction(error))) {
       monitor.synchronized {
         try {
           entry()
@@ -478,11 +494,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
             if (state.sessions.valuesIterator.exists(_.credential == suppliedCredential)) deny()
             val browserCredential = BrowserIssuance.credential(issuanceKey, prepared.credential, scope, admitted.bindingKey, admitted.completionId)
             val credential = digest(browserCredential)
-            if (
-              state.sessions.contains(prepared.sessionId) || state.sessions.valuesIterator
-                .exists(_.credential == credential) ||
-              state.completions.contains(admitted.completionId)
-            ) deny()
+            requireNewSession(prepared.sessionId, credential, admitted.completionId)
             if (state.completions.valuesIterator.count(_.hasMaterial) >= limits.deliveryMaterials)
               deny(BrowserFailure.Capacity)
             val deadline = now().plusSeconds(limits.deliverySeconds)
@@ -625,7 +637,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
   def prepareReplacement(value: BrowserReplacementCeremony, invocation: BrowserReplacementInvocation)(
     prepareHost: Tx => HostSessionPrepared
   ): F[Either[TransactionFailure, CommittedReplacement]] = F.delay(
-    owned[Either[TransactionFailure, CommittedReplacement]](error => Left(transactionFailure(new Refused(error)))) {
+    owned[Either[TransactionFailure, CommittedReplacement]](error => Left(refusedTransaction(error))) {
       monitor.synchronized {
         try {
           entry()
@@ -647,11 +659,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
             if (state.sessions.valuesIterator.exists(_.credential == suppliedCredential)) deny()
             val browserCredential = BrowserIssuance.credential(issuanceKey, prepared.credential, scope, admitted.bindingKey, admitted.completionId)
             val credential = digest(browserCredential)
-            if (
-              state.sessions.contains(prepared.sessionId) || state.sessions.valuesIterator
-                .exists(_.credential == credential) ||
-              state.completions.contains(admitted.completionId)
-            ) deny()
+            requireNewSession(prepared.sessionId, credential, admitted.completionId)
             val staged = state.copy(host = tx.hostState)
             val session = Session(
               prepared.sessionId,
@@ -659,7 +667,8 @@ final class InMemoryBrowserPersistence[F[_], H, P](
               credential,
               admitted.generation,
               prepared.expiresAt,
-              admitted.completionId
+              admitted.completionId,
+              replacement = Some(value.id)
             )
             val successor = principal(staged, session)
             val deadline  = List(now().plusSeconds(limits.deliverySeconds), admitted.expiresAt, prepared.expiresAt).min
@@ -703,7 +712,15 @@ final class InMemoryBrowserPersistence[F[_], H, P](
     credential: Option[Key]
   ): BrowserReplacementAvailability = {
     val slot       = s.slots.getOrElse(binding, deny())
-    val completion = s.completions.getOrElse(reservation.attempt.ceremony.completionId, deny())
+    val completion = s.completions.get(reservation.attempt.ceremony.completionId)
+    val observed   = now()
+    val successor = s.sessions.get(reservation.successor.sessionId).filter { session =>
+      session.binding == binding && session.credential == reservation.successor.credentialHash &&
+      s.credentials.get(session.credential).contains(session.id) && observed.isBefore(session.expires) &&
+      (if (session.activeGeneration.nonEmpty)
+         slot.current.contains(session.id) && session.activeGeneration.contains(slot.generation)
+       else session.generation == slot.generation && slot.replacement.contains(reservation.attempt.ceremony.id))
+    }.flatMap(session => host.resolve(s.host, session.id, observed)).filter(p => observed.isBefore(p.expiresAt))
     decision(
       reservation.recover(
         scope,
@@ -711,10 +728,10 @@ final class InMemoryBrowserPersistence[F[_], H, P](
         slot.generation,
         slot.current,
         slot.replacement,
-        host.resolve(s.host, reservation.successor.sessionId, now()).map(_.stamp),
+        successor.map(_.stamp),
         credential,
-        completion.hasMaterial,
-        MemoryBrowserRecordMachine.remainingDeliveries(completion, limits.maxDeliveries),
+        completion.exists(_.hasMaterial),
+        completion.map(MemoryBrowserRecordMachine.remainingDeliveries(_, limits.maxDeliveries)).getOrElse(0),
         now()
       )
     )
@@ -741,56 +758,67 @@ final class InMemoryBrowserPersistence[F[_], H, P](
     issuer.replacementControl(handoff, invocation).getOrElse(deny())
   }
 
-  private def requestReplacement(request: BrowserReplacementRequest): (Replacement, BrowserCeremonyRecord) = {
+  private def requestReplacement(request: BrowserReplacementRequest): Option[(Replacement, BrowserCeremonyRecord)] = {
     val key    = digest(request.binding)
-    val slot   = state.slots.getOrElse(key, deny())
-    val id     = request.ceremonyId.orElse(slot.replacement).getOrElse(deny())
-    val row    = state.replacements.getOrElse(id, deny())
-    val record = state.ceremonies(id)
-    if (
-      record.bindingKey != key || request.token.exists { t =>
-        val hash = digest(t)
-        hash != row.predecessor.credentialHash && !row.reservation.exists(_.successor.credentialHash == hash)
-      }
-    ) deny()
-    (row, record)
+    val slot   = state.slots.get(key)
+    // A pending successor takes precedence over the retained linkage that
+    // activated its predecessor during an earlier replacement.
+    val selected = request.ceremonyId.orElse(slot.flatMap(_.replacement)) match {
+      case Some(id) => state.replacements.get(id).map(id -> _)
+      case None =>
+        for {
+          currentSlot <- slot
+          current <- currentSlot.current
+          hash <- request.token.map(digest)
+          session <- state.sessions.get(current)
+          if session.binding == key && session.credential == hash &&
+            state.credentials.get(hash).contains(current) && session.activeGeneration.contains(currentSlot.generation)
+          id <- session.replacement
+          row <- state.replacements.get(id)
+          if row.predecessor.authority.bindingKey == key && row.reservation.exists { reservation =>
+            currentSlot.generation > 0 && row.predecessor.authority.generation == currentSlot.generation - 1L &&
+            reservation.successor.credentialHash == hash && reservation.successor.sessionId == current
+          }
+        } yield id -> row
+    }
+    selected.flatMap { case (id, row) =>
+      if (
+        row.predecessor.authority.bindingKey != key || request.token.exists { t =>
+          val hash = digest(t)
+          hash != row.predecessor.credentialHash && !row.reservation.exists(_.successor.credentialHash == hash)
+        }
+      ) deny()
+      state.ceremonies.get(id).map(row -> _)
+    }
   }
 
-  def recoverReplacement(request: BrowserReplacementRequest): F[Either[BrowserFailure, BrowserReplacementRecovery]] =
-    result {
-      val (row, record) = requestReplacement(request)
+  private def replacementRecoveryIn(
+    request: BrowserReplacementRequest,
+    reconcile: Boolean
+  ): Option[(BrowserReplacementRecovery, Boolean)] =
+    requestReplacement(request).map { case (row, record) =>
       row.reservation match {
         case Some(reservation) =>
-          replacementRecovery(state, reservation, digest(request.binding), request.token.map(digest)) match {
-            case BrowserReplacementAvailability.ActivationAvailable => BrowserReplacementRecovery.ActivateExistingCookie
-            case BrowserReplacementAvailability.DeliveryAvailable =>
-              BrowserReplacementRecovery.Deliver(issuer.replacementDelivery(request, record.completionId))
-            case BrowserReplacementAvailability.Unavailable => BrowserReplacementRecovery.CommittedUnavailable
-          }
+          val available = replacementRecovery(state, reservation, digest(request.binding), request.token.map(digest))
+          BrowserReplacementRecovery.fromAvailability(
+            available,
+            issuer.replacementDelivery(request, record.completionId)
+          )
         case None =>
           val captured = row.predecessor.authority
           val slot     = state.slots.getOrElse(captured.bindingKey, deny())
           if (!slot.holds(captured.generation, captured.sessionId)) deny()
-          save(state.copy(ceremonies = state.ceremonies.updated(record.id, record.reconciled)))
-          BrowserReplacementRecovery.NotCommitted
+          if (reconcile) save(state.copy(ceremonies = state.ceremonies.updated(record.id, record.reconciled)))
+          (BrowserReplacementRecovery.NotCommitted, false)
       }
     }
 
+  def recoverReplacement(request: BrowserReplacementRequest): F[Either[BrowserFailure, BrowserReplacementRecovery]] =
+    result(replacementRecoveryIn(request, reconcile = true).map(_._1).getOrElse(deny(BrowserFailure.Missing)))
+
   def replacementPending(request: BrowserReplacementRequest): F[Either[BrowserFailure, Boolean]] = result {
-    state.slots.get(digest(request.binding)).exists { slot =>
-      slot.replacement.exists { id =>
-        if (request.ceremonyId.exists(_ != id)) deny()
-        val (row, _) = requestReplacement(request)
-        row.reservation.exists { reservation =>
-          replacementRecovery(
-            state,
-            reservation,
-            digest(request.binding),
-            request.token.map(digest)
-          ) != BrowserReplacementAvailability.Unavailable
-        }
-      }
-    }
+    val pending = state.slots.get(digest(request.binding)).exists(_.replacement.nonEmpty)
+    (request.ceremonyId.nonEmpty || pending) && replacementRecoveryIn(request, reconcile = false).exists(_._2)
   }
 
   def deliverReplacement(
@@ -798,7 +826,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
     delivery: BrowserReplacementDelivery
   ): F[Either[BrowserFailure, BrowserSessionToken]] = result {
     if (!issuer.consumeReplacementDelivery(delivery, request)) deny()
-    val (row, record) = requestReplacement(request)
+    val (row, record) = requestReplacement(request).getOrElse(deny(BrowserFailure.Missing))
     val reservation   = row.reservation.getOrElse(deny())
     if (
       record.completionId != delivery.completionId ||
@@ -820,7 +848,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
     body: (Tx, VerifiedSuccessorCompletion) => A
   ): F[Either[TransactionFailure, A]] = {
     val entered = new AtomicBoolean()
-    F.delay(owned[Either[TransactionFailure, A]](error => Left(transactionFailure(new Refused(error)))) {
+    F.delay(owned[Either[TransactionFailure, A]](error => Left(refusedTransaction(error))) {
       monitor.synchronized {
         try {
           entry()
@@ -850,7 +878,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
    * must consume their operation evidence inside this same callback.
    */
   def transact[A](view: BrowserView[P])(body: Tx => A): F[Either[TransactionFailure, A]] =
-    F.delay(owned[Either[TransactionFailure, A]](error => Left(transactionFailure(new Refused(error)))) {
+    F.delay(owned[Either[TransactionFailure, A]](error => Left(refusedTransaction(error))) {
       monitor.synchronized {
         try {
           entry()

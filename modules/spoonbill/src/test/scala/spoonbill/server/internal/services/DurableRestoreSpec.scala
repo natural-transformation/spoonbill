@@ -43,16 +43,17 @@ class DurableRestoreSpec extends AsyncFlatSpec with Matchers {
         def close() = Future.successful { closed.trySuccess(()); () }
       })
     }
+    val storage = new StateStorage[Future, State] {
+      def exists(device: DeviceId, session: SessionId) = Future.successful(false)
+      def create(device: DeviceId, session: SessionId, value: State) =
+        Future.failed(new AssertionError("No legacy state persistence"))
+      def get(device: DeviceId, session: SessionId) = Future.failed(new AssertionError("No legacy restore"))
+      def remove(device: DeviceId, session: SessionId): Unit = fail("No local bootstrap was acquired")
+    }
     val config = SpoonbillServiceConfig[Future, State, Any](
       stateLoader = StateLoader.default(State("anonymous", 0)),
-      stateStorage = new StateStorage[Future, State] {
-        def exists(device: DeviceId, session: SessionId) = Future.successful(false)
-        def create(device: DeviceId, session: SessionId, value: State) = Future.failed(new AssertionError("No legacy state persistence"))
-        def get(device: DeviceId, session: SessionId) = Future.failed(new AssertionError("No legacy restore"))
-        def remove(device: DeviceId, session: SessionId): Unit = fail("No local bootstrap was acquired")
-      },
       document = state => Html(body(div(state.subject), div(state.counter.toString))),
-      sessionAccessControl = Some(control)
+      sessionMode = SessionMode.CustomGuard(control, bootstrapStorage = Some(storage))
     )(executionContext)
     val service = new SessionsService(config, new PageService(config))
     val incoming = Queue[Future, String]()
@@ -93,7 +94,7 @@ class DurableRestoreSpec extends AsyncFlatSpec with Matchers {
       def open(id: Qsid, request: Request.Head, connection: ConnectionId) = Future.failed(new AssertionError("No socket in this test"))
     }
     val config = SpoonbillServiceConfig[Future, String, Any](
-      stateLoader = StateLoader.default("transient-bootstrap"), sessionAccessControl = Some(control)
+      stateLoader = StateLoader.default("transient-bootstrap"), sessionMode = SessionMode.CustomGuard(control)
     )(executionContext)
     val service = new SessionsService(config, new PageService(config))
     service.initAppState(qsid, request).map(_ shouldBe "transient-bootstrap")

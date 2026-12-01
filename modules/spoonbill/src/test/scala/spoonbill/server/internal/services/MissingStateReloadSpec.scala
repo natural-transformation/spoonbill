@@ -14,7 +14,7 @@ import scala.util.Success
 import spoonbill.{Metrics, Qsid, Router}
 import spoonbill.effect.{Effect, Queue, Reporter}
 import spoonbill.internal.TimerTestSupport.Worker
-import spoonbill.server.{SpoonbillServiceConfig, StateLoader}
+import spoonbill.server.{SessionMode, SpoonbillServiceConfig, StateLoader}
 import spoonbill.state.StateStorage
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.{PathAndQuery, Request}
@@ -83,7 +83,7 @@ class MissingStateReloadSpec extends AnyFlatSpec with Matchers {
       ),
       document = state => Html(body(div(state))),
       reporter = reporter,
-      stateStorage = storage.orNull
+      sessionMode = SessionMode.Legacy(storage)
     )(worker)
     val service = new SessionsService(config, new PageService(config))
     val qsid    = Qsid.of("missing-state", UUID.randomUUID().toString)

@@ -2,6 +2,7 @@ package spoonbill.effect
 
 import org.scalatest.flatspec.AsyncFlatSpec
 import org.scalatest.matchers.should.Matchers
+import scala.concurrent.Future
 
 class StreamSpec extends AsyncFlatSpec with Matchers {
 
@@ -10,6 +11,17 @@ class StreamSpec extends AsyncFlatSpec with Matchers {
       .mat()
       .flatMap(_.fold(0) { case (acc, x) => acc + x })
       .map(result => assert(result == 6))
+  }
+
+  "unfold" should "cancel without a callback and propagate a supplied callback failure" in {
+    val finished = (state: Int) => Future.successful((state, Option.empty[Int]))
+    val failure = new IllegalStateException("cancel failed")
+    val default = Stream.unfold[Future, Int, Int](0)(finished)
+    val observed = Stream.unfold[Future, Int, Int](0, Some(() => Future.failed(failure)))(finished)
+    for {
+      _ <- default.cancel()
+      error <- observed.cancel().failed
+    } yield assert(error eq failure)
   }
 
   "concat" should "concatenate two streams" in {

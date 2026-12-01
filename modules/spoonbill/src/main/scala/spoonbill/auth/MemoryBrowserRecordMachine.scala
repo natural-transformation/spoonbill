@@ -12,8 +12,8 @@ import spoonbill.core.auth.{
   CeremonyId
 }
 import spoonbill.Qsid
-import spoonbill.core.security.Identifiers.ConnectionId
-import spoonbill.core.security.{Sha256Digest, ViewFence}
+import spoonbill.core.security.Identifiers.{ConnectionId, ViewOwnerId}
+import spoonbill.core.security.{OwnershipError, Sha256Digest, ViewFence, ViewOwnership}
 
 /** Immutable records and decisions over a supplied provider time. */
 private[auth] object MemoryBrowserRecordMachine {
@@ -34,7 +34,8 @@ private[auth] object MemoryBrowserRecordMachine {
     generation: Long,
     expires: Instant,
     completion: UUID,
-    activeGeneration: Option[Long] = None
+    activeGeneration: Option[Long] = None,
+    replacement: Option[CeremonyId] = None
   )
   enum Delivery[+M] {
     case Available(material: M, count: Int = 0)
@@ -54,7 +55,14 @@ private[auth] object MemoryBrowserRecordMachine {
       case _                        => false
     }
   }
-  final case class View(binding: Key, owner: Option[UUID], epoch: Long, connectionId: ConnectionId, touchedAt: Instant)
+  final case class View(ownership: ViewOwnership, connectionId: ConnectionId, touchedAt: Instant) {
+    def binding: Key = ownership.binding
+    def owner: Option[ViewOwnerId] = ownership.owner
+    def epoch: Long = ownership.epoch.toLong
+
+    def released: View =
+      ownership.fence.toOption.fold(this)(fence => copy(ownership = ownership.release(fence).toOption.get))
+  }
   final case class Records[H, M](
     host: H,
     slots: Map[Key, Slot] = Map.empty,
@@ -86,6 +94,11 @@ private[auth] object MemoryBrowserRecordMachine {
     case BrowserSlotError.Exhausted => BrowserFailure.Capacity
   }
 
+  def failure(error: OwnershipError): BrowserFailure = error match {
+    case OwnershipError.EpochExhausted => BrowserFailure.Capacity
+    case _                             => BrowserFailure.Denied
+  }
+
   def captureBinding[H, M](
     records: Records[H, M],
     key: Key,
@@ -101,19 +114,15 @@ private[auth] object MemoryBrowserRecordMachine {
     ) Left(BrowserFailure.Capacity)
     else Right(records.copy(slots = records.slots.updated(key, BrowserSlot.initial(generationFloor))))
 
-  /**
-   * Called after the interpreter has authorized identity and validated the view
-   * key.
-   */
-  def claimEpoch[H, M](
+  /** Check admission before the provider allocates an owner ID for the claim. */
+  def admitClaim[H, M](
     records: Records[H, M],
     qsid: Qsid,
     binding: Key,
     connection: ConnectionId,
     existingOnly: Boolean,
-    limits: BrowserPersistenceLimits,
-    epochFloor: Long
-  ): Either[BrowserFailure, Long] = {
+    limits: BrowserPersistenceLimits
+  ): Either[BrowserFailure, Option[ViewOwnership]] = {
     val previous = records.views.get(qsid)
     if (existingOnly && previous.isEmpty) Left(BrowserFailure.Missing)
     else if (previous.exists(_.binding != binding)) Left(BrowserFailure.Denied)
@@ -125,12 +134,8 @@ private[auth] object MemoryBrowserRecordMachine {
       Left(BrowserFailure.Capacity)
     else if (records.views.valuesIterator.exists(v => v.owner.nonEmpty && v.connectionId == connection))
       Left(BrowserFailure.Denied)
-    else
-      previous match {
-        case Some(view) if view.epoch == Long.MaxValue => Left(BrowserFailure.Capacity)
-        case Some(view)                                => Right(view.epoch + 1L)
-        case None                                      => Right(epochFloor)
-      }
+    else if (previous.exists(_.ownership.epoch.next.isLeft)) Left(BrowserFailure.Capacity)
+    else Right(previous.map(_.ownership))
   }
 
   private def eraseMaterial[M](completion: Completion[M]): Completion[M] = completion.delivery match {
@@ -196,7 +201,7 @@ private[auth] object MemoryBrowserRecordMachine {
                 if (!replacementOwners) records.views
                 else
                   records.views.map { case (id, view) =>
-                    id -> (if (view.binding == key) view.copy(owner = None) else view)
+                    id -> (if (view.binding == key) view.released else view)
                   }
             )
           )
@@ -222,8 +227,11 @@ private[auth] object MemoryBrowserRecordMachine {
             ) =>
         key
     }.toSet
-    val retired = expiredCurrent.iterator.map(key => key -> before.slots(key).retire).toMap
-    // One slot that cannot retire refuses the whole sweep: no partial state.
+    // At the last generation the slot remains as a fence. Its expired
+    // authority still releases view owners, and other slots can retire.
+    val retired = expiredCurrent.iterator.collect {
+      case key if before.slots(key).generation < Long.MaxValue => key -> before.slots(key).retire
+    }.toMap
     val refused = retired.valuesIterator.collectFirst { case Left(error) => failure(error) }
     if (refused.nonEmpty) Left(refused.get)
     else {
@@ -242,44 +250,43 @@ private[auth] object MemoryBrowserRecordMachine {
       val replacements = before.replacements.filter { case (id, _) => ceremonies.contains(id) }
       val retiredViews = before.views.map { case (id, view) =>
         val expired = expiredCurrent(view.binding) || elapsed(view.touchedAt, limits.retention.idleViewSeconds, time)
-        id -> (if (view.owner.nonEmpty && expired) view.copy(owner = None) else view)
+        id -> (if (view.owner.nonEmpty && expired) view.released else view)
       }
+      // Reclaim only released records whose next epoch remains available.
+      // Exhausted rows keep fencing their previous owners without blocking
+      // the other eligible entries in this sweep.
       val removedViews = retiredViews.filter { case (_, view) =>
-        view.owner.isEmpty && elapsed(view.touchedAt, limits.retention.idleViewSeconds, time)
+        view.owner.isEmpty && view.epoch < Long.MaxValue &&
+          elapsed(view.touchedAt, limits.retention.idleViewSeconds, time)
       }
       val views    = retiredViews -- removedViews.keySet
-      val activity = before.bindingActivity ++ expiredCurrent.iterator.map(_ -> time)
+      val activity = before.bindingActivity ++ retired.keysIterator.map(_ -> time)
       val referencedBindings = sessions.valuesIterator.map(_.binding).toSet ++
         ceremonies.valuesIterator.map(_.bindingKey) ++ views.valuesIterator.map(_.binding)
       val removedBindings = slots.filter { case (key, slot) =>
-        slot.current.isEmpty && slot.replacement.isEmpty && !referencedBindings(key) &&
+        slot.generation < Long.MaxValue && slot.current.isEmpty && slot.replacement.isEmpty &&
+          !referencedBindings(key) &&
           activity.get(key).exists(elapsed(_, limits.retention.idleBindingSeconds, time))
       }
-      if (
-        removedBindings.valuesIterator.exists(_.generation == Long.MaxValue) ||
-        removedViews.valuesIterator.exists(_.epoch == Long.MaxValue)
-      ) Left(BrowserFailure.Capacity)
-      else {
-        val nextBindingFloor = removedBindings.valuesIterator.map(_.generation + 1L).foldLeft(bindingFloor)(math.max)
-        val nextViewFloor    = removedViews.valuesIterator.map(_.epoch + 1L).foldLeft(viewFloor)(math.max)
-        Right(
-          Reclaimed(
-            before.copy(
-              slots = slots -- removedBindings.keySet,
-              sessions = sessions,
-              credentials = before.credentials.filter { case (_, id) => sessions.contains(id) },
-              completions = completions,
-              ceremonies = ceremonies,
-              replacements = replacements,
-              views = views,
-              bindingActivity = activity -- removedBindings.keySet
-            ),
-            nextBindingFloor,
-            nextViewFloor,
-            removedViews.keySet
-          )
+      val nextBindingFloor = removedBindings.valuesIterator.map(_.generation + 1L).foldLeft(bindingFloor)(math.max)
+      val nextViewFloor    = removedViews.valuesIterator.map(_.epoch + 1L).foldLeft(viewFloor)(math.max)
+      Right(
+        Reclaimed(
+          before.copy(
+            slots = slots -- removedBindings.keySet,
+            sessions = sessions,
+            credentials = before.credentials.filter { case (_, id) => sessions.contains(id) },
+            completions = completions,
+            ceremonies = ceremonies,
+            replacements = replacements,
+            views = views,
+            bindingActivity = activity -- removedBindings.keySet
+          ),
+          nextBindingFloor,
+          nextViewFloor,
+          removedViews.keySet
         )
-      }
+      )
     }
   }
 }

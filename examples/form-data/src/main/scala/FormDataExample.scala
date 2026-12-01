@@ -8,7 +8,9 @@ import avocet.XmlNs
 import scala.concurrent.ExecutionContext.Implicits.global
 import scala.concurrent.Future
 
-object FormDataExample extends SimpleAkkaHttpSpoonbillApp(AkkaHttpServerConfig(maxRequestBodySize = 20 * 1024 * 1024)) {
+object FormDataExample extends SimpleAkkaHttpSpoonbillApp(
+  Some(AkkaHttpServerConfig(maxRequestBodySize = 20 * 1024 * 1024))
+) {
 
   import State.globalContext._
   import avocet.dsl._

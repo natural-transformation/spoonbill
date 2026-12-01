@@ -50,7 +50,16 @@ if [[ "$mode" == jdbc* ]]; then
 fi
 java -Xms512m -Xmx512m -XX:+UseG1GC -Dbench.rows="${BENCH_ROWS:-50}" -cp "$(cat "$here/target/cp-$variant.txt")" "${main[@]}" >"$log" 2>&1 &
 server=$!
-trap 'kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; [[ -n "$proxy" ]] && kill "$proxy" 2>/dev/null; rm -f "$log" "$log.port" "$log.count"' EXIT
+cleanup() {
+  kill "$server" 2>/dev/null || true
+  wait "$server" 2>/dev/null || true
+  if [[ -n "$proxy" ]]; then
+    kill "$proxy" 2>/dev/null || true
+    wait "$proxy" 2>/dev/null || true
+  fi
+  rm -f "$log" "$log.port" "$log.count" "$log.count.tmp"
+}
+trap cleanup EXIT
 for _ in $(seq 1 300); do grep -q ready "$log" && break; sleep 0.1; done
 grep -q ready "$log" || { cat "$log"; exit 1; }
 # The observation-budget probe runs first, with the click client idle and maintenance paused.
@@ -60,7 +69,17 @@ if [[ -n "$shared" ]]; then
 fi
 # The server's counters, where the variant reports them (GET /bench-stats).
 stats() { node -e "fetch('http://127.0.0.1:$port/bench-stats').then(r=>r.text()).then(t=>console.log(t.trim())).catch(()=>console.log('{}'))" 2>/dev/null || echo '{}'; }
-before="$(cat "$log.count" 2>/dev/null || echo 0)"
+read_round_trips() {
+  if [[ -z "$proxy" ]]; then echo 0; return; fi
+  local count
+  count=$(cat "$log.count") || return 1
+  if ! [[ "$count" =~ ^[0-9]+$ ]]; then
+    echo "Invalid PostgreSQL round-trip count in $log.count" >&2
+    return 1
+  fi
+  echo "$count"
+}
+before="$(read_round_trips)"
 stats_before="$(stats)"
 # The snapshot modes sign in, open every user first and record the phase boundary.
 if [[ -n "$snapshot" ]]; then export BENCH_LOGIN=1 BENCH_PHASES=1 BENCH_COUNT_FILE="$log.count"; fi
@@ -69,7 +88,7 @@ if [[ -n "$shared" ]]; then export BENCH_LOGIN=1 BENCH_PHASES=1 BENCH_WARMUP_BAR
 result="$(node "$here/client/latency.mjs" "http://127.0.0.1:$port" "$users" "$clicks" "$warmup" "$think")"
 stats_after="$(stats)"
 sleep 0.2
-after="$(cat "$log.count" 2>/dev/null || echo 0)"
+after="$(read_round_trips)"
 # Database round trips per click, including amortized session setup and warmup.
 trips="$(node -e "console.log(Math.round(($after - $before) / ($users * ($clicks + $warmup)) * 10) / 10)")"
 # The healthy commit budget, asserted from the counters; null for the other modes.

@@ -60,7 +60,7 @@ private[spoonbill] final class AuthenticationCompletionService[F[_]: Effect](
     else ""}"
 
   private def unambiguousCookies(request: Request.Head): Boolean = {
-    val names = Option(request.renderedCookie).toSeq
+    val names = request.renderedCookie.toSeq
       .flatMap(_.split(';'))
       .map(_.trim)
       .filter(_.nonEmpty)
@@ -98,14 +98,14 @@ private[spoonbill] final class AuthenticationCompletionService[F[_]: Effect](
       } match {
         case None => request -> headers
         case Some(binding) =>
-          val retained = Option(request.renderedCookie).toSeq.flatMap(_.split(';')).map(_.trim).filter { pair =>
+          val retained = request.renderedCookie.toSeq.flatMap(_.split(';')).map(_.trim).filter { pair =>
             val name = scala.util.Try(java.net.URLDecoder.decode(pair.takeWhile(_ != '='), "UTF-8")).toOption
             name.exists(value => value != config.bindingCookieName && value != config.sessionCookieName)
           }
           val cookie = (retained :+ s"${config.bindingCookieName}=$binding").mkString("; ")
           request.copy(
             headers = request.headers.filterNot(_._1.equalsIgnoreCase("Cookie")) :+ ("Cookie" -> cookie),
-            renderedCookie = cookie
+            renderedCookie = Some(cookie)
           ) -> headers
       }
     }

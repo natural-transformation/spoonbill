@@ -2,7 +2,7 @@
 // protocol round trips (frontend Sync 'S' and simple Query 'Q' messages).
 // Usage: node pgdelay.mjs <targetPort> <delayMs> <portFile> <countFile>
 import net from 'node:net';
-import { writeFileSync } from 'node:fs';
+import { renameSync, writeFileSync } from 'node:fs';
 
 const [targetPort, delayArg, portFile, countFile] = process.argv.slice(2);
 const delay = Number(delayArg);
@@ -60,5 +60,14 @@ const server = net.createServer(client => {
   client.on('error', close); upstream.on('error', close);
   client.on('close', close); upstream.on('close', close);
 });
-server.listen(0, '127.0.0.1', () => writeFileSync(portFile, String(server.address().port)));
-setInterval(() => writeFileSync(countFile, String(exchanges)), 50);
+// The shell and click client sample concurrently. A reader must see one complete count.
+function publishCount() {
+  const next = countFile + '.tmp';
+  writeFileSync(next, String(exchanges));
+  renameSync(next, countFile);
+}
+server.listen(0, '127.0.0.1', () => {
+  publishCount();
+  writeFileSync(portFile, String(server.address().port));
+  setInterval(publishCount, 50);
+});

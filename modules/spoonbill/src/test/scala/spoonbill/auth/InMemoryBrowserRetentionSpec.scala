@@ -170,6 +170,34 @@ class InMemoryBrowserRetentionSpec extends AnyFlatSpec with Matchers {
     } finally db.close()
   }
 
+  it should "advance a released epoch once and ignore delayed releases without renewing idle history" in {
+    val db = new Fixture
+    try {
+      val first = db.open()
+      await(db.provider.release(first))
+      await(db.provider.release(first))
+      val next = accepted(await(db.provider.claim(first.identity, first.qsid,
+        ConnectionId.fromUuid(db.id()), existingOnly = true)))
+      next.epoch shouldBe first.epoch + 2L
+      // UUID reuse cannot make the delayed fence current again.
+      next.ownerId shouldBe first.ownerId
+      await(db.provider.release(first))
+      accepted(await(db.provider.authorize(next)))
+      await(db.provider.release(next))
+      db.advance(3)
+      await(db.provider.release(next))
+      await(db.provider.release(first))
+      db.advance(1)
+      db.maintain()
+      db.resources.views shouldBe 0
+      db.resources.bindings shouldBe 0
+      val fresh = db.open()
+      fresh.epoch should be > next.epoch
+      await(db.provider.release(next))
+      accepted(await(db.provider.authorize(fresh)))
+    } finally db.close()
+  }
+
   it should "derive a fresh cookie when a host secret and session ID repeat after history retirement" in {
     val db = new Fixture
     try {

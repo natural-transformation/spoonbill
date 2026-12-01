@@ -21,7 +21,7 @@ import java.util.concurrent.TimeoutException
 def buildServer[F[_]: Effect, B: BytesLike](
   service: SpoonbillService[F],
   address: SocketAddress,
-  group: AsynchronousChannelGroup = null,
+  group: Option[AsynchronousChannelGroup] = None,
   gracefulShutdown: Boolean,
   wsSetupTimeout: FiniteDuration = 30.seconds,
   wsMaxMessageBytes: Int = spoonbill.web.WebSocketLimits.DefaultMaxMessageBytes,

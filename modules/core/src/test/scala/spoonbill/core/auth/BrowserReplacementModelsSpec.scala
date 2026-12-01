@@ -170,6 +170,43 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
     reservation.expiresAt shouldBe deliveryDeadline
   }
 
+  it should "recognize the held active successor past the handoff deadline only while its authority is live" in {
+    val reservation = accepted(prepare())
+    def active(
+      generation: Long = 4L,
+      session: Option[UUID] = Some(successor.sessionId),
+      pending: Option[CeremonyId] = None,
+      host: Option[HostPrincipalStamp] = Some(successor.principal),
+      credential: Option[Sha256Digest] = Some(newCredential),
+      time: Instant = ceremony.expiresAt
+    ) = recover(
+      reservation,
+      generation = generation,
+      currentSession = session,
+      pending = pending,
+      host = host,
+      credential = credential,
+      material = false,
+      remaining = 0,
+      time = time
+    )
+
+    active() shouldBe Right(BrowserReplacementAvailability.AlreadyActive)
+    Vector(
+      active(generation = 3L),
+      active(generation = 5L),
+      active(session = Some(uuid(3))),
+      active(pending = Some(CeremonyId(uuid(9)))),
+      active(host = None),
+      active(host = Some(successor.principal.copy(policyVersion = 4L))),
+      active(credential = Some(oldCredential)),
+      active(credential = None),
+      active(time = successor.expiresAt),
+      active(time = null)
+    ).foreach(_ shouldBe Right(BrowserReplacementAvailability.Unavailable))
+    active(credential = Some(Sha256Digest.ofUtf8("foreign"))) shouldBe Left(BrowserCeremonyError.Denied)
+  }
+
   "Replacement slot decisions" should "reserve the predecessor and activate only its exact successor once" in {
     val reservation = accepted(prepare())
     val original    = slot(3L, Some(uuid(3)))

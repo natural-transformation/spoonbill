@@ -15,42 +15,42 @@ not deployment defaults.
 For multiple live web nodes and rolling handoff, use the explicit
 [shared PostgreSQL mode and presentation projection](clustered-browser-authentication.md).
 Explicit exclusive mode retains its single-owner deployment contract.
-Use matching **10.0.1** versions for all Spoonbill
-modules and recompile application integrations. Start with this guide and the
-[10.0 migration guide](migration-v10.md);
-the earlier snapshot guides remain historical testing records.
+The installation below targets the **12.0.0-SNAPSHOT** development branch.
+Use matching versions for all Spoonbill modules and recompile application
+integrations when upgrading.
 
 ## Install the coordinator
 
 `F` is the application effect, `S` is ordinary immutable presentation, and `P` is
-the application's principal. This helper uses only public APIs:
+the application's principal. This helper returns configuration errors to the caller.
 
 ```scala
 import spoonbill.auth.*
+import spoonbill.core.auth.BrowserConfiguration
 import spoonbill.effect.Effect
-import spoonbill.server.SpoonbillServiceConfig
+import spoonbill.server.{SessionMode, SpoonbillServiceConfig}
 
 def install[F[_]: Effect, S, P, M](
   provider: BrowserPersistence[F, P],
   presentation: BrowserPresentation[S, P],
   base: SpoonbillServiceConfig[F, S, M],
   httpsOrigin: String
-): (BrowserAuthentication[F, S, P], SpoonbillServiceConfig[F, S, M]) = {
-  val browser = new BrowserAuthentication[F, S, P](
-    provider,
-    presentation,
-    BrowserConfiguration(provider.scope, Set(httpsOrigin))
-  )
-  browser -> browser.configure(base)
-}
+): Either[Vector[String], (BrowserAuthentication[F, S, P], SpoonbillServiceConfig[F, S, M])] =
+  BrowserConfiguration.create(provider.scope, Set(httpsOrigin)).map { configuration =>
+    val browser = new BrowserAuthentication[F, S, P](
+      provider, presentation, configuration, reporter = base.reporter
+    )
+    val service = base.copy(sessionMode = SessionMode.BrowserAuth(browser.bundle()))(base.executionContext)
+    browser -> service
+  }
 ```
 
-Supply the usual document, router and state loader in `base`. Leave its
-`stateStorage`, `sessionAccessControl`, `authenticationCompletion` and
-`browserSecurityInstallation` unset. `configure` installs those fields together;
-replacing part of the installed bundle is rejected when the service is built.
-Guarded service configuration requires WebSockets and disables WebSocket
-compression. The official adapters retain the explicit v3 transport lifecycle.
+Supply the document, router and state loader in `base`. The coordinator's
+bundle supplies session access control, authentication completion and the
+presentation store together. Keep the coordinator and run `browser.close()`
+on shutdown or if service startup fails. Guarded service startup requires
+`webSocketEnabled = true` and `webSocketCompressionEnabled = false`, the
+defaults for both settings.
 
 `BrowserPresentation` supplies `fresh`, `allowed`, and `connected`. `allowed`
 decides which ordinary state may be rendered for the current optional principal.
@@ -184,11 +184,11 @@ when a business operation requires an independently retained idempotency key.
 Use the explicit replacement API for factor enrollment, factor replacement,
 disabling, or recovery-code regeneration that revokes the current host session.
 Ordinary `prepare` does not acquire that permission from its purpose string.
-Calls to `browser.begin`, `browser.resume`, or `browser.recover` from an
-`AuthenticatedActionContext` have been deprecated since 5.1.0 to direct those
-flows to `beginReplacement`, `resumeReplacement`, and the checked replacement recovery
-outcome. The ordinary methods and `provider.prepare` remain supported for
-anonymous sign-in; deprecating them globally would warn valid sign-in callers.
+For anonymous sign-in, use `browser.begin`, `browser.resume`, `browser.recover`
+and `provider.prepare`. For authenticated replacement, use
+`beginReplacement`, `resumeReplacement` and `recoverReplacementOutcome`.
+Version 12 removes the deprecated authenticated-context overloads of
+`begin`, `resume` and `recover`.
 An existing authenticated flow must migrate its ceremony and transaction
 callback together. Changing only the purpose string or completion call does not
 grant replacement authority.
@@ -306,11 +306,10 @@ encryption key and results are process-local. The JDBC example keeps encrypted
 results in host tables and uses deployment-owned vault keys. Applications must
 bound and expire their own results; the reference `Accounts.maintenance` does so.
 
-For current deployments, use **10.0.1** for every Spoonbill module and rebuild
-consumers; public configuration and transport signatures have changed. Follow the
-[10.0 migration guide](migration-v10.md), including the required V7 migration
-after V4–V6 for every JDBC deployment, even inline-only deployments. Drain older
-serving, writing and retention binaries before the upgraded provider starts.
+For upgrades from before 10.0, complete the V7 migration after V4–V6 for
+every JDBC deployment, including inline-only deployments. Drain older serving,
+writing and retention binaries before starting the upgraded provider.
+[10.0 migration guide](migration-v10.md)
 Upgrades from 10.0.0 require no additional database migration; see the
 [10.0.1 patch notes](migration-v10.md#upgrading-from-1000-to-1001).
 Deploy compatible serving binaries and refresh browser pages onto their client

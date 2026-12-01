@@ -127,7 +127,8 @@ object GuardedMain {
       BrowserConfiguration.create(scope, Set(origin), secureCookies = false)
         .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity)
     )
-    val config = browser.configure(
+    val config = configureBrowser(
+      browser,
       SpoonbillServiceConfig[Future, Counter, Any](
         stateLoader = StateLoader.default(Counter(0)),
         document = CounterPage.document

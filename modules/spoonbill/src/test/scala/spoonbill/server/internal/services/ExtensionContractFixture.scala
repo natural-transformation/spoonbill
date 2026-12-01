@@ -184,20 +184,19 @@ private[services] object ExtensionContractFixture {
     // A legacy session gets a storage the test can read. A guarded session
     // keeps its own, unless the test wants to break its reads.
     private val storage =
-      if (mode == Mode.Legacy) StateStorage[Future, String]()
-      else if (limitedReads) new LimitedReads(StateStorage.ephemeral[Future, String](), readsLeft)
-      else null
+      if (mode == Mode.Legacy) Some(StateStorage[Future, String]())
+      else Option.when(limitedReads)(new LimitedReads(StateStorage.ephemeral[Future, String](), readsLeft))
     private val config = SpoonbillServiceConfig[Future, String, String](
       stateLoader = StateLoader.default(initial),
-      stateStorage = storage,
       document = state => Html(body(div(state))),
       reporter = reports,
       extensions = extensions,
-      sessionAccessControl = mode match {
-        case Mode.Legacy        => None
-        case Mode.Retained      => Some(control(allowance, commitFailure, reconstructed = false))
-        case Mode.Reconstructed => Some(control(allowance, commitFailure, reconstructed = true))
-        case Mode.Snapshots     => Some(control(allowance, commitFailure, reconstructed = false, snapshots = true))
+      sessionMode = mode match {
+        case Mode.Legacy => SessionMode.Legacy(storage)
+        case Mode.Retained | Mode.Reconstructed | Mode.Snapshots =>
+          val guard = control(allowance, commitFailure,
+            reconstructed = mode == Mode.Reconstructed, snapshots = mode == Mode.Snapshots)
+          SessionMode.CustomGuard(guard, bootstrapStorage = storage)
       }
     )(executor)
     private val service = new SessionsService(config, new PageService(config))
@@ -232,7 +231,9 @@ private[services] object ExtensionContractFixture {
      * retired.
      */
     def storedState: Option[String] =
-      await(storage.get(qsid.deviceId, qsid.sessionId).flatMap(_.read[String](avocet.Id.TopLevel)))
+      storage.flatMap { store =>
+        await(store.get(qsid.deviceId, qsid.sessionId).flatMap(_.read[String](avocet.Id.TopLevel)))
+      }
     private val request  = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
     private val incoming = Queue[Future, String]()
     if (rendered) await(service.initAppState(qsid, request))

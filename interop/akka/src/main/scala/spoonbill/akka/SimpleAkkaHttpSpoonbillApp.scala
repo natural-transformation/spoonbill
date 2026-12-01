@@ -19,17 +19,14 @@ package spoonbill.akka
 import akka.actor.ActorSystem
 import akka.http.scaladsl.Http
 
-abstract class SimpleAkkaHttpSpoonbillApp(config: AkkaHttpServerConfig = null) {
+abstract class SimpleAkkaHttpSpoonbillApp(config: Option[AkkaHttpServerConfig] = None) {
 
   implicit val actorSystem: ActorSystem = ActorSystem()
 
   def service: AkkaHttpService
 
   def main(args: Array[String]): Unit = {
-    val escapedConfig =
-      if (config == null) AkkaHttpServerConfig()
-      else config
-    val route = service(escapedConfig)
+    val route = service(config.getOrElse(AkkaHttpServerConfig()))
     Http().newServerAt("0.0.0.0", 8080).bindFlow(route)
     ()
   }

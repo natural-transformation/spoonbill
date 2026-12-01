@@ -52,7 +52,6 @@ class BoundedPresentationStoreSpec extends AnyFlatSpec with Matchers {
     await(first.release())
     await(first.invalidate())
     await(second.publish())
-    store.storage.remove(viewKey.deviceId, viewKey.sessionId)
     await(second.manager.read[String](child)) shouldBe Some("new component")
     await(store.resources).active shouldBe 1
   }
@@ -74,7 +73,7 @@ class BoundedPresentationStoreSpec extends AnyFlatSpec with Matchers {
     await(second.publish())
     await(second.release())
     clock.set(start.plusSeconds(5))
-    await(store.storage.exists(viewKey.deviceId, viewKey.sessionId)) shouldBe false
+    await(store.exists(viewKey.deviceId, viewKey.sessionId)) shouldBe false
     await(store.resources).history shouldBe 1
     await(store.bootstrap(viewKey, "fresh"))
     rejected(store.claim(viewKey, fence(2)), Error.StaleOwner)
@@ -118,7 +117,7 @@ class BoundedPresentationStoreSpec extends AnyFlatSpec with Matchers {
     await(first.publish())
     await(first.release())
     await(first.invalidate())
-    await(store.storage.exists(viewKey.deviceId, viewKey.sessionId)) shouldBe false
+    await(store.exists(viewKey.deviceId, viewKey.sessionId)) shouldBe false
     await(store.bootstrap(viewKey, "fresh"))
     rejected(store.claim(viewKey, fence(1)), Error.StaleOwner)
     rejected(store.claim(viewKey, fence(2, Qsid.of("device", "elsewhere"))), Error.WrongView)
@@ -293,8 +292,8 @@ class BoundedPresentationStoreSpec extends AnyFlatSpec with Matchers {
     rejected(old.read[String](Id.TopLevel), Error.StaleOwner)
     // The stale caller did not remove the entry: its first current lookup still
     // finds it and rejects expiry, whereas the following lookup sees absence.
-    rejected(store.storage.get(viewKey.deviceId, viewKey.sessionId), Error.StaleOwner)
-    rejected(store.storage.get(viewKey.deviceId, viewKey.sessionId), Error.Missing)
+    rejected(store.get(viewKey.deviceId, viewKey.sessionId), Error.StaleOwner)
+    rejected(store.get(viewKey.deviceId, viewKey.sessionId), Error.Missing)
   }
 
   it should "keep expiry sweeping even when later bootstrap admission is rejected" in {
@@ -307,7 +306,7 @@ class BoundedPresentationStoreSpec extends AnyFlatSpec with Matchers {
     await(store.bootstrap(other, "expired"))
     clock.set(start.plusSeconds(2))
     rejected(store.bootstrap(viewKey, "duplicate"), Error.AlreadyExists)
-    rejected(store.storage.get(other.deviceId, other.sessionId), Error.Missing)
+    rejected(store.get(other.deviceId, other.sessionId), Error.Missing)
   }
 
   it should "sample the clock before taking its monitor and reject a close that wins meanwhile" in {

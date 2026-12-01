@@ -14,7 +14,7 @@ import spoonbill.core.auth.{BrowserChallenge, BrowserConfiguration, BrowserProvi
 import spoonbill.security.transaction.{OperationError, OperationProtocolException}
 import spoonbill.sensitive.{SensitiveAccess, SensitivePayload}
 import spoonbill.core.sensitive.{Audience, DisclosureOutcome, Purpose, RegionId}
-import spoonbill.server.{HttpResponse, SessionAccessDenied, SpoonbillServiceConfig, StateLoader}
+import spoonbill.server.{HttpResponse, SessionAccessDenied, SessionMode, SpoonbillServiceConfig, StateLoader}
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.PathAndQuery.{/, Root}
 import zio.ZIO
@@ -83,7 +83,8 @@ object ZioHttpBrowserAuthFixture {
       ),
       BrowserConfiguration.create(provider.scope, Set(origin), secureCookies = false)
         .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity),
-      sensitiveAccess = view => Option.when(view.principal.nonEmpty)(sensitive)
+      sensitiveAccess = view => Option.when(view.principal.nonEmpty)(sensitive),
+      reporter = ZioHttpKeepAliveFixture.silentReporter
     )
 
     private val actions = new Actions[AppTask, Page, Principal]
@@ -310,33 +311,32 @@ object ZioHttpBrowserAuthFixture {
       )
     )
 
-    val config: SpoonbillServiceConfig[AppTask, Page, Any] = browser.configure(
-      SpoonbillServiceConfig[AppTask, Page, Any](
-        stateLoader = StateLoader[AppTask, Page] { (_, request) =>
-          browser.currentPrincipal(request).flatMap {
-            case Right(current) =>
-              ZIO.succeed(Page(account = current.map(_.name), dashboard = request.pq.asPath == Root / "dashboard"))
-            case Left(_) => ZIO.fail(new SessionAccessDenied)
+    val config: SpoonbillServiceConfig[AppTask, Page, Any] = SpoonbillServiceConfig[AppTask, Page, Any](
+      sessionMode = SessionMode.BrowserAuth(browser.bundle()),
+      stateLoader = StateLoader[AppTask, Page] { (_, request) =>
+        browser.currentPrincipal(request).flatMap {
+          case Right(current) =>
+            ZIO.succeed(Page(account = current.map(_.name), dashboard = request.pq.asPath == Root / "dashboard"))
+          case Left(_) => ZIO.fail(new SessionAccessDenied)
+        }
+      },
+      document = document,
+      router = Router[AppTask, Page](
+        fromState = { case page => if (page.dashboard) Root / "dashboard" else Root },
+        toState = {
+          case Root               => page => ZIO.succeed(page.copy(dashboard = false))
+          case Root / "dashboard" => page => ZIO.succeed(page.copy(dashboard = true))
+        }
+      ),
+      http = {
+        case request if request.pq.asPath == Root / "health" => HttpResponse.ok[AppTask]("ready")
+        case request if request.pq.asPath == Root / "fixture" / "replacements" =>
+          provider.inspectHost.flatMap {
+            case Right(state) => HttpResponse.ok[AppTask](state.replacements.toString)
+            case Left(_)      => ZIO.fail(new SessionAccessDenied)
           }
-        },
-        document = document,
-        router = Router[AppTask, Page](
-          fromState = { case page => if (page.dashboard) Root / "dashboard" else Root },
-          toState = {
-            case Root               => page => ZIO.succeed(page.copy(dashboard = false))
-            case Root / "dashboard" => page => ZIO.succeed(page.copy(dashboard = true))
-          }
-        ),
-        http = {
-          case request if request.pq.asPath == Root / "health" => HttpResponse.ok[AppTask]("ready")
-          case request if request.pq.asPath == Root / "fixture" / "replacements" =>
-            provider.inspectHost.flatMap {
-              case Right(state) => HttpResponse.ok[AppTask](state.replacements.toString)
-              case Left(_)      => ZIO.fail(new SessionAccessDenied)
-            }
-        },
-        reporter = ZioHttpKeepAliveFixture.silentReporter
-      )
+      },
+      reporter = ZioHttpKeepAliveFixture.silentReporter
     )
   }
 

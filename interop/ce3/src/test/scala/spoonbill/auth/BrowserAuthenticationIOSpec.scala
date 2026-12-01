@@ -3,14 +3,11 @@ package spoonbill.auth
 import _root_.cats.effect.{Deferred, IO, Ref}
 import _root_.cats.effect.unsafe.implicits.global
 import avocet.Id
-import avocet.dsl.*
-import avocet.dsl.html.*
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import scala.concurrent.ExecutionContext
 import scala.concurrent.duration.*
 import spoonbill.core.auth.{BrowserChallenge, BrowserConfiguration, BrowserProviderScope, CeremonyId, HostPrincipal}
 import spoonbill.Qsid
@@ -29,8 +26,7 @@ import spoonbill.web.{PathAndQuery, Request}
  */
 final class BrowserAuthenticationIOSpec extends AnyFlatSpec with Matchers {
   "A canceled concurrent check" should "settle its denied view before the cancellation completes" in {
-    given Effect[IO]       = new IO3Effect(global)
-    given ExecutionContext = global.compute
+    given Effect[IO] = new IO3Effect(global)
     val test = for {
       entered      <- Deferred[IO, Unit]
       releaseCheck <- Deferred[IO, Unit]
@@ -87,12 +83,7 @@ final class BrowserAuthenticationIOSpec extends AnyFlatSpec with Matchers {
           settings,
           clock = () => now
         )
-        val config = browser.configure(
-          SpoonbillServiceConfig[IO, String, Any](
-            stateLoader = StateLoader.default("fresh"),
-            document = state => Html(body(div(state)))
-          )
-        )
+        val bundle = browser.bundle()
         val qsid = Qsid.of("device", "view")
         val request: HttpRequest[IO] = Request(
           Request.Method.Get,
@@ -100,12 +91,12 @@ final class BrowserAuthenticationIOSpec extends AnyFlatSpec with Matchers {
           Seq("Origin" -> "https://example.test"),
           None,
           Stream.empty[IO, Bytes],
-          "spoonbill_binding=" + ("b" * 43)
+          Some("spoonbill_binding=" + ("b" * 43))
         )
         val owner = ConnectionId.fromUuid(new UUID(1L, 1L))
         val exercise = for {
-          guard           <- config.sessionAccessControl.get.open(qsid, request, owner)
-          manager         <- config.stateStorage.get(qsid.deviceId, qsid.sessionId)
+          guard           <- bundle.access.open(qsid, request, owner)
+          manager         <- bundle.presentationStore.get(qsid.deviceId, qsid.sessionId)
           _               <- failCheck.set(true)
           worker          <- guard.authorize("fresh").start
           _               <- entered.get

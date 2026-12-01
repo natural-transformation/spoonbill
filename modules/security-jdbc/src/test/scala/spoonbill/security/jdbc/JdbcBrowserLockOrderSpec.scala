@@ -1,5 +1,6 @@
 package spoonbill.security.jdbc
 
+import java.sql.PreparedStatement
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
@@ -11,6 +12,7 @@ import scala.util.Using
 import spoonbill.Qsid
 import spoonbill.action.InvocationBinding
 import spoonbill.auth.*
+import spoonbill.core.auth.BrowserPersistenceLimits
 import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
 
 /**
@@ -18,17 +20,10 @@ import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
  * using both per-transaction SQL/DML + bound-row-key execution traces and live two-connection
  * contention observed via `pg_stat_activity` and `pg_locks`.
  *
- * Scope of the traces: prepare (admission and settlement), recover, deliver, authorize (shared and
- * exclusive), prepareReplacement and recoverReplacement. No other operation is traced, among them
- * begin, beginReplacement, capture, claim, release, logout and maintenance. Begin, maintenance and
- * the retention sweep that begin, capture and claim may run issue statements in an order the checker
- * rejects. A trace records an event for each statement the classifier reads, when the statement is
- * executed and before it runs, so it shows statement order, not which rows were locked. The
- * classifier reads the realm's advisory-lock calls, statements that start with INSERT INTO, UPDATE
- * or DELETE FROM one of the five ordered tables, and other statements that select from an ordered
- * table FOR UPDATE. It does not see DML in a statement that starts with WITH, statements on other
- * tables (session, completion, replacement and retention rows, for example), or the KEY SHARE locks
- * that foreign keys take.
+ * The monotonic checks below cover prepare, recover, deliver, authorize and replacement preparation
+ * and recovery. Maintenance must resolve every eligible host before locking delivery material. A trace records
+ * a statement before execution, even if it matches zero rows. The independent connection probes
+ * distinguish a held row from a statement that only mentions it.
  */
 class JdbcBrowserLockOrderSpec extends AnyFlatSpec with Matchers {
   import JdbcBrowserLockOrderFixture.*
@@ -292,5 +287,78 @@ class JdbcBrowserLockOrderSpec extends AnyFlatSpec with Matchers {
         held.release()
         await(delivering).isDefined shouldBe true
       }
+    }
+
+  "Maintenance with expired and live material" should "resolve eligible hosts before locking any material" in
+    Using.resource(new JdbcBrowserLockOrderFixture) { db =>
+      val p             = db.provider
+      val (view, first) = db.beginLogin(p)
+      val expiredHost   = UUID.randomUUID()
+      val expired       = accepted(await(db.prepare(p, first, sessionId = expiredHost))).completionId
+      db.clock.set(start.plusSeconds(1))
+      def prepareMaterial(session: UUID): UUID = {
+        val ceremony = accepted(await(p.begin(view, "login")))
+        accepted(await(db.prepare(p, ceremony, sessionId = session))).completionId
+      }
+      val liveHost    = UUID.randomUUID()
+      val live        = prepareMaterial(liveHost)
+      val deniedHosts = Vector.fill(2)(UUID.randomUUID())
+      val denied      = deniedHosts.map(prepareMaterial)
+      Using.resource(db.rawConnection()) { conn =>
+        val disableHost = "UPDATE spoonbill_auth_test_host SET enabled=FALSE WHERE realm=? AND id=?"
+        Using.resource(conn.prepareStatement(disableHost)) { q =>
+          q.setString(1, db.realm)
+          deniedHosts.foreach { host =>
+            q.setObject(2, host)
+            q.executeUpdate() shouldBe 1
+          }
+        }
+      }
+      // Run the due sweep while every material row is still live. The later absence of the expired
+      // row must come from maintenance retirement itself, even when the sweep is between runs.
+      val cutoff = start.plusSeconds(BrowserPersistenceLimits().deliverySeconds)
+      db.clock.set(cutoff.minusMillis(1))
+      accepted(await(p.capture(binding, None, activate = false)))
+      db.clock.set(cutoff)
+
+      def material(id: UUID)(q: PreparedStatement): Unit = {
+        q.setString(1, db.realm)
+        q.setObject(2, id)
+      }
+
+      val held = new db.HeldTx
+      val txs = db.observeDomainTxs {
+        held.holding {
+          held.lock(db.sqlHost) { q =>
+            q.setString(1, db.realm)
+            q.setObject(2, liveHost)
+          }
+          val maintaining = p.maintenance()
+          db.awaitBlocked("spoonbill_auth_test_host", Some(held.pid))
+          (Vector(expired, live) ++ denied).foreach { id =>
+            db.canLockNowait(db.sqlMaterial)(material(id)) shouldBe true
+          }
+          held.release()
+          await(maintaining)
+        }
+      }
+      txs.size shouldBe 1
+      txs.head.committed shouldBe true
+      val events = txs.head.events
+      events.head shouldBe LockEvent(RealmExclusive, LockKind.Advisory, Some(db.realmKey))
+      events.contains(LockEvent(View, LockKind.Delete, None)) shouldBe false
+      val (beforeMaterial, fromMaterial) = events.span(_.stage != Material)
+      val expectedHostLocks = (liveHost +: deniedHosts).map { id =>
+        LockEvent(Host, LockKind.SelectForUpdate, Some(id.toString))
+      }.toSet
+      beforeMaterial.filter(_.stage == Host).toSet shouldBe expectedHostLocks
+      fromMaterial.exists(ev => ev.stage == Material && ev.kind == LockKind.Delete) shouldBe true
+      fromMaterial.exists(_.stage == Host) shouldBe false
+      Using.resource(db.rawConnection()) { conn =>
+        (expired +: denied).foreach { id =>
+          JdbcLockTrace.execLockQuery(conn, db.sqlMaterial)(material(id)) shouldBe LockProbeResult.Missing
+        }
+      }
+      await(p.deliver(live, binding)).isDefined shouldBe true
     }
 }

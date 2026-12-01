@@ -17,7 +17,7 @@ final class DeviceIdSpec extends AnyFlatSpec with Matchers {
   private given ExecutionContext = ExecutionContext.global
   private given Effect[Future]   = Effect.futureEffect
 
-  private def init(rawCookie: String, generated: String = "replacement-device"): String = {
+  private def init(rawCookie: Option[String], generated: String = "replacement-device"): String = {
     // The cast stands for a generator that bypasses the id type, as Java code can.
     val generator = new IdGenerator[Future] {
       def generateDeviceId()(implicit F: Effect[Future]): Future[DeviceId] =
@@ -36,8 +36,8 @@ final class DeviceIdSpec extends AnyFlatSpec with Matchers {
 
   "device IDs" should "accept existing UUIDs, base64url IDs, and bounded custom generators" in {
     Seq("e83efb64-cb57-4185-8e55-1fa86d80c7de", "aB_09-.~", "x" * 128).foreach { id =>
-      init("deviceId=" + id) shouldBe id
-      init(null, id) shouldBe id
+      init(Some("deviceId=" + id)) shouldBe id
+      init(None, id) shouldBe id
     }
   }
 
@@ -54,14 +54,14 @@ final class DeviceIdSpec extends AnyFlatSpec with Matchers {
       "first;deviceId=second",
       "first;%64eviceId=second"
     ).foreach { value =>
-      init("deviceId=" + value) shouldBe "replacement-device"
+      init(Some("deviceId=" + value)) shouldBe "replacement-device"
     }
   }
 
   it should "fail invalid custom generator output before initializing state" in {
     Seq(null, "", "x\r\nX-Canary: yes", "x/y", "ü", "x" * 129).foreach { id =>
       DeviceId.fromString(id) shouldBe None
-      intercept[IllegalArgumentException](init(null, id))
+      intercept[IllegalArgumentException](init(None, id))
     }
   }
 
@@ -85,7 +85,7 @@ final class DeviceIdSpec extends AnyFlatSpec with Matchers {
         Nil,
         None,
         Stream.empty[Future, Bytes],
-        "deviceId=" + value
+        Some("deviceId=" + value)
       )
       Await.result(service.http(request), 3.seconds).status.code shouldBe 404
       val websocket =
@@ -118,7 +118,7 @@ final class DeviceIdSpec extends AnyFlatSpec with Matchers {
         Nil,
         None,
         Stream.empty[Future, Bytes],
-        "deviceId=device"
+        Some("deviceId=device")
       )
       // A session route may also fail for a session that does not exist.
       Await.result(service.http(request).map(_.status.code).recover { case _ => 500 }, 3.seconds)
@@ -130,7 +130,7 @@ final class DeviceIdSpec extends AnyFlatSpec with Matchers {
         Nil,
         None,
         Stream.empty[Future, Bytes],
-        "deviceId=device"
+        Some("deviceId=device")
       )
       Await.ready(service.ws(WebSocketRequest(request, Seq("json"))), 3.seconds).value.get match {
         case scala.util.Failure(error: BadRequestException) => !error.getMessage.startsWith("Malformed request")

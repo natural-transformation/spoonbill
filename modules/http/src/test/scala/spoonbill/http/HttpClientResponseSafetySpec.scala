@@ -61,7 +61,7 @@ final class HttpClientResponseSafetySpec extends AnyFlatSpec with Matchers {
     }
     def client(cap: Int = 128, deadline: FiniteDuration = 2.seconds, total: Int = 1,
       workers: Int = 2): HttpClient[Future, Bytes] = await(HttpClient.create[Future, Bytes](
-      group = group, sslContext = context._2, maxConnectionsPerAddress = 1,
+      group = Some(group), sslContext = context._2, maxConnectionsPerAddress = 1,
       maxTotalConnections = total, maxResponseHeaderBytes = cap,
       responseHeaderTimeout = deadline, closeNotificationWorkers = workers))
     def get(client: HttpClient[Future, Bytes], body: Stream[Future, Bytes] = Stream.empty,

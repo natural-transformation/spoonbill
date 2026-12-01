@@ -19,17 +19,14 @@ package spoonbill.pekko
 import org.apache.pekko.actor.ActorSystem
 import org.apache.pekko.http.scaladsl.Http
 
-abstract class SimplePekkoHttpSpoonbillApp(config: PekkoHttpServerConfig = null) {
+abstract class SimplePekkoHttpSpoonbillApp(config: Option[PekkoHttpServerConfig] = None) {
 
   implicit val actorSystem: ActorSystem = ActorSystem()
 
   def service: PekkoHttpService
 
   def main(args: Array[String]): Unit = {
-    val escapedConfig =
-      if (config == null) PekkoHttpServerConfig()
-      else config
-    val route = service(escapedConfig)
+    val route = service(config.getOrElse(PekkoHttpServerConfig()))
     Http().newServerAt("0.0.0.0", 8080).bindFlow(route)
     ()
   }

@@ -27,7 +27,7 @@ final class HttpClientEarlyResponseSpec extends AnyFlatSpec with Matchers {
     private val sockets = new java.util.concurrent.ConcurrentLinkedQueue[Socket]()
     private val group = AsynchronousChannelGroup.withFixedThreadPool(2, Executors.defaultThreadFactory())
     private val client = await(HttpClient.create[Future, Bytes](
-      group = group, maxConnectionsPerAddress = 1, maxTotalConnections = 1))
+      group = Some(group), maxConnectionsPerAddress = 1, maxTotalConnections = 1))
     private val address = new InetSocketAddress(InetAddress.getLoopbackAddress, listener.getLocalPort)
     def accept(): Socket = {
       val socket = listener.accept()

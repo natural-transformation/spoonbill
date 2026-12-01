@@ -139,7 +139,7 @@ final class HttpClientTlsSecuritySpec extends AnyFlatSpec with Matchers {
   "WSS client" should "complete its WebSocket handshake and receive frames inside TLS" in {
     val received = new AtomicReference[String]()
     serving(Seq(Some("localhost")))((socket, _) => received.set(respond(socket, "wss"))) { (port, context, group) =>
-      val client = await(HttpClient.create[Future, Bytes](sslContext = context, group = group))
+      val client = await(HttpClient.create[Future, Bytes](sslContext = context, group = Some(group)))
       await(request(client, port, "wss"))
     }
     received.get() should include("Cookie: credential=synthetic-only")
@@ -161,7 +161,7 @@ final class HttpClientTlsSecuritySpec extends AnyFlatSpec with Matchers {
       socket.getOutputStream.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".getBytes(US_ASCII))
       socket.getOutputStream.flush()
     } { (port, context, group) =>
-      val client = await(HttpClient.create[Future, Bytes](sslContext = context, group = group))
+      val client = await(HttpClient.create[Future, Bytes](sslContext = context, group = Some(group)))
       intercept[SSLException](await(request(client, port, "wss")))
     }
   }
@@ -174,7 +174,9 @@ final class HttpClientTlsSecuritySpec extends AnyFlatSpec with Matchers {
         respond(socket, scheme)
         ()
       } { (port, context, group) =>
-        val client = await(HttpClient.create[Future, Bytes](sslContext = context, group = group, maxConnectionsPerAddress = 1))
+        val client = await(HttpClient.create[Future, Bytes](
+          sslContext = context, group = Some(group), maxConnectionsPerAddress = 1
+        ))
         intercept[SSLHandshakeException](await(request(client, port, scheme)))
         wrongHostRequests.get() shouldBe 0
         await(request(client, port, scheme))
@@ -214,7 +216,9 @@ final class HttpClientTlsSecuritySpec extends AnyFlatSpec with Matchers {
       await(servingFirst)
     })
     try {
-      val client = await(HttpClient.create[Future, Bytes](sslContext = clientContext(), group = group, maxConnectionsPerAddress = 1))
+      val client = await(HttpClient.create[Future, Bytes](
+        sslContext = clientContext(), group = Some(group), maxConnectionsPerAddress = 1
+      ))
       val loopback = Array[Byte](127, 0, 0, 1)
       val good = new InetSocketAddress(InetAddress.getByAddress("localhost", loopback), listener.getLocalPort)
       val wrong = new InetSocketAddress(InetAddress.getByAddress("wrong-host.invalid", loopback), listener.getLocalPort)

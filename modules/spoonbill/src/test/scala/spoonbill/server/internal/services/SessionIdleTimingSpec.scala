@@ -15,6 +15,7 @@ import spoonbill.server.{
   ApplicationStateInitialization,
   SessionAccessControl,
   SessionGuard,
+  SessionMode,
   SpoonbillServiceConfig,
   StateLoader
 }
@@ -76,11 +77,11 @@ private[services] object SessionIdleTestSupport {
     }
     val config = SpoonbillServiceConfig[Future, Int, Unit](
       stateLoader = StateLoader.default(0),
-      stateStorage = StateStorage.ephemeral[Future, Int](),
       document = value => Html(body(div(value.toString))),
       reporter = reports,
       sessionIdleTimeout = 5.seconds,
-      sessionAccessControl = Option.when(guarded)(control),
+      sessionMode = if (guarded) SessionMode.CustomGuard(control)
+                    else SessionMode.Legacy(Some(StateStorage.ephemeral[Future, Int]())),
       extensions = List(
         Extension.pure[Future, Int, Unit]("lifetime")(_ =>
           Extension.Handlers[Future, Int, Unit](onDestroy = _ => { destroyed += 1; Future.unit })

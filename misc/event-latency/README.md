@@ -11,7 +11,10 @@ tree (`local`). Results and their interpretation are in the
 - `guarded`: the same page behind the real `BrowserAuthentication` coordinator
   with the in-memory or exclusive JDBC provider. Views are anonymous, so no login
   is needed, but every authorization check runs. `BENCH_MAINTENANCE_MS` sets the
-  maintenance cadence (default 30000).
+  maintenance cadence (default 30000). The build selects a configuration
+  adapter for each variant. Both use the coordinator to install the counter
+  app's session handling, through `configure` on 8.0.1 and through the
+  coordinator's bundle on working trees with `SessionMode`.
 - `local-only`: `jdbc-concurrent` mode, the working tree's JDBC provider with
   concurrent checks enabled (`BENCH_CAP` concurrent checks, default 8). The
   server reports the coordinator's counters at `/bench-stats`, which `run.sh`

@@ -7,7 +7,7 @@ import java.util.UUID
 import javax.sql.DataSource
 import scala.util.Using
 import scala.util.control.NonFatal
-import spoonbill.core.auth.HostPrincipalStamp
+import spoonbill.core.auth.{BrowserSlot, BrowserSlotError, CeremonyId, HostPrincipalStamp}
 import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
 import spoonbill.snapshot.{SnapshotFormat, SnapshotIdentity, ViewSnapshotError}
 import spoonbill.core.security.Sha256Digest
@@ -59,13 +59,22 @@ final class JdbcBrowserSessions private[jdbc] (
       if (managed) throw new JdbcAuthException(JdbcAuthError.HostDenied)
     }
 
-  private case class Slot(generation: Long, current: Option[UUID])
+  // Read-only position for checks which do not inspect a pending replacement.
+  // A transition always reconstructs the complete BrowserSlot instead.
+  private case class SlotPosition(generation: Long, current: Option[UUID])
+  private case class PendingReplacement(id: CeremonyId, predecessor: UUID, successor: UUID)
+  private case class ReplacementActivation(
+    id: CeremonyId,
+    predecessor: UUID,
+    principal: HostPrincipalStamp,
+    expiresAt: Instant
+  )
   private case class Row(
     prepared: PreparedBrowserSession,
     activeGeneration: Option[Long],
     revoked: Boolean,
     acknowledged: Boolean,
-    replacement: Option[HostPrincipalStamp]
+    replacement: Option[ReplacementActivation]
   )
   private case class View(binding: Sha256Digest, owner: Option[UUID], epoch: Long, snapshotRevision: Long)
 
@@ -121,7 +130,7 @@ final class JdbcBrowserSessions private[jdbc] (
           // Keep existing host -> slot -> view lock ordering. Both host hooks must
           // acquire required host locks before waiting on framework ownership.
           verify(before, clock())
-          val currentSlot = slot(connection, bindingHash).getOrElse(refuse(ViewSnapshotError.AccessDenied))
+          val currentSlot = slotPosition(connection, bindingHash).getOrElse(refuse(ViewSnapshotError.AccessDenied))
           val currentView = view(connection, viewId).getOrElse(refuse(ViewSnapshotError.StaleOwner))
           checkView(currentView, bindingHash, ownerId, ownerEpoch.toLong)
             .fold(_ => refuse(ViewSnapshotError.StaleOwner), _ => ())
@@ -178,7 +187,7 @@ final class JdbcBrowserSessions private[jdbc] (
     ) { query =>
       scope(query); query.setBytes(3, bindingHash.bytes); query.executeUpdate()
     }
-    slot(connection, bindingHash).map(_.generation).toRight(JdbcAuthError.NotFound)
+    slotPosition(connection, bindingHash).map(_.generation).toRight(JdbcAuthError.NotFound)
   }
 
   /**
@@ -229,7 +238,7 @@ final class JdbcBrowserSessions private[jdbc] (
         completionExpiresAt = micros(prepared.completionExpiresAt)
       )
       val current =
-        slot(connection, normalized.bindingHash).getOrElse(throw new JdbcAuthException(JdbcAuthError.NotFound))
+        slotPosition(connection, normalized.bindingHash).getOrElse(throw new JdbcAuthException(JdbcAuthError.NotFound))
       rowByCompletion(connection, normalized.completionId) match {
         case Some(existing) if existing.prepared == normalized => receipt(normalized)
         case Some(_)                                           => throw new JdbcAuthException(JdbcAuthError.Conflict)
@@ -260,7 +269,7 @@ final class JdbcBrowserSessions private[jdbc] (
         completionExpiresAt = micros(prepared.completionExpiresAt)
       )
       val current =
-        slot(connection, normalized.bindingHash).getOrElse(throw new JdbcAuthException(JdbcAuthError.NotFound))
+        slotPosition(connection, normalized.bindingHash).getOrElse(throw new JdbcAuthException(JdbcAuthError.NotFound))
       insertNewPreparation(connection, normalized, current)
     } catch {
       case error: JdbcAuthException => throw error
@@ -282,7 +291,7 @@ final class JdbcBrowserSessions private[jdbc] (
   private def insertNewPreparation(
     connection: Connection,
     prepared: PreparedBrowserSession,
-    current: Slot
+    current: SlotPosition
   ): PreparedReceipt = {
     if (prepared.expectedSlotGeneration < 0 || current.generation != prepared.expectedSlotGeneration)
       throw new JdbcAuthException(JdbcAuthError.StaleGeneration)
@@ -327,7 +336,7 @@ final class JdbcBrowserSessions private[jdbc] (
       val now = clock()
       rowByCompletion(connection, completionId).toRight(JdbcAuthError.NotFound).flatMap { row =>
         checkHost(connection, row, bindingHash, now).flatMap { _ =>
-          slot(connection, bindingHash).toRight(JdbcAuthError.NotFound).flatMap { current =>
+          slotPosition(connection, bindingHash).toRight(JdbcAuthError.NotFound).flatMap { current =>
             val latest =
               rowByCompletion(connection, completionId).getOrElse(throw new JdbcAuthException(JdbcAuthError.NotFound))
             val decisionTime = clock()
@@ -354,24 +363,38 @@ final class JdbcBrowserSessions private[jdbc] (
     val now = clock()
     val result = rowByToken(connection, tokenHash).toRight(JdbcAuthError.NotFound).flatMap { row =>
       checkHost(connection, row, bindingHash, now).flatMap { _ =>
-        slot(connection, bindingHash).toRight(JdbcAuthError.NotFound).flatMap { current =>
+        slotPosition(connection, bindingHash).toRight(JdbcAuthError.NotFound).flatMap { current =>
           val latest       = rowByToken(connection, tokenHash).getOrElse(throw new JdbcAuthException(JdbcAuthError.NotFound))
           val decisionTime = clock()
           checkHost(connection, latest, bindingHash, decisionTime).flatMap { _ =>
             latest.activeGeneration match {
               case Some(_) => active(current, latest)
               case None =>
-                pending(connection, current, latest, decisionTime).flatMap { _ =>
-                  nextGeneration(current).map { next =>
+                pending(connection, current, latest, decisionTime).flatMap { slot =>
+                  val activated = latest.replacement match {
+                    case Some(replacement) => slot.activateReplacement(
+                      replacement.id,
+                      latest.prepared.expectedSlotGeneration,
+                      replacement.predecessor,
+                      latest.prepared.hostSessionId,
+                      replacement.expiresAt,
+                      decisionTime
+                    )
+                    case None => slot.activate(latest.prepared.hostSessionId, latest.prepared.expectedSlotGeneration)
+                  }
+                  activated.left.map(slotError).map { nextSlot =>
+                    val next = nextSlot.generation
                     if (latest.replacement.nonEmpty) {
                       // The slot lock excludes every successor claim. All owners
                       // still attached to this binding belong to the predecessor
                       // generation, including owners whose process has crashed.
-                      // Retain rows and epochs; a later claim advances its epoch.
+                      // Retain rows and release ownership at the next epoch,
+                      // or clear the owner at the final epoch without wrapping.
                       // Already-active retries never retire successor owners.
                       statement(
                         connection,
-                        """UPDATE spoonbill_browser_view SET owner_id=NULL
+                        """UPDATE spoonbill_browser_view SET owner_id=NULL,
+                      epoch=CASE WHEN epoch<9223372036854775807 THEN epoch+1 ELSE epoch END
                       WHERE realm=? AND cookie_namespace=? AND binding_hash=? AND owner_id IS NOT NULL"""
                       ) { query =>
                         scope(query); query.setBytes(3, bindingHash.bytes); query.executeUpdate()
@@ -382,7 +405,7 @@ final class JdbcBrowserSessions private[jdbc] (
                       """UPDATE spoonbill_browser_slot SET generation = ?, current_session_id = ?
                     WHERE realm = ? AND cookie_namespace = ? AND binding_hash = ? AND generation = ?"""
                     ) { query =>
-                      query.setLong(1, next); query.setObject(2, latest.prepared.hostSessionId)
+                      query.setLong(1, next); query.setObject(2, nextSlot.current.orNull)
                       query.setString(3, realm); query.setString(4, cookieNamespace);
                       query.setBytes(5, bindingHash.bytes)
                       query.setLong(6, current.generation)
@@ -430,7 +453,7 @@ final class JdbcBrowserSessions private[jdbc] (
       val now = clock()
       rowByToken(connection, tokenHash).toRight(JdbcAuthError.NotFound).flatMap { row =>
         checkHost(connection, row, bindingHash, now).flatMap { _ =>
-          slot(connection, bindingHash).toRight(JdbcAuthError.NotFound).flatMap { current =>
+          slotPosition(connection, bindingHash).toRight(JdbcAuthError.NotFound).flatMap { current =>
             val latest =
               rowByToken(connection, tokenHash).getOrElse(throw new JdbcAuthException(JdbcAuthError.NotFound))
             checkHost(connection, latest, bindingHash, clock()).flatMap(_ => active(current, latest))
@@ -508,7 +531,7 @@ final class JdbcBrowserSessions private[jdbc] (
         val row = rowByToken(connection, token).getOrElse(reject(JdbcAuthError.NotFound))
         row -> principal(row)
       }
-      val current = slot(connection, bindingHash).getOrElse(reject(JdbcAuthError.NotFound))
+      val current = slotPosition(connection, bindingHash).getOrElse(reject(JdbcAuthError.NotFound))
       if (expectedGeneration.exists(_ != current.generation)) reject(JdbcAuthError.StaleGeneration)
       val revision = viewFence.map { fence =>
         val owned = view(connection, fence.viewId).getOrElse(reject(JdbcAuthError.NotFound))
@@ -528,7 +551,7 @@ final class JdbcBrowserSessions private[jdbc] (
           // final hook as well, not only before it acquires those locks.
           required(checkSession(latest, clock()))
           if (allowPending && latest.activeGeneration.isEmpty) {
-            if (pendingReplacement(connection, bindingHash, current.generation).nonEmpty)
+            if (pendingLinkage(connection, bindingHash, current.generation).nonEmpty)
               reject(JdbcAuthError.HostDenied)
             required(pending(connection, current, latest, clock()))
             JdbcBrowserAuthorization.Anonymous(current.generation)
@@ -582,7 +605,7 @@ final class JdbcBrowserSessions private[jdbc] (
           reject(JdbcHeldAuthority.denied(before.prepared.sessionExpiresAt, checkpoint()))
         case Some(held) =>
           val structural = for {
-            current <- slot(connection, bindingHash).toRight(JdbcAuthError.NotFound)
+            current <- slotPosition(connection, bindingHash).toRight(JdbcAuthError.NotFound)
             _       <- Either.cond(current.generation == expectedGeneration, (), JdbcAuthError.StaleGeneration)
             owned   <- view(connection, fence.viewId).toRight(JdbcAuthError.NotFound)
             _       <- checkView(owned, bindingHash, fence.ownerId, fence.epoch)
@@ -616,14 +639,16 @@ final class JdbcBrowserSessions private[jdbc] (
   def logoutIn(connection: Connection, bindingHash: Sha256Digest): Long = {
     if (connection.getAutoCommit) throw new JdbcAuthException(JdbcAuthError.TransactionRequired)
     val result = slot(connection, bindingHash).toRight(JdbcAuthError.NotFound).flatMap { current =>
-      nextGeneration(current).map { next =>
+      current.retire.left.map(slotError).map { retired =>
+        val next = retired.generation
         statement(
           connection,
           """UPDATE spoonbill_browser_slot SET generation = ?, current_session_id = NULL
-          WHERE realm = ? AND cookie_namespace = ? AND binding_hash = ?"""
+          WHERE realm = ? AND cookie_namespace = ? AND binding_hash = ? AND generation = ?"""
         ) { query =>
           query.setLong(1, next); query.setString(2, realm); query.setString(3, cookieNamespace)
-          query.setBytes(4, bindingHash.bytes); query.executeUpdate()
+          query.setBytes(4, bindingHash.bytes); query.setLong(5, current.generation)
+          if (query.executeUpdate() != 1) throw new JdbcAuthException(JdbcAuthError.StaleGeneration)
         }
         // A pending replacement may be terminally undeliverable while its
         // predecessor process is gone. Reset must free those obsolete owners
@@ -632,7 +657,8 @@ final class JdbcBrowserSessions private[jdbc] (
         // non-replacement logout ownership semantics.
         statement(
           connection,
-          """UPDATE spoonbill_browser_view v SET owner_id=NULL
+          """UPDATE spoonbill_browser_view v SET owner_id=NULL,
+          epoch=CASE WHEN epoch<9223372036854775807 THEN epoch+1 ELSE epoch END
           WHERE v.realm=? AND v.cookie_namespace=? AND v.binding_hash=? AND v.owner_id IS NOT NULL
           AND EXISTS (SELECT 1 FROM spoonbill_browser_replacement r
             WHERE r.realm=v.realm AND r.namespace=v.cookie_namespace AND r.binding_hash=v.binding_hash
@@ -650,7 +676,7 @@ final class JdbcBrowserSessions private[jdbc] (
   def revoke(hostSessionId: UUID): Either[JdbcAuthError, Unit] = transaction { connection =>
     row(connection, "s.host_session_id = ?")(_.setObject(3, hostSessionId)).toRight(JdbcAuthError.NotFound).flatMap {
       found =>
-        slot(connection, found.prepared.bindingHash).toRight(JdbcAuthError.NotFound).map { _ =>
+        slotPosition(connection, found.prepared.bindingHash).toRight(JdbcAuthError.NotFound).map { _ =>
           statement(
             connection,
             """UPDATE spoonbill_browser_session SET revoked = TRUE
@@ -688,7 +714,7 @@ final class JdbcBrowserSessions private[jdbc] (
     else
       transaction { connection =>
         checkManagedCreation(connection)
-        slot(connection, bindingHash).toRight(JdbcAuthError.NotFound).flatMap { _ =>
+        slotPosition(connection, bindingHash).toRight(JdbcAuthError.NotFound).flatMap { _ =>
           val existing = view(connection, viewId)
           if (existingOnly && existing.isEmpty) Left(JdbcAuthError.NotFound)
           else if (existing.exists(_.binding != bindingHash)) Left(JdbcAuthError.BindingMismatch)
@@ -732,7 +758,7 @@ final class JdbcBrowserSessions private[jdbc] (
     else
       transaction { connection =>
         checkManagedCreation(connection)
-        slot(connection, bindingHash).toRight(JdbcAuthError.NotFound).flatMap { _ =>
+        slotPosition(connection, bindingHash).toRight(JdbcAuthError.NotFound).flatMap { _ =>
           view(connection, viewId)
             .toRight(JdbcAuthError.NotFound)
             .flatMap(current => checkView(current, bindingHash, ownerId, epoch))
@@ -743,20 +769,16 @@ final class JdbcBrowserSessions private[jdbc] (
     if (!validViewId(viewId)) Left(JdbcAuthError.InvalidViewId)
     else
       transaction { connection =>
-        slot(connection, bindingHash).toRight(JdbcAuthError.NotFound).flatMap { _ =>
+        slotPosition(connection, bindingHash).toRight(JdbcAuthError.NotFound).flatMap { _ =>
           view(connection, viewId).toRight(JdbcAuthError.NotFound).flatMap { current =>
-            checkView(current, bindingHash, ownerId, epoch).flatMap { _ =>
-              if (current.epoch == Long.MaxValue) Left(JdbcAuthError.GenerationExhausted)
-              else {
-                statement(
-                  connection,
-                  """UPDATE spoonbill_browser_view SET owner_id = NULL, epoch = ?
+            checkView(current, bindingHash, ownerId, epoch).map { _ =>
+              statement(
+                connection,
+                """UPDATE spoonbill_browser_view SET owner_id = NULL,
+                epoch=CASE WHEN epoch<9223372036854775807 THEN epoch+1 ELSE epoch END
                 WHERE realm = ? AND cookie_namespace = ? AND view_id = ?"""
-                ) { query =>
-                  query.setLong(1, epoch + 1L); query.setString(2, realm); query.setString(3, cookieNamespace)
-                  query.setString(4, viewId); query.executeUpdate()
-                }
-                Right(())
+              ) { query =>
+                scope(query); query.setString(3, viewId); query.executeUpdate(); ()
               }
             }
           }
@@ -812,7 +834,7 @@ final class JdbcBrowserSessions private[jdbc] (
       checkSession(row, now).flatMap { _ =>
         val current = row.replacement match {
           case Some(expected) if row.activeGeneration.isEmpty =>
-            host.isReplacementCurrent(connection, row.prepared.hostSessionId, expected, now)
+            host.isReplacementCurrent(connection, row.prepared.hostSessionId, expected.principal, now)
           case _ => host.isCurrent(connection, row.prepared.hostSessionId, now)
         }
         if (current) Right(()) else Left(JdbcAuthError.HostDenied)
@@ -823,32 +845,44 @@ final class JdbcBrowserSessions private[jdbc] (
     else if (!now.isBefore(row.prepared.sessionExpiresAt)) Left(JdbcAuthError.Expired)
     else Right(())
 
-  private def pending(connection: Connection, current: Slot, row: Row, now: Instant): Either[JdbcAuthError, Unit] =
+  private def pending(
+    connection: Connection,
+    current: SlotPosition,
+    row: Row,
+    now: Instant
+  ): Either[JdbcAuthError, BrowserSlot] =
     checkSession(row, now).flatMap { _ =>
       if (current.generation != row.prepared.expectedSlotGeneration) Left(JdbcAuthError.StaleGeneration)
-      else if (
-        pendingReplacement(connection, row.prepared.bindingHash, current.generation)
-          .exists(_ != row.prepared.hostSessionId)
-      ) Left(JdbcAuthError.Conflict)
-      else if (row.acknowledged || row.activeGeneration.isDefined) Left(JdbcAuthError.AlreadyAcknowledged)
-      else if (!now.isBefore(row.prepared.completionExpiresAt)) Left(JdbcAuthError.Expired)
-      else Right(())
+      else {
+        val replacement = pendingLinkage(connection, row.prepared.bindingHash, current.generation)
+        if (replacement.exists(_.successor != row.prepared.hostSessionId)) Left(JdbcAuthError.Conflict)
+        else if (row.acknowledged || row.activeGeneration.isDefined) Left(JdbcAuthError.AlreadyAcknowledged)
+        else if (!now.isBefore(row.prepared.completionExpiresAt)) Left(JdbcAuthError.Expired)
+        else Right(completeSlot(current, replacement))
+      }
     }
 
   /** Expired reservations remain fences until the slot generation advances. */
-  private[jdbc] def pendingReplacement(connection: Connection, binding: Sha256Digest, generation: Long): Option[UUID] =
+  private def pendingLinkage(
+    connection: Connection,
+    binding: Sha256Digest,
+    generation: Long
+  ): Option[PendingReplacement] =
     statement(
       connection,
-      """SELECT successor_session_id FROM spoonbill_browser_replacement
+      """SELECT ceremony_id, predecessor_session_id, successor_session_id FROM spoonbill_browser_replacement
       WHERE realm=? AND namespace=? AND binding_hash=? AND generation=? AND successor_session_id IS NOT NULL"""
     ) { query =>
       scope(query); query.setBytes(3, binding.bytes); query.setLong(4, generation)
       Using.resource(query.executeQuery()) { rows =>
-        if (rows.next()) Some(rows.getObject(1, classOf[UUID])) else None
+        if (rows.next())
+          Some(PendingReplacement(CeremonyId(rows.getObject(1, classOf[UUID])),
+            rows.getObject(2, classOf[UUID]), rows.getObject(3, classOf[UUID])))
+        else None
       }
     }
 
-  private def active(current: Slot, row: Row): Either[JdbcAuthError, ActiveBrowserSession] =
+  private def active(current: SlotPosition, row: Row): Either[JdbcAuthError, ActiveBrowserSession] =
     if (
       row.activeGeneration
         .contains(current.generation) && current.current.contains(row.prepared.hostSessionId) && row.acknowledged
@@ -856,8 +890,11 @@ final class JdbcBrowserSessions private[jdbc] (
       Right(ActiveBrowserSession(row.prepared.hostSessionId, current.generation, row.prepared.sessionExpiresAt))
     else Left(JdbcAuthError.StaleGeneration)
 
-  private def nextGeneration(slot: Slot): Either[JdbcAuthError, Long] =
-    if (slot.generation == Long.MaxValue) Left(JdbcAuthError.GenerationExhausted) else Right(slot.generation + 1L)
+  private def slotError(error: BrowserSlotError): JdbcAuthError = error match {
+    case BrowserSlotError.Denied    => JdbcAuthError.StaleGeneration
+    case BrowserSlotError.Expired   => JdbcAuthError.Expired
+    case BrowserSlotError.Exhausted => JdbcAuthError.GenerationExhausted
+  }
 
   private def receipt(value: PreparedBrowserSession): PreparedReceipt =
     PreparedReceipt(value.completionId, value.hostSessionId, value.expectedSlotGeneration)
@@ -865,7 +902,7 @@ final class JdbcBrowserSessions private[jdbc] (
   private def scope(query: PreparedStatement): Unit = { query.setString(1, realm); query.setString(2, cookieNamespace) }
   private def micros(value: Instant): Instant       = value.truncatedTo(ChronoUnit.MICROS)
 
-  private def slot(connection: Connection, binding: Sha256Digest): Option[Slot] =
+  private def slotPosition(connection: Connection, binding: Sha256Digest): Option[SlotPosition] =
     statement(
       connection,
       """SELECT generation, current_session_id FROM spoonbill_browser_slot
@@ -873,9 +910,23 @@ final class JdbcBrowserSessions private[jdbc] (
     ) { query =>
       scope(query); query.setBytes(3, binding.bytes)
       Using.resource(query.executeQuery()) { result =>
-        if (result.next()) Some(Slot(result.getLong(1), Option(result.getObject(2, classOf[UUID])))) else None
+        if (result.next()) Some(SlotPosition(result.getLong(1), Option(result.getObject(2, classOf[UUID])))) else None
       }
     }
+
+  private[jdbc] def slot(connection: Connection, binding: Sha256Digest): Option[BrowserSlot] =
+    slotPosition(connection, binding).map { current =>
+      // Read linkage after acquiring the slot lock: a reservation may have
+      // committed while this transaction waited on the preceding statement.
+      completeSlot(current, pendingLinkage(connection, binding, current.generation))
+    }
+
+  private def completeSlot(current: SlotPosition, replacement: Option[PendingReplacement]): BrowserSlot = {
+    if (replacement.exists(row => !current.current.contains(row.predecessor)))
+      throw new JdbcAuthException(JdbcAuthError.StorageFailure)
+    BrowserSlot.reconstitute(current.generation, current.current, replacement.map(_.id))
+      .getOrElse(throw new JdbcAuthException(JdbcAuthError.StorageFailure))
+  }
 
   private def rowByCompletion(connection: Connection, id: UUID): Option[Row] =
     row(connection, "c.completion_id = ?")(_.setObject(3, id))
@@ -888,7 +939,9 @@ final class JdbcBrowserSessions private[jdbc] (
       s"""SELECT c.completion_id, c.host_completion_id, s.host_session_id,
       s.binding_hash, s.token_hash, s.origin_generation, s.expires_at AS session_expiry,
       c.expires_at AS completion_expiry, s.active_generation, s.revoked, c.acknowledged_at,
-      r.subject_key AS replacement_subject,r.successor_security_version,r.successor_policy_version,r.successor_expires_at
+      r.subject_key AS replacement_subject,r.successor_security_version,r.successor_policy_version,
+      r.successor_expires_at,
+      r.ceremony_id AS replacement_id,r.predecessor_session_id,r.completion_expires_at AS replacement_expiry
       FROM spoonbill_browser_completion c JOIN spoonbill_browser_session s
       ON s.realm = c.realm AND s.cookie_namespace = c.cookie_namespace AND s.token_hash = c.token_hash
       LEFT JOIN spoonbill_browser_replacement r ON r.realm=s.realm AND r.namespace=s.cookie_namespace
@@ -918,12 +971,17 @@ final class JdbcBrowserSessions private[jdbc] (
               Option(result.getObject("active_generation", classOf[java.lang.Long])).map(_.longValue),
               result.getBoolean("revoked"),
               Option(result.getTimestamp("acknowledged_at")).isDefined,
-              Option(result.getString("replacement_subject")).map(subject =>
-                HostPrincipalStamp(
-                  subject,
-                  result.getLong("successor_security_version"),
-                  result.getLong("successor_policy_version"),
-                  Instant.parse(result.getString("successor_expires_at"))
+              Option(result.getObject("replacement_id", classOf[UUID])).map(id =>
+                ReplacementActivation(
+                  CeremonyId(id),
+                  result.getObject("predecessor_session_id", classOf[UUID]),
+                  HostPrincipalStamp(
+                    result.getString("replacement_subject"),
+                    result.getLong("successor_security_version"),
+                    result.getLong("successor_policy_version"),
+                    Instant.parse(result.getString("successor_expires_at"))
+                  ),
+                  result.getTimestamp("replacement_expiry").toInstant
                 )
               )
             )

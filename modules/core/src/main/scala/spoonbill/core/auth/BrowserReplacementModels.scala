@@ -107,6 +107,9 @@ object BrowserReplacementAttempt {
 
 enum BrowserReplacementAvailability {
   case DeliveryAvailable, ActivationAvailable, Unavailable
+
+  /** The presented successor already owns the slot. Recovery needs no pending handoff. */
+  case AlreadyActive
 }
 
 /**
@@ -131,8 +134,11 @@ final case class BrowserReplacementReservation private[auth] (
 
   /**
    * No ordinary authority is returned. A provider must check these observations
-   * against authoritative storage, including the pending reservation,
-   * atomically. Missing/known predecessor credentials may recover delivery; an
+   * against authoritative storage atomically. Supply the current host stamp
+   * only for the unrevoked successor session whose activation state matches
+   * the slot. A pending handoff is bounded by the delivery deadline. After
+   * activation the held cookie is bounded by session and host expiry.
+   * Missing/known predecessor credentials may recover delivery; an
    * unrelated supplied credential must never fall back to that path. A
    * committed reservation can report availability only; it cannot establish
    * that an attempt did not commit. A missing observation or a missing
@@ -160,14 +166,18 @@ final case class BrowserReplacementReservation private[auth] (
     if (scope != predecessor.scope || bindingKey != captured.bindingKey || !knownCredential || !observed)
       Left(BrowserCeremonyError.Denied)
     else {
-      val pending = generation == captured.generation && currentSessionId == captured.sessionId &&
-        pendingAttempt.contains(attempt.ceremony.id) && currentSuccessor.contains(successor.principal) &&
-        Deadlines.before(now, expiresAt) && Deadlines.before(now, attempt.ceremony.expiresAt) &&
+      val liveSuccessor = currentSuccessor.contains(successor.principal) &&
         Deadlines.before(now, successor.expiresAt) && Deadlines.before(now, successor.principal.expiresAt)
+      val holdsCookie = suppliedCredentialHash.contains(successor.credentialHash)
+      val active = captured.generation < Long.MaxValue && generation == captured.generation + 1 &&
+        currentSessionId.contains(successor.sessionId) && pendingAttempt.isEmpty
+      val pending = generation == captured.generation && currentSessionId == captured.sessionId &&
+        pendingAttempt.contains(attempt.ceremony.id) && Deadlines.before(now, expiresAt)
       val availability =
-        if (!pending) BrowserReplacementAvailability.Unavailable
-        else if (suppliedCredentialHash.contains(successor.credentialHash))
-          BrowserReplacementAvailability.ActivationAvailable
+        if (!liveSuccessor) BrowserReplacementAvailability.Unavailable
+        else if (active && holdsCookie) BrowserReplacementAvailability.AlreadyActive
+        else if (!pending) BrowserReplacementAvailability.Unavailable
+        else if (holdsCookie) BrowserReplacementAvailability.ActivationAvailable
         else if (materialAvailable && deliveriesRemaining > 0)
           BrowserReplacementAvailability.DeliveryAvailable
         else BrowserReplacementAvailability.Unavailable

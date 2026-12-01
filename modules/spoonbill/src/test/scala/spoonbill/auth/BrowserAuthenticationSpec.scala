@@ -23,10 +23,11 @@ import spoonbill.core.auth.{
 import spoonbill.Qsid
 import spoonbill.action.*
 import spoonbill.data.Bytes
-import spoonbill.effect.{Effect, Stream}
+import spoonbill.effect.{Effect, Reporter, Stream}
 import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.internal.TimerTestSupport.Reports
 import spoonbill.server.*
-import spoonbill.state.{BoundedPresentationStore, StateStorage}
+import spoonbill.state.BoundedPresentationStore
 import spoonbill.state.javaSerialization.*
 import spoonbill.testExecution.defaultExecutor
 import spoonbill.web.{PathAndQuery, Request}
@@ -66,7 +67,8 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
     providerLimits: BrowserPersistenceLimits = BrowserPersistenceLimits(),
     presentationLimits: BoundedPresentationStore.Limits = BoundedPresentationStore.Limits(),
     warningPercent: Int = 80,
-    warning: BrowserCapacityWarning => Unit = _ => ()
+    warning: BrowserCapacityWarning => Unit = _ => (),
+    reporter: Reporter = Reporter.PrintReporter
   ) {
     private val ids                = new AtomicLong()
     def id(): UUID                 = new UUID(0L, ids.incrementAndGet())
@@ -101,14 +103,16 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       configuration,
       storageLimits = presentationLimits.copy(reconnectSeconds = reconnectSeconds),
       clock = () => time.get(),
-      onCapacityWarning = warning
+      onCapacityWarning = warning,
+      reporter = reporter
     )
     val base = SpoonbillServiceConfig[Future, Page, Any](
       stateLoader = StateLoader.default(Page()),
       document = page => Html(body(div(page.label)))
     )
-    val configured = browser.configure(base)
-    val access     = configured.sessionAccessControl.get
+    lazy val bundle     = browser.bundle()
+    lazy val configured = base.copy(sessionMode = SessionMode.BrowserAuth(bundle))
+    lazy val access     = bundle.access
 
     def request(
       token: Option[String] = None,
@@ -118,7 +122,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
     ): HttpRequest[Future] = {
       val cookies = binding.toSeq.map(configuration.bindingCookieName + "=" + _) ++
         token.toSeq.map(configuration.sessionCookieName + "=" + _)
-      Request(method, PathAndQuery.Root, headers, None, Stream.empty[Future, Bytes], cookies.mkString("; "))
+      Request(method, PathAndQuery.Root, headers, None, Stream.empty[Future, Bytes], Some(cookies.mkString("; ")))
     }
     def open(owner: ConnectionId, token: Option[String] = None): SessionGuard[Future, Page] = {
       val guard = await(access.open(qsid, request(token), owner))
@@ -127,7 +131,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       acknowledge(guard)
       guard
     }
-    def manager = await(configured.stateStorage.get(qsid.deviceId, qsid.sessionId))
+    def manager = await(bundle.presentationStore.get(qsid.deviceId, qsid.sessionId))
     def binding(owner: ConnectionId, expected: AnyRef = browser.authority): InvocationBinding =
       new InvocationBinding(InvocationId.fromUuid(id()), owner, expectedAuthority = Some(expected))
     def context(owner: ConnectionId): PublicActionContext = {
@@ -164,27 +168,25 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
     finally fixture.close()
   }
 
-  "Browser authentication installation" should "reject partial overrides before creating a service" in withFixture {
-    f =>
-      val other = new Fixture
-      try {
-        val invalid = Seq(
-          f.configured.copy(sessionAccessControl = None),
-          f.configured.copy(sessionAccessControl = other.configured.sessionAccessControl),
-          f.configured.copy(authenticationCompletion = None),
-          f.configured.copy(authenticationCompletion = other.configured.authenticationCompletion),
-          f.configured.copy(stateStorage = other.configured.stateStorage),
-          f.configured.copy(browserSecurityInstallation = None),
-          f.configured.copy(webSocketEnabled = false),
-          f.configured.copy(webSocketCompressionEnabled = true)
-        )
-        invalid.foreach(config => intercept[IllegalArgumentException](spoonbillService(config)))
-        intercept[IllegalArgumentException](f.browser.configure(f.configured))
-        intercept[IllegalArgumentException](
-          f.browser.configure(f.base.copy(stateStorage = StateStorage.ephemeral[Future, Page]()))
-        )
-        await(f.provider.resources).ownedViews shouldBe 0
-      } finally other.close()
+  "Browser authentication" should "reject disabled WebSockets at service startup" in withFixture { f =>
+    intercept[IllegalArgumentException] {
+      spoonbillService(f.configured.copy(webSocketEnabled = false))
+    }.getMessage should include("uncompressed WebSocket")
+  }
+
+  it should "reject compressed WebSockets at service startup" in withFixture { f =>
+    intercept[IllegalArgumentException] {
+      spoonbillService(f.configured.copy(webSocketCompressionEnabled = true))
+    }.getMessage should include("uncompressed WebSocket")
+  }
+
+  it should "reject the coordinator's guard in the JVM constructor for a custom guard" in withFixture { f =>
+    val constructor = classOf[SessionMode.CustomGuard[Future, Page]].getConstructors.head
+    val failure = intercept[java.lang.reflect.InvocationTargetException] {
+      constructor.newInstance(f.bundle.access, None, None)
+    }.getCause
+    failure shouldBe a[IllegalArgumentException]
+    failure.getMessage should include("browser security bundle")
   }
 
   it should "supply the newly issued binding to the initial HTTP loader and mandatory guard" in withFixture { f =>
@@ -273,7 +275,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
 
   it should "keep the old socket anonymous through delivery and replace all nodes on the authenticated handshake" in withFixture {
     f =>
-      await(f.configured.stateStorage.create(qsid.deviceId, qsid.sessionId, Page()))
+      await(f.bundle.presentationStore.create(qsid.deviceId, qsid.sessionId, Page()))
       val oldOwner     = f.connection()
       val oldGuard     = f.open(oldOwner)
       val staleManager = f.manager
@@ -283,7 +285,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       await(staleManager.write(child, "anonymous component must not survive login"))
       val receipt = f.prepare(oldOwner)
       f.browser.complete(receipt) shouldBe UiOutcome.CommitAuthentication(receipt.completionId)
-      val delivered = await(f.configured.authenticationCompletion.get.deliver(receipt.completionId, bindingSecret)).get
+      val delivered = await(f.bundle.completion.deliver(receipt.completionId, bindingSecret)).get
       delivered.reveal should fullyMatch regex "[A-Za-z0-9_-]{43}"
       delivered.reveal should not be ("t" * 43)
       await(f.browser.authority.resolve(f.binding(oldOwner))) shouldBe Left(AccessDenied.Unauthenticated)
@@ -320,7 +322,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
 
   it should "retain component nodes for an ordinary same-identity reconnect and fence old ownership" in withFixture {
     f =>
-      await(f.configured.stateStorage.create(qsid.deviceId, qsid.sessionId, Page()))
+      await(f.bundle.presentationStore.create(qsid.deviceId, qsid.sessionId, Page()))
       val firstOwner = f.connection()
       val first      = f.open(firstOwner)
       val old        = f.manager
@@ -359,7 +361,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       val first = await(f.access.open(qsid, f.request(), f.connection()))
       first.applicationStateInitialization shouldBe a[ApplicationStateInitialization.Reconstructed[Future]]
       await(first.close())
-      await(f.configured.stateStorage.exists(qsid.deviceId, qsid.sessionId)) shouldBe false
+      await(f.bundle.presentationStore.exists(qsid.deviceId, qsid.sessionId)) shouldBe false
       await(f.provider.resources).ownedViews shouldBe 0
 
       val retry = await(f.access.resume(qsid, f.request(), f.connection()).get)
@@ -377,7 +379,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "require a new baseline after same-authority disconnected presentation expires" in withFixture { f =>
-    await(f.configured.stateStorage.create(qsid.deviceId, qsid.sessionId, Page()))
+    await(f.bundle.presentationStore.create(qsid.deviceId, qsid.sessionId, Page()))
     val first = f.open(f.connection())
     first.ownershipEpoch shouldBe None
     await(f.manager.write(Id.TopLevel, Page(label = "anonymous setup with an extra error banner")))
@@ -425,7 +427,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
     val initialOwner = f.connection()
     val initial      = f.open(initialOwner)
     val receipt      = f.prepare(initialOwner)
-    val token        = await(f.configured.authenticationCompletion.get.deliver(receipt.completionId, bindingSecret)).get.reveal
+    val token        = await(f.bundle.completion.deliver(receipt.completionId, bindingSecret)).get.reveal
     await(initial.close())
     val owner   = f.connection()
     val guard   = f.open(owner, Some(token))
@@ -442,7 +444,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
     }
     val result = ActionDispatcher.authenticated(action, Vector.empty, f.binding(owner), f.browser.authority)
     await(started.future)
-    await(f.configured.authenticationCompletion.get.logout(bindingSecret, sessionToken(token)))
+    await(f.bundle.completion.logout(bindingSecret, sessionToken(token)))
     finish.success(UiOutcome.modify[Page](_.copy(label = "must not publish")))
     await(result) shouldBe InvocationResult.OutputSuppressed(AccessDenied.StaleAuthority)
     await(guard.close())
@@ -469,13 +471,13 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       val anonymous      = f.open(anonymousOwner)
       val receipt        = f.prepare(anonymousOwner)
       val token =
-        await(f.configured.authenticationCompletion.get.deliver(receipt.completionId, bindingSecret)).get.reveal
+        await(f.bundle.completion.deliver(receipt.completionId, bindingSecret)).get.reveal
       await(anonymous.close())
       val authenticatedOwner = f.connection()
       val authenticated      = f.open(authenticatedOwner, Some(token))
       val old                = f.manager
       await(old.write(child, "authenticated-only component"))
-      await(f.configured.authenticationCompletion.get.logout(bindingSecret, sessionToken(token)))
+      await(f.bundle.completion.logout(bindingSecret, sessionToken(token)))
       await(f.provider.resources).ownedViews shouldBe 0
       intercept[SessionAccessDenied](await(authenticated.authorize(Page())))
       intercept[BoundedPresentationStore.Rejected](await(old.read[String](child)))
@@ -534,7 +536,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       await(f.browser.currentPrincipal(f.request(Some(staleToken)))).isLeft shouldBe true
       await(f.provider.resources).bindings shouldBe 0
       val endpoint = new spoonbill.server.internal.services.AuthenticationCompletionService[Future](
-        f.configured.authenticationCompletion.get
+        f.bundle.completion
       )
       val response = await(endpoint.logout(f.request(Some(staleToken), method = Request.Method.Post)))
       response.status.code shouldBe 303
@@ -567,7 +569,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
         val request = f.request(binding = Some(f"$index%043d"))
         val first = await(f.access.open(temporary, request, f.connection()))
         acknowledge(first)
-        val old = await(f.configured.stateStorage.get(temporary.deviceId, temporary.sessionId))
+        val old = await(f.bundle.presentationStore.get(temporary.deviceId, temporary.sessionId))
         await(first.close())
         val resumed = await(f.access.resume(temporary, request, f.connection()).get)
         acknowledge(resumed)
@@ -607,6 +609,32 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       await(f.provider.resources).ownedViews shouldBe 1
       await(f.browser.localHistoryUsage) shouldBe ((1, 1))
       await(fresh.close())
+    } finally f.close()
+  }
+
+  it should "send capacity warnings to the browser reporter before and after service configuration" in {
+    val browserReports = new Reports
+    val serviceReports = new Reports
+    val f = new Fixture(
+      providerLimits = BrowserPersistenceLimits(retainedBindings = 2),
+      warningPercent = 50,
+      reporter = browserReports
+    )
+    try {
+      right(await(f.provider.capture(bindingSecret, None, activate = false)))
+      await(f.browser.maintenance())
+      browserReports.warnings should have size 1
+      browserReports.warnings.head should include("retainedBindings")
+
+      val configured = f.base.copy(reporter = serviceReports, sessionMode = SessionMode.BrowserAuth(f.bundle))
+      spoonbillService(configured)
+      (configured.reporter eq serviceReports) shouldBe true
+      val second = right(BrowserBindingSecret.fromString("c" * 43))
+      right(await(f.provider.capture(second, None, activate = false)))
+      await(f.browser.maintenance())
+      browserReports.warnings should have size 2
+      browserReports.warnings.last should include("retainedBindings")
+      serviceReports.warnings shouldBe empty
     } finally f.close()
   }
 

@@ -24,8 +24,8 @@ class StateStorageBuilderSpec extends AnyFlatSpec with Matchers {
     val nodeId = Id("1_2")
     val stateManager = StateManager.cached[Future](
       initial = Map(Id.TopLevel -> "initial"),
-      onWrite = (id, value) => Future.successful(writes.put(id, value)).map(_ => ()),
-      onDelete = id => Future.successful(deletes.put(id, true)).map(_ => ())
+      onWrite = Some((id, value) => Future.successful(writes.put(id, value)).map(_ => ())),
+      onDelete = Some(id => Future.successful(deletes.put(id, true)).map(_ => ()))
     )
 
     await(stateManager.read[String](Id.TopLevel)) shouldBe Some("initial")
@@ -44,7 +44,7 @@ class StateStorageBuilderSpec extends AnyFlatSpec with Matchers {
     val writes = TrieMap.empty[Id, Array[Byte]]
     val nodeId = Id("1_3")
     val stateManager = StateManager.serialized[Future](
-      onWrite = (id, bytes) => Future.successful(writes.put(id, bytes)).map(_ => ())
+      onWrite = Some((id, bytes) => Future.successful(writes.put(id, bytes)).map(_ => ()))
     )
 
     await(stateManager.write(nodeId, "stored"))

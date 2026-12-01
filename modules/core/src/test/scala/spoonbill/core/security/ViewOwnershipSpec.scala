@@ -18,9 +18,8 @@ class ViewOwnershipSpec extends AnyFlatSpec with Matchers {
   private val last    = epoch(Long.MaxValue)
 
   private def accepted[E, A](result: Either[E, A]): A = result.fold(error => fail(s"Unexpected refusal: $error"), identity)
-  // A record that `holder` acquired from the floor below `at`.
   private def held(at: Long, holder: Long = 1L): ViewOwnership =
-    accepted(ViewOwnership.create(view, binding, epoch(at - 1)).acquire(binding, epoch(at - 1), owner(holder)))
+    accepted(ViewOwnership.firstClaim(view, binding, epoch(at), owner(holder)))
 
   "ViewKey.parse" should "read back every key that the factory builds" in {
     Seq(key("device", "view"), key("a", "..."), key("x" * 128, "y" * 60), key("._~-", "-~_."), key("1", "2"))
@@ -67,7 +66,23 @@ class ViewOwnershipSpec extends AnyFlatSpec with Matchers {
     intercept[IllegalArgumentException](mirror.fromProduct(("6,deviceview", uuid(1), 0L)))
   }
 
-  "View ownership" should "start unowned at the floor and give its first owner the next epoch" in {
+  "ViewOwnership.firstClaim" should "give a fresh view a fence at the persisted floor, including the last epoch" in {
+    Seq(1L, 7L, Long.MaxValue).foreach { floor =>
+      held(floor).fence shouldBe Right(ViewFence(view, owner(1), epoch(floor)))
+    }
+  }
+
+  it should "refuse an invalid key, binding, owner or nonpositive floor" in {
+    val missingView = null.asInstanceOf[ViewKey]
+    val negative    = (-1L).asInstanceOf[ViewOwnershipEpoch]
+    ViewOwnership.firstClaim(missingView, binding, last, owner(1)) shouldBe Left(OwnershipError.WrongView)
+    ViewOwnership.firstClaim(view, null, last, owner(1)) shouldBe Left(OwnershipError.WrongBinding)
+    ViewOwnership.firstClaim(view, binding, last, ViewOwnerId.fromUuid(null)) shouldBe Left(OwnershipError.MissingOwner)
+    ViewOwnership.firstClaim(view, binding, epoch(0), owner(1)) shouldBe Left(OwnershipError.StaleEpoch)
+    ViewOwnership.firstClaim(view, binding, negative, owner(1)) shouldBe Left(OwnershipError.StaleEpoch)
+  }
+
+  "View ownership" should "advance the epoch when acquiring an existing unowned record" in {
     val created = ViewOwnership.create(view, binding, ViewOwnershipEpoch.initial)
     created.epoch shouldBe ViewOwnershipEpoch.initial
     created.owner shouldBe None

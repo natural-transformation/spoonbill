@@ -17,7 +17,15 @@ import spoonbill.effect.{Effect, Queue, Stream}
 import spoonbill.internal.DevMode
 import spoonbill.internal.TimerTestSupport.Reports
 import spoonbill.core.security.Identifiers.ConnectionId
-import spoonbill.server.{ApplicationStateInitialization, SessionAccessControl, SessionGuard, SpoonbillServiceConfig, StateLoader, WebSocketResponse}
+import spoonbill.server.{
+  ApplicationStateInitialization,
+  SessionAccessControl,
+  SessionGuard,
+  SessionMode,
+  SpoonbillServiceConfig,
+  StateLoader,
+  WebSocketResponse
+}
 import spoonbill.state.{StateManager, StateStorage}
 import spoonbill.state.javaSerialization.*
 import spoonbill.testExecution.defaultExecutor
@@ -54,10 +62,12 @@ final class InvalidDevRenderContextSpec extends AnyFlatSpec with Matchers {
   ) =
     SpoonbillServiceConfig[Future, String, Any](
       stateLoader = StateLoader.default[Future, String]("initial"),
-      stateStorage = storage,
       document = state => Html(body(div(state))),
       reporter = new Reports,
-      sessionAccessControl = control
+      sessionMode = control match {
+        case Some(access) => SessionMode.CustomGuard(access, bootstrapStorage = Some(storage))
+        case None         => SessionMode.Legacy(Some(storage))
+      }
     )
 
   private final class PendingInput extends Stream[Future, Bytes] {

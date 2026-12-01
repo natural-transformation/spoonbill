@@ -32,13 +32,12 @@ enum OwnershipError {
  * The record of one view: its key, the digest of the browser binding that the
  * view belongs to, its epoch and its owner, if one holds it.
  *
- *  - A record starts unowned at the provider's epoch floor, which is above
- *    every epoch of a record that the provider removed. A view that is created
- *    again so never repeats a fence of its earlier record.
+ *  - A new view takes its first owner at the provider's persisted epoch floor.
+ *    That floor is above every epoch the provider has reaped. Even the last
+ *    epoch can be issued once for a new view.
  *  - Only the view's binding acquires it, and only at the epoch that it read.
- *    Each acquisition raises the epoch, so the fence of an earlier owner no
- *    longer validates, and an owned record has an epoch of at least 1. At the
- *    last epoch the view cannot be acquired.
+ *    Acquiring an existing record raises its epoch and fences its previous
+ *    owner. An existing record at the last epoch cannot be acquired again.
  *  - The current owner's release clears the owner and raises the epoch, so the
  *    released fence never validates again. At the last epoch a release only
  *    clears the owner: it never fails for an exhausted counter.
@@ -85,12 +84,22 @@ final case class ViewOwnership private (
 
 object ViewOwnership {
 
-  /**
-   * A new, unowned record at the provider's epoch floor. Its first owner
-   * acquires it, which raises the epoch.
-   */
+  /** An unowned record at the supplied epoch. Acquiring it advances the epoch. */
   def create(view: ViewKey, binding: Sha256Digest, floor: ViewOwnershipEpoch): ViewOwnership =
     new ViewOwnership(view, binding, floor, None)
+
+  /** Claim an absent view at the first epoch the provider may still issue. */
+  def firstClaim(
+    view: ViewKey,
+    binding: Sha256Digest,
+    floor: ViewOwnershipEpoch,
+    owner: ViewOwnerId
+  ): Either[OwnershipError, ViewOwnership] =
+    if (ViewKey.parse(view.value).isEmpty) Left(OwnershipError.WrongView)
+    else if (binding == null) Left(OwnershipError.WrongBinding)
+    else if (owner.toUuid == null) Left(OwnershipError.MissingOwner)
+    else if (floor.toLong < 1L) Left(OwnershipError.StaleEpoch)
+    else Right(new ViewOwnership(view, binding, floor, Some(owner)))
 
   /**
    * A record read back from storage; `None` for a missing value or an owner at

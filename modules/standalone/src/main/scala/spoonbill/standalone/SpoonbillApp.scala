@@ -54,7 +54,7 @@ abstract class SpoonbillApp[F[_]: Effect, B: BytesLike, S: StateSerializer: Stat
     val job =
       for {
         cfg     <- config
-        handler <- buildServer[F, B](spoonbillService(cfg), address, channelGroup, gracefulShutdown)
+        handler <- buildServer[F, B](spoonbillService(cfg), address, Some(channelGroup), gracefulShutdown)
         _       <- logServerStarted(cfg)
         _       <- addShutdownHook(cfg, handler)
         _       <- handler.awaitShutdown()

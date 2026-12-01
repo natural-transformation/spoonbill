@@ -169,7 +169,7 @@ final class StandaloneSetupDeadlineSpec extends AnyFlatSpec with Matchers {
     val group = AsynchronousChannelGroup.withFixedThreadPool(2, Executors.defaultThreadFactory())
     val server = Await.result(
       buildServer[Future, Array[Byte]](
-        service, new InetSocketAddress("127.0.0.1", 0), group, false, wsSetupTimeout = 100.millis
+        service, new InetSocketAddress("127.0.0.1", 0), Some(group), false, wsSetupTimeout = 100.millis
       ), timeout
     )
     val socket = new Socket()
@@ -216,7 +216,7 @@ final class StandaloneSetupDeadlineSpec extends AnyFlatSpec with Matchers {
 
   "Standalone setup configuration" should "reject a non-positive deadline before binding" in {
     intercept[IllegalArgumentException] {
-      buildServer[Future, Array[Byte]](null, new InetSocketAddress("127.0.0.1", 0), null, false, Duration.Zero)
+      buildServer[Future, Array[Byte]](null, new InetSocketAddress("127.0.0.1", 0), None, false, Duration.Zero)
     }
   }
 }
