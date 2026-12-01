@@ -118,11 +118,28 @@ final case class BrowserSlot private (
     if (value == null) Left(BrowserSlotError.Denied)
     else {
       val original = value.attempt.predecessor.authority
-      if (!Deadlines.before(now, value.expiresAt)) Left(BrowserSlotError.Expired)
-      else if (!holds(original.generation, original.sessionId) || !replacement.contains(value.attempt.ceremony.id))
-        Left(BrowserSlotError.Denied)
-      else advance(Some(value.successor.sessionId))
+      activateReplacement(value.attempt.ceremony.id, original.generation, original.sessionId.get,
+        value.successor.sessionId, value.expiresAt, now)
     }
+
+  /**
+   * Apply the slot decision to the fields read from a committed replacement
+   * row. The provider verifies the successor's credential, session and host
+   * in the same transaction. The slot independently fences the ceremony,
+   * captured generation and predecessor.
+   */
+  private[spoonbill] def activateReplacement(
+    ceremony: CeremonyId,
+    expected: Long,
+    predecessor: UUID,
+    successor: UUID,
+    expiresAt: Instant,
+    now: Instant
+  ): Either[BrowserSlotError, BrowserSlot] =
+    if (!Deadlines.before(now, expiresAt)) Left(BrowserSlotError.Expired)
+    else if (successor == null || successor == predecessor || !replacement.contains(ceremony) ||
+      !holds(expected, Some(predecessor))) Left(BrowserSlotError.Denied)
+    else advance(Some(successor))
 
   /**
    * Logout, an expired current session, and an expired pending replacement:

@@ -1,5 +1,6 @@
 package spoonbill.core.auth
 
+import java.time.Instant
 import java.util.UUID
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -61,6 +62,21 @@ class BrowserSlotSpec extends AnyFlatSpec with Matchers {
     // committed; the slot keeps its id and generation only for the handoff.
     pending.holds(3L, Some(sessionA)) shouldBe true
     accepted(pending.retire) shouldBe slot(4L, None)
+  }
+
+  it should "activate only the committed handoff for the locked slot and its predecessor" in {
+    val now     = Instant.EPOCH
+    val expires = now.plusSeconds(1)
+    val pending = slot(3L, Some(sessionA), Some(ceremony))
+    pending.activateReplacement(ceremony, 3L, sessionA, sessionB, expires, now) shouldBe Right(slot(4L, Some(sessionB)))
+    pending.activateReplacement(CeremonyId(uuid(8)), 3L, sessionA, sessionB, expires, now) shouldBe
+      Left(BrowserSlotError.Denied)
+    pending.activateReplacement(ceremony, 2L, sessionA, sessionB, expires, now) shouldBe Left(BrowserSlotError.Denied)
+    pending.activateReplacement(ceremony, 3L, uuid(9), sessionB, expires, now) shouldBe Left(BrowserSlotError.Denied)
+    pending.activateReplacement(ceremony, 3L, sessionA, sessionA, expires, now) shouldBe Left(BrowserSlotError.Denied)
+    pending.activateReplacement(ceremony, 3L, sessionA, null, expires, now) shouldBe Left(BrowserSlotError.Denied)
+    pending.activateReplacement(ceremony, 3L, sessionA, sessionB, expires, expires) shouldBe
+      Left(BrowserSlotError.Expired)
   }
 
   it should "start a new binding at the provider's floor" in {

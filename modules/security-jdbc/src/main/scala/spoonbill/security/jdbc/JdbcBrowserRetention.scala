@@ -124,8 +124,10 @@ private[jdbc] final class JdbcBrowserRetention(realm: String, namespace: String,
     val viewCut = time.minusSeconds(policy.idleViewSeconds)
     val bindingCut = time.minusSeconds(policy.idleBindingSeconds)
 
-    // An expired prepared replacement must never revive its still-live
-    // predecessor. Expired active sessions also advance their slot fence.
+    // Apply BrowserSlot.retire to eligible rows under the realm lock. At the
+    // last generation retirement is exhausted. For a committed replacement,
+    // the successor's session expiry retires the slot; the shorter delivery
+    // deadline alone leaves its predecessor fenced.
     execute(connection, """UPDATE spoonbill_browser_slot b SET generation=b.generation+1,current_session_id=NULL
       WHERE b.realm=? AND b.cookie_namespace=? AND b.generation<9223372036854775807 AND (
       EXISTS (SELECT 1 FROM spoonbill_browser_session s WHERE s.realm=b.realm AND s.cookie_namespace=b.cookie_namespace
