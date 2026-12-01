@@ -30,6 +30,8 @@ A binding starts anonymous at its nonnegative generation floor. A stored slot ha
 | `activateReplacement` | A missing reservation argument gives `Denied`. A missing time or deadline, or a time at or after the deadline, gives `Expired`. A missing successor, a successor identical to the predecessor, or a mismatch on ceremony, predecessor or generation gives `Denied`. Success advances once, installs the successor and clears the reservation. |
 | `retire` | Advance once and clear the session and reservation, including for an anonymous slot. At the maximum return `Exhausted`. |
 
+When the current session expires at the last slot generation, the provider keeps the slot as a fence, releases its view owners and continues sweeping other bindings. An older session expiring on the same binding cannot release views owned by a still-current session.
+
 The provider checks the credential and host and answers replays from the active session record. An expired handoff can no longer activate a pending successor. A verified, already-active successor can recover with its cookie after the delivery deadline while its replacement linkage survives. Recovery returns `ActivateExistingCookie` and the pending probe returns false. [Replacement outcomes](../../modules/spoonbill/src/main/scala/spoonbill/auth/BrowserReplacement.scala) · [Replacement laws](../../modules/auth-testkit/src/main/scala/spoonbill/auth/testkit/BrowserReplacementConformance.scala)
 
 ### ViewOwnership laws
@@ -76,4 +78,4 @@ Test a populated 11.x scope with a valid live view and a second view whose one-c
 
 ## Consequences
 
-A change to browser-visible authority or recovery behavior belongs in the shared conformance laws and both provider suites. JDBC-specific guarantees also need a database test at the relevant transaction boundary. The planned session-mode and JDBC ownership-mode APIs, shared credential vault and external testkit consumer can evolve within these boundaries.
+A change to browser-visible authority or recovery behavior belongs in the shared conformance laws and both provider suites. JDBC-specific guarantees also need a database test at the relevant transaction boundary. `SessionMode.BrowserAuth` installs the coordinator's session access control, authentication completion and presentation store together. The JDBC ownership-mode API, shared credential vault and external testkit consumer remain planned. [Session modes](../../modules/spoonbill/src/main/scala/spoonbill/server/SessionMode.scala)

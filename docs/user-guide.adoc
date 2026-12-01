@@ -422,12 +422,15 @@ and link:migration-v7.md[the migration details].
 
 === Install the guarded coordinator
 
-Use `BrowserAuthentication[F, S, P]` with a `BrowserPersistence[F, P]`,
-`BrowserPresentation[S, P]` and `BrowserConfiguration`.
-`browser.configure(baseConfig)` installs state storage, session access control,
-authentication completion and the security installation together. Do not replace
-one of those fields afterward. Guarded applications require WebSockets and
-uncompressed WebSocket transport.
+For Spoonbill {version}, see the {code}examples/browser-auth/src/main/scala/example/browserauth/Application.scala[release's coordinator setup].
+On the 12.0 development branch, validate the provider scope and allowed origins
+with `BrowserConfiguration.create`. If validation succeeds, pass the configuration,
+provider and presentation policy to `BrowserAuthentication[F, S, P]`.
+Set `sessionMode = SessionMode.BrowserAuth(browser.bundle())` on
+`SpoonbillServiceConfig`. The bundle supplies session access control,
+authentication completion and the presentation store together. The application
+closes the coordinator on shutdown or failed startup. Guarded applications
+require enabled, uncompressed WebSockets.
 
 `BrowserPresentation` defines a fresh presentation, which states are allowed for
 the current optional principal, and how a connected presentation is derived.
@@ -441,8 +444,7 @@ cookie namespace and provider scope. In-memory fixtures are useful for examples;
 production persistence, account policy, password verification and key ownership
 remain host responsibilities.
 
-The complete {code}examples/browser-auth/src/main/scala/example/browserauth/Application.scala[browser authentication application]
-shares its UI between Future memory, native Cats Effect IO memory and JDBC
+The example shares its UI between Future memory, native Cats Effect IO memory and JDBC
 implementations. Its synthetic accounts, passwords and encryption material are
 test data, not deployment defaults. Follow link:browser-authentication.md[the
 integration guide] for provider-specific setup and host transaction contracts.

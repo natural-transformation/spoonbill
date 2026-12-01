@@ -58,9 +58,9 @@
   `Denied`, `Expired`, or `Exhausted` at the last generation, which used to be
   `Denied` for a replacement. Build a slot with `BrowserSlot.initial` or read
   one back with `BrowserSlot.reconstitute`, which refuses values that no slot
-  can reach; the constructor is private. The in-memory provider makes every
-  slot change through it. `BrowserSessionSlot` had no caller, and its types
-  `SlotBinding`, `PendingActivation`, `ActiveSlotSession` and `SlotError` and
+  can reach; the constructor is private. Both providers use the slot model
+  for browser session transitions. `BrowserSessionSlot` had no caller, and its
+  types `SlotBinding`, `PendingActivation`, `ActiveSlotSession` and `SlotError` and
   the identifiers `BrowserSessionSlotId`, `BrowserBindingId`, `CompletionId`
   and `CookieNamespace` are removed with it.
 - Breaking: the ceremony record, the replacement reservation and the
@@ -100,14 +100,18 @@
   another view (`WrongView`), also the first claim of a view.
 - Breaking: `ViewOwnership` holds the view key and the digest of the binding
   that the view belongs to, and is valid by construction: build an unowned one
-  with `ViewOwnership.create(view, binding, floor)`, at the provider's epoch
-  floor, or read one back with `reconstitute`. Only the view's binding
-  acquires it (`OwnershipError.WrongBinding`), with an owner
-  (`OwnershipError.MissingOwner`), which raises the epoch, so an owned record
-  has an epoch of at least 1. A release raises the epoch below the last
-  one and only clears the owner at the last one, where it used to fail with
-  `EpochExhausted`. `ViewOwnership.unowned` is removed. The providers keep
-  their own records for now.
+  with `ViewOwnership.create(view, binding, floor)` or read one back with
+  `reconstitute`. Both providers use `ViewOwnership.firstClaim` to give an
+  absent view its first owner at the provider's epoch floor. Claiming an
+  existing view requires its binding (`OwnershipError.WrongBinding`) and an
+  owner (`OwnershipError.MissingOwner`), and advances the epoch. A release
+  raises the epoch below `Long.MaxValue` and clears the owner at the last
+  epoch, where it used to fail with `EpochExhausted`. The released fence can
+  no longer be used. `ViewOwnership.unowned` is removed.
+- When a binding's current session expires at the last slot generation,
+  maintenance keeps its fence, releases its view owners and continues
+  reclaiming other bindings. Direct JDBC callers can also release a view at
+  its final epoch with the matching owner and fence.
 - Breaking: the device id and the session id are types of their own,
   `spoonbill.core.security.DeviceId` and `SessionId`, instead of the `String`
   aliases in `spoonbill.state`. `DeviceId.fromString` accepts 1 to 128 ASCII
@@ -160,6 +164,52 @@
   - Logout receives the session token when the session cookie holds one. A
     session cookie that is no token arrives as `None`, so logout stays
     binding-wide; the callback used to receive the cookie's text.
+- `SpoonbillServiceConfig.sessionMode` replaces `stateStorage`,
+  `sessionAccessControl`, `authenticationCompletion` and
+  `browserSecurityInstallation`. Choose the mode when building the service.
+  - `SessionMode.Legacy()` is the default and allocates storage per service.
+    Pass `SessionMode.Legacy(Some(store))` to supply storage.
+  - `SessionMode.CustomGuard(access, completion, bootstrapStorage)` accepts
+    optional completion settings and bootstrap storage. The service removes
+    a view's bootstrap state on teardown and retries failed removal before
+    restoring the view.
+  - Replace `browser.configure(config)` with
+    `sessionMode = SessionMode.BrowserAuth(browser.bundle())`. The coordinator
+    issues a `BrowserSecurityBundle` containing its access control, completion
+    settings and presentation store. `BoundedPresentationStore` implements
+    `PresentationStore` directly. Call `exists`, `create` and `get` on the
+    store in place of its removed `storage` adapter. The coordinator retires
+    state through fenced leases, and the host closes the coordinator,
+    including on startup failure.
+    Both guarded modes require enabled, uncompressed WebSockets.
+- Pass the coordinator's `reporter` to the `BrowserAuthentication` constructor.
+  Its default is `Reporter.PrintReporter`. To direct coordinator and service
+  diagnostics to the same destination, supply the same reporter to both.
+  Repeated provider refusals are reported at counts 1, 2, 4 and subsequent
+  powers of two for each operation and reason. Browser-facing denials still
+  omit provider details.
+- The deprecated authenticated overloads of `BrowserAuthentication.begin`,
+  `resume` and `recover` are removed. Ordinary sign-in uses the
+  `PublicActionContext` methods. For an authenticated replacement use
+  `beginReplacement`, `resumeReplacement` and `recoverReplacementOutcome`.
+  Exhaustive matches on `BrowserReplacementAvailability` must now handle
+  `AlreadyActive`. A valid successor cookie can recover with or without the
+  ceremony ID after activation while the linkage and authority remain valid.
+  The pending-handoff probe returns false in that case.
+- The following optional arguments now use `Option`. Wrap supplied values in
+  `Some`, and omit optional arguments or pass `None` to use their defaults.
+  - `Request.renderedCookie` is an `Option[String]`. An absent Cookie header
+    reads as `None` and a present empty one as `Some("")`. The HTTP/1.1 writer
+    omits both.
+  - `StateManager.cached` and `serialized` take optional `onWrite` and
+    `onDelete` callbacks. `Stream.unfold` takes an optional `doCancel`.
+  - `HttpClient` takes an optional name, blocking executor and channel group.
+    The channel group is also optional on `HttpServer`, `RawDataSocket`,
+    `ServerSocket` and `standalone.buildServer`. The server configurations on
+    `SimpleAkkaHttpSpoonbillApp` and `SimplePekkoHttpSpoonbillApp` are optional.
+- Trusted callers of the memory and JDBC browser transactions receive
+  specific refusals. A missing preparation returns `NotPrepared`, a conflict
+  returns `CapacityOrConflict`, and a denied host check returns `HostDenied`.
 - New module `spoonbill-auth-testkit` (package `spoonbill.auth.testkit`): the
   provider-independent laws of browser persistence
   (`BrowserPersistenceConformance`, `BrowserReplacementConformance`) and their
