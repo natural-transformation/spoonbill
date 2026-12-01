@@ -1,0 +1,324 @@
+{
+  "date": "2026-12-01",
+  "candidate": "0ce7aacfcff3e3b4c949ca38b5907f71cd477e88",
+  "clicks": {
+    "run": "https://github.com/natural-transformation/spoonbill/actions/runs/46739113680/job/142971037197",
+    "reference": "2026-12-01-jdbc-counts-before-unified-provider-models.json",
+    "referenceRevision": "ce01f209",
+    "candidateEnvironment": "GitHub Actions ubuntu-latest",
+    "referenceEnvironment": "Apple M4 Max, macOS",
+    "pgDelayMs": 0.25,
+    "measurement": "The exclusive modes count wire round trips including setup and warmup. The shared modes count wire round trips between the warmup barrier and drain. Every run completed all samples with zero reconnects.",
+    "interpretation": "The shared probes matched the reference statement counts in all 20 observations per mode. The shared click windows include timed maintenance, and the exclusive modes use timed checkpoint leases. The reference and candidate ran on different machines. The measurements do not isolate the effect of this revision on round trips per click.",
+    "runs": [
+      {
+        "label": "jdbc-1",
+        "roundTripsPerClick": 48.9,
+        "reference": 47.9,
+        "delta": 1,
+        "samples": 480,
+        "clicksPerSecond": 4,
+        "statementsPerObservation": null
+      },
+      {
+        "label": "jdbc-2",
+        "roundTripsPerClick": 48.9,
+        "reference": 47.9,
+        "delta": 1,
+        "samples": 480,
+        "clicksPerSecond": 4,
+        "statementsPerObservation": null
+      },
+      {
+        "label": "jdbc-3",
+        "roundTripsPerClick": 48.9,
+        "reference": 47.9,
+        "delta": 1,
+        "samples": 480,
+        "clicksPerSecond": 4,
+        "statementsPerObservation": null
+      },
+      {
+        "label": "jdbc-concurrent-1",
+        "roundTripsPerClick": 42.7,
+        "reference": 42.6,
+        "delta": 0.1,
+        "samples": 960,
+        "clicksPerSecond": 26,
+        "statementsPerObservation": null
+      },
+      {
+        "label": "jdbc-concurrent-2",
+        "roundTripsPerClick": 42.7,
+        "reference": 42.6,
+        "delta": 0.1,
+        "samples": 960,
+        "clicksPerSecond": 26,
+        "statementsPerObservation": null
+      },
+      {
+        "label": "jdbc-concurrent-3",
+        "roundTripsPerClick": 42.7,
+        "reference": 42.6,
+        "delta": 0.1,
+        "samples": 960,
+        "clicksPerSecond": 26,
+        "statementsPerObservation": null
+      },
+      {
+        "label": "shared-held-0",
+        "roundTripsPerClick": 107.67,
+        "reference": 106,
+        "delta": 1.67,
+        "samples": 100,
+        "clicksPerSecond": 1.8,
+        "statementsPerObservation": {
+          "min": 17,
+          "max": 17,
+          "mean": 17
+        }
+      },
+      {
+        "label": "shared-held-8",
+        "roundTripsPerClick": 102.64,
+        "reference": 101,
+        "delta": 1.64,
+        "samples": 100,
+        "clicksPerSecond": 1.8,
+        "statementsPerObservation": {
+          "min": 16,
+          "max": 16,
+          "mean": 16
+        }
+      },
+      {
+        "label": "shared-legacy-0",
+        "roundTripsPerClick": 208.11,
+        "reference": 202,
+        "delta": 6.11,
+        "samples": 100,
+        "clicksPerSecond": 0.6,
+        "statementsPerObservation": {
+          "min": 33,
+          "max": 33,
+          "mean": 33
+        }
+      }
+    ]
+  },
+  "replacementRecovery": {
+    "run": "https://github.com/natural-transformation/spoonbill/actions/runs/46739113680/job/142971036692",
+    "base": "5960ed6bad4adb94dff6053caf3d2a0317904d21",
+    "measurement": "The same PostgreSQL fixture ran against each revision on the same runner. Each row describes one measured operation.",
+    "cases": [
+      {
+        "key": "probe pending predecessor supplied",
+        "base": {
+          "sqlExecutions": 10,
+          "transactions": 1
+        },
+        "candidate": {
+          "sqlExecutions": 9,
+          "transactions": 1
+        },
+        "sqlDelta": -1,
+        "transactionDelta": 0
+      },
+      {
+        "key": "recover pending predecessor supplied",
+        "base": {
+          "sqlExecutions": 10,
+          "transactions": 1
+        },
+        "candidate": {
+          "sqlExecutions": 9,
+          "transactions": 1
+        },
+        "sqlDelta": -1,
+        "transactionDelta": 0
+      },
+      {
+        "key": "probe pending predecessor omitted",
+        "base": {
+          "sqlExecutions": 11,
+          "transactions": 1
+        },
+        "candidate": {
+          "sqlExecutions": 10,
+          "transactions": 1
+        },
+        "sqlDelta": -1,
+        "transactionDelta": 0
+      },
+      {
+        "key": "recover pending predecessor omitted",
+        "base": {
+          "sqlExecutions": 11,
+          "transactions": 1
+        },
+        "candidate": {
+          "sqlExecutions": 10,
+          "transactions": 1
+        },
+        "sqlDelta": -1,
+        "transactionDelta": 0
+      },
+      {
+        "key": "probe pending successor supplied",
+        "base": {
+          "sqlExecutions": 9,
+          "transactions": 1
+        },
+        "candidate": {
+          "sqlExecutions": 9,
+          "transactions": 1
+        },
+        "sqlDelta": 0,
+        "transactionDelta": 0
+      },
+      {
+        "key": "recover pending successor supplied",
+        "base": {
+          "sqlExecutions": 9,
+          "transactions": 1
+        },
+        "candidate": {
+          "sqlExecutions": 9,
+          "transactions": 1
+        },
+        "sqlDelta": 0,
+        "transactionDelta": 0
+      },
+      {
+        "key": "probe pending successor omitted",
+        "base": {
+          "sqlExecutions": 10,
+          "transactions": 1
+        },
+        "candidate": {
+          "sqlExecutions": 10,
+          "transactions": 1
+        },
+        "sqlDelta": 0,
+        "transactionDelta": 0
+      },
+      {
+        "key": "recover pending successor omitted",
+        "base": {
+          "sqlExecutions": 10,
+          "transactions": 1
+        },
+        "candidate": {
+          "sqlExecutions": 10,
+          "transactions": 1
+        },
+        "sqlDelta": 0,
+        "transactionDelta": 0
+      },
+      {
+        "key": "probe active predecessor supplied",
+        "base": {
+          "sqlExecutions": 9,
+          "transactions": 1
+        },
+        "candidate": {
+          "sqlExecutions": 9,
+          "transactions": 1
+        },
+        "sqlDelta": 0,
+        "transactionDelta": 0
+      },
+      {
+        "key": "recover active predecessor supplied",
+        "base": {
+          "sqlExecutions": 9,
+          "transactions": 1
+        },
+        "candidate": {
+          "sqlExecutions": 9,
+          "transactions": 1
+        },
+        "sqlDelta": 0,
+        "transactionDelta": 0
+      },
+      {
+        "key": "probe active predecessor omitted",
+        "base": {
+          "sqlExecutions": 3,
+          "transactions": 1
+        },
+        "candidate": {
+          "sqlExecutions": 3,
+          "transactions": 1
+        },
+        "sqlDelta": 0,
+        "transactionDelta": 0
+      },
+      {
+        "key": "recover active predecessor omitted",
+        "base": {
+          "sqlExecutions": 3,
+          "transactions": 1
+        },
+        "candidate": {
+          "sqlExecutions": 3,
+          "transactions": 1
+        },
+        "sqlDelta": 0,
+        "transactionDelta": 0
+      },
+      {
+        "key": "probe active successor supplied",
+        "base": {
+          "sqlExecutions": 9,
+          "transactions": 1
+        },
+        "candidate": {
+          "sqlExecutions": 9,
+          "transactions": 1
+        },
+        "sqlDelta": 0,
+        "transactionDelta": 0
+      },
+      {
+        "key": "recover active successor supplied",
+        "base": {
+          "sqlExecutions": 9,
+          "transactions": 1
+        },
+        "candidate": {
+          "sqlExecutions": 9,
+          "transactions": 1
+        },
+        "sqlDelta": 0,
+        "transactionDelta": 0
+      },
+      {
+        "key": "probe active successor omitted",
+        "base": {
+          "sqlExecutions": 10,
+          "transactions": 1
+        },
+        "candidate": {
+          "sqlExecutions": 10,
+          "transactions": 1
+        },
+        "sqlDelta": 0,
+        "transactionDelta": 0
+      },
+      {
+        "key": "recover active successor omitted",
+        "base": {
+          "sqlExecutions": 10,
+          "transactions": 1
+        },
+        "candidate": {
+          "sqlExecutions": 10,
+          "transactions": 1
+        },
+        "sqlDelta": 0,
+        "transactionDelta": 0
+      }
+    ]
+  }
+}
