@@ -21,8 +21,10 @@ import spoonbill.action.{AccessDenied, InvocationBinding}
 import spoonbill.data.Bytes
 import spoonbill.effect.{Reporter, Stream}
 import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.core.security.Versions.ViewRevision
 import spoonbill.internal.TimerTestSupport.Reports
 import spoonbill.server.*
+import spoonbill.snapshot.{ObservedSnapshotWrites, ViewSnapshotSession}
 import spoonbill.state.BoundedPresentationStore
 import spoonbill.state.javaSerialization.*
 import spoonbill.testExecution.defaultExecutor
@@ -35,13 +37,16 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
     ownership: BrowserOwnership = BrowserOwnership.ExclusiveScope,
     allowed: String => Boolean = _ => true,
     concurrency: Option[BrowserCheckConcurrency] = None,
-    reporter: Reporter = Reporter.PrintReporter
+    reporter: Reporter = Reporter.PrintReporter,
+    writeObservations: Option[BrowserWriteObservations[Future, String]] = None,
+    snapshots: BrowserView[String] => Option[ViewSnapshotSession[Future, String]] = _ => None
   ) {
     private val ids    = new AtomicLong()
     private val time   = Instant.parse("2026-10-11T00:00:00Z")
     val releaseFails   = new AtomicBoolean()
     val releaseCalls   = new AtomicInteger()
     val authorizeFails = new AtomicBoolean()
+    val authorizeRefused = new AtomicBoolean()
     val authorizeCalls = new AtomicInteger()
     val authorizeNewGeneration = new AtomicBoolean()
     val factoryFails   = new AtomicBoolean()
@@ -55,6 +60,7 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
     val captureHold    = new AtomicReference(Option.empty[(String, Promise[Unit])])
     val captureLog     = new AtomicReference(Vector.empty[String])
     val captureFailure = new AtomicReference(Option.empty[BrowserFailure])
+    val recoveryOverride = new AtomicReference(Option.empty[BrowserReplacementRecovery])
     val releaseError   = new IllegalStateException("Synthetic release failure")
     val authorizeError = new IllegalStateException("Synthetic authority storage failure")
     val config = BrowserConfiguration.create(
@@ -71,10 +77,20 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
       () => new UUID(0L, ids.incrementAndGet()),
       scope = config.scope
     )
-    val persistence = new BrowserPersistence[Future, String] {
+    val persistence = new BrowserReplacementSupport[Future, String] {
+      export underlying.{admitReplacementCompletion, beginReplacement, bindReplacementChallenge,
+        deliverReplacement, replacementPending, resumeReplacement}
+      def recoverReplacement(
+        request: BrowserReplacementRequest
+      ): Future[Either[BrowserFailure, BrowserReplacementRecovery]] =
+        recoveryOverride.get() match {
+          case Some(value) => Future.successful(Right(value))
+          case None        => underlying.recoverReplacement(request)
+        }
       def scope                                     = underlying.scope
       def capabilities                              = underlying.capabilities.copy(ownership = ownership)
       override def checkConcurrency = concurrency
+      override def guardedWriteObservations = writeObservations
       def accepts(receipt: CommittedAuthentication) = underlying.accepts(receipt)
       def capture(binding: BrowserBindingSecret, token: Option[BrowserSessionToken], activate: Boolean) = {
         captureLog.updateAndGet(_ :+ binding.reveal)
@@ -90,6 +106,7 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
         authorizeLog.updateAndGet(_ :+ view.connectionId)
         val held = authorizeHold.get().filter(_._1 == view.connectionId).fold(Future.unit)(_._2.future)
         if (authorizeFails.get()) Future.failed(authorizeError)
+        else if (authorizeRefused.get()) Future.successful(Left(BrowserFailure.StorageFailure))
         else held.flatMap(_ => authorizeDelay.get().fold(Future.unit)(_.future)).flatMap(_ => underlying.authorize(view)).map {
           case Right(identity) if authorizeNewGeneration.get() =>
             // A provider may return a fresh observation of changed authority.
@@ -121,6 +138,7 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
       storageLimits = limits,
       clock = () => time,
       reporter = reporter,
+      snapshots = snapshots,
       sensitiveAccess = _ => {
         if (factoryFails.get()) throw new IllegalStateException("Synthetic policy factory failure")
         None
@@ -526,6 +544,99 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
       f.captureFailure.set(Some(BrowserFailure.Denied))
       intercept[SessionAccessDenied](await(access.authorizeHttp(f.request(), "private presentation")))
       reports.warnings shouldBe Vector("Browser provider refusal operation=inspectPrincipal reason=Denied count=1")
+    } finally f.close()
+  }
+
+  "Coordinator diagnostics" should "require a reporter at construction" in withFixture { f =>
+    val error = intercept[IllegalArgumentException] {
+      new BrowserAuthentication[Future, String, String](
+        f.persistence, BrowserPresentation(() => "fresh", (_, _) => true, (state, _, _) => state), f.config,
+        reporter = null
+      )
+    }
+    error.getMessage should include("Missing browser authentication reporter")
+  }
+
+  it should "report the provider refusal when maintenance detaches a view and distinguish changed authority" in {
+    val reports = new Reports
+    val f = new Fixture(reporter = reports)
+    try {
+      val first = f.open()
+      f.authorizeNewGeneration.set(true)
+      intercept[SessionAccessDenied](await(first.authorize("fresh")))
+      f.authorizeNewGeneration.set(false)
+
+      val second = f.open()
+      f.authorizeRefused.set(true)
+      await(f.browser.maintenance())
+      await(f.underlying.resources).ownedViews shouldBe 0
+      intercept[SessionAccessDenied](await(second.authorize("fresh")))
+      reports.errors.map(_._1) shouldBe
+        Vector("Browser provider refusal operation=authorize reason=StorageFailure count=1")
+      reports.warnings shouldBe empty
+    } finally f.close()
+  }
+
+  it should "report a refused snapshot observation and detach without reporting a changed identity" in {
+    val reports = new Reports
+    val refuse = new AtomicBoolean(true)
+    val foreign = new BrowserCapabilityScope[String]
+    val observations = new BrowserWriteObservations[Future, String] {
+      def observeWrite(view: BrowserView[String]): Future[Either[BrowserFailure, BrowserWriteObservation[String]]] =
+        if (refuse.get()) Future.successful(Left(BrowserFailure.StorageFailure))
+        else {
+          val identity = foreign.identity(view.identity.binding, None, 0, None)
+          val other = foreign.view(identity, view.qsid, view.connectionId, view.ownerId, view.epoch)
+          Future.successful(Right(foreign.writeObservation(identity, other, ViewRevision.initial).get))
+        }
+    }
+    val f = new Fixture(reporter = reports, writeObservations = Some(observations), snapshots = view =>
+      Some(new ViewSnapshotSession[Future, String] with ObservedSnapshotWrites[Future, String] {
+        def ownerEpoch = view.fence.epoch
+        def initialize(fresh: String) = Future.successful(fresh)
+        def commit(candidate: String) = fail("A refused observation must not commit a snapshot")
+        def commitObserved(receipt: SnapshotRevisionReceipt, candidate: String) = fail("Unexpected observed commit")
+      })
+    )
+    try {
+      def check(): Unit = {
+        val write = f.open().observedRootWrite.get
+        intercept[SessionAccessDenied](await(write.observe("fresh", "updated")))
+        await(f.underlying.resources).ownedViews shouldBe 0
+      }
+      check()
+      refuse.set(false)
+      check()
+      reports.errors.map(_._1) shouldBe
+        Vector("Browser provider refusal operation=observeWrite reason=StorageFailure count=1")
+      reports.warnings shouldBe empty
+    } finally f.close()
+  }
+
+  it should "report the refused replacement stage while preserving its transport result" in {
+    val reports = new Reports
+    val f = new Fixture(reporter = reports)
+    try {
+      val replacement = f.bundle.completion.replacement.get
+      val binding = BrowserTestSecrets.bindingSecret("b" * 43)
+      val token = BrowserTestSecrets.sessionToken("t" * 43)
+      val request = new BrowserReplacementRequest(binding, Some(token), None)
+      await(replacement.recover(request)) shouldBe AuthenticationReplacementRecovery.Unavailable
+      f.recoveryOverride.set(Some(BrowserReplacementRecovery.CommittedUnavailable))
+      await(replacement.recover(request)) shouldBe AuthenticationReplacementRecovery.Unavailable
+      val foreign = new BrowserCapabilityScope[String]
+      val delivery = foreign.replacementDelivery(request, new UUID(0L, 1L))
+      f.recoveryOverride.set(Some(BrowserReplacementRecovery.Deliver(delivery)))
+      await(replacement.recover(request)) shouldBe AuthenticationReplacementRecovery.Unavailable
+      f.captureFailure.set(Some(BrowserFailure.StorageFailure))
+      await(replacement.activate(binding, None)) shouldBe false
+      await(replacement.activate(binding, Some(token))) shouldBe false
+      reports.warnings shouldBe Vector(
+        "Browser provider refusal operation=recoverReplacement reason=Missing count=1",
+        "Browser provider refusal operation=deliverReplacement reason=Denied count=1"
+      )
+      reports.errors.map(_._1) shouldBe
+        Vector("Browser provider refusal operation=capture reason=StorageFailure count=1")
     } finally f.close()
   }
 }

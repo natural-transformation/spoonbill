@@ -68,6 +68,7 @@ final class BrowserAuthentication[F[_], S, P](
   onCapacityWarning: BrowserCapacityWarning => Unit = (_: BrowserCapacityWarning) => (),
   reporter: Reporter = Reporter.PrintReporter
 )(using F: Effect[F]) {
+  require(reporter != null, "Missing browser authentication reporter")
   require(configuration.scope == persistence.scope, "Browser/provider scope mismatch")
   require(persistence.capabilities.atomicHostPreparation, "Provider cannot atomically prepare with the host store")
   private val shared = persistence.capabilities.ownership == BrowserOwnership.SharedViews
@@ -144,9 +145,11 @@ final class BrowserAuthentication[F[_], S, P](
 
   private val refusals = new BrowserRefusalDiagnostics(reporter)
   private def denied[A]: F[A] = F.fail(new SessionAccessDenied)
+  private def onProviderRefusal[A](operation: String, failure: BrowserFailure)(fallback: => F[A]): F[A] =
+    F.delay(refusals.record(operation, failure)).flatMap(_ => fallback)
   private def requireResult[A](result: Either[BrowserFailure, A], operation: String): F[A] = result match {
     case Right(value)  => F.pure(value)
-    case Left(failure) => F.delay(refusals.record(operation, failure)).flatMap(_ => denied[A])
+    case Left(failure) => onProviderRefusal(operation, failure)(denied[A])
   }
   private def principal(identity: BrowserIdentity[P]): Option[P]        = identity.principal.map(_.value)
   private def tokens(request: Request.Head): Option[(BrowserBindingSecret, Option[BrowserSessionToken])] = {
@@ -214,7 +217,8 @@ final class BrowserAuthentication[F[_], S, P](
     def authority: F[BrowserIdentity[P]] =
       persistence.authorize(value.view).recoverF { case error => fail(error) }.flatMap {
         case Right(identity) if value.view.identity.sameAuthority(identity) => F.pure(identity)
-        case _                                                              => deny
+        case Right(_) => deny
+        case Left(failure) => onProviderRefusal("authorize", failure)(deny[BrowserIdentity[P]])
       }
   }
   private def check(value: Attached): F[BrowserIdentity[P]] = new Observation(value, read = false).authority
@@ -418,7 +422,9 @@ final class BrowserAuthentication[F[_], S, P](
                               if (presentation.allowed(current, who) && presentation.allowed(candidate, who))
                                 F.pure(result.receipt)
                               else observation.deny
-                            case _ => observation.deny
+                            case Right(_) => observation.deny
+                            case Left(failure) =>
+                              onProviderRefusal("observeWrite", failure)(observation.deny[SnapshotRevisionReceipt])
                           }
                         }
                         def commit(receipt: SnapshotRevisionReceipt, candidate: S): F[Unit] =
@@ -519,17 +525,26 @@ final class BrowserAuthentication[F[_], S, P](
               case Right(BrowserReplacementRecovery.NotCommitted) =>
                 F.pure(AuthenticationReplacementRecovery.NotCommitted)
               case Right(BrowserReplacementRecovery.Deliver(delivery)) =>
-                provider.deliverReplacement(request, delivery).map {
-                  case Right(token) => AuthenticationReplacementRecovery.Deliver(token)
-                  case _            => AuthenticationReplacementRecovery.Unavailable
+                provider.deliverReplacement(request, delivery).flatMap {
+                  case Right(token) => F.pure(AuthenticationReplacementRecovery.Deliver(token))
+                  case Left(failure) =>
+                    onProviderRefusal("deliverReplacement", failure) {
+                      F.pure(AuthenticationReplacementRecovery.Unavailable)
+                    }
                 }
-              case _ => F.pure(AuthenticationReplacementRecovery.Unavailable)
+              case Right(BrowserReplacementRecovery.CommittedUnavailable) =>
+                F.pure(AuthenticationReplacementRecovery.Unavailable)
+              case Left(failure) =>
+                onProviderRefusal("recoverReplacement", failure)(F.pure(AuthenticationReplacementRecovery.Unavailable))
             }
           },
         (binding, token) =>
           gate {
             if (token.isEmpty) F.pure(false)
-            else persistence.capture(binding, token, activate = true).map(_.exists(_.host.nonEmpty))
+            else persistence.capture(binding, token, activate = true).flatMap {
+              case Right(identity) => F.pure(identity.host.nonEmpty)
+              case Left(failure)   => onProviderRefusal("capture", failure)(F.pure(false))
+            }
           }
       )
     }
