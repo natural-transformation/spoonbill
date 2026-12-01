@@ -2393,6 +2393,21 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       committedHostSessions shouldBe 1
     }
 
+  it should "report a conflicting prepared session id and keep the original session usable" in Using.resource(
+    new Fixture
+  ) { db =>
+    val (view, _) = signedIn(db, db.persistence)
+    val existing = view.identity.sessionId.get
+    val ceremony = accepted(await(db.persistence.begin(view, "login")))
+    val result = await(db.persistence.prepare(ceremony) { _ =>
+      new HostSessionPrepared(existing, UUID.randomUUID(), view.identity.host.get.expiresAt, sessionToken("x" * 43))
+    })
+    result shouldBe Left(TransactionFailure.Rejected(OperationError.CapacityOrConflict))
+    db.committedSessions shouldBe 1
+    await(db.persistence.authorize(view)).isRight shouldBe true
+    accepted(await(db.persistence.recover(view, ceremony.id))) shouldBe BrowserRecovery.NotCommitted
+  }
+
   it should "close host transaction handles after preparation even when retained by the callback" in Using.resource(
     new Fixture
   ) { db =>

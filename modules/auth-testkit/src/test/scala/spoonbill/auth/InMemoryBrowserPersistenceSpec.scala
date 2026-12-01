@@ -216,6 +216,18 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
     }
   }
 
+  "A memory transaction" should "report a reclaimed view as missing before calling the host" in {
+    val limits = BrowserPersistenceLimits()
+    Using.resource(new MemoryFixture(limits)) { db =>
+      val view = db.open()
+      db.clock.set(db.clock.get().plusSeconds(limits.retention.idleViewSeconds))
+      await(db.persistence.maintenance())
+      await(db.persistence.authorize(view)) shouldBe Left(BrowserFailure.Missing)
+      await(db.persistence.transact(view)(_ => fail("A reclaimed view reached the host"))) shouldBe
+        Left(TransactionFailure.Rejected(OperationError.NotPrepared))
+    }
+  }
+
   "Memory HTTP principal observation" should "leave history unchanged under repeated misses and preserve current authority" in
     Using.resource(new MemoryFixture(BrowserPersistenceLimits(retainedBindings = 1))) { db =>
       (1 to 1000).foreach { index =>
@@ -993,7 +1005,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
         tx.modify(s => s.copy(sessions = s.sessions.updated(sessionId, collidingPrincipal), proofs = s.proofs + 1))
         new HostSessionPrepared(sessionId, db.nextId(), deadline, token2)
       })
-      outcome shouldBe Left(TransactionFailure.Rejected(OperationError.HostDenied))
+      outcome shouldBe Left(TransactionFailure.Rejected(OperationError.CapacityOrConflict))
       db.committedSessions shouldBe 1
       db.hostState.proofs shouldBe 1
       await(db.persistence.authorize(view1)).isRight shouldBe true

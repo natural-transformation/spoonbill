@@ -3,7 +3,7 @@ package spoonbill.auth
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
-import scala.util.control.NonFatal
+import scala.util.control.{NoStackTrace, NonFatal}
 import spoonbill.core.auth.{
   BrowserCeremonyError,
   BrowserCeremonyPhase,
@@ -111,7 +111,8 @@ final class InMemoryBrowserPersistence[F[_], H, P](
   // identity would keep the revoked predecessor's raw transport cookie alive.
   private def replacementView(view: BrowserView[P]): ReplacementView =
     ReplacementView(view.qsid, view.fence, view.connectionId)
-  private final class Refused(val failure: BrowserFailure) extends RuntimeException("Browser operation refused")
+  private final class Refused(val failure: BrowserFailure)
+      extends RuntimeException("Browser operation refused") with NoStackTrace
   private val monitor           = new Object
   private val admission         = new Object
   private var operationGate = DrainGateMachine.initial
@@ -451,22 +452,30 @@ final class InMemoryBrowserPersistence[F[_], H, P](
         deny(BrowserFailure.Used)
       issuer.ceremony(view, id, purpose, record.expiresAt, record.challenge)
     }
+  private def requireNewSession(sessionId: UUID, credential: Key, completionId: UUID): Unit =
+    if (state.sessions.contains(sessionId) || state.sessions.valuesIterator.exists(_.credential == credential) ||
+        state.completions.contains(completionId))
+      throw new OperationProtocolException(OperationError.CapacityOrConflict)
+
+  private def refusedTransaction(failure: BrowserFailure): TransactionFailure = failure match {
+    case BrowserFailure.Denied            => TransactionFailure.Rejected(OperationError.HostDenied)
+    case BrowserFailure.Missing           => TransactionFailure.Rejected(OperationError.NotPrepared)
+    case BrowserFailure.Expired           => TransactionFailure.Rejected(OperationError.Expired)
+    case BrowserFailure.Used              => TransactionFailure.Rejected(OperationError.PermitUsed)
+    case BrowserFailure.Capacity          => TransactionFailure.Rejected(OperationError.CapacityExceeded)
+    case BrowserFailure.Closed            => TransactionFailure.Rejected(OperationError.ScopeClosed)
+    case BrowserFailure.StorageFailure    => TransactionFailure.StorageFailure
+    case BrowserFailure.Settlement(value) => value
+  }
   private def transactionFailure(error: Throwable): TransactionFailure = error match {
     case protocol: OperationProtocolException => TransactionFailure.Rejected(protocol.error)
-    case refusal: Refused =>
-      TransactionFailure.Rejected(refusal.failure match {
-        case BrowserFailure.Expired  => OperationError.Expired
-        case BrowserFailure.Used     => OperationError.PermitUsed
-        case BrowserFailure.Capacity => OperationError.CapacityExceeded
-        case BrowserFailure.Closed   => OperationError.ScopeClosed
-        case _                       => OperationError.HostDenied
-      })
-    case _ => TransactionFailure.RolledBack
+    case refusal: Refused                     => refusedTransaction(refusal.failure)
+    case _                                    => TransactionFailure.RolledBack
   }
   def prepare(
     value: BrowserCeremony
   )(prepareHost: Tx => HostSessionPrepared): F[Either[TransactionFailure, CommittedAuthentication]] = F.delay(
-    owned[Either[TransactionFailure, CommittedAuthentication]](error => Left(transactionFailure(new Refused(error)))) {
+    owned[Either[TransactionFailure, CommittedAuthentication]](error => Left(refusedTransaction(error))) {
       monitor.synchronized {
         try {
           entry()
@@ -485,11 +494,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
             if (state.sessions.valuesIterator.exists(_.credential == suppliedCredential)) deny()
             val browserCredential = BrowserIssuance.credential(issuanceKey, prepared.credential, scope, admitted.bindingKey, admitted.completionId)
             val credential = digest(browserCredential)
-            if (
-              state.sessions.contains(prepared.sessionId) || state.sessions.valuesIterator
-                .exists(_.credential == credential) ||
-              state.completions.contains(admitted.completionId)
-            ) deny()
+            requireNewSession(prepared.sessionId, credential, admitted.completionId)
             if (state.completions.valuesIterator.count(_.hasMaterial) >= limits.deliveryMaterials)
               deny(BrowserFailure.Capacity)
             val deadline = now().plusSeconds(limits.deliverySeconds)
@@ -632,7 +637,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
   def prepareReplacement(value: BrowserReplacementCeremony, invocation: BrowserReplacementInvocation)(
     prepareHost: Tx => HostSessionPrepared
   ): F[Either[TransactionFailure, CommittedReplacement]] = F.delay(
-    owned[Either[TransactionFailure, CommittedReplacement]](error => Left(transactionFailure(new Refused(error)))) {
+    owned[Either[TransactionFailure, CommittedReplacement]](error => Left(refusedTransaction(error))) {
       monitor.synchronized {
         try {
           entry()
@@ -654,11 +659,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
             if (state.sessions.valuesIterator.exists(_.credential == suppliedCredential)) deny()
             val browserCredential = BrowserIssuance.credential(issuanceKey, prepared.credential, scope, admitted.bindingKey, admitted.completionId)
             val credential = digest(browserCredential)
-            if (
-              state.sessions.contains(prepared.sessionId) || state.sessions.valuesIterator
-                .exists(_.credential == credential) ||
-              state.completions.contains(admitted.completionId)
-            ) deny()
+            requireNewSession(prepared.sessionId, credential, admitted.completionId)
             val staged = state.copy(host = tx.hostState)
             val session = Session(
               prepared.sessionId,
@@ -847,7 +848,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
     body: (Tx, VerifiedSuccessorCompletion) => A
   ): F[Either[TransactionFailure, A]] = {
     val entered = new AtomicBoolean()
-    F.delay(owned[Either[TransactionFailure, A]](error => Left(transactionFailure(new Refused(error)))) {
+    F.delay(owned[Either[TransactionFailure, A]](error => Left(refusedTransaction(error))) {
       monitor.synchronized {
         try {
           entry()
@@ -877,7 +878,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
    * must consume their operation evidence inside this same callback.
    */
   def transact[A](view: BrowserView[P])(body: Tx => A): F[Either[TransactionFailure, A]] =
-    F.delay(owned[Either[TransactionFailure, A]](error => Left(transactionFailure(new Refused(error)))) {
+    F.delay(owned[Either[TransactionFailure, A]](error => Left(refusedTransaction(error))) {
       monitor.synchronized {
         try {
           entry()

@@ -287,7 +287,12 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     case JdbcAuthError.NotFound                                                 => OperationError.NotPrepared
     case JdbcAuthError.StorageFailure                                           => OperationError.StorageFailure
     case JdbcAuthError.ViewCapacityExceeded | JdbcAuthError.GenerationExhausted => OperationError.CapacityExceeded
-    case _                                                                      => OperationError.HostDenied
+    case JdbcAuthError.InvalidConfiguration | JdbcAuthError.InvalidViewId       => OperationError.InvalidDefinition
+    case JdbcAuthError.TransactionRequired                                      => OperationError.TransactionRequired
+    case JdbcAuthError.AlreadyAcknowledged                                      => OperationError.PermitUsed
+    case JdbcAuthError.Conflict                                                 => OperationError.CapacityOrConflict
+    case JdbcAuthError.BindingMismatch | JdbcAuthError.Revoked | JdbcAuthError.StaleGeneration |
+        JdbcAuthError.StaleViewFence | JdbcAuthError.HostDenied => OperationError.HostDenied
   }
   private def failure(value: TransactionFailure): BrowserFailure = value match {
     case TransactionFailure.Rejected(OperationError.Expired)                                   => BrowserFailure.Expired
