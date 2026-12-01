@@ -6,8 +6,9 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import spoonbill.core.auth.{BrowserPersistenceLimits, BrowserRetentionPolicy, BrowserSlot}
 import spoonbill.Qsid
-import spoonbill.core.security.Identifiers.ConnectionId
-import spoonbill.core.security.Sha256Digest
+import spoonbill.core.security.Identifiers.{ConnectionId, ViewOwnerId}
+import spoonbill.core.security.Versions.ViewOwnershipEpoch
+import spoonbill.core.security.{Sha256Digest, ViewOwnership}
 
 class MemoryBrowserRecordMachineSpec extends AnyFlatSpec with Matchers {
   import MemoryBrowserRecordMachine.*
@@ -18,13 +19,16 @@ class MemoryBrowserRecordMachineSpec extends AnyFlatSpec with Matchers {
   private val connection = ConnectionId.fromUuid(new UUID(2L, 2L))
   private def slot(generation: Long, current: Option[UUID]): BrowserSlot =
     BrowserSlot.reconstitute(generation, current, None).getOrElse(fail("Not a slot"))
+  private def view(id: Qsid, epoch: Long, heldBy: Option[UUID] = Some(owner)): View =
+    View(ViewOwnership.reconstitute(id.viewKey, bindingKey, ViewOwnershipEpoch.fromLong(epoch).toOption.get,
+      heldBy.map(ViewOwnerId.fromUuid)).getOrElse(fail("Not a view ownership")), connection, start)
   private val limits = BrowserPersistenceLimits(retention =
     BrowserRetentionPolicy(idleBindingSeconds = 3, idleViewSeconds = 4, historySeconds = 2, maxSessionSeconds = 600)
   )
   private val original = Records[Int, String](
     0,
     slots = Map(bindingKey -> slot(4L, None)),
-    views = Map(qsid -> View(bindingKey, Some(owner), 7L, connection, start)),
+    views = Map(qsid -> view(qsid, 7L)),
     bindingActivity = Map(bindingKey -> start)
   )
 
@@ -34,9 +38,9 @@ class MemoryBrowserRecordMachineSpec extends AnyFlatSpec with Matchers {
     retired.records.views shouldBe empty
     retired.records.slots shouldBe empty
     retired.bindingFloor shouldBe 5L
-    retired.viewFloor shouldBe 8L
+    retired.viewFloor shouldBe 9L
     retired.removedViews shouldBe Set(qsid)
-    original.views(qsid).owner shouldBe Some(owner)
+    original.views(qsid).owner shouldBe Some(ViewOwnerId.fromUuid(owner))
   }
 
   it should "retire expired authority before reclaiming its retained session history" in {
@@ -52,6 +56,7 @@ class MemoryBrowserRecordMachineSpec extends AnyFlatSpec with Matchers {
     val expired = reap(authenticated, start.plusSeconds(1), limits, 0, 1).toOption.get.records
     expired.slots(bindingKey) shouldBe slot(5L, None)
     expired.views(qsid).owner shouldBe None
+    expired.views(qsid).epoch shouldBe 8L
     expired.sessions.keySet shouldBe Set(id)
     expired.completions(completionId).delivery shouldBe Delivery.Erased
     expired.completions(completionId).hasMaterial shouldBe false
@@ -65,11 +70,41 @@ class MemoryBrowserRecordMachineSpec extends AnyFlatSpec with Matchers {
     reap(exhausted, start.plusSeconds(1), limits, 0, 1) shouldBe Left(BrowserFailure.Capacity)
   }
 
-  it should "refuse exhausted binding and view fences without producing a partial state" in {
+  it should "retain exhausted idle bindings while reclaiming eligible views and bindings" in {
+    val otherBinding = Sha256Digest.ofUtf8("other binding")
     val bindingExhausted = original.copy(slots = Map(bindingKey -> slot(Long.MaxValue, None)))
-    val viewExhausted    = original.copy(views = Map(qsid -> original.views(qsid).copy(epoch = Long.MaxValue)))
-    for (records <- List(bindingExhausted, viewExhausted))
-      reap(records, start.plusSeconds(4), limits, 0, 1) shouldBe Left(BrowserFailure.Capacity)
+    val mixed = bindingExhausted.copy(
+      slots = bindingExhausted.slots.updated(otherBinding, slot(4L, None)),
+      bindingActivity = bindingExhausted.bindingActivity.updated(otherBinding, start)
+    )
+    val reclaimed = reap(mixed, start.plusSeconds(4), limits, 0, 1).toOption.get
+    reclaimed.records.slots shouldBe Map(bindingKey -> slot(Long.MaxValue, None))
+    reclaimed.records.views shouldBe empty
+    reclaimed.bindingFloor shouldBe 5L
+    reclaimed.viewFloor shouldBe 9L
+    reclaimed.removedViews shouldBe Set(qsid)
+  }
+
+  it should "release exhausted idle owners and reclaim other views without wrapping the floor" in {
+    val otherQsid = Qsid.of("other", "view")
+    val endingQsid = Qsid.of("ending", "view")
+    for (owner <- List(Some(this.owner), None)) {
+      val mixed = original.copy(views = Map(
+        qsid -> view(qsid, Long.MaxValue, owner),
+        otherQsid -> view(otherQsid, Long.MaxValue - 1L, None),
+        endingQsid -> view(endingQsid, Long.MaxValue - 1L)
+      ))
+      val reclaimed = reap(mixed, start.plusSeconds(4), limits, 0, 1).toOption.get
+      reclaimed.records.views shouldBe Map(
+        qsid -> view(qsid, Long.MaxValue, None),
+        endingQsid -> view(endingQsid, Long.MaxValue, None)
+      )
+      reclaimed.records.slots shouldBe original.slots
+      reclaimed.viewFloor shouldBe Long.MaxValue
+      reclaimed.removedViews shouldBe Set(otherQsid)
+      reap(reclaimed.records, start.plusSeconds(5), limits, 0, reclaimed.viewFloor).toOption.get.records shouldBe
+        reclaimed.records
+    }
   }
 
   "Binding admission" should "retain existing slots and refuse new ones before exceeding capacity" in {
@@ -81,13 +116,13 @@ class MemoryBrowserRecordMachineSpec extends AnyFlatSpec with Matchers {
 
   "View claiming" should "allow a fresh owner at the same bounded slot but never reuse a live connection" in {
     val bounded = limits.copy(activeViewsPerBinding = 1)
-    claimEpoch(original, qsid, bindingKey, connection, false, bounded, 1) shouldBe Left(BrowserFailure.Denied)
+    admitClaim(original, qsid, bindingKey, connection, false, bounded) shouldBe Left(BrowserFailure.Denied)
     val fresh = ConnectionId.fromUuid(new UUID(5L, 5L))
-    claimEpoch(original, qsid, bindingKey, fresh, true, bounded, 1) shouldBe Right(8L)
-    claimEpoch(original, Qsid.of("other", "view"), bindingKey, fresh, true, bounded, 1) shouldBe Left(
+    admitClaim(original, qsid, bindingKey, fresh, true, bounded) shouldBe Right(Some(original.views(qsid).ownership))
+    admitClaim(original, Qsid.of("other", "view"), bindingKey, fresh, true, bounded) shouldBe Left(
       BrowserFailure.Missing
     )
-    claimEpoch(original, Qsid.of("other", "view"), bindingKey, fresh, false, bounded, 1) shouldBe Left(
+    admitClaim(original, Qsid.of("other", "view"), bindingKey, fresh, false, bounded) shouldBe Left(
       BrowserFailure.Capacity
     )
   }

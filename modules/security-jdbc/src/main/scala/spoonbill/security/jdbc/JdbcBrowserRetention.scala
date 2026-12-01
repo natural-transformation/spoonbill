@@ -138,6 +138,9 @@ private[jdbc] final class JdbcBrowserRetention(realm: String, namespace: String,
           AND r.generation=b.generation AND r.successor_session_id IS NOT NULL
           AND b.current_session_id=r.predecessor_session_id AND s.expires_at<=?))""", time, time)
 
+    // Set-based ViewOwnership.release: advance below the maximum and still
+    // clear the owner at the maximum. Keep the eligibility test and transition
+    // in one statement so concurrent renewals cannot release a changed row.
     execute(connection, """UPDATE spoonbill_browser_view v SET owner_id=NULL,
       epoch=CASE WHEN epoch<9223372036854775807 THEN epoch+1 ELSE epoch END
       WHERE v.realm=? AND v.cookie_namespace=? AND v.owner_id IS NOT NULL AND
@@ -169,6 +172,8 @@ private[jdbc] final class JdbcBrowserRetention(realm: String, namespace: String,
       AND NOT EXISTS (SELECT 1 FROM spoonbill_auth_material m WHERE m.realm=c.realm AND m.namespace=c.namespace AND m.attempt=c.attempt)
       AND NOT EXISTS (SELECT 1 FROM spoonbill_browser_replacement r WHERE r.realm=c.realm AND r.namespace=c.namespace AND r.ceremony_id=c.id)""", history)
 
+    // Exhausted rows remain as fences, without blocking reclamation of other
+    // rows. The removed epochs' successor is the next fresh claim's floor.
     val expiredView = """v.owner_id IS NULL AND v.last_seen<=? AND v.epoch<9223372036854775807
       AND NOT EXISTS (SELECT 1 FROM spoonbill_browser_replacement r WHERE r.realm=v.realm AND r.namespace=v.cookie_namespace AND r.view_id=v.view_id)"""
     execute(connection, s"""DELETE FROM spoonbill_view_snapshot s USING spoonbill_browser_view v

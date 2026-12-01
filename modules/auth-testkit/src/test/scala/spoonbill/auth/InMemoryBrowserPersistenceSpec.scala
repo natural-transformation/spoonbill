@@ -3,7 +3,7 @@ package spoonbill.auth
 import java.time.Instant
 import java.util.{Base64, UUID}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
-import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.util.Using
@@ -12,6 +12,8 @@ import spoonbill.Qsid
 import spoonbill.action.InvocationBinding
 import spoonbill.auth.testkit.{BrowserPersistenceConformance, BrowserReplacementConformance, BrowserTestSecrets}
 import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.core.security.Versions.ViewOwnershipEpoch
+import spoonbill.core.security.ViewOwnership
 import spoonbill.security.transaction.{OperationError, OperationProtocolException, TransactionFailure}
 import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
 import BrowserTestSecrets.{bindingSecret, sessionToken}
@@ -100,6 +102,28 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
     def committedSessions: Int                 = hostState.sessions.size
     def deliveryMaterials: Long                = await(persistence.resources).deliveryMaterials
     def exhaustedRecoveryFailure: BrowserFailure = BrowserFailure.Used
+    private type Records = MemoryBrowserRecordMachine.Records[HostState, BrowserSessionToken]
+    private type Store = MemoryBrowserStoreMachine.State[Records]
+    // Test-only access keeps counter exhaustion setup out of the provider API.
+    private def storeField: java.lang.reflect.Field = {
+      val field = persistence.getClass.getDeclaredField("store")
+      field.setAccessible(true)
+      field
+    }
+    def seedViewEpoch(view: BrowserView[String], epoch: Long): Unit = {
+      val field   = storeField
+      val store   = field.get(persistence).asInstanceOf[Store]
+      val records = store.records.get
+      val row = records.views(view.qsid)
+      val ownership = ViewOwnership.reconstitute(row.ownership.view, row.binding,
+        accepted(ViewOwnershipEpoch.fromLong(epoch)), row.owner).getOrElse(fail("Not a view ownership"))
+      val updated = records.copy(views = records.views.updated(view.qsid, row.copy(ownership = ownership)))
+      field.set(persistence, store.copy(records = Some(updated)))
+    }
+    def storedViewOwnership(view: BrowserView[String]): Option[(Long, Boolean)] = {
+      val records = storeField.get(persistence).asInstanceOf[Store].records.get
+      records.views.get(view.qsid).map(row => (row.epoch, row.owner.nonEmpty))
+    }
     def open(connection: Long = 1L): BrowserView[String] = {
       val identity = accepted(await(persistence.capture(BrowserPersistenceConformance.binding, None, activate = false)))
       accepted(
@@ -158,6 +182,39 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
     limits: BrowserPersistenceLimits,
     successorSessionSeconds: Long
   ): BrowserReplacementConformance.Fixture = new MemoryFixture(limits, successorSessionSeconds)
+
+  "Memory view claims" should "generate owners only after admitting a claim" in {
+    val calls = new AtomicLong()
+    val failGeneration = new AtomicBoolean(true)
+    val owner = new UUID(9L, 1L)
+    Using.resource(new MemoryFixture {
+      override def nextId(): UUID = {
+        calls.incrementAndGet()
+        if (failGeneration.get()) throw new IllegalStateException("Synthetic owner generator failure")
+        owner
+      }
+    }) { db =>
+      val identity = accepted(
+        await(db.persistence.capture(BrowserPersistenceConformance.binding, None, activate = false))
+      )
+      val qsid = Qsid.of("device", "view")
+      val connection = ConnectionId.fromUuid(new UUID(0L, 1L))
+      await(db.persistence.claim(identity, qsid, connection, existingOnly = true)) shouldBe Left(BrowserFailure.Missing)
+      calls.get() shouldBe 0L
+      failGeneration.set(false)
+      val claimed = accepted(await(db.persistence.claim(identity, qsid, connection, existingOnly = false)))
+      calls.get() shouldBe 1L
+      claimed.ownerId shouldBe owner
+      accepted(await(db.persistence.authorize(claimed)))
+      db.seedViewEpoch(claimed, Long.MaxValue)
+      failGeneration.set(true)
+      val otherConnection = ConnectionId.fromUuid(new UUID(0L, 2L))
+      await(db.persistence.claim(identity, qsid, otherConnection, existingOnly = true)) shouldBe
+        Left(BrowserFailure.Capacity)
+      calls.get() shouldBe 1L
+      db.storedViewOwnership(claimed) shouldBe Some((Long.MaxValue, true))
+    }
+  }
 
   "Memory HTTP principal observation" should "leave history unchanged under repeated misses and preserve current authority" in
     Using.resource(new MemoryFixture(BrowserPersistenceLimits(retainedBindings = 1))) { db =>
@@ -446,7 +503,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       val reclaimed = accepted(
         await(db.persistence.claim(anonymous, view.qsid, ConnectionId.fromUuid(db.nextId()), existingOnly = true))
       )
-      reclaimed.epoch shouldBe view.epoch + 1L
+      reclaimed.epoch shouldBe view.epoch + 2L
       await(db.persistence.release(view))
       await(db.persistence.authorize(reclaimed)).isRight shouldBe true
       accepted(
@@ -517,7 +574,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       val reused = accepted(
         await(db.persistence.claim(active, predecessor.qsid, ConnectionId.fromUuid(db.nextId()), existingOnly = true))
       )
-      reused.epoch shouldBe predecessor.epoch + 1L
+      reused.epoch shouldBe predecessor.epoch + 2L
       await(db.persistence.release(predecessor))
       await(db.persistence.authorize(reused)).isRight shouldBe true
       await(db.persistence.resources).ownedViews shouldBe 1

@@ -367,11 +367,13 @@ final class JdbcBrowserSessions private[jdbc] (
                       // The slot lock excludes every successor claim. All owners
                       // still attached to this binding belong to the predecessor
                       // generation, including owners whose process has crashed.
-                      // Retain rows and epochs; a later claim advances its epoch.
+                      // Retain rows and release ownership at the next epoch,
+                      // or clear the owner at the final epoch without wrapping.
                       // Already-active retries never retire successor owners.
                       statement(
                         connection,
-                        """UPDATE spoonbill_browser_view SET owner_id=NULL
+                        """UPDATE spoonbill_browser_view SET owner_id=NULL,
+                      epoch=CASE WHEN epoch<9223372036854775807 THEN epoch+1 ELSE epoch END
                       WHERE realm=? AND cookie_namespace=? AND binding_hash=? AND owner_id IS NOT NULL"""
                       ) { query =>
                         scope(query); query.setBytes(3, bindingHash.bytes); query.executeUpdate()
@@ -632,7 +634,8 @@ final class JdbcBrowserSessions private[jdbc] (
         // non-replacement logout ownership semantics.
         statement(
           connection,
-          """UPDATE spoonbill_browser_view v SET owner_id=NULL
+          """UPDATE spoonbill_browser_view v SET owner_id=NULL,
+          epoch=CASE WHEN epoch<9223372036854775807 THEN epoch+1 ELSE epoch END
           WHERE v.realm=? AND v.cookie_namespace=? AND v.binding_hash=? AND v.owner_id IS NOT NULL
           AND EXISTS (SELECT 1 FROM spoonbill_browser_replacement r
             WHERE r.realm=v.realm AND r.namespace=v.cookie_namespace AND r.binding_hash=v.binding_hash

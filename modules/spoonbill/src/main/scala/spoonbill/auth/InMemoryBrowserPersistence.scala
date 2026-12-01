@@ -28,6 +28,7 @@ import spoonbill.Qsid
 import spoonbill.effect.{DrainGateMachine, Effect}
 import spoonbill.core.security.Identifiers.{ConnectionId, ViewOwnerId}
 import spoonbill.core.security.Versions.ViewOwnershipEpoch
+import spoonbill.core.security.ViewOwnership
 import spoonbill.security.transaction.{Direct, OperationError, OperationProtocolException, TransactionFailure}
 import spoonbill.server.{BrowserBindingSecret, BrowserSecrets, BrowserSessionToken}
 
@@ -261,7 +262,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
     if (!issuer.owns(view)) deny()
     val found = s.views.getOrElse(view.qsid, deny(BrowserFailure.Missing))
     if (
-      !found.owner.contains(view.ownerId) || found.epoch != view.epoch ||
+      found.ownership.validate(view.fence).isLeft ||
       found.connectionId != view.connectionId || found.binding != digest(view.identity.binding) ||
       elapsed(found.touchedAt, limits.retention.idleViewSeconds, now())
     ) deny()
@@ -287,8 +288,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
     val authority = replacement.predecessor.authority
     val found     = s.views.getOrElse(expected.qsid, deny(BrowserFailure.Missing))
     if (
-      !found.owner.exists(id => ViewOwnerId.fromUuid(id) == expected.fence.ownerId) ||
-      !ViewOwnershipEpoch.fromLong(found.epoch).contains(expected.fence.epoch) ||
+      found.ownership.validate(expected.fence).isLeft ||
       found.connectionId != expected.connectionId || found.binding != authority.bindingKey ||
       elapsed(found.touchedAt, limits.retention.idleViewSeconds, now())
     ) deny()
@@ -360,13 +360,13 @@ final class InMemoryBrowserPersistence[F[_], H, P](
           completions =
             staged.completions.updated(session.completion, MemoryBrowserRecordMachine.acknowledge(completion)),
           // Replacement activation fences every old owner at the same atomic
-          // generation boundary. Preserve history/epochs so delayed releases
+          // generation boundary. Advance ownership so delayed releases
           // cannot release a subsequently claimed successor view.
           views =
             if (slot.replacement.isEmpty) staged.views
             else
               staged.views.map { case (id, view) =>
-                id -> (if (view.binding == key) view.copy(owner = None) else view)
+                id -> (if (view.binding == key) view.released else view)
               }
         )
       }
@@ -384,13 +384,19 @@ final class InMemoryBrowserPersistence[F[_], H, P](
   ): F[Either[BrowserFailure, BrowserView[P]]] = result {
     reap()
     val authorized = authorizeIdentity(state, value)
-    val binding  = digest(authorized.binding)
-    val epoch = MemoryBrowserRecordMachine.claimEpoch(state, qsid, binding, connectionId, existingOnly, limits, store.viewEpochFloor)
+    val binding = digest(authorized.binding)
+    val previous = MemoryBrowserRecordMachine.admitClaim(state, qsid, binding, connectionId, existingOnly, limits)
       .fold(deny, identity)
-    val owner = newId()
-    save(state.copy(views = state.views.updated(qsid, View(binding, Some(owner), epoch, connectionId, now())),
+    val owner = ViewOwnerId.fromUuid(newId())
+    val ownership = (previous match {
+      case Some(current) => current.acquire(binding, current.epoch, owner)
+      case None =>
+        val floor = ViewOwnershipEpoch.fromLong(store.viewEpochFloor).toOption.get
+        ViewOwnership.firstClaim(qsid.viewKey, binding, floor, owner)
+    }).fold(error => deny(MemoryBrowserRecordMachine.failure(error)), identity)
+    save(state.copy(views = state.views.updated(qsid, View(ownership, connectionId, now())),
       bindingActivity = state.bindingActivity.updated(binding, now())))
-    issuer.view(authorized, qsid, connectionId, owner, epoch)
+    issuer.view(authorized, qsid, connectionId, owner.toUuid, ownership.epoch.toLong)
   }
   def authorize(view: BrowserView[P]): F[Either[BrowserFailure, BrowserIdentity[P]]] = result {
     authorizeView(state, view)
@@ -399,8 +405,9 @@ final class InMemoryBrowserPersistence[F[_], H, P](
     monitor.synchronized {
       if (inTransaction.get()) throw new OperationProtocolException(OperationError.TransactionRequired)
       if (issuer.owns(view)) state.views.get(view.qsid).foreach { row =>
-        if (row.owner.contains(view.ownerId) && row.epoch == view.epoch)
-          save(state.copy(views = state.views.updated(view.qsid, row.copy(owner = None, touchedAt = now()))))
+        row.ownership.release(view.fence).foreach { released =>
+          save(state.copy(views = state.views.updated(view.qsid, row.copy(ownership = released, touchedAt = now()))))
+        }
       }
     }
   }
