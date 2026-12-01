@@ -1306,11 +1306,10 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         )
         try {
           val service = spoonbillService(
-            browser.configure(
-              SpoonbillServiceConfig[Future, Int, Any](
-                stateLoader = StateLoader.default(0),
-                document = _ => Html(body(div("denied")))
-              )
+            SpoonbillServiceConfig[Future, Int, Any](
+              stateLoader = StateLoader.default(0),
+              sessionMode = SessionMode.BrowserAuth(browser.bundle()),
+              document = _ => Html(body(div("denied")))
             )
           )
           (1 to 50).foreach { _ =>
@@ -1419,12 +1418,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           clock = () => db.clock.get()
         )
       val browser = coordinator(db.persistence)
-      val base = SpoonbillServiceConfig[Future, String, Any](
-        stateLoader = StateLoader.default("fresh"),
-        document = page => Html(body(div(page)))
-      )
-      val configured            = browser.configure(base)
-      val access                = configured.sessionAccessControl.get
+      val bundle = browser.bundle()
+      val access = bundle.access
       def owner(): ConnectionId = ConnectionId.fromUuid(UUID.randomUUID())
       def request(token: Option[String] = None): HttpRequest[Future] = {
         val cookies = Seq(browser.configuration.bindingCookieName + "=" + binding.reveal) ++
@@ -1438,7 +1433,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           cookies.mkString("; ")
         )
       }
-      def manager = await(configured.stateStorage.get(qsid.deviceId, qsid.sessionId))
+      def manager = await(bundle.presentationStore.get(qsid.deviceId, qsid.sessionId))
       def invocation(connection: ConnectionId): InvocationBinding =
         new InvocationBinding(
           InvocationId.fromUuid(UUID.randomUUID()),
@@ -1463,7 +1458,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       }
       try {
         db.persistence.capabilities.ownership shouldBe BrowserOwnership.ExclusiveScope
-        await(configured.stateStorage.create(qsid.deviceId, qsid.sessionId, "fresh"))
+        await(bundle.presentationStore.create(qsid.deviceId, qsid.sessionId, "fresh"))
         val first = await(access.open(qsid, request(), owner()))
         first.ownershipEpoch shouldBe None
         val anonymous = manager
@@ -1481,7 +1476,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         val ceremony = accepted(await(browser.begin(context(anonymousOwner))))
         val receipt  = accepted(await(db.prepare(ceremony)))
         browser.complete(receipt) shouldBe UiOutcome.CommitAuthentication(receipt.completionId)
-        val credential = await(configured.authenticationCompletion.get.deliver(receipt.completionId, binding)).get
+        val credential = await(bundle.completion.deliver(receipt.completionId, binding)).get
         await(browser.authority.resolve(invocation(anonymousOwner))) shouldBe Left(AccessDenied.Unauthenticated)
         val staleManager = manager
         await(sameAnonymous.close())
@@ -1519,12 +1514,12 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         await(browser.close())
         val restarted = coordinator(db.fresh())
         try {
-          val nextConfig = restarted.configure(base)
-          val nextAccess = nextConfig.sessionAccessControl.get
+          val nextBundle = restarted.bundle()
+          val nextAccess = nextBundle.access
           val next       = await(nextAccess.resume(qsid, request(Some(credential.reveal)), owner()).get)
           next.ownershipEpoch should not be empty
           next.ownershipEpoch.get.toLong should be > resumed.ownershipEpoch.get.toLong
-          val nextManager = await(nextConfig.stateStorage.get(qsid.deviceId, qsid.sessionId))
+          val nextManager = await(nextBundle.presentationStore.get(qsid.deviceId, qsid.sessionId))
           await(nextManager.read[String](Id.TopLevel)) shouldBe Some("fresh")
           await(nextManager.read[String](child)) shouldBe None
           await(next.connected("fresh")) shouldBe "recovery codes"
@@ -4020,8 +4015,13 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity),
       clock = () => db.clock.get())
     val browsers = Vector(coordinator(first), coordinator(second))
-    val services = browsers.map(browser => spoonbillService(browser.configure(SpoonbillServiceConfig[Future, Int, Any](
-      stateLoader = StateLoader.default(0), document = _ => Html(body(div("public")))))))
+    val services = browsers.map { browser =>
+      spoonbillService(SpoonbillServiceConfig[Future, Int, Any](
+        stateLoader = StateLoader.default(0),
+        sessionMode = SessionMode.BrowserAuth(browser.bundle()),
+        document = _ => Html(body(div("public")))
+      ))
+    }
     def get(index: Int): Double = {
       val started = System.nanoTime()
       val response = await(services(index % services.size).http(Request(Request.Method.Get, PathAndQuery.Root,
@@ -4766,12 +4766,10 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         clock = () => db.clock.get(),
         snapshots = snapshots
       )
-      val configured = browser.configure(
-        SpoonbillServiceConfig[Future, String, Any](stateLoader = StateLoader.default("fresh"), document = page => Html(body(div(page))))
-      )
+      val access = browser.bundle().access
       val cookies = Seq(browser.configuration.bindingCookieName + "=" + binding.reveal, browser.configuration.sessionCookieName + "=" + token.reveal)
       val request = Request(Request.Method.Get, PathAndQuery.Root, Seq("Origin" -> origin), None, Stream.empty[Future, Bytes], cookies.mkString("; "))
-      await(configured.sessionAccessControl.get.open(qsid, request, ConnectionId.fromUuid(UUID.randomUUID()))) -> browser
+      await(access.open(qsid, request, ConnectionId.fromUuid(UUID.randomUUID()))) -> browser
     }
     def offered(provider: JdbcBrowserPersistence[Future, String], snapshots: BrowserView[String] => Option[ViewSnapshotSession[Future, String]],
       decorated: Option[Boolean] = None): Boolean = {
@@ -5269,14 +5267,12 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           clock = () => db.clock.get()
         )
         try {
-          val configured = browser.configure(
-            SpoonbillServiceConfig[Future, String, Any](stateLoader = StateLoader.default("fresh"), document = page => Html(body(div(page))))
-          )
+          val access = browser.bundle().access
           def guard(rawBinding: BrowserBindingSecret, id: Qsid): SessionGuard[Future, String] = {
             val (_, token, _) = retentionLogin(db, provider, rawBinding, id, 600)
             val cookies = Seq(browser.configuration.bindingCookieName + "=" + rawBinding.reveal, browser.configuration.sessionCookieName + "=" + token.reveal)
             val request = Request(Request.Method.Get, PathAndQuery.Root, Seq("Origin" -> origin), None, Stream.empty[Future, Bytes], cookies.mkString("; "))
-            await(configured.sessionAccessControl.get.open(id, request, ConnectionId.fromUuid(UUID.randomUUID())))
+            await(access.open(id, request, ConnectionId.fromUuid(UUID.randomUUID())))
           }
           val (one, two) = (guard(binding, qsid), guard(secondBinding, secondView))
           val clockRow   = new db.HeldLock("SELECT 1 FROM spoonbill_auth_clock WHERE realm=? AND namespace='session' FOR UPDATE", _.setString(1, db.realm))

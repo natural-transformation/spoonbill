@@ -29,6 +29,7 @@ import spoonbill.server.{
   SessionGuard,
   spoonbillService,
   SpoonbillService,
+  SessionMode,
   SpoonbillServiceConfig,
   StateLoader,
   WebSocketRequest,
@@ -198,10 +199,9 @@ object SensitiveAcknowledgementBrowserFixture {
                 )
               )
             ),
-          sessionAccessControl = Some(control),
           // Guarded transport requires an exact allowed origin, even though
           // this synthetic guard needs no account or authentication ceremony.
-          authenticationCompletion = Some(
+          sessionMode = SessionMode.CustomGuard(control, Some(
             AuthenticationCompletionConfig[Future](
               bindingCookieName = "fixture-binding",
               sessionCookieName = "fixture-session",
@@ -211,7 +211,7 @@ object SensitiveAcknowledgementBrowserFixture {
               deliver = (_, _) => Future.successful(None),
               logout = (_, _) => Future.unit
             )
-          ),
+          )),
           heartbeatInterval = 1.minute,
           reporter = silentReporter
         )

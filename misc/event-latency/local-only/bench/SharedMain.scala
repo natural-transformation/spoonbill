@@ -65,7 +65,8 @@ object SharedMain {
         .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity),
       snapshots = setup.snapshots
     )
-    val config = browser.configure(
+    val config = configureBrowser(
+      browser,
       SpoonbillServiceConfig[Future, Counter, Any](
         stateLoader = StateLoader.default(Counter(0)),
         document = CounterPage.document

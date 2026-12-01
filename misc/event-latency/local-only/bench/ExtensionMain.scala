@@ -59,12 +59,13 @@ object ExtensionMain {
           allowed = (_, _) => true,
           connected = (state, _, _) => state
         )
-        new BrowserAuthentication[Future, Counter, String](
+        val browser = new BrowserAuthentication[Future, Counter, String](
           persistence,
           presentation,
           BrowserConfiguration.create(GuardedMain.scope, Set(s"http://127.0.0.1:$port"), secureCookies = false)
             .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity)
-        ).configure(base)
+        )
+        configureBrowser(browser, base)
     }
     val route = concat(
       path("bench-stats")(get(complete(s"""{"statesDelivered":${delivered.get()}}"""))),

@@ -13,7 +13,7 @@ import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.effect.{Effect, Queue}
 import spoonbill.internal.ExtensionRuntime
 import spoonbill.internal.TimerTestSupport.{Reports, Worker}
-import spoonbill.server.{SpoonbillServiceConfig, StateLoader}
+import spoonbill.server.{SessionMode, SpoonbillServiceConfig, StateLoader}
 import spoonbill.state.{StateManager, StateStorage}
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.{PathAndQuery, Request}
@@ -47,7 +47,7 @@ class LegacyFailedAttachSpec extends AnyFlatSpec with Matchers {
       stateLoader = StateLoader.default(0),
       document = state => Html(body(state.toString)),
       reporter = new Reports,
-      stateStorage = storage.orNull,
+      sessionMode = SessionMode.Legacy(storage),
       extensions = List(
         Extension[Future, Int, Any]("first")(_ =>
           summon[Effect[Future]].map(setup())(_ => Extension.Handlers[Future, Int, Any]())

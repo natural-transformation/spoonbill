@@ -24,22 +24,7 @@ import spoonbill.internal.DevMode
 import avocet.Id
 import scala.collection.concurrent.TrieMap
 
-abstract class StateStorage[F[_]: Effect, S] {
-
-  /**
-   * Check if state manager for the session is exist
-   */
-  def exists(deviceId: DeviceId, sessionId: SessionId): F[Boolean]
-
-  /**
-   * Create new state manager
-   */
-  def create(deviceId: DeviceId, sessionId: SessionId, topLevelState: S): F[StateManager[F]]
-
-  /**
-   * Restore session manager from storage
-   */
-  def get(deviceId: DeviceId, sessionId: SessionId): F[StateManager[F]]
+abstract class StateStorage[F[_]: Effect, S] extends PresentationStore[F, S] {
 
   /**
    * Marks a session for removal. Implementations must tolerate retries: a

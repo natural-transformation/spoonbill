@@ -27,7 +27,7 @@ import scala.concurrent.duration._
 
 case class SpoonbillServiceConfig[F[_], S, M](
   stateLoader: StateLoader[F, S],
-  stateStorage: spoonbill.state.StateStorage[F, S] = null, // By default it StateStorage.DefaultStateStorage
+  sessionMode: SessionMode[F, S] = SessionMode.Legacy[F, S](),
   http: PartialFunction[HttpRequest[F], F[HttpResponse[F]]] = PartialFunction.empty[HttpRequest[F], F[HttpResponse[F]]],
   router: Router[F, S] = Router.empty[F, S],
   rootPath: Path = PathAndQuery.Root,
@@ -49,9 +49,6 @@ case class SpoonbillServiceConfig[F[_], S, M](
   compressionSupport: Option[DeflateCompressionService[F]] =
     None, // users should use java.util.zip.{Deflater, Inflater} in their service to make sure of the right compression format
   webSocketCompressionEnabled: Boolean = false,
-  sessionAccessControl: Option[SessionAccessControl[F, S]] = None,
-  authenticationCompletion: Option[AuthenticationCompletionConfig[F]] = None,
-  private[spoonbill] val browserSecurityInstallation: Option[spoonbill.auth.BrowserSecurityInstallation[F, S]] = None,
   staticResourceLimits: StaticResourceLimits = StaticResourceLimits(),
   timerSettings: spoonbill.timer.TimerSettings = spoonbill.timer.TimerSettings(),
   // How long a long poll waits for a frame at most before it is answered with

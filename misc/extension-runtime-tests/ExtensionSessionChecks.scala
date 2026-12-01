@@ -66,7 +66,7 @@ object ExtensionSessionChecks {
       document = state => Html(body(div(state))),
       reporter = quiet,
       extensions = extensions,
-      sessionAccessControl = Some(control)
+      sessionMode = SessionMode.CustomGuard(control)
     )
     private val service = new SessionsService(config, new PageService(config))
     private val qsid    = Qsid.of("cancelled-attach", UUID.randomUUID().toString)

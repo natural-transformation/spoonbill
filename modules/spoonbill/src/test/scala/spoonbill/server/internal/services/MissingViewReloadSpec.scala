@@ -13,6 +13,7 @@ import spoonbill.server.{
   SessionAccessControl,
   SessionAccessDenied,
   SessionGuard,
+  SessionMode,
   SpoonbillServiceConfig,
   StateLoader,
   WebSocketResponse
@@ -46,7 +47,7 @@ final class MissingViewReloadSpec extends AnyFlatSpec with Matchers {
     }
     val config = SpoonbillServiceConfig[Future, String, Any](
       stateLoader = StateLoader.default[Future, String]("initial"),
-      sessionAccessControl = Some(control)
+      sessionMode = SessionMode.CustomGuard(control)
     )
     val sessions = new SessionsService[Future, String, Any](config, new PageService[Future, String, Any](config))
     val messaging = new MessagingService[Future](

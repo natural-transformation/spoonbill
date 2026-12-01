@@ -19,6 +19,7 @@ import spoonbill.server.{
   HttpResponse,
   spoonbillService,
   SpoonbillService,
+  SessionMode,
   SpoonbillServiceConfig,
   StateLoader,
   WebSocketRequest,
@@ -108,11 +109,11 @@ final class StandaloneHeaderSafetySpec extends AnyFlatSpec with Matchers {
         BrowserPresentation(() => "public", (_, _) => true, (state, _, _) => state),
         configuration
       )
-      val base = SpoonbillServiceConfig[Future, String, Any](
+      val config = SpoonbillServiceConfig[Future, String, Any](
+        sessionMode = if (guarded) SessionMode.BrowserAuth(browser.bundle()) else SessionMode.Legacy(),
         stateLoader = StateLoader.default[Future, String]("public"),
         document = state => Html(body(div(state)))
       )
-      val config = if (guarded) browser.configure(base) else base
       val handler = Await.result(
         buildServer[Future, Array[Byte]](
           spoonbillService(config),

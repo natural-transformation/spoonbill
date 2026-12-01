@@ -154,7 +154,7 @@ class ExtensionCostSpec extends AsyncFlatSpec with Matchers {
       document =
         state => Html(body(p(state), button("Act", event("click")(access => access.transition(_ => "clicked"))))),
       extensions = extensions,
-      sessionAccessControl = Some(control)
+      sessionMode = SessionMode.CustomGuard(control)
     )(executionContext)
     val service  = new SessionsService(config, new PageService(config))
     val qsid     = Qsid.of("cost-device", UUID.randomUUID().toString)
@@ -252,7 +252,7 @@ class ExtensionCostSpec extends AsyncFlatSpec with Matchers {
       stateLoader = StateLoader.default("initial"),
       document = state => Html(body(p(state))),
       extensions = extensions,
-      sessionAccessControl = Some(control)
+      sessionMode = SessionMode.CustomGuard(control)
     )(executionContext)
     val service = new SessionsService(config, new PageService(config))
     val qsid    = Qsid.of("cost-device", UUID.randomUUID().toString)

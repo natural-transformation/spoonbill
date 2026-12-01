@@ -12,6 +12,7 @@ import spoonbill.server.{
   AuthenticationCompletionConfig,
   SessionAccessControl,
   SessionGuard,
+  SessionMode,
   SpoonbillServiceConfig,
   StateLoader,
   WebSocketResponse
@@ -198,20 +199,21 @@ final class ZioHttpLifecycleSpec extends AnyFlatSpec with Matchers {
         None
       }
     }
+    val completion = AuthenticationCompletionConfig[AppTask](
+      bindingCookieName = "test-binding",
+      sessionCookieName = "test-session",
+      allowedOrigins = Set("http://localhost"),
+      secureCookies = false,
+      cookieMaxAgeSeconds = 60L,
+      deliver = (_, _) => ZIO.succeed(None),
+      logout = (_, _) => ZIO.unit
+    )
     val config = SpoonbillServiceConfig[AppTask, String, Any](
       stateLoader = StateLoader[AppTask, String]((_, _) => ZIO.fail(new IllegalStateException("no rebuild"))),
-      stateStorage = StateStorage.ephemeral[AppTask, String](16),
-      sessionAccessControl = Some(control),
-      webSocketProtocolsEnabled = false,
-      authenticationCompletion = Some(AuthenticationCompletionConfig[AppTask](
-        bindingCookieName = "test-binding",
-        sessionCookieName = "test-session",
-        allowedOrigins = Set("http://localhost"),
-        secureCookies = false,
-        cookieMaxAgeSeconds = 60L,
-        deliver = (_, _) => ZIO.succeed(None),
-        logout = (_, _) => ZIO.unit
-      ))
+      sessionMode = SessionMode.CustomGuard(
+        control, Some(completion), bootstrapStorage = Some(StateStorage.ephemeral[AppTask, String](16))
+      ),
+      webSocketProtocolsEnabled = false
     )
     val routes = new ZioHttpSpoonbill[Any].service(config)
     val program = ZIO.scoped {

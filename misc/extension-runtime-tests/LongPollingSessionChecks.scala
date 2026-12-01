@@ -71,7 +71,7 @@ object LongPollingSessionChecks {
       stateLoader = StateLoader.default(0),
       document = state => Html(body(button("Add", event("click")(access => access.transition(_ + 1))), p(s"count $state"))),
       reporter = quiet,
-      stateStorage = storage.orNull,
+      sessionMode = SessionMode.Legacy(storage),
       extensions = List(Extension[F, Int, Any]("held") { _ =>
         F.map(F.flatMap(F.delay(built.incrementAndGet()))(_ => setup()))(_ => Extension.Handlers[F, Int, Any]())
       })

@@ -45,7 +45,7 @@ object BoundedPresentationStore {
 final class BoundedPresentationStore[F[_], S](
   limits: BoundedPresentationStore.Limits,
   clock: () => Instant
-)(using F: Effect[F]) {
+)(using F: Effect[F]) extends PresentationStore[F, S] {
   import BoundedPresentationStore.*
   import PresentationMachine.Phase
   private type Entry = PresentationMachine.Entry
@@ -176,25 +176,20 @@ final class BoundedPresentationStore[F[_], S](
     }
   }
 
-  val storage: StateStorage[F, S] = new StateStorage[F, S] {
-    def exists(deviceId: DeviceId, sessionId: SessionId): F[Boolean] = effect { time =>
-      val qsid = Qsid(deviceId, sessionId)
-      entries.get(qsid) match {
-        case Some(entry) if expired(entry, time) => entries -= qsid; false
-        case entry                               => entry.isDefined
-      }
+  def exists(deviceId: DeviceId, sessionId: SessionId): F[Boolean] = effect { time =>
+    val qsid = Qsid(deviceId, sessionId)
+    entries.get(qsid) match {
+      case Some(entry) if expired(entry, time) => entries -= qsid; false
+      case entry                               => entry.isDefined
     }
-    def create(deviceId: DeviceId, sessionId: SessionId, state: S): F[StateManager[F]] =
-      bootstrap(Qsid(deviceId, sessionId), state)
-    def get(deviceId: DeviceId, sessionId: SessionId): F[StateManager[F]] = effect { time =>
-      val qsid  = Qsid(deviceId, sessionId)
-      val entry = entries.getOrElse(qsid, reject(Error.Missing))
-      checked(qsid, entry.token, time)
-      manager(qsid, entry.token)
-    }
-    // v3 removal carries no owner identity, so it cannot safely revoke even a
-    // bootstrap that a newer setup may own. Lease cleanup owns all removal.
-    def remove(deviceId: DeviceId, sessionId: SessionId): Unit = ()
+  }
+  def create(deviceId: DeviceId, sessionId: SessionId, state: S): F[StateManager[F]] =
+    bootstrap(Qsid(deviceId, sessionId), state)
+  def get(deviceId: DeviceId, sessionId: SessionId): F[StateManager[F]] = effect { time =>
+    val qsid  = Qsid(deviceId, sessionId)
+    val entry = entries.getOrElse(qsid, reject(Error.Missing))
+    checked(qsid, entry.token, time)
+    manager(qsid, entry.token)
   }
 
   def resources: F[Resources] = F.delay {

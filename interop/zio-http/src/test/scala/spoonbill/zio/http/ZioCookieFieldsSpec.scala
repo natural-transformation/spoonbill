@@ -5,7 +5,6 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
 import zio.{Unsafe, ZIO}
 
 final class ZioCookieFieldsSpec extends AnyFlatSpec with Matchers {
@@ -13,15 +12,7 @@ final class ZioCookieFieldsSpec extends AnyFlatSpec with Matchers {
 
   "ZIO raw Cookie fields" should "reject conflicting and malformed authentication fields before delivery" in {
     val deliveries = new AtomicInteger()
-    val base = config()
-    val configured = base.copy(authenticationCompletion = base.authenticationCompletion.map(_.copy(
-      deliver = (_, binding) => ZIO.succeed {
-        deliveries.incrementAndGet()
-        if (BrowserBindingSecret.fromString(Binding).contains(binding))
-          BrowserSessionToken.fromString(Token).toOption
-        else None
-      }
-    )))
+    val configured = config(onDelivery = () => { deliveries.incrementAndGet(); () })
     val program = withServer(routes(configured)) { port =>
       RawHttpConnection.open(port).flatMap { connection =>
         def request(fields: Seq[String]) = connection.exchange("POST", "/auth/complete",

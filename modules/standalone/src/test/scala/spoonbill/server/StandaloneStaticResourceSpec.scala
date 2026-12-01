@@ -119,11 +119,12 @@ final class StandaloneStaticResourceSpec extends AnyFlatSpec with Matchers {
       )
       val browser = new BrowserAuthentication[Future, String, String](provider,
         BrowserPresentation(() => "public", (_, _) => true, (state, _, _) => state), configuration)
-      val base = SpoonbillServiceConfig[Future, String, Any](
+      val config = SpoonbillServiceConfig[Future, String, Any](
+        sessionMode = if (guarded) SessionMode.BrowserAuth(browser.bundle()) else SessionMode.Legacy(),
         stateLoader = StateLoader.default[Future, String]("public"),
         staticResourceLimits = StaticResourceLimits(maxCacheEntries = 2, maxCacheBytes = 32)
       )
-      try serving(spoonbillService(if (guarded) browser.configure(base) else base)) { address =>
+      try serving(spoonbillService(config)) { address =>
         for (index <- 0 until 40) get(address, s"/static/absent-$index") shouldBe (404 -> "Not found")
         val clientAsset = get(address, "/static/spoonbill-client.min.js")
         clientAsset._1 shouldBe 200

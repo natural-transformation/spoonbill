@@ -2,8 +2,8 @@
 
 `CoreGuardedSessionBenchmark.scala` is compiled unchanged against baseline and
 candidate, with exactly one version of `CoreResponseAccess.scala` adapting the
-response and guard APIs. Every operation
-initializes ephemeral state, creates a real guarded session through
+response and guard APIs. The matching `configureGuard.scala` installs the guard
+and its ephemeral storage. Every operation creates a real guarded session through
 `SessionsService` and `MessagingService`, consumes its first live output frame,
 and completes disposal. Baseline closes application input; candidate executes the
 explicit response finalizer. Both await the guard-close signal and assert the
@@ -34,13 +34,17 @@ Compile through each checkout's repository Nix flake; no build-file edits:
 ```sh
 env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --command \
   sbt -Dsbt.server.autostart=false \
-  'set spoonbill / Test / unmanagedSources ++= Seq(file("misc/websocket-performance/CoreGuardedSessionBenchmark.scala"), file("misc/websocket-performance/candidate/CoreResponseAccess.scala"))' \
+  'set spoonbill / Test / unmanagedSources ++= Seq(file("misc/websocket-performance/CoreGuardedSessionBenchmark.scala"), file("misc/websocket-performance/candidate/CoreResponseAccess.scala"), file("misc/performance-support/session-mode/configureGuard.scala"))' \
   'spoonbill/Test/compile' \
   'export spoonbill/Test/fullClasspath'
 ```
 
 Copy this fixture directory unchanged into the baseline export. For baseline use
 that checkout and the `baseline/CoreResponseAccess.scala` factory.
+Copy the matching `configureGuard.scala` from `misc/performance-support/` into
+each export. Use `session-mode/` if the checkout contains
+`modules/spoonbill/src/main/scala/spoonbill/server/SessionMode.scala`. For
+earlier checkouts, use `separate-session-fields/` in the compile command.
 The fixture uses the package names and the id types of 12.0. When
 `misc/performance-support/package-layout.sh` prints `before-12` for a checkout,
 copy `misc/performance-support/before-12/` into it too and add

@@ -31,10 +31,11 @@ import spoonbill.server.{
   SessionAccessControl,
   SessionAccessDenied,
   SessionGuard,
+  SessionMode,
   SpoonbillServiceConfig
 }
 import spoonbill.server.internal.{BadRequestException, Cookies}
-import spoonbill.state.{GuardedStateManager, StateDeserializer, StateManager, StateSerializer, StateStorage}
+import spoonbill.state.{GuardedStateManager, PresentationStore, StateDeserializer, StateManager, StateSerializer, StateStorage}
 import spoonbill.web.{PathAndQuery, Request}
 import spoonbill.web.Request.Head
 
@@ -53,6 +54,24 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
 
   type App        = ApplicationInstance[F, S, M]
   type Extensions = ExtensionRuntime[F, S, M]
+
+  private sealed trait SessionStores
+  private final case class LegacyStore(storage: StateStorage[F, S]) extends SessionStores
+  private final case class GuardedStore(
+    access: SessionAccessControl[F, S],
+    presentation: PresentationStore[F, S],
+    // Custom guards delegate removal to the service. Browser guards release
+    // their own fenced leases and retain failed provider releases for maintenance.
+    cleanup: Option[StateStorage[F, S]]
+  ) extends SessionStores
+
+  private val stores: SessionStores = config.sessionMode match {
+    case SessionMode.Legacy(storage) => LegacyStore(storage.getOrElse(StateStorage[F, S]()))
+    case SessionMode.CustomGuard(access, _, bootstrap) =>
+      val storage = bootstrap.getOrElse(StateStorage.ephemeral[F, S]())
+      GuardedStore(access, storage, Some(storage))
+    case SessionMode.BrowserAuth(bundle) => GuardedStore(bundle.access, bundle.presentationStore, None)
+  }
 
   private val apps = AsyncTable.unsafeCreateEmpty[F, Qsid, App]
   private type Metadata = SessionRegistryMachine.State[Qsid, ConnectionId, PathAndQuery]
@@ -111,7 +130,7 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
     Request.withPathAndQuery(current, path)
   }
 
-  private def retryStorageRemoval(qsid: Qsid): F[Unit] = Effect[F].delay {
+  private def retryStorageRemoval(qsid: Qsid, stateStorage: StateStorage[F, S]): F[Unit] = Effect[F].delay {
     // Called only after claiming this attachment: a retry cannot race a newer
     // local owner. Keep external storage effects outside the metadata monitor.
     if (registryMonitor.synchronized(SessionRegistryMachine.needsRemoval(metadata, qsid))) {
@@ -138,38 +157,18 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
    */
   def initAppState(qsid: Qsid, rh: Head): F[S] =
     for {
-      bootstrapPath <- Effect[F].delay(Option.when(config.sessionAccessControl.nonEmpty)(checkedApplicationPath(rh.pq)))
+      bootstrapPath <- Effect[F].delay(Option.when(config.sessionMode.accessControl.nonEmpty)(checkedApplicationPath(rh.pq)))
       defaultState  <- config.stateLoader(qsid.deviceId, rh)
       state <- config.router.toState
                  .lift(rh.pq)
                  .fold(Effect[F].pure(defaultState))(f => f(defaultState))
-      _ <- config.sessionAccessControl.fold(Effect[F].unit)(control => required(control.authorizeHttp(rh, state)))
-      _ <- config.sessionAccessControl.flatMap(_.prepareHttp(qsid, rh, state)).fold(Effect[F].unit)(required(_))
-      // An unguarded page reserves its fresh-page record while its state is
-      // stored, so that no stored state is without a record. A reservation
-      // does not expire: no sweep can take the record of a write that still
-      // runs. The record and its lifetime start when the state is stored. A
-      // write that fails or is cancelled ends the reservation, and a state
-      // that it left in a storage local to this process is dropped; a
-      // repository is never asked to delete (the review at fe313e1a). The
-      // reservation and the call of the storage are inside the scope of the
-      // finalizer: a storage that throws before it returns an effect, as a
-      // repository's callback may, and a cancel right after the reservation
-      // end it as well (the review at b6194262).
-      _ <- Effect[F].guarantee(
-             Effect[F]
-               .delay(if (config.sessionAccessControl.isEmpty) updateMetadata(SessionRegistryMachine.storing(_, qsid)))
-               .flatMap(_ => Effect[F].delayAsync(stateStorage.create(qsid.deviceId, qsid.sessionId, state)))
-               .flatMap { _ =>
-                 Effect[F].delay {
-                   if (config.sessionAccessControl.isEmpty)
-                     updateMetadata(metadata => SessionRegistryMachine.rendered(metadata, qsid, nanoTime()))
-                 }
-               }
-           )(Effect[F].delay(if (config.sessionAccessControl.isEmpty) endReservation(qsid)))
-      // The cleanup runs to its end: a record that it gave out for removal
-      // must not stay releasing because the render was cancelled.
-      _ <- Effect[F].uncancelable(Effect[F].delay(if (config.sessionAccessControl.isEmpty) expireFreshPages()))
+      _ <- config.sessionMode.accessControl.fold(Effect[F].unit)(control => required(control.authorizeHttp(rh, state)))
+      _ <- config.sessionMode.accessControl.flatMap(_.prepareHttp(qsid, rh, state)).fold(Effect[F].unit)(required(_))
+      _ <- stores match {
+             case LegacyStore(storage) => storeLegacyPage(qsid, state, storage)
+             case guarded: GuardedStore =>
+               Effect[F].delayAsync(guarded.presentation.create(qsid.deviceId, qsid.sessionId, state)).map(_ => ())
+           }
       _ <- Effect[F].delay {
              bootstrapPath.foreach { path =>
                registryMonitor.synchronized {
@@ -178,6 +177,22 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
              }
            }
     } yield state
+
+  /**
+   * Reserve the fresh-page record before the write so an attach sees both or
+   * neither. On failure or cancellation, end the reservation and drop any
+   * process-local state. The write stays inside the finalizer's scope even if
+   * the storage throws before returning its effect.
+   */
+  private def storeLegacyPage(qsid: Qsid, state: S, storage: StateStorage[F, S]): F[Unit] =
+    Effect[F].guarantee(
+      Effect[F].delay(updateMetadata(SessionRegistryMachine.storing(_, qsid)))
+        .flatMap(_ => Effect[F].delayAsync(storage.create(qsid.deviceId, qsid.sessionId, state)))
+        .flatMap(_ => Effect[F].delay(updateMetadata(SessionRegistryMachine.rendered(_, qsid, nanoTime()))))
+    )(Effect[F].delay(endReservation(qsid, storage))).flatMap { _ =>
+      // Finish every removal this sweep claimed even if the render is cancelled.
+      Effect[F].uncancelable(Effect[F].delay(expireFreshPages(storage)))
+    }
 
   def getApp(qsid: Qsid): F[Option[App]] =
     apps.getImmediately(qsid)
@@ -191,7 +206,7 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
    * this process is dropped, since no browser has its page. A storage over a
    * repository is never asked to delete.
    */
-  private def endReservation(qsid: Qsid): Unit = {
+  private def endReservation(qsid: Qsid, stateStorage: StateStorage[F, S]): Unit = {
     val reserved = registryMonitor.synchronized {
       val (next, ended) = SessionRegistryMachine.storeEnded(metadata, qsid)
       metadata = next
@@ -216,7 +231,7 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
    * so every attach of its session is told to reload and no attach reads the
    * storage. From any other storage nothing is removed.
    */
-  private def expireFreshPages(): Unit = {
+  private def expireFreshPages(stateStorage: StateStorage[F, S]): Unit = {
     val removing = registryMonitor.synchronized {
       val (next, keys) =
         SessionRegistryMachine.expireFresh(metadata, nanoTime(), freshLifetime, 100, removes = stateStorage.localToProcess)
@@ -275,15 +290,15 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
     page: Option[UUID] = None,
     activity: Option[Stream[F, Unit]] = None
   ): F[SessionStart[F]] =
-    config.sessionAccessControl match {
+    stores match {
       // A guarded page has no fresh-page record, so its claim finds none, and a
       // poll never builds its view.
-      case Some(_)
+      case _: GuardedStore
           if transport == PollAdmissionMachine.Transport.Poll &&
             !PollAdmissionMachine.goesOn(transport, claimFresh(qsid, transport)) =>
         incomingStream.cancel().recover { case _ => () }.map(_ => SessionStart.Reload[F](): SessionStart[F])
-      case Some(control) => createGuarded(qsid, rh, incomingStream, control)
-      case None          => createLegacy(qsid, rh, incomingStream, transport, page, activity)
+      case guarded: GuardedStore => createGuarded(qsid, rh, incomingStream, guarded)
+      case LegacyStore(storage)  => createLegacy(qsid, rh, incomingStream, transport, page, activity, storage)
     }
 
   /**
@@ -348,7 +363,7 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
     qsid: Qsid,
     rh: Head,
     incoming: Stream[F, String],
-    control: SessionAccessControl[F, S]
+    store: GuardedStore
   ): F[SessionStart[F]] = {
     val connectionId      = ConnectionId.fromUuid(UUID.randomUUID())
     val lifecycle = new AtomicReference(GuardedSessionMachine.State())
@@ -510,13 +525,13 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
             attempt(Effect[F].delay(takeGuard()).flatMap(_.fold(Effect[F].unit)(guard => required(guard.close()))))
           case Stage.DestroyExtensions => attempt(extensionsRef.get().fold(Effect[F].unit)(_.destroy()))
           case Stage.RemoveStorage =>
-            if (GuardedSessionMachine.ownsStorage(lifecycle.get())) {
-              Effect[F].delay(stateStorage.remove(qsid.deviceId, qsid.sessionId)).recover { case error =>
+            store.cleanup.filter(_ => GuardedSessionMachine.ownsStorage(lifecycle.get())).fold(Effect[F].unit) { storage =>
+              Effect[F].delay(storage.remove(qsid.deviceId, qsid.sessionId)).recover { case error =>
                 updateMetadata(state => SessionRegistryMachine.removalFailed(state, qsid))
                 config.reporter.error("Guarded storage cleanup failed; retry required before restoration", error)
                 ()
               }
-            } else Effect[F].unit
+            }
           case Stage.RemoveApplication => attempt(apps.remove(qsid))
           case Stage.ReleaseAttachment => Effect[F].delay { updateMetadata(state => SessionRegistryMachine.release(state, qsid, connectionId)); () }
         }
@@ -525,10 +540,10 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
     }
 
     def create(): F[SessionStart[F]] = for {
-      localExists <- stateStorage.exists(qsid.deviceId, qsid.sessionId)
+      localExists <- store.presentation.exists(qsid.deviceId, qsid.sessionId)
       guard <- required(
-                 (if (localExists) control.open(qsid, rh, connectionId)
-                  else control.resume(qsid, rh, connectionId).getOrElse(Effect[F].fail(MissingLocalView)))
+                 (if (localExists) store.access.open(qsid, rh, connectionId)
+                  else store.access.resume(qsid, rh, connectionId).getOrElse(Effect[F].fail(MissingLocalView)))
                    .flatMap(registerGuard)
                )
       snapshots      = guard.viewSnapshots
@@ -556,7 +571,7 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
                                             Effect[F].pure(StateManager.cached[F](Map(avocet.Id.TopLevel -> restored)))
                                           case None =>
                                             for {
-                                              local <- stateStorage.get(qsid.deviceId, qsid.sessionId)
+                                              local <- store.presentation.get(qsid.deviceId, qsid.sessionId)
                                               _     <- Effect[F].delay(transition(GuardedSessionMachine.Event.AcquireStorage))
                                               _     <- local.write(avocet.Id.TopLevel, restored)
                                             } yield local
@@ -568,8 +583,8 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
                                   }
                            } yield manager
                          } else {
-                           stateStorage.exists(qsid.deviceId, qsid.sessionId).flatMap {
-                             case true  => stateStorage.get(qsid.deviceId, qsid.sessionId)
+                           store.presentation.exists(qsid.deviceId, qsid.sessionId).flatMap {
+                             case true  => store.presentation.get(qsid.deviceId, qsid.sessionId)
                              case false => Effect[F].fail(MissingLocalView)
                            }
                          }
@@ -747,7 +762,7 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
         throw new SessionAccessDenied
       transition(GuardedSessionMachine.Event.Claim)
     }.flatMap { _ =>
-      retryStorageRemoval(qsid)
+      store.cleanup.fold(Effect[F].unit)(retryStorageRemoval(qsid, _))
         .flatMap(_ => create())
         .map[SessionStart[F]] { started =>
           transition(GuardedSessionMachine.Event.Attach)
@@ -791,7 +806,8 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
     incomingStream: Stream[F, String],
     transport: PollAdmissionMachine.Transport,
     page: Option[UUID],
-    activity: Option[Stream[F, Unit]]
+    activity: Option[Stream[F, Unit]],
+    stateStorage: StateStorage[F, S]
   ): F[SessionStart[F]] = {
     val (incomingConsumed, managedIncomingStream) = incomingStream.handleConsumed
     val incomingHub: Hub[F, String]               = Hub(managedIncomingStream)
@@ -1118,11 +1134,6 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
         }.map(_ => SessionStart.Reload[F](): SessionStart[F])
     })))
   }
-
-  private val stateStorage =
-    if (config.stateStorage == null && config.sessionAccessControl.nonEmpty) StateStorage.ephemeral[F, S]()
-    else if (config.stateStorage == null) StateStorage[F, S]()
-    else config.stateStorage
 
   private val scheduler = new Scheduler[F]()
 }

@@ -87,15 +87,14 @@ object CoreGuardedSessionBenchmark {
         })
       }
     }
-    val config = SpoonbillServiceConfig[Future, String, Any](
+    val base = SpoonbillServiceConfig[Future, String, Any](
       stateLoader = StateLoader.default[Future, String]("initial"),
-      // One bounded retired snapshot, no disk persistence or growing view IDs.
-      stateStorage = StateStorage.ephemeral[Future, String](1),
-      sessionAccessControl = Some(control),
       sessionIdleTimeout = 5.minutes,
       heartbeatInterval = 5.minutes,
       reporter = reporter
     )
+    // Retain at most one snapshot in either version of the service configuration.
+    val config = configureGuard(base, control, StateStorage.ephemeral[Future, String](1))
     val sessions = new SessionsService[Future, String, Any](config, new PageService[Future, String, Any](config))
     val messaging = new MessagingService[Future](reporter, new CommonService[Future], sessions, None, 1.second)
     val qsid = Qsid(DeviceId.fromString("benchmark-device").get, SessionId.fromString("benchmark-view").get)

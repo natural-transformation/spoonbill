@@ -19,6 +19,7 @@ import spoonbill.server.{
   HttpResponse,
   spoonbillService,
   SpoonbillService,
+  SessionMode,
   SpoonbillServiceConfig,
   StateLoader,
   WebSocketRequest,
@@ -175,7 +176,7 @@ object RendererAcceptanceBrowserFixture {
           if (scenario == "resume-long" || unicode) 30.seconds
           else if (resume) 6.seconds
           else 60.seconds,
-        stateStorage = storage,
+        sessionMode = SessionMode.Legacy(Some(storage)),
         reporter = silentReporter
       )
     )

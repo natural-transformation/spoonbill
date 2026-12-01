@@ -63,7 +63,7 @@ class SensitiveHistoryBarrierSpec extends AsyncFlatSpec with Matchers {
         case path if path == next => _ => { routeEntered.trySuccess(()); finishRoute.future }
       }),
       document = state => Html(body(div(state), SensitiveRegion[spoonbill.Context.Binding[Future, String, Any]](region))),
-      sessionAccessControl = Some(control)
+      sessionMode = SessionMode.CustomGuard(control)
     )(executionContext)
     val service = new SessionsService(config, new PageService(config))
     val qsid = Qsid.of("history-device", UUID.randomUUID().toString)

@@ -1,8 +1,6 @@
 package spoonbill.auth
 
 import avocet.Id
-import avocet.dsl.*
-import avocet.dsl.html.*
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
@@ -122,12 +120,7 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
         None
       }
     )
-    val configured = browser.configure(
-      SpoonbillServiceConfig[Future, String, Any](
-        stateLoader = StateLoader.default("fresh"),
-        document = state => Html(body(div(state)))
-      )
-    )
+    val bundle = browser.bundle()
     val viewKey = Qsid.of("device", "view")
     def request(binding: String = "b" * 43, session: Option[String] = None): HttpRequest[Future] = Request(
       Request.Method.Get,
@@ -140,14 +133,14 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
     def open(qsid: Qsid = viewKey): SessionGuard[Future, String] = openOwned(qsid)._1
     def openOwned(qsid: Qsid, binding: String = "b" * 43): (SessionGuard[Future, String], ConnectionId) = {
       val owner = ConnectionId.fromUuid(new UUID(0L, ids.incrementAndGet()))
-      val guard = await(configured.sessionAccessControl.get.open(qsid, request(binding), owner))
+      val guard = await(bundle.access.open(qsid, request(binding), owner))
       guard.applicationStateInitialization match {
         case ApplicationStateInitialization.Retained() => ()
         case ApplicationStateInitialization.Reconstructed(acknowledge) => await(acknowledge())
       }
       guard -> owner
     }
-    def manager = await(configured.stateStorage.get(viewKey.deviceId, viewKey.sessionId))
+    def manager = await(bundle.presentationStore.get(viewKey.deviceId, viewKey.sessionId))
     def close(): Unit = {
       releaseFails.set(false); authorizeFails.set(false); factoryFails.set(false)
       releaseDelay.get().foreach(_.trySuccess(())); authorizeDelay.get().foreach(_.trySuccess(()))
@@ -433,7 +426,7 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
       val held = Promise[Unit]()
       f.authorizeHold.set(Some(owner -> held))
       val denied = guard.authorize("fresh")
-      val reconnect = f.configured.sessionAccessControl.get
+      val reconnect = f.bundle.access
         .resume(f.viewKey, f.request(), ConnectionId.fromUuid(new UUID(0L, 77L))).get
       reconnect.isCompleted shouldBe false
       held.failure(f.authorizeError)
@@ -463,7 +456,7 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
       held.success(())
       await(running)
       await(queued)
-      val resumed = await(f.configured.sessionAccessControl.get
+      val resumed = await(f.bundle.access
         .resume(f.viewKey, f.request(), ConnectionId.fromUuid(new UUID(0L, 78L))).get)
       resumed.applicationStateInitialization match {
         case ApplicationStateInitialization.Retained() => ()
@@ -496,7 +489,7 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
     // The same binding without a session cookie is an anonymous browser.
     await(f.browser.currentPrincipal(f.request())) shouldBe Right(None)
     await(f.browser.currentPrincipal(f.request(session = Some("malformed")))) shouldBe Left(BrowserFailure.Denied)
-    val access = f.configured.sessionAccessControl.get
+    val access = f.bundle.access
     await(access.authorizeHttp(f.request(), "fresh"))
     intercept[SessionAccessDenied](await(access.authorizeHttp(f.request(session = Some("malformed")), "fresh")))
   }

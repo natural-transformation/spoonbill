@@ -73,7 +73,7 @@ class GuardedEventObservationSpec extends AsyncFlatSpec with Matchers {
       stateLoader = StateLoader.default("initial"),
       document = state =>
         Html(body(p(state), button("Act", event("click")(access => access.transition(_ => "clicked"))))),
-      sessionAccessControl = Some(control)
+      sessionMode = SessionMode.CustomGuard(control)
     )(executionContext)
     val service  = new SessionsService(config, new PageService(config))
     val qsid     = Qsid.of("observation-device", UUID.randomUUID().toString)

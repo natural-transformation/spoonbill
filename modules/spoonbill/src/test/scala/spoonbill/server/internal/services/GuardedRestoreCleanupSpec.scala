@@ -8,7 +8,15 @@ import scala.concurrent.Future
 import spoonbill.Qsid
 import spoonbill.effect.{Effect, Queue}
 import spoonbill.core.security.Identifiers.ConnectionId
-import spoonbill.server.{ApplicationStateInitialization, SessionAccessControl, SessionAccessDenied, SessionGuard, SpoonbillServiceConfig, StateLoader}
+import spoonbill.server.{
+  ApplicationStateInitialization,
+  SessionAccessControl,
+  SessionAccessDenied,
+  SessionGuard,
+  SessionMode,
+  SpoonbillServiceConfig,
+  StateLoader
+}
 import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.state.{StateManager, StateStorage}
 import spoonbill.state.javaSerialization.*
@@ -46,8 +54,7 @@ class GuardedRestoreCleanupSpec extends AsyncFlatSpec with Matchers {
   private def service(storage: PromotingStorage, control: SessionAccessControl[Future, String]) = {
     val config = SpoonbillServiceConfig[Future, String, Any](
       stateLoader = StateLoader.default[Future, String]("public"),
-      stateStorage = storage,
-      sessionAccessControl = Some(control)
+      sessionMode = SessionMode.CustomGuard(control, bootstrapStorage = Some(storage))
     )(executionContext)
     new SessionsService[Future, String, Any](config, new PageService[Future, String, Any](config))
   }

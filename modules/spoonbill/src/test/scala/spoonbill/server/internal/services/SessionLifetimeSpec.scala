@@ -11,7 +11,15 @@ import spoonbill.{Extension, Qsid}
 import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.effect.{Effect, Queue}
 import spoonbill.core.security.Identifiers.ConnectionId
-import spoonbill.server.{ApplicationStateInitialization, SessionAccessControl, SessionAccessDenied, SessionGuard, SpoonbillServiceConfig, StateLoader}
+import spoonbill.server.{
+  ApplicationStateInitialization,
+  SessionAccessControl,
+  SessionAccessDenied,
+  SessionGuard,
+  SessionMode,
+  SpoonbillServiceConfig,
+  StateLoader
+}
 import spoonbill.state.{StateDeserializer, StateManager, StateSerializer, StateStorage}
 import spoonbill.state.javaSerialization.*
 import spoonbill.testExecution.defaultExecutor
@@ -61,9 +69,8 @@ class SessionLifetimeSpec extends AnyFlatSpec with Matchers {
       }
       val config = SpoonbillServiceConfig[Future, Int, Unit](
         stateLoader = StateLoader.default(0),
-        stateStorage = storage,
         document = state => Html(body(div(state.toString))),
-        sessionAccessControl = Some(control),
+        sessionMode = SessionMode.CustomGuard(control, bootstrapStorage = Some(storage)),
         extensions = List(Extension.pure[Future, Int, Unit]("record")(_ =>
           Extension.Handlers[Future, Int, Unit](onDestroy = _ => { order :+= "extension"; Future.unit })))
       )

@@ -65,7 +65,7 @@ class DurableApplicationRouteSpec extends AsyncFlatSpec with Matchers {
         Future.successful(State("home", request.cookie("marker").getOrElse("") + ":" + request.header("X-Marker").getOrElse("")))
       },
       router = router, document = state => Html(body(div(state.page), div(state.requestMarker))),
-      sessionAccessControl = Some(control)
+      sessionMode = SessionMode.CustomGuard(control)
     )(executionContext)
     val service = new SessionsService(config, new PageService(config))
 

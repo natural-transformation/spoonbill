@@ -37,20 +37,20 @@ private[spoonbill] final class ServerSideRenderingService[F[_]: Effect, S, M](
       qsid  <- sessionsService.initSession(request)
       state <- sessionsService.initAppState(qsid, request)
       // Check access before constructing or rendering the document.
-      _ <- config.sessionAccessControl.fold(Effect[F].unit)(_.authorizeHttp(request, state))
+      _ <- config.sessionMode.accessControl.fold(Effect[F].unit)(_.authorizeHttp(request, state))
       rc     = new Html5RenderContext[F, S, M](config.presetIds)
       proxy  = pageService.setupStatelessProxy(rc, qsid)
       _      = rc.builder.append("<!DOCTYPE html>\n")
       _      = config.document(state)(proxy)
       rendered = rc.mkString
       // Preserve the earlier check and revalidate before releasing rendered output.
-      _ <- config.sessionAccessControl.fold(Effect[F].unit)(_.authorizeHttp(request, state))
+      _ <- config.sessionMode.accessControl.fold(Effect[F].unit)(_.authorizeHttp(request, state))
       response <- HttpResponse(
                     Status.Ok,
                     rendered,
                     Seq(
                       Headers.ContentTypeHtmlUtf8,
-                      if (config.sessionAccessControl.nonEmpty) "Cache-Control" -> "no-store" else Headers.CacheControlNoCache,
+                      if (config.sessionMode.accessControl.nonEmpty) "Cache-Control" -> "no-store" else Headers.CacheControlNoCache,
                       Headers.setCookie(
                         Cookies.DeviceId,
                         qsid.deviceId.value,

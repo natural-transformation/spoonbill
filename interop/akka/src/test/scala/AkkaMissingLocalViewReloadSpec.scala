@@ -16,7 +16,14 @@ import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import spoonbill.Qsid
 import spoonbill.core.security.Identifiers.ConnectionId
-import spoonbill.server.{AuthenticationCompletionConfig, SessionAccessControl, SessionGuard, SpoonbillServiceConfig, StateLoader}
+import spoonbill.server.{
+  AuthenticationCompletionConfig,
+  SessionAccessControl,
+  SessionGuard,
+  SessionMode,
+  SpoonbillServiceConfig,
+  StateLoader
+}
 import spoonbill.state.StateStorage
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.Request
@@ -56,22 +63,24 @@ final class AkkaMissingLocalViewReloadSpec extends AnyFreeSpec with Matchers wit
   private def expectReload(control: Option[NoResumeControl], wsLoggingEnabled: Boolean = false): Unit = {
     val storage = StateStorage.ephemeral[Future, String](16)
     val rebuilds = new AtomicInteger(0)
+    val completion = AuthenticationCompletionConfig[Future](
+      bindingCookieName = "test-binding",
+      sessionCookieName = "test-session",
+      allowedOrigins = Set("http://localhost"),
+      secureCookies = false,
+      cookieMaxAgeSeconds = 60L,
+      deliver = (_, _) => Future.successful(None),
+      logout = (_, _) => Future.unit
+    )
     val config = SpoonbillServiceConfig[Future, String, Any](
       stateLoader = StateLoader[Future, String] { (_, _) =>
         rebuilds.incrementAndGet()
         Future.failed(new IllegalStateException("Synthetic view cannot be rebuilt"))
       },
-      stateStorage = storage,
-      sessionAccessControl = control,
-      authenticationCompletion = control.map(_ => AuthenticationCompletionConfig[Future](
-        bindingCookieName = "test-binding",
-        sessionCookieName = "test-session",
-        allowedOrigins = Set("http://localhost"),
-        secureCookies = false,
-        cookieMaxAgeSeconds = 60L,
-        deliver = (_, _) => Future.successful(None),
-        logout = (_, _) => Future.unit
-      ))
+      sessionMode = control match {
+        case Some(access) => SessionMode.CustomGuard(access, Some(completion), Some(storage))
+        case None         => SessionMode.Legacy(Some(storage))
+      }
     )
     val service = akkaHttpService(config, wsLoggingEnabled = wsLoggingEnabled)
     val route = service(AkkaHttpServerConfig())

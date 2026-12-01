@@ -12,7 +12,7 @@ import spoonbill.core.auth.CeremonyId
 import spoonbill.effect.Effect
 import spoonbill.effect.syntax.*
 import spoonbill.security.transaction.TransactionFailure
-import spoonbill.server.{SessionAccessDenied, SpoonbillServiceConfig, StateLoader}
+import spoonbill.server.{SessionAccessDenied, SessionMode, SpoonbillServiceConfig, StateLoader}
 
 /**
  * Complete shared Scala UI; there is no application authentication JavaScript.
@@ -313,30 +313,29 @@ final class Application[F[_]](val accounts: Accounts[F])(using F: Effect[F], ec:
       a(href := "/", "Public page")
     )
   )
-  val config: SpoonbillServiceConfig[F, Page, Any] = browser.configure(
-    SpoonbillServiceConfig(
-      stateLoader = StateLoader[F, Page] { (_, request) =>
-        PageRoute.fromPath.lift(request.pq) match {
-          case None => F.fail(new SessionAccessDenied)
-          case Some(route) =>
-            browser.currentPrincipal(request).flatMap {
-              case Right(current) =>
-                current.fold(F.pure(0))(accounts.currentCount).map { count =>
-                  Page(
-                    account = current.map(_.name),
-                    route = route,
-                    counter = count
-                  )
-                }
-              case Left(_) => F.fail(new SessionAccessDenied)
-            }
-        }
-      },
-      document = document,
-      router = Router[F, Page](
-        fromState = { case page => page.route.toPath },
-        toState = PageRoute.fromPath.andThen(route => page => F.pure(page.copy(route = route)))
-      )
+  val config: SpoonbillServiceConfig[F, Page, Any] = SpoonbillServiceConfig(
+    sessionMode = SessionMode.BrowserAuth(browser.bundle()),
+    stateLoader = StateLoader[F, Page] { (_, request) =>
+      PageRoute.fromPath.lift(request.pq) match {
+        case None => F.fail(new SessionAccessDenied)
+        case Some(route) =>
+          browser.currentPrincipal(request).flatMap {
+            case Right(current) =>
+              current.fold(F.pure(0))(accounts.currentCount).map { count =>
+                Page(
+                  account = current.map(_.name),
+                  route = route,
+                  counter = count
+                )
+              }
+            case Left(_) => F.fail(new SessionAccessDenied)
+          }
+      }
+    },
+    document = document,
+    router = Router[F, Page](
+      fromState = { case page => page.route.toPath },
+      toState = PageRoute.fromPath.andThen(route => page => F.pure(page.copy(route = route)))
     )
   )
 }

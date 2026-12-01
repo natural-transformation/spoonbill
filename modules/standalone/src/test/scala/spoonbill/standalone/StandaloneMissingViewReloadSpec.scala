@@ -20,6 +20,7 @@ import spoonbill.server.{
   SessionAccessControl,
   SessionGuard,
   spoonbillService,
+  SessionMode,
   SpoonbillServiceConfig,
   StateLoader
 }
@@ -52,23 +53,26 @@ final class StandaloneMissingViewReloadSpec extends AnyFlatSpec with Matchers {
   }
 
   private def expectReload(control: Option[NoResumeControl]): Unit = {
+    val storage = StateStorage.ephemeral[Future, String](16)
     val rebuilds = new AtomicInteger(0)
+    val completion = AuthenticationCompletionConfig[Future](
+      bindingCookieName = "test-binding",
+      sessionCookieName = "test-session",
+      allowedOrigins = Set("http://localhost"),
+      secureCookies = false,
+      cookieMaxAgeSeconds = 60L,
+      deliver = (_, _) => Future.successful(None),
+      logout = (_, _) => Future.unit
+    )
     val config = SpoonbillServiceConfig[Future, String, Any](
       stateLoader = StateLoader[Future, String] { (_, _) =>
         rebuilds.incrementAndGet()
         Future.failed(new IllegalStateException("Synthetic view cannot be rebuilt"))
       },
-      stateStorage = StateStorage.ephemeral[Future, String](16),
-      sessionAccessControl = control,
-      authenticationCompletion = control.map(_ => AuthenticationCompletionConfig[Future](
-        bindingCookieName = "test-binding",
-        sessionCookieName = "test-session",
-        allowedOrigins = Set("http://localhost"),
-        secureCookies = false,
-        cookieMaxAgeSeconds = 60L,
-        deliver = (_, _) => Future.successful(None),
-        logout = (_, _) => Future.unit
-      ))
+      sessionMode = control match {
+        case Some(access) => SessionMode.CustomGuard(access, Some(completion), Some(storage))
+        case None         => SessionMode.Legacy(Some(storage))
+      }
     )
     val handler = Await.result(
       buildServer[Future, Array[Byte]](

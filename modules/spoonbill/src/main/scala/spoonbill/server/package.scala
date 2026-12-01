@@ -91,18 +91,8 @@ package object server {
     config: SpoonbillServiceConfig[F, S, M]
   ): SpoonbillService[F] = {
 
-    config.browserSecurityInstallation.foreach(_.validate(config))
-    config.sessionAccessControl.flatMap(_.securityInstallation).foreach { installation =>
-      require(config.browserSecurityInstallation.contains(installation), "Browser security installation was removed")
-      installation.validate(config)
-    }
-
     require(
-      config.authenticationCompletion.isEmpty || config.sessionAccessControl.nonEmpty,
-      "Authentication completion requires mandatory session access control"
-    )
-    require(
-      config.sessionAccessControl.isEmpty || (config.webSocketEnabled && !config.webSocketCompressionEnabled),
+      config.sessionMode.accessControl.isEmpty || (config.webSocketEnabled && !config.webSocketCompressionEnabled),
       "Guarded sessions require uncompressed WebSocket transport"
     )
 
@@ -125,7 +115,7 @@ package object server {
     val formDataCodec = new FormDataCodec
     val postService   = new PostService[F](config.reporter, sessionsService, commonService, formDataCodec)
     val ssrService    = new ServerSideRenderingService[F, S, M](sessionsService, pageService, config)
-    val authenticationService = config.authenticationCompletion.map(value =>
+    val authenticationService = config.sessionMode.completionConfig.map(value =>
       new AuthenticationCompletionService[F](value, config.rootPath.mkString.stripSuffix("/") + "/")
     )
 
@@ -137,7 +127,7 @@ package object server {
       postService,
       ssrService,
       authenticationService,
-      config.sessionAccessControl.nonEmpty
+      config.sessionMode.accessControl.nonEmpty
     )
   }
 

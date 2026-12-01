@@ -23,6 +23,7 @@ import spoonbill.server.{
   SessionGuard,
   spoonbillService,
   SpoonbillService,
+  SessionMode,
   SpoonbillServiceConfig,
   StateLoader,
   WebSocketRequest,
@@ -50,20 +51,20 @@ final class StandaloneChunkedAuthenticationSpec extends AnyFlatSpec with Matcher
       def open(qsid: Qsid, request: Request.Head, id: ConnectionId): Future[SessionGuard[Future, String]] =
         Future.failed(new IllegalStateException("Unused WebSocket"))
     }
+    private val completion = AuthenticationCompletionConfig[Future](
+      "binding", "session", Set("http://localhost"), false, 60,
+      (handle, supplied) => Future.successful {
+        delivered.incrementAndGet()
+        deliveredHandle.set(handle)
+        if (BrowserBindingSecret.fromString(binding).contains(supplied))
+          BrowserSessionToken.fromString(token).toOption
+        else None
+      },
+      (_, _) => Future.unit
+    )
     private val config = SpoonbillServiceConfig[Future, String, Any](
       stateLoader = StateLoader.default[Future, String]("public"),
-      sessionAccessControl = Some(control),
-      authenticationCompletion = Some(AuthenticationCompletionConfig[Future](
-        "binding", "session", Set("http://localhost"), false, 60,
-        (handle, supplied) => Future.successful {
-          delivered.incrementAndGet()
-          deliveredHandle.set(handle)
-          if (BrowserBindingSecret.fromString(binding).contains(supplied))
-            BrowserSessionToken.fromString(token).toOption
-          else None
-        },
-        (_, _) => Future.unit
-      )),
+      sessionMode = SessionMode.CustomGuard(control, Some(completion)),
       http = { case request if request.pq == PathAndQuery.fromString("/health") => HttpResponse.ok("healthy") }
     )
     private val application = spoonbillService(config)

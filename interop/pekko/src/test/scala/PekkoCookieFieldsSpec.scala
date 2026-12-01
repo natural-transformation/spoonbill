@@ -37,19 +37,19 @@ final class PekkoCookieFieldsSpec extends AnyFlatSpec with Matchers with BeforeA
       def open(qsid: Qsid, request: Request.Head, id: ConnectionId): Future[SessionGuard[Future, String]] =
         Future.failed(new IllegalStateException("Unused WebSocket"))
     }
+    val completion = AuthenticationCompletionConfig[Future](
+      "binding", "session", Set("http://localhost"), false, 60,
+      (_, binding) => Future.successful {
+        deliveries.incrementAndGet()
+        if (BrowserBindingSecret.fromString(expected).contains(binding))
+          BrowserSessionToken.fromString("T" * 43).toOption
+        else None
+      },
+      (_, _) => Future.unit
+    )
     val config = SpoonbillServiceConfig[Future, String, Any](
       stateLoader = StateLoader.default[Future, String]("public"),
-      sessionAccessControl = Some(control),
-      authenticationCompletion = Some(AuthenticationCompletionConfig[Future](
-        "binding", "session", Set("http://localhost"), false, 60,
-        (_, binding) => Future.successful {
-          deliveries.incrementAndGet()
-          if (BrowserBindingSecret.fromString(expected).contains(binding))
-            BrowserSessionToken.fromString("T" * 43).toOption
-          else None
-        },
-        (_, _) => Future.unit
-      ))
+      sessionMode = SessionMode.CustomGuard(control, Some(completion))
     )
     val binding = Await.result(Http().newServerAt("127.0.0.1", 0)
       .bind(pekkoHttpService(config).apply(PekkoHttpServerConfig())), timeout)

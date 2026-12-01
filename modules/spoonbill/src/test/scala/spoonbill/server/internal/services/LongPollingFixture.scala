@@ -10,7 +10,7 @@ import spoonbill.{Context, Qsid, Router}
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Queue, Reporter, Scheduler, Stream}
 import spoonbill.internal.TimerTestSupport.{Reports, Worker}
-import spoonbill.server.{HttpResponse, SpoonbillServiceConfig, StateLoader}
+import spoonbill.server.{HttpResponse, SessionMode, SpoonbillServiceConfig, StateLoader}
 import spoonbill.state.StateStorage
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.{PathAndQuery, Request}
@@ -65,7 +65,7 @@ private[services] final class LongPollingFixture(
       Html(body(button("Add", event("click")(access => access.transition(_ + 1))), p(s"count $state")))
     },
     reporter = reports,
-    stateStorage = storage.orNull,
+    sessionMode = SessionMode.Legacy(storage),
     sessionIdleTimeout = idleTimeout,
     heartbeatLimit = Option.when(heartbeats)(2),
     router = router,

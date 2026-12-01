@@ -20,6 +20,7 @@ import spoonbill.server.{
   SessionAccessControl,
   SessionAccessDenied,
   SessionGuard,
+  SessionMode,
   SpoonbillServiceConfig,
   StateLoader
 }
@@ -79,7 +80,7 @@ class GuardedOpenCancellationSpec extends AnyFlatSpec with Matchers {
     val config = SpoonbillServiceConfig[IO, String, String](
       stateLoader = StateLoader.default("initial"),
       document = state => Html(body(div(state))),
-      sessionAccessControl = Some(control)
+      sessionMode = SessionMode.CustomGuard(control)
     )
     val service  = new SessionsService(config, new PageService(config), Some(timing))
     val qsid     = Qsid.of("late-guard", UUID.randomUUID().toString)

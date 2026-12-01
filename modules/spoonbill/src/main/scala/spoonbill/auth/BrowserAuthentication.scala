@@ -19,7 +19,7 @@ import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.sensitive.SensitiveAccess
 import spoonbill.server.*
 import spoonbill.snapshot.{ObservedSnapshotWrites, ViewSnapshotSession}
-import spoonbill.state.{BoundedPresentationStore, StateStorage}
+import spoonbill.state.{BoundedPresentationStore, PresentationStore}
 import spoonbill.web.Request
 
 /**
@@ -35,9 +35,15 @@ final case class BrowserPresentation[S, P](
   connected: (S, Option[P], Option[BrowserContinuation]) => S
 )
 
-/** Validates that a service still uses the exact coherent installation. */
-trait BrowserSecurityInstallation[F[_], S] {
-  private[spoonbill] def validate[M](config: SpoonbillServiceConfig[F, S, M]): Unit
+/**
+ * The runtime receives access control, completion and presentation from a single
+ * coordinator. A bundle has no independently replaceable components.
+ */
+final class BrowserSecurityBundle[F[_], S] private[auth] (coordinator: BrowserAuthentication[F, S, ?]) {
+  require(coordinator != null, "Missing browser authentication coordinator")
+  private[spoonbill] def access: SessionAccessControl[F, S] = coordinator.access
+  private[spoonbill] def completion: AuthenticationCompletionConfig[F] = coordinator.completion
+  private[spoonbill] def presentationStore: PresentationStore[F, S] = coordinator.store
 }
 
 /**
@@ -78,7 +84,7 @@ final class BrowserAuthentication[F[_], S, P](
     // One slot beyond the cap for maintenance, which revalidates one view at a time.
     readCapacity = concurrency.fold(1)(_.maxConcurrentChecks + 1)
   )
-  private val store = new BoundedPresentationStore[F, S](storageLimits, clock)
+  private[auth] val store = new BoundedPresentationStore[F, S](storageLimits, clock)
   private final class Attached(val view: BrowserView[P]) {
     var lease = Option.empty[store.Lease]
     private val lifecycle = new AtomicReference(BrowserViewMachine.initial)
@@ -279,8 +285,7 @@ final class BrowserAuthentication[F[_], S, P](
     }
   }
 
-  private val access: SessionAccessControl[F, S] = new SessionAccessControl[F, S] {
-    override private[spoonbill] def securityInstallation: Option[BrowserSecurityInstallation[F, S]] = Some(installation)
+  private[auth] val access: SessionAccessControl[F, S] = new BrowserSessionAccessControl[F, S] {
     def authorizeHttp(request: Request.Head, state: S): F[Unit] = tokens(request) match {
       case None => denied
       case Some((binding, token)) =>
@@ -337,7 +342,7 @@ final class BrowserAuthentication[F[_], S, P](
           val retire = if (discard) old.fold(F.unit)(previous => detach(previous)) else F.unit
           val prepare = retire.flatMap { _ =>
             if (discard) prior.fold(F.unit)(value => store.invalidate(qsid, value._2)) else F.unit
-          }.flatMap(_ => store.storage.exists(qsid.deviceId, qsid.sessionId)).flatMap { exists =>
+          }.flatMap(_ => store.exists(qsid.deviceId, qsid.sessionId)).flatMap { exists =>
             if (!exists || discard) {
               // A changed identity cannot inherit any previous presentation nodes.
               if (exists) denied[Boolean]
@@ -483,7 +488,7 @@ final class BrowserAuthentication[F[_], S, P](
       }
   }
 
-  private val completion = AuthenticationCompletionConfig[F](
+  private[auth] val completion = AuthenticationCompletionConfig[F](
     configuration.bindingCookieName,
     configuration.sessionCookieName,
     configuration.allowedOrigins,
@@ -524,32 +529,11 @@ final class BrowserAuthentication[F[_], S, P](
       )
     }
   )
-  private val installation = new BrowserSecurityInstallation[F, S] {
-    def validate[M](config: SpoonbillServiceConfig[F, S, M]): Unit = {
-      require(config.sessionAccessControl.exists(_ eq access), "Browser access control was replaced")
-      require(config.authenticationCompletion.exists(_ eq completion), "Browser completion configuration was replaced")
-      require(config.stateStorage eq store.storage, "Browser presentation storage was replaced")
-      require(
-        config.webSocketEnabled && !config.webSocketCompressionEnabled,
-        "Browser authentication requires uncompressed WebSocket"
-      )
-    }
-  }
-  def configure[M](base: SpoonbillServiceConfig[F, S, M]): SpoonbillServiceConfig[F, S, M] = {
-    require(
-      base.sessionAccessControl.isEmpty && base.authenticationCompletion.isEmpty && base.stateStorage == null &&
-        base.browserSecurityInstallation.isEmpty,
-      "Browser security must be installed once as one coherent bundle"
-    )
-    val result = base.copy(
-      sessionAccessControl = Some(access),
-      authenticationCompletion = Some(completion),
-      stateStorage = store.storage,
-      browserSecurityInstallation = Some(installation)
-    )(base.executionContext)
-    installation.validate(result)
-    result
-  }
+  private val securityBundle = new BrowserSecurityBundle(this)
+
+  /** Service wiring for this coordinator. The caller retains responsibility for close(), including on startup failure. */
+  def bundle(): BrowserSecurityBundle[F, S] = securityBundle
+
   def begin(context: PublicActionContext, purpose: String = "sign-in"): F[Either[BrowserFailure, BrowserCeremony]] =
     withView(context.connectionId)(value => check(value).flatMap(_ => persistence.begin(value.view, purpose))
       .flatMap(result => observeCapacity().map(_ => result))).recover {
