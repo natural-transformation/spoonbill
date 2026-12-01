@@ -1,5 +1,6 @@
 package spoonbill.security.jdbc
 
+import java.sql.PreparedStatement
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
@@ -11,6 +12,7 @@ import scala.util.Using
 import spoonbill.Qsid
 import spoonbill.action.InvocationBinding
 import spoonbill.auth.*
+import spoonbill.core.auth.BrowserPersistenceLimits
 import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
 
 /**
@@ -18,17 +20,10 @@ import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
  * using both per-transaction SQL/DML + bound-row-key execution traces and live two-connection
  * contention observed via `pg_stat_activity` and `pg_locks`.
  *
- * Scope of the traces: prepare (admission and settlement), recover, deliver, authorize (shared and
- * exclusive), prepareReplacement and recoverReplacement. No other operation is traced, among them
- * begin, beginReplacement, capture, claim, release, logout and maintenance. Begin, maintenance and
- * the retention sweep that begin, capture and claim may run issue statements in an order the checker
- * rejects. A trace records an event for each statement the classifier reads, when the statement is
- * executed and before it runs, so it shows statement order, not which rows were locked. The
- * classifier reads the realm's advisory-lock calls, statements that start with INSERT INTO, UPDATE
- * or DELETE FROM one of the five ordered tables, and other statements that select from an ordered
- * table FOR UPDATE. It does not see DML in a statement that starts with WITH, statements on other
- * tables (session, completion, replacement and retention rows, for example), or the KEY SHARE locks
- * that foreign keys take.
+ * The monotonic checks below cover prepare, recover, deliver, authorize and replacement preparation
+ * and recovery. The mixed-material maintenance case characterizes a different order. A trace records
+ * a statement before execution, even if it matches zero rows. The independent connection probes
+ * distinguish a held row from a statement that only mentions it.
  */
 class JdbcBrowserLockOrderSpec extends AnyFlatSpec with Matchers {
   import JdbcBrowserLockOrderFixture.*
@@ -292,5 +287,49 @@ class JdbcBrowserLockOrderSpec extends AnyFlatSpec with Matchers {
         held.release()
         await(delivering).isDefined shouldBe true
       }
+    }
+
+  "Maintenance with expired and live material" should "hold the expired row while resolving the live host" in
+    Using.resource(new JdbcBrowserLockOrderFixture) { db =>
+      val p             = db.provider
+      val (view, first) = db.beginLogin(p)
+      val expired       = accepted(await(db.prepare(p, first))).completionId
+      db.clock.set(start.plusSeconds(1))
+      val second      = accepted(await(p.begin(view, "login")))
+      val liveSession = UUID.randomUUID()
+      val live        = accepted(await(db.prepare(p, second, sessionId = liveSession))).completionId
+      db.clock.set(start.plusSeconds(BrowserPersistenceLimits().deliverySeconds))
+
+      def material(id: UUID)(q: PreparedStatement): Unit = {
+        q.setString(1, db.realm)
+        q.setObject(2, id)
+      }
+
+      val held = new db.HeldTx
+      val txs = db.observeDomainTxs {
+        held.holding {
+          held.lock(db.sqlHost) { q =>
+            q.setString(1, db.realm)
+            q.setObject(2, liveSession)
+          }
+          val maintaining = p.maintenance()
+          db.awaitBlocked("spoonbill_auth_test_host", Some(held.pid))
+          db.canLockNowait(db.sqlMaterial)(material(expired)) shouldBe false
+          db.canLockNowait(db.sqlMaterial)(material(live)) shouldBe true
+          held.release()
+          await(maintaining)
+        }
+      }
+      txs.size shouldBe 1
+      txs.head.committed shouldBe true
+      txs.head.events.take(3) shouldBe Vector(
+        LockEvent(RealmExclusive, LockKind.Advisory, Some(db.realmKey)),
+        LockEvent(Material, LockKind.Delete, None),
+        LockEvent(Host, LockKind.SelectForUpdate, Some(liveSession.toString))
+      )
+      Using.resource(db.rawConnection()) { conn =>
+        JdbcLockTrace.execLockQuery(conn, db.sqlMaterial)(material(expired)) shouldBe LockProbeResult.Missing
+      }
+      await(p.deliver(live, binding)).isDefined shouldBe true
     }
 }

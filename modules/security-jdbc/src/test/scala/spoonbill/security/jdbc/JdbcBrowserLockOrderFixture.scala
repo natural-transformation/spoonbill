@@ -145,12 +145,14 @@ private[jdbc] class JdbcBrowserLockOrderFixture(using ec: ExecutionContext) exte
     }
   }
 
-  def observeDomainTxs[A](op: => A): Vector[TxRecord] = {
+  def observeDomainTxs[A](op: => A): Vector[TxRecord] = observeDomainResult(op)._2
+
+  def observeDomainResult[A](op: => A): (A, Vector[TxRecord]) = {
     txRecords.clear()
     recording.set(true)
     try {
-      op
-      txRecords.asScala.toVector.filter(_.events.nonEmpty)
+      val result = op
+      result -> txRecords.asScala.toVector.filter(_.events.nonEmpty)
     } finally recording.set(false)
   }
 
@@ -177,18 +179,18 @@ private[jdbc] class JdbcBrowserLockOrderFixture(using ec: ExecutionContext) exte
   def prepare(
     p: JdbcBrowserPersistence[Future, String],
     c: BrowserCeremony,
-    pause: Option[WriterPause] = None
+    pause: Option[WriterPause] = None,
+    sessionId: UUID = UUID.randomUUID()
   ) = p.prepare(c) { tx =>
-    val sid = UUID.randomUUID()
     val cid = UUID.randomUUID()
     val exp = clock.get().plusSeconds(600)
-    insertHostSession(tx.connection, sid, cid, exp)
+    insertHostSession(tx.connection, sessionId, cid, exp)
     pause.foreach { w =>
       w.pid.set(JdbcLockTrace.backendPid(tx.connection))
       w.entered.countDown()
       if (!w.release.await(15, TimeUnit.SECONDS)) throw new IllegalStateException("Writer pause timed out")
     }
-    new HostSessionPrepared(sid, cid, exp, randomToken)
+    new HostSessionPrepared(sessionId, cid, exp, randomToken)
   }
 
   def beginLogin(p: JdbcBrowserPersistence[Future, String]): (BrowserView[String], BrowserCeremony) = {

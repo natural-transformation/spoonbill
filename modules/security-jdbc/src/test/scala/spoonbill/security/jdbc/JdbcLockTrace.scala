@@ -3,7 +3,7 @@ package spoonbill.security.jdbc
 import java.io.PrintWriter
 import java.lang.reflect.{InvocationTargetException, Method, Proxy}
 import java.sql.{Connection, PreparedStatement, SQLException, SQLFeatureNotSupportedException}
-import java.util.UUID
+import java.util.{Locale, UUID}
 import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue, CountDownLatch, LinkedBlockingQueue, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import java.util.logging.Logger
@@ -23,7 +23,7 @@ private[jdbc] enum LockStage(val rank: Int) {
 }
 
 private[jdbc] enum LockKind {
-  case Advisory, SelectForUpdate, Insert, Update, Delete
+  case Advisory, SelectForUpdate, Insert, ConflictInsert, Update, Delete
 }
 
 private[jdbc] enum LockProbeResult {
@@ -78,11 +78,21 @@ private[jdbc] object JdbcLockTrace {
   )
   def stageOf(table: String): LockStage = tableInfo(table)._1
 
-  private val insertRx = "(?i)^INSERT\\s+INTO\\s+([a-z_]+)\\s*\\(([^)]+)\\)\\s*VALUES\\s*\\(([^)]+)\\)".r
-  private val updateRx = "(?i)^UPDATE\\s+([a-z_]+)\\b".r
-  private val deleteRx = "(?i)^DELETE\\s+FROM\\s+([a-z_]+)\\b".r
-  private val selectRx = "(?i)\\bFROM\\s+([a-z_]+)\\b.*\\bFOR\\s+UPDATE\\b".r
-  private val whereRx  = "(?i)\\bWHERE\\b".r
+  private val orderedTable = tableInfo.keys.mkString("""\b(?:""", "|", """)\b""").r
+  private val advisory = """select pg_advisory_xact_lock(_shared)?\(hashtextextended\(\?, *0\)\)""".r
+  private val advisoryCall = """\bpg_(?:try_)?advisory_\w+"? *(?:\(|/\*|--)""".r
+  private val writeVerb = """\b(insert|update|delete|merge|truncate|copy|lock)\b""".r
+  private val complexPredicate = """[()]|\b(?:or|case|returning)\b""".r
+  private val forClause = """\bfor\b""".r
+  private val target = """(insert into|update|delete from) (?!only\b)(\w+)\b(?! *\.)(?=[ (]|$).*""".r
+  private val insertValues =
+    """insert into (\w+) *\(([^)]+)\) *values *\(([^)]+)\)(?: (on conflict|returning)\b.*)?""".r
+  private val selectForUpdate =
+    ("""select (?!.*\bselect\b)[\w.*]+(?: *, *[\w.*]+)* from (?!only\b)(\w+)(?: (?:as )?\w+)?(?: where .+)?""" +
+      """ for update(?: nowait| skip locked)?""").r
+  private val retentionDelete =
+    ("""with removed as *\(delete from (spoonbill_browser_view|spoonbill_browser_slot) .+ returning .+\)""" +
+      """ update spoonbill_browser_retention .+""").r
 
   private def formatKey(value: Any): Option[String] = value match {
     case null               => None
@@ -97,52 +107,69 @@ private[jdbc] object JdbcLockTrace {
     val vals = valsText.split(',').map(_.trim)
     val pos  = cols.indexWhere(_.equalsIgnoreCase(keyCol))
     if (pos < 0 || pos >= vals.length || vals(pos) != "?") None
-    else params.get(vals.take(pos + 1).count(_ == "?")).flatMap(formatKey)
+    else params.get(vals.take(pos + 1).map(_.count(_ == '?')).sum).flatMap(formatKey)
   }
 
-  private def whereKey(norm: String, keyCol: String, params: Map[Int, Any]): Option[String] =
-    whereRx.findFirstMatchIn(norm).flatMap { m =>
-      val tail = norm.substring(m.end)
-      s"(?i)(?:\\b[a-z]+\\.)?\\b$keyCol\\s*=\\s*\\?".r.findFirstMatchIn(tail).flatMap { km =>
-        params.get(norm.substring(0, m.end + km.end).count(_ == '?')).flatMap(formatKey)
+  private def whereKey(norm: String, keyCol: String, params: Map[Int, Any]): Option[String] = {
+    val where = norm.indexOf(" where ")
+    if (where < 0 || norm.contains(" using ") || (norm.startsWith("update ") && norm.take(where).contains(" from ")))
+      return None
+    val start = where + " where ".length
+    val tail  = norm.substring(start)
+    // Only credit a direct, conjunctive key predicate on the one target. Bulk deletes and
+    // subqueries can bind the same column name on another row, or on an entirely different table.
+    if (complexPredicate.findFirstIn(tail).nonEmpty) None
+    else {
+      val key = s"(?:^| and )(?:\\w+\\.)?${keyCol} *= *\\?(?= and | for update|$$)".r
+      key.findFirstMatchIn(tail).flatMap { m =>
+        params.get(norm.take(start + m.end).count(_ == '?')).flatMap(formatKey)
       }
     }
+  }
 
+  // Recognize the provider's SQL shapes. A read of an ordered table inside a DELETE/UPDATE on
+  // a different target is harmless; a second write or a locking subquery cannot be dropped.
   def classifyEvent(sql: String, params: Map[Int, Any]): Option[LockEvent] = {
-    val norm = sql.replaceAll("\\s+", " ").trim
-    if (norm.contains("pg_advisory_xact_lock_shared"))
-      Some(LockEvent(LockStage.RealmShared, LockKind.Advisory, params.get(1).flatMap(formatKey)))
-    else if (norm.contains("pg_advisory_xact_lock"))
-      Some(LockEvent(LockStage.RealmExclusive, LockKind.Advisory, params.get(1).flatMap(formatKey)))
-    else
-      insertRx
-        .findFirstMatchIn(norm)
-        .flatMap { m =>
-          tableInfo.get(m.group(1).toLowerCase).map { case (stage, keyCol) =>
-            LockEvent(stage, LockKind.Insert, insertKey(m.group(2), m.group(3), keyCol, params))
-          }
+    val norm = sql.toLowerCase(Locale.ROOT)
+      .replaceAll("'(?:''|[^'])*'", "''").replaceAll("\\s+", " ").trim.stripSuffix(";")
+    def unsupported(): Nothing = fail(s"Unclassified locking SQL on an ordered table: $sql")
+    // The DO UPDATE of an upsert applies to the INSERT target.
+    lazy val writes = writeVerb.findAllIn(norm.replace(" do update set ", " ")).toList
+
+    norm match {
+      case advisory(shared) =>
+        val stage = if (shared == null) LockStage.RealmExclusive else LockStage.RealmShared
+        Some(LockEvent(stage, LockKind.Advisory, params.get(1).flatMap(formatKey)))
+      case _ if advisoryCall.findFirstIn(norm).nonEmpty => fail(s"Unclassified advisory lock SQL: $sql")
+      case _ if orderedTable.findFirstIn(norm).isEmpty  => None
+      case _ if norm.contains(';') || norm.contains("/*") || norm.contains("--") =>
+        unsupported()
+      case selectForUpdate(table) if writes == List("update") && forClause.findAllIn(norm).size == 1 =>
+        tableInfo.get(table).map { case (stage, keyCol) =>
+          LockEvent(stage, LockKind.SelectForUpdate, whereKey(norm, keyCol, params))
         }
-        .orElse {
-          updateRx.findFirstMatchIn(norm).flatMap { m =>
-            tableInfo.get(m.group(1).toLowerCase).map { case (stage, keyCol) =>
-              LockEvent(stage, LockKind.Update, whereKey(norm, keyCol, params))
-            }
-          }
+      case _ if forClause.findFirstIn(norm).nonEmpty => unsupported()
+      case retentionDelete(table) if writes == List("delete", "update") =>
+        Some(LockEvent(stageOf(table), LockKind.Delete, None))
+      case _ if writes.isEmpty && (norm.startsWith("select ") || norm.startsWith("with ")) &&
+          !norm.contains(" into ") => None
+      case insertValues(table, cols, vals, clause) if writes == List("insert") =>
+        tableInfo.get(table).map { case (stage, keyCol) =>
+          // A different unique key may conflict. The bound key need not identify the existing row.
+          if (clause == "on conflict") LockEvent(stage, LockKind.ConflictInsert, None)
+          else LockEvent(stage, LockKind.Insert, insertKey(cols, vals, keyCol, params))
         }
-        .orElse {
-          deleteRx.findFirstMatchIn(norm).flatMap { m =>
-            tableInfo.get(m.group(1).toLowerCase).map { case (stage, keyCol) =>
-              LockEvent(stage, LockKind.Delete, whereKey(norm, keyCol, params))
-            }
+      case target(action, table) if writes.size == 1 =>
+        tableInfo.get(table).map { case (stage, keyCol) =>
+          val kind = action match {
+            case "update"      => LockKind.Update
+            case "delete from" => LockKind.Delete
+            case _             => unsupported()
           }
+          LockEvent(stage, kind, whereKey(norm, keyCol, params))
         }
-        .orElse {
-          selectRx.findFirstMatchIn(norm).flatMap { m =>
-            tableInfo.get(m.group(1).toLowerCase).map { case (stage, keyCol) =>
-              LockEvent(stage, LockKind.SelectForUpdate, whereKey(norm, keyCol, params))
-            }
-          }
-        }
+      case _ => unsupported()
+    }
   }
 
   /**
@@ -159,8 +186,10 @@ private[jdbc] object JdbcLockTrace {
         acc.flatMap { state =>
           val already = ev.rowKey.exists(k => state.held.contains(ev.stage -> k))
           val nextHeld =
-            if (ev.kind != LockKind.Insert) ev.rowKey.fold(state.held)(k => state.held + (ev.stage -> k))
-            else state.held
+            ev.kind match {
+              case LockKind.Insert | LockKind.ConflictInsert => state.held
+              case _ => ev.rowKey.fold(state.held)(k => state.held + (ev.stage -> k))
+            }
           if (already) Right(state.copy(held = nextHeld))
           else if (ev.stage.rank < state.maxRank)
             Left(s"Lock $ev acquired out of order after stage rank ${state.maxRank} in $events")
