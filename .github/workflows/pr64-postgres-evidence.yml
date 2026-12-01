@@ -1,0 +1,163 @@
+name: PR 64 PostgreSQL measurements
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr64-postgres-measurements-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  clicks:
+    if: github.event.pull_request.number == 64 && github.head_ref == 'codex/ddd-v12-redesign' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v20
+      - name: Prepare the click workloads
+        run: |
+          env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --command bash misc/event-latency/prepare.sh
+      - name: Measure each workload on an idle runner
+        run: |
+          mkdir -p evidence
+          nix develop --no-write-lock-file --command bash <<'SH'
+          set -euo pipefail
+          export PG_DELAY_MS=0.25 TMPDIR=/tmp
+          { git rev-parse HEAD; uname -a; java -version; pg_config --version; node --version; } > evidence/environment.txt 2>&1
+          run() {
+            local label=$1
+            shift
+            if ! "$@" > "evidence/$label.log" 2>&1; then
+              tail -c 10000 "evidence/$label.log"
+              return 1
+            fi
+          }
+          pg=(bash scripts/with-test-postgres.sh)
+          workload=(bash misc/event-latency/run.sh local)
+          for round in 1 2 3; do
+            run "jdbc-$round" "${pg[@]}" env BENCH_MAINTENANCE_MS=600000 "${workload[@]}" jdbc 8 60 10 200
+            run "jdbc-concurrent-$round" "${pg[@]}" env BENCH_CAP=8 BENCH_MAINTENANCE_MS=600000 "${workload[@]}" jdbc-concurrent 16 60 10 200
+          done
+          for pair in legacy-0 held-0 held-8; do
+            run "shared-$pair" env SPOONBILL_BENCH_SQL_PROFILE=1 "${pg[@]}" env \
+              BENCH_SHARED_HOST="${pair%-*}" BENCH_SHARED_CAP="${pair#*-}" "${workload[@]}" jdbc-shared 1 100 30
+          done
+          SH
+      - name: Record round trips and observation statements
+        run: |
+          nix develop --no-write-lock-file --command node --input-type=module - <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+          import { execFileSync } from 'node:child_process';
+          const baseline = JSON.parse(readFileSync('misc/event-latency/evidence/2026-12-01-jdbc-counts-before-unified-provider-models.json')).runs;
+          const sharedLabels = {'shared-legacy-0': 'legacy', 'shared-held-0': 'held serial', 'shared-held-8': 'held concurrent'};
+          const counts = [];
+          for (const log of readdirSync('evidence').filter(f => f.endsWith('.log')).sort()) {
+            const label = log.slice(0, -4);
+            const matches = readFileSync('evidence/' + log, 'utf8').split(/\r?\n/).filter(s => s.startsWith('{"variant":'));
+            assert.equal(matches.length, 1, label);
+            // Earlier serial runs embedded the optional stats endpoint's plain-text 404 reply.
+            const raw = /^jdbc-\d$/.test(label) ? matches[0].replace(',"coordinator":Not found,', ',"coordinator":null,') : matches[0];
+            const run = JSON.parse(raw);
+            const { result } = run;
+            assert.equal(result.samples, result.users * result.clicksPerUser, label);
+            assert.equal(result.reconnects, 0, label);
+            const shared = run.mode === 'jdbc-shared';
+            const reference = shared ? baseline['jdbc-shared ' + sharedLabels[label]].roundTripsPerClick : baseline[run.mode].reference.runs[0].dbRoundTripsPerClick;
+            const measured = shared ? run.clicks.perClick.roundTrips : run.dbRoundTripsPerClick;
+            assert.ok(Number.isFinite(measured) && measured > 0, label);
+            if (shared) {
+              assert.equal(run.probe.ok, true, label);
+              assert.equal(run.probe.observations, 20, label);
+              assert.equal(run.clicks.ok, true, label);
+            }
+            if (run.mode === 'jdbc-concurrent') assert.equal(run.coordinator.rejections, 0, label);
+            const row = { label, roundTripsPerClick: measured, reference, delta: +(measured - reference).toFixed(3),
+              samples: result.samples, clicksPerSecond: shared ? run.clicks.clicksPerSecond : result.clicksPerSecond,
+              statementsPerObservation: shared ? run.probe.perObservation.statements : null };
+            console.log('CLICK_EVIDENCE ' + JSON.stringify(row));
+            counts.push(row);
+          }
+          assert.equal(counts.length, 9);
+          writeFileSync('evidence/click-counts.json', JSON.stringify({ head: execFileSync('git', ['rev-parse', 'HEAD'], {encoding: 'utf8'}).trim(), counts }, null, 2));
+          JS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr64-click-counts
+          path: evidence/
+          retention-days: 7
+
+  recovery:
+    if: github.event.pull_request.number == 64 && github.head_ref == 'codex/ddd-v12-redesign' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 5960ed6bad4adb94dff6053caf3d2a0317904d21
+          path: base
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v20
+      - name: Measure the same recovery fixture on both revisions
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          fixture="$GITHUB_WORKSPACE/candidate/misc/performance-support/replacement/ReplacementSqlCountSpec.scala"
+          for revision in base candidate; do
+            (
+              cd "$revision"
+              git rev-parse HEAD > "../evidence/$revision.sha"
+              env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --command \
+                env TMPDIR=/tmp SPOONBILL_REPLACEMENT_SQL_FIXTURE="$fixture" bash scripts/with-test-postgres.sh \
+                sbt --batch --supershell=false -Dsbt.server.autostart=false -Dsbt.color=false \
+                'set securityJdbc / Test / unmanagedSources += file(sys.env("SPOONBILL_REPLACEMENT_SQL_FIXTURE"))' \
+                'securityJdbc/testOnly spoonbill.security.jdbc.ReplacementSqlCountSpec'
+            ) 2>&1 | tee "evidence/$revision.log"
+          done
+      - name: Compare all sixteen statement and transaction counts
+        working-directory: candidate
+        run: |
+          nix develop --no-write-lock-file --command node --input-type=module - <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          const records = {};
+          for (const revision of ['base', 'candidate']) {
+            const values = new Map();
+            const lines = readFileSync('../evidence/' + revision + '.log', 'utf8').split(/\r?\n/);
+            for (const line of lines) {
+              const m = line.match(/\bREPLACEMENT_SQL (recover|probe) (pending|active) (predecessor|successor) (supplied|omitted) (\d+) (\d+)\s*$/);
+              if (!m) continue;
+              const key = m.slice(1, 5).join(' ');
+              assert.ok(!values.has(key), revision + ' duplicate ' + key);
+              values.set(key, { sqlExecutions: Number(m[5]), transactions: Number(m[6]) });
+            }
+            assert.equal(values.size, 16, revision + ' count matrix');
+            records[revision] = { sha: readFileSync('../evidence/' + revision + '.sha', 'utf8').trim(), values: Object.fromEntries(values) };
+          }
+          for (const [key, v] of Object.entries(records.candidate.values)) {
+            const b = records.base.values[key];
+            console.log('RECOVERY_EVIDENCE ' + JSON.stringify({ key, base: b, candidate: v, sqlDelta: v.sqlExecutions - b.sqlExecutions, transactionDelta: v.transactions - b.transactions }));
+          }
+          writeFileSync('../evidence/recovery-counts.json', JSON.stringify(records, null, 2));
+          JS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr64-recovery-counts
+          path: evidence/
+          retention-days: 7
