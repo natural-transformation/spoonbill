@@ -554,6 +554,7 @@ Focused Scala validation:
 nix develop --no-write-lock-file --command sbt \
   'core/test' \
   'spoonbill/testOnly spoonbill.auth.* spoonbill.action.* spoonbill.ActionFormsSpec spoonbill.internal.* spoonbill.snapshot.* spoonbill.sensitive.* spoonbill.server.internal.services.*' \
+  'authTestkit/test' \
   'browserAuthExample/test'
 
 nix develop --no-write-lock-file --command bash scripts/with-test-postgres.sh \

@@ -732,7 +732,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     }
   }
   protected def fixture(): BrowserReplacementConformance.Fixture = new Fixture
-  override protected def fixture(limits: BrowserPersistenceLimits): BrowserPersistenceConformance.Fixture =
+  override protected def fixture(limits: BrowserPersistenceLimits): BrowserReplacementConformance.Fixture =
     new Fixture(limits = limits)
   private val qsid                                               = Qsid.of("provider-device", "provider-view")
 

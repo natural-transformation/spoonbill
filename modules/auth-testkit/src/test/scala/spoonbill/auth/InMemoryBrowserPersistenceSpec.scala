@@ -137,7 +137,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       )
   }
   protected def fixture(): BrowserReplacementConformance.Fixture = new MemoryFixture
-  override protected def fixture(limits: BrowserPersistenceLimits): BrowserPersistenceConformance.Fixture =
+  override protected def fixture(limits: BrowserPersistenceLimits): BrowserReplacementConformance.Fixture =
     new MemoryFixture(limits)
 
   "Memory HTTP principal observation" should "leave history unchanged under repeated misses and preserve current authority" in

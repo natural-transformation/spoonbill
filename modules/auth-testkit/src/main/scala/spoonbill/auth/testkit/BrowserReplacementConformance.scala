@@ -4,7 +4,7 @@ import java.util.UUID
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.util.Using
-import spoonbill.core.auth.BrowserChallenge
+import spoonbill.core.auth.{BrowserChallenge, BrowserPersistenceLimits}
 import spoonbill.Qsid
 import spoonbill.action.InvocationBinding
 import spoonbill.auth.*
@@ -35,6 +35,8 @@ trait BrowserReplacementConformance extends BrowserPersistenceConformance {
   import BrowserTestSecrets.{bindingSecret, sessionToken}
   import BrowserReplacementConformance.Fixture
   override protected def fixture(): Fixture
+  // The replacement laws set their own limits, such as the delivery budget.
+  override protected def fixture(limits: BrowserPersistenceLimits): Fixture
   private given ExecutionContext            = ExecutionContext.parasitic
   private given Effect[Future]              = Effect.futureEffect
   private def await[A](value: Future[A]): A = Await.result(value, 10.seconds)
@@ -129,14 +131,14 @@ trait BrowserReplacementConformance extends BrowserPersistenceConformance {
   }
 
   it should "bootstrap a held successor after the final delivery without issuing another credential" in Using.resource(
-    fixture()
+    fixture(BrowserPersistenceLimits(maxDeliveries = 2))
   ) { db =>
     val (view, oldToken)       = login(db)
     val (ceremony, _, handoff) = prepare(db, view)
-    val token                  = await(db.persistence.deliver(handoff.completionId, binding)).get
-    var deliveries             = 1
-    while (deliveries <= 16 && await(db.persistence.deliver(handoff.completionId, binding)).nonEmpty) deliveries += 1
-    deliveries should be <= 16
+    // The budget is two deliveries: this one and the next; a third is refused.
+    val token = await(db.persistence.deliver(handoff.completionId, binding)).get
+    await(db.persistence.deliver(handoff.completionId, binding)).nonEmpty shouldBe true
+    await(db.persistence.deliver(handoff.completionId, binding)) shouldBe None
     val held = new BrowserReplacementRequest(binding, Some(token), None)
     accepted(await(db.replacementPersistence.replacementPending(held))) shouldBe true
     accepted(
@@ -157,7 +159,7 @@ trait BrowserReplacementConformance extends BrowserPersistenceConformance {
   }
 
   it should "discover consecutive replacements without a handle while retaining the same committed successor" in Using
-    .resource(fixture()) { db =>
+    .resource(fixture(BrowserPersistenceLimits(maxDeliveries = 2))) { db =>
       val (initial, initialToken) = login(db)
       var view                    = initial
       var token                   = initialToken
@@ -182,10 +184,8 @@ trait BrowserReplacementConformance extends BrowserPersistenceConformance {
         token = accepted(await(db.replacementPersistence.deliverReplacement(request, delivery)))
         val held = new BrowserReplacementRequest(binding, Some(token), None)
         if (index == 3) {
-          var deliveries = 1
-          while (deliveries <= 16 && await(db.persistence.deliver(handoff.completionId, binding)).nonEmpty)
-            deliveries += 1
-          deliveries should be <= 16
+          // The budget is two deliveries: the replacement's and one more; a third is refused.
+          await(db.persistence.deliver(handoff.completionId, binding)).nonEmpty shouldBe true
           await(db.persistence.deliver(handoff.completionId, binding)) shouldBe None
           accepted(await(db.replacementPersistence.recoverReplacement(request))) shouldBe
             BrowserReplacementRecovery.CommittedUnavailable
