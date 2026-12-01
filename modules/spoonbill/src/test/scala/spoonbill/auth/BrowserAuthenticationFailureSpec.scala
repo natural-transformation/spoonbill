@@ -19,8 +19,9 @@ import spoonbill.core.auth.{
 import spoonbill.Qsid
 import spoonbill.action.{AccessDenied, InvocationBinding}
 import spoonbill.data.Bytes
-import spoonbill.effect.Stream
+import spoonbill.effect.{Reporter, Stream}
 import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
+import spoonbill.internal.TimerTestSupport.Reports
 import spoonbill.server.*
 import spoonbill.state.BoundedPresentationStore
 import spoonbill.state.javaSerialization.*
@@ -33,7 +34,8 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
     limits: BoundedPresentationStore.Limits = BoundedPresentationStore.Limits(),
     ownership: BrowserOwnership = BrowserOwnership.ExclusiveScope,
     allowed: String => Boolean = _ => true,
-    concurrency: Option[BrowserCheckConcurrency] = None
+    concurrency: Option[BrowserCheckConcurrency] = None,
+    reporter: Reporter = Reporter.PrintReporter
   ) {
     private val ids    = new AtomicLong()
     private val time   = Instant.parse("2026-10-11T00:00:00Z")
@@ -52,6 +54,7 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
     // binding cookies whose capture reached the provider.
     val captureHold    = new AtomicReference(Option.empty[(String, Promise[Unit])])
     val captureLog     = new AtomicReference(Vector.empty[String])
+    val captureFailure = new AtomicReference(Option.empty[BrowserFailure])
     val releaseError   = new IllegalStateException("Synthetic release failure")
     val authorizeError = new IllegalStateException("Synthetic authority storage failure")
     val config = BrowserConfiguration.create(
@@ -76,7 +79,9 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
       def capture(binding: BrowserBindingSecret, token: Option[BrowserSessionToken], activate: Boolean) = {
         captureLog.updateAndGet(_ :+ binding.reveal)
         val held = captureHold.get().filter(_._1 == binding.reveal).fold(Future.unit)(_._2.future)
-        held.flatMap(_ => underlying.capture(binding, token, activate))
+        held.flatMap { _ =>
+          captureFailure.get().fold(underlying.capture(binding, token, activate))(error => Future.successful(Left(error)))
+        }
       }
       def claim(identity: BrowserIdentity[String], qsid: Qsid, id: ConnectionId, existingOnly: Boolean) =
         underlying.claim(identity, qsid, id, existingOnly)
@@ -115,6 +120,7 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
       config,
       storageLimits = limits,
       clock = () => time,
+      reporter = reporter,
       sensitiveAccess = _ => {
         if (factoryFails.get()) throw new IllegalStateException("Synthetic policy factory failure")
         None
@@ -492,5 +498,34 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
     val access = f.bundle.access
     await(access.authorizeHttp(f.request(), "fresh"))
     intercept[SessionAccessDenied](await(access.authorizeHttp(f.request(session = Some("malformed")), "fresh")))
+  }
+
+  it should "count concurrent provider refusals and preserve the denial when reporting fails" in {
+    val reports = new Reports
+    reports.failing = true
+    val f = new Fixture(concurrency = Some(BrowserCheckConcurrency(32)), reporter = reports)
+    try {
+      val access = f.bundle.access
+      f.captureFailure.set(Some(BrowserFailure.StorageFailure))
+      val checks = (1 to 32).map { index =>
+        // Separate bindings admit concurrent read turns on the same coordinator.
+        Future {
+          val request = f.request(binding = f"$index%043d", session = Some("s" * 43))
+          access.authorizeHttp(request, "private presentation")
+        }(scala.concurrent.ExecutionContext.global).flatten.failed
+      }
+      await(Future.sequence(checks)).foreach { error =>
+        error shouldBe a[SessionAccessDenied]
+        error.getMessage shouldBe "Session access denied"
+      }
+      val expected = Vector(1, 2, 4, 8, 16, 32).map { count =>
+        s"Browser provider refusal operation=inspectPrincipal reason=StorageFailure count=$count"
+      }
+      reports.errors.map(_._1) should contain theSameElementsAs expected
+      reports.errors.forall(_._2 == null) shouldBe true
+      f.captureFailure.set(Some(BrowserFailure.Denied))
+      intercept[SessionAccessDenied](await(access.authorizeHttp(f.request(), "private presentation")))
+      reports.warnings shouldBe Vector("Browser provider refusal operation=inspectPrincipal reason=Denied count=1")
+    } finally f.close()
   }
 }

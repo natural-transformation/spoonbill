@@ -142,8 +142,12 @@ final class BrowserAuthentication[F[_], S, P](
     case Left(_) => F.delay(reporter.warning("Browser capacity observation unavailable"))
   }.recover { case scala.util.control.NonFatal(error) => reporter.error("Browser capacity observer failed", error) }
 
-  private def denied[A]: F[A]                                           = F.fail(new SessionAccessDenied)
-  private def requireResult[A](result: Either[BrowserFailure, A]): F[A] = result.fold(_ => denied, F.pure)
+  private val refusals = new BrowserRefusalDiagnostics(reporter)
+  private def denied[A]: F[A] = F.fail(new SessionAccessDenied)
+  private def requireResult[A](result: Either[BrowserFailure, A], operation: String): F[A] = result match {
+    case Right(value)  => F.pure(value)
+    case Left(failure) => F.delay(refusals.record(operation, failure)).flatMap(_ => denied[A])
+  }
   private def principal(identity: BrowserIdentity[P]): Option[P]        = identity.principal.map(_.value)
   private def tokens(request: Request.Head): Option[(BrowserBindingSecret, Option[BrowserSessionToken])] = {
     val names = Set(configuration.bindingCookieName, configuration.sessionCookieName)
@@ -162,7 +166,7 @@ final class BrowserAuthentication[F[_], S, P](
   }
   private def capture(request: Request.Head, activate: Boolean): F[BrowserIdentity[P]] =
     tokens(request).fold(denied[BrowserIdentity[P]]) { case (binding, token) =>
-      persistence.capture(binding, token, activate).flatMap(requireResult)
+      persistence.capture(binding, token, activate).flatMap(requireResult(_, "capture"))
     }
   private def invalidate(value: Attached): F[Unit] = value.lease.fold(F.unit)(_.invalidate())
   private def reclaimLocalHistory(): F[Unit] = store.reclaimAbsentHistory().map { retained =>
@@ -290,7 +294,7 @@ final class BrowserAuthentication[F[_], S, P](
       case None => denied
       case Some((binding, token)) =>
         checkTurn(binding) {
-          persistence.inspectPrincipal(binding, token).flatMap(requireResult).flatMap { current =>
+          persistence.inspectPrincipal(binding, token).flatMap(requireResult(_, "inspectPrincipal")).flatMap { current =>
             if (presentation.allowed(state, current)) F.unit else denied
           }
         }
@@ -299,14 +303,15 @@ final class BrowserAuthentication[F[_], S, P](
       Option.when(shared)(gate {
         tokens(request)
           .fold(denied[Option[P]]) { case (binding, token) =>
-            persistence.inspectPrincipal(binding, token).flatMap(requireResult)
+            persistence.inspectPrincipal(binding, token).flatMap(requireResult(_, "inspectPrincipal"))
           }
           .flatMap { observed =>
             if (!presentation.allowed(state, observed)) denied
             else
               capture(request, activate = false).flatMap { identity =>
                 if (!presentation.allowed(state, principal(identity))) denied
-                else persistence.registerView(identity, qsid).flatMap(requireResult).flatMap(_ => observeCapacity())
+                else persistence.registerView(identity, qsid)
+                  .flatMap(requireResult(_, "registerView")).flatMap(_ => observeCapacity())
               }
           }
       })
@@ -328,7 +333,7 @@ final class BrowserAuthentication[F[_], S, P](
       denied
     else
       reclaimLocalHistory().flatMap(_ => capture(request, activate = true)).flatMap { identity =>
-        persistence.claim(identity, qsid, owner, existingOnly).flatMap(requireResult).flatMap { view =>
+        persistence.claim(identity, qsid, owner, existingOnly).flatMap(requireResult(_, "claim")).flatMap { view =>
           val value = new Attached(view)
           owned += owner -> value
           val old     = attached.values.find(_.view.qsid == qsid)
@@ -359,7 +364,7 @@ final class BrowserAuthentication[F[_], S, P](
               old
                 .fold(F.unit)(previous => detach(previous))
                 .flatMap(_ => persistence.authorize(view))
-                .flatMap(requireResult)
+                .flatMap(requireResult(_, "authorize"))
                 .flatMap { current =>
                   if (!identity.sameAuthority(current)) denied[Unit] else lease.publish()
                 }
@@ -380,7 +385,7 @@ final class BrowserAuthentication[F[_], S, P](
                                 handoff,
                                 BrowserReplacementInvocation.capture(actual.view, binding)
                               )
-                              .flatMap(requireResult)
+                              .flatMap(requireResult(_, "admitReplacementCompletion"))
                               .map { control =>
                                 actual.markRetiring(BrowserViewMachine.Retirement.ReplacementCompleted)
                                 control
@@ -431,7 +436,7 @@ final class BrowserAuthentication[F[_], S, P](
                               actual.view.identity.sameAuthority(identity) &&
                               presentation.allowed(produced, who) && presentation.allowed(current, who)
                             }
-                            .flatMap(requireResult)
+                            .flatMap(requireResult(_, "admitOutputIf"))
                             .recoverF { case error => observation.fail(error) }
                         }
                       })
@@ -452,7 +457,7 @@ final class BrowserAuthentication[F[_], S, P](
                       }
                     def connected(state: S): F[S] = withView(owner) { actual =>
                       check(actual).flatMap { fresh =>
-                        persistence.pending(view).flatMap(requireResult).flatMap { continuation =>
+                        persistence.pending(view).flatMap(requireResult(_, "pending")).flatMap { continuation =>
                           F.delay(presentation.connected(state, principal(fresh), continuation)).flatMap { result =>
                             if (presentation.allowed(result, principal(fresh))) F.pure(result) else denied
                           }
@@ -497,7 +502,7 @@ final class BrowserAuthentication[F[_], S, P](
     (id, binding) => gate(persistence.deliver(id, binding)),
     (binding, token) =>
       gate {
-        persistence.logout(binding, token).flatMap(requireResult).flatMap { _ =>
+        persistence.logout(binding, token).flatMap(requireResult(_, "logout")).flatMap { _ =>
           val revoked = attached.values.filter(_.view.identity.binding == binding).toVector
           revoked.foldLeft(F.unit)((done, value) => done.flatMap(_ => detach(value)))
         }
@@ -505,7 +510,7 @@ final class BrowserAuthentication[F[_], S, P](
     logoutRedirect = Some(configuration.logoutRedirect),
     replacement = replacementSupport.map { provider =>
       AuthenticationReplacementConfig[F](
-        request => gate(provider.replacementPending(request).flatMap(requireResult)),
+        request => gate(provider.replacementPending(request).flatMap(requireResult(_, "replacementPending"))),
         request =>
           gate {
             provider.recoverReplacement(request).flatMap {
