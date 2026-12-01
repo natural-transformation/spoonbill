@@ -582,7 +582,7 @@ non-JDBC payload test. Preserve PostgreSQL's full optional module and current AP
 
 ## 9. Evidence layers and acceptance
 
-Use [BrowserPersistenceConformance](../../misc/browser-auth-conformance/BrowserPersistenceConformance.scala)
+Use [BrowserPersistenceConformance](../../modules/auth-testkit/src/main/scala/spoonbill/auth/testkit/BrowserPersistenceConformance.scala)
 as a fixture pattern, not as an existing snapshot suite. Its ceremony/delivery
 cases do not establish recovery. [JdbcViewSnapshotsSpec](../../modules/security-jdbc/src/test/scala/spoonbill/security/jdbc/JdbcViewSnapshotsSpec.scala)
 supplies race/schema cases but currently uses JDBC-specific low-level fixtures.
