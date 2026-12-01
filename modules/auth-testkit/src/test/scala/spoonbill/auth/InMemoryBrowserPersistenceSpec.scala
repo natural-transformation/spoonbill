@@ -28,17 +28,23 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
   private def await[A](value: Future[A]): A = Await.result(value, 5.seconds)
   private def accepted[E, A](value: Either[E, A]): A =
     value.fold(error => fail(s"Unexpected rejection: $error"), identity)
-  private class MemoryFixture(limits: BrowserPersistenceLimits = BrowserPersistenceLimits())
-      extends BrowserReplacementConformance.Fixture {
+  private class MemoryFixture(
+    limits: BrowserPersistenceLimits = BrowserPersistenceLimits(),
+    successorSessionSeconds: Long = 300
+  ) extends BrowserReplacementConformance.Fixture {
     val clock          = new AtomicReference(BrowserPersistenceConformance.start)
+    private val resolveClock = new AtomicReference(Option.empty[Instant])
+    def advanceClockOnNextResolve(time: Instant): Unit = resolveClock.set(Some(time))
     private val ids    = new AtomicLong()
     def nextId(): UUID = new UUID(0L, ids.incrementAndGet())
     val persistence: InMemoryBrowserPersistence[Future, HostState, String] =
       new InMemoryBrowserPersistence[Future, HostState, String](
         HostState(),
         new InMemoryBrowserPersistence.Host[HostState, String] {
-          def resolve(state: HostState, id: UUID, now: Instant): Option[HostPrincipal[String]] =
+          def resolve(state: HostState, id: UUID, now: Instant): Option[HostPrincipal[String]] = {
+            resolveClock.getAndSet(None).foreach(clock.set)
             if (state.disabled || state.revoked.contains(id)) None else state.sessions.get(id)
+          }
           override def acknowledge(state: HostState, completion: UUID, session: UUID, now: Instant): HostState =
             state.copy(acknowledgments = state.acknowledgments + 1)
         },
@@ -46,9 +52,12 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
         () => nextId(),
         limits
       )
-    def stage(tx: InMemoryBrowserPersistence.Transaction[HostState]): HostSessionPrepared = {
+    def stage(
+      tx: InMemoryBrowserPersistence.Transaction[HostState],
+      sessionSeconds: Long = 300
+    ): HostSessionPrepared = {
       val id        = nextId()
-      val deadline  = clock.get().plusSeconds(300)
+      val deadline  = clock.get().plusSeconds(sessionSeconds)
       val principal = HostPrincipal("name", "subject", 1L, 1L, deadline)
       tx.modify(s => s.copy(sessions = s.sessions.updated(id, principal), proofs = s.proofs + 1, audits = s.audits + 1))
       val bytes = Array.tabulate[Byte](32)(index => (index + id.getLeastSignificantBits).toByte)
@@ -72,7 +81,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       fail: Boolean = false
     ): Future[Either[TransactionFailure, CommittedReplacement]] =
       persistence.prepareReplacement(ceremony, invocation) { tx =>
-        val prepared = stage(tx)
+        val prepared = stage(tx, successorSessionSeconds)
         tx.modify(s => s.copy(revoked = s.revoked + predecessorSessionId))
         if (fail) throw new IllegalStateException("Synthetic replacement host failure after staging")
         prepared
@@ -81,6 +90,12 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       view: BrowserView[String]
     ): Future[Either[TransactionFailure, VerifiedSuccessorCompletion]] =
       persistence.withSuccessorCompletion(view)((_, completion) => completion)
+    def revokeHost(view: BrowserView[String]): Unit = {
+      accepted(await(persistence.transact(view) { tx =>
+        tx.modify(state => state.copy(revoked = state.revoked + view.identity.sessionId.get))
+      }))
+      ()
+    }
     def hostState: HostState                   = accepted(await(persistence.inspectHost))
     def committedSessions: Int                 = hostState.sessions.size
     def deliveryMaterials: Long                = await(persistence.resources).deliveryMaterials
@@ -139,6 +154,10 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
   protected def fixture(): BrowserReplacementConformance.Fixture = new MemoryFixture
   override protected def fixture(limits: BrowserPersistenceLimits): BrowserReplacementConformance.Fixture =
     new MemoryFixture(limits)
+  override protected def fixture(
+    limits: BrowserPersistenceLimits,
+    successorSessionSeconds: Long
+  ): BrowserReplacementConformance.Fixture = new MemoryFixture(limits, successorSessionSeconds)
 
   "Memory HTTP principal observation" should "leave history unchanged under repeated misses and preserve current authority" in
     Using.resource(new MemoryFixture(BrowserPersistenceLimits(retainedBindings = 1))) { db =>
@@ -193,7 +212,37 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       inspectedPredecessors should be > 0
     }
 
-  "Memory replacement" should "commit revocation and successor atomically and disclose only through an activated successor" in
+  "Memory replacement" should "refuse delivery when host resolution reaches the deadline without spending its budget" in
+    Using.resource(new MemoryFixture(BrowserPersistenceLimits(deliverySeconds = 30, maxDeliveries = 1))) { db =>
+      val view     = db.login()
+      val ceremony = db.replacement(view)
+      val deadline = db.clock.get().plusSeconds(30)
+      accepted(await(db.persistence.prepareReplacement(ceremony, db.invocation(view))(tx => db.replace(tx, view))))
+      val request = db.request(view, ceremony)
+      db.clock.set(deadline.minusNanos(1))
+      val delivery = accepted(await(db.persistence.recoverReplacement(request))) match {
+        case BrowserReplacementRecovery.Deliver(value) => value
+        case other                                     => fail(s"Unexpected recovery $other")
+      }
+      db.deliveryMaterials shouldBe 1L
+      db.advanceClockOnNextResolve(deadline)
+      await(db.persistence.deliverReplacement(request, delivery)) shouldBe Left(BrowserFailure.Denied)
+      db.clock.get() shouldBe deadline
+      // With a one-delivery budget, spending even once would erase the material.
+      db.deliveryMaterials shouldBe 1L
+      accepted(await(db.persistence.recoverReplacement(request))) shouldBe
+        BrowserReplacementRecovery.CommittedUnavailable
+    }
+
+  it should "report no replacement for an ordinary signed-in reconnect" in
+    Using.resource(new MemoryFixture) { db =>
+      val view = db.login()
+      val request = new BrowserReplacementRequest(BrowserPersistenceConformance.binding, view.identity.token, None)
+      await(db.persistence.recoverReplacement(request)) shouldBe Left(BrowserFailure.Missing)
+      accepted(await(db.persistence.replacementPending(request))) shouldBe false
+    }
+
+  it should "commit revocation and successor atomically and disclose only through an activated successor" in
     Using.resource(new MemoryFixture(BrowserPersistenceLimits(maxDeliveries = 1))) { db =>
       val view                 = db.login()
       val ceremony             = db.replacement(view)

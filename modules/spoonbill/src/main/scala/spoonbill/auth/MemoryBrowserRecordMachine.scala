@@ -34,7 +34,8 @@ private[auth] object MemoryBrowserRecordMachine {
     generation: Long,
     expires: Instant,
     completion: UUID,
-    activeGeneration: Option[Long] = None
+    activeGeneration: Option[Long] = None,
+    replacement: Option[CeremonyId] = None
   )
   enum Delivery[+M] {
     case Available(material: M, count: Int = 0)

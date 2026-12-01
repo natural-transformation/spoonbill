@@ -177,7 +177,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     hostExpiryNanos: Int = 0,
     held: Boolean = false,
     refreshSeconds: Long = 0,
-    limits: BrowserPersistenceLimits = BrowserPersistenceLimits()
+    limits: BrowserPersistenceLimits = BrowserPersistenceLimits(),
+    successorSessionSeconds: Long = 600
   ) extends BrowserReplacementConformance.Fixture {
     private val url =
       sys.env.getOrElse("SPOONBILL_JDBC_TEST_URL", cancel("Use the owned disposable PostgreSQL test database"))
@@ -530,7 +531,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       predecessorSessionId: UUID,
       fail: Boolean = false
     ): Future[Either[TransactionFailure, CommittedReplacement]] =
-      replaceWith(persistence, ceremony, invocation, predecessorSessionId, fail = fail)
+      replaceWith(persistence, ceremony, invocation, predecessorSessionId, fail = fail,
+        sessionSeconds = successorSessionSeconds)
 
     def replaceWith(
       provider: JdbcBrowserPersistence[Future, String],
@@ -581,6 +583,14 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       view: BrowserView[String]
     ): Future[Either[TransactionFailure, VerifiedSuccessorCompletion]] =
       persistence.withSuccessorCompletion(view)((_, completion) => completion)
+    def revokeHost(view: BrowserView[String]): Unit = Using.resource(source.getConnection) { connection =>
+      Using.resource(connection.prepareStatement(
+        "UPDATE spoonbill_auth_test_host SET enabled=FALSE WHERE realm=? AND id=?"
+      )) { query =>
+        query.setString(1, realm); query.setObject(2, view.identity.sessionId.get)
+        query.executeUpdate() shouldBe 1
+      }
+    }
     def deliveryMaterials: Long                  = retained("spoonbill_auth_material").toLong
     def exhaustedRecoveryFailure: BrowserFailure = BrowserFailure.Expired
     def committedSessions: Int = Using.resource(source.getConnection) { connection =>
@@ -734,6 +744,11 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
   protected def fixture(): BrowserReplacementConformance.Fixture = new Fixture
   override protected def fixture(limits: BrowserPersistenceLimits): BrowserReplacementConformance.Fixture =
     new Fixture(limits = limits)
+  override protected def fixture(
+    limits: BrowserPersistenceLimits,
+    successorSessionSeconds: Long
+  ): BrowserReplacementConformance.Fixture =
+    new Fixture(limits = limits, successorSessionSeconds = successorSessionSeconds)
   private val qsid                                               = Qsid.of("provider-device", "provider-view")
 
   private val tinyRetention = BrowserPersistenceLimits(
@@ -2455,6 +2470,38 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       }
     }
 
+  it should "refuse active recovery at browser-session expiry while the host principal remains live" in Using
+    .resource(new Fixture(exclusive = false, hostExpiryNanos = 1)) { db =>
+      val provider = db.persistence
+      val (view, _) = signedIn(db, provider)
+      val ceremony = accepted(await(provider.beginReplacement(view, "replace-factor")))
+      val sessionExpiry = db.clock.get().plusSeconds(30)
+      val handoff = accepted(await(db.replaceWith(
+        provider, ceremony, replacementInvocation(view), view.identity.sessionId.get, sessionSeconds = 30
+      )))
+      val token = await(provider.deliver(handoff.completionId, binding)).get
+      val active = accepted(await(provider.capture(binding, Some(token), activate = true)))
+      active.principal.get.expiresAt shouldBe sessionExpiry.plusNanos(1)
+      db.clock.set(sessionExpiry.minusNanos(1000))
+      for (id <- Seq(Some(ceremony.id), None)) {
+        val request = new BrowserReplacementRequest(binding, Some(token), id)
+        accepted(await(provider.recoverReplacement(request))) shouldBe BrowserReplacementRecovery.ActivateExistingCookie
+        accepted(await(provider.replacementPending(request))) shouldBe false
+      }
+      db.clock.set(sessionExpiry)
+      db.clock.get().isBefore(active.principal.get.expiresAt) shouldBe true
+      accepted(await(provider.recoverReplacement(
+        new BrowserReplacementRequest(binding, Some(token), Some(ceremony.id))
+      ))) shouldBe BrowserReplacementRecovery.CommittedUnavailable
+      Set[Either[BrowserFailure, BrowserReplacementRecovery]](
+        Left(BrowserFailure.Missing), Right(BrowserReplacementRecovery.CommittedUnavailable)
+      ) should contain(await(provider.recoverReplacement(new BrowserReplacementRequest(binding, Some(token), None))))
+      for (id <- Seq(Some(ceremony.id), None)) {
+        val request = new BrowserReplacementRequest(binding, Some(token), id)
+        accepted(await(provider.replacementPending(request))) shouldBe false
+      }
+    }
+
   it should "preserve exact nanosecond host stamps through preparation, restart, activation and successor lookup" in Using
     .resource(new Fixture(exclusive = false, hostExpiryNanos = 123)) { db =>
       val provider         = db.persistence
@@ -2658,6 +2705,90 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       db.committedSessions shouldBe 1
     }
 
+  it should "report missing replacement linkage even while its committed ceremony survives" in Using
+    .resource(new Fixture) { db =>
+      val provider        = db.persistence
+      val (view, oldToken) = signedIn(db, provider)
+      val ceremony        = accepted(await(provider.beginReplacement(view, "replace-factor")))
+      val handoff =
+        accepted(await(db.replaceWith(provider, ceremony, replacementInvocation(view), view.identity.sessionId.get)))
+      val token = await(provider.deliver(handoff.completionId, binding)).get
+      accepted(await(provider.capture(binding, Some(token), activate = true)))
+      val request = new BrowserReplacementRequest(binding, Some(token), Some(ceremony.id))
+      accepted(await(provider.recoverReplacement(request))) shouldBe BrowserReplacementRecovery.ActivateExistingCookie
+      // Isolate reaped linkage from the ceremony: retained outcome history is not replacement authority.
+      Using.resource(db.source.getConnection) { connection =>
+        Using.resource(
+          connection.prepareStatement(
+            "DELETE FROM spoonbill_browser_replacement WHERE realm=? AND namespace='session' AND ceremony_id=?"
+          )
+        ) { query =>
+          query.setString(1, db.realm); query.setObject(2, ceremony.id.value)
+          query.executeUpdate() shouldBe 1
+        }
+      }
+      ceremonyPhase(db, ceremony.id) shouldBe "Committed"
+      for (credential <- Vector(oldToken, token); id <- Vector(Some(ceremony.id), None)) {
+        val missing = new BrowserReplacementRequest(binding, Some(credential), id)
+        await(provider.recoverReplacement(missing)) shouldBe Left(BrowserFailure.Missing)
+        accepted(await(provider.replacementPending(missing))) shouldBe false
+      }
+      ceremonyPhase(db, ceremony.id) shouldBe "Committed"
+      accepted(await(provider.capture(binding, Some(token), activate = false))).principal.nonEmpty shouldBe true
+    }
+
+  Vector(
+    "a mismatched active generation" -> "active_generation=active_generation+1",
+    "a missing active generation" -> "active_generation=NULL",
+    "browser-only revocation" -> "revoked=TRUE"
+  ).foreach { case (change, mutation) =>
+    it should s"refuse active successor recovery with $change despite a live matching host and slot" in Using
+      .resource(new Fixture) { db =>
+        val provider  = db.persistence
+        val (view, _) = signedIn(db, provider)
+        val ceremony  = accepted(await(provider.beginReplacement(view, "replace-factor")))
+        val handoff =
+          accepted(await(db.replaceWith(provider, ceremony, replacementInvocation(view), view.identity.sessionId.get)))
+        val token    = await(provider.deliver(handoff.completionId, binding)).get
+        val identity = accepted(await(provider.capture(binding, Some(token), activate = true)))
+        val request  = new BrowserReplacementRequest(binding, Some(token), Some(ceremony.id))
+        accepted(await(provider.recoverReplacement(request))) shouldBe BrowserReplacementRecovery.ActivateExistingCookie
+        Using.resource(db.source.getConnection) { connection =>
+          Using.resource(
+            connection.prepareStatement(
+              s"""UPDATE spoonbill_browser_session SET $mutation
+                WHERE realm=? AND cookie_namespace='session' AND host_session_id=?"""
+            )
+          ) { query =>
+            query.setString(1, db.realm); query.setObject(2, identity.sessionId.get)
+            query.executeUpdate() shouldBe 1
+          }
+          Using.resource(
+            connection.prepareStatement(
+              """SELECT s.generation,h.enabled,h.expires_at FROM spoonbill_browser_slot s
+                JOIN spoonbill_auth_test_host h ON h.realm=s.realm AND h.id=s.current_session_id
+                WHERE s.realm=? AND s.cookie_namespace='session' AND s.current_session_id=?"""
+            )
+          ) { query =>
+            query.setString(1, db.realm); query.setObject(2, identity.sessionId.get)
+            Using.resource(query.executeQuery()) { rows =>
+              rows.next() shouldBe true
+              rows.getLong(1) shouldBe identity.generation
+              rows.getBoolean(2) shouldBe true
+              db.clock.get().isBefore(rows.getTimestamp(3).toInstant) shouldBe true
+            }
+          }
+        }
+        accepted(await(provider.recoverReplacement(request))) shouldBe BrowserReplacementRecovery.CommittedUnavailable
+        accepted(await(provider.replacementPending(request))) shouldBe false
+        val unnamed = new BrowserReplacementRequest(binding, Some(token), None)
+        await(provider.recoverReplacement(unnamed)) shouldBe Left(BrowserFailure.Missing)
+        accepted(await(provider.replacementPending(unnamed))) shouldBe false
+        await(provider.capture(binding, Some(token), activate = false)).isLeft shouldBe true
+        ceremonyPhase(db, ceremony.id) shouldBe "Committed"
+      }
+  }
+
   it should "deny foreign, unrelated-cookie and revoked-successor recovery without granting anonymous access" in Using
     .resource(new Fixture) { db =>
       val provider         = db.persistence
@@ -2671,11 +2802,20 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           new BrowserReplacementRequest(bindingSecret("z" * 43), Some(oldToken), Some(ceremony.id))
         )
       ).isLeft shouldBe true
-      await(
-        provider.recoverReplacement(
-          new BrowserReplacementRequest(binding, Some(sessionToken("z" * 43)), Some(ceremony.id))
+      val unrelated = new BrowserReplacementRequest(binding, Some(sessionToken("z" * 43)), Some(ceremony.id))
+      val resolutionsBefore = db.hostResolutions.get()
+      db.statements.clear()
+      db.recordSql.set(true)
+      try {
+        await(provider.recoverReplacement(unrelated)) shouldBe Left(BrowserFailure.Denied)
+        db.hostResolutions.get() shouldBe resolutionsBefore
+        await(provider.replacementPending(unrelated)) shouldBe Left(BrowserFailure.Denied)
+        db.hostResolutions.get() shouldBe resolutionsBefore
+        val slotLock = db.statements.asScala.exists(sql =>
+          sql.contains("spoonbill_browser_slot") && sql.contains("FOR UPDATE")
         )
-      ).isLeft shouldBe true
+        slotLock shouldBe false
+      } finally db.recordSql.set(false)
       // A malformed credential never reaches the provider: the type refuses it.
       BrowserSessionToken.fromString("malformed").isLeft shouldBe true
       db.disable()
