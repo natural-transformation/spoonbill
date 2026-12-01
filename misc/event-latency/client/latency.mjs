@@ -275,7 +275,14 @@ async function run(opened, results) {
 async function phaseStats() {
   await sleep(120); // the proxy writes its counter file every 50 ms
   const stats = await (await fetch(base + '/bench-stats')).json();
-  const roundTrips = countFile ? Number(readFileSync(countFile, 'utf8')) : null;
+  let roundTrips = null;
+  if (countFile) {
+    const sample = readFileSync(countFile, 'utf8');
+    if (!/^\d+$/.test(sample) || !Number.isSafeInteger(Number(sample))) {
+      throw new Error('Invalid PostgreSQL round-trip count in ' + countFile);
+    }
+    roundTrips = Number(sample);
+  }
   return { stats, roundTrips, atMs: Math.round(performance.now() - started) };
 }
 
