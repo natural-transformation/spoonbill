@@ -15,7 +15,11 @@ import spoonbill.server.BrowserSessionToken
 
 object BrowserReplacementConformance {
   trait Fixture extends BrowserPersistenceConformance.Fixture {
-    def replacementPersistence: BrowserReplacementCapability[Future, String]
+    // Laws always exercise the exact capability the provider advertises.
+    final def replacementPersistence: BrowserReplacementCapability[Future, String] =
+      persistence.replacement.getOrElse(
+        throw new IllegalStateException("Provider does not expose BrowserPersistence.replacement")
+      )
     def prepareReplacement(
       ceremony: BrowserReplacementCeremony,
       invocation: BrowserReplacementInvocation,

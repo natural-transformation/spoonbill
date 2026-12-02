@@ -208,7 +208,7 @@ for already admitted settlement before releasing executors and pools.
 
 Supply an actual deployment vault key policy. The single-key AES-GCM helper has
 no rotation envelope; deployments needing rotation must implement
-`JdbcCredentialVault` with authenticated key identification and retained decrypt
+`spoonbill.security.CredentialVault` with authenticated key identification and retained decrypt
 keys. Keep keys required by still-valid ciphertext across restart and rollback.
 Never log token plaintext. Missing/corrupt key material must deny delivery,
 not create a substitute session or repeat proof consumption.

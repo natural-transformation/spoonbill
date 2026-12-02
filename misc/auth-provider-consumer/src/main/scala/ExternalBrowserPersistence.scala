@@ -75,7 +75,10 @@ final class ExternalBrowserPersistence[H, P](
     deliveries: Int = 0,
     acknowledged: Boolean = false
   )
-  private final case class ViewRow(ownership: ViewOwnership, connectionId: ConnectionId, touchedAt: Instant)
+  private final case class ViewRow(ownership: ViewOwnership, connectionId: ConnectionId, touchedAt: Instant) {
+    def released: ViewRow =
+      copy(ownership = ownership.fence.flatMap(ownership.release).getOrElse(ownership))
+  }
   private final case class ReplacementView(qsid: Qsid, fence: ViewFence, connectionId: ConnectionId)
   private final case class ReplacementRow(
     predecessor: BrowserReplacementPredecessor,
@@ -93,8 +96,7 @@ final class ExternalBrowserPersistence[H, P](
     credentials: Map[Sha256Digest, UUID] = Map.empty,
     completions: Map[UUID, CompletionRow] = Map.empty,
     bindingFloor: Long = 0L,
-    viewFloor: Long = 1L,
-    observed: Instant = Instant.MIN
+    viewFloor: Long = 1L
   )
 
   private val monitor = new Object
@@ -104,7 +106,12 @@ final class ExternalBrowserPersistence[H, P](
     new SecureRandom().nextBytes(bytes)
     bytes
   }
-  private var store = Store(initialHost)
+  private val inTransaction = new ThreadLocal[Boolean] {
+    override def initialValue(): Boolean = false
+  }
+  // Kept separate from `store` so clock reads never change store reference identity.
+  private var observed: Instant = Instant.MIN
+  private var store             = Store(initialHost)
 
   val capabilities: BrowserProviderCapabilities =
     BrowserProviderCapabilities(atomicHostPreparation = true, durable = false, ownership = BrowserOwnership.ExclusiveScope)
@@ -115,13 +122,18 @@ final class ExternalBrowserPersistence[H, P](
 
   private def deny(failure: BrowserFailure = BrowserFailure.Denied): Nothing = throw new Refused(failure)
 
+  private def entry(): Unit = {
+    if (inTransaction.get()) throw new OperationProtocolException(OperationError.TransactionRequired)
+    if (issuer.isClosed) deny(BrowserFailure.Closed)
+  }
+
   private def secretsPresent(binding: BrowserBindingSecret, token: Option[BrowserSessionToken]): Boolean =
     binding != null && token != null && !token.contains(null)
 
   private def now(): Instant = {
     val sampled = clock()
-    if (sampled.isAfter(store.observed)) store = store.copy(observed = sampled)
-    store.observed
+    if (sampled.isAfter(observed)) observed = sampled
+    observed
   }
 
   private def aad(bindingKey: Sha256Digest, completionId: UUID): Array[Byte] =
@@ -130,10 +142,18 @@ final class ExternalBrowserPersistence[H, P](
   private def sealToken(token: BrowserSessionToken, bindingKey: Sha256Digest, completionId: UUID): Vector[Byte] =
     vault.seal(BrowserSecretAccess.reveal(token).getBytes(UTF_8), aad(bindingKey, completionId)).toVector
 
-  private def openToken(envelope: Vector[Byte], bindingKey: Sha256Digest, completionId: UUID): BrowserSessionToken = {
+  private def openToken(
+    envelope: Vector[Byte],
+    bindingKey: Sha256Digest,
+    completionId: UUID,
+    expectedDigest: Sha256Digest
+  ): BrowserSessionToken = {
     val plain = vault.open(envelope.toArray, aad(bindingKey, completionId))
-    try BrowserSessionToken.fromString(new String(plain, UTF_8)).getOrElse(deny(BrowserFailure.StorageFailure))
-    finally java.util.Arrays.fill(plain, 0.toByte)
+    val token =
+      try BrowserSessionToken.fromString(new String(plain, UTF_8)).getOrElse(deny(BrowserFailure.StorageFailure))
+      finally java.util.Arrays.fill(plain, 0.toByte)
+    if (token.digest != expectedDigest) deny(BrowserFailure.StorageFailure)
+    token
   }
 
   private def ceremonyDecision[A](value: Either[BrowserCeremonyError, A]): A = value.fold(
@@ -162,6 +182,13 @@ final class ExternalBrowserPersistence[H, P](
     identity
   )
 
+  private def requireNewSession(sessionId: UUID, credentialHash: Sha256Digest, completionId: UUID): Unit =
+    if (
+      store.sessions.contains(sessionId) ||
+      store.sessions.valuesIterator.exists(_.credentialHash == credentialHash) ||
+      store.completions.contains(completionId)
+    ) throw new OperationProtocolException(OperationError.CapacityOrConflict)
+
   private def toTransactionFailure(error: Throwable): TransactionFailure = error match {
     case protocol: OperationProtocolException => TransactionFailure.Rejected(protocol.error)
     case refused: Refused =>
@@ -178,16 +205,17 @@ final class ExternalBrowserPersistence[H, P](
     case _ => TransactionFailure.RolledBack
   }
 
-  private def run[A](body: => A): Future[Either[BrowserFailure, A]] = Future.successful(
+  private def run[A](body: => A): Future[Either[BrowserFailure, A]] =
     monitor.synchronized {
       try {
-        if (issuer.isClosed) Left(BrowserFailure.Closed) else Right(body)
+        entry()
+        Future.successful(Right(body))
       } catch {
-        case refused: Refused => Left(refused.failure)
-        case NonFatal(_)      => Left(BrowserFailure.StorageFailure)
+        case refused: Refused                    => Future.successful(Left(refused.failure))
+        case protocol: OperationProtocolException => throw protocol
+        case NonFatal(_)                         => Future.successful(Left(BrowserFailure.StorageFailure))
       }
     }
-  )
 
   private def resolvePrincipal(s: Store, session: SessionRow): HostPrincipal[P] = {
     val current = host.resolve(s.host, session.id, now()).getOrElse(deny())
@@ -198,6 +226,12 @@ final class ExternalBrowserPersistence[H, P](
 
   private def pendingActivation(completion: CompletionRow, time: Instant): Boolean =
     !completion.acknowledged && time.isBefore(completion.expiresAt)
+
+  private def lookupSession(s: Store, bindingKey: Sha256Digest, tokenHash: Sha256Digest): SessionRow = {
+    val session = s.credentials.get(tokenHash).flatMap(s.sessions.get).getOrElse(deny())
+    if (session.bindingKey != bindingKey || session.credentialHash != tokenHash) deny()
+    session
+  }
 
   private def identityFor(
     s: Store,
@@ -212,8 +246,7 @@ final class ExternalBrowserPersistence[H, P](
         if (slot.current.nonEmpty || slot.replacement.nonEmpty) deny()
         issuer.identity(binding, None, slot.generation, None)
       case Some(raw) =>
-        val session = s.credentials.get(raw.digest).flatMap(s.sessions.get).getOrElse(deny())
-        if (session.bindingKey != key) deny()
+        val session   = lookupSession(s, key, raw.digest)
         val principal = resolvePrincipal(s, session)
         if (slot.current.contains(session.id) && session.activeGeneration.contains(slot.generation))
           issuer.identity(binding, token, slot.generation, Some(principal), Some(session.id))
@@ -235,9 +268,8 @@ final class ExternalBrowserPersistence[H, P](
         if (slot.current.nonEmpty || slot.replacement.nonEmpty) deny()
         issuer.reauthorize(value, slot.generation, None, None)
       case Some(tokenHash) =>
-        val session = s.credentials.get(tokenHash).flatMap(s.sessions.get).getOrElse(deny())
-        if (session.bindingKey != key || !slot.current.contains(session.id) || !session.activeGeneration.contains(slot.generation))
-          deny()
+        val session = lookupSession(s, key, tokenHash)
+        if (!slot.current.contains(session.id) || !session.activeGeneration.contains(slot.generation)) deny()
         val principal = resolvePrincipal(s, session)
         issuer.reauthorize(value, slot.generation, Some(principal), Some(session.id))
     }
@@ -261,13 +293,13 @@ final class ExternalBrowserPersistence[H, P](
     if (!slot.holds(view.identity.generation, view.identity.sessionId)) deny()
   }
 
-  private def authorizeView(s: Store, view: BrowserView[P]): BrowserIdentity[P] = {
+  private def authorizeView(s: Store, view: BrowserView[P], touch: Boolean = true): BrowserIdentity[P] = {
     checkViewStructure(s, view)
     val key = view.identity.authorityStamp.bindingKey
     if (s.slots(key).replacement.nonEmpty) deny()
     val authorized = authorizeIdentity(s, view.identity)
     checkViewStructure(s, view)
-    if (s eq store) {
+    if (touch) {
       val time = now()
       store = store.copy(
         views = store.views.updated(view.qsid, store.views(view.qsid).copy(touchedAt = time)),
@@ -290,44 +322,62 @@ final class ExternalBrowserPersistence[H, P](
   }
 
   private def reap(): Unit = {
-    val time = now()
-    // Reclaim idle unowned views and advance the view epoch floor past every reaped epoch.
-    val removedViews = store.views.collect {
-      case (qsid, row) if row.ownership.owner.isEmpty && elapsed(row.touchedAt, limits.retention.idleViewSeconds, time) =>
-        qsid -> row.ownership.epoch.toLong
-    }
-    val nextViewFloor = removedViews.valuesIterator.foldLeft(store.viewFloor) { (floor, epoch) =>
-      val raised = if (epoch == Long.MaxValue) Long.MaxValue else epoch + 1L
-      math.max(floor, raised)
-    }
-    // Erase expired delivery material; keep expired pending replacement fenced until explicit logout.
-    val updatedCompletions = store.completions.map { case (id, c) =>
-      if (c.sealedMaterial.nonEmpty && !time.isBefore(c.expiresAt)) id -> c.copy(sealedMaterial = None)
-      else id -> c
-    }
-    // Reap old ceremonies and replacement linkage past historySeconds.
+    val time    = now()
     val history = limits.retention.historySeconds
-    val liveReplacementCeremonies = store.slots.valuesIterator.flatMap(_.replacement).toSet
-    val removedCeremonies = store.ceremonies.collect {
-      case (id, record)
-          if !liveReplacementCeremonies.contains(id) &&
-            elapsed(record.expiresAt, history, time) &&
-            store.replacements.get(id).forall { row =>
-              val successorExpired = row.reservation.forall { res =>
-                store.sessions.get(res.successor.sessionId).forall(s => elapsed(s.expiresAt, history, time))
-              }
-              val predecessorExpired = row.predecessor.authority.sessionId.forall { pid =>
-                store.sessions.get(pid).forall(s => elapsed(s.expiresAt, history, time))
-              }
-              successorExpired && predecessorExpired
-            } =>
-        id
+    // Expire current sessions and pending replacements whose successor session itself has expired.
+    val expiredCurrent = store.slots.collect {
+      case (key, slot)
+          if (slot.replacement.isEmpty && slot.current.exists(id =>
+            store.sessions.get(id).exists(s => !time.isBefore(s.expiresAt))
+          )) || slot.replacement.exists(id =>
+            store.replacements.get(id).flatMap(_.reservation).exists(r => !time.isBefore(r.successor.expiresAt))
+          ) =>
+        key
     }.toSet
+    val retiredSlots = expiredCurrent.iterator.collect {
+      case key if store.slots(key).generation < Long.MaxValue => key -> slotDecision(store.slots(key).retire)
+    }.toMap
+    val slots = store.slots ++ retiredSlots
+    val sessions = store.sessions.filterNot { case (_, session) =>
+      elapsed(session.expiresAt, history, time)
+    }
+    val completions = store.completions.collect {
+      case (id, c) if sessions.contains(c.sessionId) =>
+        id -> (if (c.sealedMaterial.nonEmpty && !time.isBefore(c.expiresAt)) c.copy(sealedMaterial = None) else c)
+    }
+    val ceremonies = store.ceremonies.filter { case (_, record) =>
+      !elapsed(record.expiresAt, history, time) || completions.contains(record.completionId)
+    }
+    val replacements = store.replacements.filter { case (id, _) => ceremonies.contains(id) }
+    val retiredViews = store.views.map { case (qsid, row) =>
+      val expired = expiredCurrent(row.ownership.binding) || elapsed(row.touchedAt, limits.retention.idleViewSeconds, time)
+      qsid -> (if (row.ownership.owner.nonEmpty && expired) row.released else row)
+    }
+    val removedViews = retiredViews.filter { case (_, row) =>
+      row.ownership.owner.isEmpty && row.ownership.epoch.toLong < Long.MaxValue &&
+      elapsed(row.touchedAt, limits.retention.idleViewSeconds, time)
+    }
+    val views    = retiredViews -- removedViews.keySet
+    val activity = store.bindingActivity ++ retiredSlots.keysIterator.map(_ -> time)
+    val referencedBindings = sessions.valuesIterator.map(_.bindingKey).toSet ++
+      ceremonies.valuesIterator.map(_.bindingKey) ++ views.valuesIterator.map(_.ownership.binding)
+    val removedBindings = slots.filter { case (key, slot) =>
+      slot.generation < Long.MaxValue && slot.current.isEmpty && slot.replacement.isEmpty &&
+      !referencedBindings(key) &&
+      activity.get(key).exists(elapsed(_, limits.retention.idleBindingSeconds, time))
+    }
+    val nextBindingFloor = removedBindings.valuesIterator.map(_.generation + 1L).foldLeft(store.bindingFloor)(math.max)
+    val nextViewFloor    = removedViews.valuesIterator.map(_.ownership.epoch.toLong + 1L).foldLeft(store.viewFloor)(math.max)
     store = store.copy(
-      views = store.views -- removedViews.keys,
-      completions = updatedCompletions,
-      ceremonies = store.ceremonies -- removedCeremonies,
-      replacements = store.replacements -- removedCeremonies,
+      slots = slots -- removedBindings.keySet,
+      sessions = sessions,
+      credentials = store.credentials.filter { case (_, id) => sessions.contains(id) },
+      completions = completions,
+      ceremonies = ceremonies,
+      replacements = replacements,
+      views = views,
+      bindingActivity = activity -- removedBindings.keySet,
+      bindingFloor = nextBindingFloor,
       viewFloor = nextViewFloor
     )
   }
@@ -347,17 +397,18 @@ final class ExternalBrowserPersistence[H, P](
   ): Future[Either[BrowserFailure, BrowserIdentity[P]]] = run {
     if (!secretsPresent(binding, token)) deny()
     reap()
-    val key = binding.digest
+    val key    = binding.digest
     var staged = store
     if (!staged.slots.contains(key)) {
       if (token.nonEmpty) deny()
-      if (staged.slots.size >= limits.retainedBindings) deny(BrowserFailure.Capacity)
+      val anonymousCount = staged.slots.valuesIterator.count(s => s.current.isEmpty && s.replacement.isEmpty)
+      if (staged.slots.size >= limits.retainedBindings || anonymousCount >= limits.anonymousBindings)
+        deny(BrowserFailure.Capacity)
       staged = staged.copy(slots = staged.slots.updated(key, BrowserSlot.initial(staged.bindingFloor)))
     }
     if (activate) token.foreach { raw =>
-      val session = staged.credentials.get(raw.digest).flatMap(staged.sessions.get).getOrElse(deny())
+      val session = lookupSession(staged, key, raw.digest)
       val slot    = staged.slots(key)
-      if (session.bindingKey != key) deny()
       resolvePrincipal(staged, session)
       if (session.activeGeneration.isEmpty) {
         val completion = staged.completions.getOrElse(session.completionId, deny())
@@ -377,11 +428,7 @@ final class ExternalBrowserPersistence[H, P](
         val updatedViews =
           if (slot.replacement.isEmpty) staged.views
           else staged.views.map { case (qsid, row) =>
-            if (row.ownership.binding != key) qsid -> row
-            else {
-              val released = row.ownership.fence.flatMap(row.ownership.release).getOrElse(row.ownership)
-              qsid -> row.copy(ownership = released)
-            }
+            qsid -> (if (row.ownership.binding == key) row.released else row)
           }
         staged = staged.copy(
           host = nextHost,
@@ -434,35 +481,44 @@ final class ExternalBrowserPersistence[H, P](
 
   def authorize(view: BrowserView[P]): Future[Either[BrowserFailure, BrowserIdentity[P]]] = run(authorizeView(store, view))
 
-  def release(view: BrowserView[P]): Future[Unit] = Future.successful(
+  def release(view: BrowserView[P]): Future[Unit] = {
     monitor.synchronized {
+      if (inTransaction.get()) throw new OperationProtocolException(OperationError.TransactionRequired)
       if (issuer.owns(view)) store.views.get(view.qsid).foreach { row =>
         row.ownership.release(view.fence).foreach { released =>
           store = store.copy(views = store.views.updated(view.qsid, row.copy(ownership = released, touchedAt = now())))
         }
       }
     }
-  )
+    Future.unit
+  }
 
-  private def ordinaryCeremony(s: Store, value: BrowserCeremony): (BrowserView[P], BrowserCeremonyRecord) = {
+  private def ordinaryCeremony(
+    s: Store,
+    value: BrowserCeremony,
+    touch: Boolean = true
+  ): (BrowserView[P], BrowserCeremonyRecord) = {
     if (s.replacements.contains(value.id)) deny()
     val view       = issuer.viewOf(value).getOrElse(deny())
-    val authorized = authorizeView(s, view)
+    val authorized = authorizeView(s, view, touch = touch)
     val record     = s.ceremonies.getOrElse(value.id, deny(BrowserFailure.Missing))
     ceremonyDecision(record.validate(authorized.authorityStamp.bindingKey, authorized.generation, value.purpose, now()))
     if (record.expiresAt != value.expiresAt || record.challenge != value.challenge) deny()
     (view, record)
   }
 
+  private def enforceCeremonyQuota(bindingKey: Sha256Digest): Unit =
+    if (
+      store.ceremonies.size >= limits.retainedCeremonies ||
+      store.ceremonies.valuesIterator.count(_.bindingKey == bindingKey) >= limits.ceremoniesPerBinding
+    ) deny(BrowserFailure.Capacity)
+
   def begin(view: BrowserView[P], purpose: String): Future[Either[BrowserFailure, BrowserCeremony]] = run {
     reap()
     val authorized = authorizeView(store, view)
     if (purpose.isEmpty || purpose.length > 96) deny()
     val key = authorized.authorityStamp.bindingKey
-    if (
-      store.ceremonies.size >= limits.retainedCeremonies ||
-      store.ceremonies.valuesIterator.count(_.bindingKey == key) >= limits.ceremoniesPerBinding
-    ) deny(BrowserFailure.Capacity)
+    enforceCeremonyQuota(key)
     val id         = CeremonyId(newId())
     val completion = newId()
     val record     = BrowserCeremonyRecord.begin(id, completion, key, authorized.generation, purpose, now().plusSeconds(limits.ceremonySeconds))
@@ -493,20 +549,43 @@ final class ExternalBrowserPersistence[H, P](
     val authorized = authorizeView(store, view)
     val key        = authorized.authorityStamp.bindingKey
     val time       = now()
-    val found = store.ceremonies.valuesIterator.filter { record =>
-      !store.replacements.contains(record.id) && record.bindingKey == key &&
-      record.generation == authorized.generation && time.isBefore(record.expiresAt) &&
-      record.phase != BrowserCeremonyPhase.NotCommitted
-    }.toVector.headOption
-    found.map { record =>
-      BrowserContinuation(
-        record.id,
-        record.purpose,
-        record.challenge,
-        record.phase == BrowserCeremonyPhase.Committed || record.phase == BrowserCeremonyPhase.Admitted,
-        record.expiresAt
-      )
+    val matching = store.ceremonies.valuesIterator.filter { record =>
+      !store.replacements.contains(record.id) &&
+      record.bindingKey == key &&
+      record.generation == authorized.generation &&
+      time.isBefore(record.expiresAt) &&
+      (record.phase == BrowserCeremonyPhase.Challenged ||
+        record.phase == BrowserCeremonyPhase.Admitted ||
+        (record.phase == BrowserCeremonyPhase.Committed && store.completions.get(record.completionId).exists { c =>
+          store.sessions.get(c.sessionId).exists { session =>
+            !c.acknowledged && c.sealedMaterial.nonEmpty && c.deliveries < limits.maxDeliveries &&
+            time.isBefore(c.expiresAt) && time.isBefore(session.expiresAt) &&
+            host.resolve(store.host, session.id, time).exists(p => time.isBefore(p.expiresAt))
+          }
+        }))
     }
+    matching
+      .foldLeft(Option.empty[BrowserCeremonyRecord]) { (selected, record) =>
+        selected match {
+          case Some(previous)
+              if previous.expiresAt.isAfter(record.expiresAt) ||
+                (previous.expiresAt == record.expiresAt && previous.id.value.toString > record.id.value.toString) =>
+            selected
+          case _ => Some(record)
+        }
+      }
+      .map { record =>
+        val expires =
+          if (record.phase == BrowserCeremonyPhase.Committed) store.completions(record.completionId).expiresAt
+          else record.expiresAt
+        BrowserContinuation(
+          record.id,
+          record.purpose,
+          record.challenge,
+          record.phase != BrowserCeremonyPhase.Challenged,
+          expires
+        )
+      }
   }
 
   def recover(view: BrowserView[P], id: CeremonyId): Future[Either[BrowserFailure, BrowserRecovery]] = run {
@@ -517,7 +596,13 @@ final class ExternalBrowserPersistence[H, P](
     record.phase match {
       case BrowserCeremonyPhase.Committed =>
         val completion = store.completions.getOrElse(record.completionId, deny(BrowserFailure.Missing))
-        if (completion.sealedMaterial.isEmpty || !now().isBefore(completion.expiresAt)) deny(BrowserFailure.Used)
+        if (completion.acknowledged || completion.sealedMaterial.isEmpty || completion.deliveries >= limits.maxDeliveries)
+          deny(BrowserFailure.Used)
+        if (!now().isBefore(completion.expiresAt)) deny(BrowserFailure.Expired)
+        val session = store.sessions.getOrElse(completion.sessionId, deny(BrowserFailure.Missing))
+        val slot    = store.slots.getOrElse(session.bindingKey, deny())
+        if (session.activeGeneration.nonEmpty || session.generation != slot.generation) deny()
+        resolvePrincipal(store, session)
         BrowserRecovery.Committed(issuer.committed(record.completionId))
       case _ =>
         store = store.copy(ceremonies = store.ceremonies.updated(id, record.reconciled))
@@ -528,32 +613,43 @@ final class ExternalBrowserPersistence[H, P](
   def deliver(completionId: UUID, binding: BrowserBindingSecret): Future[Option[BrowserSessionToken]] =
     Future.successful(
       monitor.synchronized {
-        if (issuer.isClosed || binding == null) None
-        else {
-          val key  = binding.digest
-          val time = now()
-          val result = for {
-            completion <- store.completions.get(completionId)
-            session    <- store.sessions.get(completion.sessionId)
-            slot       <- store.slots.get(key)
-            envelope   <- completion.sealedMaterial
-            if session.bindingKey == key && session.generation == slot.generation &&
-              session.activeGeneration.isEmpty && !completion.acknowledged &&
-              time.isBefore(completion.expiresAt) && completion.deliveries < limits.maxDeliveries &&
-              (slot.replacement.isEmpty || session.replacement == slot.replacement)
-          } yield {
-            val nextCount = completion.deliveries + 1
-            val nextMat   = if (nextCount >= limits.maxDeliveries) None else Some(envelope)
-            val token     = openToken(envelope, key, completionId)
-            store = store.copy(
-              completions = store.completions.updated(
-                completionId,
-                completion.copy(deliveries = nextCount, sealedMaterial = nextMat)
-              )
+        try {
+          entry()
+          if (binding == null) deny()
+          val key        = binding.digest
+          val completion = store.completions.getOrElse(completionId, deny(BrowserFailure.Missing))
+          val session    = store.sessions.getOrElse(completion.sessionId, deny(BrowserFailure.Missing))
+          val slot       = store.slots.getOrElse(session.bindingKey, deny())
+          if (slot.replacement.exists(id => store.ceremonies.get(id).forall(_.completionId != completionId))) deny()
+          store.replacements.valuesIterator
+            .find(_.reservation.exists(_.attempt.ceremony.completionId == completionId))
+            .foreach { row =>
+              if (
+                replacementRecovery(store, row.reservation.get, key, None) !=
+                  BrowserReplacementAvailability.DeliveryAvailable
+              ) deny()
+            }
+          if (
+            session.bindingKey != key || session.activeGeneration.nonEmpty ||
+            slot.generation != session.generation || completion.acknowledged ||
+            !now().isBefore(completion.expiresAt) || completion.deliveries >= limits.maxDeliveries
+          ) deny()
+          resolvePrincipal(store, session)
+          val envelope  = completion.sealedMaterial.getOrElse(deny(BrowserFailure.Used))
+          val token     = openToken(envelope, key, completionId, session.credentialHash)
+          val nextCount = completion.deliveries + 1
+          val nextMat   = if (nextCount >= limits.maxDeliveries) None else Some(envelope)
+          store = store.copy(
+            completions = store.completions.updated(
+              completionId,
+              completion.copy(deliveries = nextCount, sealedMaterial = nextMat)
             )
-            token
-          }
-          result
+          )
+          Some(token)
+        } catch {
+          case protocol: OperationProtocolException => throw protocol
+          case _: Refused                           => None
+          case NonFatal(_)                          => None
         }
       }
     )
@@ -563,7 +659,7 @@ final class ExternalBrowserPersistence[H, P](
       if (!secretsPresent(binding, token)) deny()
       val key = binding.digest
       store.slots.get(key).foreach { slot =>
-        val retired = slotDecision(slot.retire)
+        val retired      = slotDecision(slot.retire)
         val removedCreds = store.sessions.valuesIterator.filter(_.bindingKey == key).map(_.credentialHash).toSet
         val updatedCompletions = store.completions.map { case (cid, c) =>
           if (store.sessions.get(c.sessionId).exists(_.bindingKey == key)) cid -> c.copy(sealedMaterial = None)
@@ -582,20 +678,27 @@ final class ExternalBrowserPersistence[H, P](
   ): Future[Either[TransactionFailure, CommittedAuthentication]] = Future.successful(
     monitor.synchronized {
       try {
-        if (issuer.isClosed) deny(BrowserFailure.Closed)
+        entry()
         if (!issuer.admit(ceremony)) deny(BrowserFailure.Used)
         val (view, record) = ordinaryCeremony(store, ceremony)
         val admitted       = ceremonyDecision(record.admit)
         store = store.copy(ceremonies = store.ceremonies.updated(ceremony.id, admitted))
         val tx = new Transaction(store.host, () => now())
+        inTransaction.set(true)
         try {
-          val prepared   = hostFn(tx)
-          val rawCred    = issuer.preparedCredential(prepared)
-          if (store.sessions.valuesIterator.exists(_.credentialHash == rawCred.digest)) deny()
-          val derived    = issuer.deriveCredential(issuerKey, prepared, scope, admitted.bindingKey, admitted.completionId)
-          val credHash   = derived.digest
-          val staged     = store.copy(host = tx.hostState)
-          authorizeView(staged, view)
+          val prepared = hostFn(tx)
+          ordinaryCeremony(store, ceremony, touch = false)
+          if (prepared.expiresAt.isAfter(now().plusSeconds(limits.retention.maxSessionSeconds)))
+            deny(BrowserFailure.Expired)
+          val suppliedDigest = issuer.preparedCredentialDigest(prepared)
+          if (store.sessions.valuesIterator.exists(_.credentialHash == suppliedDigest)) deny()
+          val derived  = issuer.deriveCredential(ceremony, issuerKey, prepared, scope, admitted.completionId)
+          val credHash = derived.digest
+          requireNewSession(prepared.sessionId, credHash, admitted.completionId)
+          if (store.completions.valuesIterator.count(_.sealedMaterial.nonEmpty) >= limits.deliveryMaterials)
+            deny(BrowserFailure.Capacity)
+          val staged = store.copy(host = tx.hostState)
+          authorizeView(staged, view, touch = false)
           val session = SessionRow(
             prepared.sessionId,
             admitted.bindingKey,
@@ -610,8 +713,11 @@ final class ExternalBrowserPersistence[H, P](
             if (resolved.subject != expected.subject || resolved.policyVersion != expected.policyVersion) deny()
           }
           val deliveryDeadline = List(now().plusSeconds(limits.deliverySeconds), admitted.expiresAt, prepared.expiresAt).min
-          val committed        = ceremonyDecision(admitted.committed)
-          val envelope         = sealToken(derived, admitted.bindingKey, admitted.completionId)
+          if (!now().isBefore(deliveryDeadline)) deny(BrowserFailure.Expired)
+          val committed = ceremonyDecision(admitted.committed)
+          // Host hooks may have advanced the clock; recheck the ceremony before publishing.
+          ordinaryCeremony(store, ceremony, touch = false)
+          val envelope = sealToken(derived, admitted.bindingKey, admitted.completionId)
           store = staged.copy(
             sessions = staged.sessions.updated(session.id, session),
             credentials = staged.credentials.updated(credHash, session.id),
@@ -622,17 +728,21 @@ final class ExternalBrowserPersistence[H, P](
             ceremonies = staged.ceremonies.updated(ceremony.id, committed)
           )
           Right(issuer.committed(admitted.completionId))
-        } finally tx.close()
+        } finally { tx.close(); inTransaction.set(false) }
       } catch {
         case NonFatal(error) => Left(toTransactionFailure(error))
       }
     }
   )
 
-  private def replacementCeremony(s: Store, value: BrowserReplacementCeremony): (BrowserView[P], ReplacementRow, BrowserCeremonyRecord) = {
+  private def replacementCeremony(
+    s: Store,
+    value: BrowserReplacementCeremony,
+    touch: Boolean = true
+  ): (BrowserView[P], ReplacementRow, BrowserCeremonyRecord) = {
     val view       = issuer.viewOf(value).getOrElse(deny())
     val row        = s.replacements.getOrElse(value.id, deny())
-    val authorized = authorizeView(s, view)
+    val authorized = authorizeView(s, view, touch = touch)
     val record     = s.ceremonies.getOrElse(value.id, deny())
     ceremonyDecision(record.validate(authorized.authorityStamp.bindingKey, authorized.generation, value.purpose, now()))
     if (
@@ -650,7 +760,8 @@ final class ExternalBrowserPersistence[H, P](
       val sessionId  = authorized.sessionId.getOrElse(deny())
       if (authorized.host.isEmpty || purpose.isEmpty || purpose.length > 96) deny()
       val key = authorized.authorityStamp.bindingKey
-      val credHash = issuer.tokenDigest(authorized).getOrElse(store.sessions(sessionId).credentialHash)
+      enforceCeremonyQuota(key)
+      val credHash   = issuer.tokenDigest(authorized).getOrElse(store.sessions(sessionId).credentialHash)
       val id         = CeremonyId(newId())
       val completion = newId()
       val record     = BrowserCeremonyRecord.begin(id, completion, key, authorized.generation, purpose, now().plusSeconds(limits.ceremonySeconds))
@@ -698,19 +809,27 @@ final class ExternalBrowserPersistence[H, P](
   ): Future[Either[TransactionFailure, CommittedReplacement]] = Future.successful(
     monitor.synchronized {
       try {
-        if (issuer.isClosed) deny(BrowserFailure.Closed)
+        entry()
         if (!issuer.admitReplacement(ceremony, invocation)) deny(BrowserFailure.Used)
         val (_, row, original) = replacementCeremony(store, ceremony)
         val admitted           = ceremonyDecision(original.admit)
         store = store.copy(ceremonies = store.ceremonies.updated(ceremony.id, admitted))
+        if (
+          admitted.generation == Long.MaxValue ||
+          store.completions.valuesIterator.count(_.sealedMaterial.nonEmpty) >= limits.deliveryMaterials
+        ) deny(BrowserFailure.Capacity)
         val tx = new Transaction(store.host, () => now())
+        inTransaction.set(true)
         try {
           val prepared = hostFn(tx)
-          val rawCred  = issuer.preparedCredential(prepared)
-          if (store.sessions.valuesIterator.exists(_.credentialHash == rawCred.digest)) deny()
-          val derived  = issuer.deriveCredential(issuerKey, prepared, scope, admitted.bindingKey, admitted.completionId)
+          if (prepared.expiresAt.isAfter(now().plusSeconds(limits.retention.maxSessionSeconds)))
+            deny(BrowserFailure.Expired)
+          val suppliedDigest = issuer.preparedCredentialDigest(prepared)
+          if (store.sessions.valuesIterator.exists(_.credentialHash == suppliedDigest)) deny()
+          val derived  = issuer.deriveReplacementCredential(ceremony, invocation, issuerKey, prepared, scope, admitted.completionId)
           val credHash = derived.digest
-          val staged   = store.copy(host = tx.hostState)
+          requireNewSession(prepared.sessionId, credHash, admitted.completionId)
+          val staged = store.copy(host = tx.hostState)
           val session = SessionRow(
             prepared.sessionId,
             admitted.bindingKey,
@@ -734,7 +853,8 @@ final class ExternalBrowserPersistence[H, P](
             )
           )
           checkReplacementView(staged, row)
-          val slot     = staged.slots(admitted.bindingKey)
+          val slot = staged.slots(admitted.bindingKey)
+          if (slot.replacement.nonEmpty || !now().isBefore(deadline)) deny()
           val reserved = slotDecision(slot.reserve(reservation))
           val envelope = sealToken(derived, admitted.bindingKey, admitted.completionId)
           store = staged.copy(
@@ -749,7 +869,7 @@ final class ExternalBrowserPersistence[H, P](
             replacements = staged.replacements.updated(ceremony.id, row.copy(reservation = Some(reservation)))
           )
           Right(issuer.committedReplacement(ceremony, invocation, admitted.completionId))
-        } finally tx.close()
+        } finally { tx.close(); inTransaction.set(false) }
       } catch {
         case NonFatal(error) => Left(toTransactionFailure(error))
       }
@@ -877,10 +997,11 @@ final class ExternalBrowserPersistence[H, P](
         BrowserReplacementAvailability.DeliveryAvailable
     ) deny()
     val completion = store.completions(record.completionId)
+    val session    = store.sessions(completion.sessionId)
     val envelope   = completion.sealedMaterial.getOrElse(deny())
+    val token      = openToken(envelope, request.binding.digest, record.completionId, session.credentialHash)
     val nextCount  = completion.deliveries + 1
     val nextMat    = if (nextCount >= limits.maxDeliveries) None else Some(envelope)
-    val token      = openToken(envelope, request.binding.digest, record.completionId)
     store = store.copy(
       completions = store.completions.updated(record.completionId, completion.copy(deliveries = nextCount, sealedMaterial = nextMat))
     )
@@ -894,7 +1015,7 @@ final class ExternalBrowserPersistence[H, P](
     Future.successful(
       monitor.synchronized {
         try {
-          if (issuer.isClosed) deny(BrowserFailure.Closed)
+          entry()
           if (!entered.compareAndSet(false, true)) deny(BrowserFailure.Used)
           val authorized  = authorizeView(store, view)
           val id          = authorized.sessionId.getOrElse(deny())
@@ -902,12 +1023,13 @@ final class ExternalBrowserPersistence[H, P](
           if (!authorized.host.exists(_.stamp == reservation.successor.principal)) deny()
           val completion = store.completions(reservation.attempt.ceremony.completionId)
           val tx         = new Transaction(store.host, () => now())
+          inTransaction.set(true)
           try {
             val value = hostFn(tx, issuer.successorCompletion(completion.hostCompletionId, id))
-            authorizeView(store.copy(host = tx.hostState), view)
+            authorizeView(store.copy(host = tx.hostState), view, touch = false)
             store = store.copy(host = tx.hostState)
             Right(value)
-          } finally tx.close()
+          } finally { tx.close(); inTransaction.set(false) }
         } catch {
           case NonFatal(error) => Left(toTransactionFailure(error))
         }
@@ -915,12 +1037,22 @@ final class ExternalBrowserPersistence[H, P](
     )
   }
 
-  def maintenance(): Future[Unit] = Future.successful(monitor.synchronized(if (!issuer.isClosed) reap()))
+  def maintenance(): Future[Unit] = {
+    monitor.synchronized {
+      if (inTransaction.get()) throw new OperationProtocolException(OperationError.TransactionRequired)
+      if (!issuer.isClosed) reap()
+    }
+    Future.unit
+  }
 
-  def close(): Future[Unit] = Future.successful(monitor.synchronized {
-    issuer.close()
-    java.util.Arrays.fill(issuerKey, 0.toByte)
-  })
+  def close(): Future[Unit] = {
+    monitor.synchronized {
+      if (inTransaction.get()) throw new OperationProtocolException(OperationError.TransactionRequired)
+      issuer.close()
+      java.util.Arrays.fill(issuerKey, 0.toByte)
+    }
+    Future.unit
+  }
 
   // Test inspection hooks for conformance fixtures.
   def hostSnapshot: H = monitor.synchronized(store.host)

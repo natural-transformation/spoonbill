@@ -161,6 +161,10 @@ class ReplacementProviderBoundarySpec extends AnyFlatSpec with Matchers {
       def raw(prepared: spoonbill.auth.HostSessionPrepared): spoonbill.server.BrowserSessionToken = prepared.credential
     """) shouldBe false
     typeChecks("""
+      def raw(scope: spoonbill.auth.BrowserCapabilityScope[String], prepared: spoonbill.auth.HostSessionPrepared):
+        spoonbill.server.BrowserSessionToken = scope.preparedCredential(prepared)
+    """) shouldBe false
+    typeChecks("""
       def issuance(): Array[Byte] = spoonbill.auth.BrowserIssuance.newKey()
     """) shouldBe false
     typeChecks("""
@@ -187,15 +191,17 @@ class ReplacementProviderBoundarySpec extends AnyFlatSpec with Matchers {
         identity: BrowserIdentity[String],
         ceremony: BrowserCeremony,
         replacement: BrowserReplacementCeremony,
+        invocation: BrowserReplacementInvocation,
         providerScope: BrowserProviderScope,
         key: Array[Byte],
-        binding: Sha256Digest,
         id: UUID,
         availability: BrowserReplacementAvailability,
         delivery: BrowserReplacementDelivery
       ): Unit = {
-        val raw: BrowserSessionToken = scope.preparedCredential(prepared)
-        val derived: BrowserSessionToken = scope.deriveCredential(key, prepared, providerScope, binding, id)
+        val digestOfPrepared: Sha256Digest = scope.preparedCredentialDigest(prepared)
+        val derived: BrowserSessionToken = scope.deriveCredential(ceremony, key, prepared, providerScope, id)
+        val derivedRep: BrowserSessionToken =
+          scope.deriveReplacementCredential(replacement, invocation, key, prepared, providerScope, id)
         val refreshed: BrowserIdentity[String] = scope.reauthorize(identity, 1L, None, None)
         val digest: Option[Sha256Digest] = scope.tokenDigest(identity)
         val view1: Option[BrowserView[String]] = scope.viewOf(ceremony)
@@ -203,7 +209,7 @@ class ReplacementProviderBoundarySpec extends AnyFlatSpec with Matchers {
         val mapped: (BrowserReplacementRecovery, Boolean) =
           BrowserReplacementRecovery.fromAvailability(availability, delivery)
         val vault: spoonbill.security.CredentialVault = spoonbill.security.CredentialVault.aesGcm(key)
-        val _ = (raw, derived, refreshed, digest, view1, view2, mapped, vault)
+        val _ = (digestOfPrepared, derived, derivedRep, refreshed, digest, view1, view2, mapped, vault)
       }
     """) shouldBe true
   }
@@ -237,19 +243,21 @@ class ReplacementProviderBoundarySpec extends AnyFlatSpec with Matchers {
     refreshed.principal.map(_.value) shouldBe Some("updated")
     intercept[IllegalArgumentException](foreign.reauthorize(id, 1L, None, None))
     val prepared = new HostSessionPrepared(new UUID(0L, 6L), new UUID(0L, 7L), now.plusSeconds(60), token)
-    owner.preparedCredential(prepared) shouldBe token
-    val derived = owner.deriveCredential(
-      Array.fill[Byte](32)(9),
-      prepared,
-      BrowserProviderScope("test", "session"),
-      binding.digest,
-      new UUID(0L, 8L)
-    )
+    owner.preparedCredentialDigest(prepared) shouldBe token.digest
+    val providerScope = BrowserProviderScope("test", "session")
+    val key = Array.fill[Byte](32)(9)
+    val completionId = new UUID(0L, 8L)
+    // Unadmitted ceremony and foreign scope must both be refused.
+    intercept[IllegalArgumentException](owner.deriveCredential(ord, key, prepared, providerScope, completionId))
+    owner.admit(ord) shouldBe true
+    intercept[IllegalArgumentException](foreign.deriveCredential(ord, key, prepared, providerScope, completionId))
+    val derived = owner.deriveCredential(ord, key, prepared, providerScope, completionId)
     derived should not be token
     owner.close()
     owner.viewOf(ord) shouldBe None
     owner.viewOf(rep) shouldBe None
     owner.tokenDigest(id) shouldBe None
-    intercept[IllegalArgumentException](owner.preparedCredential(prepared))
+    intercept[IllegalArgumentException](owner.preparedCredentialDigest(prepared))
+    intercept[IllegalArgumentException](owner.deriveCredential(ord, key, prepared, providerScope, completionId))
   }
 }

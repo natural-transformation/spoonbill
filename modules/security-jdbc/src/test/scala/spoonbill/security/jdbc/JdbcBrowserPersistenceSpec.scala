@@ -395,9 +395,12 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       }
     }
     def fresh(): JdbcBrowserPersistence[Future, String] = withRunner(observed, limits)
-    def withDefaultRunner(): JdbcBrowserPersistence[Future, String] =
+    def withDefaultRunner(
+      domainSource: DataSource = source,
+      runner: Option[TransactionExecutor[Future, Direct, Connection]] = None
+    ): JdbcBrowserPersistence[Future, String] =
       new JdbcBrowserPersistence(
-        source,
+        domainSource,
         ExecutionContext.global,
         realm,
         "session",
@@ -406,7 +409,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         vault,
         ownership = if (exclusive) BrowserOwnership.ExclusiveScope else BrowserOwnership.SharedViews,
         limits = limits,
-        existingRunner = None
+        existingRunner = runner,
+        clockSource = Some(source)
       )
     def deferred()(using Effect[Deferred]): JdbcBrowserPersistence[Deferred, String] =
       new JdbcBrowserPersistence(
@@ -475,8 +479,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       withRunner(observed, BrowserPersistenceLimits(retainedViews = value))
     def withLimits(limits: BrowserPersistenceLimits, newId: () => UUID = () => UUID.randomUUID()): JdbcBrowserPersistence[Future, String] =
       withRunner(observed, limits, newId)
-    val persistence: JdbcBrowserPersistence[Future, String]               = fresh()
-    def replacementPersistence: BrowserReplacementCapability[Future, String] = persistence
+    val persistence: JdbcBrowserPersistence[Future, String] = fresh()
     Using.resource(source.getConnection) { connection =>
       persistence.initialize(connection)
       Using.resource(connection.createStatement())(
@@ -5378,78 +5381,111 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
 
   "Joined host transactions" should "abort outer writes on host rejection and never replay CommitUnknown on default and injected executors" in {
     for (mode <- Seq("default", "injected")) Using.resource(new Fixture) { db =>
+      val loseCommitAck = new AtomicBoolean()
+      // Proxy only the domain DataSource; clockSource uses db.source directly so
+      // arming loseCommitAck inside the host callback targets the domain commit.
+      val proxySource = Proxy.newProxyInstance(
+        classOf[DataSource].getClassLoader,
+        Array(classOf[DataSource]),
+        new InvocationHandler {
+          def invoke(proxy: Any, method: Method, args: Array[AnyRef]): AnyRef = {
+            val result =
+              try method.invoke(db.source, (if (args == null) Array.empty[AnyRef] else args)*)
+              catch { case error: InvocationTargetException => throw error.getCause }
+            if (method.getName == "getConnection" && result.isInstanceOf[Connection]) {
+              val raw = result.asInstanceOf[Connection]
+              Proxy.newProxyInstance(
+                classOf[Connection].getClassLoader,
+                Array(classOf[Connection]),
+                new InvocationHandler {
+                  def invoke(connProxy: Any, connMethod: Method, connArgs: Array[AnyRef]): AnyRef = {
+                    val value =
+                      try connMethod.invoke(raw, (if (connArgs == null) Array.empty[AnyRef] else connArgs)*)
+                      catch { case error: InvocationTargetException => throw error.getCause }
+                    if (connMethod.getName == "commit" && loseCommitAck.compareAndSet(true, false))
+                      throw new SQLException("Simulated lost commit acknowledgement")
+                    value
+                  }
+                }
+              )
+            } else result
+          }
+        }
+      ).asInstanceOf[DataSource]
+
       val provider = mode match {
-        case "default" => db.withDefaultRunner()
+        case "default" => db.withDefaultRunner(domainSource = proxySource, runner = None)
         case _ =>
-          val injected = new JdbcTransactionExecutor[Future](db.source, ExecutionContext.global)
-          db.withRunner(injected)
+          val injected = new JdbcTransactionExecutor[Future](proxySource, ExecutionContext.global)
+          db.withDefaultRunner(domainSource = proxySource, runner = Some(injected))
       }
       try {
         val anon = open(provider)
+        // 1. Ordinary prepare host rejection aborts the outer transaction.
         val deniedOrdinary = accepted(await(provider.begin(anon, "login")))
-        val ordinaryCallbacks = new AtomicInteger()
+        val deniedOrdinaryRuns = new AtomicInteger()
         await(db.prepareWith(provider, deniedOrdinary, fail = true, onHostStaged = () => {
-          ordinaryCallbacks.incrementAndGet(); ()
+          deniedOrdinaryRuns.incrementAndGet(); ()
         })) shouldBe Left(TransactionFailure.Rejected(OperationError.HostDenied))
-        ordinaryCallbacks.get() shouldBe 1
+        deniedOrdinaryRuns.get() shouldBe 1
         db.committedSessions shouldBe 0
         db.deliveryMaterials shouldBe 0L
         await(db.prepareWith(provider, deniedOrdinary)) shouldBe Left(TransactionFailure.Rejected(OperationError.PermitUsed))
 
-        val okOrdinary = accepted(await(provider.begin(anon, "login")))
-        val receipt = accepted(await(db.prepareWith(provider, okOrdinary)))
-        val token = await(provider.deliver(receipt.completionId, binding)).get
+        // 2. Ordinary prepare lost commit acknowledgement returns CommitUnknown without replay.
+        val unknownOrdinary = accepted(await(provider.begin(anon, "login")))
+        val unknownOrdinaryRuns = new AtomicInteger()
+        await(db.prepareWith(provider, unknownOrdinary, onHostStaged = () => {
+          unknownOrdinaryRuns.incrementAndGet()
+          loseCommitAck.set(true)
+        })) shouldBe Left(TransactionFailure.CommitUnknown)
+        unknownOrdinaryRuns.get() shouldBe 1
+        db.committedSessions shouldBe 1
+        val recovered = accepted(await(provider.recover(anon, unknownOrdinary.id))) match {
+          case BrowserRecovery.Committed(value) => value
+          case other                            => fail(s"Expected committed ordinary recovery: $other")
+        }
+        val token = await(provider.deliver(recovered.completionId, binding)).get
         val active = accepted(await(provider.capture(binding, Some(token), activate = true)))
         val view = accepted(await(provider.claim(active, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true)))
-        db.committedSessions shouldBe 1
 
+        // 3. Replacement prepare host rejection aborts the outer transaction and keeps predecessor live.
         val deniedReplacement = accepted(await(provider.beginReplacement(view, "rotate")))
+        val deniedReplacementRuns = new AtomicInteger()
+        await(db.replaceWith(provider, deniedReplacement, BrowserReplacementInvocation.capture(
+          view,
+          new InvocationBinding(InvocationId.fromUuid(UUID.randomUUID()), view.connectionId)
+        ), view.identity.sessionId.get, fail = true, afterHost = () => {
+          deniedReplacementRuns.incrementAndGet(); ()
+        })) shouldBe Left(TransactionFailure.Rejected(OperationError.HostDenied))
+        deniedReplacementRuns.get() shouldBe 1
+        db.committedSessions shouldBe 1
+        db.deliveryMaterials shouldBe 0L
+        await(provider.authorize(view)).isRight shouldBe true
+
+        // 4. Replacement prepare lost commit acknowledgement returns CommitUnknown without replay.
+        val unknownReplacement = accepted(await(provider.beginReplacement(view, "rotate")))
+        val unknownReplacementRuns = new AtomicInteger()
         val call = BrowserReplacementInvocation.capture(
           view,
           new InvocationBinding(InvocationId.fromUuid(UUID.randomUUID()), view.connectionId)
         )
-        await(db.replaceWith(provider, deniedReplacement, call, view.identity.sessionId.get, fail = true)) shouldBe
-          Left(TransactionFailure.Rejected(OperationError.HostDenied))
-        db.committedSessions shouldBe 1
-        db.deliveryMaterials shouldBe 0L
-        await(provider.authorize(view)).isRight shouldBe true
-        await(db.replaceWith(provider, deniedReplacement, call, view.identity.sessionId.get)).isLeft shouldBe true
+        await(db.replaceWith(provider, unknownReplacement, call, view.identity.sessionId.get, afterHost = () => {
+          unknownReplacementRuns.incrementAndGet()
+          loseCommitAck.set(true)
+        })) shouldBe Left(TransactionFailure.CommitUnknown)
+        unknownReplacementRuns.get() shouldBe 1
+        db.committedSessions shouldBe 2
+        val request = new BrowserReplacementRequest(binding, Some(token), Some(unknownReplacement.id))
+        val delivery = accepted(await(provider.recoverReplacement(request))) match {
+          case BrowserReplacementRecovery.Deliver(value) => value
+          case other                                     => fail(s"Expected replacement delivery recovery: $other")
+        }
+        val nextToken = accepted(await(provider.deliverReplacement(request, delivery)))
+        accepted(await(provider.capture(binding, Some(nextToken), activate = true))).principal.nonEmpty shouldBe true
+        unknownReplacementRuns.get() shouldBe 1
+        db.committedSessions shouldBe 2
       } finally await(provider.close())
-    }
-
-    Using.resource(new Fixture) { db =>
-      val anon = open(db.persistence)
-      val ordinary = accepted(await(db.persistence.begin(anon, "login")))
-      val ordinaryRuns = new AtomicInteger()
-      await(db.prepareWith(db.persistence, ordinary, unknown = true, onHostStaged = () => {
-        ordinaryRuns.incrementAndGet(); ()
-      })) shouldBe Left(TransactionFailure.CommitUnknown)
-      ordinaryRuns.get() shouldBe 1
-      db.committedSessions shouldBe 1
-      val recovered = accepted(await(db.persistence.recover(anon, ordinary.id))) match {
-        case BrowserRecovery.Committed(value) => value
-        case other                            => fail(s"Expected committed ordinary recovery: $other")
-      }
-      val token = await(db.persistence.deliver(recovered.completionId, binding)).get
-      val active = accepted(await(db.persistence.capture(binding, Some(token), activate = true)))
-      val view = accepted(await(db.persistence.claim(active, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true)))
-
-      val replacement = accepted(await(db.persistence.beginReplacement(view, "rotate")))
-      val call = BrowserReplacementInvocation.capture(
-        view,
-        new InvocationBinding(InvocationId.fromUuid(UUID.randomUUID()), view.connectionId)
-      )
-      await(db.replaceWith(db.persistence, replacement, call, view.identity.sessionId.get, unknown = true)) shouldBe
-        Left(TransactionFailure.CommitUnknown)
-      db.committedSessions shouldBe 2
-      val request = new BrowserReplacementRequest(binding, Some(token), Some(replacement.id))
-      val delivery = accepted(await(db.persistence.recoverReplacement(request))) match {
-        case BrowserReplacementRecovery.Deliver(value) => value
-        case other                                     => fail(s"Expected replacement delivery recovery: $other")
-      }
-      val nextToken = accepted(await(db.persistence.deliverReplacement(request, delivery)))
-      accepted(await(db.persistence.capture(binding, Some(nextToken), activate = true))).principal.nonEmpty shouldBe true
-      db.committedSessions shouldBe 2
     }
   }
 }

@@ -9,7 +9,15 @@ import scala.util.Using
 import spoonbill.Qsid
 import spoonbill.auth.*
 import spoonbill.auth.testkit.{BrowserPersistenceConformance, BrowserReplacementConformance, BrowserTestSecrets}
-import spoonbill.core.auth.{BrowserConfiguration, BrowserPersistenceLimits, BrowserProviderScope, HostPrincipal}
+import spoonbill.core.auth.{
+  BrowserChallenge,
+  BrowserConfiguration,
+  BrowserPersistenceLimits,
+  BrowserProviderScope,
+  BrowserRetentionPolicy,
+  CeremonyId,
+  HostPrincipal
+}
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.effect.Effect
 import spoonbill.security.CredentialVault
@@ -19,7 +27,9 @@ import spoonbill.server.BrowserSessionToken
 /**
  * Runs every ordinary and replacement conformance law from outside
  * `spoonbill.*` against an independently implemented provider, plus explicit
- * host-write rollback, decorator capability hiding, and CredentialVault checks.
+ * regression tests for host-write rollback, collision rejection, deadline
+ * rechecks, revoked recovery/delivery, callback reentry, idle refresh,
+ * reclamation/limits, continuation selection, decorator hiding, and vault AAD.
  */
 final class ExternalProviderConformanceSpec extends BrowserReplacementConformance {
   private given ExecutionContext            = ExecutionContext.global
@@ -38,7 +48,7 @@ final class ExternalProviderConformanceSpec extends BrowserReplacementConformanc
   ) extends BrowserReplacementConformance.Fixture {
     val clock                  = new AtomicReference(BrowserPersistenceConformance.start)
     private val ids            = new AtomicLong()
-    private def nextId(): UUID = new UUID(0L, ids.incrementAndGet())
+    def nextId(): UUID         = new UUID(0L, ids.incrementAndGet())
     private val vault          = CredentialVault.aesGcm(Array.tabulate[Byte](32)(i => (i + 11).toByte))
 
     val persistence: ExternalBrowserPersistence[HostState, String] =
@@ -54,20 +64,23 @@ final class ExternalProviderConformanceSpec extends BrowserReplacementConformanc
         limits
       )
 
-    private def stage(tx: ExternalBrowserPersistence.Transaction[HostState], sessionSeconds: Long): HostSessionPrepared = {
-      val id            = nextId()
+    def stage(
+      tx: ExternalBrowserPersistence.Transaction[HostState],
+      sessionSeconds: Long,
+      sessionId: UUID = nextId()
+    ): HostSessionPrepared = {
       val hostDeadline  = clock.get().plusSeconds(math.max(sessionSeconds, 300L))
       val browserExpiry = clock.get().plusSeconds(sessionSeconds)
       tx.modify(s =>
         s.copy(
-          sessions = s.sessions.updated(id, HostPrincipal("name", "subject", 1L, 1L, hostDeadline)),
+          sessions = s.sessions.updated(sessionId, HostPrincipal("name", "subject", 1L, 1L, hostDeadline)),
           auditWrites = s.auditWrites + 1
         )
       )
-      val bytes = Array.tabulate[Byte](32)(index => (index + id.getLeastSignificantBits).toByte)
+      val bytes = Array.tabulate[Byte](32)(index => (index + nextId().getLeastSignificantBits).toByte)
       val token =
         BrowserSessionToken.fromString(Base64.getUrlEncoder.withoutPadding().encodeToString(bytes)).toOption.get
-      new HostSessionPrepared(id, nextId(), browserExpiry, token)
+      new HostSessionPrepared(sessionId, nextId(), browserExpiry, token)
     }
 
     def prepare(
@@ -78,8 +91,6 @@ final class ExternalProviderConformanceSpec extends BrowserReplacementConformanc
       if (fail) throw new OperationProtocolException(OperationError.HostDenied)
       prepared
     }
-
-    def replacementPersistence: BrowserReplacementCapability[Future, String] = persistence
 
     def prepareReplacement(
       ceremony: BrowserReplacementCeremony,
@@ -117,7 +128,7 @@ final class ExternalProviderConformanceSpec extends BrowserReplacementConformanc
   ): BrowserReplacementConformance.Fixture =
     new OutsideFixture(limits, successorSessionSeconds)
 
-  "An independent external provider" should "roll back denied host writes after exercising ordinary and replacement flows" in
+  "An independent external provider" should "roll back denied host writes and honor replacement decorators" in
     Using.resource(new OutsideFixture) { db =>
       val binding = BrowserPersistenceConformance.binding
       val qsid    = Qsid.of("external-device", "external-view")
@@ -157,7 +168,7 @@ final class ExternalProviderConformanceSpec extends BrowserReplacementConformanc
         clock = () => db.clock.get()
       )
       try {
-        val id = spoonbill.core.auth.CeremonyId(new UUID(0L, 99L))
+        val id = CeremonyId(new UUID(0L, 99L))
         intercept[IllegalArgumentException](hiddenBrowser.recoverReplacementOutcome(id))
         fullBrowser.recoverReplacementOutcome(id) should not be null
         await(db.persistence.authorize(view)).isRight shouldBe true
@@ -165,6 +176,163 @@ final class ExternalProviderConformanceSpec extends BrowserReplacementConformanc
         await(hiddenBrowser.close())
         await(fullBrowser.close())
       }
+    }
+
+  it should "reject reused host session IDs atomically while keeping the original session intact" in
+    Using.resource(new OutsideFixture) { db =>
+      val binding = BrowserPersistenceConformance.binding
+      val qsid    = Qsid.of("reuse-device", "reuse-view")
+      val anonId  = await(db.persistence.capture(binding, None, activate = false)).toOption.get
+      val anon    = await(db.persistence.claim(anonId, qsid, ConnectionId.fromUuid(new UUID(2L, 1L)), existingOnly = false)).toOption.get
+      val first   = await(db.persistence.begin(anon, "login")).toOption.get
+      val receipt = await(db.prepare(first)).toOption.get
+      val token   = await(db.persistence.deliver(receipt.completionId, binding)).get
+      val active  = await(db.persistence.capture(binding, Some(token), activate = true)).toOption.get
+      val view    = await(db.persistence.claim(active, qsid, ConnectionId.fromUuid(new UUID(2L, 2L)), existingOnly = true)).toOption.get
+      val existingId = active.sessionId.get
+
+      val second = await(db.persistence.begin(view, "login")).toOption.get
+      await(db.persistence.prepare(second) { tx =>
+        db.stage(tx, sessionSeconds = 300L, sessionId = existingId)
+      }) shouldBe Left(TransactionFailure.Rejected(OperationError.CapacityOrConflict))
+      db.persistence.hostSnapshot.auditWrites shouldBe 1
+      db.deliveryMaterials shouldBe 0L
+      await(db.persistence.authorize(view)).isRight shouldBe true
+    }
+
+  it should "reject ordinary preparation if the clock reaches the ceremony deadline during the callback" in
+    Using.resource(new OutsideFixture) { db =>
+      val binding  = BrowserPersistenceConformance.binding
+      val qsid     = Qsid.of("deadline-device", "deadline-view")
+      val anonId   = await(db.persistence.capture(binding, None, activate = false)).toOption.get
+      val anon     = await(db.persistence.claim(anonId, qsid, ConnectionId.fromUuid(new UUID(3L, 1L)), existingOnly = false)).toOption.get
+      val ceremony = await(db.persistence.begin(anon, "login")).toOption.get
+      await(db.persistence.prepare(ceremony) { tx =>
+        val prepared = db.stage(tx, sessionSeconds = 300L)
+        db.clock.set(ceremony.expiresAt)
+        prepared
+      }) shouldBe Left(TransactionFailure.Rejected(OperationError.Expired))
+      db.committedSessions shouldBe 0
+      db.persistence.hostSnapshot.auditWrites shouldBe 0
+      db.deliveryMaterials shouldBe 0L
+    }
+
+  it should "refuse recovery and direct delivery for a host-revoked prepared session without spending delivery budget" in
+    Using.resource(new OutsideFixture(BrowserPersistenceLimits(maxDeliveries = 1))) { db =>
+      val binding  = BrowserPersistenceConformance.binding
+      val qsid     = Qsid.of("revoked-device", "revoked-view")
+      val anonId   = await(db.persistence.capture(binding, None, activate = false)).toOption.get
+      val anon     = await(db.persistence.claim(anonId, qsid, ConnectionId.fromUuid(new UUID(4L, 1L)), existingOnly = false)).toOption.get
+      val ceremony = await(db.persistence.begin(anon, "login")).toOption.get
+      val receipt  = await(db.prepare(ceremony)).toOption.get
+      val preparedId = db.persistence.hostSnapshot.sessions.keys.head
+      db.persistence.mutateHost(s => s.copy(revoked = s.revoked + preparedId))
+      await(db.persistence.recover(anon, ceremony.id)) shouldBe Left(BrowserFailure.Denied)
+      await(db.persistence.deliver(receipt.completionId, binding)) shouldBe None
+      // Budget stays intact on rejection: unrevoking still allows the single delivery.
+      db.deliveryMaterials shouldBe 1L
+      db.persistence.mutateHost(s => s.copy(revoked = s.revoked - preparedId))
+      await(db.persistence.deliver(receipt.completionId, binding)).isDefined shouldBe true
+      db.deliveryMaterials shouldBe 0L
+    }
+
+  it should "refuse nested provider calls inside a host callback and keep predecessor authorized on rollback" in
+    Using.resource(new OutsideFixture) { db =>
+      val binding  = BrowserPersistenceConformance.binding
+      val qsid     = Qsid.of("reentry-device", "reentry-view")
+      val anonId   = await(db.persistence.capture(binding, None, activate = false)).toOption.get
+      val anon     = await(db.persistence.claim(anonId, qsid, ConnectionId.fromUuid(new UUID(5L, 1L)), existingOnly = false)).toOption.get
+      val ceremony = await(db.persistence.begin(anon, "login")).toOption.get
+      await(db.persistence.prepare(ceremony) { tx =>
+        db.stage(tx, sessionSeconds = 300L)
+        db.persistence.logout(binding, None)
+        throw new OperationProtocolException(OperationError.HostDenied)
+      }) shouldBe Left(TransactionFailure.Rejected(OperationError.TransactionRequired))
+      db.committedSessions shouldBe 0
+      db.persistence.hostSnapshot.auditWrites shouldBe 0
+      await(db.persistence.authorize(anon)).isRight shouldBe true
+    }
+
+  it should "refresh active views across idle intervals and expire genuinely idle views" in
+    Using.resource(new OutsideFixture(BrowserPersistenceLimits(retention = BrowserRetentionPolicy(idleViewSeconds = 10)))) { db =>
+      val binding = BrowserPersistenceConformance.binding
+      val qsid    = Qsid.of("idle-device", "idle-view")
+      val anonId  = await(db.persistence.capture(binding, None, activate = false)).toOption.get
+      val view    = await(db.persistence.claim(anonId, qsid, ConnectionId.fromUuid(new UUID(6L, 1L)), existingOnly = false)).toOption.get
+      for (step <- 1 to 3) {
+        db.clock.set(BrowserPersistenceConformance.start.plusSeconds(step * 6L))
+        await(db.persistence.authorize(view)).isRight shouldBe true
+      }
+      db.clock.set(BrowserPersistenceConformance.start.plusSeconds(18L + 10L))
+      await(db.persistence.authorize(view)).isLeft shouldBe true
+    }
+
+  it should "reclaim idle bindings and enforce replacement ceremony and delivery material limits" in {
+    val limits = BrowserPersistenceLimits(
+      retainedBindings = 1,
+      anonymousBindings = 1,
+      retainedCeremonies = 2,
+      ceremoniesPerBinding = 1,
+      deliveryMaterials = 1,
+      retention = BrowserRetentionPolicy(idleBindingSeconds = 10, idleViewSeconds = 10, historySeconds = 10)
+    )
+    Using.resource(new OutsideFixture(limits)) { db =>
+      val firstBinding  = BrowserPersistenceConformance.binding
+      val secondBinding = BrowserTestSecrets.bindingSecret("c" * 43)
+      await(db.persistence.capture(firstBinding, None, activate = false)).isRight shouldBe true
+      await(db.persistence.capture(secondBinding, None, activate = false)) shouldBe Left(BrowserFailure.Capacity)
+      db.clock.set(BrowserPersistenceConformance.start.plusSeconds(10))
+      await(db.persistence.maintenance())
+      val second = await(db.persistence.capture(secondBinding, None, activate = false)).toOption.get
+      second.generation shouldBe 1L
+
+      val qsid = Qsid.of("cap-device", "cap-view")
+      val anon = await(db.persistence.claim(second, qsid, ConnectionId.fromUuid(new UUID(7L, 1L)), existingOnly = false)).toOption.get
+      val c1   = await(db.persistence.begin(anon, "login")).toOption.get
+      await(db.persistence.begin(anon, "login")) shouldBe Left(BrowserFailure.Capacity)
+      val receipt = await(db.prepare(c1)).toOption.get
+      db.deliveryMaterials shouldBe 1L
+      val token  = await(db.persistence.deliver(receipt.completionId, secondBinding)).get
+      val active = await(db.persistence.capture(secondBinding, Some(token), activate = true)).toOption.get
+      val view   = await(db.persistence.claim(active, qsid, ConnectionId.fromUuid(new UUID(7L, 2L)), existingOnly = true)).toOption.get
+      // Existing ceremony record still consumes ceremoniesPerBinding = 1 until history expires.
+      await(db.persistence.beginReplacement(view, "rotate")) shouldBe Left(BrowserFailure.Capacity)
+    }
+
+    Using.resource(new OutsideFixture(BrowserPersistenceLimits(deliveryMaterials = 1))) { db =>
+      val binding = BrowserPersistenceConformance.binding
+      val qsid    = Qsid.of("mat-device", "mat-view")
+      val anonId  = await(db.persistence.capture(binding, None, activate = false)).toOption.get
+      val anon    = await(db.persistence.claim(anonId, qsid, ConnectionId.fromUuid(new UUID(8L, 1L)), existingOnly = false)).toOption.get
+      val c1      = await(db.persistence.begin(anon, "login")).toOption.get
+      val c2      = await(db.persistence.begin(anon, "login")).toOption.get
+      await(db.prepare(c1)).isRight shouldBe true
+      await(db.prepare(c2)) shouldBe Left(TransactionFailure.Rejected(OperationError.CapacityExceeded))
+    }
+  }
+
+  it should "select only resumable continuations deterministically in pending" in
+    Using.resource(new OutsideFixture(BrowserPersistenceLimits(maxDeliveries = 1))) { db =>
+      val binding = BrowserPersistenceConformance.binding
+      val qsid    = Qsid.of("pending-device", "pending-view")
+      val anonId  = await(db.persistence.capture(binding, None, activate = false)).toOption.get
+      val anon    = await(db.persistence.claim(anonId, qsid, ConnectionId.fromUuid(new UUID(9L, 1L)), existingOnly = false)).toOption.get
+
+      // Unchallenged ceremony must not appear as pending.
+      val unchallenged = await(db.persistence.begin(anon, "login")).toOption.get
+      await(db.persistence.pending(anon)) shouldBe Right(None)
+
+      // Exhausted committed ceremony must not displace a live challenge.
+      val exhausted = await(db.persistence.begin(anon, "login")).toOption.get
+      val receipt   = await(db.prepare(exhausted)).toOption.get
+      await(db.persistence.deliver(receipt.completionId, binding)).isDefined shouldBe true
+      await(db.persistence.pending(anon)) shouldBe Right(None)
+
+      // Actionable challenged ceremony is selected even alongside the ineligible records above.
+      val challenged = await(db.persistence.bindChallenge(unchallenged, BrowserChallenge("subject", 1L, 1L, "proof"))).toOption.get
+      val continuation = await(db.persistence.pending(anon)).toOption.get
+      continuation.map(_.id) shouldBe Some(challenged.id)
+      continuation.map(_.preparationPending) shouldBe Some(false)
     }
 
   it should "authenticate associated data through spoonbill.security.CredentialVault without JDBC" in {
