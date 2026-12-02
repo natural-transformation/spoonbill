@@ -66,9 +66,11 @@ retention and reference compatibility requirements still apply to older releases
 ## Repository-backed state
 
 `StateStorage.fromRepository` passes `<device length>,<device><session>` to
-its callbacks by default. It distinguishes IDs containing hyphens and can be
-used as a filename on Windows. Use case-sensitive storage if the identifier is
-the filename. PostgreSQL V8 updates only the framework tables.
+its callbacks by default. The length prefix distinguishes IDs containing
+hyphens, and Windows permits the comma separator. Filesystems can still fold
+case or strip a final period. File-backed repositories can use the lowercase
+hex SHA-256 digest of the complete key as the filename, as development mode
+does. PostgreSQL V8 updates only the framework tables.
 
 If a host repository already has a custom `key`, keep it. To keep the 11.x
 default during a transition, supply

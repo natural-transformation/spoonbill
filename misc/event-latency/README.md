@@ -183,3 +183,14 @@ ratios, the server-side `initializeMs` and `commitMs` distributions and the
 list of budget violations, empty when the run passed. The guarded server uses a
 fixed, benchmark-only credential key and a loopback origin; never reuse it
 outside this harness.
+
+## Comparing JDBC revisions
+
+The **JDBC performance comparison** Actions workflow builds each revision with
+its own Nix flake and Scala API, then measures the checkouts sequentially on
+one runner. It waits for the one-minute load to reach 2 or less after the builds.
+The artifact contains the revisions, machine details, load and one raw log per
+sample. A manual run compares the selected branch with the supplied baseline.
+Select `shared` for the three observation budgets or `all` to include three
+trials of each exclusive workload. The Phase 2 comparison also includes the
+parent of PR #64 and uses identical wire-counting clients for all three builds.
