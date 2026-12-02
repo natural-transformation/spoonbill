@@ -1,0 +1,86 @@
+name: JDBC performance comparison
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/jdbc-comparison.yml'
+      - 'misc/event-latency/measure-comparison.sh'
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Reference Git revision
+        default: '32483a80'
+        required: true
+      suite:
+        description: Workload set
+        type: choice
+        options: [all, shared]
+        default: all
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SBT_NATIVE_CLIENT: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: cachix/install-nix-action@v20
+      - name: Prepare the comparison checkouts
+        env:
+          BASELINE: ${{ inputs.baseline || '32483a80' }}
+          PHASE_TWO: ${{ github.event_name == 'pull_request' }}
+        run: |
+          set -euo pipefail
+          unset JAVA_HOME
+          versions=(baseline candidate)
+          if [[ "$PHASE_TWO" == true ]]; then versions=(pre64 "${versions[@]}"); fi
+          printf '%s\n' "${versions[@]}" > "$RUNNER_TEMP/versions"
+          for version in "${versions[@]}"; do
+            case "$version" in
+              pre64) ref=5960ed6b ;;
+              baseline) ref=$BASELINE ;;
+              candidate) ref=HEAD ;;
+            esac
+            revision=$(git rev-parse --verify --end-of-options "$ref^{commit}")
+            checkout="$RUNNER_TEMP/$version"
+            git worktree add --detach "$checkout" "$revision"
+            for client in client/pgdelay.mjs client/latency.mjs run.sh; do
+              cp "misc/event-latency/$client" "$checkout/misc/event-latency/$client"
+            done
+            (cd "$checkout" && nix develop --no-write-lock-file --command bash misc/event-latency/prepare.sh)
+          done
+      - name: Measure sequentially on the same runner
+        env:
+          SUITE: ${{ inputs.suite || 'all' }}
+        run: |
+          set -euo pipefail
+          unset JAVA_HOME
+          output="$RUNNER_TEMP/jdbc-comparison"
+          mkdir "$output"
+          uname -sm > "$output/environment"
+          lscpu >> "$output/environment"
+          nix develop --no-write-lock-file --command bash -c 'java -version; node --version; postgres --version' >> "$output/environment" 2>&1
+          # Let the build load subside before opening the exclusive measurement window.
+          for attempt in {1..90}; do
+            if awk '$1 <= 2 { eligible=1 } END { exit !eligible }' /proc/loadavg; then break; fi
+            sleep 10
+          done
+          cat /proc/loadavg > "$output/start-load"
+          awk '$1 > 2 { exit 1 }' "$output/start-load"
+          while read -r version; do
+            (cd "$RUNNER_TEMP/$version" && nix develop --no-write-lock-file --command \
+              bash "$GITHUB_WORKSPACE/misc/event-latency/measure-comparison.sh" "$output/$version" "$SUITE") </dev/null
+          done < "$RUNNER_TEMP/versions"
+          cat /proc/loadavg > "$output/end-load"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jdbc-comparison
+          path: ${{ runner.temp }}/jdbc-comparison

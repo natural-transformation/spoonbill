@@ -57,7 +57,7 @@ private[jdbc] final class JdbcBrowserRetention(realm: String, namespace: String,
     if (present.isEmpty) {
       // Older random ceremony/attempt IDs remain distinct from the new monotonic
       // namespace, even after their rows become eligible for reclamation.
-      val existing = sql(connection, "SELECT id,attempt FROM spoonbill_auth_ceremony WHERE realm=? AND namespace=?") { query =>
+      val existing = sql(connection, "SELECT id,completion_id FROM spoonbill_auth_ceremony WHERE realm=? AND namespace=?") { query =>
         Using.resource(query.executeQuery()) { rows =>
           val prefixes = Set.newBuilder[Long]
           while (rows.next()) {
@@ -78,7 +78,7 @@ private[jdbc] final class JdbcBrowserRetention(realm: String, namespace: String,
       // sessions. Preserve host identity stamps; only shorten browser authority.
       execute(connection, """WITH bounds AS (SELECT ?::varchar AS realm,?::varchar AS namespace,?::timestamptz AS deadline)
         UPDATE spoonbill_browser_session s SET expires_at=LEAST(s.expires_at,b.deadline) FROM bounds b
-        WHERE s.realm=b.realm AND s.cookie_namespace=b.namespace""", clock().plusSeconds(policy.maxSessionSeconds))
+        WHERE s.realm=b.realm AND s.namespace=b.namespace""", clock().plusSeconds(policy.maxSessionSeconds))
     }
     present.nonEmpty
   }
@@ -131,14 +131,14 @@ private[jdbc] final class JdbcBrowserRetention(realm: String, namespace: String,
     // the successor's session expiry retires the slot; the shorter delivery
     // deadline alone leaves its predecessor fenced.
     execute(connection, """UPDATE spoonbill_browser_slot b SET generation=b.generation+1,current_session_id=NULL
-      WHERE b.realm=? AND b.cookie_namespace=? AND b.generation<9223372036854775807 AND (
-      EXISTS (SELECT 1 FROM spoonbill_browser_session s WHERE s.realm=b.realm AND s.cookie_namespace=b.cookie_namespace
+      WHERE b.realm=? AND b.namespace=? AND b.generation<9223372036854775807 AND (
+      EXISTS (SELECT 1 FROM spoonbill_browser_session s WHERE s.realm=b.realm AND s.namespace=b.namespace
         AND s.host_session_id=b.current_session_id AND s.expires_at<=?
-        AND NOT EXISTS (SELECT 1 FROM spoonbill_browser_replacement r WHERE r.realm=b.realm AND r.namespace=b.cookie_namespace
+        AND NOT EXISTS (SELECT 1 FROM spoonbill_browser_replacement r WHERE r.realm=b.realm AND r.namespace=b.namespace
           AND r.binding_hash=b.binding_hash AND r.generation=b.generation AND r.successor_session_id IS NOT NULL)) OR
       EXISTS (SELECT 1 FROM spoonbill_browser_replacement r JOIN spoonbill_browser_session s
-        ON s.realm=r.realm AND s.cookie_namespace=r.namespace AND s.host_session_id=r.successor_session_id
-        WHERE r.realm=b.realm AND r.namespace=b.cookie_namespace AND r.binding_hash=b.binding_hash
+        ON s.realm=r.realm AND s.namespace=r.namespace AND s.host_session_id=r.successor_session_id
+        WHERE r.realm=b.realm AND r.namespace=b.namespace AND r.binding_hash=b.binding_hash
           AND r.generation=b.generation AND r.successor_session_id IS NOT NULL
           AND b.current_session_id=r.predecessor_session_id AND s.expires_at<=?))""", time, time)
 
@@ -149,10 +149,10 @@ private[jdbc] final class JdbcBrowserRetention(realm: String, namespace: String,
     // Only that session's expiry can release a fresh view on the binding.
     execute(connection, """UPDATE spoonbill_browser_view v SET owner_id=NULL,
       epoch=CASE WHEN epoch<9223372036854775807 THEN epoch+1 ELSE epoch END
-      WHERE v.realm=? AND v.cookie_namespace=? AND v.owner_id IS NOT NULL AND
+      WHERE v.realm=? AND v.namespace=? AND v.owner_id IS NOT NULL AND
       (v.last_seen<=? OR EXISTS (SELECT 1 FROM spoonbill_browser_session s JOIN spoonbill_browser_slot b
-        ON b.realm=s.realm AND b.cookie_namespace=s.cookie_namespace AND b.binding_hash=s.binding_hash
-        WHERE s.realm=v.realm AND s.cookie_namespace=v.cookie_namespace AND s.binding_hash=v.binding_hash
+        ON b.realm=s.realm AND b.namespace=s.namespace AND b.binding_hash=s.binding_hash
+        WHERE s.realm=v.realm AND s.namespace=v.namespace AND s.binding_hash=v.binding_hash
         AND s.active_generation IS NOT NULL AND s.expires_at<=? AND (b.current_session_id IS NULL OR
           (b.generation=9223372036854775807 AND b.current_session_id=s.host_session_id))))""", viewCut, time)
 
@@ -161,30 +161,30 @@ private[jdbc] final class JdbcBrowserRetention(realm: String, namespace: String,
       AND EXISTS (SELECT 1 FROM spoonbill_auth_ceremony c WHERE c.realm=r.realm AND c.namespace=r.namespace
         AND c.id=r.ceremony_id AND c.expires_at<=?)
       AND (r.successor_session_id IS NULL OR NOT EXISTS (SELECT 1 FROM spoonbill_browser_session s
-        WHERE s.realm=r.realm AND s.cookie_namespace=r.namespace AND s.expires_at>?
+        WHERE s.realm=r.realm AND s.namespace=r.namespace AND s.expires_at>?
         AND s.host_session_id IN (r.predecessor_session_id,r.successor_session_id)))""", history, history)
 
     val expiredSession = """s.expires_at<=? AND NOT EXISTS (SELECT 1 FROM spoonbill_browser_replacement r
-      WHERE r.realm=s.realm AND r.namespace=s.cookie_namespace
+      WHERE r.realm=s.realm AND r.namespace=s.namespace
       AND s.host_session_id IN (r.predecessor_session_id,r.successor_session_id))"""
     execute(connection, s"""DELETE FROM spoonbill_auth_material m USING spoonbill_browser_completion c,spoonbill_browser_session s
-      WHERE m.realm=? AND m.namespace=? AND c.realm=m.realm AND c.cookie_namespace=m.namespace AND c.completion_id=m.attempt
-      AND s.realm=c.realm AND s.cookie_namespace=c.cookie_namespace AND s.token_hash=c.token_hash AND $expiredSession""", history)
+      WHERE m.realm=? AND m.namespace=? AND c.realm=m.realm AND c.namespace=m.namespace AND c.completion_id=m.completion_id
+      AND s.realm=c.realm AND s.namespace=c.namespace AND s.token_hash=c.token_hash AND $expiredSession""", history)
     execute(connection, s"""DELETE FROM spoonbill_browser_completion c USING spoonbill_browser_session s
-      WHERE c.realm=? AND c.cookie_namespace=? AND s.realm=c.realm AND s.cookie_namespace=c.cookie_namespace
+      WHERE c.realm=? AND c.namespace=? AND s.realm=c.realm AND s.namespace=c.namespace
       AND s.token_hash=c.token_hash AND $expiredSession""", history)
-    execute(connection, s"""DELETE FROM spoonbill_browser_session s WHERE s.realm=? AND s.cookie_namespace=? AND $expiredSession""", history)
+    execute(connection, s"""DELETE FROM spoonbill_browser_session s WHERE s.realm=? AND s.namespace=? AND $expiredSession""", history)
     execute(connection, """DELETE FROM spoonbill_auth_ceremony c WHERE c.realm=? AND c.namespace=? AND c.expires_at<=?
-      AND NOT EXISTS (SELECT 1 FROM spoonbill_browser_completion b WHERE b.realm=c.realm AND b.cookie_namespace=c.namespace AND b.completion_id=c.attempt)
-      AND NOT EXISTS (SELECT 1 FROM spoonbill_auth_material m WHERE m.realm=c.realm AND m.namespace=c.namespace AND m.attempt=c.attempt)
+      AND NOT EXISTS (SELECT 1 FROM spoonbill_browser_completion b WHERE b.realm=c.realm AND b.namespace=c.namespace AND b.completion_id=c.completion_id)
+      AND NOT EXISTS (SELECT 1 FROM spoonbill_auth_material m WHERE m.realm=c.realm AND m.namespace=c.namespace AND m.completion_id=c.completion_id)
       AND NOT EXISTS (SELECT 1 FROM spoonbill_browser_replacement r WHERE r.realm=c.realm AND r.namespace=c.namespace AND r.ceremony_id=c.id)""", history)
 
     // Exhausted rows remain as fences, without blocking reclamation of other
     // rows. The removed epochs' successor is the next fresh claim's floor.
     val expiredView = """v.owner_id IS NULL AND v.last_seen<=? AND v.epoch<9223372036854775807
-      AND NOT EXISTS (SELECT 1 FROM spoonbill_browser_replacement r WHERE r.realm=v.realm AND r.namespace=v.cookie_namespace AND r.view_id=v.view_id)"""
+      AND NOT EXISTS (SELECT 1 FROM spoonbill_browser_replacement r WHERE r.realm=v.realm AND r.namespace=v.namespace AND r.view_id=v.view_id)"""
     execute(connection, s"""DELETE FROM spoonbill_view_snapshot s USING spoonbill_browser_view v
-      WHERE s.realm=? AND s.cookie_namespace=? AND v.realm=s.realm AND v.cookie_namespace=s.cookie_namespace
+      WHERE s.realm=? AND s.namespace=? AND v.realm=s.realm AND v.namespace=s.namespace
       AND v.view_id=s.view_id AND $expiredView""", viewCut)
     // Payload references of reclaimed views, inline overwrites and expired
     // reservations become durable cleanup obligations in this same sweep, under
@@ -193,29 +193,29 @@ private[jdbc] final class JdbcBrowserRetention(realm: String, namespace: String,
     // behind the history window; references are never reused.
     execute(connection, """UPDATE spoonbill_snapshot_reference r SET state='retired',retired_at=b.now
       FROM (SELECT ?::varchar AS realm,?::varchar AS namespace,?::timestamptz AS now) b
-      WHERE r.realm=b.realm AND r.cookie_namespace=b.namespace AND r.state='staged' AND r.reservation_deadline<=b.now""", time)
+      WHERE r.realm=b.realm AND r.namespace=b.namespace AND r.state='staged' AND r.reservation_deadline<=b.now""", time)
     execute(connection, """UPDATE spoonbill_snapshot_reference r SET state='retired',retired_at=b.now
       FROM (SELECT ?::varchar AS realm,?::varchar AS namespace,?::timestamptz AS now) b
-      WHERE r.realm=b.realm AND r.cookie_namespace=b.namespace AND r.state='published'
-      AND NOT EXISTS (SELECT 1 FROM spoonbill_view_snapshot s WHERE s.realm=r.realm AND s.cookie_namespace=r.cookie_namespace
+      WHERE r.realm=b.realm AND r.namespace=b.namespace AND r.state='published'
+      AND NOT EXISTS (SELECT 1 FROM spoonbill_view_snapshot s WHERE s.realm=r.realm AND s.namespace=r.namespace
         AND s.view_id=r.view_id AND s.payload_operation=r.operation_id)""", time)
-    execute(connection, """DELETE FROM spoonbill_snapshot_read_pin WHERE realm=? AND cookie_namespace=? AND expires_at<=?""", time)
-    execute(connection, """DELETE FROM spoonbill_snapshot_reference WHERE realm=? AND cookie_namespace=? AND deleted_at<=?""", history)
-    execute(connection, s"""WITH removed AS (DELETE FROM spoonbill_browser_view v WHERE v.realm=? AND v.cookie_namespace=?
-      AND $expiredView RETURNING realm,cookie_namespace,epoch)
+    execute(connection, """DELETE FROM spoonbill_snapshot_read_pin WHERE realm=? AND namespace=? AND expires_at<=?""", time)
+    execute(connection, """DELETE FROM spoonbill_snapshot_reference WHERE realm=? AND namespace=? AND deleted_at<=?""", history)
+    execute(connection, s"""WITH removed AS (DELETE FROM spoonbill_browser_view v WHERE v.realm=? AND v.namespace=?
+      AND $expiredView RETURNING realm,namespace,epoch)
       UPDATE spoonbill_browser_retention m SET view_floor=GREATEST(m.view_floor,n.floor)
-      FROM (SELECT realm,cookie_namespace,MAX(epoch)+1 AS floor FROM removed GROUP BY realm,cookie_namespace) n
-      WHERE m.realm=n.realm AND m.namespace=n.cookie_namespace""", viewCut)
-    execute(connection, s"""WITH removed AS (DELETE FROM spoonbill_browser_slot b WHERE b.realm=? AND b.cookie_namespace=?
+      FROM (SELECT realm,namespace,MAX(epoch)+1 AS floor FROM removed GROUP BY realm,namespace) n
+      WHERE m.realm=n.realm AND m.namespace=n.namespace""", viewCut)
+    execute(connection, s"""WITH removed AS (DELETE FROM spoonbill_browser_slot b WHERE b.realm=? AND b.namespace=?
       AND b.current_session_id IS NULL AND b.last_seen<=? AND b.generation<9223372036854775807
-      AND NOT EXISTS (SELECT 1 FROM spoonbill_browser_view v WHERE v.realm=b.realm AND v.cookie_namespace=b.cookie_namespace AND v.binding_hash=b.binding_hash)
-      AND NOT EXISTS (SELECT 1 FROM spoonbill_browser_session s WHERE s.realm=b.realm AND s.cookie_namespace=b.cookie_namespace AND s.binding_hash=b.binding_hash)
-      AND NOT EXISTS (SELECT 1 FROM spoonbill_auth_ceremony c WHERE c.realm=b.realm AND c.namespace=b.cookie_namespace AND c.binding_hash=b.binding_hash)
-      AND NOT EXISTS (SELECT 1 FROM spoonbill_browser_replacement r WHERE r.realm=b.realm AND r.namespace=b.cookie_namespace AND r.binding_hash=b.binding_hash)
-      RETURNING realm,cookie_namespace,generation)
+      AND NOT EXISTS (SELECT 1 FROM spoonbill_browser_view v WHERE v.realm=b.realm AND v.namespace=b.namespace AND v.binding_hash=b.binding_hash)
+      AND NOT EXISTS (SELECT 1 FROM spoonbill_browser_session s WHERE s.realm=b.realm AND s.namespace=b.namespace AND s.binding_hash=b.binding_hash)
+      AND NOT EXISTS (SELECT 1 FROM spoonbill_auth_ceremony c WHERE c.realm=b.realm AND c.namespace=b.namespace AND c.binding_hash=b.binding_hash)
+      AND NOT EXISTS (SELECT 1 FROM spoonbill_browser_replacement r WHERE r.realm=b.realm AND r.namespace=b.namespace AND r.binding_hash=b.binding_hash)
+      RETURNING realm,namespace,generation)
       UPDATE spoonbill_browser_retention m SET binding_floor=GREATEST(m.binding_floor,n.floor)
-      FROM (SELECT realm,cookie_namespace,MAX(generation)+1 AS floor FROM removed GROUP BY realm,cookie_namespace) n
-      WHERE m.realm=n.realm AND m.namespace=n.cookie_namespace""", bindingCut)
+      FROM (SELECT realm,namespace,MAX(generation)+1 AS floor FROM removed GROUP BY realm,namespace) n
+      WHERE m.realm=n.realm AND m.namespace=n.namespace""", bindingCut)
   }
 }
 

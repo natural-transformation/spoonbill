@@ -35,7 +35,7 @@ private[jdbc] final class JdbcViewSnapshotData[P](
 
   def revision(connection: Connection): Either[ViewSnapshotError, ViewRevision] =
     statement(connection, """SELECT snapshot_revision FROM spoonbill_browser_view
-      WHERE realm = ? AND cookie_namespace = ? AND view_id = ? AND binding_hash = ? AND owner_id = ? AND epoch = ?""") { query =>
+      WHERE realm = ? AND namespace = ? AND view_id = ? AND binding_hash = ? AND owner_id = ? AND epoch = ?""") { query =>
       scope(query)
       query.setBytes(4, bindingHash.bytes)
       query.setObject(5, ownerId)
@@ -77,10 +77,10 @@ private[jdbc] final class JdbcViewSnapshotData[P](
         else if (!resetting && stored.exists(record => mismatch(record).nonEmpty)) Left(ViewSnapshotError.ResetRequired)
         else current.next.left.map(_ => ViewSnapshotError.RevisionExhausted).map { next =>
           statement(connection, """INSERT INTO spoonbill_view_snapshot
-            (realm, cookie_namespace, view_id, revision, subject_key, scope_key, session_id,
+            (realm, namespace, view_id, revision, subject_key, scope_key, session_id,
              security_generation, slot_generation, schema_id, schema_version, payload)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (realm, cookie_namespace, view_id) DO UPDATE SET
+            ON CONFLICT (realm, namespace, view_id) DO UPDATE SET
               revision = EXCLUDED.revision, subject_key = EXCLUDED.subject_key,
               scope_key = EXCLUDED.scope_key, session_id = EXCLUDED.session_id,
               security_generation = EXCLUDED.security_generation, slot_generation = EXCLUDED.slot_generation,
@@ -99,7 +99,7 @@ private[jdbc] final class JdbcViewSnapshotData[P](
             if (query.executeUpdate() != 1) throw new OperationProtocolException(OperationError.StorageFailure)
           }
           statement(connection, """UPDATE spoonbill_browser_view SET snapshot_revision = ?
-            WHERE realm = ? AND cookie_namespace = ? AND view_id = ? AND binding_hash = ?
+            WHERE realm = ? AND namespace = ? AND view_id = ? AND binding_hash = ?
               AND owner_id = ? AND epoch = ? AND snapshot_revision = ?""") { query =>
             query.setLong(1, next.toLong)
             query.setString(2, realm)
@@ -130,7 +130,7 @@ private[jdbc] final class JdbcViewSnapshotData[P](
   private def metadata(connection: Connection): Option[Metadata] =
     statement(connection, """SELECT revision, subject_key, scope_key, session_id, security_generation,
       slot_generation, schema_id, schema_version FROM spoonbill_view_snapshot
-      WHERE realm = ? AND cookie_namespace = ? AND view_id = ?""") { query =>
+      WHERE realm = ? AND namespace = ? AND view_id = ?""") { query =>
       scope(query)
       Using.resource(query.executeQuery()) { result =>
         if (!result.next()) None
@@ -141,7 +141,7 @@ private[jdbc] final class JdbcViewSnapshotData[P](
 
   private def readPayload(connection: Connection, revision: ViewRevision, stored: Metadata): Either[ViewSnapshotError, P] =
     statement(connection, """SELECT payload FROM spoonbill_view_snapshot
-      WHERE realm = ? AND cookie_namespace = ? AND view_id = ? AND revision = ? AND octet_length(payload) <= ?""") { query =>
+      WHERE realm = ? AND namespace = ? AND view_id = ? AND revision = ? AND octet_length(payload) <= ?""") { query =>
       scope(query)
       query.setLong(4, revision.toLong)
       // Bound on the server before the JDBC driver materializes a BYTEA value.

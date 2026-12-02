@@ -211,8 +211,8 @@ final class JdbcRecoveryFixture(
   }
   private def currentRef(view: View): Option[PayloadRef] = sql(
     """SELECT r.payload_id,r.payload_digest,r.payload_length FROM spoonbill_view_snapshot s
-    JOIN spoonbill_snapshot_reference r ON r.realm=s.realm AND r.cookie_namespace=s.cookie_namespace AND r.operation_id=s.payload_operation
-    WHERE s.realm=? AND s.cookie_namespace='session' AND s.view_id=?"""
+    JOIN spoonbill_snapshot_reference r ON r.realm=s.realm AND r.namespace=s.namespace AND r.operation_id=s.payload_operation
+    WHERE s.realm=? AND s.namespace='session' AND s.view_id=?"""
   ) { query =>
     query.setString(1, realm); query.setString(2, BrowserView.key(view.view.qsid))
     Using.resource(query.executeQuery()) { rows =>
@@ -226,7 +226,7 @@ final class JdbcRecoveryFixture(
   def observe(view: View): Future[RecoveryObservation] = {
     val viewId = BrowserView.key(view.view.qsid)
     // A reclaimed view has no row any more; observe it as revision 0.
-    val revision = count("SELECT COALESCE((SELECT snapshot_revision FROM spoonbill_browser_view WHERE realm=? AND cookie_namespace='session' AND view_id=?),0)", _.setString(2, viewId))
+    val revision = count("SELECT COALESCE((SELECT snapshot_revision FROM spoonbill_browser_view WHERE realm=? AND namespace='session' AND view_id=?),0)", _.setString(2, viewId))
     val published = count("SELECT count(*) FROM spoonbill_snapshot_reference WHERE realm=? AND view_id=? AND state='published'", _.setString(2, viewId))
     val staged  = count("SELECT count(*) FROM spoonbill_snapshot_reference WHERE realm=? AND state='staged'")
     val retired = count("SELECT count(*) FROM spoonbill_snapshot_reference WHERE realm=? AND state='retired'")

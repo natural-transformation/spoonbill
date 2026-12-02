@@ -91,14 +91,14 @@ private[jdbc] final class JdbcBrowserSessions(
       connection,
       """WITH inserted_session AS (
       INSERT INTO spoonbill_browser_session
-        (realm, cookie_namespace, token_hash, host_session_id, binding_hash, origin_generation, expires_at, revoked)
+        (realm, namespace, token_hash, host_session_id, binding_hash, origin_generation, expires_at, revoked)
         SELECT ?, ?, ?, ?, ?, ?, ?, FALSE
         WHERE NOT EXISTS (SELECT 1 FROM spoonbill_browser_replacement r
           WHERE r.realm=? AND r.namespace=? AND r.binding_hash=? AND r.generation=? AND r.successor_session_id IS NOT NULL)
-        RETURNING realm, cookie_namespace, token_hash)
+        RETURNING realm, namespace, token_hash)
       INSERT INTO spoonbill_browser_completion
-        (realm, cookie_namespace, completion_id, host_completion_id, token_hash, expires_at)
-        SELECT realm, cookie_namespace, ?, ?, token_hash, ? FROM inserted_session"""
+        (realm, namespace, completion_id, host_completion_id, token_hash, expires_at)
+        SELECT realm, namespace, ?, ?, token_hash, ? FROM inserted_session"""
     ) { query =>
       scope(query); query.setBytes(3, prepared.tokenHash.bytes); query.setObject(4, prepared.hostSessionId)
       query.setBytes(5, prepared.bindingHash.bytes); query.setLong(6, prepared.expectedSlotGeneration)
@@ -153,7 +153,7 @@ private[jdbc] final class JdbcBrowserSessions(
                         connection,
                         """UPDATE spoonbill_browser_view SET owner_id=NULL,
                       epoch=CASE WHEN epoch<9223372036854775807 THEN epoch+1 ELSE epoch END
-                      WHERE realm=? AND cookie_namespace=? AND binding_hash=? AND owner_id IS NOT NULL"""
+                      WHERE realm=? AND namespace=? AND binding_hash=? AND owner_id IS NOT NULL"""
                       ) { query =>
                         scope(query); query.setBytes(3, bindingHash.bytes); query.executeUpdate()
                       }
@@ -161,7 +161,7 @@ private[jdbc] final class JdbcBrowserSessions(
                     statement(
                       connection,
                       """UPDATE spoonbill_browser_slot SET generation = ?, current_session_id = ?
-                    WHERE realm = ? AND cookie_namespace = ? AND binding_hash = ? AND generation = ?"""
+                    WHERE realm = ? AND namespace = ? AND binding_hash = ? AND generation = ?"""
                     ) { query =>
                       query.setLong(1, next); query.setObject(2, nextSlot.current.orNull)
                       query.setString(3, realm); query.setString(4, cookieNamespace);
@@ -172,7 +172,7 @@ private[jdbc] final class JdbcBrowserSessions(
                     statement(
                       connection,
                       """UPDATE spoonbill_browser_session SET active_generation = ?
-                    WHERE realm = ? AND cookie_namespace = ? AND token_hash = ?"""
+                    WHERE realm = ? AND namespace = ? AND token_hash = ?"""
                     ) { query =>
                       query.setLong(1, next); query.setString(2, realm); query.setString(3, cookieNamespace)
                       query.setBytes(4, tokenHash.bytes)
@@ -181,7 +181,7 @@ private[jdbc] final class JdbcBrowserSessions(
                     statement(
                       connection,
                       """UPDATE spoonbill_browser_completion SET acknowledged_at = ?
-                    WHERE realm = ? AND cookie_namespace = ? AND completion_id = ?"""
+                    WHERE realm = ? AND namespace = ? AND completion_id = ?"""
                     ) { query =>
                       query.setTimestamp(1, Timestamp.from(decisionTime)); query.setString(2, realm);
                       query.setString(3, cookieNamespace)
@@ -346,7 +346,7 @@ private[jdbc] final class JdbcBrowserSessions(
         statement(
           connection,
           """UPDATE spoonbill_browser_slot SET generation = ?, current_session_id = NULL
-          WHERE realm = ? AND cookie_namespace = ? AND binding_hash = ? AND generation = ?"""
+          WHERE realm = ? AND namespace = ? AND binding_hash = ? AND generation = ?"""
         ) { query =>
           query.setLong(1, next); query.setString(2, realm); query.setString(3, cookieNamespace)
           query.setBytes(4, bindingHash.bytes); query.setLong(5, current.generation)
@@ -361,9 +361,9 @@ private[jdbc] final class JdbcBrowserSessions(
           connection,
           """UPDATE spoonbill_browser_view v SET owner_id=NULL,
           epoch=CASE WHEN epoch<9223372036854775807 THEN epoch+1 ELSE epoch END
-          WHERE v.realm=? AND v.cookie_namespace=? AND v.binding_hash=? AND v.owner_id IS NOT NULL
+          WHERE v.realm=? AND v.namespace=? AND v.binding_hash=? AND v.owner_id IS NOT NULL
           AND EXISTS (SELECT 1 FROM spoonbill_browser_replacement r
-            WHERE r.realm=v.realm AND r.namespace=v.cookie_namespace AND r.binding_hash=v.binding_hash
+            WHERE r.realm=v.realm AND r.namespace=v.namespace AND r.binding_hash=v.binding_hash
             AND (r.generation=? OR r.successor_session_id=?) AND r.successor_session_id IS NOT NULL)"""
         ) { query =>
           scope(query); query.setBytes(3, bindingHash.bytes); query.setLong(4, current.generation)
@@ -386,7 +386,7 @@ private[jdbc] final class JdbcBrowserSessions(
     statement(
       connection,
       """SELECT binding_hash, owner_id, epoch, snapshot_revision FROM spoonbill_browser_view
-      WHERE realm = ? AND cookie_namespace = ? AND view_id = ? FOR UPDATE"""
+      WHERE realm = ? AND namespace = ? AND view_id = ? FOR UPDATE"""
     ) { query =>
       scope(query); query.setString(3, id)
       Using.resource(query.executeQuery()) { result =>
@@ -483,7 +483,7 @@ private[jdbc] final class JdbcBrowserSessions(
     statement(
       connection,
       """SELECT generation, current_session_id FROM spoonbill_browser_slot
-      WHERE realm = ? AND cookie_namespace = ? AND binding_hash = ? FOR UPDATE"""
+      WHERE realm = ? AND namespace = ? AND binding_hash = ? FOR UPDATE"""
     ) { query =>
       scope(query); query.setBytes(3, binding.bytes)
       Using.resource(query.executeQuery()) { result =>
@@ -515,10 +515,10 @@ private[jdbc] final class JdbcBrowserSessions(
       r.successor_expires_at,
       r.ceremony_id AS replacement_id,r.predecessor_session_id,r.completion_expires_at AS replacement_expiry
       FROM spoonbill_browser_completion c JOIN spoonbill_browser_session s
-      ON s.realm = c.realm AND s.cookie_namespace = c.cookie_namespace AND s.token_hash = c.token_hash
-      LEFT JOIN spoonbill_browser_replacement r ON r.realm=s.realm AND r.namespace=s.cookie_namespace
+      ON s.realm = c.realm AND s.namespace = c.namespace AND s.token_hash = c.token_hash
+      LEFT JOIN spoonbill_browser_replacement r ON r.realm=s.realm AND r.namespace=s.namespace
         AND r.binding_hash=s.binding_hash AND r.generation=s.origin_generation AND r.successor_session_id=s.host_session_id
-      WHERE c.realm = ? AND c.cookie_namespace = ? AND s.token_hash = ?"""
+      WHERE c.realm = ? AND c.namespace = ? AND s.token_hash = ?"""
     ) { query =>
       scope(query); query.setBytes(3, hash.bytes)
       Using.resource(query.executeQuery()) { result =>
@@ -567,41 +567,41 @@ private[jdbc] final class JdbcBrowserSessions(
 
   private val schema = Vector(
     """CREATE TABLE IF NOT EXISTS spoonbill_browser_slot (
-      realm VARCHAR(96) NOT NULL, cookie_namespace VARCHAR(96) NOT NULL,
+      realm VARCHAR(96) NOT NULL, namespace VARCHAR(96) NOT NULL,
       binding_hash BYTEA NOT NULL CHECK (octet_length(binding_hash) = 32),
       generation BIGINT NOT NULL CHECK (generation >= 0), current_session_id UUID,
-      PRIMARY KEY (realm, cookie_namespace, binding_hash))""",
+      PRIMARY KEY (realm, namespace, binding_hash))""",
     """CREATE TABLE IF NOT EXISTS spoonbill_browser_session (
-      realm VARCHAR(96) NOT NULL, cookie_namespace VARCHAR(96) NOT NULL,
+      realm VARCHAR(96) NOT NULL, namespace VARCHAR(96) NOT NULL,
       token_hash BYTEA NOT NULL CHECK (octet_length(token_hash) = 32), host_session_id UUID NOT NULL,
       binding_hash BYTEA NOT NULL, origin_generation BIGINT NOT NULL CHECK (origin_generation >= 0),
       active_generation BIGINT CHECK (active_generation > origin_generation),
       expires_at TIMESTAMP WITH TIME ZONE NOT NULL, revoked BOOLEAN NOT NULL DEFAULT FALSE,
-      PRIMARY KEY (realm, cookie_namespace, token_hash), UNIQUE (realm, cookie_namespace, host_session_id),
-      FOREIGN KEY (realm, cookie_namespace, binding_hash) REFERENCES spoonbill_browser_slot (realm, cookie_namespace, binding_hash))""",
+      PRIMARY KEY (realm, namespace, token_hash), CONSTRAINT spoonbill_browser_session_realm_namespace_host_session_id_key UNIQUE (realm, namespace, host_session_id),
+      CONSTRAINT spoonbill_browser_session_realm_namespace_binding_hash_fkey FOREIGN KEY (realm, namespace, binding_hash) REFERENCES spoonbill_browser_slot (realm, namespace, binding_hash))""",
     """CREATE TABLE IF NOT EXISTS spoonbill_browser_completion (
-      realm VARCHAR(96) NOT NULL, cookie_namespace VARCHAR(96) NOT NULL,
+      realm VARCHAR(96) NOT NULL, namespace VARCHAR(96) NOT NULL,
       completion_id UUID NOT NULL, host_completion_id UUID NOT NULL, token_hash BYTEA NOT NULL,
       expires_at TIMESTAMP WITH TIME ZONE NOT NULL, acknowledged_at TIMESTAMP WITH TIME ZONE,
-      PRIMARY KEY (realm, cookie_namespace, completion_id), UNIQUE (realm, cookie_namespace, token_hash),
-      FOREIGN KEY (realm, cookie_namespace, token_hash) REFERENCES spoonbill_browser_session (realm, cookie_namespace, token_hash))""",
+      PRIMARY KEY (realm, namespace, completion_id), CONSTRAINT spoonbill_browser_completion_realm_namespace_token_hash_key UNIQUE (realm, namespace, token_hash),
+      CONSTRAINT spoonbill_browser_completion_realm_namespace_token_hash_fkey FOREIGN KEY (realm, namespace, token_hash) REFERENCES spoonbill_browser_session (realm, namespace, token_hash))""",
     """CREATE TABLE IF NOT EXISTS spoonbill_browser_view (
-      realm VARCHAR(96) NOT NULL, cookie_namespace VARCHAR(96) NOT NULL, view_id VARCHAR(192) NOT NULL,
+      realm VARCHAR(96) NOT NULL, namespace VARCHAR(96) NOT NULL, view_id VARCHAR(192) NOT NULL,
       binding_hash BYTEA NOT NULL, owner_id UUID, epoch BIGINT NOT NULL CHECK (epoch > 0),
-      PRIMARY KEY (realm, cookie_namespace, view_id),
-      FOREIGN KEY (realm, cookie_namespace, binding_hash) REFERENCES spoonbill_browser_slot (realm, cookie_namespace, binding_hash))""",
+      PRIMARY KEY (realm, namespace, view_id),
+      CONSTRAINT spoonbill_browser_view_realm_namespace_binding_hash_fkey FOREIGN KEY (realm, namespace, binding_hash) REFERENCES spoonbill_browser_slot (realm, namespace, binding_hash))""",
     """CREATE INDEX IF NOT EXISTS spoonbill_browser_view_active_binding
-      ON spoonbill_browser_view (realm, cookie_namespace, binding_hash) WHERE owner_id IS NOT NULL""",
+      ON spoonbill_browser_view (realm, namespace, binding_hash) WHERE owner_id IS NOT NULL""",
     """ALTER TABLE spoonbill_browser_view ADD COLUMN IF NOT EXISTS snapshot_revision
       BIGINT NOT NULL DEFAULT 0 CHECK (snapshot_revision >= 0)""",
     """CREATE TABLE IF NOT EXISTS spoonbill_view_snapshot (
-      realm VARCHAR(96) NOT NULL, cookie_namespace VARCHAR(96) NOT NULL, view_id VARCHAR(192) NOT NULL,
+      realm VARCHAR(96) NOT NULL, namespace VARCHAR(96) NOT NULL, view_id VARCHAR(192) NOT NULL,
       revision BIGINT NOT NULL CHECK (revision > 0), subject_key VARCHAR(256) NOT NULL, scope_key VARCHAR(256) NOT NULL,
       session_id UUID NOT NULL, security_generation BIGINT NOT NULL CHECK (security_generation >= 0),
       slot_generation BIGINT NOT NULL CHECK (slot_generation >= 0), schema_id VARCHAR(96) NOT NULL,
       schema_version INTEGER NOT NULL CHECK (schema_version > 0), payload BYTEA NOT NULL,
-      FOREIGN KEY (realm, cookie_namespace, view_id) REFERENCES spoonbill_browser_view (realm, cookie_namespace, view_id),
-      PRIMARY KEY (realm, cookie_namespace, view_id))""",
+      CONSTRAINT spoonbill_view_snapshot_realm_namespace_view_id_fkey FOREIGN KEY (realm, namespace, view_id) REFERENCES spoonbill_browser_view (realm, namespace, view_id),
+      PRIMARY KEY (realm, namespace, view_id))""",
     """CREATE TABLE IF NOT EXISTS spoonbill_browser_replacement (
       realm VARCHAR(96) NOT NULL, namespace VARCHAR(96) NOT NULL, ceremony_id UUID NOT NULL,
       binding_hash BYTEA NOT NULL CHECK(octet_length(binding_hash)=32), generation BIGINT NOT NULL CHECK(generation>=0),

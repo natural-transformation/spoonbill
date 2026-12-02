@@ -84,7 +84,7 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
     def insertSlot(binding: Sha256Digest): Long =
       Using.resource(dataSource.getConnection) { connection =>
         Using.resource(connection.prepareStatement(
-          "INSERT INTO spoonbill_browser_slot(realm,cookie_namespace,binding_hash,generation) VALUES (?,'session',?,0)"
+          "INSERT INTO spoonbill_browser_slot(realm,namespace,binding_hash,generation) VALUES (?,'session',?,0)"
         )) { query =>
           query.setString(1, realm); query.setBytes(2, binding.bytes); query.executeUpdate() shouldBe 1
         }
@@ -119,7 +119,7 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
 
     def browserCounts: Vector[Long] = Using.resource(dataSource.getConnection) { connection =>
       Vector("spoonbill_browser_session", "spoonbill_browser_completion").map { table =>
-        Using.resource(connection.prepareStatement(s"SELECT count(*) FROM $table WHERE realm=? AND cookie_namespace='session'")) { query =>
+        Using.resource(connection.prepareStatement(s"SELECT count(*) FROM $table WHERE realm=? AND namespace='session'")) { query =>
           query.setString(1, realm)
           Using.resource(query.executeQuery()) { rows => rows.next(); rows.getLong(1) }
         }
@@ -323,7 +323,7 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
     val blocker = db.dataSource.getConnection
     blocker.setAutoCommit(false)
     Using.resource(blocker.prepareStatement("""SELECT generation FROM spoonbill_browser_slot
-      WHERE realm=? AND cookie_namespace='session' AND binding_hash=? FOR UPDATE""")) { query =>
+      WHERE realm=? AND namespace='session' AND binding_hash=? FOR UPDATE""")) { query =>
       query.setString(1, db.realm); query.setBytes(2, binding.bytes)
       Using.resource(query.executeQuery())(_.next() shouldBe true)
     }
@@ -450,7 +450,7 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
     val blocker = db.dataSource.getConnection
     blocker.setAutoCommit(false)
     Using.resource(blocker.prepareStatement("""SELECT generation FROM spoonbill_browser_slot
-      WHERE realm=? AND cookie_namespace='session' AND binding_hash=? FOR UPDATE""")) { query =>
+      WHERE realm=? AND namespace='session' AND binding_hash=? FOR UPDATE""")) { query =>
       query.setString(1, db.realm); query.setBytes(2, binding.bytes)
       Using.resource(query.executeQuery())(_.next())
     }
@@ -546,7 +546,7 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
         // Fault injection after the slot read: real contenders cannot change
         // this locked row, so a race alone cannot exercise the SQL fence miss.
         Using.resource(connection.prepareStatement("""UPDATE spoonbill_browser_slot SET generation = ?
-          WHERE realm = ? AND cookie_namespace = ? AND binding_hash = ?""")) { query =>
+          WHERE realm = ? AND namespace = ? AND binding_hash = ?""")) { query =>
           query.setLong(1, active.generation + 7L); query.setString(2, db.realm)
           query.setString(3, "session"); query.setBytes(4, binding.bytes)
           query.executeUpdate() shouldBe 1

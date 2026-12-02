@@ -37,33 +37,33 @@ class JdbcBrowserForeignKeyLockSpec extends AnyFlatSpec with Matchers {
         check(
           "spoonbill_browser_slot",
           """INSERT INTO spoonbill_browser_session
-            |(realm,cookie_namespace,token_hash,host_session_id,binding_hash,origin_generation,expires_at)
-            |SELECT realm,cookie_namespace,decode(repeat('00',32),'hex'),gen_random_uuid(),binding_hash,
+            |(realm,namespace,token_hash,host_session_id,binding_hash,origin_generation,expires_at)
+            |SELECT realm,namespace,decode(repeat('00',32),'hex'),gen_random_uuid(),binding_hash,
             |generation,CURRENT_TIMESTAMP""".stripMargin
         )
         check(
           "spoonbill_browser_session",
           """INSERT INTO spoonbill_browser_completion
-            |(realm,cookie_namespace,completion_id,host_completion_id,token_hash,expires_at)
-            |SELECT realm,cookie_namespace,gen_random_uuid(),gen_random_uuid(),token_hash,expires_at""".stripMargin
+            |(realm,namespace,completion_id,host_completion_id,token_hash,expires_at)
+            |SELECT realm,namespace,gen_random_uuid(),gen_random_uuid(),token_hash,expires_at""".stripMargin
         )
         check(
           "spoonbill_auth_ceremony",
-          """INSERT INTO spoonbill_auth_material(realm,namespace,attempt,payload,deliveries,expires_at)
-            |SELECT realm,namespace,attempt,'x'::bytea,0,expires_at""".stripMargin
+          """INSERT INTO spoonbill_auth_material(realm,namespace,completion_id,payload,deliveries,expires_at)
+            |SELECT realm,namespace,completion_id,'x'::bytea,0,expires_at""".stripMargin
         )
         check(
           "spoonbill_browser_view",
           """INSERT INTO spoonbill_view_snapshot
-            |(realm,cookie_namespace,view_id,revision,subject_key,scope_key,session_id,
+            |(realm,namespace,view_id,revision,subject_key,scope_key,session_id,
             |security_generation,slot_generation,schema_id,schema_version,payload)
-            |SELECT realm,cookie_namespace,view_id,1,'subject','scope',gen_random_uuid(),0,0,'test',1,'x'::bytea"""
+            |SELECT realm,namespace,view_id,1,'subject','scope',gen_random_uuid(),0,0,'test',1,'x'::bytea"""
             .stripMargin
         )
         check(
           "spoonbill_browser_slot",
-          """INSERT INTO spoonbill_browser_view(realm,cookie_namespace,view_id,binding_hash,epoch)
-            |SELECT realm,cookie_namespace,'2,fkview',binding_hash,1""".stripMargin
+          """INSERT INTO spoonbill_browser_view(realm,namespace,view_id,binding_hash,epoch)
+            |SELECT realm,namespace,'2,fkview',binding_hash,1""".stripMargin
         )
       }
     }

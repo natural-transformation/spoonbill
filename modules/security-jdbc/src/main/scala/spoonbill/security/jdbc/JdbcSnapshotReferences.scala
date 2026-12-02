@@ -72,7 +72,7 @@ private[jdbc] final class JdbcSnapshotReferences[F[_], P](
       connection,
       """SELECT view_id,payload_id,payload_digest,payload_length,owner_id,epoch,expected_revision,published_revision,
       intent,state,schema_id,schema_version,reservation_deadline FROM spoonbill_snapshot_reference
-      WHERE realm=? AND cookie_namespace=? AND operation_id=?""" + (if (lock) " FOR UPDATE" else "")
+      WHERE realm=? AND namespace=? AND operation_id=?""" + (if (lock) " FOR UPDATE" else "")
     ) { query =>
       scoped(query); query.setObject(3, operation)
       Using.resource(query.executeQuery()) { rows =>
@@ -107,7 +107,7 @@ private[jdbc] final class JdbcSnapshotReferences[F[_], P](
     statement(
       connection,
       """SELECT revision,subject_key,scope_key,session_id,security_generation,slot_generation,schema_id,schema_version,
-      payload_operation FROM spoonbill_view_snapshot WHERE realm=? AND cookie_namespace=? AND view_id=?"""
+      payload_operation FROM spoonbill_view_snapshot WHERE realm=? AND namespace=? AND view_id=?"""
     ) { query =>
       scoped(query); query.setString(3, viewId)
       Using.resource(query.executeQuery()) { rows =>
@@ -135,7 +135,7 @@ private[jdbc] final class JdbcSnapshotReferences[F[_], P](
   private def openObligations(connection: Connection): Long = statement(
     connection,
     """SELECT count(*) FROM spoonbill_snapshot_reference
-    WHERE realm=? AND cookie_namespace=? AND (state='staged' OR (state='retired' AND deleted_at IS NULL))"""
+    WHERE realm=? AND namespace=? AND (state='staged' OR (state='retired' AND deleted_at IS NULL))"""
   ) { query =>
     scoped(query)
     Using.resource(query.executeQuery()) { rows => rows.next(); rows.getLong(1) }
@@ -157,7 +157,7 @@ private[jdbc] final class JdbcSnapshotReferences[F[_], P](
     /** The view's revision under its row lock; absence means another owner holds the view now. */
     private def revision(connection: Connection): Either[ViewSnapshotError, ViewRevision] = statement(
       connection,
-      """SELECT snapshot_revision FROM spoonbill_browser_view WHERE realm=? AND cookie_namespace=? AND view_id=?
+      """SELECT snapshot_revision FROM spoonbill_browser_view WHERE realm=? AND namespace=? AND view_id=?
       AND owner_id=? AND epoch=? FOR UPDATE"""
     ) { query =>
       scoped(query); query.setString(3, viewId); query.setObject(4, owner); query.setLong(5, epoch)
@@ -191,7 +191,7 @@ private[jdbc] final class JdbcSnapshotReferences[F[_], P](
 
     private def inlineBytes(connection: Connection): Option[SnapshotBytes] = statement(
       connection,
-      """SELECT payload FROM spoonbill_view_snapshot WHERE realm=? AND cookie_namespace=? AND view_id=?
+      """SELECT payload FROM spoonbill_view_snapshot WHERE realm=? AND namespace=? AND view_id=?
       AND octet_length(payload)<=?"""
     ) { query =>
       scoped(query); query.setString(3, viewId); query.setInt(4, SnapshotBytes.MaximumLength)
@@ -221,7 +221,7 @@ private[jdbc] final class JdbcSnapshotReferences[F[_], P](
                       statement(
                         connection,
                         """INSERT INTO spoonbill_snapshot_read_pin
-                        (realm,cookie_namespace,pin_id,operation_id,view_id,owner_id,epoch,revision,expires_at)
+                        (realm,namespace,pin_id,operation_id,view_id,owner_id,epoch,revision,expires_at)
                         VALUES (?,?,?,?,?,?,?,?,?)"""
                       ) { query =>
                         scoped(query); query.setObject(3, pin); query.setObject(4, operation); query.setString(5, viewId)
@@ -243,7 +243,7 @@ private[jdbc] final class JdbcSnapshotReferences[F[_], P](
     def finishRead(pin: ReadPin): F[Either[ViewSnapshotError, Unit]] = F.map(fenced[Unit] { (connection, now, current) =>
       val held = statement(
         connection,
-        """DELETE FROM spoonbill_snapshot_read_pin WHERE realm=? AND cookie_namespace=? AND pin_id=? AND owner_id=?
+        """DELETE FROM spoonbill_snapshot_read_pin WHERE realm=? AND namespace=? AND pin_id=? AND owner_id=?
         AND epoch=? RETURNING operation_id,revision,expires_at"""
       ) { query =>
         scoped(query); query.setObject(3, pin.id); query.setObject(4, owner); query.setLong(5, epoch)
@@ -269,7 +269,7 @@ private[jdbc] final class JdbcSnapshotReferences[F[_], P](
     def releaseRead(pin: ReadPin): F[Unit] = F.map(provider.bookkeeping(cleanup = false) { (connection, _) =>
       statement(
         connection,
-        "DELETE FROM spoonbill_snapshot_read_pin WHERE realm=? AND cookie_namespace=? AND pin_id=? AND owner_id=? AND epoch=?"
+        "DELETE FROM spoonbill_snapshot_read_pin WHERE realm=? AND namespace=? AND pin_id=? AND owner_id=? AND epoch=?"
       ) { query =>
         scoped(query); query.setObject(3, pin.id); query.setObject(4, owner); query.setLong(5, epoch); query.executeUpdate()
       }
@@ -295,7 +295,7 @@ private[jdbc] final class JdbcSnapshotReferences[F[_], P](
         else {
           statement(
             connection,
-            """INSERT INTO spoonbill_snapshot_reference (realm,cookie_namespace,operation_id,view_id,payload_id,
+            """INSERT INTO spoonbill_snapshot_reference (realm,namespace,operation_id,view_id,payload_id,
             payload_digest,payload_length,owner_id,epoch,expected_revision,intent,state,schema_id,schema_version,
             reserved_at,reservation_deadline) VALUES (?,?,?,?,?,?,?,?,?,?,?,'staged',?,?,?,?)"""
           ) { query =>
@@ -327,7 +327,7 @@ private[jdbc] final class JdbcSnapshotReferences[F[_], P](
                 // Superseded-reference retirement is part of publication, not a later transaction.
                 statement(
                   connection,
-                  """UPDATE spoonbill_snapshot_reference SET state='retired',retired_at=? WHERE realm=? AND cookie_namespace=?
+                  """UPDATE spoonbill_snapshot_reference SET state='retired',retired_at=? WHERE realm=? AND namespace=?
                   AND view_id=? AND state='published'"""
                 ) { query =>
                   query.setTimestamp(1, stamp(now)); scoped(query, 2); query.setString(4, viewId); query.executeUpdate()
@@ -335,10 +335,10 @@ private[jdbc] final class JdbcSnapshotReferences[F[_], P](
                 statement(
                   connection,
                   """INSERT INTO spoonbill_view_snapshot
-                  (realm, cookie_namespace, view_id, revision, subject_key, scope_key, session_id,
+                  (realm, namespace, view_id, revision, subject_key, scope_key, session_id,
                    security_generation, slot_generation, schema_id, schema_version, payload, payload_operation)
                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                  ON CONFLICT (realm, cookie_namespace, view_id) DO UPDATE SET
+                  ON CONFLICT (realm, namespace, view_id) DO UPDATE SET
                     revision = EXCLUDED.revision, subject_key = EXCLUDED.subject_key,
                     scope_key = EXCLUDED.scope_key, session_id = EXCLUDED.session_id,
                     security_generation = EXCLUDED.security_generation, slot_generation = EXCLUDED.slot_generation,
@@ -355,7 +355,7 @@ private[jdbc] final class JdbcSnapshotReferences[F[_], P](
                 }
                 statement(
                   connection,
-                  """UPDATE spoonbill_browser_view SET snapshot_revision=? WHERE realm=? AND cookie_namespace=? AND view_id=?
+                  """UPDATE spoonbill_browser_view SET snapshot_revision=? WHERE realm=? AND namespace=? AND view_id=?
                   AND owner_id=? AND epoch=? AND snapshot_revision=?"""
                 ) { query =>
                   query.setLong(1, next.toLong); scoped(query, 2); query.setString(4, viewId); query.setObject(5, owner)
@@ -364,7 +364,7 @@ private[jdbc] final class JdbcSnapshotReferences[F[_], P](
                 }
                 statement(
                   connection,
-                  """UPDATE spoonbill_snapshot_reference SET state='published',published_revision=? WHERE realm=? AND cookie_namespace=?
+                  """UPDATE spoonbill_snapshot_reference SET state='published',published_revision=? WHERE realm=? AND namespace=?
                   AND operation_id=?"""
                 ) { query =>
                   query.setLong(1, next.toLong); scoped(query, 2); query.setObject(4, ticket.operation.value)
@@ -402,7 +402,7 @@ private[jdbc] final class JdbcSnapshotReferences[F[_], P](
       (connection, now) =>
         statement(
           connection,
-          """UPDATE spoonbill_snapshot_reference SET state='retired',retired_at=? WHERE realm=? AND cookie_namespace=?
+          """UPDATE spoonbill_snapshot_reference SET state='retired',retired_at=? WHERE realm=? AND namespace=?
           AND state='staged' AND reservation_deadline<=?"""
         ) { query =>
           query.setTimestamp(1, stamp(now)); scoped(query, 2); query.setTimestamp(4, stamp(now)); query.executeUpdate()
@@ -410,13 +410,13 @@ private[jdbc] final class JdbcSnapshotReferences[F[_], P](
         statement(
           connection,
           """WITH eligible AS (SELECT r.operation_id FROM spoonbill_snapshot_reference r
-          WHERE r.realm=? AND r.cookie_namespace=? AND r.state='retired' AND r.deleted_at IS NULL
+          WHERE r.realm=? AND r.namespace=? AND r.state='retired' AND r.deleted_at IS NULL
           AND (r.claim_expires_at IS NULL OR r.claim_expires_at<=?) AND (r.retry_after IS NULL OR r.retry_after<=?)
-          AND NOT EXISTS (SELECT 1 FROM spoonbill_snapshot_read_pin p WHERE p.realm=r.realm AND p.cookie_namespace=r.cookie_namespace
+          AND NOT EXISTS (SELECT 1 FROM spoonbill_snapshot_read_pin p WHERE p.realm=r.realm AND p.namespace=r.namespace
             AND p.operation_id=r.operation_id AND p.expires_at>?)
           ORDER BY r.retired_at LIMIT ? FOR UPDATE SKIP LOCKED)
           UPDATE spoonbill_snapshot_reference u SET claim_id=gen_random_uuid(),claim_generation=u.claim_generation+1,claim_expires_at=?
-          FROM eligible e WHERE u.realm=? AND u.cookie_namespace=? AND u.operation_id=e.operation_id
+          FROM eligible e WHERE u.realm=? AND u.namespace=? AND u.operation_id=e.operation_id
           RETURNING u.operation_id,u.payload_id,u.payload_digest,u.payload_length,u.claim_id,u.claim_generation,u.claim_expires_at"""
         ) { query =>
           scoped(query); query.setTimestamp(3, stamp(now)); query.setTimestamp(4, stamp(now))
@@ -440,7 +440,7 @@ private[jdbc] final class JdbcSnapshotReferences[F[_], P](
     /** True when the claim's obligation is already settled, so a repeat is idempotent. */
     private def settled(connection: Connection, claim: GarbageClaim): Boolean = statement(
       connection,
-      """SELECT deleted_at IS NOT NULL FROM spoonbill_snapshot_reference WHERE realm=? AND cookie_namespace=?
+      """SELECT deleted_at IS NOT NULL FROM spoonbill_snapshot_reference WHERE realm=? AND namespace=?
       AND operation_id=? AND claim_id=? AND claim_generation=?"""
     ) { query =>
       scoped(query); query.setObject(3, claim.operation.value); query.setObject(4, claim.claimId)
@@ -452,7 +452,7 @@ private[jdbc] final class JdbcSnapshotReferences[F[_], P](
       (connection, now) =>
         val updated = statement(
           connection,
-          """UPDATE spoonbill_snapshot_reference SET deleted_at=? WHERE realm=? AND cookie_namespace=? AND operation_id=?
+          """UPDATE spoonbill_snapshot_reference SET deleted_at=? WHERE realm=? AND namespace=? AND operation_id=?
           AND claim_id=? AND claim_generation=? AND deleted_at IS NULL"""
         ) { query =>
           query.setTimestamp(1, stamp(now)); scoped(query, 2); query.setObject(4, claim.operation.value)
@@ -468,7 +468,7 @@ private[jdbc] final class JdbcSnapshotReferences[F[_], P](
         val updated = statement(
           connection,
           """UPDATE spoonbill_snapshot_reference SET claim_id=NULL,claim_expires_at=NULL,delete_attempts=delete_attempts+1,
-          retry_after=? WHERE realm=? AND cookie_namespace=? AND operation_id=? AND claim_id=? AND claim_generation=?
+          retry_after=? WHERE realm=? AND namespace=? AND operation_id=? AND claim_id=? AND claim_generation=?
           AND deleted_at IS NULL"""
         ) { query =>
           query.setTimestamp(1, stamp(now.plusSeconds(settings.retryBackoffSeconds))); scoped(query, 2)
@@ -485,7 +485,7 @@ private[jdbc] final class JdbcSnapshotReferences[F[_], P](
         connection,
         """SELECT count(*) FILTER (WHERE state='retired'),count(*) FILTER (WHERE state='retired' AND delete_attempts>0),
         count(*) FILTER (WHERE state='staged'),min(retired_at) FILTER (WHERE state='retired') FROM spoonbill_snapshot_reference
-        WHERE realm=? AND cookie_namespace=? AND (state='staged' OR (state='retired' AND deleted_at IS NULL))"""
+        WHERE realm=? AND namespace=? AND (state='staged' OR (state='retired' AND deleted_at IS NULL))"""
       ) { query =>
         scoped(query)
         Using.resource(query.executeQuery()) { rows =>
@@ -503,7 +503,7 @@ private[jdbc] object JdbcSnapshotReferences {
 
   private val schema = Vector(
     """CREATE TABLE IF NOT EXISTS spoonbill_snapshot_reference (
-      realm VARCHAR(96) NOT NULL, cookie_namespace VARCHAR(96) NOT NULL, operation_id UUID NOT NULL,
+      realm VARCHAR(96) NOT NULL, namespace VARCHAR(96) NOT NULL, operation_id UUID NOT NULL,
       view_id VARCHAR(192) NOT NULL, payload_id UUID NOT NULL,
       payload_digest BYTEA NOT NULL CHECK (octet_length(payload_digest) = 32),
       payload_length INTEGER NOT NULL CHECK (payload_length >= 0),
@@ -518,21 +518,21 @@ private[jdbc] object JdbcSnapshotReferences {
       claim_id UUID, claim_generation BIGINT NOT NULL DEFAULT 0 CHECK (claim_generation >= 0),
       claim_expires_at TIMESTAMP WITH TIME ZONE,
       delete_attempts INTEGER NOT NULL DEFAULT 0 CHECK (delete_attempts >= 0), retry_after TIMESTAMP WITH TIME ZONE,
-      PRIMARY KEY (realm, cookie_namespace, operation_id), UNIQUE (realm, cookie_namespace, payload_id))""",
+      PRIMARY KEY (realm, namespace, operation_id), CONSTRAINT spoonbill_snapshot_reference_realm_namespace_payload_id_key UNIQUE (realm, namespace, payload_id))""",
     """CREATE INDEX IF NOT EXISTS spoonbill_snapshot_reference_view
-      ON spoonbill_snapshot_reference (realm, cookie_namespace, view_id)""",
+      ON spoonbill_snapshot_reference (realm, namespace, view_id)""",
     """CREATE INDEX IF NOT EXISTS spoonbill_snapshot_reference_garbage
-      ON spoonbill_snapshot_reference (realm, cookie_namespace, retired_at) WHERE state = 'retired' AND deleted_at IS NULL""",
+      ON spoonbill_snapshot_reference (realm, namespace, retired_at) WHERE state = 'retired' AND deleted_at IS NULL""",
     """CREATE INDEX IF NOT EXISTS spoonbill_snapshot_reference_staged
-      ON spoonbill_snapshot_reference (realm, cookie_namespace) WHERE state = 'staged'""",
+      ON spoonbill_snapshot_reference (realm, namespace) WHERE state = 'staged'""",
     """CREATE TABLE IF NOT EXISTS spoonbill_snapshot_read_pin (
-      realm VARCHAR(96) NOT NULL, cookie_namespace VARCHAR(96) NOT NULL, pin_id UUID NOT NULL,
+      realm VARCHAR(96) NOT NULL, namespace VARCHAR(96) NOT NULL, pin_id UUID NOT NULL,
       operation_id UUID NOT NULL, view_id VARCHAR(192) NOT NULL, owner_id UUID NOT NULL,
       epoch BIGINT NOT NULL CHECK (epoch > 0), revision BIGINT NOT NULL CHECK (revision > 0),
       expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
-      PRIMARY KEY (realm, cookie_namespace, pin_id))""",
+      PRIMARY KEY (realm, namespace, pin_id))""",
     """CREATE INDEX IF NOT EXISTS spoonbill_snapshot_read_pin_reference
-      ON spoonbill_snapshot_read_pin (realm, cookie_namespace, operation_id)""",
+      ON spoonbill_snapshot_read_pin (realm, namespace, operation_id)""",
     """ALTER TABLE spoonbill_view_snapshot ADD COLUMN IF NOT EXISTS payload_operation UUID"""
   )
 }

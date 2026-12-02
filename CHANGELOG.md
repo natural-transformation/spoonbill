@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **PostgreSQL schema upgrade.** Drain all 11.x instances and retention workers
+  before applying V8. The migration renames browser-auth columns and preserves
+  existing sessions, snapshots and references under the new view keys. Fresh
+  installations can call `initialize`. See the [upgrade and rollback procedure](docs/migration-v12.md#postgresql-browser-authentication).
+
 - **Breaking JDBC API change.** `JdbcBrowserPersistence` replaces its `host`,
   `ownership` and `concurrentChecks` constructor arguments with `JdbcOwnershipMode[P]`.
   - For a single owner, pass `Exclusive(host)` or `Exclusive(host, Some(checks))`.
@@ -156,10 +161,9 @@
   - A view has one key, `ViewKey`: the device id's length, a comma, the device
     id and the session id, at most 192 characters. The in-memory state storage,
     the default `key` of `StateStorage.fromRepository` and both browser
-    authentication providers use it. State that a repository holds under the
-    old default key (`<device>-<session>`) is not found, and neither are views
-    that the PostgreSQL provider stored with the old key (`<length>:` instead
-    of `<length>,`). A custom `key` keeps its keys.
+    authentication providers use it. V8 converts the old PostgreSQL keys.
+    Hosts using the old repository default (`<device>-<session>`) must
+    migrate their records or supply a custom [repository key](docs/migration-v12.md#repository-backed-state).
   - Development mode names a view's session directory and render file by the
     SHA-256 digest of its key in lowercase hex, since a file system may fold
     case or drop a final period. It finds no file from before. After the
