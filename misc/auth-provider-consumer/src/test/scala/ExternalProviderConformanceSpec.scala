@@ -2,6 +2,7 @@ package authconsumer
 
 import java.time.Instant
 import java.util.{Base64, UUID}
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
@@ -49,7 +50,17 @@ final class ExternalProviderConformanceSpec extends BrowserReplacementConformanc
     val clock                  = new AtomicReference(BrowserPersistenceConformance.start)
     private val ids            = new AtomicLong()
     def nextId(): UUID         = new UUID(0L, ids.incrementAndGet())
-    private val vault          = CredentialVault.aesGcm(Array.tabulate[Byte](32)(i => (i + 11).toByte))
+    val onSeal                 = new AtomicReference[() => Unit](() => ())
+    private val rawVault       = CredentialVault.aesGcm(Array.tabulate[Byte](32)(i => (i + 11).toByte))
+    private val vault = new CredentialVault {
+      def seal(plaintext: Array[Byte], associatedData: Array[Byte]): Array[Byte] = {
+        val result = rawVault.seal(plaintext, associatedData)
+        onSeal.getAndSet(() => ())()
+        result
+      }
+      def open(ciphertext: Array[Byte], associatedData: Array[Byte]): Array[Byte] =
+        rawVault.open(ciphertext, associatedData)
+    }
 
     val persistence: ExternalBrowserPersistence[HostState, String] =
       new ExternalBrowserPersistence[HostState, String](
@@ -333,6 +344,92 @@ final class ExternalProviderConformanceSpec extends BrowserReplacementConformanc
       val continuation = await(db.persistence.pending(anon)).toOption.get
       continuation.map(_.id) shouldBe Some(challenged.id)
       continuation.map(_.preparationPending) shouldBe Some(false)
+    }
+
+  it should "reject ordinary and replacement preparation if vault sealing crosses the effective deadline" in {
+    val limits = BrowserPersistenceLimits(ceremonySeconds = 120, deliverySeconds = 45)
+    Using.resource(new OutsideFixture(limits)) { db =>
+      val binding  = BrowserPersistenceConformance.binding
+      val qsid     = Qsid.of("seal-device", "seal-view")
+      val anonId   = await(db.persistence.capture(binding, None, activate = false)).toOption.get
+      val anon     = await(db.persistence.claim(anonId, qsid, ConnectionId.fromUuid(new UUID(10L, 1L)), existingOnly = false)).toOption.get
+
+      val ordinary = await(db.persistence.begin(anon, "login")).toOption.get
+      val ordinaryDeadline = db.clock.get().plusSeconds(limits.deliverySeconds)
+      db.onSeal.set(() => db.clock.set(ordinaryDeadline))
+      await(db.prepare(ordinary)) shouldBe Left(TransactionFailure.Rejected(OperationError.Expired))
+      db.committedSessions shouldBe 0
+      db.persistence.hostSnapshot.auditWrites shouldBe 0
+      db.deliveryMaterials shouldBe 0L
+
+      // Now complete an ordinary login cleanly, then cross the replacement deadline during vault sealing.
+      val okOrdinary = await(db.persistence.begin(anon, "login")).toOption.get
+      val receipt    = await(db.prepare(okOrdinary)).toOption.get
+      val token      = await(db.persistence.deliver(receipt.completionId, binding)).get
+      val active     = await(db.persistence.capture(binding, Some(token), activate = true)).toOption.get
+      val view       = await(db.persistence.claim(active, qsid, ConnectionId.fromUuid(new UUID(10L, 2L)), existingOnly = true)).toOption.get
+      db.committedSessions shouldBe 1
+
+      val rep = await(db.persistence.beginReplacement(view, "rotate")).toOption.get
+      val repDeadline = db.clock.get().plusSeconds(limits.deliverySeconds)
+      db.onSeal.set(() => db.clock.set(repDeadline))
+      await(db.prepareReplacement(rep, replacementInvocation(view), view.identity.sessionId.get)) shouldBe
+        Left(TransactionFailure.Rejected(OperationError.Expired))
+      db.committedSessions shouldBe 1
+      db.persistence.hostSnapshot.auditWrites shouldBe 1
+      db.deliveryMaterials shouldBe 0L
+      await(db.persistence.authorize(view)).isRight shouldBe true
+    }
+  }
+
+  it should "enforce pendingJobs before waiting for the transaction monitor without consuming the second ceremony" in
+    Using.resource(new OutsideFixture(BrowserPersistenceLimits(pendingJobs = 1))) { db =>
+      val binding = BrowserPersistenceConformance.binding
+      val qsid    = Qsid.of("jobs-device", "jobs-view")
+      val anonId  = await(db.persistence.capture(binding, None, activate = false)).toOption.get
+      val anon    = await(db.persistence.claim(anonId, qsid, ConnectionId.fromUuid(new UUID(11L, 1L)), existingOnly = false)).toOption.get
+      val first   = await(db.persistence.begin(anon, "login")).toOption.get
+      val second  = await(db.persistence.begin(anon, "login")).toOption.get
+      val entered = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val preparing = Future {
+        await(db.persistence.prepare(first) { tx =>
+          val prepared = db.stage(tx, sessionSeconds = 300L)
+          entered.countDown()
+          if (!release.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("Missing release")
+          prepared
+        })
+      }
+      try {
+        entered.await(5, TimeUnit.SECONDS) shouldBe true
+        await(db.prepare(second)) shouldBe Left(TransactionFailure.Rejected(OperationError.CapacityExceeded))
+        release.countDown()
+        await(preparing).isRight shouldBe true
+        await(db.prepare(second)).isRight shouldBe true
+        db.committedSessions shouldBe 2
+      } finally release.countDown()
+    }
+
+  it should "preserve ordinary logout view ownership while replacement successor logout frees it" in
+    Using.resource(new OutsideFixture(BrowserPersistenceLimits(activeViewsPerBinding = 1))) { db =>
+      val binding = BrowserPersistenceConformance.binding
+      val qsid    = Qsid.of("logout-device", "logout-view")
+      val anonId  = await(db.persistence.capture(binding, None, activate = false)).toOption.get
+      val anon    = await(db.persistence.claim(anonId, qsid, ConnectionId.fromUuid(new UUID(12L, 1L)), existingOnly = false)).toOption.get
+      val receipt = await(db.prepare(await(db.persistence.begin(anon, "login")).toOption.get)).toOption.get
+      val token   = await(db.persistence.deliver(receipt.completionId, binding)).get
+      val active  = await(db.persistence.capture(binding, Some(token), activate = true)).toOption.get
+      await(db.persistence.claim(active, qsid, ConnectionId.fromUuid(new UUID(12L, 2L)), existingOnly = true)).isRight shouldBe true
+      await(db.persistence.logout(binding, Some(token))).isRight shouldBe true
+      val freshAnon = await(db.persistence.capture(binding, None, activate = false)).toOption.get
+      await(
+        db.persistence.claim(
+          freshAnon,
+          Qsid.of("logout-device", "other-view"),
+          ConnectionId.fromUuid(new UUID(12L, 3L)),
+          existingOnly = false
+        )
+      ) shouldBe Left(BrowserFailure.Capacity)
     }
 
   it should "authenticate associated data through spoonbill.security.CredentialVault without JDBC" in {
