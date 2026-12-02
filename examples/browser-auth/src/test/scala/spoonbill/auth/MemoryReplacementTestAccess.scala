@@ -1,23 +1,54 @@
 package spoonbill.auth
 
-import example.browserauth.Principal
+import example.browserauth.{Page, Principal}
 import java.time.Instant
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.FiniteDuration
-import spoonbill.core.auth.HostPrincipal
 import spoonbill.Qsid
 import spoonbill.action.*
-import spoonbill.effect.Effect
-import spoonbill.internal.{Frontend, SensitiveDisclosureScope}
+import spoonbill.core.auth.HostPrincipal
 import spoonbill.core.security.Identifiers.{ConnectionId, InvocationId}
-import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
+import spoonbill.data.Bytes
+import spoonbill.effect.{Effect, Stream}
+import spoonbill.internal.{Frontend, SensitiveDisclosureScope}
+import spoonbill.server.{ApplicationStateInitialization, BrowserBindingSecret, BrowserSessionToken, SessionGuard}
+import spoonbill.web.{PathAndQuery, Request}
 
 /**
  * Builds a real invocation association for host-policy tests only. Cookie
  * delivery still goes through the application's HTTP completion endpoint.
  */
 object MemoryReplacementTestAccess {
+
+  /**
+   * Exercise the installed coordinator guard, including the host's
+   * sensitiveAccess callback.
+   */
+  def guard(
+    browser: BrowserAuthentication[Future, Page, Principal],
+    token: BrowserSessionToken
+  )(using ec: ExecutionContext): Future[SessionGuard[Future, Page]] = {
+    val request = Request(
+      Request.Method.Get,
+      PathAndQuery.Root,
+      Seq("Origin" -> "http://localhost:8080"),
+      None,
+      Stream.empty[Future, Bytes],
+      Some(s"spoonbill_binding=${"b" * 43}; spoonbill_session=${token.reveal}")
+    )
+    browser
+      .bundle()
+      .access
+      .open(Qsid.of("parity-guard", UUID.randomUUID().toString), request, ConnectionId.fromUuid(UUID.randomUUID()))
+      .flatMap { guard =>
+        guard.applicationStateInitialization match {
+          case ApplicationStateInitialization.Retained()                 => Future.successful(guard)
+          case ApplicationStateInitialization.Reconstructed(acknowledge) => acknowledge().map(_ => guard)
+        }
+      }
+  }
+
   def invocation[P](view: BrowserView[P]): BrowserReplacementInvocation =
     BrowserReplacementInvocation.capture(
       view,
