@@ -40,7 +40,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
   cleanupStorage: Option[StateStorage[F, S]]
 ) {
   import service.{App, Extensions, applicationRequest, apps, claimAttachment, config, extensionBound, pageService,
-    recordRemovalFailure, releaseAttachment, required, retryStorageRemoval, scheduler, unsafeScheduleIdle}
+    recordRemovalFailure, releaseAttachment, required, retryStorageRemoval, scheduler, scheduleDrainWarning, unsafeScheduleIdle}
   import SessionsService.MissingLocalView
   import config.executionContext
   import config.reporter.Implicit
@@ -186,6 +186,26 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
     }
   }
 
+  /** Warn once while an admitted write holds retirement, but keep its owner and attachment fenced.
+    * Timer cancellation prevents a settled drain from retaining the lifecycle until the deadline.
+    */
+  private def drainWrites(manager: GuardedStateManager[F, S]): F[Unit] = Effect[F].delayAsync {
+    val settledOrReported = new AtomicBoolean()
+    scheduleDrainWarning {
+      Effect[F].delay {
+        if (settledOrReported.compareAndSet(false, true))
+          config.reporter.warning("event=guarded_cleanup_stalled stage=DrainWrites threshold_ms=10000 attachment_fenced=true")
+      }
+    }.map(Some(_)).recover { case scala.util.control.NonFatal(_) => None }.flatMap { timer =>
+      Effect[F].guarantee(Effect[F].delayAsync(manager.closeAndDrain()))(
+        Effect[F].delay {
+          settledOrReported.set(true)
+          timer.foreach(_.unsafeCancel())
+        }
+      )
+    }
+  }
+
   /** Advance only after each stage settles; an admitted-write drain has no timeout. */
   private def teardown(command: GuardedSessionMachine.Command): F[Unit] = command match {
     case GuardedSessionMachine.Command.Run(stage) =>
@@ -199,7 +219,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
         }
         case Stage.RejectReady => attempt(ready.putEither((), Left(new SessionAccessDenied), silent = true))
         case Stage.CloseFrontend => attempt(frontendRef.get().fold(monitored.cancel())(_.close()))
-        case Stage.DrainWrites => managerRef.get().fold(Effect[F].unit)(_.closeAndDrain())
+        case Stage.DrainWrites => managerRef.get().fold(Effect[F].unit)(drainWrites)
         case Stage.DestroyApplication => attempt(appRef.get().fold(Effect[F].unit)(_.destroy()))
         case Stage.CloseGuard =>
           attempt(Effect[F].delay(takeGuard()).flatMap(_.fold(Effect[F].unit)(guard => required(guard.close()))))

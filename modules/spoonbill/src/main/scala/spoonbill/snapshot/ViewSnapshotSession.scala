@@ -56,9 +56,13 @@ object ViewSnapshotException:
     found
 
 object ViewSnapshotSession:
-  private enum Initialization:
-    case Empty, Starting
-    case Ready(revision: ViewRevision)
+  private sealed trait Initialization
+  private object Initialization:
+    case object Empty extends Initialization
+    final class Starting extends Initialization
+    final case class Ready(revision: ViewRevision) extends Initialization
+  private enum AttemptPhase:
+    case Pending, Claimed, Released
 
   /** Explicitly select non-sensitive presentation fields and overlay them onto
     * a freshly authorized state. Identity changes discard the old projection
@@ -80,38 +84,61 @@ object ViewSnapshotSession:
       case Right(value) => Effect[F].pure(value)
       case Left(error) => Effect[F].fail(new ViewSnapshotException(error))
 
-    private def restoreInitial(fresh: S): F[S] =
+    private def publish(attempt: Initialization.Starting, revision: ViewRevision, value: S): S =
+      if !initialization.compareAndSet(attempt, Initialization.Ready(revision)) then
+        throw new IllegalStateException("View snapshot session initialization was taken over")
+      value
+
+    private def restoreInitial(fresh: S, attempt: Initialization.Starting): F[S] =
       Effect[F].delayAsync(store.load()).flatMap(accepted).flatMap {
         case SnapshotLoad.Restored(current, value) =>
           Effect[F].delay {
             val restored = restore(fresh, value)
-            initialization.set(Initialization.Ready(current))
-            restored
+            publish(attempt, current, restored)
           }
         case SnapshotLoad.Empty(current) =>
           Effect[F].delay(project(fresh)).flatMap(store.save(current, _)).flatMap(accepted)
-            .flatMap(next => Effect[F].delay { initialization.set(Initialization.Ready(next)); fresh })
+            .flatMap(next => Effect[F].delay(publish(attempt, next, fresh)))
         case SnapshotLoad.ResetRequired(_, SnapshotResetReason.SchemaChanged) =>
           Effect[F].fail(new ViewSnapshotException(ViewSnapshotError.SchemaIncompatible))
         case SnapshotLoad.ResetRequired(current, SnapshotResetReason.IdentityChanged) =>
           Effect[F].delay(project(fresh)).flatMap(store.reset(current, _)).flatMap(accepted)
-            .flatMap(next => Effect[F].delay { initialization.set(Initialization.Ready(next)); fresh })
+            .flatMap(next => Effect[F].delay(publish(attempt, next, fresh)))
       }
 
-    def initialize(fresh: S): F[S] =
-      Effect[F].delay {
-        if !initialization.compareAndSet(Initialization.Empty, Initialization.Starting) then
-          throw new IllegalStateException("View snapshot session initialization is already started or complete")
-      }.flatMap { _ =>
-        restoreInitial(fresh).recoverF { case error =>
-          Effect[F].delay(initialization.set(Initialization.Empty)).flatMap(_ => Effect[F].fail(error))
+    /** Install cleanup before claiming. Each execution owns its claim, including when a
+      * CE2/Monix cancellation finalizer runs before the guarded task claims the session.
+      */
+    def initialize(fresh: S): F[S] = Effect[F].delayAsync {
+      val attempt = new Initialization.Starting
+      val phase = new AtomicReference(AttemptPhase.Pending)
+      Effect[F].guarantee(
+        Effect[F].delay {
+          if !initialization.compareAndSet(Initialization.Empty, attempt) then
+            throw new IllegalStateException("View snapshot session initialization is already started or complete")
+          if !phase.compareAndSet(AttemptPhase.Pending, AttemptPhase.Claimed) then
+            initialization.compareAndSet(attempt, Initialization.Empty)
+            throw new IllegalStateException("View snapshot session initialization was cancelled")
+        }.flatMap(_ => restoreInitial(fresh, attempt))
+      )(
+        Effect[F].delay {
+          if phase.getAndSet(AttemptPhase.Released) == AttemptPhase.Claimed then
+            initialization.compareAndSet(attempt, Initialization.Empty)
+          ()
         }
-      }
+      )
+    }
 
     def commit(candidate: S): F[Unit] =
       Effect[F].delay(initialization.get()).flatMap {
         case Initialization.Ready(current) =>
-          Effect[F].delay(project(candidate)).flatMap(store.save(current, _)).flatMap(accepted)
-            .flatMap(next => Effect[F].delay { initialization.set(Initialization.Ready(next)); () })
+          Effect[F].delay(project(candidate)).flatMap { projection =>
+            // A committed save and its local revision acknowledgement settle together.
+            // Cancellation may stop before this step, never between these two updates.
+            Effect[F].uncancelable {
+              store.save(current, projection).flatMap(accepted)
+                .flatMap(next => Effect[F].delay { initialization.set(Initialization.Ready(next)); () })
+            }
+          }
         case _ => Effect[F].fail(new IllegalStateException("View snapshot session is not initialized"))
       }

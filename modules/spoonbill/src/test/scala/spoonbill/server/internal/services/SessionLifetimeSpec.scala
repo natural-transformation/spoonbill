@@ -9,7 +9,10 @@ import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.{Extension, Qsid}
 import spoonbill.core.security.{DeviceId, SessionId}
-import spoonbill.effect.{Effect, Queue}
+import spoonbill.effect.{Effect, Queue, Reporter, Scheduler}
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
+import scala.jdk.CollectionConverters.*
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.{
   ApplicationStateInitialization,
@@ -29,10 +32,40 @@ class SessionLifetimeSpec extends AnyFlatSpec with Matchers {
   private given Effect[Future] = Effect.futureEffect
   private def await[A](value: Future[A]): A = Await.result(value, 3.seconds)
 
-  for (holdWrite <- List(true, false)) {
-    "Guarded cleanup" should s"retain the local attachment while ${if (holdWrite) "an admitted write drains" else "guard close is pending"}, without joining repeated cleanup" in {
+  private final class DrainTiming extends SessionsService.RequiredTiming[Future] {
+    val scheduled = Promise[Unit]()
+    val cancelled = new AtomicBoolean()
+    private var callback = () => Future.unit
+    def fire(): Future[Unit] = callback()
+    def scheduleOnce(delay: FiniteDuration)(job: => Future[Unit]): Future[Scheduler.JobHandler[Future, Unit]] = {
+      delay shouldBe 10.seconds
+      callback = () => job
+      scheduled.trySuccess(())
+      Future.successful(new Scheduler.JobHandler[Future, Unit] {
+        def result: Future[Unit] = Future.unit
+        def unsafeCancel(): Unit = cancelled.set(true)
+        def cancel(): Future[Unit] = { unsafeCancel(); Future.unit }
+      })
+    }
+  }
+  private final class RecordingReporter extends Reporter {
+    val warnings = new ConcurrentLinkedQueue[String]()
+    def warning(message: String): Unit = { warnings.add(message); () }
+    def warning(message: String, cause: Throwable): Unit = warning(message)
+    def error(message: String): Unit = ()
+    def error(message: String, cause: Throwable): Unit = ()
+    def info(message: String): Unit = ()
+    def debug(message: String): Unit = ()
+    def debug(message: String, a: Any): Unit = ()
+    def debug(message: String, a: Any, b: Any): Unit = ()
+    def debug(message: String, a: Any, b: Any, c: Any): Unit = ()
+  }
+
+  for ((holdWrite, failWrite) <- List((true, false), (true, true), (false, false))) {
+    "Guarded cleanup" should s"retain the local attachment while ${if (holdWrite) "an admitted write drains" else "guard close is pending"}, without joining repeated cleanup (failed write=$failWrite)" in {
       val entered = Promise[Unit]()
       val held = Promise[Unit]()
+      val writeFailure = new IllegalStateException("Synthetic admitted write failure")
       var blockWrites = false
       var opens = 0
       var order = Vector.empty[String]
@@ -67,14 +100,17 @@ class SessionLifetimeSpec extends AnyFlatSpec with Matchers {
           })
         }
       }
+      val drainTiming = new DrainTiming
+      val reporter = new RecordingReporter
       val config = SpoonbillServiceConfig[Future, Int, Unit](
         stateLoader = StateLoader.default(0),
+        reporter = reporter,
         document = state => Html(body(div(state.toString))),
         sessionMode = SessionMode.CustomGuard(control, bootstrapStorage = Some(storage)),
         extensions = List(Extension.pure[Future, Int, Unit]("record")(_ =>
           Extension.Handlers[Future, Int, Unit](onDestroy = _ => { order :+= "extension"; Future.unit })))
       )
-      val service = new SessionsService(config, new PageService(config))
+      val service = new SessionsService(config, new PageService(config), drainTiming = Some(drainTiming))
       val qsid = Qsid.of("lifetime", if (holdWrite) "write" else "guard")
       val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
       val incoming = Queue[Future, String]()
@@ -87,15 +123,28 @@ class SessionLifetimeSpec extends AnyFlatSpec with Matchers {
       try {
         await(entered.future)
         retiring.isCompleted shouldBe false
+        await(drainTiming.scheduled.future)
+        await(drainTiming.fire())
+        await(drainTiming.fire())
+        reporter.warnings.asScala.toVector shouldBe (if (holdWrite)
+          Vector("event=guarded_cleanup_stalled stage=DrainWrites threshold_ms=10000 attachment_fenced=true") else Vector.empty)
+        // A fired diagnostic never advances teardown, frees the id or joins repeated cleanup.
         await(attached.release())
         retiring.isCompleted shouldBe false
         intercept[SessionAccessDenied](await(service.createAppIfNeeded(qsid, request, Queue[Future, String]().stream)))
         opens shouldBe 1
         order shouldBe (if (holdWrite) Vector.empty else Vector("guard"))
-        held.success(())
+        if (failWrite) held.failure(writeFailure) else held.success(())
         await(retiring)
+        drainTiming.cancelled.get() shouldBe true
+        val warnings = reporter.warnings.size()
+        await(drainTiming.fire()) // Even a timer callback already dispatched before cancellation is harmless.
+        reporter.warnings.size() shouldBe warnings
         // The already-admitted write can finish even though later presentation is denied.
-        await(write.recover { case _: SessionAccessDenied => () })
+        await(write.recover {
+          case _: SessionAccessDenied => ()
+          case error if failWrite && (error eq writeFailure) => ()
+        })
         order shouldBe Vector("guard", "extension", "storage")
         await(service.getApp(qsid)) shouldBe None
       } finally {
