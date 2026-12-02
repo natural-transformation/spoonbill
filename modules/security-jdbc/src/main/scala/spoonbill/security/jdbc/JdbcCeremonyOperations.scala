@@ -174,7 +174,7 @@ private[jdbc] final class JdbcCeremonyOperations[F[_], P, Tx](context: JdbcBrows
           deadline
         )
       )
-      val ciphertext = delivery.seal(record.completionId, record.bindingKey, credential)
+      val ciphertext = delivery.seal(record.completionId, JdbcBindingDigest.from(record), credential)
       sql(
         connection,
         "INSERT INTO spoonbill_auth_material(realm,namespace,completion_id,payload,deliveries,expires_at) VALUES (?,?,?,?,0,?)"

@@ -14,7 +14,7 @@ import spoonbill.effect.{DrainGateMachine, Effect}
 import spoonbill.security.CredentialVault
 import spoonbill.core.security.Identifiers.ViewOwnerId
 import spoonbill.core.security.Versions.ViewOwnershipEpoch
-import spoonbill.core.security.{OwnershipError, Sha256Digest, ViewKey, ViewOwnership}
+import spoonbill.core.security.{OwnershipError, ViewKey, ViewOwnership}
 import spoonbill.security.transaction.*
 import spoonbill.server.{BrowserBindingSecret, BrowserSecrets, BrowserSessionToken}
 
@@ -82,7 +82,7 @@ private[jdbc] final class JdbcBrowserContext[F[_], P](
   val realmKey = s"spoonbill-auth:${realm.length}:$realm$namespace"
   var closeWaiters     = List.empty[Effect.Promise[Unit]]
   val maintaining      = new AtomicBoolean()
-  case class OwnedView(binding: Sha256Digest, owner: UUID, epoch: Long)
+  case class OwnedView(binding: JdbcBindingDigest, owner: UUID, epoch: Long)
   var ownedViews = Map.empty[(String, UUID), OwnedView]
   val ownedViewLimit = limits.retainedViews.toLong + limits.pendingJobs.toLong
   def ownedViewCount: Int = lifecycle.synchronized(ownedViews.size)
@@ -94,14 +94,16 @@ private[jdbc] final class JdbcBrowserContext[F[_], P](
   def reject(error: OperationError = OperationError.HostDenied): Nothing = throw new OperationProtocolException(
     error
   )
-  def digest(value: BrowserBindingSecret): Sha256Digest = value.digest
-  def digest(value: BrowserSessionToken): Sha256Digest  = value.digest
+  def digest(value: BrowserBindingSecret): JdbcBindingDigest = JdbcBindingDigest.from(value)
+  def digest(value: BrowserSessionToken): JdbcTokenDigest = JdbcTokenDigest.from(value)
   // Every stored hash column holds 32 bytes; any other value is a storage fault, never a mismatch.
-  def stored(bytes: Array[Byte]): Sha256Digest =
-    Sha256Digest.fromBytes(bytes).fold(_ => reject(OperationError.StorageFailure), identity)
+  def storedBinding(bytes: Array[Byte]): JdbcBindingDigest =
+    JdbcBindingDigest.read(bytes).fold(_ => reject(OperationError.StorageFailure), identity)
+  def storedToken(bytes: Array[Byte]): JdbcTokenDigest =
+    JdbcTokenDigest.read(bytes).fold(_ => reject(OperationError.StorageFailure), identity)
   def viewOwnership(
     key: ViewKey,
-    binding: Sha256Digest,
+    binding: JdbcBindingDigest,
     epoch: Long,
     owner: Option[UUID]
   ): ViewOwnership =
@@ -118,7 +120,7 @@ private[jdbc] final class JdbcBrowserContext[F[_], P](
 
   // The UPDATE's complete fence makes this candidate authoritative only when
   // it still matches storage. A stale release remains a single-statement no-op.
-  def releasedEpoch(key: ViewKey, binding: Sha256Digest, owner: UUID, epoch: Long): Long = {
+  def releasedEpoch(key: ViewKey, binding: JdbcBindingDigest, owner: UUID, epoch: Long): Long = {
     val candidate = viewOwnership(key, binding, epoch, Some(owner))
     ownershipDecision(candidate.release(candidate.fence.toOption.get)).epoch.toLong
   }
@@ -263,12 +265,12 @@ private[jdbc] object JdbcBrowserContext {
       acknowledged: Boolean,
       replacement: Option[ReplacementActivation]
     )
-    case class View(binding: Sha256Digest, owner: Option[UUID], epoch: Long, snapshotRevision: Long)
+    case class View(binding: JdbcBindingDigest, owner: Option[UUID], epoch: Long, snapshotRevision: Long)
 
     def validViewId(value: String): Boolean =
       value.nonEmpty && value.length <= 192 && value.forall(character => character >= ' ' && character <= '~')
 
-    def checkView(value: View, binding: Sha256Digest, owner: UUID, epoch: Long): Either[OperationError, Unit] =
+    def checkView(value: View, binding: JdbcBindingDigest, owner: UUID, epoch: Long): Either[OperationError, Unit] =
       if (value.binding != binding || value.epoch != epoch || !value.owner.contains(owner)) Left(OperationError.HostDenied)
       else Right(())
 
@@ -282,8 +284,8 @@ private[jdbc] object JdbcBrowserContext {
         Using.resource(query.executeQuery()) { result =>
           if (!result.next()) None
           else {
-            val binding = Sha256Digest
-              .fromBytes(result.getBytes(1))
+            val binding = JdbcBindingDigest
+              .read(result.getBytes(1))
               .fold(_ => throw new JdbcAuthException(OperationError.StorageFailure), identity)
             Some(View(binding, Option(result.getObject(2, classOf[UUID])), result.getLong(3), result.getLong(4)))
           }
@@ -293,7 +295,7 @@ private[jdbc] object JdbcBrowserContext {
     def checkHost(
       connection: Connection,
       row: Row,
-      binding: Sha256Digest,
+      binding: JdbcBindingDigest,
       now: Instant
     ): Either[OperationError, Unit] =
       if (row.prepared.bindingHash != binding) Left(OperationError.HostDenied)
@@ -332,7 +334,7 @@ private[jdbc] object JdbcBrowserContext {
     /** Expired reservations remain fences until the slot generation advances. */
     def pendingLinkage(
       connection: Connection,
-      binding: Sha256Digest,
+      binding: JdbcBindingDigest,
       generation: Long
     ): Option[PendingReplacement] =
       statement(
@@ -369,7 +371,7 @@ private[jdbc] object JdbcBrowserContext {
     def scope(query: PreparedStatement): Unit = { query.setString(1, realm); query.setString(2, cookieNamespace) }
     def micros(value: Instant): Instant       = value.truncatedTo(ChronoUnit.MICROS)
 
-    def slotPosition(connection: Connection, binding: Sha256Digest): Option[SlotPosition] =
+    def slotPosition(connection: Connection, binding: JdbcBindingDigest): Option[SlotPosition] =
       statement(
         connection,
         """SELECT generation, current_session_id FROM spoonbill_browser_slot
@@ -381,7 +383,7 @@ private[jdbc] object JdbcBrowserContext {
         }
       }
 
-    def slot(connection: Connection, binding: Sha256Digest): Option[BrowserSlot] =
+    def slot(connection: Connection, binding: JdbcBindingDigest): Option[BrowserSlot] =
       slotPosition(connection, binding).map { current =>
         // Read linkage after acquiring the slot lock: a reservation may have
         // committed while this transaction waited on the preceding statement.
@@ -395,7 +397,7 @@ private[jdbc] object JdbcBrowserContext {
         .getOrElse(throw new JdbcAuthException(OperationError.StorageFailure))
     }
 
-    def rowByToken(connection: Connection, hash: Sha256Digest): Option[Row] =
+    def rowByToken(connection: Connection, hash: JdbcTokenDigest): Option[Row] =
       statement(
         connection,
         """SELECT c.completion_id, c.host_completion_id, s.host_session_id,
@@ -414,15 +416,18 @@ private[jdbc] object JdbcBrowserContext {
         Using.resource(query.executeQuery()) { result =>
           if (!result.next()) None
           else {
-            def digest(column: String): Sha256Digest = Sha256Digest
-              .fromBytes(result.getBytes(column))
+            def bindingDigest(column: String): JdbcBindingDigest = JdbcBindingDigest
+              .read(result.getBytes(column))
+              .fold(_ => throw new JdbcAuthException(OperationError.StorageFailure), identity)
+            def tokenDigest(column: String): JdbcTokenDigest = JdbcTokenDigest
+              .read(result.getBytes(column))
               .fold(_ => throw new JdbcAuthException(OperationError.StorageFailure), identity)
             val prepared = PreparedBrowserSession(
               result.getObject("completion_id", classOf[UUID]),
               result.getObject("host_completion_id", classOf[UUID]),
               result.getObject("host_session_id", classOf[UUID]),
-              digest("binding_hash"),
-              digest("token_hash"),
+              bindingDigest("binding_hash"),
+              tokenDigest("token_hash"),
               result.getLong("origin_generation"),
               result.getTimestamp("session_expiry").toInstant,
               result.getTimestamp("completion_expiry").toInstant

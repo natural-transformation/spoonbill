@@ -8,7 +8,6 @@ import scala.util.Using
 import spoonbill.core.auth.{BrowserCeremonyPhase, CeremonyId}
 import spoonbill.auth.*
 import spoonbill.effect.Effect
-import spoonbill.core.security.Sha256Digest
 import spoonbill.security.transaction.*
 import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
 
@@ -18,26 +17,26 @@ private[jdbc] final class JdbcBrowserDelivery[F[_], P](context: JdbcBrowserConte
   import execution.*
   import store.*
 
-  private case class DeliverySession(sessionId: UUID, credential: Sha256Digest, sessionExpiresAt: Instant,
+  private case class DeliverySession(sessionId: UUID, credential: JdbcTokenDigest, sessionExpiresAt: Instant,
     completionExpiresAt: Instant, unavailable: Boolean)
   private case class EncryptedDelivery(payload: Array[Byte], deliveries: Int)
 
-  def seal(completionId: UUID, binding: Sha256Digest, credential: BrowserSessionToken): Array[Byte] = {
+  def seal(completionId: UUID, binding: JdbcBindingDigest, credential: BrowserSessionToken): Array[Byte] = {
     val plaintext = credential.reveal.getBytes(UTF_8)
     try vault.seal(plaintext, associated(completionId, binding))
     finally java.util.Arrays.fill(plaintext, 0.toByte)
   }
 
-  def sealReplacement(completionId: UUID, binding: Sha256Digest, successor: UUID, credential: BrowserSessionToken): Array[Byte] = {
+  def sealReplacement(completionId: UUID, binding: JdbcBindingDigest, successor: UUID, credential: BrowserSessionToken): Array[Byte] = {
     val plaintext = credential.reveal.getBytes(UTF_8)
     try Array(1.toByte) ++ vault.seal(plaintext, replacementAssociated(completionId, binding, successor))
     finally java.util.Arrays.fill(plaintext, 0.toByte)
   }
 
-  def replacementAssociated(attempt: UUID, binding: Sha256Digest, successor: UUID): Array[Byte] =
+  def replacementAssociated(attempt: UUID, binding: JdbcBindingDigest, successor: UUID): Array[Byte] =
     "replacement:v1:".getBytes(UTF_8) ++ associated(attempt, binding) ++ successor.toString.getBytes(UTF_8)
 
-  def associated(attempt: UUID, binding: Sha256Digest): Array[Byte] =
+  def associated(attempt: UUID, binding: JdbcBindingDigest): Array[Byte] =
     s"${realm.length}:$realm${namespace.length}:$namespace$attempt:".getBytes(UTF_8) ++ binding.bytes
 
   def deliver(
@@ -94,7 +93,7 @@ private[jdbc] final class JdbcBrowserDelivery[F[_], P](context: JdbcBrowserConte
         if (!rows.next()) reject(OperationError.NotPrepared)
         DeliverySession(
           rows.getObject(1, classOf[UUID]),
-          stored(rows.getBytes(2)),
+          storedToken(rows.getBytes(2)),
           rows.getTimestamp(3).toInstant,
           rows.getTimestamp(4).toInstant,
           rows.getTimestamp(5) != null || rows.getBoolean(6)
@@ -123,19 +122,19 @@ private[jdbc] final class JdbcBrowserDelivery[F[_], P](context: JdbcBrowserConte
       }
     }
     val plaintext = replacementRecord match {
-      case None => vault.open(encrypted.payload, associated(completionId, record.bindingKey))
+      case None => vault.open(encrypted.payload, associated(completionId, JdbcBindingDigest.from(record)))
       case Some(value) =>
         if (encrypted.payload.headOption != Some(1.toByte)) reject()
         vault.open(
           encrypted.payload.drop(1),
-          replacementAssociated(completionId, record.bindingKey, value.successor.getOrElse(reject()))
+          replacementAssociated(completionId, JdbcBindingDigest.from(record), value.successor.getOrElse(reject()))
         )
     }
     val credential =
       try {
         // The token hashes its text once, when it is parsed.
         val token = BrowserSessionToken.fromString(new String(plaintext, UTF_8)).fold(_ => reject(), identity)
-        if (token.digest != tokenRow.credential) reject()
+        if (digest(token) != tokenRow.credential) reject()
         token
       } finally java.util.Arrays.fill(plaintext, 0.toByte)
     if (encrypted.deliveries >= limits.maxDeliveries)
