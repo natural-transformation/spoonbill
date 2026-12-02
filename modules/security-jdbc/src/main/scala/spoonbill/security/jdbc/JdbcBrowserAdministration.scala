@@ -16,7 +16,6 @@ import spoonbill.security.transaction.*
 private[jdbc] final class JdbcBrowserAdministration[F[_], P, Tx](context: JdbcBrowserContext[F, P], execution: JdbcBrowserExecution[F, P], hostTransaction: JdbcBrowserHostTransaction[Tx])(using F: Effect[F]) {
   import context.*
   import JdbcBrowserContext.Lane
-  import JdbcBrowserExecution.CheckAttempt
   import execution.*
   private def withHostTransaction[A](connection: Connection)(body: Tx => A): A = hostTransaction(connection)(body)
 

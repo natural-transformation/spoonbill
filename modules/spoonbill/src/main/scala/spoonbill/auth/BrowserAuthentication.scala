@@ -18,7 +18,7 @@ import spoonbill.effect.syntax.*
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.sensitive.SensitiveAccess
 import spoonbill.server.*
-import spoonbill.snapshot.{ObservedSnapshotWrites, ViewSnapshotSession}
+import spoonbill.snapshot.ViewSnapshotSession
 import spoonbill.state.{BoundedPresentationStore, PresentationStore}
 import spoonbill.web.Request
 

@@ -2,35 +2,21 @@ package spoonbill.auth
 
 import java.time.Instant
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
 import scala.util.control.{NoStackTrace, NonFatal}
 import spoonbill.core.auth.{
   BrowserCeremonyError,
-  BrowserCeremonyPhase,
   BrowserCeremonyRecord,
-  BrowserChallenge,
-  BrowserContinuation,
-  BrowserOwnership,
   BrowserPersistenceLimits,
-  BrowserPersistenceUsage,
-  BrowserProviderCapabilities,
   BrowserProviderScope,
-  BrowserReplacementAttempt,
   BrowserReplacementAvailability,
-  BrowserReplacementPredecessor,
   BrowserReplacementReservation,
-  BrowserReplacementSuccessor,
   BrowserSlotError,
-  CeremonyId,
   HostPrincipal
 }
 import spoonbill.Qsid
 import spoonbill.effect.{DrainGateMachine, Effect}
-import spoonbill.core.security.Identifiers.{ConnectionId, ViewOwnerId}
-import spoonbill.core.security.Versions.ViewOwnershipEpoch
-import spoonbill.core.security.ViewOwnership
-import spoonbill.security.transaction.{Direct, OperationError, OperationProtocolException, TransactionFailure}
-import spoonbill.server.{BrowserBindingSecret, BrowserSecrets, BrowserSessionToken}
+import spoonbill.security.transaction.{OperationError, OperationProtocolException, TransactionFailure}
+import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
 
 /** One instance owns all mutable memory-provider state, monitors and authority checkpoints.
   * Operations share this context; extracting it adds no clock observations or transaction boundaries.
@@ -42,7 +28,7 @@ private[auth] final class InMemoryBrowserContext[F[_], H, P](
   val limits: BrowserPersistenceLimits,
   val scope: BrowserProviderScope
 )(using F: Effect[F]) {
-  import MemoryBrowserRecordMachine.{Key, ReplacementView, Replacement, Session, Delivery, Completion, View}
+  import MemoryBrowserRecordMachine.{Key, ReplacementView, Replacement, Session, View}
   type State = MemoryBrowserRecordMachine.Records[H, BrowserSessionToken]
   // Retained attempts contain ownership metadata, never a BrowserView whose
   // identity would keep the revoked predecessor's raw transport cookie alive.

@@ -46,7 +46,6 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
   drainTiming: Option[SessionsService.RequiredTiming[F]] = None
 ) {
 
-  import config.executionContext
   import config.reporter.Implicit
 
   type App        = ApplicationInstance[F, S, M]
