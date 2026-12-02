@@ -101,26 +101,25 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
     def committedSessions: Int                 = hostState.sessions.size
     def deliveryMaterials: Long                = await(persistence.resources).deliveryMaterials
     def exhaustedRecoveryFailure: BrowserFailure = BrowserFailure.Used
-    private type Records = MemoryBrowserRecordMachine.Records[HostState, BrowserSessionToken]
-    private type Store = MemoryBrowserStoreMachine.State[Records]
-    // Test-only access keeps counter exhaustion setup out of the provider API.
-    private def storeField: java.lang.reflect.Field = {
-      val field = persistence.getClass.getDeclaredField("store")
+    // Only the conformance fixture needs to seed unreachable epochs and inspect
+    // retained records. Keep mutation of the store out of the provider API.
+    lazy val context: InMemoryBrowserContext[Future, HostState, String] = {
+      val field = persistence.getClass.getDeclaredFields
+        .find(_.getType == classOf[InMemoryBrowserContext[Future, HostState, String]])
+        .getOrElse(fail("Missing provider context"))
       field.setAccessible(true)
-      field
+      field.get(persistence).asInstanceOf[InMemoryBrowserContext[Future, HostState, String]]
     }
-    def seedViewEpoch(view: BrowserView[String], epoch: Long): Unit = {
-      val field   = storeField
-      val store   = field.get(persistence).asInstanceOf[Store]
-      val records = store.records.get
+    def seedViewEpoch(view: BrowserView[String], epoch: Long): Unit = context.monitor.synchronized {
+      val records = context.state
       val row = records.views(view.qsid)
       val ownership = ViewOwnership.reconstitute(row.ownership.view, row.binding,
         accepted(ViewOwnershipEpoch.fromLong(epoch)), row.owner).getOrElse(fail("Not a view ownership"))
       val updated = records.copy(views = records.views.updated(view.qsid, row.copy(ownership = ownership)))
-      field.set(persistence, store.copy(records = Some(updated)))
+      context.save(updated)
     }
-    def storedViewOwnership(view: BrowserView[String]): Option[(Long, Boolean)] = {
-      val records = storeField.get(persistence).asInstanceOf[Store].records.get
+    def storedViewOwnership(view: BrowserView[String]): Option[(Long, Boolean)] = context.monitor.synchronized {
+      val records = context.state
       records.views.get(view.qsid).map(row => (row.epoch, row.owner.nonEmpty))
     }
     def open(connection: Long = 1L): BrowserView[String] = {
@@ -274,8 +273,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
           record.productIterator.foreach(inspect)
         case _ => () // Runtime handles and services are not immutable record data.
       }
-      db.persistence.getClass.getDeclaredFields.filterNot(field => java.lang.reflect.Modifier.isStatic(field.getModifiers))
-        .foreach { field => field.setAccessible(true); inspect(field.get(db.persistence)) }
+      db.context.monitor.synchronized(inspect(db.context.store))
       inspectedRecords should be > 0
       inspectedPredecessors should be > 0
     }

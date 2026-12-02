@@ -3,34 +3,21 @@ package spoonbill.auth
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
-import scala.util.control.{NoStackTrace, NonFatal}
+import scala.util.control.NonFatal
 import spoonbill.core.auth.{
-  BrowserCeremonyError,
   BrowserCeremonyPhase,
   BrowserCeremonyRecord,
   BrowserChallenge,
-  BrowserContinuation,
-  BrowserOwnership,
-  BrowserPersistenceLimits,
-  BrowserPersistenceUsage,
-  BrowserProviderCapabilities,
-  BrowserProviderScope,
   BrowserReplacementAttempt,
   BrowserReplacementAvailability,
   BrowserReplacementPredecessor,
   BrowserReplacementReservation,
   BrowserReplacementSuccessor,
-  BrowserSlotError,
-  CeremonyId,
-  HostPrincipal
+  CeremonyId
 }
-import spoonbill.Qsid
-import spoonbill.effect.{DrainGateMachine, Effect}
-import spoonbill.core.security.Identifiers.{ConnectionId, ViewOwnerId}
-import spoonbill.core.security.Versions.ViewOwnershipEpoch
-import spoonbill.core.security.ViewOwnership
-import spoonbill.security.transaction.{Direct, OperationError, OperationProtocolException, TransactionFailure}
-import spoonbill.server.{BrowserBindingSecret, BrowserSecrets, BrowserSessionToken}
+import spoonbill.effect.Effect
+import spoonbill.security.transaction.TransactionFailure
+import spoonbill.server.BrowserSessionToken
 
 /** Replacement mutations share the provider context and its existing transaction constructor. */
 private[auth] final class InMemoryReplacementOperations[F[_], H, P, Tx <: InMemoryBrowserPersistence.Transaction[H]](
@@ -38,7 +25,7 @@ private[auth] final class InMemoryReplacementOperations[F[_], H, P, Tx <: InMemo
   newTransaction: H => Tx
 )(using F: Effect[F]) {
   import context.*
-  import MemoryBrowserRecordMachine.{Key, ReplacementView, Replacement, Session, Delivery, Completion, View}
+  import MemoryBrowserRecordMachine.{ReplacementView, Replacement, Session, Delivery, Completion}
   private def replacementCeremony(s: State, value: BrowserReplacementCeremony): (Replacement, BrowserCeremonyRecord) = {
     if (!issuer.owns(value)) deny()
     val row        = s.replacements.getOrElse(value.id, deny())
