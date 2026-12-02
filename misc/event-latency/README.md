@@ -42,10 +42,10 @@ tree (`local`). Results and their interpretation are in the
   with their server-side latency, the provider's transactions classified by
   their SQL (`snapshotSave`, `snapshotRead`, `cleanup`, `clock`, `authority`),
   the binding's recovery counters and the payload store's counters.
-- `local-only`, `SharedMain`: the `jdbc-shared` mode serves authenticated
-  views as a provider that shares views across nodes does:
-  `BrowserOwnership.SharedViews`, separate warmed pools for provider work and
-  the durable clock, and a host that keeps one row per session in the bench
+- `local-only`, `SharedMain`: the `jdbc-shared` workload serves authenticated
+  views using `JdbcOwnershipMode.Shared` or `JdbcOwnershipMode.SharedHeld`.
+  It uses separate warmed pools for provider work and the durable clock,
+  and a host that keeps one row per session in the bench
   table `bench_host_session`. Sign-in inserts that row inside the preparation
   transaction, and every `resolve` locks and reads it (`FOR UPDATE`). The
   coordinator gets the provider's own inline snapshot session, unwrapped. The

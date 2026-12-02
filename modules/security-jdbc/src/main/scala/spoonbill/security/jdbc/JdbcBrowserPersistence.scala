@@ -87,7 +87,11 @@ final class JdbcBrowserPersistence[F[_], P](
       if (!active || Thread.currentThread() != thread) reject(OperationError.ScopeClosed)
       raw
     }
-    def now: Instant                                  = { connection; JdbcBrowserPersistence.this.now() }
+    def now: Instant = {
+      connection
+      try JdbcBrowserPersistence.this.now()
+      catch { case error: JdbcAuthException => reject(error.error) }
+    }
     private[JdbcBrowserPersistence] def close(): Unit = active = false
   }
   type Tx = Transaction
@@ -961,12 +965,17 @@ final class JdbcBrowserPersistence[F[_], P](
    * see them. Local in-flight resources are bounded separately by pendingJobs.
    */
   override def capacity(using Effect[F]): F[Either[BrowserFailure, Option[BrowserPersistenceUsage]]] =
-    F.map(owned() {
+    F.map(owned[Option[BrowserPersistenceUsage]]() {
       // Do not acquire the realm lock for an unsampled observation. The
       // independently committed reservation also survives a failed sample.
-      F.flatMap(F.blocking(retention.reserveCapacity(now()))(blockingContext)) {
-        case true => transaction[Option[BrowserPersistenceUsage]](connection => Some(usageIn(connection)))
-        case false => F.pure[Either[TransactionFailure, Option[BrowserPersistenceUsage]]](Right(None))
+      val reservation = F.blocking {
+        try Right(retention.reserveCapacity(now()))
+        catch { case error: JdbcAuthException => Left(TransactionFailure.Rejected(error.error)) }
+      }(blockingContext)
+      F.flatMap(reservation) {
+        case Left(error)  => F.pure(Left(error))
+        case Right(false) => F.pure(Right(None))
+        case Right(true)  => transaction(connection => Some(usageIn(connection)))
       }
     })(_.left.map(failure))
 
@@ -1133,7 +1142,7 @@ final class JdbcBrowserPersistence[F[_], P](
         if (ownedViews.get(id).exists(_.epoch == view.epoch)) ownedViews -= id
       }
     case Left(TransactionFailure.Rejected(OperationError.ScopeClosed)) => ()
-    case Left(_)                                                       => throw new JdbcAuthException(OperationError.StorageFailure)
+    case Left(_)                                                       => reject(OperationError.StorageFailure)
   }
 
   private def readCeremony(connection: Connection, id: CeremonyId): BrowserCeremonyRecord =
@@ -2165,7 +2174,7 @@ final class JdbcBrowserPersistence[F[_], P](
         maintaining.set(false)
         result match {
           case Right(_) | Left(TransactionFailure.Rejected(OperationError.ScopeClosed)) => ()
-          case Left(_)                                                                  => throw new JdbcAuthException(OperationError.StorageFailure)
+          case Left(_)                                                                  => reject(OperationError.StorageFailure)
         }
       }) { case NonFatal(error) => maintaining.set(false); F.fail(error) }
   }
@@ -2207,7 +2216,7 @@ final class JdbcBrowserPersistence[F[_], P](
                     }
                     Right(())
                 }
-                .fold(error => throw new JdbcAuthException(error), identity)
+                .fold(reject, identity)
           }(blockingContext)) { _ =>
             lifecycle.synchronized { ownedViews = Map.empty }
             issuer.close(); closed.trySuccess(()); ()

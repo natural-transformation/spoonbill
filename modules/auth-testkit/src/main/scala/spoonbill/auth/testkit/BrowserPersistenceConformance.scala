@@ -79,17 +79,26 @@ trait BrowserPersistenceConformance extends AnyFlatSpec with Matchers {
       db.committedSessions shouldBe 1
     }
 
-  it should "activate a delivered credential only for the browser that prepared it" in Using.resource(fixture()) { db =>
+  it should "bind pending and active credentials to the browser that prepared them" in Using.resource(fixture()) { db =>
     val provider = db.persistence
     val ceremony = accepted(await(provider.begin(open(db), "login")))
     val receipt = accepted(await(db.prepare(ceremony)))
     val credential = await(provider.deliver(receipt.completionId, binding)).get
     val otherBinding = bindingSecret("c" * 43)
     val other = accepted(await(provider.capture(otherBinding, None, activate = false)))
-    val refused = await(provider.capture(otherBinding, Some(credential), activate = true))
-    Set(Left(BrowserFailure.Denied), Left(BrowserFailure.Missing)) should contain(refused)
-    accepted(await(provider.capture(otherBinding, None, activate = false))).sameAuthority(other) shouldBe true
-    accepted(await(provider.capture(binding, Some(credential), activate = true))).principal.map(_.subject) shouldBe Some("subject")
+    def assertOtherBrowserRefused(): Unit = {
+      for (activate <- Seq(false, true)) {
+        val result = await(provider.capture(otherBinding, Some(credential), activate))
+        Set(Left(BrowserFailure.Denied), Left(BrowserFailure.Missing)) should contain(result)
+      }
+      accepted(await(provider.capture(otherBinding, None, activate = false))).sameAuthority(other) shouldBe true
+    }
+
+    assertOtherBrowserRefused()
+    val active = accepted(await(provider.capture(binding, Some(credential), activate = true)))
+    active.principal.map(_.subject) shouldBe Some("subject")
+    assertOtherBrowserRefused()
+    accepted(await(provider.capture(binding, Some(credential), activate = false))).sameAuthority(active) shouldBe true
   }
 
   it should "resume the original challenge through a new owner without refreshing its deadline" in Using.resource(

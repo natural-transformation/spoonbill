@@ -23,6 +23,9 @@
     `ActiveBrowserSession`, `HostSessionHooks`, `HostSessionAuthorization`, `JdbcViewFence`
     and `JdbcBrowserAuthorization` are internal. Use `JdbcBrowserPersistence.initialize`
     for schema setup. It propagates the driver's `SQLException` on DDL failure.
+    Storage failures from `release`, `maintenance`, `close`, and the host callback's
+    `tx.now` use the public `OperationProtocolException`. Clock and reservation
+    failures during capacity sampling return `Left(BrowserFailure.Settlement(...))`.
   - Inline snapshot reads and writes now report `AccessDenied` for expired authority
     and `StaleOwner` for a missing view, matching reference-backed snapshots.
 

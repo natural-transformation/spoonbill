@@ -3950,6 +3950,24 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     } finally { await(first.close()); await(peer.close()) }
   }
 
+  it should "return clock and reservation failures through the public capacity result" in Using.resource(
+    new Fixture(exclusive = false, isolatedSchema = true)
+  ) { db =>
+    val expected = Left(BrowserFailure.Settlement(TransactionFailure.Rejected(OperationError.StorageFailure)))
+    val before = db.domainTransactions.get()
+    db.loseClockAcknowledgement.set(true)
+    await(db.persistence.capacity) shouldBe expected
+    Using.resource(db.source.getConnection) { connection =>
+      Using.resource(connection.createStatement()) { statement =>
+        statement.executeUpdate("ALTER TABLE spoonbill_browser_work RENAME TO unavailable_work")
+        try await(db.persistence.capacity) shouldBe expected
+        finally statement.executeUpdate("ALTER TABLE unavailable_work RENAME TO spoonbill_browser_work")
+      }
+    }
+    db.domainTransactions.get() shouldBe before
+    accepted(await(db.persistence.capacity)).isDefined shouldBe true
+  }
+
   it should "retain a sweep reservation after denied admission and recover pressure capacity without waiting for the normal interval" in Using.resource(
     new Fixture(exclusive = false)
   ) { db =>
@@ -4126,7 +4144,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       val secondCheck = provider.authorize(view)
       pending.size() shouldBe 4 // one ordinary, one cleanup, cap + maintenance slot for checks
       await(provider.capture(binding, None, activate = false)) shouldBe Left(BrowserFailure.Capacity)
-      intercept[JdbcAuthException](await(provider.release(view)))
+      intercept[OperationProtocolException](await(provider.release(view))).error shouldBe OperationError.StorageFailure
+      intercept[OperationProtocolException](await(provider.maintenance())).error shouldBe OperationError.StorageFailure
       await(provider.authorize(view)) shouldBe Left(BrowserFailure.Capacity)
       pending.size() shouldBe 4
 
@@ -4143,7 +4162,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       await(ordinary).isLeft shouldBe true
       closing.isCompleted shouldBe false
       releaseOne()
-      intercept[JdbcAuthException](await(cleanup))
+      intercept[OperationProtocolException](await(cleanup)).error shouldBe OperationError.StorageFailure
       closing.isCompleted shouldBe false
       releaseOne()
       await(firstCheck).isLeft shouldBe true
@@ -4158,6 +4177,36 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       while (!pending.isEmpty) releaseOne()
       await(provider.close())
     }
+  }
+
+  it should "report the public storage failure on every close after retained-view cleanup fails" in Using.resource(
+    new Fixture(isolatedSchema = true)
+  ) { db =>
+    val offline = new AtomicBoolean()
+    val source = JdbcLockTrace.dataSource {
+      if (offline.get()) throw new SQLException("Test pool unavailable")
+      db.source.getConnection
+    }
+    val provider = db.withDefaultRunner(source)
+    open(provider)
+    offline.set(true)
+    val error = intercept[OperationProtocolException](await(provider.close()))
+    error.error shouldBe OperationError.StorageFailure
+    offline.set(false)
+    intercept[OperationProtocolException](await(provider.close())) should be theSameInstanceAs error
+  }
+
+  it should "expose clock failure to the host callback as a public rejection" in Using.resource(
+    new Fixture(exclusive = false)
+  ) { db =>
+    val view = open(db.persistence)
+    val result = await(db.persistence.transact(view) { tx =>
+      db.loseClockAcknowledgement.set(true)
+      val error = intercept[OperationProtocolException](tx.now)
+      error.error shouldBe OperationError.StorageFailure
+      throw error
+    })
+    result shouldBe Left(TransactionFailure.Rejected(OperationError.StorageFailure))
   }
 
   "Concurrent checks" should "be an explicit opt-in for exclusive scopes" in Using.resource(new Fixture) { db =>
