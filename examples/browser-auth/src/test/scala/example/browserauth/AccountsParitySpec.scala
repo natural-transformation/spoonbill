@@ -244,7 +244,9 @@ class AccountsParitySpec extends AnyFlatSpec with Matchers {
       "alice" -> SecurityChange.ReplaceFactor,
       "alice" -> SecurityChange.DisableFactor
     ).foreach { case (username, change) =>
-      it should s"roll back invalid $change for $username and retain the original session" in fixture(adapter) { f =>
+      it should s"reject invalid $change for $username before writes and retain the original session" in fixture(
+        adapter
+      ) { f =>
         val previous = f.login(username)
         val ceremony = accepted(await(f.replacement.beginReplacement(previous.view, change.purpose)))
         await(f.accounts.replace(ceremony, MemoryReplacementTestAccess.invocation(previous.view), "password")) shouldBe
