@@ -16,7 +16,6 @@ private[jdbc] final class JdbcCeremonyOperations[F[_], P, Tx](context: JdbcBrows
   import execution.*
   import authority.*
   import store.*
-  import delivery.*
   private def withHostTransaction[A](connection: Connection)(body: Tx => A): A = hostTransaction(connection)(body)
 
   def begin(view: BrowserView[P], purpose: String): F[Either[BrowserFailure, BrowserCeremony]] = admission(

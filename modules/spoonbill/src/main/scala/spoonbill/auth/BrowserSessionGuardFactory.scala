@@ -1,26 +1,12 @@
 package spoonbill.auth
 
-import java.time.Instant
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
-import scala.annotation.tailrec
-import spoonbill.core.auth.{
-  BrowserAuthorityStamp,
-  BrowserCapacityWarning,
-  BrowserConfiguration,
-  BrowserContinuation,
-  BrowserOwnership,
-  CeremonyId
-}
-import spoonbill.Qsid
 import spoonbill.action.*
-import spoonbill.effect.{Effect, Reporter}
+import spoonbill.effect.Effect
 import spoonbill.effect.syntax.*
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.sensitive.SensitiveAccess
 import spoonbill.server.*
 import spoonbill.snapshot.{ObservedSnapshotWrites, ViewSnapshotSession}
-import spoonbill.state.{BoundedPresentationStore, PresentationStore}
-import spoonbill.web.Request
 
 private[auth] object BrowserSessionGuardFactory {
   trait Attachment[P] {

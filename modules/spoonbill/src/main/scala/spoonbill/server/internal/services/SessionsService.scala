@@ -45,7 +45,6 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
   nanoTime: () => Long = () => System.nanoTime()
 ) {
 
-  import config.executionContext
   import config.reporter.Implicit
 
   type App        = ApplicationInstance[F, S, M]

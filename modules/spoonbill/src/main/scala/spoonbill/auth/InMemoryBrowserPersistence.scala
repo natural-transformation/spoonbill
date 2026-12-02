@@ -2,10 +2,8 @@ package spoonbill.auth
 
 import java.time.Instant
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
-import scala.util.control.{NoStackTrace, NonFatal}
+import scala.util.control.NonFatal
 import spoonbill.core.auth.{
-  BrowserCeremonyError,
   BrowserCeremonyPhase,
   BrowserCeremonyRecord,
   BrowserChallenge,
@@ -15,12 +13,8 @@ import spoonbill.core.auth.{
   BrowserPersistenceUsage,
   BrowserProviderCapabilities,
   BrowserProviderScope,
-  BrowserReplacementAttempt,
   BrowserReplacementAvailability,
-  BrowserReplacementPredecessor,
   BrowserReplacementReservation,
-  BrowserReplacementSuccessor,
-  BrowserSlotError,
   CeremonyId,
   HostPrincipal
 }
@@ -99,7 +93,7 @@ final class InMemoryBrowserPersistence[F[_], H, P](
   import InMemoryBrowserPersistence.*
   private val context = new InMemoryBrowserContext[F, H, P](initialHost, host, clock, limits, scope)
   import context.*
-  import MemoryBrowserRecordMachine.{Key, ReplacementView, Replacement, Session, Delivery, Completion, View}
+  import MemoryBrowserRecordMachine.{Session, Delivery, Completion, View}
   private val replacements = new InMemoryReplacementOperations[F, H, P, LiveTransaction](context, initial => new LiveTransaction(initial))
   final class LiveTransaction private[InMemoryBrowserPersistence] (initial: H)
       extends InMemoryBrowserPersistence.Transaction[H](initial, () => context.now())
