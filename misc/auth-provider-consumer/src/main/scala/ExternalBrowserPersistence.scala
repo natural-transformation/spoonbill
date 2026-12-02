@@ -112,6 +112,11 @@ final class ExternalBrowserPersistence[H, P](
   private val inTransaction = new ThreadLocal[Boolean] {
     override def initialValue(): Boolean = false
   }
+  // Tracks admitted provider operations on the current thread so close() never
+  // deadlocks waiting for its own active job to drain.
+  private val inOperation = new ThreadLocal[Int] {
+    override def initialValue(): Int = 0
+  }
   // Kept separate from `store` so clock reads never change store reference identity.
   private var observed: Instant = Instant.MIN
   private var store             = Store(initialHost)
@@ -142,12 +147,17 @@ final class ExternalBrowserPersistence[H, P](
     }
     entered.fold(
       refuse,
-      _ =>
+      _ => {
+        inOperation.set(inOperation.get() + 1)
         try body
-        finally admission.synchronized {
-          activeJobs -= 1
-          if (activeJobs == 0) admission.notifyAll()
+        finally {
+          inOperation.set(inOperation.get() - 1)
+          admission.synchronized {
+            activeJobs -= 1
+            if (activeJobs == 0) admission.notifyAll()
+          }
         }
+      }
     )
   }
 
@@ -903,12 +913,18 @@ final class ExternalBrowserPersistence[H, P](
             if (slot.replacement.nonEmpty || !now().isBefore(deadline)) deny()
             val reserved = slotDecision(slot.reserve(reservation))
             val envelope = sealToken(derived, admittedCer.bindingKey, admittedCer.completionId)
-            // Recheck view and effective deadline after vault sealing and immediately before publish.
+            // Recheck view, captured predecessor expiry, and effective deadlines after vault sealing.
             checkReplacementView(staged, row)
-            val publishTime = now()
+            val publishTime        = now()
+            val predecessorExpires = row.predecessor.authority.host.map(_.expiresAt).getOrElse(deny())
+            val predecessorSessionExpires = row.predecessor.authority.sessionId
+              .flatMap(store.sessions.get)
+              .map(_.expiresAt)
+              .getOrElse(deny())
             if (
-              !publishTime.isBefore(deadline) || !publishTime.isBefore(prepared.expiresAt) ||
-              !publishTime.isBefore(successor.expiresAt)
+              !publishTime.isBefore(predecessorExpires) || !publishTime.isBefore(predecessorSessionExpires) ||
+              !publishTime.isBefore(admittedCer.expiresAt) || !publishTime.isBefore(deadline) ||
+              !publishTime.isBefore(prepared.expiresAt) || !publishTime.isBefore(successor.expiresAt)
             ) deny(BrowserFailure.Expired)
             store = staged.copy(
               slots = staged.slots.updated(admittedCer.bindingKey, reserved),
@@ -1102,7 +1118,8 @@ final class ExternalBrowserPersistence[H, P](
   }
 
   def close(): Future[Unit] = {
-    if (inTransaction.get()) throw new OperationProtocolException(OperationError.TransactionRequired)
+    if (inTransaction.get() || inOperation.get() > 0)
+      throw new OperationProtocolException(OperationError.TransactionRequired)
     admission.synchronized {
       closing = true
       while (activeJobs > 0) admission.wait()

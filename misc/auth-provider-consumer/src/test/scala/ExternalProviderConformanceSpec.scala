@@ -51,6 +51,7 @@ final class ExternalProviderConformanceSpec extends BrowserReplacementConformanc
     private val ids            = new AtomicLong()
     def nextId(): UUID         = new UUID(0L, ids.incrementAndGet())
     val onSeal                 = new AtomicReference[() => Unit](() => ())
+    val onOpen                 = new AtomicReference[() => Unit](() => ())
     private val rawVault       = CredentialVault.aesGcm(Array.tabulate[Byte](32)(i => (i + 11).toByte))
     private val vault = new CredentialVault {
       def seal(plaintext: Array[Byte], associatedData: Array[Byte]): Array[Byte] = {
@@ -58,8 +59,10 @@ final class ExternalProviderConformanceSpec extends BrowserReplacementConformanc
         onSeal.getAndSet(() => ())()
         result
       }
-      def open(ciphertext: Array[Byte], associatedData: Array[Byte]): Array[Byte] =
+      def open(ciphertext: Array[Byte], associatedData: Array[Byte]): Array[Byte] = {
+        onOpen.getAndSet(() => ())()
         rawVault.open(ciphertext, associatedData)
+      }
     }
 
     val persistence: ExternalBrowserPersistence[HostState, String] =
@@ -430,6 +433,87 @@ final class ExternalProviderConformanceSpec extends BrowserReplacementConformanc
           existingOnly = false
         )
       ) shouldBe Left(BrowserFailure.Capacity)
+    }
+
+  it should "reject replacement publication if the captured predecessor expires during vault sealing" in {
+    val limits = BrowserPersistenceLimits(ceremonySeconds = 120, deliverySeconds = 45)
+    Using.resource(new OutsideFixture(limits, successorSessionSeconds = 300L)) { db =>
+      val binding = BrowserPersistenceConformance.binding
+      val qsid    = Qsid.of("pred-exp-device", "pred-exp-view")
+      val anonId  = await(db.persistence.capture(binding, None, activate = false)).toOption.get
+      val anon    = await(db.persistence.claim(anonId, qsid, ConnectionId.fromUuid(new UUID(13L, 1L)), existingOnly = false)).toOption.get
+
+      // Predecessor expires at start + 300s (both host and browser session).
+      val receipt = await(db.prepare(await(db.persistence.begin(anon, "login")).toOption.get)).toOption.get
+      val token   = await(db.persistence.deliver(receipt.completionId, binding)).get
+      val active  = await(db.persistence.capture(binding, Some(token), activate = true)).toOption.get
+      val view    = await(db.persistence.claim(active, qsid, ConnectionId.fromUuid(new UUID(13L, 2L)), existingOnly = true)).toOption.get
+      val predecessorExpiry = view.identity.principal.get.expiresAt
+      db.committedSessions shouldBe 1
+
+      // Begin replacement 10s before predecessor expiry so ceremony (+120s),
+      // delivery (+45s) and successor (+300s) all outlive the predecessor.
+      db.clock.set(predecessorExpiry.minusSeconds(10))
+      val rep = await(db.persistence.beginReplacement(view, "rotate")).toOption.get
+      db.onSeal.set(() => db.clock.set(predecessorExpiry))
+      await(db.prepareReplacement(rep, replacementInvocation(view), view.identity.sessionId.get)) shouldBe
+        Left(TransactionFailure.Rejected(OperationError.Expired))
+      db.committedSessions shouldBe 1
+      db.persistence.hostSnapshot.revoked shouldBe empty
+      db.persistence.hostSnapshot.auditWrites shouldBe 1
+      db.deliveryMaterials shouldBe 0L
+    }
+  }
+
+  it should "reject same-thread close from inside delivery while still draining cross-thread shutdown" in
+    Using.resource(new OutsideFixture(BrowserPersistenceLimits(pendingJobs = 1))) { db =>
+      val binding  = BrowserPersistenceConformance.binding
+      val qsid     = Qsid.of("close-device", "close-view")
+      val anonId   = await(db.persistence.capture(binding, None, activate = false)).toOption.get
+      val anon     = await(db.persistence.claim(anonId, qsid, ConnectionId.fromUuid(new UUID(14L, 1L)), existingOnly = false)).toOption.get
+      val ceremony = await(db.persistence.begin(anon, "login")).toOption.get
+      val receipt  = await(db.prepare(ceremony)).toOption.get
+
+      // 1. Reentrant close() from CredentialVault.open must fail immediately instead of deadlocking.
+      var reentrantError = Option.empty[OperationError]
+      db.onOpen.set { () =>
+        val error = intercept[OperationProtocolException](db.persistence.close())
+        reentrantError = Some(error.error)
+      }
+      await(db.persistence.deliver(receipt.completionId, binding)).isDefined shouldBe true
+      reentrantError shouldBe Some(OperationError.TransactionRequired)
+      // Provider remains usable after the refused reentrant close.
+      await(db.persistence.authorize(anon)).isRight shouldBe true
+
+      // 2. Cross-thread close() still waits for an already admitted callback to drain.
+      val second  = await(db.persistence.begin(anon, "login")).toOption.get
+      val entered = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val preparing = Future {
+        await(db.persistence.prepare(second) { tx =>
+          val prepared = db.stage(tx, sessionSeconds = 300L)
+          entered.countDown()
+          if (!release.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("Missing release")
+          prepared
+        })
+      }
+      val closing = new AtomicReference[Future[Unit]](null)
+      try {
+        entered.await(5, TimeUnit.SECONDS) shouldBe true
+        val closeFuture = Future(await(db.persistence.close()))
+        closing.set(closeFuture)
+        // Wait until close() has entered the closing state and rejects new operations.
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (await(db.persistence.authorize(anon)) != Left(BrowserFailure.Closed) && System.nanoTime() < deadline)
+          Thread.sleep(5)
+        await(db.persistence.authorize(anon)) shouldBe Left(BrowserFailure.Closed)
+        closeFuture.isCompleted shouldBe false
+        release.countDown()
+        await(preparing).isRight shouldBe true
+        await(closeFuture)
+      } finally {
+        release.countDown()
+      }
     }
 
   it should "authenticate associated data through spoonbill.security.CredentialVault without JDBC" in {
