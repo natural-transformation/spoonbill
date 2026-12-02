@@ -53,7 +53,7 @@ final class ReplacementSqlCountSpec extends AnyFlatSpec with Matchers {
       new SecureRandom().nextBytes(key)
       val provider = new JdbcBrowserPersistence[Future, String](
         probe.dataSource, summon[ExecutionContext], db.realm, "session", () => db.clock.get(),
-        host(db), JdbcCredentialVault.aesGcm(key), BrowserOwnership.ExclusiveScope,
+        host(db), ReplacementSqlVault.aesGcm(key), BrowserOwnership.ExclusiveScope,
         BrowserPersistenceLimits(maxDeliveries = 2)
       )
       try {

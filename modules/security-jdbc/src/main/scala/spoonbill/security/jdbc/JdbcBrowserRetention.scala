@@ -8,9 +8,10 @@ import javax.sql.DataSource
 import scala.util.Using
 import spoonbill.auth.BrowserIssuance
 import spoonbill.core.auth.BrowserRetentionPolicy
+import spoonbill.security.CredentialVault
 
 /** Reclamation runs under the realm lock; cadence reservations commit independently. */
-private[jdbc] final class JdbcBrowserRetention(realm: String, namespace: String, policy: BrowserRetentionPolicy, vault: JdbcCredentialVault, clock: () => Instant, workSource: DataSource) {
+private[jdbc] final class JdbcBrowserRetention(realm: String, namespace: String, policy: BrowserRetentionPolicy, vault: CredentialVault, clock: () => Instant, workSource: DataSource) {
   private val sweepInterval = Vector(policy.workIntervalSeconds, policy.idleBindingSeconds,
     policy.idleViewSeconds, policy.historySeconds).min
 

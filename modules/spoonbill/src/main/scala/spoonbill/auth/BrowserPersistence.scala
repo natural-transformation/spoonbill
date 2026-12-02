@@ -119,6 +119,10 @@ final class HostSessionPrepared(
   val expiresAt: Instant,
   private[spoonbill] val credential: BrowserSessionToken
 ) {
+  require(
+    sessionId != null && completionId != null && expiresAt != null && credential != null,
+    "Missing prepared host session field"
+  )
   override def toString: String = "HostSessionPrepared(<redacted>)"
 }
 
@@ -229,8 +233,16 @@ trait BrowserPersistence[F[_], P] {
   def release(view: BrowserView[P]): F[Unit]
 
   /**
+   * Optional authenticated session replacement capability. Every provider and
+   * decorator chooses explicitly what to expose: None disables replacement
+   * rather than falling back to ordinary preparation, and a decorator must
+   * forward or wrap the inner capability rather than inheriting a default.
+   */
+  def replacement: Option[BrowserReplacementCapability[F, P]]
+
+  /**
    * Ordinary sign-in ceremony. Authenticated session changes use
-   * BrowserReplacementSupport.beginReplacement.
+   * BrowserReplacementCapability.beginReplacement.
    */
   def begin(view: BrowserView[P], purpose: String): F[Either[BrowserFailure, BrowserCeremony]]
   def bindChallenge(ceremony: BrowserCeremony, challenge: BrowserChallenge): F[Either[BrowserFailure, BrowserCeremony]]
@@ -283,6 +295,90 @@ final class BrowserCapabilityScope[P] {
     sessionId: Option[UUID] = None
   ): BrowserIdentity[P] =
     new BrowserIdentity(owner, binding, token, generation, host, sessionId)
+
+  /**
+   * Refresh an owned identity with freshly authorized storage and host state
+   * while preserving its transport secrets.
+   */
+  def reauthorize(
+    identity: BrowserIdentity[P],
+    generation: Long,
+    host: Option[HostPrincipal[P]],
+    sessionId: Option[UUID] = None
+  ): BrowserIdentity[P] = {
+    require(owns(identity), "Foreign browser identity")
+    new BrowserIdentity(owner, identity.binding, identity.token, generation, host, sessionId)
+  }
+
+  /**
+   * Non-bearer SHA-256 digest of an owned identity's captured session token,
+   * if one was presented. Returns None for unowned or anonymous identities.
+   */
+  def tokenDigest(identity: BrowserIdentity[?]): Option[Sha256Digest] =
+    if (owns(identity)) identity.token.map(_.digest) else None
+
+  /**
+   * Resolve the view bound to an owned ordinary ceremony without exposing
+   * ceremony views outside the issuing provider scope.
+   */
+  def viewOf(ceremony: BrowserCeremony): Option[BrowserView[P]] =
+    Option.when(owns(ceremony))(ceremony.view.asInstanceOf[BrowserView[P]])
+
+  /**
+   * Resolve the view bound to an owned replacement ceremony without exposing
+   * ceremony views outside the issuing provider scope.
+   */
+  def viewOf(ceremony: BrowserReplacementCeremony): Option[BrowserView[P]] =
+    Option.when(owns(ceremony))(ceremony.view.asInstanceOf[BrowserView[P]])
+
+  /**
+   * Non-bearer SHA-256 digest of the host's prepared credential, for rejecting
+   * reused or previously exposed cookies inside prepare and prepareReplacement
+   * without exposing the raw token.
+   */
+  def preparedCredentialDigest(prepared: HostSessionPrepared): Sha256Digest = {
+    require(!isClosed && prepared != null, "Prepared host session unavailable")
+    prepared.credential.digest
+  }
+
+  /**
+   * Derive a domain-separated, attempt-bound browser cookie from the host's
+   * prepared credential for an owned, locally admitted ordinary ceremony so
+   * reused or previously exposed host material cannot recreate a retired cookie.
+   */
+  def deriveCredential(
+    ceremony: BrowserCeremony,
+    issuerKey: Array[Byte],
+    prepared: HostSessionPrepared,
+    scope: BrowserProviderScope,
+    completionId: UUID
+  ): BrowserSessionToken = {
+    require(
+      owns(ceremony) && ceremony.admitted.get() && prepared != null,
+      "Ordinary ceremony was not locally admitted for credential derivation"
+    )
+    BrowserIssuance.credential(issuerKey, prepared.credential, scope, ceremony.browserKey, completionId)
+  }
+
+  /**
+   * Derive a domain-separated, attempt-bound browser cookie from the host's
+   * prepared credential for an owned, locally admitted replacement ceremony
+   * and matching invocation.
+   */
+  def deriveReplacementCredential(
+    ceremony: BrowserReplacementCeremony,
+    invocation: BrowserReplacementInvocation,
+    issuerKey: Array[Byte],
+    prepared: HostSessionPrepared,
+    scope: BrowserProviderScope,
+    completionId: UUID
+  ): BrowserSessionToken = {
+    require(
+      matches(ceremony, invocation) && ceremony.admitted.get().exists(_ eq invocation.invocationKey) && prepared != null,
+      "Replacement ceremony was not locally admitted for this invocation"
+    )
+    BrowserIssuance.credential(issuerKey, prepared.credential, scope, ceremony.browserKey, completionId)
+  }
   def view(
     identity: BrowserIdentity[P],
     qsid: Qsid,

@@ -15,7 +15,11 @@ import spoonbill.server.BrowserSessionToken
 
 object BrowserReplacementConformance {
   trait Fixture extends BrowserPersistenceConformance.Fixture {
-    def replacementPersistence: BrowserReplacementSupport[Future, String]
+    // Laws always exercise the exact capability the provider advertises.
+    final def replacementPersistence: BrowserReplacementCapability[Future, String] =
+      persistence.replacement.getOrElse(
+        throw new IllegalStateException("Provider does not expose BrowserPersistence.replacement")
+      )
     def prepareReplacement(
       ceremony: BrowserReplacementCeremony,
       invocation: BrowserReplacementInvocation,
@@ -55,6 +59,8 @@ trait BrowserReplacementConformance extends BrowserPersistenceConformance {
   private def uuid(n: Long): UUID               = new UUID(7L, n)
   private def connection(n: Long): ConnectionId = ConnectionId.fromUuid(uuid(n))
   private val viewId                            = Qsid.of("replacement-device", "replacement-view")
+  protected def replacementInvocation(view: BrowserView[String], id: Long = 100L): BrowserReplacementInvocation =
+    invocation(view, id)
   private def invocation(view: BrowserView[String], id: Long = 100L): BrowserReplacementInvocation =
     BrowserReplacementInvocation.capture(
       view,
@@ -111,6 +117,7 @@ trait BrowserReplacementConformance extends BrowserPersistenceConformance {
 
   "An authenticated replacement provider" should "commit one successor while immediately fencing all ordinary predecessor authority" in
     Using.resource(fixture()) { db =>
+      db.persistence.replacement.isDefined shouldBe true
       val (view, oldToken)          = login(db)
       val (ceremony, call, handoff) = prepare(db, view)
       db.committedSessions shouldBe 2
@@ -415,5 +422,25 @@ trait BrowserReplacementConformance extends BrowserPersistenceConformance {
       await(db.prepareReplacement(bound, invocation(view), view.identity.sessionId.get)).isLeft shouldBe true
       await(db.prepareReplacement(resumed, invocation(next), next.identity.sessionId.get)).isRight shouldBe true
       db.committedSessions shouldBe 2
+    }
+
+  it should "free replacement successor ownership on logout so a new page can claim immediately" in Using
+    .resource(fixture(BrowserPersistenceLimits(activeViewsPerBinding = 1))) { db =>
+      val (_, successor, token) = activateReplacement(db)
+      // Provider-level logout occurs without any prior transport release or idle sweep.
+      accepted(await(db.persistence.logout(binding, Some(token))))
+      val anonymous = accepted(await(db.persistence.capture(binding, None, activate = false)))
+      val fresh = accepted(
+        await(
+          db.persistence.claim(
+            anonymous,
+            Qsid.of("replacement-device", "fresh-after-successor-logout"),
+            connection(4),
+            existingOnly = false
+          )
+        )
+      )
+      await(db.persistence.release(successor))
+      await(db.persistence.authorize(fresh)).isRight shouldBe true
     }
 }

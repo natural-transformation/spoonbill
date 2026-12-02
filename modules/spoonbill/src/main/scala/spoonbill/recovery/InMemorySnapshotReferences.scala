@@ -1,11 +1,11 @@
-package spoonbill.auth
+package spoonbill.recovery
 
 import java.time.Instant
 import java.util.UUID
 import spoonbill.Qsid
-import spoonbill.effect.Effect
-import spoonbill.recovery.*
+import spoonbill.auth.{BrowserFailure, BrowserView, FencedViewHost, InMemoryBrowserPersistence}
 import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
+import spoonbill.effect.Effect
 import spoonbill.snapshot.{SnapshotIdentity, SnapshotResetReason, ViewSnapshotError}
 
 /**
@@ -39,6 +39,7 @@ final class InMemorySnapshotReferences[F[_], H, P](
 )(using F: Effect[F])
     extends SnapshotReferenceSupport[F, P] {
   import SnapshotReferenceMachine.{Phase, Pin}
+  private val host: FencedViewHost[F, P] = persistence
   private type Record = SnapshotReferenceMachine.Record[SnapshotIdentity]
   // Mutated only under the provider's monitor, through fenced and bookkeeping.
   private var state = SnapshotReferenceMachine.initial[SnapshotIdentity]
@@ -50,7 +51,7 @@ final class InMemorySnapshotReferences[F[_], H, P](
   }
 
   // A reclaimed view retires its references in the provider's own sweep.
-  persistence.onViewsReclaimed { (reclaimed, now) =>
+  host.onViewsReclaimed { (reclaimed, now) =>
     state = SnapshotReferenceMachine.reclaim(state, reclaimed, now)
   }
 
@@ -76,7 +77,7 @@ final class InMemorySnapshotReferences[F[_], H, P](
   val maintenance: SnapshotReferenceMaintenance[F] = new Maintenance
 
   /** Test-safe counts of the model's records: no payload bytes, credentials or identities. */
-  def inventory(qsid: Qsid): F[InMemorySnapshotReferences.Inventory] = F.map(persistence.bookkeeping { now =>
+  def inventory(qsid: Qsid): F[InMemorySnapshotReferences.Inventory] = F.map(host.bookkeeping { now =>
     val viewState = SnapshotReferenceMachine.current(state, qsid)
     val all     = state.records.valuesIterator.toVector
     val open    = all.filter(record => record.retired && !record.deleted)
@@ -107,7 +108,7 @@ final class InMemorySnapshotReferences[F[_], H, P](
     private val qsid                   = view.qsid
 
     private def fenced[A](body: Instant => Either[ViewSnapshotError, A]): F[Either[ViewSnapshotError, A]] =
-      F.map(persistence.fenced(view)(body)) {
+      F.map(host.fenced(view)(body)) {
         case Right(result) => result
         case Left(refused) => Left(failure(refused))
       }
@@ -138,7 +139,7 @@ final class InMemorySnapshotReferences[F[_], H, P](
       else Left(ViewSnapshotError.StaleOwner)
     }
 
-    def releaseRead(pin: ReadPin): F[Unit] = F.map(persistence.bookkeeping { _ =>
+    def releaseRead(pin: ReadPin): F[Unit] = F.map(host.bookkeeping { _ =>
       state = SnapshotReferenceMachine.releaseRead(state, pin, owner, epoch)
     })(_ => ())
 
@@ -166,13 +167,13 @@ final class InMemorySnapshotReferences[F[_], H, P](
       case Left(error)     => PublicationOutcome.Rejected(error)
     }
 
-    def status(operation: PublicationId): F[PublicationStatus] = F.map(persistence.bookkeeping { now =>
+    def status(operation: PublicationId): F[PublicationStatus] = F.map(host.bookkeeping { now =>
       SnapshotReferenceMachine.status(state, operation, owner, ownerEpoch, now)
     })(_.getOrElse(PublicationStatus.Unresolved))
   }
 
   private final class Maintenance extends SnapshotReferenceMaintenance[F] {
-    def claimGarbage(limit: Int): F[Vector[GarbageClaim]] = F.map(persistence.bookkeeping { now =>
+    def claimGarbage(limit: Int): F[Vector[GarbageClaim]] = F.map(host.bookkeeping { now =>
       val eligible = decide(current => SnapshotReferenceMachine.garbage(current, limit, now))
       eligible.flatMap { operation =>
         val id = UUID.randomUUID()
@@ -180,15 +181,15 @@ final class InMemorySnapshotReferences[F[_], H, P](
       }
     })(_.getOrElse(Vector.empty))
 
-    def completeDelete(claim: GarbageClaim): F[ClaimUpdate] = F.map(persistence.bookkeeping { _ =>
+    def completeDelete(claim: GarbageClaim): F[ClaimUpdate] = F.map(host.bookkeeping { _ =>
       decide(current => SnapshotReferenceMachine.completeDelete(current, claim))
     })(_.getOrElse(ClaimUpdate.StaleClaim))
 
-    def retryDelete(claim: GarbageClaim): F[ClaimUpdate] = F.map(persistence.bookkeeping { now =>
+    def retryDelete(claim: GarbageClaim): F[ClaimUpdate] = F.map(host.bookkeeping { now =>
       decide(current => SnapshotReferenceMachine.retryDelete(current, claim, now, settings.retryBackoffSeconds))
     })(_.getOrElse(ClaimUpdate.StaleClaim))
 
-    def backlog(): F[CleanupBacklog] = F.map(persistence.bookkeeping { _ =>
+    def backlog(): F[CleanupBacklog] = F.map(host.bookkeeping { _ =>
       SnapshotReferenceMachine.backlog(state)
     })(_.getOrElse(CleanupBacklog(0L, 0L, 0L, None)))
   }

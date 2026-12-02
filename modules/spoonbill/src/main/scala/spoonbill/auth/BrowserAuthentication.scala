@@ -72,10 +72,8 @@ final class BrowserAuthentication[F[_], S, P](
   require(configuration.scope == persistence.scope, "Browser/provider scope mismatch")
   require(persistence.capabilities.atomicHostPreparation, "Provider cannot atomically prepare with the host store")
   private val shared = persistence.capabilities.ownership == BrowserOwnership.SharedViews
-  private val replacementSupport = persistence match {
-    case value: BrowserReplacementSupport[F, P] @unchecked => Some(value)
-    case _                                                 => None
-  }
+  private val replacementSupport: Option[BrowserReplacementCapability[F, P]] = persistence.replacement
+  require(replacementSupport != null, "Missing replacement capability option")
 
   // Concurrent checks are the provider's opt-in: with it, checks take read
   // turns keyed by the browser binding; without it, every turn is exclusive.

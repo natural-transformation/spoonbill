@@ -38,6 +38,7 @@ import spoonbill.core.auth.{
 import spoonbill.Qsid
 import spoonbill.auth.*
 import spoonbill.effect.{DrainGateMachine, Effect}
+import spoonbill.security.CredentialVault
 import spoonbill.core.security.Identifiers.{ConnectionId, ViewOwnerId}
 import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
 import spoonbill.core.security.{OwnershipError, Sha256Digest, ViewFence, ViewKey, ViewOwnership}
@@ -74,7 +75,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
   val namespace: String,
   clock: () => Instant,
   host: JdbcHostSessions[P],
-  vault: JdbcCredentialVault,
+  vault: CredentialVault,
   ownership: BrowserOwnership,
   limits: BrowserPersistenceLimits,
   existingRunner: Option[TransactionExecutor[F, Direct, Connection]],
@@ -94,7 +95,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     namespace: String,
     clock: () => Instant,
     host: JdbcHostSessions[P],
-    vault: JdbcCredentialVault,
+    vault: CredentialVault,
     ownership: BrowserOwnership,
     limits: BrowserPersistenceLimits = BrowserPersistenceLimits(),
     existingRunner: Option[TransactionExecutor[F, Direct, Connection]] = None,
@@ -113,7 +114,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     namespace: String,
     clock: () => Instant,
     host: JdbcHostSessions[P],
-    vault: JdbcCredentialVault,
+    vault: CredentialVault,
     ownership: BrowserOwnership,
     limits: BrowserPersistenceLimits,
     existingRunner: Option[TransactionExecutor[F, Direct, Connection]],
@@ -133,6 +134,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     private[JdbcBrowserPersistence] def close(): Unit = active = false
   }
   type Tx = Transaction
+  val replacement: Option[BrowserReplacementCapability[F, P]] = Some(this)
 
   private def withHostTransaction[A](connection: Connection)(body: Tx => A): A = {
     val tx = new Transaction(connection)
@@ -2334,7 +2336,7 @@ object JdbcBrowserPersistence {
     namespace: String,
     clock: () => Instant,
     host: JdbcHeldHostSessions[P],
-    vault: JdbcCredentialVault,
+    vault: CredentialVault,
     checks: JdbcConcurrentChecks,
     limits: BrowserPersistenceLimits = BrowserPersistenceLimits(),
     existingRunner: Option[TransactionExecutor[F, Direct, Connection]] = None,

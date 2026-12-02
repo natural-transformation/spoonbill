@@ -15,6 +15,9 @@ val sessionSupport = file("../performance-support").getAbsoluteFile
 val localSessionLayout =
   if (file("../../modules/spoonbill/src/main/scala/spoonbill/server/SessionMode.scala").isFile) "session-mode"
   else "separate-session-fields"
+val localVaultLayout =
+  if (file("../../modules/spoonbill/src/main/scala/spoonbill/security/CredentialVault.scala").isFile) "credential-vault"
+  else "jdbc-credential-vault"
 val jdbcDrivers = Seq(
   "org.postgresql" % "postgresql" % "42.7.13",
   "com.zaxxer"     % "HikariCP"   % "5.1.0"
@@ -33,7 +36,8 @@ lazy val v8 = project
   .settings(
     Compile / unmanagedSources ++= Seq(
       before12Aliases,
-      sessionSupport / "separate-session-fields" / "configureBrowser.scala"
+      sessionSupport / "separate-session-fields" / "configureBrowser.scala",
+      sessionSupport / "jdbc-credential-vault" / "vault.scala"
     ),
     libraryDependencies ++= Seq(
       "com.natural-transformation" %% "spoonbill-pekko"         % "8.0.1",
@@ -46,7 +50,10 @@ lazy val local = project
   .in(file("target/local"))
   .settings(variant(plainSources, guardedSources, localOnlySources): _*)
   .settings(
-    Compile / unmanagedSources += sessionSupport / localSessionLayout / "configureBrowser.scala",
+    Compile / unmanagedSources ++= Seq(
+      sessionSupport / localSessionLayout / "configureBrowser.scala",
+      sessionSupport / localVaultLayout / "vault.scala"
+    ),
     Compile / unmanagedClasspath ++= {
       val listing = file("target/local-classpath.txt").getAbsoluteFile
       IO.read(listing).trim.split(java.io.File.pathSeparator).toSeq.distinct.map(path => Attributed.blank(file(path)))

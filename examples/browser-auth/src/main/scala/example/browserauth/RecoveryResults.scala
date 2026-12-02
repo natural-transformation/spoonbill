@@ -8,7 +8,7 @@ import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.*
 import spoonbill.action.{AuthenticatedActionContext, UiOutcome}
 import spoonbill.auth.BrowserReplacementInvocation
-import spoonbill.security.jdbc.JdbcCredentialVault
+import spoonbill.security.CredentialVault
 import spoonbill.sensitive.SensitivePayload
 import spoonbill.core.sensitive.{DisclosureOutcome, Purpose, RegionId}
 
@@ -54,12 +54,12 @@ object RecoveryResults {
   def ephemeral(clock: () => Instant = () => Instant.now()): RecoveryResults = {
     val key = new Array[Byte](32)
     new SecureRandom().nextBytes(key)
-    try new RecoveryResults(JdbcCredentialVault.aesGcm(key), clock)
+    try new RecoveryResults(CredentialVault.aesGcm(key), clock)
     finally java.util.Arrays.fill(key, 0.toByte)
   }
 }
 
-final class RecoveryResults(vault: JdbcCredentialVault, clock: () => Instant = () => Instant.now()) {
+final class RecoveryResults(vault: CredentialVault, clock: () => Instant = () => Instant.now()) {
   import RecoveryResults.*
   private val random   = new SecureRandom()
   private val observed = new AtomicReference(Instant.MIN)

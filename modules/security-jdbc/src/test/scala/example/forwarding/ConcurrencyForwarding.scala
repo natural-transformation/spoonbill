@@ -19,6 +19,7 @@ final class ConcurrencyForwarding[P](inner: BrowserPersistence[Future, P], forwa
 
   override def checkConcurrency: Option[BrowserCheckConcurrency] = if (forward) inner.checkConcurrency else None
   override def guardedWriteObservations: Option[BrowserWriteObservations[Future, P]] = inner.guardedWriteObservations
+  def replacement: Option[BrowserReplacementCapability[Future, P]] = inner.replacement
 
   override def inspectPrincipal(binding: BrowserBindingSecret, token: Option[BrowserSessionToken])(using
     effect: Effect[Future]

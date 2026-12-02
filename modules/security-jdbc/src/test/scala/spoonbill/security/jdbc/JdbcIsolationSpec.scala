@@ -18,6 +18,7 @@ import scala.jdk.CollectionConverters.*
 import scala.util.Using
 import spoonbill.core.auth.{BrowserOwnership, HostPrincipal}
 import spoonbill.effect.Effect
+import spoonbill.security.CredentialVault
 import spoonbill.server.BrowserBindingSecret
 
 /**
@@ -149,7 +150,7 @@ class JdbcIsolationSpec extends AnyFlatSpec with Matchers {
   private val vault = {
     val key = new Array[Byte](32)
     random.nextBytes(key)
-    JdbcCredentialVault.aesGcm(key)
+    CredentialVault.aesGcm(key)
   }
   private def certify(pool: TestPool, certified: Boolean): DataSource =
     if (certified) JdbcIsolation.readCommittedOnCheckout(pool) else pool

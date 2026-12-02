@@ -165,7 +165,7 @@ matching key. A stale presentation token cannot purge its successor; a read pin
 is removed only for its matching owner and epoch. Snapshot deletion has an
 explicit cleanup claim with retry/replay rules, separate from publication.
 See [presentation store](../../modules/spoonbill/src/main/scala/spoonbill/state/BoundedPresentationStore.scala),
-[reference model](../../modules/spoonbill/src/main/scala/spoonbill/auth/SnapshotReferenceMachine.scala)
+[reference model](../../modules/spoonbill/src/main/scala/spoonbill/recovery/SnapshotReferenceMachine.scala)
 and [reference tests](../../modules/spoonbill/src/test/scala/spoonbill/recovery/ReferenceSnapshotStoreSpec.scala).
 
 ## Alternatives and consequences

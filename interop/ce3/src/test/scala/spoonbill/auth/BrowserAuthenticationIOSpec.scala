@@ -65,6 +65,7 @@ final class BrowserAuthenticationIOSpec extends AnyFlatSpec with Matchers {
                   .flatMap(_ => IO.pure(Left(BrowserFailure.Denied)))
             }
           def release(view: BrowserView[String])                          = underlying.release(view)
+          def replacement: Option[BrowserReplacementCapability[IO, String]] = None
           def begin(view: BrowserView[String], purpose: String)           = underlying.begin(view, purpose)
           def bindChallenge(ceremony: BrowserCeremony, challenge: BrowserChallenge) =
             underlying.bindChallenge(ceremony, challenge)

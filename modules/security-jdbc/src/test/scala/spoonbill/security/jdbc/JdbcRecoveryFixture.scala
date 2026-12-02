@@ -18,6 +18,7 @@ import spoonbill.effect.Effect
 import spoonbill.recovery.*
 import spoonbill.recovery.testkit.*
 import spoonbill.core.security.Identifiers.ConnectionId
+import spoonbill.security.CredentialVault
 import spoonbill.security.transaction.{Direct, TransactionExecutor, TransactionFailure, TransactionProgram, TransactionScopePolicy}
 import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
 import spoonbill.snapshot.{SchemaId, SchemaVersion, SnapshotFormat, StateSchema, ViewSnapshotStore}
@@ -120,7 +121,7 @@ final class JdbcRecoveryFixture(
     "session",
     () => clock.get(),
     host,
-    JdbcCredentialVault.aesGcm(key),
+    CredentialVault.aesGcm(key),
     ownership = BrowserOwnership.ExclusiveScope,
     limits = BrowserPersistenceLimits(retention = retention),
     existingRunner = Some(counted)

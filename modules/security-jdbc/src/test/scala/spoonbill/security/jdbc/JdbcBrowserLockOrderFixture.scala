@@ -17,6 +17,7 @@ import spoonbill.Qsid
 import spoonbill.auth.*
 import spoonbill.effect.Effect
 import spoonbill.core.security.Identifiers.ConnectionId
+import spoonbill.security.CredentialVault
 import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
 
 private[jdbc] object JdbcBrowserLockOrderFixture {
@@ -80,7 +81,7 @@ private[jdbc] class JdbcBrowserLockOrderFixture(using ec: ExecutionContext) exte
   private val vault = {
     val key = new Array[Byte](32)
     rng.nextBytes(key)
-    JdbcCredentialVault.aesGcm(key)
+    CredentialVault.aesGcm(key)
   }
 
   private def readHostRow(conn: Connection, sessionId: UUID): Option[(HostPrincipal[String], Instant)] = {

@@ -91,7 +91,7 @@ object SnapshotMain {
       GuardedMain.scope.cookieNamespace,
       () => Instant.now(),
       new BenchLogin.Host,
-      JdbcCredentialVault.aesGcm(key),
+      aesGcmVault(key),
       BrowserOwnership.ExclusiveScope
     )
     val payloads = new BenchPayloadStore(source, blocking, payloadDelayMs)

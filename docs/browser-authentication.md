@@ -194,8 +194,9 @@ callback together. Changing only the purpose string or completion call does not
 grant replacement authority.
 Both built-in providers implement `ReplacementBrowserPersistence`; a third-party
 provider must implement this extension explicitly. The coordinator discovers its
-transport operations through `BrowserReplacementSupport` and does not fall back
-to ordinary preparation.
+transport operations through `BrowserPersistence.replacement` (`Option[BrowserReplacementCapability[F, P]]`,
+with no default so decorators explicitly choose whether to expose, wrap or hide it)
+and does not fall back to ordinary preparation.
 
 The [shared application](../examples/browser-auth/src/main/scala/example/browserauth/Application.scala)
 demonstrates the public sequence inside an authenticated action:
@@ -455,7 +456,7 @@ It creates the framework browser tables plus `spoonbill_auth_ceremony`,
 `example_*` host tables. Preserve durable ceremony outcomes and generation/view
 fences; expired authority is not permission to delete replay history.
 
-Supply a `JdbcCredentialVault`. `JdbcCredentialVault.aesGcm(key)` provides an
+Supply a `spoonbill.security.CredentialVault`. `CredentialVault.aesGcm(key)` provides an
 explicit single-key adapter; there is no default key. A deployment can supply a
 key-ID envelope and rotation policy through the interface. Keep the necessary
 keys across restart for the delivery retention period. Ciphertext authenticates

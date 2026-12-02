@@ -54,6 +54,7 @@ object BrowserPreparationSpec extends ZIOSpecDefault {
   private final class Provider extends TransactionalBrowserPersistence[Future, Task, String] {
     val scope                                              = BrowserProviderScope("native-test", "session")
     val capabilities                                       = BrowserProviderCapabilities(true, false, BrowserOwnership.ExclusiveScope)
+    val replacement: Option[BrowserReplacementCapability[Future, String]] = None
     private val issuer                                     = new BrowserCapabilityScope[String]
     val durable                                            = new AtomicReference(State())
     val constructions                                      = new AtomicInteger()

@@ -39,7 +39,8 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
     concurrency: Option[BrowserCheckConcurrency] = None,
     reporter: Reporter = Reporter.PrintReporter,
     writeObservations: Option[BrowserWriteObservations[Future, String]] = None,
-    snapshots: BrowserView[String] => Option[ViewSnapshotSession[Future, String]] = _ => None
+    snapshots: BrowserView[String] => Option[ViewSnapshotSession[Future, String]] = _ => None,
+    exposeReplacement: Boolean = true
   ) {
     private val ids    = new AtomicLong()
     private val time   = Instant.parse("2026-10-11T00:00:00Z")
@@ -77,16 +78,22 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
       () => new UUID(0L, ids.incrementAndGet()),
       scope = config.scope
     )
-    val persistence = new BrowserReplacementSupport[Future, String] {
-      export underlying.{admitReplacementCompletion, beginReplacement, bindReplacementChallenge,
-        deliverReplacement, replacementPending, resumeReplacement}
-      def recoverReplacement(
-        request: BrowserReplacementRequest
-      ): Future[Either[BrowserFailure, BrowserReplacementRecovery]] =
-        recoveryOverride.get() match {
-          case Some(value) => Future.successful(Right(value))
-          case None        => underlying.recoverReplacement(request)
-        }
+    val replacementCalls = new AtomicInteger()
+    val persistence = new BrowserPersistence[Future, String] {
+      val replacement: Option[BrowserReplacementCapability[Future, String]] =
+        Option.when(exposeReplacement)(new BrowserReplacementCapability[Future, String] {
+          export underlying.{admitReplacementCompletion, beginReplacement, bindReplacementChallenge,
+            deliverReplacement, replacementPending, resumeReplacement}
+          def recoverReplacement(
+            request: BrowserReplacementRequest
+          ): Future[Either[BrowserFailure, BrowserReplacementRecovery]] = {
+            replacementCalls.incrementAndGet()
+            recoveryOverride.get() match {
+              case Some(value) => Future.successful(Right(value))
+              case None        => underlying.recoverReplacement(request)
+            }
+          }
+        })
       def scope                                     = underlying.scope
       def capabilities                              = underlying.capabilities.copy(ownership = ownership)
       override def checkConcurrency = concurrency
@@ -637,6 +644,18 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
       )
       reports.errors.map(_._1) shouldBe
         Vector("Browser provider refusal operation=capture reason=StorageFailure count=1")
+      f.replacementCalls.get() shouldBe 3
+    } finally f.close()
+  }
+
+  it should "honor a decorator that hides replacement even when wrapping a replacement-capable provider" in {
+    val f = new Fixture(exposeReplacement = false)
+    try {
+      f.bundle.completion.replacement shouldBe None
+      f.browser.authority.replacement shouldBe None
+      f.open().replacementCompletion shouldBe None
+      intercept[IllegalArgumentException](f.browser.recoverReplacementOutcome(CeremonyId(new UUID(0L, 1L))))
+      f.replacementCalls.get() shouldBe 0
     } finally f.close()
   }
 }

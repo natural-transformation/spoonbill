@@ -21,6 +21,7 @@ import spoonbill.core.auth.{
 }
 import spoonbill.effect.Effect
 import spoonbill.recovery.{PayloadRecovery, SnapshotReferenceSettings}
+import spoonbill.security.CredentialVault
 import spoonbill.security.jdbc.*
 import spoonbill.security.transaction.*
 import spoonbill.sensitive.SensitiveAccess
@@ -37,7 +38,7 @@ final class JdbcAccounts(
   source: DataSource,
   blockingContext: ExecutionContext,
   origin: String,
-  vault: JdbcCredentialVault,
+  vault: CredentialVault,
   clock: () => Instant = () => Instant.now(),
   clustered: Boolean = false,
   snapshotVersion: Int = 1,

@@ -132,7 +132,7 @@ class MemoryAccountsSpec extends AnyFlatSpec with Matchers {
   it should "replace the exact session and consume encrypted recovery results once under the activated successor" in fixture {
     (accounts, anonymous, login) =>
       val provider    = accounts.browser.persistence
-      val support     = provider.asInstanceOf[BrowserReplacementSupport[Future, Principal]]
+      val support     = provider.replacement.getOrElse(fail("Expected replacement capability"))
       val oldToken    = await(cookie(accounts, completed(await(accounts.signIn(login, "alice", "password")))))
       val oldIdentity = accepted(await(provider.capture(binding, Some(oldToken), activate = true)))
       val oldView = accepted(
@@ -188,7 +188,7 @@ class MemoryAccountsSpec extends AnyFlatSpec with Matchers {
       operation =>
         fixture { (accounts, anonymous, login) =>
           val provider = accounts.browser.persistence
-          val support  = provider.asInstanceOf[BrowserReplacementSupport[Future, Principal]]
+          val support  = provider.replacement.getOrElse(fail("Expected replacement capability"))
           val username = if (operation == SecurityChange.EnableFactor) "alice" else "bob"
           val signedIn = await(accounts.signIn(login, username, "password")) match {
             case _: SignIn.Challenge =>
