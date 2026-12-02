@@ -28,4 +28,18 @@ class JdbcOwnershipModeConstructionSpec extends AnyFlatSpec {
       new JdbcBrowserSessions("realm", "session", () => java.time.Instant.EPOCH, null)
     """)
   }
+
+  it should "keep digest role types inside the JDBC implementation" in {
+    assertCompiles("""
+      def digest(text: String): spoonbill.core.security.Sha256Digest =
+        spoonbill.core.security.Sha256Digest.ofUtf8(text)
+    """)
+    assertDoesNotCompile("""
+      def binding(value: spoonbill.server.BrowserBindingSecret) = JdbcBindingDigest.from(value)
+    """)
+    assertDoesNotCompile("""
+      def token(value: spoonbill.server.BrowserSessionToken) = JdbcTokenDigest.from(value)
+    """)
+  }
+
 }

@@ -18,7 +18,7 @@ import spoonbill.effect.syntax.*
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.sensitive.SensitiveAccess
 import spoonbill.server.*
-import spoonbill.snapshot.{ObservedSnapshotWrites, ViewSnapshotSession}
+import spoonbill.snapshot.ViewSnapshotSession
 import spoonbill.state.{BoundedPresentationStore, PresentationStore}
 import spoonbill.web.Request
 
@@ -84,7 +84,7 @@ final class BrowserAuthentication[F[_], S, P](
     readCapacity = concurrency.fold(1)(_.maxConcurrentChecks + 1)
   )
   private[auth] val store = new BoundedPresentationStore[F, S](storageLimits, clock)
-  private final class Attached(val view: BrowserView[P]) {
+  private final class Attached(val view: BrowserView[P]) extends BrowserSessionGuardFactory.Attachment[P] {
     var lease = Option.empty[store.Lease]
     private val lifecycle = new AtomicReference(BrowserViewMachine.initial)
     def ownsResource: Boolean = BrowserViewMachine.owns(lifecycle.get())
@@ -124,22 +124,8 @@ final class BrowserAuthentication[F[_], S, P](
   // Non-secret stamps live only while corresponding local presentation remains.
   private var previous = Map.empty[Qsid, (BrowserAuthorityStamp, spoonbill.core.security.ViewFence)]
   private val stopped  = new AtomicBoolean()
-  private var warned = Map.empty[String, Boolean]
-
-  private def observeCapacity(): F[Unit] = persistence.capacity.flatMap {
-    case Right(Some(usage)) => F.delay {
-      val warnings = usage.warnings(configuration.capacityWarningPercent)
-      warnings.foreach { warning =>
-        if (!warned.get(warning.resource).contains(warning.exhausted)) {
-          reporter.warning(s"Browser capacity ${warning.resource}: ${warning.used}/${warning.limit}; exhausted=${warning.exhausted}")
-          onCapacityWarning(warning)
-        }
-      }
-      warned = warnings.map(value => value.resource -> value.exhausted).toMap
-    }
-    case Right(None) => F.unit
-    case Left(_) => F.delay(reporter.warning("Browser capacity observation unavailable"))
-  }.recover { case scala.util.control.NonFatal(error) => reporter.error("Browser capacity observer failed", error) }
+  private val capacityObserver = new BrowserCapacityObserver(persistence, configuration, onCapacityWarning, reporter)
+  private def observeCapacity(): F[Unit] = capacityObserver.observe()
 
   private val refusals = new BrowserRefusalDiagnostics(reporter)
   private def denied[A]: F[A] = F.fail(new SessionAccessDenied)
@@ -150,21 +136,9 @@ final class BrowserAuthentication[F[_], S, P](
     case Left(failure) => onProviderRefusal(operation, failure)(denied[A])
   }
   private def principal(identity: BrowserIdentity[P]): Option[P]        = identity.principal.map(_.value)
-  private def tokens(request: Request.Head): Option[(BrowserBindingSecret, Option[BrowserSessionToken])] = {
-    val names = Set(configuration.bindingCookieName, configuration.sessionCookieName)
-    val pairs = request.renderedCookie.toSeq.flatMap(_.split(';')).map(_.trim).filter(_.nonEmpty)
-    val decoded =
-      pairs.map(pair => scala.util.Try(java.net.URLDecoder.decode(pair.takeWhile(_ != '='), "UTF-8")).toOption)
-    val duplicates = names.exists(name => decoded.count(_.contains(name)) > 1)
-    val token      = request.cookie(configuration.sessionCookieName).map(BrowserSessionToken.fromString)
-    // A session cookie that is no token denies the request, as before.
-    if (duplicates || decoded.exists(_.isEmpty) || token.exists(_.isLeft)) None
-    else
-      request
-        .cookie(configuration.bindingCookieName)
-        .flatMap(BrowserBindingSecret.fromString(_).toOption)
-        .map(_ -> token.flatMap(_.toOption))
-  }
+  private val cookiePolicy = new BrowserCookiePolicy(configuration)
+  private def tokens(request: Request.Head): Option[(BrowserBindingSecret, Option[BrowserSessionToken])] =
+    cookiePolicy.tokens(request)
   private def capture(request: Request.Head, activate: Boolean): F[BrowserIdentity[P]] =
     tokens(request).fold(denied[BrowserIdentity[P]]) { case (binding, token) =>
       persistence.capture(binding, token, activate).flatMap(requireResult(_, "capture"))
@@ -202,7 +176,8 @@ final class BrowserAuthentication[F[_], S, P](
    * turn denies on entry; the detach then runs as a write turn after the read
    * turn, scheduled by `observed`, so no turn ever waits for it.
    */
-  private final class Observation(val value: Attached, read: Boolean) {
+  private final class Observation(val value: Attached, read: Boolean)
+      extends BrowserSessionGuardFactory.Observation[F, P, Attached] {
     // True once this observation marked the view retiring and so owes it a detach.
     var scheduled = false
     def fail[A](error: Throwable): F[A] =
@@ -323,14 +298,38 @@ final class BrowserAuthentication[F[_], S, P](
       Some(acquire(qsid, request, owner, existingOnly = true))
   }
 
+  private val guardCoordinator = new BrowserSessionGuardFactory.Coordinator[F, P, Attached, Observation] {
+    def withView[A](id: ConnectionId)(run: Attached => F[A]): F[A] = BrowserAuthentication.this.withView(id)(run)
+    def observed[A](id: ConnectionId)(run: Observation => F[A]): F[A] = BrowserAuthentication.this.observed(id)(run)
+    def check(value: Attached): F[BrowserIdentity[P]] = BrowserAuthentication.this.check(value)
+    def closeGuard(value: Attached, owner: ConnectionId): F[Unit] = BrowserAuthentication.this.closeGuard(value, owner)
+    def requireResult[A](result: Either[BrowserFailure, A], operation: String): F[A] =
+      BrowserAuthentication.this.requireResult(result, operation)
+    def onProviderRefusal[A](operation: String, failure: BrowserFailure)(fallback: => F[A]): F[A] =
+      BrowserAuthentication.this.onProviderRefusal(operation, failure)(fallback)
+  }
+  private val guards = new BrowserSessionGuardFactory[F, S, P, Attached, Observation](
+    guardCoordinator, persistence, presentation, shared, replacementSupport, authority, sensitiveAccess, snapshots)
+
+  private def closeGuard(value: Attached, owner: ConnectionId): F[Unit] = F.delayAsync {
+    if (!value.claimGuardClose() || stopped.get()) F.unit
+    else
+      gate.cleanup {
+        owned.get(owner) match {
+          case Some(current) if current eq value =>
+            detach(value, retain = value.retainOnGuardClose)
+          case _ => F.unit
+        }
+      }.recoverF { case error => F.delay(value.retryGuardClose()).flatMap(_ => F.fail(error)) }
+  }
+
   private def acquire(
     qsid: Qsid,
     request: Request.Head,
     owner: ConnectionId,
     existingOnly: Boolean
   ): F[SessionGuard[F, S]] = gate {
-    val origins = request.headers.collect { case (name, value) if name.equalsIgnoreCase("Origin") => value }
-    if (origins.size != 1 || !configuration.allowedOrigins.contains(origins.head)) denied
+    if (!cookiePolicy.allowedOrigin(request)) denied
     else if (!BrowserViewMachine.canClaim(owned.contains(owner), owned.size, storageLimits.active, storageLimits.pending))
       denied
     else
@@ -371,115 +370,7 @@ final class BrowserAuthentication[F[_], S, P](
                   if (!identity.sameAuthority(current)) denied[Unit] else lease.publish()
                 }
                 .map { _ =>
-                  val guard = new SessionGuard[F, S] {
-                    val applicationStateInitialization =
-                      if (reconstructed)
-                        ApplicationStateInitialization
-                          .Reconstructed(() => F.delay { value.initialized(); () })
-                      else ApplicationStateInitialization.Retained[F]()
-                    override private[spoonbill] val replacementCompletion = replacementSupport.map {
-                      provider => (handoff: CommittedReplacement, binding: InvocationBinding) =>
-                        withView(owner) { actual =>
-                          if (binding.connectionId != owner || !actual.live) denied[BrowserReplacementControl]
-                          else
-                            provider
-                              .admitReplacementCompletion(
-                                handoff,
-                                BrowserReplacementInvocation.capture(actual.view, binding)
-                              )
-                              .flatMap(requireResult(_, "admitReplacementCompletion"))
-                              .map { control =>
-                                actual.markRetiring(BrowserViewMachine.Retirement.ReplacementCompleted)
-                                control
-                              }
-                        }
-                    }
-                    override val actionAuthority: Option[SessionAuthority[F, ?]] = Some(authority)
-                    override val sensitive: Option[SensitiveAccess[F, S]] = sensitiveAccess(view).map { policy =>
-                      new SensitiveAccess[F, S] {
-                        def authorize(purpose: spoonbill.core.sensitive.Purpose, state: S): F[spoonbill.core.sensitive.Audience] =
-                          withView(owner)(value => check(value).flatMap(_ => policy.authorize(purpose, state)))
-                      }
-                    }
-                    override val viewSnapshots: Option[ViewSnapshotSession[F, S]] = snapshots(view)
-                    // Decided before any write: the provider's guarded write observation
-                    // paired with a session that skips unchanged projections. A missing
-                    // capability or a wrapped session keeps authorizeEach and commit.
-                    override private[spoonbill] val observedRootWrite: Option[ObservedRootWrite[F, S]] =
-                      for {
-                        observations <- persistence.guardedWriteObservations
-                        session <- viewSnapshots.collect { case paired: ObservedSnapshotWrites[F, S] @unchecked => paired }
-                      } yield new ObservedRootWrite[F, S] {
-                        // The same turn, live check, authority comparison, denial handling and
-                        // presentation checks as authorizeEach, for both presentations.
-                        def observe(current: S, candidate: S): F[SnapshotRevisionReceipt] = observed(owner) { observation =>
-                          val actual = observation.value
-                          observations.observeWrite(actual.view).recoverF { case error => observation.fail(error) }.flatMap {
-                            case Right(result) if actual.view.identity.sameAuthority(result.identity) =>
-                              val who = principal(result.identity)
-                              if (presentation.allowed(current, who) && presentation.allowed(candidate, who))
-                                F.pure(result.receipt)
-                              else observation.deny
-                            case Right(_) => observation.deny
-                            case Left(failure) =>
-                              onProviderRefusal("observeWrite", failure)(observation.deny[SnapshotRevisionReceipt])
-                          }
-                        }
-                        def commit(receipt: SnapshotRevisionReceipt, candidate: S): F[Unit] =
-                          session.commitObserved(receipt, candidate)
-                      }
-                    override val ownershipEpoch: Option[spoonbill.core.security.Versions.ViewOwnershipEpoch] =
-                      Option.when(shared || lease.resetBrowser)(view.fence.epoch)
-                    override val outputAdmission: Option[SessionOutputAdmission[F, S]] =
-                      Option.when(shared)(new SessionOutputAdmission[F, S] {
-                        def apply[A](output: A, produced: S, current: S): F[A] = observed(owner) { observation =>
-                          val actual = observation.value
-                          persistence
-                            .admitOutputIf(actual.view, output) { identity =>
-                              val who = principal(identity)
-                              actual.view.identity.sameAuthority(identity) &&
-                              presentation.allowed(produced, who) && presentation.allowed(current, who)
-                            }
-                            .flatMap(requireResult(_, "admitOutputIf"))
-                            .recoverF { case error => observation.fail(error) }
-                        }
-                      })
-                    def authorize(state: S): F[Unit] = observed(owner) { observation =>
-                      observation.authority.flatMap { fresh =>
-                        if (presentation.allowed(state, principal(fresh))) F.unit else observation.deny
-                      }
-                    }
-                    // One fresh provider observation admits every presentation.
-                    // A disallowed one detaches the view exactly like authorize.
-                    override private[spoonbill] def authorizeEach(states: List[S])(using Effect[F]): F[Unit] =
-                      observed(owner) { observation =>
-                        observation.authority.flatMap { fresh =>
-                          val who = principal(fresh)
-                          if (states.forall(state => presentation.allowed(state, who))) F.unit
-                          else observation.deny
-                        }
-                      }
-                    def connected(state: S): F[S] = withView(owner) { actual =>
-                      check(actual).flatMap { fresh =>
-                        persistence.pending(view).flatMap(requireResult(_, "pending")).flatMap { continuation =>
-                          F.delay(presentation.connected(state, principal(fresh), continuation)).flatMap { result =>
-                            if (presentation.allowed(result, principal(fresh))) F.pure(result) else denied
-                          }
-                        }
-                      }
-                    }
-                    def close(): F[Unit] = F.delayAsync {
-                      if (!value.claimGuardClose() || stopped.get()) F.unit
-                      else
-                        gate.cleanup {
-                          owned.get(owner) match {
-                            case Some(current) if current eq value =>
-                              detach(value, retain = value.retainOnGuardClose)
-                            case _ => F.unit
-                          }
-                        }.recoverF { case error => F.delay(value.retryGuardClose()).flatMap(_ => F.fail(error)) }
-                    }
-                  }
+                  val guard = guards.create(value, view, owner, reconstructed, lease.resetBrowser)
                   previous += qsid  -> (identity.authorityStamp -> view.fence)
                   value.publish()
                   attached += owner -> value

@@ -33,7 +33,7 @@ the PR's file list and use the reading order below to inspect the changes.
    Trace `prepareReplacement`, `admitReplacementCompletion`,
    `recoverReplacement`, `deliverReplacement` and `withSuccessorCompletion`.
    Then inspect activation in
-   [JdbcBrowserSessions.scala](../modules/security-jdbc/src/main/scala/spoonbill/security/jdbc/JdbcBrowserSessions.scala).
+   [JdbcBrowserViewAuthority.scala](../modules/security-jdbc/src/main/scala/spoonbill/security/jdbc/JdbcBrowserViewAuthority.scala).
 5. Follow the runtime boundary through
    [BrowserAuthentication.scala](../modules/spoonbill/src/main/scala/spoonbill/auth/BrowserAuthentication.scala),
    [Action.scala](../modules/spoonbill/src/main/scala/spoonbill/action/Action.scala),
