@@ -10,7 +10,7 @@ import scala.concurrent.duration.*
 import spoonbill.action.{StateUpdate, UiOutcome}
 import spoonbill.auth.MemoryReplacementTestAccess
 import spoonbill.effect.Effect
-import spoonbill.security.jdbc.JdbcCredentialVault
+import spoonbill.security.CredentialVault
 
 class RecoveryResultsSpec extends AnyFlatSpec with Matchers {
   private given ExecutionContext            = ExecutionContext.global
@@ -20,9 +20,9 @@ class RecoveryResultsSpec extends AnyFlatSpec with Matchers {
   private class Fixture {
     val clock            = new AtomicReference(start)
     val decryptions      = new AtomicInteger()
-    private val delegate = JdbcCredentialVault.aesGcm(Array.fill[Byte](32)(7))
+    private val delegate = CredentialVault.aesGcm(Array.fill[Byte](32)(7))
     val results = new RecoveryResults(
-      new JdbcCredentialVault {
+      new CredentialVault {
         def seal(plaintext: Array[Byte], associated: Array[Byte]): Array[Byte] = delegate.seal(plaintext, associated)
         def open(ciphertext: Array[Byte], associated: Array[Byte]): Array[Byte] = {
           decryptions.incrementAndGet()

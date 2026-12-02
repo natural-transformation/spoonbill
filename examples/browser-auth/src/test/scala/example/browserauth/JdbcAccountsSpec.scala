@@ -20,7 +20,7 @@ import spoonbill.auth.*
 import spoonbill.data.Bytes
 import spoonbill.effect.Stream
 import spoonbill.core.security.Identifiers.ConnectionId
-import spoonbill.security.jdbc.JdbcCredentialVault
+import spoonbill.security.CredentialVault
 import spoonbill.security.transaction.{OperationError, TransactionFailure}
 import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken, spoonbillService}
 import spoonbill.state.javaSerialization.*
@@ -122,7 +122,7 @@ class JdbcAccountsSpec extends AnyFlatSpec with Matchers {
       source,
       ExecutionContext.global,
       "http://localhost:8080",
-      JdbcCredentialVault.aesGcm(MessageDigest.getInstance("SHA-256").digest("synthetic-test-key".getBytes("UTF-8"))),
+      CredentialVault.aesGcm(MessageDigest.getInstance("SHA-256").digest("synthetic-test-key".getBytes("UTF-8"))),
       clock = () => clock.get(),
       deliveryLimit = 1
     )

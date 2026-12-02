@@ -36,7 +36,7 @@ object GuardedMain {
     source: HikariDataSource,
     blocking: ExecutionContext,
     host: JdbcHostSessions[String],
-    vault: JdbcCredentialVault
+    vault: BenchCredentialVault
   )
 
   def jdbcSetup(): JdbcSetup = {
@@ -51,7 +51,7 @@ object GuardedMain {
     }
     // Benchmark-only key; never use a fixed key for real deployments.
     val key = java.security.MessageDigest.getInstance("SHA-256").digest("bench-only".getBytes("UTF-8"))
-    JdbcSetup(source, blocking, host, JdbcCredentialVault.aesGcm(key))
+    JdbcSetup(source, blocking, host, aesGcmVault(key))
   }
 
   /** Run the provider's explicit migration once, as a deployment would. */

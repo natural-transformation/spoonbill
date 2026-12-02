@@ -15,6 +15,7 @@ import spoonbill.core.auth.{BrowserOwnership, BrowserPersistenceLimits, HostPrin
 import spoonbill.core.security.Identifiers.InvocationId
 import spoonbill.effect.Effect
 import spoonbill.performance.PerformanceProbe
+import spoonbill.security.CredentialVault
 
 /** Inject this same suite into both revisions' securityJdbc tests; see README.md. */
 final class ReplacementSqlCountSpec extends AnyFlatSpec with Matchers {
@@ -53,7 +54,7 @@ final class ReplacementSqlCountSpec extends AnyFlatSpec with Matchers {
       new SecureRandom().nextBytes(key)
       val provider = new JdbcBrowserPersistence[Future, String](
         probe.dataSource, summon[ExecutionContext], db.realm, "session", () => db.clock.get(),
-        host(db), JdbcCredentialVault.aesGcm(key), BrowserOwnership.ExclusiveScope,
+        host(db), CredentialVault.aesGcm(key), BrowserOwnership.ExclusiveScope,
         BrowserPersistenceLimits(maxDeliveries = 2)
       )
       try {

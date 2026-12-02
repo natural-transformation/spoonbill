@@ -173,7 +173,7 @@ class MemoryAccountsIOSpec extends AnyFlatSpec with Matchers {
   it should "replace in native IO, defer recovery presentation and prevent repeated disclosure" in {
     accounts.use { accounts =>
       val provider = accounts.browser.persistence
-      val support  = provider.asInstanceOf[BrowserReplacementSupport[IO, Principal]]
+      val support  = provider.replacement.getOrElse(fail("Expected replacement capability"))
       for {
         context  <- open(accounts)
         signedIn <- accounts.signIn(context._2, "alice", "password").map(receipt)

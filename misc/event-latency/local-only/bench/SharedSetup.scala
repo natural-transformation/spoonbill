@@ -223,7 +223,7 @@ final class SharedSetup(val switches: SharedSwitches, url: String) {
         GuardedMain.scope.cookieNamespace,
         () => Instant.now(),
         held,
-        JdbcCredentialVault.aesGcm(key),
+        aesGcmVault(key),
         JdbcConcurrentChecks(clockSource, switches.cap)
       )
     case _ =>
@@ -234,7 +234,7 @@ final class SharedSetup(val switches: SharedSwitches, url: String) {
         GuardedMain.scope.cookieNamespace,
         () => Instant.now(),
         host,
-        JdbcCredentialVault.aesGcm(key),
+        aesGcmVault(key),
         BrowserOwnership.SharedViews,
         clockSource = Some(clockSource)
       )

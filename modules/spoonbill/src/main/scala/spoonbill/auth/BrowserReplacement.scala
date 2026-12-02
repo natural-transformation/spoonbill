@@ -149,7 +149,7 @@ enum BrowserReplacementRecovery {
 
 object BrowserReplacementRecovery {
   /** The recovery response and whether the same observation offers a pending handoff. */
-  private[spoonbill] def fromAvailability(
+  def fromAvailability(
     availability: BrowserReplacementAvailability,
     delivery: => BrowserReplacementDelivery
   ): (BrowserReplacementRecovery, Boolean) = availability match {
@@ -172,17 +172,17 @@ final class VerifiedSuccessorCompletion private[auth] (
 }
 
 /**
- * Optional replacement SPI. Providers lacking this extension do not support
+ * Optional replacement transport capability, independent of BrowserPersistence
+ * so decorators explicitly choose whether to expose, hide or wrap it.
+ * Providers returning None from BrowserPersistence.replacement do not support
  * replacement; ordinary preparation must never be used as a fallback.
  *
- * Implementations retain the inherited instance-dependent transaction type.
  * Public IDs and authority stamps are lookup metadata, never execution permits.
  * Provider capability factories still require authoritative storage validation;
  * local issuance alone cannot authorize delivery, activation or application
- * work. No existing provider advertises this extension until the complete
- * provider, runtime, transport and recovery path is implemented and validated.
+ * work.
  */
-trait BrowserReplacementSupport[F[_], P] extends BrowserPersistence[F, P] {
+trait BrowserReplacementCapability[F[_], P] {
   def beginReplacement(view: BrowserView[P], purpose: String): F[Either[BrowserFailure, BrowserReplacementCeremony]]
   def bindReplacementChallenge(
     ceremony: BrowserReplacementCeremony,
@@ -237,12 +237,13 @@ trait BrowserReplacementSupport[F[_], P] extends BrowserPersistence[F, P] {
 }
 
 /**
- * Host mutation extension; transport discovery uses BrowserReplacementSupport
- * without erasing or guessing the provider's inner transaction effect.
+ * Host mutation extension; transport discovery uses
+ * BrowserPersistence.replacement without erasing or guessing the provider's
+ * inner transaction effect.
  */
 trait ReplacementBrowserPersistence[F[_], G[_], P]
     extends TransactionalBrowserPersistence[F, G, P]
-    with BrowserReplacementSupport[F, P] {
+    with BrowserReplacementCapability[F, P] {
 
   /**
    * Validate the captured predecessor in the mutation transaction; consume host

@@ -23,7 +23,7 @@ import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import scala.util.{Failure, Success, Try, Using}
 import spoonbill.pekko.{pekkoHttpService, PekkoHttpServerConfig}
-import spoonbill.security.jdbc.JdbcCredentialVault
+import spoonbill.security.CredentialVault
 import spoonbill.server.SessionAccessDenied
 import spoonbill.state.javaSerialization.*
 
@@ -164,7 +164,7 @@ object Main {
             database,
             workerContext,
             origin,
-            JdbcCredentialVault.aesGcm(publicTestKey),
+            CredentialVault.aesGcm(publicTestKey),
             clustered = clustered,
             snapshotVersion = snapshotVersion,
             activeViewLimit = activeViewLimit,

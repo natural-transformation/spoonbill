@@ -15,7 +15,7 @@ import spoonbill.server.BrowserSessionToken
 
 object BrowserReplacementConformance {
   trait Fixture extends BrowserPersistenceConformance.Fixture {
-    def replacementPersistence: BrowserReplacementSupport[Future, String]
+    def replacementPersistence: BrowserReplacementCapability[Future, String]
     def prepareReplacement(
       ceremony: BrowserReplacementCeremony,
       invocation: BrowserReplacementInvocation,
@@ -111,6 +111,7 @@ trait BrowserReplacementConformance extends BrowserPersistenceConformance {
 
   "An authenticated replacement provider" should "commit one successor while immediately fencing all ordinary predecessor authority" in
     Using.resource(fixture()) { db =>
+      db.persistence.replacement.isDefined shouldBe true
       val (view, oldToken)          = login(db)
       val (ceremony, call, handoff) = prepare(db, view)
       db.committedSessions shouldBe 2

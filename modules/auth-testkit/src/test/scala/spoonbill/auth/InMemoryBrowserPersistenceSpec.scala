@@ -75,7 +75,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       if (fail) throw new IllegalStateException("Synthetic host failure after staging")
       prepared
     }
-    def replacementPersistence: BrowserReplacementSupport[Future, String] = persistence
+    def replacementPersistence: BrowserReplacementCapability[Future, String] = persistence
     def prepareReplacement(
       ceremony: BrowserReplacementCeremony,
       invocation: BrowserReplacementInvocation,

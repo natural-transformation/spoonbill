@@ -94,11 +94,13 @@ final class InMemoryBrowserPersistence[F[_], H, P](
   limits: BrowserPersistenceLimits = BrowserPersistenceLimits(),
   val scope: BrowserProviderScope = BrowserProviderScope("spoonbill", "session")
 )(using F: Effect[F])
-    extends ReplacementBrowserPersistence[F, Direct, P] {
+    extends ReplacementBrowserPersistence[F, Direct, P]
+    with FencedViewHost[F, P] {
   import InMemoryBrowserPersistence.*
   final class LiveTransaction private[InMemoryBrowserPersistence] (initial: H)
       extends InMemoryBrowserPersistence.Transaction[H](initial, () => InMemoryBrowserPersistence.this.now())
   type Tx = LiveTransaction
+  val replacement: Option[BrowserReplacementCapability[F, P]] = Some(this)
   def capabilities: BrowserProviderCapabilities =
     BrowserProviderCapabilities(
       atomicHostPreparation = true,
@@ -162,16 +164,16 @@ final class InMemoryBrowserPersistence[F[_], H, P](
    * provider authorized the view's current ownership and authority, so a
    * capability's records change in the same step as its ownership decisions.
    */
-  private[auth] def fenced[A](view: BrowserView[P])(body: Instant => A): F[Either[BrowserFailure, A]] = result {
+  private[spoonbill] def fenced[A](view: BrowserView[P])(body: Instant => A): F[Either[BrowserFailure, A]] = result {
     authorizeView(state, view)
     body(now())
   }
 
   /** Restricted bookkeeping under the monitor, without a view authority check. */
-  private[auth] def bookkeeping[A](body: Instant => A): F[Either[BrowserFailure, A]] = result(body(now()))
+  private[spoonbill] def bookkeeping[A](body: Instant => A): F[Either[BrowserFailure, A]] = result(body(now()))
 
   /** Register a listener run inside the sweep that removes views, under the monitor. */
-  private[auth] def onViewsReclaimed(listener: (Set[Qsid], Instant) => Unit): Unit =
+  private[spoonbill] def onViewsReclaimed(listener: (Set[Qsid], Instant) => Unit): Unit =
     monitor.synchronized(reclaimListeners ::= listener)
   private def entry(): Unit = {
     if (inTransaction.get()) throw new OperationProtocolException(OperationError.TransactionRequired)
