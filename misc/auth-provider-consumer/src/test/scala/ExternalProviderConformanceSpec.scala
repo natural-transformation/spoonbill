@@ -4,9 +4,9 @@ import java.time.Instant
 import java.util.{Base64, UUID}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
-import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
-import scala.util.Using
+import scala.util.{Try, Using}
 import spoonbill.Qsid
 import spoonbill.auth.*
 import spoonbill.auth.testkit.{BrowserPersistenceConformance, BrowserReplacementConformance, BrowserTestSecrets}
@@ -36,6 +36,18 @@ final class ExternalProviderConformanceSpec extends BrowserReplacementConformanc
   private given ExecutionContext            = ExecutionContext.global
   private given Effect[Future]              = Effect.futureEffect
   private def await[A](value: Future[A]): A = Await.result(value, 5.seconds)
+  private def spawnWorker[A](name: String)(body: => A): (Thread, Promise[A]) = {
+    val done = Promise[A]()
+    val worker = new Thread((() => { done.complete(Try(body)); () }): Runnable, name)
+    worker.setDaemon(true)
+    worker.start()
+    (worker, done)
+  }
+  private def stopWorker(worker: Thread): Unit =
+    if (worker != null && worker.isAlive) {
+      worker.interrupt()
+      worker.join(2000L)
+    }
 
   private final case class HostState(
     sessions: Map[UUID, HostPrincipal[String]] = Map.empty,
@@ -395,7 +407,7 @@ final class ExternalProviderConformanceSpec extends BrowserReplacementConformanc
       val second  = await(db.persistence.begin(anon, "login")).toOption.get
       val entered = new CountDownLatch(1)
       val release = new CountDownLatch(1)
-      val preparing = Future {
+      val (prepareWorker, prepareDone) = spawnWorker("pending-jobs-prepare") {
         await(db.persistence.prepare(first) { tx =>
           val prepared = db.stage(tx, sessionSeconds = 300L)
           entered.countDown()
@@ -407,10 +419,13 @@ final class ExternalProviderConformanceSpec extends BrowserReplacementConformanc
         entered.await(5, TimeUnit.SECONDS) shouldBe true
         await(db.prepare(second)) shouldBe Left(TransactionFailure.Rejected(OperationError.CapacityExceeded))
         release.countDown()
-        await(preparing).isRight shouldBe true
+        await(prepareDone.future).isRight shouldBe true
         await(db.prepare(second)).isRight shouldBe true
         db.committedSessions shouldBe 2
-      } finally release.countDown()
+      } finally {
+        release.countDown()
+        stopWorker(prepareWorker)
+      }
     }
 
   it should "preserve ordinary logout view ownership while replacement successor logout frees it" in
@@ -474,22 +489,29 @@ final class ExternalProviderConformanceSpec extends BrowserReplacementConformanc
       val ceremony = await(db.persistence.begin(anon, "login")).toOption.get
       val receipt  = await(db.prepare(ceremony)).toOption.get
 
-      // 1. Reentrant close() from CredentialVault.open must fail immediately instead of deadlocking.
-      var reentrantError = Option.empty[OperationError]
+      // 1. Reentrant close() from CredentialVault.open runs on its own interruptible worker
+      // so any regression back to self-deadlock fails within the test timeout.
+      val reentrantError = new AtomicReference(Option.empty[OperationError])
       db.onOpen.set { () =>
         val error = intercept[OperationProtocolException](db.persistence.close())
-        reentrantError = Some(error.error)
+        reentrantError.set(Some(error.error))
       }
-      await(db.persistence.deliver(receipt.completionId, binding)).isDefined shouldBe true
-      reentrantError shouldBe Some(OperationError.TransactionRequired)
-      // Provider remains usable after the refused reentrant close.
-      await(db.persistence.authorize(anon)).isRight shouldBe true
+      val (deliveryWorker, deliveryDone) = spawnWorker("reentrant-delivery") {
+        await(db.persistence.deliver(receipt.completionId, binding))
+      }
+      try {
+        await(deliveryDone.future).isDefined shouldBe true
+        reentrantError.get() shouldBe Some(OperationError.TransactionRequired)
+        // Provider remains usable after the refused reentrant close.
+        await(db.persistence.authorize(anon)).isRight shouldBe true
+      } finally stopWorker(deliveryWorker)
 
-      // 2. Cross-thread close() still waits for an already admitted callback to drain.
+      // 2. Cross-thread close() runs on dedicated workers (independent of ExecutionContext.global)
+      // and waits for an already admitted callback to drain.
       val second  = await(db.persistence.begin(anon, "login")).toOption.get
       val entered = new CountDownLatch(1)
       val release = new CountDownLatch(1)
-      val preparing = Future {
+      val (prepareWorker, prepareDone) = spawnWorker("shutdown-prepare") {
         await(db.persistence.prepare(second) { tx =>
           val prepared = db.stage(tx, sessionSeconds = 300L)
           entered.countDown()
@@ -497,22 +519,26 @@ final class ExternalProviderConformanceSpec extends BrowserReplacementConformanc
           prepared
         })
       }
-      val closing = new AtomicReference[Future[Unit]](null)
+      var closeWorker: Thread = null
       try {
         entered.await(5, TimeUnit.SECONDS) shouldBe true
-        val closeFuture = Future(await(db.persistence.close()))
-        closing.set(closeFuture)
+        val (worker, closeDone) = spawnWorker("shutdown-close") {
+          await(db.persistence.close())
+        }
+        closeWorker = worker
         // Wait until close() has entered the closing state and rejects new operations.
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
         while (await(db.persistence.authorize(anon)) != Left(BrowserFailure.Closed) && System.nanoTime() < deadline)
           Thread.sleep(5)
         await(db.persistence.authorize(anon)) shouldBe Left(BrowserFailure.Closed)
-        closeFuture.isCompleted shouldBe false
+        closeDone.isCompleted shouldBe false
         release.countDown()
-        await(preparing).isRight shouldBe true
-        await(closeFuture)
+        await(prepareDone.future).isRight shouldBe true
+        await(closeDone.future)
       } finally {
         release.countDown()
+        stopWorker(prepareWorker)
+        stopWorker(closeWorker)
       }
     }
 
