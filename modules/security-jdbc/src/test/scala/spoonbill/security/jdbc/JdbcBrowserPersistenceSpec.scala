@@ -1331,8 +1331,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       def isCurrent(connection: Connection, sessionId: UUID, time: Instant): Boolean = true
       def acknowledge(connection: Connection, completionId: UUID, sessionId: UUID, time: Instant): Unit = ()
     })
-    val tokenHash = sessionToken("r" * 43).digest
-    val bindingHash = binding.digest
+    val tokenHash = JdbcTokenDigest.from(sessionToken("r" * 43))
+    val bindingHash = JdbcBindingDigest.from(binding)
     val session = UUID.randomUUID()
     val completion = UUID.randomUUID()
     val hostCompletion = UUID.randomUUID()
@@ -3134,7 +3134,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
               finally resume.countDown()
             }
           }
-          val slot = try sessions.slot(reader, binding.digest) finally await(observing)
+          val slot = try sessions.slot(reader, JdbcBindingDigest.from(binding)) finally await(observing)
           accepted(await(preparing))
           val reserved = slot.getOrElse(fail("Expected the reserved slot"))
           reserved.generation shouldBe view.identity.generation

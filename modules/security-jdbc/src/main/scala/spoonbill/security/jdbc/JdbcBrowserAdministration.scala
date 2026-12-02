@@ -167,7 +167,7 @@ private[jdbc] final class JdbcBrowserAdministration[F[_], P, Tx](context: JdbcBr
           scope(query); query.setString(3, target.viewId); query.setObject(4, target.ownerId)
           query.setLong(5, target.epoch.toLong)
           Using.resource(query.executeQuery()) { rows =>
-            if (rows.next()) Some((rows.getString(1), stored(rows.getBytes(2)), rows.getLong(3),
+            if (rows.next()) Some((rows.getString(1), storedBinding(rows.getBytes(2)), rows.getLong(3),
               rows.getObject(4, classOf[UUID]))) else None
           }
         }

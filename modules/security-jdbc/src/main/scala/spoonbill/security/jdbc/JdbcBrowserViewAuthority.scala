@@ -11,7 +11,7 @@ import spoonbill.auth.*
 import spoonbill.effect.Effect
 import spoonbill.core.security.Identifiers.{ConnectionId, ViewOwnerId}
 import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
-import spoonbill.core.security.{Sha256Digest, ViewKey, ViewOwnership}
+import spoonbill.core.security.{ViewKey, ViewOwnership}
 import spoonbill.security.transaction.*
 import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken}
 
@@ -259,7 +259,7 @@ private[jdbc] final class JdbcBrowserViewAuthority[F[_], P](context: JdbcBrowser
       Using.resource(query.executeQuery()) { rows =>
         if (!rows.next()) (None, None)
         else {
-          val current = viewOwnership(key, stored(rows.getBytes(1)), rows.getLong(2),
+          val current = viewOwnership(key, storedBinding(rows.getBytes(1)), rows.getLong(2),
             Option(rows.getObject(3, classOf[UUID])))
           (Some(current), Option.when(current.owner.isEmpty)(rows.getTimestamp(4).toInstant))
         }
@@ -362,7 +362,7 @@ private[jdbc] final class JdbcBrowserViewAuthority[F[_], P](context: JdbcBrowser
         reject(OperationError.CapacityExceeded)
       // Register before dispatch so unknown commit can still be conditionally
       // released. Failed claims are harmless candidates for final cleanup.
-      ownedViews += (key.value -> owner) -> OwnedView(acquired.binding, owner, epoch)
+      ownedViews += (key.value -> owner) -> OwnedView(JdbcBindingDigest.from(acquired), owner, epoch)
     }
     sql(
       connection,
@@ -462,7 +462,7 @@ private[jdbc] object JdbcBrowserViewAuthority {
     import rows.*
 
     /** Activate within a supplied outer transaction. Refusal must abort it. */
-    def activateIn(connection: Connection, tokenHash: Sha256Digest, bindingHash: Sha256Digest): ActiveBrowserSession = {
+    def activateIn(connection: Connection, tokenHash: JdbcTokenDigest, bindingHash: JdbcBindingDigest): ActiveBrowserSession = {
       if (connection.getAutoCommit) throw new JdbcAuthException(OperationError.TransactionRequired)
       val now = clock()
       val result = rowByToken(connection, tokenHash).toRight(OperationError.NotPrepared).flatMap { row =>
@@ -557,8 +557,8 @@ private[jdbc] object JdbcBrowserViewAuthority {
      */
     def authorizeObservedIn[P](
       connection: Connection,
-      bindingHash: Sha256Digest,
-      tokenHash: Option[Sha256Digest],
+      bindingHash: JdbcBindingDigest,
+      tokenHash: Option[JdbcTokenDigest],
       authorization: HostSessionAuthorization[P],
       expectedGeneration: Option[Long],
       viewFence: Option[JdbcViewFence],
@@ -633,8 +633,8 @@ private[jdbc] object JdbcBrowserViewAuthority {
      */
     def authorizeHeldIn[P](
       connection: Connection,
-      bindingHash: Sha256Digest,
-      tokenHash: Sha256Digest,
+      bindingHash: JdbcBindingDigest,
+      tokenHash: JdbcTokenDigest,
       expectedGeneration: Long,
       fence: JdbcViewFence,
       lockHost: UUID => Option[JdbcHeldResolution[P]],
@@ -684,7 +684,7 @@ private[jdbc] object JdbcBrowserViewAuthority {
      * Caller has validated the binding cookie and same-origin/CSRF contract.
      * Logout targets the slot, including all pending outcomes at its generation.
      */
-    def logoutIn(connection: Connection, bindingHash: Sha256Digest): Long = {
+    def logoutIn(connection: Connection, bindingHash: JdbcBindingDigest): Long = {
       if (connection.getAutoCommit) throw new JdbcAuthException(OperationError.TransactionRequired)
       val result = slot(connection, bindingHash).toRight(OperationError.NotPrepared).flatMap { current =>
         current.retire.left.map(slotError).map { retired =>

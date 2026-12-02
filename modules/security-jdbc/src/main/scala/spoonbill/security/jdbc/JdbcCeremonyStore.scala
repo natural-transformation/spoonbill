@@ -9,7 +9,7 @@ import spoonbill.auth.*
 import spoonbill.effect.Effect
 import spoonbill.core.security.Identifiers.ViewOwnerId
 import spoonbill.core.security.Versions.ViewOwnershipEpoch
-import spoonbill.core.security.{Sha256Digest, ViewFence, ViewKey}
+import spoonbill.core.security.{ViewFence, ViewKey}
 import spoonbill.security.transaction.*
 import spoonbill.server.BrowserSessionToken
 
@@ -46,7 +46,7 @@ private[jdbc] final class JdbcCeremonyStore[F[_], P](context: JdbcBrowserContext
           .reconstitute(
             id,
             rows.getObject(1, classOf[UUID]),
-            stored(rows.getBytes(2)),
+            storedBinding(rows.getBytes(2)),
             rows.getLong(3),
             rows.getString(4),
             rows.getTimestamp(5).toInstant,
@@ -106,10 +106,10 @@ private[jdbc] final class JdbcCeremonyStore[F[_], P](context: JdbcBrowserContext
   // operational session/completion deadlines retain their timestamp columns.
   case class Replacement(
     id: CeremonyId,
-    binding: Sha256Digest,
+    binding: JdbcBindingDigest,
     generation: Long,
     predecessor: UUID,
-    credential: Sha256Digest,
+    credential: JdbcTokenDigest,
     principal: HostPrincipalStamp,
     view: ViewKey,
     owner: UUID,
@@ -135,10 +135,10 @@ private[jdbc] final class JdbcCeremonyStore[F[_], P](context: JdbcBrowserContext
     val successor = Option(rows.getObject(13, classOf[UUID]))
     Replacement(
       id,
-      stored(rows.getBytes(1)),
+      storedBinding(rows.getBytes(1)),
       rows.getLong(2),
       rows.getObject(3, classOf[UUID]),
-      stored(rows.getBytes(4)),
+      storedToken(rows.getBytes(4)),
       HostPrincipalStamp(rows.getString(5), rows.getLong(6), rows.getLong(7), Instant.parse(rows.getString(8))),
       // Every path reads the row here, so a view id that is no key, or an
       // owner epoch below 1, which no fence has, fails the same on all.
@@ -195,7 +195,7 @@ private[jdbc] final class JdbcCeremonyStore[F[_], P](context: JdbcBrowserContext
         scope(query); query.setString(3, value.view.value)
         Using.resource(query.executeQuery()) { rows =>
           if (
-            !rows.next() || stored(rows.getBytes(1)) != value.binding ||
+            !rows.next() || storedBinding(rows.getBytes(1)) != value.binding ||
             rows.getObject(2, classOf[UUID]) != value.owner ||
             rows.getLong(3) != value.epoch
           ) reject()
@@ -213,7 +213,7 @@ private[jdbc] final class JdbcCeremonyStore[F[_], P](context: JdbcBrowserContext
     WHERE realm=? AND namespace=? AND view_id=?""") { query =>
     scope(query); query.setString(3, value.view.value)
     Using.resource(query.executeQuery()) { rows =>
-      if (!rows.next() || stored(rows.getBytes(1)) != value.binding ||
+      if (!rows.next() || storedBinding(rows.getBytes(1)) != value.binding ||
         rows.getObject(2, classOf[UUID]) != value.owner || rows.getLong(3) != value.epoch) reject()
       if (!now().isBefore(rows.getTimestamp(4).toInstant.plusSeconds(limits.retention.idleViewSeconds)))
         reject(OperationError.Expired)
@@ -260,7 +260,7 @@ private[jdbc] final class JdbcCeremonyStore[F[_], P](context: JdbcBrowserContext
       scope(query); query.setObject(3, id.value)
       Using.resource(query.executeQuery()) { rows =>
         if (!rows.next()) reject(OperationError.NotPrepared)
-        (replacementRow(rows, id), Option(rows.getBytes(18)).map(stored))
+        (replacementRow(rows, id), Option(rows.getBytes(18)).map(storedToken))
       }
     }
     if (captured.binding != digest(request.binding)) reject()
@@ -270,8 +270,8 @@ private[jdbc] final class JdbcCeremonyStore[F[_], P](context: JdbcBrowserContext
   }
 
   case class ReplacementSession(
-    credential: Sha256Digest,
-    binding: Sha256Digest,
+    credential: JdbcTokenDigest,
+    binding: JdbcBindingDigest,
     originGeneration: Long,
     activeGeneration: Option[Long],
     revoked: Boolean,
@@ -297,8 +297,8 @@ private[jdbc] final class JdbcCeremonyStore[F[_], P](context: JdbcBrowserContext
       Using.resource(query.executeQuery()) { rows =>
         if (!rows.next()) reject()
         ReplacementSession(
-          stored(rows.getBytes(1)),
-          stored(rows.getBytes(2)),
+          storedToken(rows.getBytes(1)),
+          storedBinding(rows.getBytes(2)),
           rows.getLong(3),
           Option(rows.getObject(4, classOf[java.lang.Long])).map(_.longValue),
           rows.getBoolean(5),
