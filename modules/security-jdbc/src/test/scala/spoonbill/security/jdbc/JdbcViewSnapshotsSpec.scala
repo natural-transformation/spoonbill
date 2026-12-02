@@ -144,6 +144,29 @@ class JdbcViewSnapshotsSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "report a missing view as a stale owner" in Using.resource(new Fixture) { db =>
+    val store = db.bound()
+    db.sql("DELETE FROM spoonbill_browser_view WHERE realm=? AND cookie_namespace=? AND view_id=?") { q =>
+      db.scope(q)
+      q.executeUpdate() shouldBe 1
+    }
+    await(store.load()) shouldBe Left(ViewSnapshotError.StaleOwner)
+  }
+
+  it should "roll back the payload when PostgreSQL skips the locked revision update" in Using.resource(new Fixture) { db =>
+    val store = db.bound()
+    val revision = accepted(await(store.save(ViewRevision.initial, Counter(4))))
+    Using.resource(db.rawConnection()) { connection =>
+      Using.resource(connection.createStatement()) { statement =>
+        statement.executeUpdate("CREATE FUNCTION skip_revision() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END; $$")
+        statement.executeUpdate("""CREATE TRIGGER skip_revision BEFORE UPDATE OF snapshot_revision ON spoonbill_browser_view
+          FOR EACH ROW EXECUTE FUNCTION skip_revision()""")
+      }
+    }
+    await(store.save(revision, Counter(99))) shouldBe Left(ViewSnapshotError.StorageFailure)
+    db.restored(store) shouldBe (revision -> Counter(4))
+  }
+
   for (change <- Seq("logout", "takeover", "expiry")) {
     it should s"refuse a snapshot write when $change wins during the slot lock wait" in Using.resource(new Fixture) { db =>
       val store = db.bound()
@@ -166,7 +189,7 @@ class JdbcViewSnapshotsSpec extends AnyFlatSpec with Matchers {
           case "expiry" => db.clock.set(db.view.principal.get.expiresAt)
         }
         blocker.commit()
-        await(writing).isLeft shouldBe true
+        await(writing) shouldBe Left(ViewSnapshotError.AccessDenied)
         db.sql("SELECT snapshot_revision FROM spoonbill_browser_view WHERE realm=? AND cookie_namespace=? AND view_id=?") { q =>
           db.scope(q)
           Using.resource(q.executeQuery()) { rows => rows.next() shouldBe true; rows.getLong(1) shouldBe revision.toLong }

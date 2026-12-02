@@ -42,7 +42,7 @@ trait JdbcHostSessions[P] {
  *
  * resolve and acknowledge keep their contract. Sign-in ceremonies, pending
  * continuations, replacement and successor-completion flows, activation,
- * anonymous views, ExclusiveScope providers and explicit host tx.now still use
+ * anonymous views, Exclusive and Shared providers and explicit host tx.now still use
  * resolve and the provider's ordinary clock, and never call onAcceptedAt.
  */
 trait JdbcHeldHostSessions[P] extends JdbcHostSessions[P] {

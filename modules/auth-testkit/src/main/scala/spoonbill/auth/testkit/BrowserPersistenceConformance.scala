@@ -79,6 +79,19 @@ trait BrowserPersistenceConformance extends AnyFlatSpec with Matchers {
       db.committedSessions shouldBe 1
     }
 
+  it should "activate a delivered credential only for the browser that prepared it" in Using.resource(fixture()) { db =>
+    val provider = db.persistence
+    val ceremony = accepted(await(provider.begin(open(db), "login")))
+    val receipt = accepted(await(db.prepare(ceremony)))
+    val credential = await(provider.deliver(receipt.completionId, binding)).get
+    val otherBinding = bindingSecret("c" * 43)
+    val other = accepted(await(provider.capture(otherBinding, None, activate = false)))
+    val refused = await(provider.capture(otherBinding, Some(credential), activate = true))
+    Set(Left(BrowserFailure.Denied), Left(BrowserFailure.Missing)) should contain(refused)
+    accepted(await(provider.capture(otherBinding, None, activate = false))).sameAuthority(other) shouldBe true
+    accepted(await(provider.capture(binding, Some(credential), activate = true))).principal.map(_.subject) shouldBe Some("subject")
+  }
+
   it should "resume the original challenge through a new owner without refreshing its deadline" in Using.resource(
     fixture()
   ) { db =>

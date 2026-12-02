@@ -95,8 +95,10 @@ payloads in its own PostgreSQL table through a fencing adapter.
 
 ## Application integration
 
-Configure each web node with `JdbcOwnershipMode.Shared(host)` or
-`JdbcOwnershipMode.SharedHeld(heldHost)`. Both select
+Configure each web node with `JdbcOwnershipMode.Shared(host)` for ordinary host
+resolution. When migrating a `SharedViews` node whose host implements
+`JdbcHeldHostSessions`, select `JdbcOwnershipMode.SharedHeld(heldHost)` to
+preserve the held check and any idle refresh in `onAcceptedAt`. Both modes use
 shared expiry observations and fenced view operations. Use
 `JdbcOwnershipMode.Exclusive(host)` only when the whole scope has one live owner.
 Keep the same database

@@ -521,10 +521,12 @@ it. The host's `onAcceptedAt(now)` runs last, in the same transaction, after
 every check passed; it may stage a conditional idle refresh on the rows it
 locked, and the provider never replays a check once it has started. Keep the
 stable absolute expiry in `HostPrincipal.expiresAt`, since it is part of the
-captured authority. Sign-in ceremonies, pending continuations, replacement and
-successor-completion flows, activation, anonymous views, `ExclusiveScope`
-providers and `tx.now` keep `resolve` and the ordinary clock, and never call
-`onAcceptedAt`; a host without the capability is resolved twice as before.
+captured authority. When migrating a `SharedViews` provider that used a
+`JdbcHeldHostSessions` host, select `SharedHeld` to preserve this hook and its
+idle refresh. `Shared` and `Exclusive` use ordinary host resolution and never
+call `onAcceptedAt`. In `SharedHeld`, sign-in ceremonies, pending continuations,
+replacement and successor-completion flows, activation, anonymous views and
+explicit `tx.now` also use the ordinary clock and skip the accepted hook.
 
 ## Recovery and release
 

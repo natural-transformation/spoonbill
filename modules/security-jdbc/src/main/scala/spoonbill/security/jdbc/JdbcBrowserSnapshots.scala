@@ -14,6 +14,14 @@ import spoonbill.recovery.SnapshotIdentities
   * deliberately use a separate application-owned draft mechanism.
   */
 private[jdbc] object JdbcBrowserSnapshots {
+  def transactionError(failure: TransactionFailure): ViewSnapshotError = failure match {
+    case TransactionFailure.Rejected(OperationError.HostDenied | OperationError.ForeignPermit | OperationError.Expired) =>
+      ViewSnapshotError.AccessDenied
+    case TransactionFailure.Rejected(OperationError.ScopeClosed | OperationError.NotPrepared) =>
+      ViewSnapshotError.StaleOwner
+    case _ => ViewSnapshotError.StorageFailure
+  }
+
   def projected[F[_], P, S, D](
     provider: JdbcBrowserPersistence[F, P],
     format: SnapshotFormat[D],
@@ -70,10 +78,7 @@ private[jdbc] final class JdbcInlineSnapshotStore[F[_], P, D](
       data.revision(connection).flatMap(revision => body(connection, revision))
     }) {
       case Right(result) => result
-      case Left(TransactionFailure.Rejected(OperationError.HostDenied | OperationError.ForeignPermit)) =>
-        Left(ViewSnapshotError.AccessDenied)
-      case Left(TransactionFailure.Rejected(OperationError.ScopeClosed)) => Left(ViewSnapshotError.StaleOwner)
-      case Left(_) => Left(ViewSnapshotError.StorageFailure)
+      case Left(failure) => Left(JdbcBrowserSnapshots.transactionError(failure))
     }
 
   def load(): F[Either[ViewSnapshotError, SnapshotLoad[D]]] = run(data.load)

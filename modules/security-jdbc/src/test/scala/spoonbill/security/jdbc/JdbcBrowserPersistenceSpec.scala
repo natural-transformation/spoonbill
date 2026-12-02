@@ -378,10 +378,12 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         }
       }
     }
-    private def mode(concurrent: Option[JdbcConcurrentChecks] = None): JdbcOwnershipMode[String] =
+    private def mode(concurrent: Option[JdbcConcurrentChecks] = None): JdbcOwnershipMode[String] = {
+      require(concurrent.isEmpty || exclusive || held, "Shared concurrent checks require a held host")
       if (exclusive) JdbcOwnershipMode.Exclusive(if (held) heldHost else host, concurrent)
       else if (held) JdbcOwnershipMode.SharedHeld(heldHost, concurrent)
       else JdbcOwnershipMode.Shared(host)
+    }
     /** The held host and the vault, for a provider of another effect over the same realm. */
     def heldHostSessions: JdbcHeldHostSessions[String] = heldHost
     def credentialVault: CredentialVault           = vault
@@ -3556,6 +3558,21 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       db.committedSessions shouldBe 1
     }
 
+  it should "preserve PostgreSQL diagnostics when session schema initialization fails" in Using.resource(
+    new Fixture(isolatedSchema = true)
+  ) { db =>
+    Using.resource(db.source.getConnection) { connection =>
+      connection.setAutoCommit(false)
+      try {
+        Using.resource(connection.createStatement()) { statement =>
+          statement.executeUpdate("DROP INDEX spoonbill_browser_view_active_binding")
+          statement.executeUpdate("ALTER TABLE spoonbill_browser_view RENAME COLUMN owner_id TO old_owner_id")
+        }
+        intercept[SQLException](db.persistence.initialize(connection)).getSQLState shouldBe "42703" // undefined_column
+      } finally connection.rollback()
+    }
+  }
+
   it should "install frozen V4 through V7 with the same schema as runtime initialization" in Using
     .resource(new Fixture(isolatedSchema = true)) { db =>
       Using.resource(db.source.getConnection) { connection =>
@@ -4311,8 +4328,10 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         provider.checkConcurrency shouldBe concurrency
         provider.renewingInBackground shouldBe renews
         val (view, _) = signedIn(db, provider)
+        val acceptedBefore = db.hostAccepted.get()
         val (locked, resolved, _, _) = heldCounts(db)(accepted(await(provider.authorize(view))))
         (locked, resolved) shouldBe (holds, if (holds == 1) 0 else 2)
+        db.hostAccepted.get() - acceptedBefore shouldBe holds
       } finally await(provider.close())
     }
   }

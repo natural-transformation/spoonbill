@@ -16,7 +16,9 @@ object JdbcOwnershipMode {
     private[jdbc] def ownership = BrowserOwnership.ExclusiveScope
   }
 
-  /** Multiple providers fence each view independently. Checks use ordinary host resolution. */
+  /** Multiple providers fence each view independently. Checks use ordinary resolve even for
+    * a held-capable host. Select SharedHeld to preserve an idle refresh in onAcceptedAt.
+    */
   final case class Shared[P](host: JdbcHostSessions[P]) extends JdbcOwnershipMode[P] {
     def concurrentChecks = None
     private[jdbc] def ownership = BrowserOwnership.SharedViews

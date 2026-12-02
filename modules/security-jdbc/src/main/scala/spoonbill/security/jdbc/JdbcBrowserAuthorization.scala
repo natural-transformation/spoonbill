@@ -16,7 +16,7 @@ import java.util.UUID
  * principal between the two observations also denies it; an existing browser
  * session must never silently adopt a different host identity.
  */
-trait HostSessionAuthorization[P] {
+private[jdbc] trait HostSessionAuthorization[P] {
   def authorize(connection: Connection, hostSessionId: UUID, now: Instant): Option[P]
 }
 
@@ -24,17 +24,17 @@ trait HostSessionAuthorization[P] {
  * Server-owned view identity. Neither this fence nor a view ID authenticates a
  * browser: the binding, current session and host principal are checked with it.
  */
-final case class JdbcViewFence(viewId: String, ownerId: UUID, epoch: Long)
+private[jdbc] final case class JdbcViewFence(viewId: String, ownerId: UUID, epoch: Long)
 
 /**
  * Coherent observation, not a transferable permit for later domain writes.
  * Reauthorize inside the transaction which applies a protected mutation.
  */
-sealed trait JdbcBrowserAuthorization[+P] {
+private[jdbc] sealed trait JdbcBrowserAuthorization[+P] {
   def generation: Long
 }
 
-object JdbcBrowserAuthorization {
+private[jdbc] object JdbcBrowserAuthorization {
   final case class Anonymous(generation: Long) extends JdbcBrowserAuthorization[Nothing]
   final case class Authenticated[P](session: ActiveBrowserSession, principal: P) extends JdbcBrowserAuthorization[P] {
     def generation: Long = session.generation

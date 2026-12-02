@@ -428,11 +428,8 @@ locks and the late time sample. It is independent of the other parts.
      `FOR UPDATE`. It re-reads the session row after those locks and samples time
      after its last wait. Transactions run at read committed, so a lock taken
      after a wait returns the committed row. Every writer that changes those
-     rows or the host session therefore orders against the check. This includes
-     writers that take no realm lock, such as unmanaged `logout`, `revoke` and
-     `releaseView`, `withSnapshotView`, and host revocations through host row
-     locks. The argument does not depend on the realm lock, so it holds
-     unchanged.
+     rows or the host session therefore orders against the check. Independent
+     host revocations serialize with checks through the host row locks.
    - **The realm lock.** On top of that, managed writers take the realm lock
      exclusively. Logout, takeover, replacement and reaping therefore also wait
      for running checks and block new ones, and cross-row invariants (capacity,

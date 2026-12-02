@@ -226,6 +226,33 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
     db.authorize(binding, Some(prepared.tokenHash), authorization, Some(next)) shouldBe Left(OperationError.HostDenied)
   }
 
+  it should "reject a different binding before host authorization for pending and active sessions" in {
+    val db = new Fixture
+    val binding = digest()
+    val other = digest()
+    val prepared = db.prepared(binding, db.insertSlot(binding))
+    db.persistNew(prepared)
+    db.insertSlot(other)
+
+    val host = new HostSessionAuthorization[UUID] {
+      def authorize(connection: Connection, sessionId: UUID, now: Instant): Option[UUID] =
+        fail("A binding mismatch must be refused before resolving the host")
+    }
+    val fence = JdbcViewFence("view", UUID.randomUUID(), 1L)
+    def assertDenied(): org.scalatest.Assertion = {
+      db.activate(prepared.tokenHash, other) shouldBe Left(OperationError.HostDenied)
+      db.authorize(other, Some(prepared.tokenHash), host) shouldBe Left(OperationError.HostDenied)
+      db.transaction { connection =>
+        db.store.authorizeHeldIn[UUID](connection, other, prepared.tokenHash, 0L, fence,
+          _ => fail("A binding mismatch must be refused before locking the host"),
+          () => fail("A binding mismatch must be refused before sampling the clock"))
+      } shouldBe Left(OperationError.HostDenied)
+    }
+    assertDenied()
+    accepted(db.activate(prepared.tokenHash, binding)).hostSessionId shouldBe prepared.hostSessionId
+    assertDenied()
+  }
+
   it should "reject a changed typed host identity instead of adopting it after slot locking" in {
     val db = new Fixture
     val binding = digest()

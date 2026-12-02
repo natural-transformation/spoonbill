@@ -181,14 +181,7 @@ private[jdbc] final class JdbcSnapshotReferences[F[_], P](
       }) {
         case Right(result)                          => Fenced.Settled(result)
         case Left(TransactionFailure.CommitUnknown) => Fenced.Uncertain
-        case Left(
-              TransactionFailure.Rejected(OperationError.HostDenied | OperationError.ForeignPermit | OperationError.Expired)
-            ) =>
-          Fenced.Settled(Left(ViewSnapshotError.AccessDenied))
-        // A closed scope or a view row the provider no longer has: this owner is stale.
-        case Left(TransactionFailure.Rejected(OperationError.ScopeClosed | OperationError.NotPrepared)) =>
-          Fenced.Settled(Left(ViewSnapshotError.StaleOwner))
-        case Left(_) => Fenced.Settled(Left(ViewSnapshotError.StorageFailure))
+        case Left(failure)                          => Fenced.Settled(Left(JdbcBrowserSnapshots.transactionError(failure)))
       }
 
     private def mismatch(row: Row): Option[SnapshotResetReason] =

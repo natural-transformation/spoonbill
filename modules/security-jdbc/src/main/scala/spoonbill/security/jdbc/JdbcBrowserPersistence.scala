@@ -435,7 +435,8 @@ final class JdbcBrowserPersistence[F[_], P](
   private val browser =
     new JdbcBrowserSessions(realm, namespace, () => now(), hooks)
 
-  /** Explicit deployment migration; never run implicitly from a request. */
+  /** Explicit deployment migration. PostgreSQL DDL failures propagate with their SQLSTATE. */
+  @throws[SQLException]
   def initialize(connection: Connection): Unit = {
     durableClock.initialize(connection)
     browser.initialize(connection)

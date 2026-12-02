@@ -472,10 +472,13 @@ link:one-use-authority-contract.md[one-use authority].
 
 === Shared views and presentation snapshots
 
-`BrowserOwnership.ExclusiveScope` declares one live owner for the scope.
-`BrowserOwnership.SharedViews` enables shared-store coordination, ownership
-claims and fenced view operations across web processes. Configure every node
-with compatible database, scope, origins, credentials and policy.
+For JDBC, `JdbcOwnershipMode.Exclusive(host)` declares one live owner for the scope.
+`JdbcOwnershipMode.Shared(host)` coordinates ownership claims and fences view
+operations across web processes using ordinary host resolution. If a previous
+`SharedViews` deployment used a `JdbcHeldHostSessions` host, select
+`JdbcOwnershipMode.SharedHeld(heldHost)` to preserve its accepted-check hook
+and idle refresh. Configure every node with compatible database, scope, origins,
+credentials and policy.
 
 Persist only an explicit non-sensitive presentation projection with a
 `SnapshotFormat` and a `StateSchema`; schema derivation does not make arbitrary

@@ -29,7 +29,7 @@ import spoonbill.security.transaction.OperationError
  * normal case. Reserve a clock connection or provide enough pool capacity for
  * domain work plus checkpoints.
  */
-final class JdbcBrowserClock(
+private[jdbc] final class JdbcBrowserClock(
   source: DataSource,
   realm: String,
   namespace: String,
@@ -236,7 +236,7 @@ final class JdbcBrowserClock(
   }
 }
 
-object JdbcBrowserClock {
+private[jdbc] object JdbcBrowserClock {
 
   /** How far ahead an exclusive writer checkpoints: at most one commit per lease. */
   private val ExclusiveCheckpointLease = java.time.Duration.ofSeconds(1)

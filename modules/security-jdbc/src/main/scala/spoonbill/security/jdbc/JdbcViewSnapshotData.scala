@@ -7,9 +7,7 @@ import scala.util.control.NonFatal
 import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
 import spoonbill.snapshot.*
 import spoonbill.core.security.Sha256Digest
-
-private[jdbc] final class SnapshotStorageException(val error: ViewSnapshotError)
-    extends RuntimeException("View snapshot storage rejected the operation")
+import spoonbill.security.transaction.{OperationError, OperationProtocolException}
 
 /** Connection-local storage for inline browser snapshots. The caller owns the transaction and freshly authorizes this exact
   * view, holding its owner fence until settlement. These methods never commit.
@@ -98,7 +96,7 @@ private[jdbc] final class JdbcViewSnapshotData[P](
             query.setString(10, format.schemaId.value)
             query.setInt(11, format.version.value)
             query.setBytes(12, payload)
-            if (query.executeUpdate() != 1) throw new SnapshotStorageException(ViewSnapshotError.StorageFailure)
+            if (query.executeUpdate() != 1) throw new OperationProtocolException(OperationError.StorageFailure)
           }
           statement(connection, """UPDATE spoonbill_browser_view SET snapshot_revision = ?
             WHERE realm = ? AND cookie_namespace = ? AND view_id = ? AND binding_hash = ?
@@ -111,7 +109,9 @@ private[jdbc] final class JdbcViewSnapshotData[P](
             query.setObject(6, ownerId)
             query.setLong(7, ownerEpoch.toLong)
             query.setLong(8, expected.toLong)
-            if (query.executeUpdate() != 1) throw new SnapshotStorageException(ViewSnapshotError.RevisionConflict)
+            // The caller already checked the expected revision under the view lock.
+            // A missed write here must roll back the preceding payload upsert.
+            if (query.executeUpdate() != 1) throw new OperationProtocolException(OperationError.StorageFailure)
           }
           next
         }

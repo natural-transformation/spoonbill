@@ -37,14 +37,12 @@ private[jdbc] final class JdbcBrowserSessions(
   private case class View(binding: Sha256Digest, owner: Option[UUID], epoch: Long, snapshotRevision: Long)
 
   /** Explicit migration/bootstrap step. Never called implicitly by requests. */
-  def initialize(connection: Connection): Unit =
-    try {
-      schema.foreach(sql => Using.resource(connection.createStatement())(_.executeUpdate(sql)))
-      JdbcBrowserRetention.initialize(connection)
-      // The inline snapshot writer clears the reference pointer column.
-      JdbcSnapshotReferences.initialize(connection)
-    }
-    catch { case _: SQLException => throw new JdbcAuthException(OperationError.StorageFailure) }
+  def initialize(connection: Connection): Unit = {
+    schema.foreach(sql => Using.resource(connection.createStatement())(_.executeUpdate(sql)))
+    JdbcBrowserRetention.initialize(connection)
+    // The inline snapshot writer clears the reference pointer column.
+    JdbcSnapshotReferences.initialize(connection)
+  }
 
   /**
    * Join the caller's host transaction and create new browser records.
