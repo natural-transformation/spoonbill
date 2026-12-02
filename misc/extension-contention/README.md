@@ -191,3 +191,20 @@ Retained evidence files:
 
 Intermediate exploratory screens and variant patches from earlier pilot iterations
 were pruned before merge.
+## 12.0 release comparison
+
+The release workflow runs two independent comparisons. The historical reference
+is `3d8c6853`, the parent of the original rollout in ADR 0004. The upgrade
+reference is `e9304607`, the tagged 11.1.0 release, which includes later
+extension and stream correctness fixes. Only the latter establishes the cost
+of upgrading from 11.1. The recorded candidate is the exact PR head.
+
+Build the same fixture against both versions in each pair. The runner must
+reach a one-minute load of 2 or less before starting. Use the four configurations
+above and three alternating pairs per configuration, with five seconds each
+for warmup and measurement. Each trial has its own JVM. Retain every trial,
+its load observations and recording hash. Analyze the historical and upgrade
+comparisons separately with `check-gate.mjs`. For each comparison, all four
+workloads must independently meet the throughput, delivery p99 and allocation
+budgets in ADR 0004. A later repeat is supplemental evidence. A changed
+candidate opens a new collection.
