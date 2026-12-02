@@ -4,15 +4,14 @@ import java.sql.Connection
 import java.time.Instant
 import java.util.UUID
 import spoonbill.core.auth.HostPrincipalStamp
-import spoonbill.core.security.Sha256Digest
 import spoonbill.security.transaction.OperationError
 
 private[jdbc] final case class PreparedBrowserSession(
   completionId: UUID,
   hostCompletionId: UUID,
   hostSessionId: UUID,
-  bindingHash: Sha256Digest,
-  tokenHash: Sha256Digest,
+  bindingHash: JdbcBindingDigest,
+  tokenHash: JdbcTokenDigest,
   expectedSlotGeneration: Long,
   sessionExpiresAt: Instant,
   completionExpiresAt: Instant

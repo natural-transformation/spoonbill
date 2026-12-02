@@ -15,7 +15,6 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{ExecutionContext, Future, Promise, blocking}
 import scala.util.Using
 import spoonbill.performance.PerformanceProbe
-import spoonbill.core.security.Sha256Digest
 import spoonbill.security.transaction.OperationError
 
 /** Opt in with a disposable PostgreSQL JDBC URL. No in-memory SQL substitute is
@@ -25,11 +24,14 @@ import spoonbill.security.transaction.OperationError
 class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
   private val initialTime = Instant.parse("2026-10-05T12:00:00Z")
   private def accepted[E, A](result: Either[E, A]): A = result.fold(error => fail(error.toString), identity)
-  private def digest(): Sha256Digest = {
+  private def digestBytes(): Array[Byte] = {
     val random = new Array[Byte](32)
     new SecureRandom().nextBytes(random)
-    accepted(Sha256Digest.fromBytes(MessageDigest.getInstance("SHA-256").digest(random)))
+    MessageDigest.getInstance("SHA-256").digest(random)
   }
+
+  private def digest(): JdbcBindingDigest = accepted(JdbcBindingDigest.read(digestBytes()))
+  private def tokenDigest(): JdbcTokenDigest = accepted(JdbcTokenDigest.read(digestBytes()))
 
   private class Fixture {
     private val url = sys.env.getOrElse("SPOONBILL_JDBC_TEST_URL", cancel("Set SPOONBILL_JDBC_TEST_URL to a disposable PostgreSQL database"))
@@ -72,8 +74,8 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
         acknowledged BOOLEAN NOT NULL DEFAULT FALSE)"""))
     }
 
-    def prepared(binding: Sha256Digest, generation: Long): PreparedBrowserSession =
-      PreparedBrowserSession(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), binding, digest(), generation,
+    def prepared(binding: JdbcBindingDigest, generation: Long): PreparedBrowserSession =
+      PreparedBrowserSession(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), binding, tokenDigest(), generation,
         initialTime.plusSeconds(600), initialTime.plusSeconds(60))
 
     def insertHost(connection: Connection, prepared: PreparedBrowserSession): Unit =
@@ -81,7 +83,7 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
         query.setObject(1, prepared.hostSessionId); query.setObject(2, prepared.hostCompletionId); query.executeUpdate(); ()
       }
 
-    def insertSlot(binding: Sha256Digest): Long =
+    def insertSlot(binding: JdbcBindingDigest): Long =
       Using.resource(dataSource.getConnection) { connection =>
         Using.resource(connection.prepareStatement(
           "INSERT INTO spoonbill_browser_slot(realm,namespace,binding_hash,generation) VALUES (?,'session',?,0)"
@@ -97,12 +99,12 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
         catch { case error: JdbcAuthException => Left(error.error) }
       }
 
-    def activate(token: Sha256Digest, binding: Sha256Digest): Either[OperationError, ActiveBrowserSession] =
+    def activate(token: JdbcTokenDigest, binding: JdbcBindingDigest): Either[OperationError, ActiveBrowserSession] =
       transaction(store.activateIn(_, token, binding))
 
-    def logout(binding: Sha256Digest): Either[OperationError, Long] = transaction(store.logoutIn(_, binding))
+    def logout(binding: JdbcBindingDigest): Either[OperationError, Long] = transaction(store.logoutIn(_, binding))
 
-    def authorize[P](binding: Sha256Digest, token: Option[Sha256Digest], host: HostSessionAuthorization[P],
+    def authorize[P](binding: JdbcBindingDigest, token: Option[JdbcTokenDigest], host: HostSessionAuthorization[P],
       generation: Option[Long] = None): Either[OperationError, JdbcBrowserAuthorization[P]] =
       transaction(store.authorizeObservedIn(_, binding, token, host, generation, None, allowPending = false)._1)
 
@@ -214,7 +216,7 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
     }
     db.authorize(binding, None, authorization, Some(generation)) shouldBe
       Right(JdbcBrowserAuthorization.Anonymous(generation))
-    db.authorize(binding, Some(digest()), authorization, Some(generation)) shouldBe Left(OperationError.NotPrepared)
+    db.authorize(binding, Some(tokenDigest()), authorization, Some(generation)) shouldBe Left(OperationError.NotPrepared)
     val prepared = db.prepared(binding, generation)
     db.persistNew(prepared)
     db.authorize(binding, Some(prepared.tokenHash), authorization) shouldBe Left(OperationError.HostDenied)
