@@ -17,7 +17,7 @@
 package spoonbill.server.internal.services
 
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import scala.annotation.tailrec
 import spoonbill.Qsid
 import spoonbill.core.security.Identifiers.ConnectionId
