@@ -18,6 +18,11 @@ val localSessionLayout =
 val localVaultLayout =
   if (file("../../modules/spoonbill/src/main/scala/spoonbill/security/CredentialVault.scala").isFile) "credential-vault"
   else "jdbc-credential-vault"
+val beforeOwnershipMode = file("before-ownership-mode").getAbsoluteFile
+val localOwnershipLayout =
+  if (file("../../modules/security-jdbc/src/main/scala/spoonbill/security/jdbc/JdbcOwnershipMode.scala").isFile)
+    file("ownership-mode").getAbsoluteFile
+  else beforeOwnershipMode
 val jdbcDrivers = Seq(
   "org.postgresql" % "postgresql" % "42.7.13",
   "com.zaxxer"     % "HikariCP"   % "5.1.0"
@@ -36,6 +41,7 @@ lazy val v8 = project
   .settings(
     Compile / unmanagedSources ++= Seq(
       before12Aliases,
+      beforeOwnershipMode / "SerialJdbc.scala",
       sessionSupport / "separate-session-fields" / "configureBrowser.scala",
       sessionSupport / "jdbc-credential-vault" / "vault.scala"
     ),
@@ -51,6 +57,8 @@ lazy val local = project
   .settings(variant(plainSources, guardedSources, localOnlySources): _*)
   .settings(
     Compile / unmanagedSources ++= Seq(
+      localOwnershipLayout / "SerialJdbc.scala",
+      localOwnershipLayout / "ConcurrentJdbc.scala",
       sessionSupport / localSessionLayout / "configureBrowser.scala",
       sessionSupport / localVaultLayout / "vault.scala"
     ),

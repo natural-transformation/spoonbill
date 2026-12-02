@@ -12,7 +12,7 @@ import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
-import spoonbill.core.auth.{BrowserOwnership, HostPrincipal}
+import spoonbill.core.auth.HostPrincipal
 import spoonbill.Qsid
 import spoonbill.auth.*
 import spoonbill.effect.Effect
@@ -119,15 +119,15 @@ private[jdbc] class JdbcBrowserLockOrderFixture(using ec: ExecutionContext) exte
 
   def exclusiveProvider(): JdbcBrowserPersistence[Future, String] = {
     val p = new JdbcBrowserPersistence[Future, String](
-      source, ec, realm, "session", () => clock.get(), host, vault, BrowserOwnership.ExclusiveScope
+      source, ec, realm, "session", () => clock.get(), JdbcOwnershipMode.Exclusive(host), vault
     )
     providers.add(p)
     p
   }
 
   def sharedConcurrentProvider(cap: Int = 4): JdbcBrowserPersistence[Future, String] = {
-    val p = JdbcBrowserPersistence.sharedViewsWithConcurrentChecks[Future, String](
-      source, ec, realm, "session", () => clock.get(), host, vault, JdbcConcurrentChecks(source, cap)
+    val p = new JdbcBrowserPersistence[Future, String](
+      source, ec, realm, "session", () => clock.get(), JdbcOwnershipMode.SharedHeld(host, Some(JdbcConcurrentChecks(source, cap))), vault
     )
     providers.add(p)
     p

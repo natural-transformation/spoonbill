@@ -1,11 +1,8 @@
 package bench
 
 import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
-import java.time.Instant
-import scala.concurrent.{ExecutionContext, Future}
-import spoonbill.auth.*
-import spoonbill.core.auth.BrowserOwnership
-import spoonbill.security.jdbc.*
+import scala.concurrent.ExecutionContext
+import spoonbill.security.jdbc.JdbcConcurrentChecks
 
 /**
  * The counter app behind the JDBC provider with concurrent checks enabled.
@@ -26,20 +23,7 @@ object ConcurrentMain {
         clock.setMaximumPoolSize(2)
         clock.setConnectionTimeout(5000)
         val clockSource = new HikariDataSource(clock)
-        GuardedMain.initialized(
-          setup,
-          new JdbcBrowserPersistence[Future, String](
-            setup.source,
-            setup.blocking,
-            GuardedMain.scope.realm,
-            GuardedMain.scope.cookieNamespace,
-            () => Instant.now(),
-            setup.host,
-            setup.vault,
-            BrowserOwnership.ExclusiveScope,
-            concurrentChecks = Some(JdbcConcurrentChecks(clockSource, cap))
-          )
-        )
+        GuardedMain.initialized(setup, concurrentJdbc(setup, JdbcConcurrentChecks(clockSource, cap)))
       },
       stats = browser => {
         val s = browser.coordinatorStatistics

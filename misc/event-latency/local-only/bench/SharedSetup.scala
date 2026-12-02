@@ -11,7 +11,7 @@ import javax.sql.DataSource
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.Using
 import spoonbill.auth.*
-import spoonbill.core.auth.{BrowserOwnership, HostPrincipal}
+import spoonbill.core.auth.HostPrincipal
 import spoonbill.security.jdbc.*
 import spoonbill.snapshot.ViewSnapshotSession
 
@@ -214,31 +214,8 @@ final class SharedSetup(val switches: SharedSwitches, url: String) {
   private val key = MessageDigest.getInstance("SHA-256").digest("bench-only".getBytes("UTF-8"))
 
   // A positive cap opts the provider in to shared-view concurrent checks; the clock pool is the reserved clock source.
-  val persistence: JdbcBrowserPersistence[Future, String] = host match {
-    case held: SharedHeldHost if switches.cap > 0 =>
-      JdbcBrowserPersistence.sharedViewsWithConcurrentChecks[Future, String](
-        workSource,
-        blocking,
-        GuardedMain.scope.realm,
-        GuardedMain.scope.cookieNamespace,
-        () => Instant.now(),
-        held,
-        aesGcmVault(key),
-        JdbcConcurrentChecks(clockSource, switches.cap)
-      )
-    case _ =>
-      new JdbcBrowserPersistence[Future, String](
-        workSource,
-        blocking,
-        GuardedMain.scope.realm,
-        GuardedMain.scope.cookieNamespace,
-        () => Instant.now(),
-        host,
-        aesGcmVault(key),
-        BrowserOwnership.SharedViews,
-        clockSource = Some(clockSource)
-      )
-  }
+  val persistence: JdbcBrowserPersistence[Future, String] =
+    sharedJdbc(workSource, blocking, host, aesGcmVault(key), clockSource, switches.cap)
 
   /** The provider's explicit migration and the host table, once, outside every measurement. */
   def initialize(): Unit = Using.resource(pools.work.getConnection) { connection =>

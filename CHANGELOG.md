@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `JdbcBrowserPersistence` now takes a `JdbcOwnershipMode[P]`. Pass
+  `Exclusive(host)` for a single owner, `Shared(host)` for shared views with
+  ordinary host resolution, or `SharedHeld(heldHost)` for one held resolution
+  per authenticated view check. `Exclusive` and `SharedHeld` accept an optional
+  `JdbcConcurrentChecks` setting. Applications that used the low-level JDBC
+  session or snapshot APIs should use provider transactions and
+  `projectedSnapshots` for inline projections.
+
 - Breaking: no two modules that an application can install together share a
   package. Each module that shared one now has packages of its own:
   - `spoonbill-core` moves from `spoonbill.auth`, `spoonbill.security` and

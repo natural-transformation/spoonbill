@@ -16,6 +16,7 @@ import scala.concurrent.{ExecutionContext, Future, Promise, blocking}
 import scala.util.Using
 import spoonbill.performance.PerformanceProbe
 import spoonbill.core.security.Sha256Digest
+import spoonbill.security.transaction.OperationError
 
 /** Opt in with a disposable PostgreSQL JDBC URL. No in-memory SQL substitute is
   * used: row locking, restart recovery and transaction rollback are exercised on
@@ -63,7 +64,7 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
           if (query.executeUpdate() != 1) throw new IllegalStateException("Missing host fixture")
         }
     }
-    def store: JdbcBrowserSessions = new JdbcBrowserSessions(dataSource, realm, "session", () => clock.get(), hooks)
+    def store: JdbcBrowserSessions = new JdbcBrowserSessions(realm, "session", () => clock.get(), hooks)
     Using.resource(dataSource.getConnection) { connection =>
       store.initialize(connection)
       Using.resource(connection.createStatement())(_.executeUpdate("""CREATE TABLE IF NOT EXISTS spoonbill_jdbc_test_host (
@@ -80,16 +81,30 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
         query.setObject(1, prepared.hostSessionId); query.setObject(2, prepared.hostCompletionId); query.executeUpdate(); ()
       }
 
-    def persist(prepared: PreparedBrowserSession): PreparedReceipt =
+    def insertSlot(binding: Sha256Digest): Long =
       Using.resource(dataSource.getConnection) { connection =>
-        connection.setAutoCommit(false)
-        try {
-          insertHost(connection, prepared)
-          val result = store.prepare(connection, prepared)
-          connection.commit()
-          result
-        } catch { case error: Throwable => connection.rollback(); throw error }
+        Using.resource(connection.prepareStatement(
+          "INSERT INTO spoonbill_browser_slot(realm,cookie_namespace,binding_hash,generation) VALUES (?,'session',?,0)"
+        )) { query =>
+          query.setString(1, realm); query.setBytes(2, binding.bytes); query.executeUpdate() shouldBe 1
+        }
+        0L
       }
+
+    def transaction[A](body: Connection => A, source: DataSource = dataSource): Either[OperationError, A] =
+      JdbcTransactions.run[OperationError, A](source, OperationError.StorageFailure, OperationError.StorageFailure) { connection =>
+        try Right(body(connection))
+        catch { case error: JdbcAuthException => Left(error.error) }
+      }
+
+    def activate(token: Sha256Digest, binding: Sha256Digest): Either[OperationError, ActiveBrowserSession] =
+      transaction(store.activateIn(_, token, binding))
+
+    def logout(binding: Sha256Digest): Either[OperationError, Long] = transaction(store.logoutIn(_, binding))
+
+    def authorize[P](binding: Sha256Digest, token: Option[Sha256Digest], host: HostSessionAuthorization[P],
+      generation: Option[Long] = None): Either[OperationError, JdbcBrowserAuthorization[P]] =
+      transaction(store.authorizeObservedIn(_, binding, token, host, generation, None, allowPending = false)._1)
 
     def persistNew(prepared: PreparedBrowserSession): PreparedReceipt =
       Using.resource(dataSource.getConnection) { connection =>
@@ -189,99 +204,34 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
       }
     })(ExecutionContext.global)
 
-  "Durable browser sessions" should "survive adapter restart with the same host credential and acknowledge only after cookie proof" in {
+  "Joined browser session transactions" should "fence anonymous authorization by generation without accepting missing or invalid credentials" in {
     val db = new Fixture
     val binding = digest()
-    val generation = accepted(db.store.openSlot(binding))
-    val prepared = db.prepared(binding, generation)
-    db.persist(prepared)
-    db.store.validate(prepared.tokenHash, binding) shouldBe Left(JdbcAuthError.StaleGeneration)
-    val firstDelivery = db.store.delivery(prepared.completionId, binding)
-    db.store.delivery(prepared.completionId, binding) shouldBe firstDelivery
-    db.hostFlag(prepared.hostSessionId, "acknowledged") shouldBe Some(false)
-    val activated = accepted(db.store.activate(prepared.tokenHash, binding))
-    db.hostFlag(prepared.hostSessionId, "acknowledged") shouldBe Some(true)
-    val restarted = db.store
-    restarted.validate(prepared.tokenHash, binding) shouldBe Right(activated)
-    restarted.activate(prepared.tokenHash, binding) shouldBe Right(activated)
-    db.clock.set(initialTime.plusSeconds(61))
-    restarted.validate(prepared.tokenHash, binding) shouldBe Right(activated)
-  }
-
-  it should "observe existing generations without creating absent browser slots" in {
-    val db = new Fixture
-    val binding = digest()
-    db.store.captureExistingSlotGeneration(binding) shouldBe Left(JdbcAuthError.NotFound)
-    Using.resource(db.dataSource.getConnection) { connection =>
-      Using.resource(connection.prepareStatement("""SELECT count(*) FROM spoonbill_browser_slot
-        WHERE realm = ? AND cookie_namespace = ? AND binding_hash = ?""")) { query =>
-        query.setString(1, db.realm); query.setString(2, "session"); query.setBytes(3, binding.bytes)
-        Using.resource(query.executeQuery()) { rows => rows.next(); rows.getLong(1) shouldBe 0L }
-      }
-    }
-    val generation = accepted(db.store.openSlot(binding))
-    db.store.captureExistingSlotGeneration(binding) shouldBe Right(generation)
-  }
-
-  it should "resolve typed current host authority and a view fence on the same transaction" in {
-    val db = new Fixture
-    val binding = digest()
-    val prepared = db.prepared(binding, accepted(db.store.openSlot(binding)))
-    db.persist(prepared)
-    val active = accepted(db.store.activate(prepared.tokenHash, binding))
-    val owner = UUID.randomUUID()
-    val epoch = accepted(db.store.claimView("typed-view", binding, owner))
-    val observed = scala.collection.mutable.ArrayBuffer.empty[Connection]
-    val authorization = new HostSessionAuthorization[(UUID, UUID)] {
-      def authorize(connection: Connection, sessionId: UUID, now: Instant): Option[(UUID, UUID)] = {
-        connection.getAutoCommit shouldBe false
-        observed += connection
-        Using.resource(connection.prepareStatement("SELECT completion_id FROM spoonbill_jdbc_test_host WHERE session_id=? AND valid=TRUE FOR UPDATE")) { query =>
-          query.setObject(1, sessionId)
-          Using.resource(query.executeQuery()) { rows =>
-            if (rows.next()) Some(sessionId -> rows.getObject(1, classOf[UUID])) else None
-          }
-        }
-      }
-    }
-    val fence = JdbcViewFence("typed-view", owner, epoch)
-    db.store.authorize(binding, Some(prepared.tokenHash), authorization, Some(active.generation), Some(fence)) shouldBe
-      Right(JdbcBrowserAuthorization.Authenticated(active, prepared.hostSessionId -> prepared.hostCompletionId))
-    observed.size shouldBe 2
-    (observed.head eq observed.last) shouldBe true
-    accepted(db.store.claimView("typed-view", binding, UUID.randomUUID()))
-    db.store.authorize(binding, Some(prepared.tokenHash), authorization, Some(active.generation), Some(fence)) shouldBe
-      Left(JdbcAuthError.StaleViewFence)
-  }
-
-  it should "fence anonymous authorization by generation without accepting missing or invalid credentials" in {
-    val db = new Fixture
-    val binding = digest()
-    val generation = accepted(db.store.openSlot(binding))
+    val generation = db.insertSlot(binding)
     val authorization = new HostSessionAuthorization[UUID] {
       def authorize(connection: Connection, sessionId: UUID, now: Instant): Option[UUID] =
         if (db.hooks.isCurrent(connection, sessionId, now)) Some(sessionId) else None
     }
-    db.store.authorize(binding, None, authorization, Some(generation)) shouldBe
+    db.authorize(binding, None, authorization, Some(generation)) shouldBe
       Right(JdbcBrowserAuthorization.Anonymous(generation))
-    db.store.authorize(binding, Some(digest()), authorization, Some(generation)) shouldBe Left(JdbcAuthError.NotFound)
+    db.authorize(binding, Some(digest()), authorization, Some(generation)) shouldBe Left(OperationError.NotPrepared)
     val prepared = db.prepared(binding, generation)
-    db.persist(prepared)
-    db.store.authorize(binding, Some(prepared.tokenHash), authorization) shouldBe Left(JdbcAuthError.StaleGeneration)
-    accepted(db.store.activate(prepared.tokenHash, binding))
-    db.store.authorize(binding, None, authorization) shouldBe Left(JdbcAuthError.HostDenied)
-    val next = accepted(db.store.logout(binding))
-    db.store.authorize(binding, None, authorization, Some(generation)) shouldBe Left(JdbcAuthError.StaleGeneration)
-    db.store.authorize(binding, None, authorization, Some(next)) shouldBe Right(JdbcBrowserAuthorization.Anonymous(next))
-    db.store.authorize(binding, Some(prepared.tokenHash), authorization, Some(next)) shouldBe Left(JdbcAuthError.StaleGeneration)
+    db.persistNew(prepared)
+    db.authorize(binding, Some(prepared.tokenHash), authorization) shouldBe Left(OperationError.HostDenied)
+    accepted(db.activate(prepared.tokenHash, binding))
+    db.authorize(binding, None, authorization) shouldBe Left(OperationError.HostDenied)
+    val next = accepted(db.logout(binding))
+    db.authorize(binding, None, authorization, Some(generation)) shouldBe Left(OperationError.HostDenied)
+    db.authorize(binding, None, authorization, Some(next)) shouldBe Right(JdbcBrowserAuthorization.Anonymous(next))
+    db.authorize(binding, Some(prepared.tokenHash), authorization, Some(next)) shouldBe Left(OperationError.HostDenied)
   }
 
   it should "reject a changed typed host identity instead of adopting it after slot locking" in {
     val db = new Fixture
     val binding = digest()
-    val prepared = db.prepared(binding, accepted(db.store.openSlot(binding)))
-    db.persist(prepared)
-    accepted(db.store.activate(prepared.tokenHash, binding))
+    val prepared = db.prepared(binding, db.insertSlot(binding))
+    db.persistNew(prepared)
+    accepted(db.activate(prepared.tokenHash, binding))
     val first = new AtomicBoolean(true)
     val authorization = new HostSessionAuthorization[(UUID, Long)] {
       def authorize(connection: Connection, sessionId: UUID, now: Instant): Option[(UUID, Long)] = {
@@ -289,15 +239,15 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
         Some(sessionId -> (if (first.getAndSet(false)) 1L else 2L))
       }
     }
-    db.store.authorize(binding, Some(prepared.tokenHash), authorization) shouldBe Left(JdbcAuthError.HostDenied)
+    db.authorize(binding, Some(prepared.tokenHash), authorization) shouldBe Left(OperationError.HostDenied)
   }
 
   it should "resample expiry after resolving the typed principal under host locks" in {
     val db = new Fixture
     val binding = digest()
-    val prepared = db.prepared(binding, accepted(db.store.openSlot(binding)))
-    db.persist(prepared)
-    accepted(db.store.activate(prepared.tokenHash, binding))
+    val prepared = db.prepared(binding, db.insertSlot(binding))
+    db.persistNew(prepared)
+    accepted(db.activate(prepared.tokenHash, binding))
     val authorization = new HostSessionAuthorization[UUID] {
       def authorize(connection: Connection, sessionId: UUID, now: Instant): Option[UUID] = {
         db.hooks.isCurrent(connection, sessionId, now) shouldBe true
@@ -305,44 +255,44 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
         Some(sessionId)
       }
     }
-    db.store.authorize(binding, Some(prepared.tokenHash), authorization) shouldBe Left(JdbcAuthError.Expired)
+    db.authorize(binding, Some(prepared.tokenHash), authorization) shouldBe Left(OperationError.Expired)
   }
 
   it should "leave typed authorization and protected writes under the caller's transaction ownership" in {
     val db = new Fixture
     val binding = digest()
-    val prepared = db.prepared(binding, accepted(db.store.openSlot(binding)))
-    db.persist(prepared)
-    val active = accepted(db.store.activate(prepared.tokenHash, binding))
+    val prepared = db.prepared(binding, db.insertSlot(binding))
+    db.persistNew(prepared)
+    val active = accepted(db.activate(prepared.tokenHash, binding))
     val authorization = new HostSessionAuthorization[UUID] {
       def authorize(connection: Connection, sessionId: UUID, now: Instant): Option[UUID] =
         if (db.hooks.isCurrent(connection, sessionId, now)) Some(sessionId) else None
     }
     Using.resource(db.dataSource.getConnection) { connection =>
-      intercept[JdbcAuthException](db.store.authorizeIn(connection, binding, Some(prepared.tokenHash), authorization)).error shouldBe
-        JdbcAuthError.TransactionRequired
+      intercept[JdbcAuthException](db.store.authorizeObservedIn(connection, binding, Some(prepared.tokenHash), authorization, None, None, false)._1).error shouldBe
+        OperationError.TransactionRequired
       connection.setAutoCommit(false)
       try {
-        db.store.authorizeIn(connection, binding, Some(prepared.tokenHash), authorization, Some(active.generation)) shouldBe
+        db.store.authorizeObservedIn(connection, binding, Some(prepared.tokenHash), authorization, Some(active.generation), None, false)._1 shouldBe
           JdbcBrowserAuthorization.Authenticated(active, prepared.hostSessionId)
         Using.resource(connection.prepareStatement("UPDATE spoonbill_jdbc_test_host SET valid=FALSE WHERE session_id=?")) { query =>
           query.setObject(1, prepared.hostSessionId); query.executeUpdate()
         }
-        intercept[JdbcAuthException](db.store.authorizeIn(connection, binding, Some(prepared.tokenHash), authorization)).error shouldBe
-          JdbcAuthError.HostDenied
+        intercept[JdbcAuthException](db.store.authorizeObservedIn(connection, binding, Some(prepared.tokenHash), authorization, None, None, false)._1).error shouldBe
+          OperationError.HostDenied
       } finally connection.rollback()
     }
     db.hostFlag(prepared.hostSessionId, "valid") shouldBe Some(true)
-    db.store.authorize(binding, Some(prepared.tokenHash), authorization) shouldBe
+    db.authorize(binding, Some(prepared.tokenHash), authorization) shouldBe
       Right(JdbcBrowserAuthorization.Authenticated(active, prepared.hostSessionId))
   }
 
   it should "hold typed host authority before waiting on the slot and reject expiry during that wait" in {
     val db = new Fixture
     val binding = digest()
-    val prepared = db.prepared(binding, accepted(db.store.openSlot(binding)))
-    db.persist(prepared)
-    accepted(db.store.activate(prepared.tokenHash, binding))
+    val prepared = db.prepared(binding, db.insertSlot(binding))
+    db.persistNew(prepared)
+    accepted(db.activate(prepared.tokenHash, binding))
     val blocker = db.dataSource.getConnection
     blocker.setAutoCommit(false)
     Using.resource(blocker.prepareStatement("""SELECT generation FROM spoonbill_browser_slot
@@ -358,91 +308,37 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
         Option.when(accepted)(sessionId)
       }
     }
-    val pending = Future(blocking(db.store.authorize(binding, Some(prepared.tokenHash), authorization)))(ExecutionContext.global)
+    val pending = Future(blocking(db.authorize(binding, Some(prepared.tokenHash), authorization)))(ExecutionContext.global)
     (for {
       pid <- bounded(observed)
       _ <- awaitBlocked(db, pid, backendId(blocker))
       _ = db.clock.set(prepared.sessionExpiresAt)
       _ = blocker.rollback()
       result <- pending
-    } yield result shouldBe Left(JdbcAuthError.Expired)).transform { result =>
+    } yield result shouldBe Left(OperationError.Expired)).transform { result =>
       blocker.rollback(); blocker.close(); result
     }
   }
 
-  it should "isolate generation observations by realm, cookie namespace and browser binding" in {
+  it should "prepare new browser records in two statements while retaining caller transaction ownership" in {
     val db = new Fixture
     val binding = digest()
-    val generation = accepted(db.store.openSlot(binding))
-    val otherRealm = new JdbcBrowserSessions(db.dataSource, "other-" + db.realm, "session", () => db.clock.get(), db.hooks)
-    val otherNamespace = new JdbcBrowserSessions(db.dataSource, db.realm, "other-session", () => db.clock.get(), db.hooks)
-    otherRealm.captureExistingSlotGeneration(binding) shouldBe Left(JdbcAuthError.NotFound)
-    otherNamespace.captureExistingSlotGeneration(binding) shouldBe Left(JdbcAuthError.NotFound)
-    db.store.captureExistingSlotGeneration(digest()) shouldBe Left(JdbcAuthError.NotFound)
-    db.store.captureExistingSlotGeneration(binding) shouldBe Right(generation)
-  }
-
-  it should "reject preparation captured before logout without committing host evidence" in {
-    val db = new Fixture
-    val binding = digest()
-    accepted(db.store.openSlot(binding))
-    val captured = accepted(db.store.captureExistingSlotGeneration(binding))
-    val prepared = db.prepared(binding, captured)
-    accepted(db.store.logout(binding)) should be > captured
-    intercept[JdbcAuthException](db.persist(prepared)).error shouldBe JdbcAuthError.StaleGeneration
-    db.hostFlag(prepared.hostSessionId, "valid") shouldBe None
-    db.store.delivery(prepared.completionId, binding) shouldBe Left(JdbcAuthError.NotFound)
-  }
-
-  it should "prepare session and completion with five statements including enrollment fencing and preserve exact idempotency" in {
-    val db = new Fixture
-    val binding = digest()
-    val prepared = db.prepared(binding, accepted(db.store.openSlot(binding)))
-    val probe = new PerformanceProbe(db.dataSource)
-    val store = new JdbcBrowserSessions(probe.dataSource, db.realm, "session", () => db.clock.get(), db.hooks)
-    Using.resource(probe.dataSource.getConnection) { connection =>
-      connection.setAutoCommit(false)
-      try {
-        db.insertHost(connection, prepared)
-        val (receipt, measured) = probe.measure(store.prepare(connection, prepared))
-        // Two enrollment-fence executions (realm advisory lock and managed-scope
-        // lookup), then slot lock, existing completion and dependent append.
-        measured.counts.sqlExecutions shouldBe 5L
-        measured.counts.commits shouldBe 0L
-        val (repeated, replayed) = probe.measure(store.prepare(connection, prepared))
-        repeated shouldBe receipt
-        replayed.counts.sqlExecutions shouldBe 4L // Same enrollment fence, slot lock and existing completion.
-        connection.commit()
-      } catch { case error: Throwable => connection.rollback(); throw error }
-    }
-    db.store.delivery(prepared.completionId, binding).isRight shouldBe true
-  }
-
-  it should "prepare new browser records in four statements including enrollment fencing while retaining caller transaction ownership" in {
-    val db = new Fixture
-    val binding = digest()
-    val prepared = db.prepared(binding, accepted(db.store.openSlot(binding)))
+    val prepared = db.prepared(binding, db.insertSlot(binding))
       .copy(completionExpiresAt = initialTime.plusSeconds(60).plusNanos(789))
     val probe = new PerformanceProbe(db.dataSource)
-    val store = new JdbcBrowserSessions(probe.dataSource, db.realm, "session", () => db.clock.get(), db.hooks)
     Using.resource(probe.dataSource.getConnection) { connection =>
       connection.setAutoCommit(false)
       try {
         db.insertHost(connection, prepared)
-        val (receipt, measured) = probe.measure(store.prepareNew(connection, prepared))
-        // The enrollment advisory lock and marker lookup add two executions to
-        // the slot lock and dependent session/completion append.
-        measured.counts.sqlExecutions shouldBe 4L
+        val (_, measured) = probe.measure(db.store.prepareNew(connection, prepared))
+        // Lock the slot, then append the session and completion together.
+        measured.counts.sqlExecutions shouldBe 2L
         measured.counts.commits shouldBe 0L
         measured.counts.rollbacks shouldBe 0L
         measured.counts.autoCommitChanges shouldBe 0L
         measured.counts.connections shouldBe 0L
         connection.isClosed shouldBe false
         connection.getAutoCommit shouldBe false
-        db.clock.set(initialTime.plusSeconds(61))
-        // Existing idempotency is deliberately unchanged, including normalized
-        // sub-microsecond expiries and exact recovery after the delivery deadline.
-        store.prepare(connection, prepared) shouldBe receipt
       } finally connection.rollback()
     }
     db.hostFlag(prepared.hostSessionId, "valid") shouldBe None
@@ -452,38 +348,36 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
   it should "reject an exact strict duplicate instead of recovering its receipt and roll back new host work" in {
     val db = new Fixture
     val binding = digest()
-    val prepared = db.prepared(binding, accepted(db.store.openSlot(binding)))
+    val prepared = db.prepared(binding, db.insertSlot(binding))
     db.persistNew(prepared)
     val newHostWork = db.prepared(binding, prepared.expectedSlotGeneration)
     Using.resource(db.dataSource.getConnection) { connection =>
       connection.setAutoCommit(false)
       try {
         db.insertHost(connection, newHostWork)
-        intercept[JdbcAuthException](db.store.prepareNew(connection, prepared)).error shouldBe JdbcAuthError.Conflict
+        intercept[JdbcAuthException](db.store.prepareNew(connection, prepared)).error shouldBe OperationError.CapacityOrConflict
       } finally connection.rollback()
     }
     db.hostFlag(newHostWork.hostSessionId, "valid") shouldBe None
     db.browserCounts shouldBe Vector(1L, 1L)
-    db.store.delivery(prepared.completionId, binding).isRight shouldBe true
   }
 
   it should "roll back a conflicting strict completion from another slot without an orphan session" in {
     val db = new Fixture
     val firstBinding = digest()
     val secondBinding = digest()
-    val first = db.prepared(firstBinding, accepted(db.store.openSlot(firstBinding)))
-    val conflicting = db.prepared(secondBinding, accepted(db.store.openSlot(secondBinding))).copy(completionId = first.completionId)
+    val first = db.prepared(firstBinding, db.insertSlot(firstBinding))
+    val conflicting = db.prepared(secondBinding, db.insertSlot(secondBinding)).copy(completionId = first.completionId)
     db.persistNew(first)
-    intercept[JdbcAuthException](db.persistNew(conflicting)).error shouldBe JdbcAuthError.Conflict
+    intercept[JdbcAuthException](db.persistNew(conflicting)).error shouldBe OperationError.CapacityOrConflict
     db.hostFlag(conflicting.hostSessionId, "valid") shouldBe None
     db.browserCounts shouldBe Vector(1L, 1L)
-    db.store.delivery(first.completionId, firstBinding).isRight shouldBe true
   }
 
   it should "commit at most one strict preparation across racing exact duplicates" in {
     val db = new Fixture
     val binding = digest()
-    val prepared = db.prepared(binding, accepted(db.store.openSlot(binding)))
+    val prepared = db.prepared(binding, db.insertSlot(binding))
     Using.resource(db.dataSource.getConnection)(db.insertHost(_, prepared))
     concurrent(Vector.fill(2)(() => Using.resource(db.dataSource.getConnection) { connection =>
       connection.setAutoCommit(false)
@@ -494,7 +388,7 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
       } catch { case error: JdbcAuthException => connection.rollback(); Left(error.error) }
     })).map { results =>
       results.count(_.isRight) shouldBe 1
-      results.count(_ == Left(JdbcAuthError.Conflict)) shouldBe 1
+      results.count(_ == Left(OperationError.CapacityOrConflict)) shouldBe 1
       db.browserCounts shouldBe Vector(1L, 1L)
     }
   }
@@ -502,22 +396,22 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
   it should "reject missing slots stale generations and expired strict preparation before insertion" in {
     val db = new Fixture
     val binding = digest()
-    val captured = accepted(db.store.openSlot(binding))
+    val captured = db.insertSlot(binding)
     val stale = db.prepared(binding, captured)
-    val current = accepted(db.store.logout(binding))
+    val current = accepted(db.logout(binding))
     val rejected = Vector(
-      stale -> JdbcAuthError.StaleGeneration,
-      db.prepared(binding, -1L) -> JdbcAuthError.StaleGeneration,
-      db.prepared(digest(), 0L) -> JdbcAuthError.NotFound,
-      db.prepared(binding, current).copy(completionExpiresAt = initialTime) -> JdbcAuthError.Expired,
-      db.prepared(binding, current).copy(sessionExpiresAt = initialTime) -> JdbcAuthError.Expired,
-      db.prepared(binding, current).copy(completionExpiresAt = initialTime.plusSeconds(601)) -> JdbcAuthError.Expired)
+      stale -> OperationError.HostDenied,
+      db.prepared(binding, -1L) -> OperationError.HostDenied,
+      db.prepared(digest(), 0L) -> OperationError.NotPrepared,
+      db.prepared(binding, current).copy(completionExpiresAt = initialTime) -> OperationError.Expired,
+      db.prepared(binding, current).copy(sessionExpiresAt = initialTime) -> OperationError.Expired,
+      db.prepared(binding, current).copy(completionExpiresAt = initialTime.plusSeconds(601)) -> OperationError.Expired)
     rejected.foreach { case (prepared, expected) =>
       intercept[JdbcAuthException](db.persistNew(prepared)).error shouldBe expected
       db.hostFlag(prepared.hostSessionId, "valid") shouldBe None
     }
     Using.resource(db.dataSource.getConnection) { connection =>
-      intercept[JdbcAuthException](db.store.prepareNew(connection, stale)).error shouldBe JdbcAuthError.TransactionRequired
+      intercept[JdbcAuthException](db.store.prepareNew(connection, stale)).error shouldBe OperationError.TransactionRequired
     }
     db.browserCounts shouldBe Vector(0L, 0L)
   }
@@ -525,7 +419,7 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
   it should "resample expiry after strict preparation waits for the browser slot" in {
     val db = new Fixture
     val binding = digest()
-    val prepared = db.prepared(binding, accepted(db.store.openSlot(binding)))
+    val prepared = db.prepared(binding, db.insertSlot(binding))
     val blocker = db.dataSource.getConnection
     blocker.setAutoCommit(false)
     Using.resource(blocker.prepareStatement("""SELECT generation FROM spoonbill_browser_slot
@@ -543,7 +437,7 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
       error <- preparation.failed
     } yield {
       error match {
-        case denied: JdbcAuthException => denied.error shouldBe JdbcAuthError.Expired
+        case denied: JdbcAuthException => denied.error shouldBe OperationError.Expired
         case _ => fail("Expected an expired preparation")
       }
       db.hostFlag(prepared.hostSessionId, "valid") shouldBe None
@@ -555,8 +449,8 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
     val db = new Fixture
     val firstBinding = digest()
     val secondBinding = digest()
-    val first = db.prepared(firstBinding, accepted(db.store.openSlot(firstBinding)))
-    val second = db.prepared(secondBinding, accepted(db.store.openSlot(secondBinding))).copy(completionId = first.completionId)
+    val first = db.prepared(firstBinding, db.insertSlot(firstBinding))
+    val second = db.prepared(secondBinding, db.insertSlot(secondBinding)).copy(completionId = first.completionId)
     val blocker = db.dataSource.getConnection
     blocker.setAutoCommit(false)
     db.insertHost(blocker, first)
@@ -571,7 +465,7 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
       error <- preparation.failed
     } yield {
       error match {
-        case denied: JdbcAuthException => denied.error shouldBe JdbcAuthError.Expired
+        case denied: JdbcAuthException => denied.error shouldBe OperationError.Expired
         case _ => fail("Expected an expired preparation")
       }
       db.hostFlag(first.hostSessionId, "valid") shouldBe None
@@ -580,64 +474,43 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
     }).transform { result => blocker.rollback(); blocker.close(); result }
   }
 
-  it should "capture generation with one SQL execution and no explicit transaction" in {
-    val db = new Fixture
-    val binding = digest()
-    val expectedGeneration = accepted(db.store.openSlot(binding))
-    val probe = new PerformanceProbe(db.dataSource)
-    val store = new JdbcBrowserSessions(probe.dataSource, db.realm, "session", () => db.clock.get(), db.hooks)
-    val (result, measured) = probe.measure(store.captureExistingSlotGeneration(binding))
-    result shouldBe Right(expectedGeneration)
-    measured.counts.sqlExecutions shouldBe 1L
-    measured.counts.commits shouldBe 0L
-    measured.counts.rollbacks shouldBe 0L
-    measured.counts.autoCommitChanges shouldBe 0L
-    measured.counts.connections shouldBe 1L
-    measured.activeConnectionsAfter shouldBe 0L
-  }
-
   it should "choose one activation across independent connections and reject a delayed competing cookie" in {
     val db = new Fixture
     val binding = digest()
-    val generation = accepted(db.store.openSlot(binding))
+    val generation = db.insertSlot(binding)
     val prepared = Vector.fill(8)(db.prepared(binding, generation))
-    prepared.foreach(db.persist)
-    concurrent(prepared.map(value => () => db.store.activate(value.tokenHash, binding))).map { results =>
+    prepared.foreach(db.persistNew)
+    concurrent(prepared.map(value => () => db.activate(value.tokenHash, binding))).map { results =>
       results.count(_.isRight) shouldBe 1
-      results.count(_ == Left(JdbcAuthError.StaleGeneration)) shouldBe 7
+      results.count(_ == Left(OperationError.HostDenied)) shouldBe 7
       val winner = prepared.zip(results).collectFirst { case (value, Right(_)) => value }.getOrElse(fail("No activation won"))
       prepared.filterNot(_ == winner).foreach { loser =>
-        db.store.validate(loser.tokenHash, binding) shouldBe Left(JdbcAuthError.StaleGeneration)
-        db.store.delivery(loser.completionId, binding) shouldBe Left(JdbcAuthError.StaleGeneration)
+        db.activate(loser.tokenHash, binding) shouldBe Left(OperationError.HostDenied)
       }
-      db.store.validate(winner.tokenHash, binding).isRight shouldBe true
+      db.activate(winner.tokenHash, binding).isRight shouldBe true
     }
   }
 
   it should "linearize logout against activation and keep every pending completion stale" in {
     val db = new Fixture
     val binding = digest()
-    val prepared = db.prepared(binding, accepted(db.store.openSlot(binding)))
-    db.persist(prepared)
+    val prepared = db.prepared(binding, db.insertSlot(binding))
+    db.persistNew(prepared)
     concurrent(Vector(
-      () => db.store.activate(prepared.tokenHash, binding).map(_ => ()),
-      () => db.store.logout(binding).map(_ => ())
+      () => db.activate(prepared.tokenHash, binding).map(_ => ()),
+      () => db.logout(binding).map(_ => ())
     )).map { results =>
       results(1) shouldBe Right(())
-      db.store.validate(prepared.tokenHash, binding) shouldBe Left(JdbcAuthError.StaleGeneration)
-      db.store.activate(prepared.tokenHash, binding) shouldBe Left(JdbcAuthError.StaleGeneration)
-      db.store.delivery(prepared.completionId, binding) shouldBe Left(JdbcAuthError.StaleGeneration)
+      db.activate(prepared.tokenHash, binding) shouldBe Left(OperationError.HostDenied)
     }
   }
 
   it should "reject a zero-row logout generation fence before dependent writes and roll back the transaction" in {
     val db = new Fixture
     val binding = digest()
-    val prepared = db.prepared(binding, accepted(db.store.openSlot(binding)))
-    db.persist(prepared)
-    val active = accepted(db.store.activate(prepared.tokenHash, binding))
-    val owner = UUID.randomUUID()
-    val epoch = accepted(db.store.claimView("logout-fence", binding, owner))
+    val prepared = db.prepared(binding, db.insertSlot(binding))
+    db.persistNew(prepared)
+    val active = accepted(db.activate(prepared.tokenHash, binding))
     var changedGeneration = false
     var dependentWrite = false
     val source = beforeStatements(db.dataSource) { (connection, sql) =>
@@ -656,51 +529,21 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
       if (normalized.startsWith("UPDATE spoonbill_browser_view")) dependentWrite = true
     }
     val probe = new PerformanceProbe(source)
-    val store = new JdbcBrowserSessions(probe.dataSource, db.realm, "session", () => db.clock.get(), db.hooks)
-    val (result, measured) = probe.measure(store.logout(binding))
+    val (result, measured) = probe.measure(db.transaction(db.store.logoutIn(_, binding), probe.dataSource))
     changedGeneration shouldBe true
-    result shouldBe Left(JdbcAuthError.StaleGeneration)
+    result shouldBe Left(OperationError.HostDenied)
     dependentWrite shouldBe false
     measured.counts.commits shouldBe 0L
     measured.counts.rollbacks shouldBe 1L
     measured.activeConnectionsAfter shouldBe 0L
-    db.store.captureExistingSlotGeneration(binding) shouldBe Right(active.generation)
-    db.store.validate(prepared.tokenHash, binding) shouldBe Right(active)
-    db.store.validateView("logout-fence", binding, owner, epoch) shouldBe Right(())
-  }
-
-  it should "roll back host evidence and framework preparation together" in {
-    val db = new Fixture
-    val binding = digest()
-    val prepared = db.prepared(binding, accepted(db.store.openSlot(binding)))
-    Using.resource(db.dataSource.getConnection) { connection =>
-      connection.setAutoCommit(false)
-      db.insertHost(connection, prepared)
-      db.store.prepare(connection, prepared)
-      connection.rollback()
-    }
-    db.hostFlag(prepared.hostSessionId, "valid") shouldBe None
-    db.store.delivery(prepared.completionId, binding) shouldBe Left(JdbcAuthError.NotFound)
-    db.store.activate(prepared.tokenHash, binding) shouldBe Left(JdbcAuthError.NotFound)
-  }
-
-  it should "abort stale preparation and refuse an autocommit transaction" in {
-    val db = new Fixture
-    val binding = digest()
-    val prepared = db.prepared(binding, accepted(db.store.openSlot(binding)))
-    accepted(db.store.logout(binding))
-    intercept[JdbcAuthException](db.persist(prepared)).error shouldBe JdbcAuthError.StaleGeneration
-    db.hostFlag(prepared.hostSessionId, "valid") shouldBe None
-    Using.resource(db.dataSource.getConnection) { connection =>
-      intercept[JdbcAuthException](db.store.prepare(connection, prepared)).error shouldBe JdbcAuthError.TransactionRequired
-    }
+    db.activate(prepared.tokenHash, binding) shouldBe Right(active)
   }
 
   it should "roll back framework activation when host acknowledgment fails and allow safe recovery" in {
     val db = new Fixture
     val binding = digest()
-    val prepared = db.prepared(binding, accepted(db.store.openSlot(binding)))
-    db.persist(prepared)
+    val prepared = db.prepared(binding, db.insertSlot(binding))
+    db.persistNew(prepared)
     val failingHooks = new HostSessionHooks {
       def isCurrent(connection: Connection, id: UUID, now: Instant): Boolean = db.hooks.isCurrent(connection, id, now)
       def acknowledge(connection: Connection, completion: UUID, session: UUID, now: Instant): Unit = {
@@ -708,55 +551,17 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
         throw new IllegalStateException("Simulated host acknowledgment failure")
       }
     }
-    val failing = new JdbcBrowserSessions(db.dataSource, db.realm, "session", () => db.clock.get(), failingHooks)
-    failing.activate(prepared.tokenHash, binding) shouldBe Left(JdbcAuthError.StorageFailure)
+    val failing = new JdbcBrowserSessions(db.realm, "session", () => db.clock.get(), failingHooks)
+    db.transaction(failing.activateIn(_, prepared.tokenHash, binding)) shouldBe Left(OperationError.StorageFailure)
     db.hostFlag(prepared.hostSessionId, "acknowledged") shouldBe Some(false)
-    db.store.validate(prepared.tokenHash, binding) shouldBe Left(JdbcAuthError.StaleGeneration)
-    db.store.delivery(prepared.completionId, binding).isRight shouldBe true
-    db.store.activate(prepared.tokenHash, binding).isRight shouldBe true
-  }
-
-  it should "reject wrong-browser proof, realm mismatch, expiration and revoked host policy" in {
-    val db = new Fixture
-    val binding = digest()
-    val prepared = db.prepared(binding, accepted(db.store.openSlot(binding)))
-    db.persist(prepared)
-    db.store.delivery(prepared.completionId, digest()) shouldBe Left(JdbcAuthError.BindingMismatch)
-    db.store.activate(prepared.tokenHash, digest()) shouldBe Left(JdbcAuthError.BindingMismatch)
-    val otherRealm = new JdbcBrowserSessions(db.dataSource, "another-" + db.realm, "session", () => db.clock.get(), db.hooks)
-    otherRealm.activate(prepared.tokenHash, binding) shouldBe Left(JdbcAuthError.NotFound)
-    db.clock.set(prepared.completionExpiresAt)
-    db.store.activate(prepared.tokenHash, binding) shouldBe Left(JdbcAuthError.Expired)
-    db.clock.set(initialTime)
-    accepted(db.store.activate(prepared.tokenHash, binding))
-    Using.resource(db.dataSource.getConnection) { connection =>
-      Using.resource(connection.prepareStatement("UPDATE spoonbill_jdbc_test_host SET valid = FALSE WHERE session_id = ?")) { query =>
-        query.setObject(1, prepared.hostSessionId); query.executeUpdate()
-      }
-    }
-    db.store.validate(prepared.tokenHash, binding) shouldBe Left(JdbcAuthError.HostDenied)
-  }
-
-  it should "reject framework revocation and exact session expiry after activation" in {
-    val db = new Fixture
-    val binding = digest()
-    val first = db.prepared(binding, accepted(db.store.openSlot(binding)))
-    db.persist(first)
-    accepted(db.store.activate(first.tokenHash, binding))
-    accepted(db.store.revoke(first.hostSessionId))
-    db.store.validate(first.tokenHash, binding) shouldBe Left(JdbcAuthError.Revoked)
-    val second = db.prepared(binding, accepted(db.store.openSlot(binding)))
-    db.persist(second)
-    accepted(db.store.activate(second.tokenHash, binding))
-    db.clock.set(second.sessionExpiresAt)
-    db.store.validate(second.tokenHash, binding) shouldBe Left(JdbcAuthError.Expired)
+    db.activate(prepared.tokenHash, binding).isRight shouldBe true
   }
 
   it should "resample trusted time after host locking before activating an expired completion" in {
     val db = new Fixture
     val binding = digest()
-    val prepared = db.prepared(binding, accepted(db.store.openSlot(binding)))
-    db.persist(prepared)
+    val prepared = db.prepared(binding, db.insertSlot(binding))
+    db.persistNew(prepared)
     val first = new AtomicBoolean(true)
     val delayed = new HostSessionHooks {
       def isCurrent(connection: Connection, session: UUID, now: Instant): Boolean = {
@@ -767,71 +572,10 @@ class JdbcBrowserSessionsSpec extends AsyncFlatSpec with Matchers {
       def acknowledge(connection: Connection, completion: UUID, session: UUID, now: Instant): Unit =
         db.hooks.acknowledge(connection, completion, session, now)
     }
-    val store = new JdbcBrowserSessions(db.dataSource, db.realm, "session", () => db.clock.get(), delayed)
-    store.activate(prepared.tokenHash, binding) shouldBe Left(JdbcAuthError.Expired)
+    val store = new JdbcBrowserSessions(db.realm, "session", () => db.clock.get(), delayed)
+    db.transaction(store.activateIn(_, prepared.tokenHash, binding)) shouldBe Left(OperationError.Expired)
     db.hostFlag(prepared.hostSessionId, "acknowledged") shouldBe Some(false)
-    accepted(db.store.openSlot(binding)) shouldBe prepared.expectedSlotGeneration
+    db.transaction(db.store.slot(_, binding).map(_.generation)) shouldBe Right(Some(prepared.expectedSlotGeneration))
   }
 
-  "Durable view ownership" should "fence overlapping owners across connections and reject stale cleanup" in {
-    val db = new Fixture
-    val binding = digest()
-    accepted(db.store.openSlot(binding))
-    val oldOwner = UUID.randomUUID()
-    val oldEpoch = accepted(db.store.claimView("same-view", binding, oldOwner))
-    val owners = Vector.fill(8)(UUID.randomUUID())
-    concurrent(owners.map(owner => () => db.store.claimView("same-view", binding, owner))).map { results =>
-      results.forall(_.isRight) shouldBe true
-      val fences = owners.zip(results.map(accepted(_)))
-      fences.count { case (owner, epoch) => db.store.validateView("same-view", binding, owner, epoch).isRight } shouldBe 1
-      db.store.validateView("same-view", binding, oldOwner, oldEpoch) shouldBe Left(JdbcAuthError.StaleViewFence)
-      db.store.releaseView("same-view", binding, oldOwner, oldEpoch) shouldBe Left(JdbcAuthError.StaleViewFence)
-      val newest = fences.maxBy(_._2)
-      db.store.validateView("same-view", binding, newest._1, newest._2) shouldBe Right(())
-    }
-  }
-
-  it should "enforce the active-view cap and preserve binding and epoch history after release" in {
-    val db = new Fixture
-    val store = new JdbcBrowserSessions(db.dataSource, db.realm, "session", () => db.clock.get(), db.hooks, maxActiveViews = 1)
-    val binding = digest()
-    val otherBinding = digest()
-    accepted(store.openSlot(binding))
-    accepted(store.openSlot(otherBinding))
-    val owner = UUID.randomUUID()
-    val epoch = accepted(store.claimView("first", binding, owner))
-    store.claimView("second", binding, UUID.randomUUID()) shouldBe Left(JdbcAuthError.ViewCapacityExceeded)
-    store.claimView("first", otherBinding, UUID.randomUUID()) shouldBe Left(JdbcAuthError.BindingMismatch)
-    accepted(store.releaseView("first", binding, owner, epoch))
-    val newOwner = UUID.randomUUID()
-    val newEpoch = accepted(store.claimView("first", binding, newOwner))
-    newEpoch should be > epoch
-    store.validateView("first", binding, owner, epoch) shouldBe Left(JdbcAuthError.StaleViewFence)
-    store.validateView("first", binding, newOwner, newEpoch) shouldBe Right(())
-    store.claimView("bad\nview", binding, UUID.randomUUID()) shouldBe Left(JdbcAuthError.InvalidViewId)
-  }
-
-  it should "release the final view epoch only for its current owner and retain the exhausted fence" in {
-    val db = new Fixture
-    val binding = digest()
-    val owner = UUID.randomUUID()
-    val other = UUID.randomUUID()
-    val store = new JdbcBrowserSessions(db.dataSource, db.realm, "session", () => db.clock.get(), db.hooks, maxActiveViews = 1)
-    accepted(store.openSlot(binding))
-    val firstEpoch = accepted(store.claimView("last-epoch", binding, owner))
-    Using.resource(db.dataSource.getConnection) { connection =>
-      Using.resource(connection.prepareStatement("""UPDATE spoonbill_browser_view SET epoch = ?
-        WHERE realm = ? AND cookie_namespace = 'session' AND view_id = 'last-epoch'""")) { query =>
-        query.setLong(1, Long.MaxValue); query.setString(2, db.realm)
-        query.executeUpdate() shouldBe 1
-      }
-    }
-
-    store.releaseView("last-epoch", binding, other, Long.MaxValue) shouldBe Left(JdbcAuthError.StaleViewFence)
-    store.releaseView("last-epoch", binding, owner, firstEpoch) shouldBe Left(JdbcAuthError.StaleViewFence)
-    store.releaseView("last-epoch", binding, owner, Long.MaxValue) shouldBe Right(())
-    store.validateView("last-epoch", binding, owner, Long.MaxValue) shouldBe Left(JdbcAuthError.StaleViewFence)
-    store.claimView("last-epoch", binding, other) shouldBe Left(JdbcAuthError.GenerationExhausted)
-    store.claimView("another-view", binding, other) shouldBe Right(1L)
-  }
 }

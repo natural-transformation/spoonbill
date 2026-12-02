@@ -12,6 +12,7 @@ import javax.sql.DataSource
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.util.Using
+import spoonbill.security.transaction.OperationError
 
 /**
  * Counts establish the checkpoint contract, not a latency/throughput benchmark.
@@ -212,7 +213,7 @@ class JdbcBrowserClockSpec extends AnyFlatSpec with Matchers {
     resume.countDown()
     // The waiting caller fails with the renewal instead of retrying it in turn.
     for (outcome <- Seq(first.outcome, second.outcome))
-      outcome.left.toOption.collect { case error: JdbcAuthException => error.error } shouldBe Some(JdbcAuthError.StorageFailure)
+      outcome.left.toOption.collect { case error: JdbcAuthException => error.error } shouldBe Some(OperationError.StorageFailure)
     db.counts shouldBe (2, 1, 1)
     // A caller that starts after the failure retries normally.
     db.time.set(start.plusMillis(3))
@@ -244,7 +245,7 @@ class JdbcBrowserClockSpec extends AnyFlatSpec with Matchers {
     val clock = db.clock()
     clock.now() shouldBe start
     db.time.set(start.plusSeconds(1)); db.failAcquire.set(true)
-    intercept[JdbcAuthException](clock.now()).error shouldBe JdbcAuthError.StorageFailure
+    intercept[JdbcAuthException](clock.now()).error shouldBe OperationError.StorageFailure
     db.time.set(start.minusSeconds(1))
     clock.now() shouldBe start.plusSeconds(1)
     db.counts shouldBe (3, 2, 2)
@@ -255,7 +256,7 @@ class JdbcBrowserClockSpec extends AnyFlatSpec with Matchers {
     val clock = db.clock()
     clock.now() shouldBe start
     db.time.set(start.plusSeconds(1)); db.loseCommitAcknowledgement.set(true)
-    intercept[JdbcAuthException](clock.now()).error shouldBe JdbcAuthError.StorageFailure
+    intercept[JdbcAuthException](clock.now()).error shouldBe OperationError.StorageFailure
     db.time.set(start.minusSeconds(1))
     clock.now() shouldBe start.plusSeconds(1)
     db.counts shouldBe (3, 3, 3)
@@ -472,7 +473,7 @@ class JdbcBrowserClockSpec extends AnyFlatSpec with Matchers {
         throw new SQLException("Synthetic failure after the locked sample")
     }
     f.time.set(start.plusSeconds(4))
-    intercept[JdbcAuthException](clock.checkpoint()).error shouldBe JdbcAuthError.StorageFailure
+    intercept[JdbcAuthException](clock.checkpoint()).error shouldBe OperationError.StorageFailure
     f.stored shouldBe start
     // The process never returns less than a time it sampled, also after the wall clock moves back.
     f.time.set(start.plusSeconds(1))
@@ -486,12 +487,12 @@ class JdbcBrowserClockSpec extends AnyFlatSpec with Matchers {
     clock.checkpoint() shouldBe start
     f.time.set(start.plusSeconds(1))
     f.loseCommitAcknowledgement.set(true)
-    intercept[JdbcAuthException](clock.checkpoint()).error shouldBe JdbcAuthError.StorageFailure
+    intercept[JdbcAuthException](clock.checkpoint()).error shouldBe OperationError.StorageFailure
     // The commit reached the server, so even an earlier wall clock now gets that floor.
     f.time.set(start)
     clock.checkpoint() shouldBe start.plusSeconds(1)
     f.failAcquire.set(true)
-    intercept[JdbcAuthException](clock.checkpoint()).error shouldBe JdbcAuthError.StorageFailure
+    intercept[JdbcAuthException](clock.checkpoint()).error shouldBe OperationError.StorageFailure
   }
 
   private class ClockLifecycleFaults(
@@ -568,7 +569,7 @@ class JdbcBrowserClockSpec extends AnyFlatSpec with Matchers {
       new JdbcBrowserClock(f.source, f.realm, "session", () => start).now() shouldBe start
       Using.resource(new ClockLifecycleFaults(f, commitFails = true, abortFails = abortFails)) { fault =>
         val clock = new JdbcBrowserClock(fault.source, f.realm, "session", () => start.plusSeconds(61))
-        intercept[JdbcAuthException](clock.now()).error shouldBe JdbcAuthError.StorageFailure
+        intercept[JdbcAuthException](clock.now()).error shouldBe OperationError.StorageFailure
         fault.aborts.get() shouldBe 1
         fault.closes.get() shouldBe (if (abortFails) 0 else 1)
         fault.physical.get().get.isClosed shouldBe !abortFails
@@ -581,7 +582,7 @@ class JdbcBrowserClockSpec extends AnyFlatSpec with Matchers {
     val f = new Fixture
     Using.resource(new ClockLifecycleFaults(f, rollbackFails = true, abortFails = true)) { fault =>
       val clock = new JdbcBrowserClock(fault.source, f.realm, "session", () => start)
-      intercept[JdbcAuthException](clock.now()).error shouldBe JdbcAuthError.StorageFailure
+      intercept[JdbcAuthException](clock.now()).error shouldBe OperationError.StorageFailure
       fault.aborts.get() shouldBe 1
       fault.closes.get() shouldBe 0
       fault.physical.get().get.isClosed shouldBe false

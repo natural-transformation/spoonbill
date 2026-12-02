@@ -5,13 +5,7 @@ import java.time.Instant
 import java.util.UUID
 import spoonbill.core.auth.HostPrincipalStamp
 import spoonbill.core.security.Sha256Digest
-
-enum JdbcAuthError {
-  case InvalidConfiguration, TransactionRequired, NotFound, BindingMismatch
-  case Expired, Revoked, StaleGeneration, AlreadyAcknowledged, Conflict, HostDenied
-  case GenerationExhausted, StorageFailure
-  case InvalidViewId, StaleViewFence, ViewCapacityExceeded
-}
+import spoonbill.security.transaction.OperationError
 
 final case class PreparedBrowserSession(
   completionId: UUID,
@@ -27,7 +21,6 @@ final case class PreparedBrowserSession(
 }
 
 final case class PreparedReceipt(completionId: UUID, hostSessionId: UUID, expectedSlotGeneration: Long)
-final case class DeliveryPermit(completionId: UUID, hostCompletionId: UUID, hostSessionId: UUID)
 final case class ActiveBrowserSession(hostSessionId: UUID, generation: Long, expiresAt: Instant)
 
 /**
@@ -35,9 +28,9 @@ final case class ActiveBrowserSession(hostSessionId: UUID, generation: Long, exp
  * escape that transaction so rejected preparation also rolls back factor
  * consumption, host session/completion rows and audit writes.
  */
-final class JdbcAuthException(val error: JdbcAuthError, cause: Throwable)
+private[jdbc] final class JdbcAuthException(val error: OperationError, cause: Throwable)
     extends RuntimeException(s"Browser session operation rejected: $error", cause) {
-  def this(error: JdbcAuthError) = this(error, null)
+  def this(error: OperationError) = this(error, null)
 }
 
 /**

@@ -2,7 +2,6 @@ package bench
 
 import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
 import java.security.MessageDigest
-import java.time.Instant
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 import org.apache.pekko.actor.ActorSystem
@@ -15,10 +14,9 @@ import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.util.Using
 import spoonbill.auth.*
-import spoonbill.core.auth.{BrowserConfiguration, BrowserOwnership}
+import spoonbill.core.auth.BrowserConfiguration
 import spoonbill.pekko.*
 import spoonbill.recovery.{PayloadRecovery, PayloadSnapshotBinding, RecoveryStatistics}
-import spoonbill.security.jdbc.*
 import spoonbill.server.*
 import spoonbill.snapshot.{SchemaId, SchemaVersion, SnapshotFormat, SnapshotLimits, StateSchema}
 import spoonbill.state.javaSerialization.*
@@ -84,16 +82,7 @@ object SnapshotMain {
     val blocking = ExecutionContext.fromExecutorService(Executors.newFixedThreadPool(16))
     // Benchmark-only key; never use a fixed key for real deployments.
     val key = MessageDigest.getInstance("SHA-256").digest("bench-only".getBytes("UTF-8"))
-    val persistence = new JdbcBrowserPersistence[Future, String](
-      counted,
-      blocking,
-      GuardedMain.scope.realm,
-      GuardedMain.scope.cookieNamespace,
-      () => Instant.now(),
-      new BenchLogin.Host,
-      aesGcmVault(key),
-      BrowserOwnership.ExclusiveScope
-    )
+    val persistence = serialJdbc(counted, blocking, new BenchLogin.Host, aesGcmVault(key))
     val payloads = new BenchPayloadStore(source, blocking, payloadDelayMs)
     // The provider's explicit migration, through V7, and the bench payload table, once.
     Using.resource(source.getConnection) { connection =>

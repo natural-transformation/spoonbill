@@ -408,7 +408,7 @@ transaction.
 A later opt-in covers it. With a `JdbcHeldHostSessions` host, the check of an
 authenticated `SharedViews` view takes one short row-locked checkpoint instead
 of one upsert per time sample, and
-`JdbcBrowserPersistence.sharedViewsWithConcurrentChecks` runs such checks under
+`JdbcOwnershipMode.SharedHeld(heldHost, Some(checks))` runs such checks under
 the shared realm lock. Their checkpoints still serialize on the clock row, but
 only for that one short transaction. See
 [Concurrent authority checks](browser-authentication.md#concurrent-authority-checks).

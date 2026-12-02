@@ -52,77 +52,34 @@ import spoonbill.server.{BrowserBindingSecret, BrowserSecrets, BrowserSessionTok
  * The original ceremony row is also the admission/recovery fence; no operation
  * execution ledger or reusable execution authority is created by login.
  *
- * Locks are realm admission -> ceremony -> host -> slot -> view. All operations
- * within a realm are serialized by a transaction advisory lock, including
- * capacity checks; callers of transact must acquire host locks only inside its
- * callback. The explicit durable clock uses an independent reserved connection
- * and therefore survives domain rollback and process restart. Set
- * ownership=BrowserOwnership.SharedViews when multiple providers share this
- * scope: each view is fenced independently, clock observations always consult
- * storage, and claim admission rejects delayed acquisitions overtaken by
- * another owner. With SharedViews and a JdbcHeldHostSessions host, the check
- * of a view captured as authenticated resolves the host once and decides
- * expiry at one durable clock checkpoint; other flows keep resolve and the
- * ordinary clock. Pass concurrentChecks to let the coordinator run authority
- * checks concurrently under a shared realm lock; see JdbcConcurrentChecks. A
- * SharedViews provider opts in through
- * JdbcBrowserPersistence.sharedViewsWithConcurrentChecks instead.
+ * Locks are realm admission -> ceremony -> host -> slot -> view. A transaction advisory lock
+ * serializes writers and capacity checks within a realm. Eligible concurrent
+ * checks share that lock. Callers of transact acquire host locks inside its callback. The explicit durable clock uses an independent reserved connection
+ * and therefore survives domain rollback and process restart. The ownership mode
+ * selects the host resolution contract and optional check concurrency.
  */
-final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
+final class JdbcBrowserPersistence[F[_], P](
   source: DataSource,
   blockingContext: ExecutionContext,
   val realm: String,
   val namespace: String,
   clock: () => Instant,
-  host: JdbcHostSessions[P],
+  mode: JdbcOwnershipMode[P],
   vault: CredentialVault,
-  ownership: BrowserOwnership,
-  limits: BrowserPersistenceLimits,
-  existingRunner: Option[TransactionExecutor[F, Direct, Connection]],
-  clockSource: Option[DataSource],
-  newId: () => UUID,
-  concurrentChecks: Option[JdbcConcurrentChecks],
-  // Set only by sharedViewsWithConcurrentChecks: SharedViews with concurrentChecks.
-  sharedConcurrentChecks: Boolean
+  limits: BrowserPersistenceLimits = BrowserPersistenceLimits(),
+  existingRunner: Option[TransactionExecutor[F, Direct, Connection]] = None,
+  clockSource: Option[DataSource] = None,
+  newId: () => UUID = () => UUID.randomUUID()
 )(using F: Effect[F])
     extends ReplacementBrowserPersistence[F, Direct, P] {
+  private val host = mode.host
+  private val ownership = mode.ownership
+  private val concurrentChecks = mode.concurrentChecks
+  private val heldHost = mode match {
+    case JdbcOwnershipMode.SharedHeld(host, _) => Some(host)
+    case _                                     => None
+  }
 
-  /** The public constructor. concurrentChecks refuses SharedViews ownership. */
-  def this(
-    source: DataSource,
-    blockingContext: ExecutionContext,
-    realm: String,
-    namespace: String,
-    clock: () => Instant,
-    host: JdbcHostSessions[P],
-    vault: CredentialVault,
-    ownership: BrowserOwnership,
-    limits: BrowserPersistenceLimits = BrowserPersistenceLimits(),
-    existingRunner: Option[TransactionExecutor[F, Direct, Connection]] = None,
-    clockSource: Option[DataSource] = None,
-    newId: () => UUID = () => UUID.randomUUID(),
-    concurrentChecks: Option[JdbcConcurrentChecks] = None
-  )(using F: Effect[F]) =
-    this(source, blockingContext, realm, namespace, clock, host, vault, ownership, limits, existingRunner, clockSource,
-      newId, concurrentChecks, false)
-
-  /** The constructor of earlier releases, kept for binary compatibility. */
-  def this(
-    source: DataSource,
-    blockingContext: ExecutionContext,
-    realm: String,
-    namespace: String,
-    clock: () => Instant,
-    host: JdbcHostSessions[P],
-    vault: CredentialVault,
-    ownership: BrowserOwnership,
-    limits: BrowserPersistenceLimits,
-    existingRunner: Option[TransactionExecutor[F, Direct, Connection]],
-    clockSource: Option[DataSource],
-    newId: () => UUID
-  )(using Effect[F]) =
-    this(source, blockingContext, realm, namespace, clock, host, vault, ownership, limits, existingRunner, clockSource,
-      newId, None, false)
   final class Transaction private[JdbcBrowserPersistence] (raw: Connection) {
     private val thread = Thread.currentThread()
     private var active = true
@@ -142,15 +99,6 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     finally tx.close()
   }
   require(realm.matches("[A-Za-z0-9_.-]{1,96}") && namespace.matches("[A-Za-z0-9_.-]{1,96}"))
-  require(
-    concurrentChecks.isEmpty || ownership != BrowserOwnership.SharedViews || sharedConcurrentChecks,
-    "Concurrent checks with SharedViews ownership need JdbcBrowserPersistence.sharedViewsWithConcurrentChecks"
-  )
-  require(
-    !sharedConcurrentChecks || (ownership == BrowserOwnership.SharedViews && concurrentChecks.nonEmpty &&
-      host.isInstanceOf[JdbcHeldHostSessions[?]]),
-    "Shared-view concurrent checks need SharedViews ownership, a concurrent-checks setting and a held host"
-  )
   require(
     concurrentChecks.forall(setting => clockSource.forall(_ eq setting.clockSource)),
     "Concurrent checks name the reserved clock source; do not pass a different clockSource"
@@ -284,18 +232,6 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
       query.setString(1, realmKey)
       Using.resource(query.executeQuery())(_.next()); ()
     }
-  private def browserError(error: JdbcAuthError): OperationError = error match {
-    case JdbcAuthError.Expired                                                  => OperationError.Expired
-    case JdbcAuthError.NotFound                                                 => OperationError.NotPrepared
-    case JdbcAuthError.StorageFailure                                           => OperationError.StorageFailure
-    case JdbcAuthError.ViewCapacityExceeded | JdbcAuthError.GenerationExhausted => OperationError.CapacityExceeded
-    case JdbcAuthError.InvalidConfiguration | JdbcAuthError.InvalidViewId       => OperationError.InvalidDefinition
-    case JdbcAuthError.TransactionRequired                                      => OperationError.TransactionRequired
-    case JdbcAuthError.AlreadyAcknowledged                                      => OperationError.PermitUsed
-    case JdbcAuthError.Conflict                                                 => OperationError.CapacityOrConflict
-    case JdbcAuthError.BindingMismatch | JdbcAuthError.Revoked | JdbcAuthError.StaleGeneration |
-        JdbcAuthError.StaleViewFence | JdbcAuthError.HostDenied => OperationError.HostDenied
-  }
   private def failure(value: TransactionFailure): BrowserFailure = value match {
     case TransactionFailure.Rejected(OperationError.Expired)                                   => BrowserFailure.Expired
     case TransactionFailure.Rejected(OperationError.NotPrepared)                               => BrowserFailure.Missing
@@ -382,7 +318,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
         // present: an insert may still roll back with this transaction.
         if (retention.enable(connection)) enrolled.set(true)
         body(connection)
-      } catch { case error: JdbcAuthException => reject(browserError(error.error)) }
+      } catch { case error: JdbcAuthException => reject(error.error) }
     }
   }
   private def run[A](body: Connection => A): F[Either[BrowserFailure, A]] =
@@ -430,7 +366,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
           catch {
             case error: JdbcAuthException =>
               if (deadlock(error)) aborted.set(true)
-              reject(browserError(error.error))
+              reject(error.error)
             case error: SQLException if deadlock(error) =>
               aborted.set(true)
               throw error
@@ -497,7 +433,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
     }
   }
   private val browser =
-    new JdbcBrowserSessions(source, realm, namespace, () => now(), hooks, limits.activeViewsPerBinding, managedLifecycle = true)
+    new JdbcBrowserSessions(realm, namespace, () => now(), hooks)
 
   /** Explicit deployment migration; never run implicitly from a request. */
   def initialize(connection: Connection): Unit = {
@@ -656,15 +592,6 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
         touchBinding(connection, captured.binding)
         fresh -> revision.getOrElse(reject(OperationError.StorageFailure))
     }
-  }
-
-  /**
-   * A host that holds its resolution, when this provider shares views: its
-   * authenticated checks then resolve the host once and decide at one instant.
-   */
-  private val heldHost: Option[JdbcHeldHostSessions[P]] = host match {
-    case held: JdbcHeldHostSessions[P] @unchecked if ownership == BrowserOwnership.SharedViews => Some(held)
-    case _                                                                                   => None
   }
 
   /** Decided from the captured view alone, before any host code runs. */
@@ -1205,7 +1132,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
         if (ownedViews.get(id).exists(_.epoch == view.epoch)) ownedViews -= id
       }
     case Left(TransactionFailure.Rejected(OperationError.ScopeClosed)) => ()
-    case Left(_)                                                       => throw new JdbcAuthException(JdbcAuthError.StorageFailure)
+    case Left(_)                                                       => throw new JdbcAuthException(OperationError.StorageFailure)
   }
 
   private def readCeremony(connection: Connection, id: CeremonyId): BrowserCeremonyRecord =
@@ -2237,7 +2164,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
         maintaining.set(false)
         result match {
           case Right(_) | Left(TransactionFailure.Rejected(OperationError.ScopeClosed)) => ()
-          case Left(_)                                                                  => throw new JdbcAuthException(JdbcAuthError.StorageFailure)
+          case Left(_)                                                                  => throw new JdbcAuthException(OperationError.StorageFailure)
         }
       }) { case NonFatal(error) => maintaining.set(false); F.fail(error) }
   }
@@ -2261,7 +2188,7 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
             val retained = lifecycle.synchronized(ownedViews)
             if (retained.nonEmpty)
               JdbcTransactions
-                .run[JdbcAuthError, Unit](source, JdbcAuthError.StorageFailure, JdbcAuthError.StorageFailure) {
+                .run[OperationError, Unit](source, OperationError.StorageFailure, OperationError.StorageFailure) {
                   connection =>
                     realmLock(connection)
                     retained.foreach { case ((id, _), value) =>
@@ -2307,45 +2234,6 @@ final class JdbcBrowserPersistence[F[_], P] private[jdbc] (
   )
 }
 
-object JdbcBrowserPersistence {
-
-  /**
-   * A SharedViews provider whose eligible checks run concurrently. A check of
-   * a view captured as authenticated, through authorize, output admission or a
-   * guarded write observation, takes the realm lock in shared mode once the
-   * realm is enrolled; it resolves the held host once and takes one short
-   * row-locked clock checkpoint on checks.clockSource. Enrollment, every other
-   * check and every writer, including takeover, logout, snapshot saves and host
-   * transactions, keep the exclusive realm lock, so nodes without this opt-in
-   * stay ordered against these checks. The coordinator runs checks in read
-   * turns keyed by the browser binding, at most checks.maxConcurrentChecks at
-   * once plus one for maintenance.
-   *
-   * The host must be safe for concurrent calls and lock its rows in one global
-   * order before the framework's slot and view locks. A check aborted by a
-   * PostgreSQL deadlock is retried once, only while its accepted hook has not
-   * started. Size the main pool and the blocking executor for the cap plus
-   * maintenance and one writer, give the reserved clock source its own
-   * capacity, and bound connection acquisition, statement, lock and socket
-   * waits on both.
-   */
-  def sharedViewsWithConcurrentChecks[F[_], P](
-    source: DataSource,
-    blockingContext: ExecutionContext,
-    realm: String,
-    namespace: String,
-    clock: () => Instant,
-    host: JdbcHeldHostSessions[P],
-    vault: CredentialVault,
-    checks: JdbcConcurrentChecks,
-    limits: BrowserPersistenceLimits = BrowserPersistenceLimits(),
-    existingRunner: Option[TransactionExecutor[F, Direct, Connection]] = None,
-    newId: () => UUID = () => UUID.randomUUID()
-  )(using Effect[F]): JdbcBrowserPersistence[F, P] =
-    new JdbcBrowserPersistence(source, blockingContext, realm, namespace, clock, host, vault,
-      BrowserOwnership.SharedViews, limits, existingRunner, None, newId, Some(checks), sharedConcurrentChecks = true)
-}
-
 /**
  * The JDBC provider's opt-in to concurrent authority checks. The coordinator
  * then runs checks in concurrent read turns, keyed by the browser binding, at
@@ -2354,10 +2242,8 @@ object JdbcBrowserPersistence {
  * reserved clock connection source, so a check that commits a clock checkpoint
  * never needs a second main-pool connection while it holds one; bound its own
  * pool, statement, lock and socket timeouts. Size the main pool for the cap
- * plus one, plus one exclusive writer. Hosts must make resolve safe for
- * concurrent calls and lock host rows in one global order. The provider's
- * concurrentChecks parameter refuses SharedViews ownership; such a provider
- * opts in through JdbcBrowserPersistence.sharedViewsWithConcurrentChecks.
+ * plus one, plus one exclusive writer. Hosts must support concurrent
+ * calls and lock host rows in one global order before framework slot and view locks.
  */
 final case class JdbcConcurrentChecks(clockSource: DataSource, maxConcurrentChecks: Int) {
   require(maxConcurrentChecks > 0, "maxConcurrentChecks must be positive")

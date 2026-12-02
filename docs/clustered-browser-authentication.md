@@ -95,10 +95,10 @@ payloads in its own PostgreSQL table through a fencing adapter.
 
 ## Application integration
 
-Configure each web node with `ownership = BrowserOwnership.SharedViews`. This selects
+Configure each web node with `JdbcOwnershipMode.Shared(host)` or
+`JdbcOwnershipMode.SharedHeld(heldHost)`. Both select
 shared expiry observations and fenced view operations. Use
-`BrowserOwnership.ExclusiveScope` only when the whole scope has one live owner.
-The closed enum replaces the Boolean assertion and conflicting capability flags.
+`JdbcOwnershipMode.Exclusive(host)` only when the whole scope has one live owner.
 Keep the same database
 schema, realm, cookie names, origins, vault keys and host policy on every node.
 All authority writes still obey the JDBC provider's transaction/lock contract.

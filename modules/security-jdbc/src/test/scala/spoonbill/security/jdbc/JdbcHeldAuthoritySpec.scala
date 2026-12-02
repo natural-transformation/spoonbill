@@ -4,6 +4,7 @@ import java.time.Instant
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import spoonbill.security.jdbc.JdbcHeldAuthority.HostDeadlines
+import spoonbill.security.transaction.OperationError
 
 /** The pure rules of a held shared-view check: one instant decides every time rule. */
 class JdbcHeldAuthoritySpec extends AnyFlatSpec with Matchers {
@@ -13,29 +14,29 @@ class JdbcHeldAuthoritySpec extends AnyFlatSpec with Matchers {
   private val session = Right("active")
 
   "A held check" should "fail every deadline at equality and pass one nanosecond before it" in {
-    JdbcHeldAuthority.decide(at, open, session, at) shouldBe Left(JdbcAuthError.Expired)
+    JdbcHeldAuthority.decide(at, open, session, at) shouldBe Left(OperationError.Expired)
     JdbcHeldAuthority.decide(at.plusNanos(1), open, session, at) shouldBe session
-    JdbcHeldAuthority.decide(far, HostDeadlines(at, far), session, at) shouldBe Left(JdbcAuthError.HostDenied)
+    JdbcHeldAuthority.decide(far, HostDeadlines(at, far), session, at) shouldBe Left(OperationError.HostDenied)
     JdbcHeldAuthority.decide(far, HostDeadlines(at.plusNanos(1), far), session, at) shouldBe session
-    JdbcHeldAuthority.decide(far, HostDeadlines(far, at), session, at) shouldBe Left(JdbcAuthError.HostDenied)
+    JdbcHeldAuthority.decide(far, HostDeadlines(far, at), session, at) shouldBe Left(OperationError.HostDenied)
     JdbcHeldAuthority.decide(far, HostDeadlines(far, at.plusNanos(1)), session, at) shouldBe session
   }
 
   it should "report expiry before a host denial, and a host denial before a structural failure" in {
-    val missing = Left(JdbcAuthError.NotFound)
-    JdbcHeldAuthority.decide(at, HostDeadlines(at, at), missing, at) shouldBe Left(JdbcAuthError.Expired)
-    JdbcHeldAuthority.decide(far, HostDeadlines(at, far), missing, at) shouldBe Left(JdbcAuthError.HostDenied)
+    val missing = Left(OperationError.NotPrepared)
+    JdbcHeldAuthority.decide(at, HostDeadlines(at, at), missing, at) shouldBe Left(OperationError.Expired)
+    JdbcHeldAuthority.decide(far, HostDeadlines(at, far), missing, at) shouldBe Left(OperationError.HostDenied)
     JdbcHeldAuthority.decide(far, open, missing, at) shouldBe missing
   }
 
   it should "let only session expiry outrank a stable host denial" in {
-    JdbcHeldAuthority.denied(at, at) shouldBe JdbcAuthError.Expired
-    JdbcHeldAuthority.denied(at.plusNanos(1), at) shouldBe JdbcAuthError.HostDenied
+    JdbcHeldAuthority.denied(at, at) shouldBe OperationError.Expired
+    JdbcHeldAuthority.denied(at.plusNanos(1), at) shouldBe OperationError.HostDenied
   }
 
-  it should "decide a binding mismatch and a revoked token row without an instant, binding first" in {
-    JdbcHeldAuthority.untimed(bindingMatches = false, revoked = true) shouldBe Some(JdbcAuthError.BindingMismatch)
-    JdbcHeldAuthority.untimed(bindingMatches = true, revoked = true) shouldBe Some(JdbcAuthError.Revoked)
+  it should "decide a binding mismatch and a revoked token row without sampling the clock" in {
+    JdbcHeldAuthority.untimed(bindingMatches = false, revoked = true) shouldBe Some(OperationError.HostDenied)
+    JdbcHeldAuthority.untimed(bindingMatches = true, revoked = true) shouldBe Some(OperationError.HostDenied)
     JdbcHeldAuthority.untimed(bindingMatches = true, revoked = false) shouldBe None
   }
 

@@ -52,7 +52,7 @@ Admission, output and snapshot writes check the current authoritative record at 
 
 For managed `JdbcBrowserPersistence` domain transactions, the intended order is **realm admission → ceremony → host → slot → view**, followed by delivery material where used. Each operation takes the stages it needs. The provider's `transaction` helper takes exclusive admission for the realm and namespace before checking enrollment. After enrollment, an eligible concurrent check may take shared admission when configured. Such a check can update `last_seen` on locked slot and view rows. A transaction can revisit an exact row it holds. A first lock on another row still has to respect the order. Preserve explicit `FOR UPDATE` reads and generation-conditional writes. [JDBC provider](../../modules/security-jdbc/src/main/scala/spoonbill/security/jdbc/JdbcBrowserPersistence.scala) · [Contention tests](../../modules/security-jdbc/src/test/scala/spoonbill/security/jdbc/JdbcBrowserLockOrderSpec.scala)
 
-The public `JdbcBrowserSessions.logout`, `revoke` and `releaseView` methods use a separate transaction helper. They rely on row locks and skip realm admission and enrollment. Holding the realm advisory lock therefore excludes conflicting admissions on that key. These cleanup calls can still reach the affected rows and contend there. [Low-level session operations](../../modules/security-jdbc/src/main/scala/spoonbill/security/jdbc/JdbcBrowserSessions.scala)
+Browser session SQL runs inside provider-admitted transactions. The provider keeps the durable enrollment row as the reclamation fence. [Session implementation](../../modules/security-jdbc/src/main/scala/spoonbill/security/jdbc/JdbcBrowserSessions.scala)
 
 | Path | Scope and evidence |
 | --- | --- |

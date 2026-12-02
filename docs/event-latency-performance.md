@@ -399,7 +399,7 @@ remains:
    not pursued; it keeps the serialization.
 
 `SharedViews` deployments opt in through
-`JdbcBrowserPersistence.sharedViewsWithConcurrentChecks` with a host that holds
+`JdbcOwnershipMode.SharedHeld(heldHost, Some(checks))` with a host that holds
 its resolution. A host that takes one cluster-wide policy lock still
 serializes its checks on that lock, as the fixed-policy-lock rows above show.
 
