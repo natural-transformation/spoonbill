@@ -133,11 +133,10 @@ nondecreasing persisted clock. A backward wall-clock sample cannot restore expir
 authority. Exclusive ownership still requires one live provider instance; shared
 ownership must be selected explicitly for overlapping nodes.
 
-An enrolled JDBC scope rejects independent lower-level
-`JdbcBrowserSessions` creation and protected operations that would bypass managed
-lifecycle checks. Reduction-only logout, revocation, and release remain available.
-Use `JdbcBrowserPersistence` and its transaction boundary for admitted authority;
-do not mix raw SQL writers or unmanaged creation paths into the scope.
+Browser session SQL runs inside transactions owned by `JdbcBrowserPersistence`.
+Use the provider to log out a browser or release a view. For protected host
+writes, use `transact(view)` so the authority check and the write settle together.
+Writing directly to the framework tables bypasses admission and retention checks.
 
 Host proof-use records, host sessions, audit records, and outboxes are **not**
 pruned by this policy. Their durable replay, uniqueness, mutation, and retention

@@ -13,7 +13,7 @@ import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.util.Using
 import spoonbill.auth.*
-import spoonbill.core.auth.{BrowserConfiguration, BrowserOwnership, BrowserProviderScope, HostPrincipal}
+import spoonbill.core.auth.{BrowserConfiguration, BrowserProviderScope, HostPrincipal}
 import spoonbill.pekko.*
 import spoonbill.security.jdbc.*
 import spoonbill.server.*
@@ -85,19 +85,7 @@ object GuardedMain {
           )
         case "jdbc" =>
           val setup = jdbcSetup()
-          initialized(
-            setup,
-            new JdbcBrowserPersistence[Future, String](
-              setup.source,
-              setup.blocking,
-              scope.realm,
-              scope.cookieNamespace,
-              () => Instant.now(),
-              setup.host,
-              setup.vault,
-              BrowserOwnership.ExclusiveScope
-            )
-          )
+          initialized(setup, serialJdbc(setup.source, setup.blocking, setup.host, setup.vault))
       }
     }
   }

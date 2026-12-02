@@ -27,8 +27,8 @@ trait JdbcHostSessions[P] {
  * host once. The host locks and reads first; Spoonbill then evaluates every
  * time rule at one durable instant that it samples after the last lock.
  *
- * The JDBC provider calls lockResolution only for a BrowserOwnership.SharedViews
- * view that was captured as authenticated, and only from authorize, output
+ * The JDBC provider calls lockResolution only in JdbcOwnershipMode.SharedHeld
+ * for a view that was captured as authenticated, and only from authorize, output
  * admission, the guarded write observation and the check at the start of
  * transact, which also covers its snapshot saves. It calls it inside the
  * provider transaction, after the browser token row and before the slot and
@@ -42,7 +42,7 @@ trait JdbcHostSessions[P] {
  *
  * resolve and acknowledge keep their contract. Sign-in ceremonies, pending
  * continuations, replacement and successor-completion flows, activation,
- * anonymous views, ExclusiveScope providers and explicit host tx.now still use
+ * anonymous views, Exclusive and Shared providers and explicit host tx.now still use
  * resolve and the provider's ordinary clock, and never call onAcceptedAt.
  */
 trait JdbcHeldHostSessions[P] extends JdbcHostSessions[P] {

@@ -1,59 +1,15 @@
 package spoonbill.security.jdbc
 
 import java.sql.{Connection, PreparedStatement}
-import java.time.Instant
 import java.util.UUID
 import scala.util.Using
 import scala.util.control.NonFatal
 import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
 import spoonbill.snapshot.*
 import spoonbill.core.security.Sha256Digest
+import spoonbill.security.transaction.{OperationError, OperationProtocolException}
 
-/** Trusted host policy for the identity-bound projection. Validate subject,
-  * selected scope and security generation against host data, not stored snapshot
-  * metadata. Acquire host locks before framework locks and recheck the same lock
-  * set on the second call. Never commit/close this connection or access framework
-  * tables from this hook. It complements the existing session/expiry checks.
-  */
-trait HostSnapshotIdentity {
-  def isCurrent(connection: Connection, sessionId: UUID, expected: SnapshotIdentity, now: Instant): Boolean
-}
-
-private[jdbc] final class SnapshotStorageException(val error: ViewSnapshotError)
-    extends RuntimeException("View snapshot storage rejected the operation")
-
-/** Blocking, connection-bound projection store. Use a host-managed blocking
-  * executor to implement ViewSnapshotStore[F,P]. No credential, authority object,
-  * component state, DOM or render diff is serialized into the payload.
-  */
-final class JdbcViewSnapshots[P] private[jdbc] (
-  sessions: JdbcBrowserSessions,
-  viewId: String,
-  bindingHash: Sha256Digest,
-  ownerId: UUID,
-  val ownerEpoch: ViewOwnershipEpoch,
-  tokenHash: Sha256Digest,
-  identity: SnapshotIdentity,
-  format: SnapshotFormat[P],
-  identityCheck: HostSnapshotIdentity
-) {
-  private val data = new JdbcViewSnapshotData(
-    sessions.snapshotRealm, sessions.snapshotCookieNamespace, viewId, bindingHash, ownerId, ownerEpoch, identity, format
-  )
-
-  private def owned[A](run: (Connection, ViewRevision) => Either[ViewSnapshotError, A]): Either[ViewSnapshotError, A] =
-    sessions.withSnapshotView(viewId, bindingHash, ownerId, ownerEpoch, tokenHash, identity, identityCheck)(run)
-
-  def load(): Either[ViewSnapshotError, SnapshotLoad[P]] = owned(data.load)
-  def save(expected: ViewRevision, value: P): Either[ViewSnapshotError, ViewRevision] = write(expected, value, resetting = false)
-  def reset(expected: ViewRevision, value: P): Either[ViewSnapshotError, ViewRevision] = write(expected, value, resetting = true)
-
-  private def write(expected: ViewRevision, value: P, resetting: Boolean): Either[ViewSnapshotError, ViewRevision] =
-    data.encode(value).flatMap(payload => owned((connection, current) => data.write(connection, current, expected, payload, resetting)))
-}
-
-/** Connection-local storage shared by the low-level adapter and ordinary browser
-  * provider. The caller owns the transaction and freshly authorizes this exact
+/** Connection-local storage for inline browser snapshots. The caller owns the transaction and freshly authorizes this exact
   * view, holding its owner fence until settlement. These methods never commit.
   */
 private[jdbc] final class JdbcViewSnapshotData[P](
@@ -140,7 +96,7 @@ private[jdbc] final class JdbcViewSnapshotData[P](
             query.setString(10, format.schemaId.value)
             query.setInt(11, format.version.value)
             query.setBytes(12, payload)
-            if (query.executeUpdate() != 1) throw new SnapshotStorageException(ViewSnapshotError.StorageFailure)
+            if (query.executeUpdate() != 1) throw new OperationProtocolException(OperationError.StorageFailure)
           }
           statement(connection, """UPDATE spoonbill_browser_view SET snapshot_revision = ?
             WHERE realm = ? AND cookie_namespace = ? AND view_id = ? AND binding_hash = ?
@@ -153,7 +109,9 @@ private[jdbc] final class JdbcViewSnapshotData[P](
             query.setObject(6, ownerId)
             query.setLong(7, ownerEpoch.toLong)
             query.setLong(8, expected.toLong)
-            if (query.executeUpdate() != 1) throw new SnapshotStorageException(ViewSnapshotError.RevisionConflict)
+            // The caller already checked the expected revision under the view lock.
+            // A missed write here must roll back the preceding payload upsert.
+            if (query.executeUpdate() != 1) throw new OperationProtocolException(OperationError.StorageFailure)
           }
           next
         }

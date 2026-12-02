@@ -7,6 +7,7 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import java.util.concurrent.locks.ReentrantLock
 import javax.sql.DataSource
 import scala.util.Using
+import spoonbill.security.transaction.OperationError
 
 /**
  * Durable nondecreasing clock for expiry observations. Its checkpoint commits
@@ -28,7 +29,7 @@ import scala.util.Using
  * normal case. Reserve a clock connection or provide enough pool capacity for
  * domain work plus checkpoints.
  */
-final class JdbcBrowserClock(
+private[jdbc] final class JdbcBrowserClock(
   source: DataSource,
   realm: String,
   namespace: String,
@@ -88,18 +89,18 @@ final class JdbcBrowserClock(
    */
   def checkpoint(): Instant = {
     val persisted = JdbcTransactions
-      .run[JdbcAuthError, Instant](source, JdbcAuthError.StorageFailure, JdbcAuthError.StorageFailure) { connection =>
+      .run[OperationError, Instant](source, OperationError.StorageFailure, OperationError.StorageFailure) { connection =>
         val stored = lockFloor(connection).orElse {
           // First use of the scope: insert a floor, then lock whichever row won.
           insertFloor(connection, sample())
           lockFloor(connection)
         }
-        stored.toRight(JdbcAuthError.StorageFailure).flatMap { floor =>
+        stored.toRight(OperationError.StorageFailure).flatMap { floor =>
           // Sampled after the row lock, so the instant is later than every wait.
           // The sample enters this process's floor at once, as now() records its
           // samples: a checkpoint that then rolls back still bounds later calls.
           val target = JdbcClockMachine.sharedCheckpoint(floor, sample())
-          storeFloor(connection, target).filter(_ == target).toRight(JdbcAuthError.StorageFailure)
+          storeFloor(connection, target).filter(_ == target).toRight(OperationError.StorageFailure)
         }
       }
       .fold(error => throw new JdbcAuthException(error), identity)
@@ -176,9 +177,9 @@ final class JdbcBrowserClock(
   private def exclusively[A](step: => A): A = {
     val waiting = System.nanoTime()
     if (!renewal.tryLock(JdbcBrowserClock.RenewalWait.toNanos, TimeUnit.NANOSECONDS))
-      throw new JdbcAuthException(JdbcAuthError.StorageFailure)
+      throw new JdbcAuthException(OperationError.StorageFailure)
     try {
-      if (JdbcClockMachine.failedWhileWaiting(failedAt, waiting)) throw new JdbcAuthException(JdbcAuthError.StorageFailure)
+      if (JdbcClockMachine.failedWhileWaiting(failedAt, waiting)) throw new JdbcAuthException(OperationError.StorageFailure)
       try step
       catch {
         case error: JdbcAuthException =>
@@ -216,7 +217,7 @@ final class JdbcBrowserClock(
   /** Commit a checkpoint of at least `candidate`; returns the stored maximum. */
   private def persist(candidate: Instant): Instant = {
     JdbcTransactions
-      .run[JdbcAuthError, Instant](source, JdbcAuthError.StorageFailure, JdbcAuthError.StorageFailure) { connection =>
+      .run[OperationError, Instant](source, OperationError.StorageFailure, OperationError.StorageFailure) { connection =>
         Using.resource(connection.prepareStatement("""INSERT INTO spoonbill_auth_clock(realm,namespace,epoch_second,nano)
         VALUES (?,?,?,?) ON CONFLICT(realm,namespace) DO UPDATE SET
         epoch_second=CASE WHEN (EXCLUDED.epoch_second,EXCLUDED.nano) > (spoonbill_auth_clock.epoch_second,spoonbill_auth_clock.nano)
@@ -226,7 +227,7 @@ final class JdbcBrowserClock(
           query.setString(1, realm); query.setString(2, namespace)
           query.setLong(3, candidate.getEpochSecond); query.setInt(4, candidate.getNano)
           Using.resource(query.executeQuery()) { rows =>
-            if (!rows.next()) Left(JdbcAuthError.StorageFailure)
+            if (!rows.next()) Left(OperationError.StorageFailure)
             else Right(Instant.ofEpochSecond(rows.getLong(1), rows.getInt(2).toLong))
           }
         }
@@ -235,7 +236,7 @@ final class JdbcBrowserClock(
   }
 }
 
-object JdbcBrowserClock {
+private[jdbc] object JdbcBrowserClock {
 
   /** How far ahead an exclusive writer checkpoints: at most one commit per lease. */
   private val ExclusiveCheckpointLease = java.time.Duration.ofSeconds(1)

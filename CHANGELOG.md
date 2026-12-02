@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+- **Breaking JDBC API change.** `JdbcBrowserPersistence` replaces its `host`,
+  `ownership` and `concurrentChecks` constructor arguments with `JdbcOwnershipMode[P]`.
+  - For a single owner, pass `Exclusive(host)` or `Exclusive(host, Some(checks))`.
+  - For shared views with ordinary host resolution, pass `Shared(host)`. Earlier
+    versions automatically used held resolution when a `SharedViews` host implemented
+    `JdbcHeldHostSessions`. Migrate that configuration to `SharedHeld(heldHost)` to
+    preserve `lockResolution`, `onAcceptedAt`, and any idle refresh in that hook.
+    `Shared(heldHost)` uses only ordinary `resolve` for authenticated checks.
+    Replace `JdbcBrowserPersistence.sharedViewsWithConcurrentChecks` with
+    `SharedHeld(heldHost, Some(checks))`.
+  - Use the provider for session operations, its `transact` method for protected
+    writes, and `projectedSnapshots` for inline projections. The public
+    `JdbcBrowserSessions` constructors and v3 methods are gone, including `activate`,
+    `authorize`, `authorizeIn`, `captureExistingSlotGeneration`, `claimExistingView`,
+    `claimView`, `delivery`, `logout`, `openSlot`, `prepare`, `releaseView`, `revoke`,
+    `snapshots`, `validate` and `validateView`. This also removes `DeliveryPermit`,
+    `HostSnapshotIdentity`, `JdbcViewSnapshots`, and `JdbcAuthError`.
+  - `JdbcBrowserClock`, `JdbcAuthException`, `PreparedBrowserSession`, `PreparedReceipt`,
+    `ActiveBrowserSession`, `HostSessionHooks`, `HostSessionAuthorization`, `JdbcViewFence`
+    and `JdbcBrowserAuthorization` are internal. Use `JdbcBrowserPersistence.initialize`
+    for schema setup. It propagates the driver's `SQLException` on DDL failure.
+    Storage failures from `release`, `maintenance`, `close`, and the host callback's
+    `tx.now` use the public `OperationProtocolException`. Clock and reservation
+    failures during capacity sampling return `Left(BrowserFailure.Settlement(...))`.
+  - Inline snapshot reads and writes now report `AccessDenied` for expired authority
+    and `StaleOwner` for a missing view, matching reference-backed snapshots.
+
 - Breaking: no two modules that an application can install together share a
   package. Each module that shared one now has packages of its own:
   - `spoonbill-core` moves from `spoonbill.auth`, `spoonbill.security` and
@@ -39,8 +66,7 @@
   A digest holds exactly 32 bytes, never prints them and compares in constant
   time, so the core decisions no longer compare such hashes with `==` on a
   byte vector, and no longer check their length. `RequestDigest.fromBytes` and
-  `Digest256.fromBytes` become `Sha256Digest.fromBytes`, and
-  `JdbcAuthError.InvalidDigest` is removed.
+  `Digest256.fromBytes` become `Sha256Digest.fromBytes`.
 - Breaking: `BrowserConfiguration` has a private constructor. Build one with
   `BrowserConfiguration.create(...)`, which takes the same parameters and
   defaults and returns the configuration or one message for each broken rule;

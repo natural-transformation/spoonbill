@@ -23,7 +23,6 @@ import spoonbill.security.*
 import spoonbill.core.security.Identifiers.*
 import spoonbill.core.security.Versions.*
 import spoonbill.security.transaction.*
-import spoonbill.snapshot.{SnapshotIdentity, SnapshotKeys, ViewSnapshotError}
 
 /** Explicit disposable loopback PostgreSQL only. These tests exercise physical
   * fences, fresh snapshots, host transaction atomicity and frontend call counts.
@@ -450,67 +449,6 @@ class JdbcOperationOutcomesSpec extends AnyFlatSpec with Matchers {
       fault.aborts.get() shouldBe 1
       fault.poolCommits.get() shouldBe 0
       fault.physical.get().exists(_.isClosed) shouldBe true
-    }
-  }
-
-  it should "apply unresolved rollback disposal to browser session transactions" in withDb { db =>
-    val hooks = new HostSessionHooks {
-      def isCurrent(connection: Connection, sessionId: UUID, now: Instant): Boolean = true
-      def acknowledge(connection: Connection, completionId: UUID, sessionId: UUID, now: Instant): Unit = ()
-    }
-    def browser(source: DataSource) = new JdbcBrowserSessions(source, "lifecycle-test", "session", () => db.clock.get(), hooks)
-    Using.resource(db.dataSource.getConnection)(browser(db.dataSource).initialize)
-    val binding = accepted(Sha256Digest.fromBytes(new Array[Byte](32)))
-    Using.resource(new LifecycleFaults(db, rollbackAfter = Some(false))) { fault =>
-      browser(fault.source).claimExistingView("lifecycle-view", binding, UUID.randomUUID()) shouldBe
-        Left(JdbcAuthError.StorageFailure)
-      fault.aborts.get() shouldBe 1
-      fault.poolCommits.get() shouldBe 0
-      fault.physical.get().exists(_.isClosed) shouldBe true
-    }
-  }
-
-  it should "apply unresolved rollback disposal to browser snapshot transactions" in withDb { db =>
-    val hooks = new HostSessionHooks {
-      def isCurrent(connection: Connection, sessionId: UUID, now: Instant): Boolean = true
-      def acknowledge(connection: Connection, completionId: UUID, sessionId: UUID, now: Instant): Unit = ()
-    }
-    def browser(source: DataSource) = new JdbcBrowserSessions(source, "lifecycle-test", "session", () => db.clock.get(), hooks)
-    Using.resource(db.dataSource.getConnection)(browser(db.dataSource).initialize)
-    val binding = accepted(Sha256Digest.fromBytes(new Array[Byte](32)))
-    val expected = SnapshotIdentity(accepted(SnapshotKeys.Subject.parse("lifecycle-subject")),
-      accepted(SnapshotKeys.Scope.parse("lifecycle-scope")), UUID.randomUUID(), SecurityGeneration.initial, SlotGeneration.initial)
-    val identityCheck = new HostSnapshotIdentity {
-      def isCurrent(connection: Connection, sessionId: UUID, identity: SnapshotIdentity, now: Instant): Boolean = true
-    }
-    Using.resource(new LifecycleFaults(db, rollbackAfter = Some(false))) { fault =>
-      browser(fault.source).withSnapshotView("lifecycle-view", binding, UUID.randomUUID(),
-        accepted(ViewOwnershipEpoch.fromLong(1L)), binding, expected, identityCheck)((_, _) => fail("Missing session")) shouldBe
-        Left(ViewSnapshotError.StorageFailure)
-      fault.aborts.get() shouldBe 1
-      fault.poolCommits.get() shouldBe 0
-      fault.physical.get().exists(_.isClosed) shouldBe true
-    }
-  }
-
-  for (abortFails <- Vector(false, true)) {
-    it should s"refuse a generation observation without committing borrowed work when abort fails is $abortFails" in withDb { db =>
-      val hooks = new HostSessionHooks {
-        def isCurrent(connection: Connection, sessionId: UUID, now: Instant): Boolean = true
-        def acknowledge(connection: Connection, completionId: UUID, sessionId: UUID, now: Instant): Unit = ()
-      }
-      val binding = accepted(Sha256Digest.fromBytes(new Array[Byte](32)))
-      Using.resource(new LifecycleFaults(db, abortFails = abortFails, borrowWithWork = true)) { fault =>
-        val browser = new JdbcBrowserSessions(fault.source, "lifecycle-test", "session", () => db.clock.get(), hooks)
-        browser.captureExistingSlotGeneration(binding) shouldBe Left(JdbcAuthError.StorageFailure)
-        fault.preparedStatements.get() shouldBe 0
-        fault.aborts.get() shouldBe 1
-        fault.closes.get() shouldBe (if (abortFails) 0 else 1)
-        fault.poolCommits.get() shouldBe 0
-        fault.physical.get().exists(_.isClosed) shouldBe !abortFails
-        db.mutations shouldBe 0
-      }
-      db.mutations shouldBe 0
     }
   }
 

@@ -11,7 +11,7 @@ import scala.concurrent.duration.*
 import scala.util.Using
 import spoonbill.action.InvocationBinding
 import spoonbill.auth.*
-import spoonbill.core.auth.{BrowserOwnership, BrowserPersistenceLimits, HostPrincipal}
+import spoonbill.core.auth.HostPrincipal
 import spoonbill.core.security.Identifiers.InvocationId
 import spoonbill.effect.Effect
 import spoonbill.performance.PerformanceProbe
@@ -51,11 +51,7 @@ final class ReplacementSqlCountSpec extends AnyFlatSpec with Matchers {
       val probe = new PerformanceProbe(JdbcLockTrace.dataSource(db.rawConnection()))
       val key = new Array[Byte](32)
       new SecureRandom().nextBytes(key)
-      val provider = new JdbcBrowserPersistence[Future, String](
-        probe.dataSource, summon[ExecutionContext], db.realm, "session", () => db.clock.get(),
-        host(db), ReplacementSqlVault.aesGcm(key), BrowserOwnership.ExclusiveScope,
-        BrowserPersistenceLimits(maxDeliveries = 2)
-      )
+      val provider = ReplacementSqlProvider.create(probe.dataSource, db.realm, () => db.clock.get(), host(db), key)
       try {
         val (view, predecessor, _) = db.signIn(provider)
         val ceremony = accepted(await(provider.beginReplacement(view, "rotate")))

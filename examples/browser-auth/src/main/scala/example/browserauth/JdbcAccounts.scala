@@ -14,7 +14,6 @@ import spoonbill.auth.*
 import spoonbill.core.auth.{
   BrowserChallenge,
   BrowserConfiguration,
-  BrowserOwnership,
   BrowserPersistenceLimits,
   BrowserProviderScope,
   HostPrincipal
@@ -130,9 +129,8 @@ final class JdbcAccounts(
     "example",
     "session",
     clock,
-    host,
+    if (clustered) JdbcOwnershipMode.Shared(host) else JdbcOwnershipMode.Exclusive(host),
     vault,
-    ownership = if (clustered) BrowserOwnership.SharedViews else BrowserOwnership.ExclusiveScope,
     limits = BrowserPersistenceLimits(activeViewsPerBinding = activeViewLimit, maxDeliveries = deliveryLimit)
   )
   // Reference-backed storage keeps the provider's fences and moves payload bytes

@@ -9,6 +9,7 @@ import scala.util.Using
 import spoonbill.auth.BrowserIssuance
 import spoonbill.core.auth.BrowserRetentionPolicy
 import spoonbill.security.CredentialVault
+import spoonbill.security.transaction.OperationError
 
 /** Reclamation runs under the realm lock; cadence reservations commit independently. */
 private[jdbc] final class JdbcBrowserRetention(realm: String, namespace: String, policy: BrowserRetentionPolicy, vault: CredentialVault, clock: () => Instant, workSource: DataSource) {
@@ -28,7 +29,7 @@ private[jdbc] final class JdbcBrowserRetention(realm: String, namespace: String,
    */
   private def reserve(kind: String, time: Instant, seconds: Long): Boolean = {
     val cutoff = time.minusSeconds(seconds)
-    JdbcTransactions.run[JdbcAuthError, Boolean](workSource, JdbcAuthError.StorageFailure, JdbcAuthError.StorageFailure) { connection =>
+    JdbcTransactions.run[OperationError, Boolean](workSource, OperationError.StorageFailure, OperationError.StorageFailure) { connection =>
       Right(sql(connection,
         """INSERT INTO spoonbill_browser_work(realm,namespace,kind,epoch_second,nano) VALUES (?,?,?,?,?)
         ON CONFLICT(realm,namespace,kind) DO UPDATE SET epoch_second=EXCLUDED.epoch_second,nano=EXCLUDED.nano
@@ -85,11 +86,11 @@ private[jdbc] final class JdbcBrowserRetention(realm: String, namespace: String,
   def credentialKey(connection: Connection): Array[Byte] = sql(connection,
     "SELECT id_prefix,credential_key FROM spoonbill_browser_retention WHERE realm=? AND namespace=?") { query =>
     Using.resource(query.executeQuery()) { rows =>
-      if (!rows.next()) throw new JdbcAuthException(JdbcAuthError.StorageFailure)
+      if (!rows.next()) throw new JdbcAuthException(OperationError.StorageFailure)
       val key = vault.open(rows.getBytes(2), associated(rows.getLong(1)))
       if (key.length != 32) {
         java.util.Arrays.fill(key, 0.toByte)
-        throw new JdbcAuthException(JdbcAuthError.StorageFailure)
+        throw new JdbcAuthException(OperationError.StorageFailure)
       }
       key
     }
@@ -99,7 +100,7 @@ private[jdbc] final class JdbcBrowserRetention(realm: String, namespace: String,
     """UPDATE spoonbill_browser_retention SET id_counter=id_counter+1
     WHERE realm=? AND namespace=? AND id_counter<4611686018427387903 RETURNING id_prefix,id_counter""") { query =>
     Using.resource(query.executeQuery()) { rows =>
-      if (!rows.next()) throw new JdbcAuthException(JdbcAuthError.GenerationExhausted)
+      if (!rows.next()) throw new JdbcAuthException(OperationError.CapacityExceeded)
       BrowserIssuance.identifier(rows.getLong(1), rows.getLong(2))
     }
   }
@@ -107,7 +108,7 @@ private[jdbc] final class JdbcBrowserRetention(realm: String, namespace: String,
   private def floor(connection: Connection, column: String): Long =
     sql(connection, s"SELECT $column FROM spoonbill_browser_retention WHERE realm=? AND namespace=?") { query =>
       Using.resource(query.executeQuery()) { rows =>
-        if (!rows.next()) throw new JdbcAuthException(JdbcAuthError.StorageFailure)
+        if (!rows.next()) throw new JdbcAuthException(OperationError.StorageFailure)
         rows.getLong(1)
       }
     }

@@ -32,7 +32,7 @@ before being declared supported. Binary exclusions that swap `_2.13` and `_3`
 are not a migration strategy.
 
 **Exclusive mode requires one live owning provider/coordinator instance per database authority scope
-(`realm`, `cookieNamespace`).** Since v5, `ownership = BrowserOwnership.ExclusiveScope`
+(`realm`, `cookieNamespace`).** `JdbcOwnershipMode.Exclusive(host)`
 asserts this operational fact; it does not elect a leader or fence another
 process. Drain and stop the previous owner before starting its replacement.
 The advisory lock serializes framework transactions but does not make multiple
@@ -41,7 +41,7 @@ acknowledged local maximum under this exclusive-owner contract. A fresh owner
 consults storage; an overlapping old owner must not keep using an older cache.
 
 This checkout also supports explicit shared PostgreSQL mode with
-`ownership = BrowserOwnership.SharedViews`, per-view database ownership and durable
+`JdbcOwnershipMode.Shared(host)` or `JdbcOwnershipMode.SharedHeld(heldHost)`, per-view database ownership and durable
 presentation projections. See [shared-store deployment and migration](clustered-browser-authentication.md)
 before enabling it. Released 4.0.0 exclusive writers cannot participate in that
 overlap; drain them before the initial shared-mode cutover. The cutover sequence

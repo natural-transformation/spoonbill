@@ -11,7 +11,7 @@ import javax.sql.DataSource
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.util.Using
-import spoonbill.core.auth.{BrowserOwnership, BrowserPersistenceLimits, BrowserRetentionPolicy, HostPrincipal}
+import spoonbill.core.auth.{BrowserPersistenceLimits, BrowserRetentionPolicy, HostPrincipal}
 import spoonbill.Qsid
 import spoonbill.auth.*
 import spoonbill.effect.Effect
@@ -120,9 +120,8 @@ final class JdbcRecoveryFixture(
     realm,
     "session",
     () => clock.get(),
-    host,
+    JdbcOwnershipMode.Exclusive(host),
     CredentialVault.aesGcm(key),
-    ownership = BrowserOwnership.ExclusiveScope,
     limits = BrowserPersistenceLimits(retention = retention),
     existingRunner = Some(counted)
   )

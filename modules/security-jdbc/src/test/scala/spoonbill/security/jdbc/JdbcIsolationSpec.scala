@@ -16,7 +16,7 @@ import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
-import spoonbill.core.auth.{BrowserOwnership, HostPrincipal}
+import spoonbill.core.auth.HostPrincipal
 import spoonbill.effect.Effect
 import spoonbill.security.CredentialVault
 import spoonbill.server.BrowserBindingSecret
@@ -174,9 +174,8 @@ class JdbcIsolationSpec extends AnyFlatSpec with Matchers {
       "isolation-" + UUID.randomUUID(),
       "session",
       () => start,
-      NoHost,
+      JdbcOwnershipMode.Shared(NoHost),
       vault,
-      BrowserOwnership.SharedViews,
       existingRunner = runner,
       clockSource = Some(certify(clock, clockCertified))
     )

@@ -54,7 +54,7 @@ object TransactionCounters {
   val Cleanup   = 3
   val Save      = 4
 
-  /** The provider's SQL text is the classifier; see JdbcViewSnapshots and JdbcSnapshotReferences. */
+  /** Classifies the SQL issued by JdbcViewSnapshotData and JdbcSnapshotReferences. */
   def classify(sql: String): Int =
     if (sql.contains("INSERT INTO spoonbill_view_snapshot") || sql.contains("INSERT INTO spoonbill_snapshot_reference")) Save
     else if (sql.contains("claim_id=") || sql.contains("deleted_at=?") || sql.contains("reservation_deadline<=")) Cleanup

@@ -349,8 +349,8 @@ concrete providers use `Direct` transaction callbacks. The portable
 from transaction program without claiming that these providers execute arbitrary
 asynchronous `G` programs.
 
-The JDBC constructor requires an explicit `BrowserOwnership` mode. Selecting
-`BrowserOwnership.ExclusiveScope` is an
+The JDBC constructor takes a `JdbcOwnershipMode[P]` containing the host session adapter. Selecting
+`JdbcOwnershipMode.Exclusive(host)` is an
 explicit deployment promise that authority changes and presentation ownership
 are coordinated through the owning integration; it is not automatic distributed
 cache invalidation. Realm-level transaction advisory locking serializes provider
@@ -359,7 +359,7 @@ admission and retained-capacity checks; with the
 that lock in shared mode and exclude only writers. Raw authority writes outside
 that contract are unsupported.
 
-Select `BrowserOwnership.SharedViews` for overlapping web nodes using the
+Select `JdbcOwnershipMode.Shared(host)` or `JdbcOwnershipMode.SharedHeld(heldHost)` for overlapping web nodes using the
 supported shared PostgreSQL integration. It revalidates shared authority and
 fences ownership per view; the [clustered guide](clustered-browser-authentication.md)
 describes publication, recovery and explicit presentation projections.
@@ -370,8 +370,8 @@ By default every coordinator operation, including every authority check, takes
 one exclusive coordinator turn and one exclusive realm lock, so the guarded
 clicks of one realm serialize on their checks. An `ExclusiveScope` JDBC
 deployment can opt in to concurrent checks by passing
-`concurrentChecks = Some(JdbcConcurrentChecks(clockSource, maxConcurrentChecks))`
-to `JdbcBrowserPersistence`. Then:
+`JdbcOwnershipMode.Exclusive(host, Some(JdbcConcurrentChecks(clockSource, maxConcurrentChecks)))`
+to `JdbcBrowserPersistence`.
 
 - The coordinator runs checks in read turns keyed by the browser binding: at
   most `maxConcurrentChecks` at once plus one for maintenance revalidation, one
@@ -409,11 +409,8 @@ shedder: size the cap so that rejections stay rare. Without the setting
 nothing changes. The [design](concurrent-authorization-design.md) records the
 reasoning and the measurements.
 
-The `concurrentChecks` parameter refuses `SharedViews` ownership. A
-`SharedViews` deployment opts in through the named factory
-`JdbcBrowserPersistence.sharedViewsWithConcurrentChecks`, which takes a
-`JdbcConcurrentChecks` setting and a host that implements
-`JdbcHeldHostSessions` (see [JDBC deployment](#jdbc-deployment-and-credential-custody)):
+For shared views, pass `JdbcOwnershipMode.SharedHeld(heldHost, Some(checks))` with
+a `JdbcHeldHostSessions[P]` and a `JdbcConcurrentChecks` setting.
 
 - Only an eligible check takes the realm lock in shared mode, once the realm
   is enrolled: `authorize`, output admission or the guarded write observation
@@ -504,10 +501,10 @@ directly: another wrapper around it hides the certification, and the ordinary
 path then sets the level as before. A caller-supplied `existingRunner` keeps its
 own transaction setup.
 
-With `BrowserOwnership.SharedViews`, the check of an authenticated view
+With `JdbcOwnershipMode.Shared(host)`, the check of an authenticated view
 normally resolves the host twice and commits a clock checkpoint for each of its
-five time samples. A host that implements `JdbcHeldHostSessions` lets that
-check resolve the host once and decide at one checkpoint: `authorize`, output
+five time samples. Selecting `JdbcOwnershipMode.SharedHeld(heldHost)` lets that
+check resolve the host once and decide at one checkpoint for `authorize`, output
 admission, the guarded write observation and the check of `transact`, which
 also covers snapshot saves. For these the provider calls
 `lockResolution(connection, sessionId)` inside its transaction, after the
@@ -524,10 +521,12 @@ it. The host's `onAcceptedAt(now)` runs last, in the same transaction, after
 every check passed; it may stage a conditional idle refresh on the rows it
 locked, and the provider never replays a check once it has started. Keep the
 stable absolute expiry in `HostPrincipal.expiresAt`, since it is part of the
-captured authority. Sign-in ceremonies, pending continuations, replacement and
-successor-completion flows, activation, anonymous views, `ExclusiveScope`
-providers and `tx.now` keep `resolve` and the ordinary clock, and never call
-`onAcceptedAt`; a host without the capability is resolved twice as before.
+captured authority. When migrating a `SharedViews` provider that used a
+`JdbcHeldHostSessions` host, select `SharedHeld` to preserve this hook and its
+idle refresh. `Shared` and `Exclusive` use ordinary host resolution and never
+call `onAcceptedAt`. In `SharedHeld`, sign-in ceremonies, pending continuations,
+replacement and successor-completion flows, activation, anonymous views and
+explicit `tx.now` also use the ordinary clock and skip the accepted hook.
 
 ## Recovery and release
 

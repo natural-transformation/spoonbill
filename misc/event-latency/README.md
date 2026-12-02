@@ -42,10 +42,10 @@ tree (`local`). Results and their interpretation are in the
   with their server-side latency, the provider's transactions classified by
   their SQL (`snapshotSave`, `snapshotRead`, `cleanup`, `clock`, `authority`),
   the binding's recovery counters and the payload store's counters.
-- `local-only`, `SharedMain`: the `jdbc-shared` mode serves authenticated
-  views as a provider that shares views across nodes does:
-  `BrowserOwnership.SharedViews`, separate warmed pools for provider work and
-  the durable clock, and a host that keeps one row per session in the bench
+- `local-only`, `SharedMain`: the `jdbc-shared` workload serves authenticated
+  views using `JdbcOwnershipMode.Shared` or `JdbcOwnershipMode.SharedHeld`.
+  It uses separate warmed pools for provider work and the durable clock,
+  and a host that keeps one row per session in the bench
   table `bench_host_session`. Sign-in inserts that row inside the preparation
   transaction, and every `resolve` locks and reads it (`FOR UPDATE`). The
   coordinator gets the provider's own inline snapshot session, unwrapped. The
@@ -105,7 +105,7 @@ tree (`local`). Results and their interpretation are in the
   (`persistence.projectedSnapshotsIfChanged`: one observation per top-level
   write, and a save only when the encoded projection changed).
   `BENCH_SHARED_CAP` is `0` (checks serialized on the exclusive realm lock)
-  or a positive cap: `JdbcBrowserPersistence.sharedViewsWithConcurrentChecks`
+  or a positive cap: `JdbcOwnershipMode.SharedHeld(heldHost, Some(checks))`
   with the clock pool as its reserved clock source, which needs
   `BENCH_SHARED_HOST=held`. Its checks take the realm lock in shared mode and
   skip the retention row, so their budget has seven framework statements.

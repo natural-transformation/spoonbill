@@ -95,10 +95,12 @@ payloads in its own PostgreSQL table through a fencing adapter.
 
 ## Application integration
 
-Configure each web node with `ownership = BrowserOwnership.SharedViews`. This selects
+Configure each web node with `JdbcOwnershipMode.Shared(host)` for ordinary host
+resolution. When migrating a `SharedViews` node whose host implements
+`JdbcHeldHostSessions`, select `JdbcOwnershipMode.SharedHeld(heldHost)` to
+preserve the held check and any idle refresh in `onAcceptedAt`. Both modes use
 shared expiry observations and fenced view operations. Use
-`BrowserOwnership.ExclusiveScope` only when the whole scope has one live owner.
-The closed enum replaces the Boolean assertion and conflicting capability flags.
+`JdbcOwnershipMode.Exclusive(host)` only when the whole scope has one live owner.
 Keep the same database
 schema, realm, cookie names, origins, vault keys and host policy on every node.
 All authority writes still obey the JDBC provider's transaction/lock contract.
@@ -347,13 +349,13 @@ state requires authoritative checks. The local coordinator also serializes
 these operations. This is a capacity consideration for simultaneous reloads or
 node-restart reconnects, not a measured throughput guarantee.
 
-Authority checks take the same realm lock. With the JDBC
-[concurrent-checks opt-in](browser-authentication.md#concurrent-authority-checks),
-an `ExclusiveScope` node holds it in shared mode for checks and excludes only
-writers. The lock is realm-wide, so a writer on any node pauses checks on every
-node, and a node of an earlier release, which still takes the exclusive lock
-for its checks, stays compatible during an upgrade. `SharedViews` nodes cannot
-opt in.
+Authority checks take the same realm lock. After enrollment,
+`JdbcOwnershipMode.Exclusive(host, Some(checks))` takes the lock in shared mode
+for authority checks. Across nodes, `JdbcOwnershipMode.SharedHeld(heldHost, Some(checks))`
+uses the shared lock for authorization, output admission, and guarded write
+observations of authenticated views. Other checks in that deployment and all
+writers take the exclusive lock. A writer on any node therefore waits for running
+checks and blocks new ones across the realm. [Concurrent authority checks](browser-authentication.md#concurrent-authority-checks)
 
 An eligible unexpected socket close awaits one recovery probe with a five-second
 client timeout before reconnect backoff. The cap of three probes spans failed

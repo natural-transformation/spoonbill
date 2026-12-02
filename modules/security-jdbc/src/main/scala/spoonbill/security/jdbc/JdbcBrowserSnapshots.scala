@@ -3,10 +3,10 @@ package spoonbill.security.jdbc
 import java.sql.Connection
 import spoonbill.auth.BrowserView
 import spoonbill.effect.Effect
-import spoonbill.core.security.Versions.{SecurityGeneration, SlotGeneration, ViewOwnershipEpoch, ViewRevision}
+import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
 import spoonbill.security.transaction.{OperationError, TransactionFailure}
 import spoonbill.snapshot.*
-import spoonbill.core.security.Sha256Digest
+import spoonbill.recovery.SnapshotIdentities
 
 /** Ordinary coordinator integration. All projection operations join the
   * provider's bounded transaction admission and captured-authority check.
@@ -14,6 +14,14 @@ import spoonbill.core.security.Sha256Digest
   * deliberately use a separate application-owned draft mechanism.
   */
 private[jdbc] object JdbcBrowserSnapshots {
+  def transactionError(failure: TransactionFailure): ViewSnapshotError = failure match {
+    case TransactionFailure.Rejected(OperationError.HostDenied | OperationError.ForeignPermit | OperationError.Expired) =>
+      ViewSnapshotError.AccessDenied
+    case TransactionFailure.Rejected(OperationError.ScopeClosed | OperationError.NotPrepared) =>
+      ViewSnapshotError.StaleOwner
+    case _ => ViewSnapshotError.StorageFailure
+  }
+
   def projected[F[_], P, S, D](
     provider: JdbcBrowserPersistence[F, P],
     format: SnapshotFormat[D],
@@ -31,22 +39,12 @@ private[jdbc] object JdbcBrowserSnapshots {
   )(using F: Effect[F]): BrowserView[P] => Option[ViewSnapshotSession[F, S]] = view =>
     store(provider, view, format).map(new JdbcObservedSnapshotSession(_, view, project, restore))
 
-  private def store[F[_], P, D](
+  def store[F[_], P, D](
     provider: JdbcBrowserPersistence[F, P],
     view: BrowserView[P],
     format: SnapshotFormat[D]
   )(using F: Effect[F]): Option[JdbcInlineSnapshotStore[F, P, D]] =
-    view.principal.map { principal =>
-      // Subject keys accept printable ASCII; a digest preserves the broader
-      // host subject contract without writing identifiable subject text.
-      val subject = digest(principal.subject).bytes.iterator.map(value => f"${value & 0xff}%02x").mkString
-      val identity = SnapshotIdentity(
-        SnapshotKeys.Subject.parse(subject).toOption.get,
-        SnapshotKeys.Scope.parse(s"policy:${principal.policyVersion}").toOption.get,
-        view.identity.sessionId.getOrElse(throw new IllegalArgumentException("Authenticated view requires a session")),
-        SecurityGeneration.fromLong(principal.securityVersion).toOption.get,
-        SlotGeneration.fromLong(view.identity.generation).toOption.get
-      )
+    SnapshotIdentities.ofView(view).map { identity =>
       val data = new JdbcViewSnapshotData(
         provider.realm,
         provider.namespace,
@@ -59,8 +57,6 @@ private[jdbc] object JdbcBrowserSnapshots {
       )
       new JdbcInlineSnapshotStore(provider, view, data)
     }
-
-  private def digest(value: String): Sha256Digest = Sha256Digest.ofUtf8(value)
 }
 
 /**
@@ -82,10 +78,7 @@ private[jdbc] final class JdbcInlineSnapshotStore[F[_], P, D](
       data.revision(connection).flatMap(revision => body(connection, revision))
     }) {
       case Right(result) => result
-      case Left(TransactionFailure.Rejected(OperationError.HostDenied | OperationError.ForeignPermit)) =>
-        Left(ViewSnapshotError.AccessDenied)
-      case Left(TransactionFailure.Rejected(OperationError.ScopeClosed)) => Left(ViewSnapshotError.StaleOwner)
-      case Left(_) => Left(ViewSnapshotError.StorageFailure)
+      case Left(failure) => Left(JdbcBrowserSnapshots.transactionError(failure))
     }
 
   def load(): F[Either[ViewSnapshotError, SnapshotLoad[D]]] = run(data.load)

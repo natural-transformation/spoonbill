@@ -18,10 +18,9 @@ import spoonbill.server.*
 import spoonbill.state.javaSerialization.*
 
 /**
- * The counter app behind the JDBC provider with shared views, as a provider
- * serving views from several nodes runs it: BrowserOwnership.SharedViews,
- * separate provider and clock pools, a host whose resolve locks and reads its
- * own session row, and authenticated views with an inline snapshot of the
+ * The counter app runs the shared-view JDBC workload with JdbcOwnershipMode.Shared or
+ * SharedHeld. It uses separate provider and clock pools, a host that locks and reads
+ * its own session row, and authenticated views with an inline snapshot of the
  * projection. Usage: SharedMain <port>, under scripts/with-test-postgres.sh with
  * SPOONBILL_BENCH_SQL_PROFILE=1. The BENCH_SHARED_* switches select the
  * settings (see SharedSwitches); BENCH_PAYLOAD_BYTES pads the projection and

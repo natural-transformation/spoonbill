@@ -378,7 +378,12 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         }
       }
     }
-    private def selectedHost: JdbcHostSessions[String] = if (held) heldHost else host
+    private def mode(concurrent: Option[JdbcConcurrentChecks] = None): JdbcOwnershipMode[String] = {
+      require(concurrent.isEmpty || exclusive || held, "Shared concurrent checks require a held host")
+      if (exclusive) JdbcOwnershipMode.Exclusive(if (held) heldHost else host, concurrent)
+      else if (held) JdbcOwnershipMode.SharedHeld(heldHost, concurrent)
+      else JdbcOwnershipMode.Shared(host)
+    }
     /** The held host and the vault, for a provider of another effect over the same realm. */
     def heldHostSessions: JdbcHeldHostSessions[String] = heldHost
     def credentialVault: CredentialVault           = vault
@@ -405,9 +410,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         realm,
         "session",
         () => clock.get(),
-        selectedHost,
+        mode(),
         vault,
-        ownership = if (exclusive) BrowserOwnership.ExclusiveScope else BrowserOwnership.SharedViews,
         limits = limits,
         existingRunner = runner,
         clockSource = Some(source)
@@ -419,9 +423,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         realm,
         "session",
         () => clock.get(),
-        selectedHost,
-        vault,
-        ownership = if (exclusive) BrowserOwnership.ExclusiveScope else BrowserOwnership.SharedViews
+        mode(),
+        vault
       )
     def withRunner(
       runner: TransactionExecutor[Future, Direct, Connection],
@@ -436,41 +439,24 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         realm,
         "session",
         time,
-        selectedHost,
+        mode(concurrent),
         vault,
-        ownership = if (exclusive) BrowserOwnership.ExclusiveScope else BrowserOwnership.SharedViews,
         limits = limits,
         existingRunner = Some(runner),
-        newId = newId,
-        concurrentChecks = concurrent
+        newId = newId
       )
-    def withConcurrentChecks(
-      cap: Int,
-      ownership: BrowserOwnership = BrowserOwnership.ExclusiveScope
-    ): JdbcBrowserPersistence[Future, String] =
-      new JdbcBrowserPersistence(
-        source,
-        ExecutionContext.global,
-        realm,
-        "session",
-        () => clock.get(),
-        selectedHost,
-        vault,
-        ownership = ownership,
-        existingRunner = Some(observed),
-        concurrentChecks = Some(JdbcConcurrentChecks(source, cap))
-      )
+    def withConcurrentChecks(cap: Int): JdbcBrowserPersistence[Future, String] =
+      withRunner(observed, limits, concurrent = Some(JdbcConcurrentChecks(source, cap)))
     /** A SharedViews node whose eligible checks run concurrently; requires held = true. */
     def sharedConcurrent(cap: Int, clockSource: DataSource = source): JdbcBrowserPersistence[Future, String] =
-      JdbcBrowserPersistence.sharedViewsWithConcurrentChecks[Future, String](
+      new JdbcBrowserPersistence[Future, String](
         source,
         ExecutionContext.global,
         realm,
         "session",
         () => clock.get(),
-        heldHost,
+        JdbcOwnershipMode.SharedHeld(heldHost, Some(JdbcConcurrentChecks(clockSource, cap))),
         vault,
-        JdbcConcurrentChecks(clockSource, cap),
         existingRunner = Some(observed)
       )
     /** Another node over the same realm with its own wall clock. */
@@ -1123,53 +1109,6 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     }
   }
 
-  it should "exclude low-level creation while a scope is being enrolled for managed reclamation" in Using.resource(new Fixture(exclusive = false)) { db =>
-    val entered = new CountDownLatch(1)
-    val release = new CountDownLatch(1)
-    val pause = new AtomicBoolean(true)
-    val outer = new JdbcTransactionExecutor[Future](db.source, ExecutionContext.global)
-    val runner = new TransactionExecutor[Future, Direct, Connection] {
-      val program = TransactionProgram.direct
-      val scopePolicy = TransactionScopePolicy.ThreadConfined
-      def transact[A](body: Connection => A): Future[Either[TransactionFailure, A]] = outer.transact { connection =>
-        val result = body(connection)
-        if (pause.compareAndSet(true, false)) {
-          entered.countDown()
-          if (!release.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("Enrollment barrier timed out")
-        }
-        result
-      }
-    }
-    val provider = db.withRunner(runner, tinyRetention)
-    val lower = new JdbcBrowserSessions(db.source, db.realm, "session", () => db.clock.get(), new HostSessionHooks {
-      def isCurrent(connection: Connection, sessionId: UUID, time: Instant): Boolean = true
-      def acknowledge(connection: Connection, completionId: UUID, sessionId: UUID, time: Instant): Unit = ()
-    })
-    def digest(value: String): Sha256Digest = Sha256Digest.fromBytes(MessageDigest.getInstance("SHA-256").digest(value.getBytes("UTF-8"))).toOption.get
-    try {
-      val enrollment = provider.capture(binding, None, false)
-      entered.await(5, TimeUnit.SECONDS) shouldBe true
-      val attempting = new CountDownLatch(1)
-      val lowWrite = Future { attempting.countDown(); lower.openSlot(digest("z" * 43)) }
-      attempting.await(5, TimeUnit.SECONDS) shouldBe true
-      intercept[scala.concurrent.TimeoutException](Await.result(lowWrite, 150.millis))
-      release.countDown()
-      await(enrollment).isRight shouldBe true
-      await(lowWrite) shouldBe Left(JdbcAuthError.HostDenied)
-      lower.claimView("external-view", binding.digest, UUID.randomUUID()) shouldBe Left(JdbcAuthError.HostDenied)
-      Using.resource(db.source.getConnection) { connection =>
-        connection.setAutoCommit(false)
-        try {
-          val prepared = PreparedBrowserSession(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
-            binding.digest, digest("q" * 43), 0L, db.clock.get().plusSeconds(100), db.clock.get().plusSeconds(10))
-          intercept[JdbcAuthException](lower.prepareNew(connection, prepared)).error shouldBe JdbcAuthError.HostDenied
-        } finally connection.rollback()
-      }
-      accepted(await(provider.usage())).retainedBindings shouldBe 1L
-      accepted(await(provider.usage())).retainedViews shouldBe 0L
-    } finally { release.countDown(); await(provider.close()) }
-  }
-
   it should "reject overlong host sessions atomically and accept the configured lifetime boundary" in Using.resource(new Fixture) { db =>
     val provider = db.withLimits(tinyRetention)
     try {
@@ -1270,21 +1209,18 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     } finally await(provider.close())
   }
 
-  it should "clamp legacy browser lifetimes on enrollment and deny low-level authority and snapshots afterwards" in Using.resource(new Fixture(exclusive = false)) { db =>
-    def digest(value: String): Sha256Digest = accepted(Sha256Digest.fromBytes(MessageDigest.getInstance("SHA-256").digest(value.getBytes("UTF-8"))))
-    val hooks = new HostSessionHooks {
+  it should "clamp legacy browser lifetimes on enrollment" in Using.resource(new Fixture(exclusive = false)) { db =>
+    val lower = new JdbcBrowserSessions(db.realm, "session", () => db.clock.get(), new HostSessionHooks {
       def isCurrent(connection: Connection, sessionId: UUID, time: Instant): Boolean = true
       def acknowledge(connection: Connection, completionId: UUID, sessionId: UUID, time: Instant): Unit = ()
-    }
-    val lower = new JdbcBrowserSessions(db.source, db.realm, "session", () => db.clock.get(), hooks)
-    val tokenHash = digest("r" * 43)
+    })
+    val tokenHash = sessionToken("r" * 43).digest
     val bindingHash = binding.digest
     val session = UUID.randomUUID()
     val completion = UUID.randomUUID()
     val hostCompletion = UUID.randomUUID()
     val started = db.clock.get()
     val legacyExpiry = started.plusSeconds(10000)
-    val generation = accepted(lower.openSlot(bindingHash))
     Using.resource(db.source.getConnection) { connection =>
       connection.setAutoCommit(false)
       try {
@@ -1294,25 +1230,17 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           query.setString(1, db.realm); query.setObject(2, session); query.setObject(3, hostCompletion)
           query.setTimestamp(4, Timestamp.from(legacyExpiry)); query.executeUpdate()
         }
+        Using.resource(connection.prepareStatement(
+          "INSERT INTO spoonbill_browser_slot(realm,cookie_namespace,binding_hash,generation) VALUES (?,'session',?,0)"
+        )) { query =>
+          query.setString(1, db.realm); query.setBytes(2, bindingHash.bytes); query.executeUpdate()
+        }
         lower.prepareNew(connection, PreparedBrowserSession(completion, hostCompletion, session, bindingHash,
-          tokenHash, generation, legacyExpiry, legacyExpiry))
+          tokenHash, 0L, legacyExpiry, legacyExpiry))
+        lower.activateIn(connection, tokenHash, bindingHash)
         connection.commit()
       } catch { case error: Throwable => connection.rollback(); throw error }
     }
-    val active = accepted(lower.activate(tokenHash, bindingHash))
-    val owner = UUID.randomUUID()
-    val viewId = "legacy-view"
-    val epoch = accepted(ViewOwnershipEpoch.fromLong(accepted(lower.claimView(viewId, bindingHash, owner))))
-    val snapshotIdentity = SnapshotIdentity(accepted(SnapshotKeys.Subject.parse("subject")),
-      accepted(SnapshotKeys.Scope.parse("legacy")), session, SecurityGeneration.initial,
-      accepted(SlotGeneration.fromLong(active.generation)))
-    val identityCheck = new HostSnapshotIdentity {
-      def isCurrent(connection: Connection, sessionId: UUID, expected: SnapshotIdentity, now: Instant): Boolean = true
-    }
-    def snapshot(): Either[ViewSnapshotError, String] = lower.withSnapshotView(viewId, bindingHash, owner,
-      epoch, tokenHash, snapshotIdentity, identityCheck)((_, _) => Right("owned"))
-    snapshot() shouldBe Right("owned")
-    lower.validate(tokenHash, bindingHash).isRight shouldBe true
     val provider = db.withLimits(tinyRetention)
     try {
       await(provider.maintenance())
@@ -1328,15 +1256,6 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           }
         }
       }
-      lower.validate(tokenHash, bindingHash) shouldBe Left(JdbcAuthError.HostDenied)
-      lower.activate(tokenHash, bindingHash) shouldBe Left(JdbcAuthError.HostDenied)
-      lower.delivery(completion, bindingHash) shouldBe Left(JdbcAuthError.HostDenied)
-      lower.validateView(viewId, bindingHash, owner, epoch.toLong) shouldBe Left(JdbcAuthError.HostDenied)
-      val authority = new HostSessionAuthorization[String] {
-        def authorize(connection: Connection, sessionId: UUID, now: Instant): Option[String] = Some("subject")
-      }
-      lower.authorize(bindingHash, Some(tokenHash), authority) shouldBe Left(JdbcAuthError.HostDenied)
-      snapshot().isLeft shouldBe true
       accepted(await(provider.capture(binding, Some(sessionToken("r" * 43)), true))).principal.map(_.expiresAt) shouldBe Some(legacyExpiry)
       db.clock.set(started.plusSeconds(1001))
       await(provider.capture(binding, Some(sessionToken("r" * 43)), true)).isLeft shouldBe true
@@ -3072,7 +2991,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     val writerPid = new AtomicInteger()
     val pause = new db.PausingRunner(connection => writerPid.set(JdbcLockTrace.backendPid(connection)))
     val writer = db.withRunner(pause.runner)
-    val sessions = new JdbcBrowserSessions(db.source, db.realm, "session", () => db.clock.get(), new HostSessionHooks {
+    val sessions = new JdbcBrowserSessions(db.realm, "session", () => db.clock.get(), new HostSessionHooks {
       def isCurrent(connection: Connection, sessionId: UUID, now: Instant): Boolean = fail("Slot read consulted the host")
       def acknowledge(connection: Connection, completionId: UUID, sessionId: UUID, now: Instant): Unit =
         fail("Slot read acknowledged a completion")
@@ -3343,7 +3262,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       await(provider.capture(binding, Some(token), activate = true)).isLeft shouldBe true
     }
 
-  it should "reject activation after the pending successor stamp changes and deny Boolean-only adapter bypass" in {
+  it should "reject activation after the pending successor stamp changes" in {
     Vector("version=version+1", "expires_at=expires_at + interval '1 second'", "subject='changed-subject'").foreach {
       change =>
         Using.resource(new Fixture) { db =>
@@ -3354,29 +3273,6 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
             await(db.replaceWith(provider, ceremony, replacementInvocation(view), view.identity.sessionId.get))
           )
           val token            = await(provider.deliver(handoff.completionId, binding)).get
-          val acknowledgements = new AtomicInteger()
-          val lower = new JdbcBrowserSessions(
-            db.source,
-            db.realm,
-            "session",
-            () => db.clock.get(),
-            new HostSessionHooks {
-              def isCurrent(connection: Connection, sessionId: UUID, now: Instant): Boolean = true
-              def acknowledge(connection: Connection, completionId: UUID, sessionId: UUID, now: Instant): Unit = {
-                acknowledgements.incrementAndGet(); ()
-              }
-            }
-          )
-          def digest(value: String): Sha256Digest = Sha256Digest
-            .fromBytes(
-              MessageDigest
-                .getInstance("SHA-256")
-                .digest(value.getBytes(java.nio.charset.StandardCharsets.UTF_8))
-            )
-            .toOption
-            .get
-          // Legacy Boolean hooks cannot authorize a replacement even before a host change.
-          lower.activate(digest(token.reveal), binding.digest) shouldBe Left(JdbcAuthError.HostDenied)
           Using.resource(db.source.getConnection) { connection =>
             Using.resource(
               connection.prepareStatement(s"UPDATE spoonbill_auth_test_host SET $change WHERE realm=? AND enabled=TRUE")
@@ -3387,8 +3283,6 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           val request = new BrowserReplacementRequest(binding, Some(token), Some(ceremony.id))
           accepted(await(provider.recoverReplacement(request))) shouldBe BrowserReplacementRecovery.CommittedUnavailable
           await(provider.capture(binding, Some(token), activate = true)).isLeft shouldBe true
-          lower.activate(digest(token.reveal), binding.digest) shouldBe Left(JdbcAuthError.HostDenied)
-          acknowledgements.get() shouldBe 0
           await(provider.capture(binding, None, activate = false)).isLeft shouldBe true
           db.committedSessions shouldBe 2
         }
@@ -3663,6 +3557,21 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         .map(_.subject) shouldBe Some("subject")
       db.committedSessions shouldBe 1
     }
+
+  it should "preserve PostgreSQL diagnostics when session schema initialization fails" in Using.resource(
+    new Fixture(isolatedSchema = true)
+  ) { db =>
+    Using.resource(db.source.getConnection) { connection =>
+      connection.setAutoCommit(false)
+      try {
+        Using.resource(connection.createStatement()) { statement =>
+          statement.executeUpdate("DROP INDEX spoonbill_browser_view_active_binding")
+          statement.executeUpdate("ALTER TABLE spoonbill_browser_view RENAME COLUMN owner_id TO old_owner_id")
+        }
+        intercept[SQLException](db.persistence.initialize(connection)).getSQLState shouldBe "42703" // undefined_column
+      } finally connection.rollback()
+    }
+  }
 
   it should "install frozen V4 through V7 with the same schema as runtime initialization" in Using
     .resource(new Fixture(isolatedSchema = true)) { db =>
@@ -4041,6 +3950,24 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     } finally { await(first.close()); await(peer.close()) }
   }
 
+  it should "return clock and reservation failures through the public capacity result" in Using.resource(
+    new Fixture(exclusive = false, isolatedSchema = true)
+  ) { db =>
+    val expected = Left(BrowserFailure.Settlement(TransactionFailure.Rejected(OperationError.StorageFailure)))
+    val before = db.domainTransactions.get()
+    db.loseClockAcknowledgement.set(true)
+    await(db.persistence.capacity) shouldBe expected
+    Using.resource(db.source.getConnection) { connection =>
+      Using.resource(connection.createStatement()) { statement =>
+        statement.executeUpdate("ALTER TABLE spoonbill_browser_work RENAME TO unavailable_work")
+        try await(db.persistence.capacity) shouldBe expected
+        finally statement.executeUpdate("ALTER TABLE unavailable_work RENAME TO spoonbill_browser_work")
+      }
+    }
+    db.domainTransactions.get() shouldBe before
+    accepted(await(db.persistence.capacity)).isDefined shouldBe true
+  }
+
   it should "retain a sweep reservation after denied admission and recover pressure capacity without waiting for the normal interval" in Using.resource(
     new Fixture(exclusive = false)
   ) { db =>
@@ -4217,7 +4144,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       val secondCheck = provider.authorize(view)
       pending.size() shouldBe 4 // one ordinary, one cleanup, cap + maintenance slot for checks
       await(provider.capture(binding, None, activate = false)) shouldBe Left(BrowserFailure.Capacity)
-      intercept[JdbcAuthException](await(provider.release(view)))
+      intercept[OperationProtocolException](await(provider.release(view))).error shouldBe OperationError.StorageFailure
+      intercept[OperationProtocolException](await(provider.maintenance())).error shouldBe OperationError.StorageFailure
       await(provider.authorize(view)) shouldBe Left(BrowserFailure.Capacity)
       pending.size() shouldBe 4
 
@@ -4234,7 +4162,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       await(ordinary).isLeft shouldBe true
       closing.isCompleted shouldBe false
       releaseOne()
-      intercept[JdbcAuthException](await(cleanup))
+      intercept[OperationProtocolException](await(cleanup)).error shouldBe OperationError.StorageFailure
       closing.isCompleted shouldBe false
       releaseOne()
       await(firstCheck).isLeft shouldBe true
@@ -4251,12 +4179,41 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     }
   }
 
-  "Concurrent checks" should "be an explicit opt-in that refuses shared views" in Using.resource(new Fixture) { db =>
+  it should "report the public storage failure on every close after retained-view cleanup fails" in Using.resource(
+    new Fixture(isolatedSchema = true)
+  ) { db =>
+    val offline = new AtomicBoolean()
+    val source = JdbcLockTrace.dataSource {
+      if (offline.get()) throw new SQLException("Test pool unavailable")
+      db.source.getConnection
+    }
+    val provider = db.withDefaultRunner(source)
+    open(provider)
+    offline.set(true)
+    val error = intercept[OperationProtocolException](await(provider.close()))
+    error.error shouldBe OperationError.StorageFailure
+    offline.set(false)
+    intercept[OperationProtocolException](await(provider.close())) should be theSameInstanceAs error
+  }
+
+  it should "expose clock failure to the host callback as a public rejection" in Using.resource(
+    new Fixture(exclusive = false)
+  ) { db =>
+    val view = open(db.persistence)
+    val result = await(db.persistence.transact(view) { tx =>
+      db.loseClockAcknowledgement.set(true)
+      val error = intercept[OperationProtocolException](tx.now)
+      error.error shouldBe OperationError.StorageFailure
+      throw error
+    })
+    result shouldBe Left(TransactionFailure.Rejected(OperationError.StorageFailure))
+  }
+
+  "Concurrent checks" should "be an explicit opt-in for exclusive scopes" in Using.resource(new Fixture) { db =>
     db.persistence.checkConcurrency shouldBe None
     val provider = db.withConcurrentChecks(4)
     try provider.checkConcurrency shouldBe Some(BrowserCheckConcurrency(4))
     finally await(provider.close())
-    intercept[IllegalArgumentException](db.withConcurrentChecks(4, BrowserOwnership.SharedViews))
   }
 
   it should "mark enrollment only after observing the retention row" in Using.resource(new Fixture) { db =>
@@ -4397,6 +4354,35 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
   }
   private def hostRow(db: Fixture, session: UUID): PreparedStatement => Unit = query => {
     query.setString(1, db.realm); query.setObject(2, session)
+  }
+
+  "The JDBC ownership mode" should "select host resolution, check concurrency and clock renewal explicitly" in Using.resource(
+    new Fixture(held = true)
+  ) { db =>
+    val host = db.heldHostSessions
+    val checks = Some(JdbcConcurrentChecks(db.source, 2))
+    // Use the same held-capable host in every mode to distinguish explicit selection from runtime detection.
+    val cases = Seq(
+      (JdbcOwnershipMode.Exclusive(host), BrowserOwnership.ExclusiveScope, None, false, 0),
+      (JdbcOwnershipMode.Exclusive(host, checks), BrowserOwnership.ExclusiveScope, Some(BrowserCheckConcurrency(2)), true, 0),
+      (JdbcOwnershipMode.Shared(host), BrowserOwnership.SharedViews, None, false, 0),
+      (JdbcOwnershipMode.SharedHeld(host), BrowserOwnership.SharedViews, None, false, 1),
+      (JdbcOwnershipMode.SharedHeld(host, checks), BrowserOwnership.SharedViews, Some(BrowserCheckConcurrency(2)), false, 1)
+    )
+    cases.zipWithIndex.foreach { case ((mode, ownership, concurrency, renews, holds), index) =>
+      val provider = new JdbcBrowserPersistence[Future, String](db.source, ExecutionContext.global, db.realm,
+        s"mode-$index", () => db.clock.get(), mode, db.credentialVault)
+      try {
+        provider.capabilities.ownership shouldBe ownership
+        provider.checkConcurrency shouldBe concurrency
+        provider.renewingInBackground shouldBe renews
+        val (view, _) = signedIn(db, provider)
+        val acceptedBefore = db.hostAccepted.get()
+        val (locked, resolved, _, _) = heldCounts(db)(accepted(await(provider.authorize(view))))
+        (locked, resolved) shouldBe (holds, if (holds == 1) 0 else 2)
+        db.hostAccepted.get() - acceptedBefore shouldBe holds
+      } finally await(provider.close())
+    }
   }
 
   "Held shared-view checks" should "resolve the host once and commit one clock checkpoint per authenticated check" in Using
@@ -4960,9 +4946,9 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
   private def ioProvider(db: Fixture, runner: Option[TransactionExecutor[IO, Direct, Connection]] = None)(using
     Effect[IO]
   ): JdbcBrowserPersistence[IO, String] =
-    JdbcBrowserPersistence.sharedViewsWithConcurrentChecks[IO, String](
-      db.source, ExecutionContext.global, db.realm, "session", () => db.clock.get(), db.heldHostSessions, db.credentialVault,
-      JdbcConcurrentChecks(db.source, 4), existingRunner = runner
+    new JdbcBrowserPersistence[IO, String](
+      db.source, ExecutionContext.global, db.realm, "session", () => db.clock.get(),
+      JdbcOwnershipMode.SharedHeld(db.heldHostSessions, Some(JdbcConcurrentChecks(db.source, 4))), db.credentialVault, existingRunner = runner
     )
   private def ifChangedIO(provider: JdbcBrowserPersistence[IO, String], view: BrowserView[String])(using
     Effect[IO]
@@ -5109,9 +5095,9 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           if (failNext.compareAndSet(true, false)) effect.pure[Either[TransactionFailure, A]](Left(TransactionFailure.StorageFailure))
           else inner.transact(body)
       }
-      val provider = JdbcBrowserPersistence.sharedViewsWithConcurrentChecks[Deferred, String](
-        db.source, ExecutionContext.global, db.realm, "session", () => db.clock.get(), db.heldHostSessions, db.credentialVault,
-        JdbcConcurrentChecks(db.source, 4), existingRunner = Some(runner)
+      val provider = new JdbcBrowserPersistence[Deferred, String](
+        db.source, ExecutionContext.global, db.realm, "session", () => db.clock.get(),
+        JdbcOwnershipMode.SharedHeld(db.heldHostSessions, Some(JdbcConcurrentChecks(db.source, 4))), db.credentialVault, existingRunner = Some(runner)
       )
       closing(await(provider.close().apply())) {
         val identity = accepted(await(provider.capture(binding, Some(token), activate = true)()))
@@ -5136,9 +5122,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
   private val secondView    = Qsid.of("provider-device", "second-view")
   private def realmKey(db: Fixture): String = s"spoonbill-auth:${db.realm.length}:${db.realm}session"
 
-  "Shared-view concurrent checks" should "be a named opt-in for a held host, with no background clock renewal" in Using
+  "Shared-view concurrent checks" should "be an explicit opt-in for a held host, with no background clock renewal" in Using
     .resource(new Fixture(exclusive = false, held = true)) { db =>
-      intercept[IllegalArgumentException](db.withConcurrentChecks(4, BrowserOwnership.SharedViews))
       val provider = db.sharedConcurrent(4)
       try {
         provider.checkConcurrency shouldBe Some(BrowserCheckConcurrency(4))
