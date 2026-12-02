@@ -429,8 +429,8 @@ final class JdbcBrowserPersistence[F[_], P](
         connection,
         """DELETE FROM spoonbill_auth_material m USING spoonbill_browser_completion c,
         spoonbill_browser_session s WHERE m.realm=? AND m.namespace=? AND c.realm=m.realm
-        AND c.cookie_namespace=m.namespace AND c.completion_id=m.attempt AND s.realm=c.realm
-        AND s.cookie_namespace=c.cookie_namespace AND s.token_hash=c.token_hash AND c.host_completion_id=? AND s.host_session_id=?"""
+        AND c.namespace=m.namespace AND c.completion_id=m.completion_id AND s.realm=c.realm
+        AND s.namespace=c.namespace AND s.token_hash=c.token_hash AND c.host_completion_id=? AND s.host_session_id=?"""
       ) { query =>
         scope(query); query.setObject(3, completionId); query.setObject(4, sessionId); query.executeUpdate(); ()
       }
@@ -439,13 +439,50 @@ final class JdbcBrowserPersistence[F[_], P](
   private val browser =
     new JdbcBrowserSessions(realm, namespace, () => now(), hooks)
 
-  /** Explicit deployment migration. PostgreSQL DDL failures propagate with their SQLSTATE. */
+  /** Create a fresh V8 schema; existing installations must apply the versioned migrations first. */
   @throws[SQLException]
   def initialize(connection: Connection): Unit = {
+    requireCurrentSchema(connection)
     durableClock.initialize(connection)
     browser.initialize(connection)
     schema.foreach(text => Using.resource(connection.createStatement())(_.executeUpdate(text)))
     retention.initialize(connection)
+  }
+
+  private def requireCurrentSchema(connection: Connection): Unit = {
+    // Resolve each unqualified name exactly as the runtime SQL does, including
+    // tables later in search_path. Check every table before executing any DDL.
+    val columns = Vector(
+      "spoonbill_browser_slot" -> "cookie_namespace",
+      "spoonbill_browser_session" -> "cookie_namespace",
+      "spoonbill_browser_completion" -> "cookie_namespace",
+      "spoonbill_browser_view" -> "cookie_namespace",
+      "spoonbill_view_snapshot" -> "cookie_namespace",
+      "spoonbill_snapshot_reference" -> "cookie_namespace",
+      "spoonbill_snapshot_read_pin" -> "cookie_namespace",
+      "spoonbill_auth_ceremony" -> "attempt",
+      "spoonbill_auth_material" -> "attempt"
+    )
+    columns.foreach { case (table, legacy) =>
+      Using.resource(connection.prepareStatement(
+        "SELECT attname FROM pg_attribute WHERE attrelid=to_regclass(?) AND attnum>0 AND NOT attisdropped"
+      )) { query =>
+        query.setString(1, table)
+        val names = Using.resource(query.executeQuery()) { rows =>
+          val result = Set.newBuilder[String]
+          while (rows.next()) result += rows.getString(1)
+          result.result()
+        }
+        val current = if (legacy == "attempt") "completion_id" else "namespace"
+        if (names.nonEmpty && (names.contains(legacy) || !names.contains(current)))
+          throw new SQLException(
+            s"$table requires the V8 schema: drain all serving instances and apply " +
+              "spoonbill/migrations/postgresql/V8__normalize_browser_auth_columns.sql " +
+              "(apply any missing V4–V7 migrations first); initialize does not upgrade existing storage",
+            "55000"
+          )
+      }
+    }
   }
 
   /**
@@ -465,7 +502,7 @@ final class JdbcBrowserPersistence[F[_], P](
       // One bounded query, not a round trip for every active connection.
       val owners = connection.createArrayOf("uuid", candidates.map(_._1._2).distinct.map(_.asInstanceOf[AnyRef]).toArray)
       val current = try sql(connection,
-        "SELECT view_id,owner_id,epoch FROM spoonbill_browser_view WHERE realm=? AND cookie_namespace=? AND owner_id=ANY(?)") { query =>
+        "SELECT view_id,owner_id,epoch FROM spoonbill_browser_view WHERE realm=? AND namespace=? AND owner_id=ANY(?)") { query =>
         scope(query); query.setArray(3, owners)
         Using.resource(query.executeQuery()) { rows =>
           val result = Set.newBuilder[(String, UUID, Long)]
@@ -495,7 +532,7 @@ final class JdbcBrowserPersistence[F[_], P](
     binding: BrowserBindingSecret,
     time: Instant
   ): Unit = sql(connection,
-    "UPDATE spoonbill_browser_slot SET last_seen=GREATEST(last_seen,?) WHERE realm=? AND cookie_namespace=? AND binding_hash=?") { query =>
+    "UPDATE spoonbill_browser_slot SET last_seen=GREATEST(last_seen,?) WHERE realm=? AND namespace=? AND binding_hash=?") { query =>
     query.setTimestamp(1, Timestamp.from(time)); query.setString(2, realm); query.setString(3, namespace)
     query.setBytes(4, digest(binding).bytes); query.executeUpdate(); ()
   }
@@ -503,7 +540,7 @@ final class JdbcBrowserPersistence[F[_], P](
   private def issueCredential(connection: Connection, prepared: HostSessionPrepared, record: BrowserCeremonyRecord): BrowserSessionToken = {
     // Never accept an already exposed browser cookie as a new host secret.
     val exposed = sql(connection,
-      "SELECT 1 FROM spoonbill_browser_session WHERE realm=? AND cookie_namespace=? AND token_hash=?") { query =>
+      "SELECT 1 FROM spoonbill_browser_session WHERE realm=? AND namespace=? AND token_hash=?") { query =>
       scope(query); query.setBytes(3, digest(prepared.credential).bytes)
       Using.resource(query.executeQuery())(_.next())
     }
@@ -652,7 +689,7 @@ final class JdbcBrowserPersistence[F[_], P](
 
   private def renewOwnerLeaseAt(connection: Connection, view: String, owner: UUID, epoch: Long, time: Instant): Unit = {
     val renewed = sql(connection,
-      """UPDATE spoonbill_browser_view SET last_seen=GREATEST(last_seen,?) WHERE realm=? AND cookie_namespace=?
+      """UPDATE spoonbill_browser_view SET last_seen=GREATEST(last_seen,?) WHERE realm=? AND namespace=?
       AND view_id=? AND owner_id=? AND epoch=? AND last_seen>?""") { query =>
       query.setTimestamp(1, Timestamp.from(time)); query.setString(2, realm); query.setString(3, namespace)
       query.setString(4, view); query.setObject(5, owner); query.setLong(6, epoch)
@@ -668,7 +705,7 @@ final class JdbcBrowserPersistence[F[_], P](
     present(binding, token)(readRun(ownership == BrowserOwnership.ExclusiveScope) { (connection, _) =>
     val exists = sql(
       connection,
-      "SELECT 1 FROM spoonbill_browser_slot WHERE realm=? AND cookie_namespace=? AND binding_hash=?"
+      "SELECT 1 FROM spoonbill_browser_slot WHERE realm=? AND namespace=? AND binding_hash=?"
     ) { query =>
       scope(query); query.setBytes(3, digest(binding).bytes); Using.resource(query.executeQuery())(_.next())
     }
@@ -685,21 +722,21 @@ final class JdbcBrowserPersistence[F[_], P](
     if (token.isEmpty) {
       val exists = sql(
         connection,
-        "SELECT 1 FROM spoonbill_browser_slot WHERE realm=? AND cookie_namespace=? AND binding_hash=?"
+        "SELECT 1 FROM spoonbill_browser_slot WHERE realm=? AND namespace=? AND binding_hash=?"
       ) { query =>
         scope(query); query.setBytes(3, digest(binding).bytes); Using.resource(query.executeQuery())(_.next())
       }
       if (!exists) {
-        if (count(connection, "spoonbill_browser_slot", "cookie_namespace") >= limits.retainedBindings)
+        if (count(connection, "spoonbill_browser_slot", "namespace") >= limits.retainedBindings)
           reject(OperationError.CapacityExceeded)
         val anonymous = sql(connection,
-          "SELECT count(*) FROM spoonbill_browser_slot WHERE realm=? AND cookie_namespace=? AND current_session_id IS NULL") { query =>
+          "SELECT count(*) FROM spoonbill_browser_slot WHERE realm=? AND namespace=? AND current_session_id IS NULL") { query =>
           scope(query); Using.resource(query.executeQuery()) { rows => rows.next(); rows.getLong(1) }
         }
         if (anonymous >= limits.anonymousBindings) reject(OperationError.CapacityExceeded)
         sql(
           connection,
-          "INSERT INTO spoonbill_browser_slot(realm,cookie_namespace,binding_hash,generation,last_seen) VALUES (?,?,?,?,?)"
+          "INSERT INTO spoonbill_browser_slot(realm,namespace,binding_hash,generation,last_seen) VALUES (?,?,?,?,?)"
         ) { query =>
           val initial = BrowserSlot.initial(retention.bindingFloor(connection))
           scope(query); query.setBytes(3, digest(binding).bytes); query.setLong(4, initial.generation)
@@ -741,7 +778,7 @@ final class JdbcBrowserPersistence[F[_], P](
     val (previous, unownedSince) = sql[(Option[ViewOwnership], Option[Instant])](
       connection,
       """SELECT binding_hash,epoch,owner_id,last_seen FROM spoonbill_browser_view
-      WHERE realm=? AND cookie_namespace=? AND view_id=? FOR UPDATE"""
+      WHERE realm=? AND namespace=? AND view_id=? FOR UPDATE"""
     ) { query =>
       scope(query); query.setString(3, key.value)
       Using.resource(query.executeQuery()) { rows =>
@@ -767,7 +804,7 @@ final class JdbcBrowserPersistence[F[_], P](
     admission { connection =>
       val state = claimState(connection, identity, qsid, existingOnly = false)
       if (state.previous.isEmpty) {
-        if (count(connection, "spoonbill_browser_view", "cookie_namespace") >= limits.retainedViews)
+        if (count(connection, "spoonbill_browser_view", "namespace") >= limits.retainedViews)
           reject(OperationError.CapacityExceeded)
         // A reservation owns no fence: its first acquisition reaches the
         // raised floor, including the final epoch. V4 requires epoch > 0, so
@@ -777,7 +814,7 @@ final class JdbcBrowserPersistence[F[_], P](
         val registered = ViewOwnership.create(state.key, digest(identity.binding), reservedEpoch)
         sql(
           connection,
-          """INSERT INTO spoonbill_browser_view(realm,cookie_namespace,view_id,binding_hash,owner_id,epoch,last_seen)
+          """INSERT INTO spoonbill_browser_view(realm,namespace,view_id,binding_hash,owner_id,epoch,last_seen)
           VALUES (?,?,?,?,NULL,?,?)"""
         ) { query =>
           scope(query); query.setString(3, registered.view.value); query.setBytes(4, registered.binding.bytes)
@@ -820,12 +857,12 @@ final class JdbcBrowserPersistence[F[_], P](
   ): BrowserView[P] = {
     val ClaimState(identity, key, previous, _) = state
     if (previous.exists(_.epoch.next.isLeft)) reject(OperationError.CapacityExceeded)
-    if (previous.isEmpty && count(connection, "spoonbill_browser_view", "cookie_namespace") >= limits.retainedViews)
+    if (previous.isEmpty && count(connection, "spoonbill_browser_view", "namespace") >= limits.retainedViews)
       reject(OperationError.CapacityExceeded)
     if (!previous.exists(_.owner.nonEmpty)) {
       val active = sql(
         connection,
-        "SELECT count(*) FROM spoonbill_browser_view WHERE realm=? AND cookie_namespace=? AND binding_hash=? AND owner_id IS NOT NULL"
+        "SELECT count(*) FROM spoonbill_browser_view WHERE realm=? AND namespace=? AND binding_hash=? AND owner_id IS NOT NULL"
       ) { query =>
         scope(query); query.setBytes(3, digest(identity.binding).bytes)
         Using.resource(query.executeQuery()) { rows =>
@@ -854,8 +891,8 @@ final class JdbcBrowserPersistence[F[_], P](
     }
     sql(
       connection,
-      """INSERT INTO spoonbill_browser_view(realm,cookie_namespace,view_id,binding_hash,owner_id,epoch,last_seen)
-      VALUES (?,?,?,?,?,?,?) ON CONFLICT(realm,cookie_namespace,view_id) DO UPDATE SET owner_id=EXCLUDED.owner_id,epoch=EXCLUDED.epoch,last_seen=EXCLUDED.last_seen"""
+      """INSERT INTO spoonbill_browser_view(realm,namespace,view_id,binding_hash,owner_id,epoch,last_seen)
+      VALUES (?,?,?,?,?,?,?) ON CONFLICT(realm,namespace,view_id) DO UPDATE SET owner_id=EXCLUDED.owner_id,epoch=EXCLUDED.epoch,last_seen=EXCLUDED.last_seen"""
     ) { query =>
       scope(query); query.setString(3, acquired.view.value); query.setBytes(4, acquired.binding.bytes);
       query.setObject(5, owner); query.setLong(6, epoch); query.setTimestamp(7, Timestamp.from(now())); query.executeUpdate()
@@ -986,7 +1023,7 @@ final class JdbcBrowserPersistence[F[_], P](
   private def usageIn(connection: Connection): BrowserPersistenceUsage = {
       def views(active: Boolean): Long = sql(
         connection,
-        "SELECT count(*) FROM spoonbill_browser_view WHERE realm=? AND cookie_namespace=?" +
+        "SELECT count(*) FROM spoonbill_browser_view WHERE realm=? AND namespace=?" +
           (if (active) " AND owner_id IS NOT NULL" else "")
       ) { query =>
         scope(query)
@@ -1005,15 +1042,15 @@ final class JdbcBrowserPersistence[F[_], P](
         }
       }
       BrowserPersistenceUsage(
-        count(connection, "spoonbill_browser_slot", "cookie_namespace"),
+        count(connection, "spoonbill_browser_slot", "namespace"),
         views(active = false),
         views(active = true),
         count(connection, "spoonbill_auth_ceremony"),
         count(connection, "spoonbill_auth_material"),
-        maximum("spoonbill_browser_view", "cookie_namespace", "AND owner_id IS NOT NULL"),
+        maximum("spoonbill_browser_view", "namespace", "AND owner_id IS NOT NULL"),
         maximum("spoonbill_auth_ceremony", "namespace", ""),
         limits,
-        sql(connection, "SELECT count(*) FROM spoonbill_browser_slot WHERE realm=? AND cookie_namespace=? AND current_session_id IS NULL") { query =>
+        sql(connection, "SELECT count(*) FROM spoonbill_browser_slot WHERE realm=? AND namespace=? AND current_session_id IS NULL") { query =>
           scope(query); Using.resource(query.executeQuery()) { rows => rows.next(); rows.getLong(1) }
         }
       )
@@ -1035,7 +1072,7 @@ final class JdbcBrowserPersistence[F[_], P](
       val found = sql(
         connection,
         """SELECT view_id,owner_id,epoch FROM spoonbill_browser_view
-        WHERE realm=? AND cookie_namespace=? AND owner_id IS NOT NULL AND view_id>?
+        WHERE realm=? AND namespace=? AND owner_id IS NOT NULL AND view_id>?
         ORDER BY view_id LIMIT ?"""
       ) { query =>
         scope(query); query.setString(3, after.getOrElse("")); query.setInt(4, limit + 1)
@@ -1076,7 +1113,7 @@ final class JdbcBrowserPersistence[F[_], P](
         if (!withHostTransaction(connection)(authorize)) reject()
         val observed = sql(
           connection,
-          """SELECT view_id,binding_hash,epoch,owner_id FROM spoonbill_browser_view WHERE realm=? AND cookie_namespace=?
+          """SELECT view_id,binding_hash,epoch,owner_id FROM spoonbill_browser_view WHERE realm=? AND namespace=?
           AND view_id=? AND owner_id=? AND epoch=? FOR UPDATE"""
         ) { query =>
           scope(query); query.setString(3, target.viewId); query.setObject(4, target.ownerId)
@@ -1097,7 +1134,7 @@ final class JdbcBrowserPersistence[F[_], P](
             }
             sql(
               connection,
-              """UPDATE spoonbill_browser_view SET owner_id=NULL,epoch=?,last_seen=? WHERE realm=? AND cookie_namespace=?
+              """UPDATE spoonbill_browser_view SET owner_id=NULL,epoch=?,last_seen=? WHERE realm=? AND namespace=?
               AND view_id=? AND owner_id=? AND epoch=?"""
             ) { query =>
               query.setLong(1, nextEpoch); query.setTimestamp(2, Timestamp.from(now()))
@@ -1125,7 +1162,7 @@ final class JdbcBrowserPersistence[F[_], P](
         sql(
           connection,
           """UPDATE spoonbill_browser_view SET owner_id=NULL,epoch=?,last_seen=?
-        WHERE realm=? AND cookie_namespace=? AND view_id=? AND binding_hash=? AND owner_id=? AND epoch=?"""
+        WHERE realm=? AND namespace=? AND view_id=? AND binding_hash=? AND owner_id=? AND epoch=?"""
         ) { query =>
           query.setLong(1, nextEpoch); query.setTimestamp(2, Timestamp.from(now()))
           query.setString(3, realm); query.setString(4, namespace)
@@ -1148,7 +1185,7 @@ final class JdbcBrowserPersistence[F[_], P](
   private def readCeremony(connection: Connection, id: CeremonyId): BrowserCeremonyRecord =
     sql(
       connection,
-      """SELECT attempt,binding_hash,generation,purpose,expires_at,phase,subject_key,credential_version,policy_version,challenge_reference
+      """SELECT completion_id,binding_hash,generation,purpose,expires_at,phase,subject_key,credential_version,policy_version,challenge_reference
       FROM spoonbill_auth_ceremony WHERE realm=? AND namespace=? AND id=? FOR UPDATE"""
     ) { query =>
       scope(query); query.setObject(3, id.value)
@@ -1243,7 +1280,7 @@ final class JdbcBrowserPersistence[F[_], P](
     )
     sql(
       connection,
-      """INSERT INTO spoonbill_auth_ceremony(realm,namespace,id,attempt,binding_hash,generation,purpose,expires_at,phase)
+      """INSERT INTO spoonbill_auth_ceremony(realm,namespace,id,completion_id,binding_hash,generation,purpose,expires_at,phase)
       VALUES (?,?,?,?,?,?,?,?,'Begun')"""
     ) { query =>
       scope(query); query.setObject(3, record.id.value); query.setObject(4, record.completionId);
@@ -1285,7 +1322,7 @@ final class JdbcBrowserPersistence[F[_], P](
         AND NOT EXISTS (SELECT 1 FROM spoonbill_browser_replacement r WHERE r.realm=c.realm AND r.namespace=c.namespace AND r.ceremony_id=c.id)
         AND (c.phase IN ('Challenged','Admitted') OR (c.phase='Committed' AND EXISTS (
           SELECT 1 FROM spoonbill_auth_material m WHERE m.realm=c.realm AND m.namespace=c.namespace
-            AND m.attempt=c.attempt AND m.expires_at>? AND m.deliveries<?)))
+            AND m.completion_id=c.completion_id AND m.expires_at>? AND m.deliveries<?)))
         ORDER BY c.expires_at DESC,c.id DESC LIMIT 1"""
       ) { query =>
         scope(query); query.setBytes(3, digest(view.identity.binding).bytes); query.setLong(4, view.identity.generation)
@@ -1416,7 +1453,7 @@ final class JdbcBrowserPersistence[F[_], P](
       sql(
         connection,
         """SELECT binding_hash,owner_id,epoch FROM spoonbill_browser_view
-      WHERE realm=? AND cookie_namespace=? AND view_id=? FOR UPDATE"""
+      WHERE realm=? AND namespace=? AND view_id=? FOR UPDATE"""
       ) { query =>
         scope(query); query.setString(3, value.view.value)
         Using.resource(query.executeQuery()) { rows =>
@@ -1436,7 +1473,7 @@ final class JdbcBrowserPersistence[F[_], P](
   /** Before host work, inspect the lease without reversing host -> slot -> view lock order. */
   private def requireReplacementOwnerLease(connection: Connection, value: Replacement): Unit = sql(connection,
     """SELECT binding_hash,owner_id,epoch,last_seen FROM spoonbill_browser_view
-    WHERE realm=? AND cookie_namespace=? AND view_id=?""") { query =>
+    WHERE realm=? AND namespace=? AND view_id=?""") { query =>
     scope(query); query.setString(3, value.view.value)
     Using.resource(query.executeQuery()) { rows =>
       if (!rows.next() || stored(rows.getBytes(1)) != value.binding ||
@@ -1547,7 +1584,7 @@ final class JdbcBrowserPersistence[F[_], P](
       sql(
         connection,
         """SELECT active_generation,revoked FROM spoonbill_browser_session
-        WHERE realm=? AND cookie_namespace=? AND host_session_id=? AND token_hash=?"""
+        WHERE realm=? AND namespace=? AND host_session_id=? AND token_hash=?"""
       ) { query =>
         scope(query); query.setObject(3, captured.predecessor); query.setBytes(4, captured.credential.bytes)
         Using.resource(query.executeQuery()) { rows =>
@@ -1605,7 +1642,7 @@ final class JdbcBrowserPersistence[F[_], P](
       sql(
         connection,
         """UPDATE spoonbill_browser_session SET revoked=TRUE
-        WHERE realm=? AND cookie_namespace=? AND host_session_id=? AND token_hash=? AND NOT revoked"""
+        WHERE realm=? AND namespace=? AND host_session_id=? AND token_hash=? AND NOT revoked"""
       ) { query =>
         scope(query); query.setObject(3, captured.predecessor); query.setBytes(4, captured.credential.bytes)
         if (query.executeUpdate() != 1) reject()
@@ -1633,7 +1670,7 @@ final class JdbcBrowserPersistence[F[_], P](
         finally java.util.Arrays.fill(plaintext, 0.toByte)
       sql(
         connection,
-        "INSERT INTO spoonbill_auth_material(realm,namespace,attempt,payload,deliveries,expires_at) VALUES (?,?,?,?,0,?)"
+        "INSERT INTO spoonbill_auth_material(realm,namespace,completion_id,payload,deliveries,expires_at) VALUES (?,?,?,?,0,?)"
       ) { query =>
         scope(query); query.setObject(3, record.completionId); query.setBytes(4, encrypted);
         query.setTimestamp(5, Timestamp.from(deadline)); query.executeUpdate()
@@ -1655,12 +1692,12 @@ final class JdbcBrowserPersistence[F[_], P](
       sql(
         connection,
         """SELECT r.ceremony_id FROM spoonbill_browser_replacement r
-      JOIN spoonbill_browser_slot s ON s.realm=r.realm AND s.cookie_namespace=r.namespace AND s.binding_hash=r.binding_hash
+      JOIN spoonbill_browser_slot s ON s.realm=r.realm AND s.namespace=r.namespace AND s.binding_hash=r.binding_hash
       WHERE r.realm=? AND r.namespace=? AND r.binding_hash=? AND r.successor_session_id IS NOT NULL AND
       ((r.generation=s.generation AND r.predecessor_session_id=s.current_session_id) OR
        (s.generation>0 AND r.generation=s.generation-1 AND r.successor_session_id=s.current_session_id
          AND EXISTS (SELECT 1 FROM spoonbill_browser_session b
-         WHERE b.realm=r.realm AND b.cookie_namespace=r.namespace AND b.host_session_id=r.successor_session_id
+         WHERE b.realm=r.realm AND b.namespace=r.namespace AND b.host_session_id=r.successor_session_id
          AND NOT b.revoked AND b.active_generation=s.generation AND b.token_hash=?)))"""
       ) { query =>
         scope(query); query.setBytes(3, digest(request.binding).bytes)
@@ -1681,7 +1718,7 @@ final class JdbcBrowserPersistence[F[_], P](
       connection,
       s"""SELECT $replacementColumns,
         (SELECT s.token_hash FROM spoonbill_browser_session s
-          WHERE s.realm=r.realm AND s.cookie_namespace=r.namespace AND s.host_session_id=r.successor_session_id)
+          WHERE s.realm=r.realm AND s.namespace=r.namespace AND s.host_session_id=r.successor_session_id)
         FROM spoonbill_browser_replacement r WHERE r.realm=? AND r.namespace=? AND r.ceremony_id=?"""
     ) { query =>
       scope(query); query.setObject(3, id.value)
@@ -1716,8 +1753,8 @@ final class JdbcBrowserPersistence[F[_], P](
       """SELECT s.token_hash,s.binding_hash,s.origin_generation,s.active_generation,s.revoked,s.expires_at,
           m.deliveries,m.expires_at
         FROM spoonbill_browser_session s LEFT JOIN spoonbill_auth_material m
-          ON m.realm=s.realm AND m.namespace=s.cookie_namespace AND m.attempt=? AND s.active_generation IS NULL
-        WHERE s.realm=? AND s.cookie_namespace=? AND s.host_session_id=?"""
+          ON m.realm=s.realm AND m.namespace=s.namespace AND m.completion_id=? AND s.active_generation IS NULL
+        WHERE s.realm=? AND s.namespace=? AND s.host_session_id=?"""
     ) { query =>
       query.setObject(1, completion); query.setString(2, realm); query.setString(3, namespace)
       query.setObject(4, successor)
@@ -1838,7 +1875,7 @@ final class JdbcBrowserPersistence[F[_], P](
     ) reject()
     sql(
       connection,
-      """SELECT 1 FROM spoonbill_browser_session WHERE realm=? AND cookie_namespace=?
+      """SELECT 1 FROM spoonbill_browser_session WHERE realm=? AND namespace=?
       AND host_session_id=? AND NOT revoked AND active_generation IS NULL AND expires_at>?"""
     ) { query =>
       scope(query); query.setObject(3, captured.successor.getOrElse(reject()));
@@ -1865,7 +1902,7 @@ final class JdbcBrowserPersistence[F[_], P](
           """SELECT c.host_completion_id,r.subject_key,r.successor_security_version,
       r.successor_policy_version,r.successor_expires_at FROM spoonbill_browser_replacement r
       JOIN spoonbill_auth_ceremony a ON a.realm=r.realm AND a.namespace=r.namespace AND a.id=r.ceremony_id
-      JOIN spoonbill_browser_completion c ON c.realm=a.realm AND c.cookie_namespace=a.namespace AND c.completion_id=a.attempt
+      JOIN spoonbill_browser_completion c ON c.realm=a.realm AND c.namespace=a.namespace AND c.completion_id=a.completion_id
       WHERE r.realm=? AND r.namespace=? AND r.successor_session_id=? AND a.phase='Committed' AND c.acknowledged_at IS NOT NULL"""
         ) { query =>
           scope(query); query.setObject(3, successor)
@@ -1933,7 +1970,7 @@ final class JdbcBrowserPersistence[F[_], P](
         finally java.util.Arrays.fill(plaintext, 0.toByte)
       sql(
         connection,
-        "INSERT INTO spoonbill_auth_material(realm,namespace,attempt,payload,deliveries,expires_at) VALUES (?,?,?,?,0,?)"
+        "INSERT INTO spoonbill_auth_material(realm,namespace,completion_id,payload,deliveries,expires_at) VALUES (?,?,?,?,0,?)"
       ) { query =>
         scope(query); query.setObject(3, record.completionId); query.setBytes(4, ciphertext);
         query.setTimestamp(5, Timestamp.from(deadline)); query.executeUpdate()
@@ -1952,9 +1989,9 @@ final class JdbcBrowserPersistence[F[_], P](
         connection,
         """SELECT s.host_session_id,s.expires_at,c.expires_at,m.expires_at,m.deliveries
         FROM spoonbill_browser_completion c JOIN spoonbill_browser_session s
-          ON s.realm=c.realm AND s.cookie_namespace=c.cookie_namespace AND s.token_hash=c.token_hash
-        JOIN spoonbill_auth_material m ON m.realm=c.realm AND m.namespace=c.cookie_namespace AND m.attempt=c.completion_id
-        WHERE c.realm=? AND c.cookie_namespace=? AND c.completion_id=? AND c.acknowledged_at IS NULL AND NOT s.revoked"""
+          ON s.realm=c.realm AND s.namespace=c.namespace AND s.token_hash=c.token_hash
+        JOIN spoonbill_auth_material m ON m.realm=c.realm AND m.namespace=c.namespace AND m.completion_id=c.completion_id
+        WHERE c.realm=? AND c.namespace=? AND c.completion_id=? AND c.acknowledged_at IS NULL AND NOT s.revoked"""
       ) { query =>
         scope(query); query.setObject(3, record.completionId)
         Using.resource(query.executeQuery()) { rows =>
@@ -1993,7 +2030,7 @@ final class JdbcBrowserPersistence[F[_], P](
       connection,
       """SELECT r.ceremony_id FROM spoonbill_browser_replacement r
       JOIN spoonbill_auth_ceremony c ON c.realm=r.realm AND c.namespace=r.namespace AND c.id=r.ceremony_id
-      WHERE c.realm=? AND c.namespace=? AND c.attempt=?"""
+      WHERE c.realm=? AND c.namespace=? AND c.completion_id=?"""
     ) { query =>
       scope(query); query.setObject(3, completionId)
       Using.resource(query.executeQuery()) { rows =>
@@ -2017,7 +2054,7 @@ final class JdbcBrowserPersistence[F[_], P](
     replacementOnly: Boolean
   ): BrowserSessionToken = {
     val recordId =
-      sql(connection, "SELECT id FROM spoonbill_auth_ceremony WHERE realm=? AND namespace=? AND attempt=?") { query =>
+      sql(connection, "SELECT id FROM spoonbill_auth_ceremony WHERE realm=? AND namespace=? AND completion_id=?") { query =>
         scope(query); query.setObject(3, completionId)
         Using.resource(query.executeQuery()) { rows =>
           if (!rows.next()) reject(OperationError.NotPrepared); CeremonyId(rows.getObject(1, classOf[UUID]))
@@ -2031,8 +2068,8 @@ final class JdbcBrowserPersistence[F[_], P](
       connection,
       """SELECT s.host_session_id,s.token_hash,s.expires_at,c.expires_at,c.acknowledged_at,s.revoked
       FROM spoonbill_browser_session s JOIN spoonbill_browser_completion c ON s.realm=c.realm
-      AND s.cookie_namespace=c.cookie_namespace AND s.token_hash=c.token_hash
-      WHERE c.realm=? AND c.cookie_namespace=? AND c.completion_id=?"""
+      AND s.namespace=c.namespace AND s.token_hash=c.token_hash
+      WHERE c.realm=? AND c.namespace=? AND c.completion_id=?"""
     ) { query =>
       scope(query); query.setObject(3, completionId)
       Using.resource(query.executeQuery()) { rows =>
@@ -2057,7 +2094,7 @@ final class JdbcBrowserPersistence[F[_], P](
     ) reject(OperationError.Expired)
     val encrypted = sql(
       connection,
-      "SELECT payload,deliveries,expires_at FROM spoonbill_auth_material WHERE realm=? AND namespace=? AND attempt=? FOR UPDATE"
+      "SELECT payload,deliveries,expires_at FROM spoonbill_auth_material WHERE realm=? AND namespace=? AND completion_id=? FOR UPDATE"
     ) { query =>
       scope(query); query.setObject(3, completionId)
       Using.resource(query.executeQuery()) { rows =>
@@ -2084,11 +2121,11 @@ final class JdbcBrowserPersistence[F[_], P](
         token
       } finally java.util.Arrays.fill(plaintext, 0.toByte)
     if (encrypted._2 >= limits.maxDeliveries)
-      sql(connection, "DELETE FROM spoonbill_auth_material WHERE realm=? AND namespace=? AND attempt=?") { query =>
+      sql(connection, "DELETE FROM spoonbill_auth_material WHERE realm=? AND namespace=? AND completion_id=?") { query =>
         scope(query); query.setObject(3, completionId); query.executeUpdate()
       }
     else
-      sql(connection, "UPDATE spoonbill_auth_material SET deliveries=? WHERE realm=? AND namespace=? AND attempt=?") {
+      sql(connection, "UPDATE spoonbill_auth_material SET deliveries=? WHERE realm=? AND namespace=? AND completion_id=?") {
         query =>
           query.setInt(1, encrypted._2); query.setString(2, realm); query.setString(3, namespace);
           query.setObject(4, completionId); query.executeUpdate()
@@ -2104,14 +2141,14 @@ final class JdbcBrowserPersistence[F[_], P](
     sql(
       connection,
       """DELETE FROM spoonbill_auth_material m USING spoonbill_auth_ceremony c
-      WHERE m.realm=? AND m.namespace=? AND c.realm=m.realm AND c.namespace=m.namespace AND c.attempt=m.attempt AND c.binding_hash=?"""
+      WHERE m.realm=? AND m.namespace=? AND c.realm=m.realm AND c.namespace=m.namespace AND c.completion_id=m.completion_id AND c.binding_hash=?"""
     ) { query =>
       scope(query); query.setBytes(3, digest(binding).bytes); query.executeUpdate(); ()
     }
   })
 
   private val slotRetiresMaterial =
-    """b.realm=s.realm AND b.cookie_namespace=s.cookie_namespace AND b.binding_hash=s.binding_hash
+    """b.realm=s.realm AND b.namespace=s.namespace AND b.binding_hash=s.binding_hash
       AND (m.expires_at<=? OR c.expires_at<=? OR s.expires_at<=? OR s.revoked
         OR c.acknowledged_at IS NOT NULL OR b.generation<>s.origin_generation)"""
 
@@ -2125,8 +2162,8 @@ final class JdbcBrowserPersistence[F[_], P](
     connection,
     s"""DELETE FROM spoonbill_auth_material m
       USING spoonbill_browser_completion c,spoonbill_browser_session s,spoonbill_browser_slot b
-      WHERE m.realm=? AND m.namespace=? AND c.realm=m.realm AND c.cookie_namespace=m.namespace AND c.completion_id=m.attempt
-      AND s.realm=c.realm AND s.cookie_namespace=c.cookie_namespace AND s.token_hash=c.token_hash
+      WHERE m.realm=? AND m.namespace=? AND c.realm=m.realm AND c.namespace=m.namespace AND c.completion_id=m.completion_id
+      AND s.realm=c.realm AND s.namespace=c.namespace AND s.token_hash=c.token_hash
       AND $slotRetiresMaterial"""
   ) { query =>
     bindRetirementCutoff(query, time)
@@ -2137,9 +2174,9 @@ final class JdbcBrowserPersistence[F[_], P](
   private def retireMaintenanceMaterial(connection: Connection, cutoff: Instant): Unit = {
     val candidates = sql(
       connection,
-      s"""SELECT m.attempt,s.host_session_id FROM spoonbill_auth_material m
-      JOIN spoonbill_browser_completion c ON c.realm=m.realm AND c.cookie_namespace=m.namespace AND c.completion_id=m.attempt
-      JOIN spoonbill_browser_session s ON s.realm=c.realm AND s.cookie_namespace=c.cookie_namespace AND s.token_hash=c.token_hash
+      s"""SELECT m.completion_id,s.host_session_id FROM spoonbill_auth_material m
+      JOIN spoonbill_browser_completion c ON c.realm=m.realm AND c.namespace=m.namespace AND c.completion_id=m.completion_id
+      JOIN spoonbill_browser_session s ON s.realm=c.realm AND s.namespace=c.namespace AND s.token_hash=c.token_hash
       WHERE m.realm=? AND m.namespace=?
         AND NOT EXISTS (SELECT 1 FROM spoonbill_browser_slot b WHERE $slotRetiresMaterial)"""
     ) { query =>
@@ -2158,7 +2195,7 @@ final class JdbcBrowserPersistence[F[_], P](
     }
     retire(connection, cutoff)
     denied.foreach { case (attempt, _) =>
-      sql(connection, "DELETE FROM spoonbill_auth_material WHERE realm=? AND namespace=? AND attempt=?") { query =>
+      sql(connection, "DELETE FROM spoonbill_auth_material WHERE realm=? AND namespace=? AND completion_id=?") { query =>
         scope(query); query.setObject(3, attempt); query.executeUpdate()
       }
     }
@@ -2207,7 +2244,7 @@ final class JdbcBrowserPersistence[F[_], P](
                       sql(
                         connection,
                         """UPDATE spoonbill_browser_view SET owner_id=NULL,epoch=?
-                  WHERE realm=? AND cookie_namespace=? AND view_id=? AND binding_hash=? AND owner_id=? AND epoch=?"""
+                  WHERE realm=? AND namespace=? AND view_id=? AND binding_hash=? AND owner_id=? AND epoch=?"""
                       ) { query =>
                         query.setLong(1, nextEpoch); query.setString(2, realm); query.setString(3, namespace)
                         query.setString(4, id); query.setBytes(5, value.binding.bytes)
@@ -2229,18 +2266,18 @@ final class JdbcBrowserPersistence[F[_], P](
 
   private val schema = Vector(
     """CREATE TABLE IF NOT EXISTS spoonbill_auth_ceremony (
-      realm VARCHAR(96) NOT NULL, namespace VARCHAR(96) NOT NULL, id UUID NOT NULL, attempt UUID NOT NULL,
+      realm VARCHAR(96) NOT NULL, namespace VARCHAR(96) NOT NULL, id UUID NOT NULL, completion_id UUID NOT NULL,
       binding_hash BYTEA NOT NULL CHECK(octet_length(binding_hash)=32), generation BIGINT NOT NULL CHECK(generation>=0),
       purpose VARCHAR(96) NOT NULL, expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
       phase VARCHAR(16) NOT NULL CHECK(phase IN ('Begun','Challenged','Admitted','Committed','NotCommitted')),
       subject_key VARCHAR(256), credential_version BIGINT, policy_version BIGINT, challenge_reference VARCHAR(256),
-      PRIMARY KEY(realm,namespace,id), UNIQUE(realm,namespace,attempt))""",
+      PRIMARY KEY(realm,namespace,id), CONSTRAINT spoonbill_auth_ceremony_realm_namespace_completion_id_key UNIQUE(realm,namespace,completion_id))""",
     """CREATE INDEX IF NOT EXISTS spoonbill_auth_ceremony_binding ON spoonbill_auth_ceremony(realm,namespace,binding_hash)""",
     """CREATE TABLE IF NOT EXISTS spoonbill_auth_material (
-      realm VARCHAR(96) NOT NULL, namespace VARCHAR(96) NOT NULL, attempt UUID NOT NULL, payload BYTEA NOT NULL,
+      realm VARCHAR(96) NOT NULL, namespace VARCHAR(96) NOT NULL, completion_id UUID NOT NULL, payload BYTEA NOT NULL,
       deliveries INTEGER NOT NULL CHECK(deliveries>=0), expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
-      PRIMARY KEY(realm,namespace,attempt), FOREIGN KEY(realm,namespace,attempt)
-        REFERENCES spoonbill_auth_ceremony(realm,namespace,attempt))"""
+      PRIMARY KEY(realm,namespace,completion_id), CONSTRAINT spoonbill_auth_material_realm_namespace_completion_id_fkey FOREIGN KEY(realm,namespace,completion_id)
+        REFERENCES spoonbill_auth_ceremony(realm,namespace,completion_id))"""
   )
 }
 

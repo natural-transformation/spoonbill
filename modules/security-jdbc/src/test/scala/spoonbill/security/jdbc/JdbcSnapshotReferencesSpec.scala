@@ -159,8 +159,8 @@ class JdbcSnapshotReferencesSpec extends AnyFlatSpec with Matchers {
       accepted(await(store.save(revision(1), RecoveryCounter(2)))) shouldBe revision(2)
       Using.resource(db.source.getConnection) { connection =>
         Using.resource(connection.prepareStatement(
-          "INSERT INTO spoonbill_snapshot_read_pin(realm,cookie_namespace,pin_id,operation_id,view_id,owner_id,epoch,revision,expires_at) " +
-            "SELECT realm,cookie_namespace,?,operation_id,view_id,owner_id,epoch,2,? FROM spoonbill_snapshot_reference WHERE realm=? AND state='published'"
+          "INSERT INTO spoonbill_snapshot_read_pin(realm,namespace,pin_id,operation_id,view_id,owner_id,epoch,revision,expires_at) " +
+            "SELECT realm,namespace,?,operation_id,view_id,owner_id,epoch,2,? FROM spoonbill_snapshot_reference WHERE realm=? AND state='published'"
         )) { query =>
           query.setObject(1, UUID.randomUUID()); query.setTimestamp(2, Timestamp.from(db.clock.get().plusSeconds(5)))
           query.setString(3, db.realm); query.executeUpdate() shouldBe 1

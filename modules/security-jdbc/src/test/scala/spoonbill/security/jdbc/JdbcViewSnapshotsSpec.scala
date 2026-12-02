@@ -68,7 +68,7 @@ class JdbcViewSnapshotsSpec extends AnyFlatSpec with Matchers {
     var revision = accepted(await(db.bound().save(ViewRevision.initial, Counter(37))))
     for (mutation <- Seq("subject_key='other'", "scope_key='other'", "session_id='00000000-0000-0000-0000-000000000000'",
       "security_generation=security_generation+1", "slot_generation=slot_generation+1")) {
-      db.sql(s"UPDATE spoonbill_view_snapshot SET $mutation WHERE realm=? AND cookie_namespace=? AND view_id=?") { query =>
+      db.sql(s"UPDATE spoonbill_view_snapshot SET $mutation WHERE realm=? AND namespace=? AND view_id=?") { query =>
         db.scope(query); query.executeUpdate() shouldBe 1
       }
       val store = db.bound()
@@ -95,7 +95,7 @@ class JdbcViewSnapshotsSpec extends AnyFlatSpec with Matchers {
     new Fixture(accepted(SnapshotLimits.create(maxUtf8Bytes = 64, maxNodes = 8, maxStringUtf8Bytes = 32)))
   ) { db =>
     val revision = accepted(await(db.bound().save(ViewRevision.initial, Counter(1))))
-    def corrupt(bytes: Array[Byte]): Unit = db.sql("UPDATE spoonbill_view_snapshot SET payload = ? WHERE realm = ? AND cookie_namespace = ? AND view_id = ?") { statement =>
+    def corrupt(bytes: Array[Byte]): Unit = db.sql("UPDATE spoonbill_view_snapshot SET payload = ? WHERE realm = ? AND namespace = ? AND view_id = ?") { statement =>
       statement.setBytes(1, bytes); statement.setString(2, db.realm); statement.setString(3, db.namespace)
       statement.setString(4, db.viewId); statement.executeUpdate(); ()
     }
@@ -123,7 +123,7 @@ class JdbcViewSnapshotsSpec extends AnyFlatSpec with Matchers {
     accepted(await(db.bound().save(ViewRevision.initial, Counter(7))))
     val next = new SnapshotFormat[Counter](db.format.schemaId, accepted(SchemaVersion.fromInt(2)))
       .reading(db.format)(Right(_))
-    db.sql("UPDATE spoonbill_view_snapshot SET schema_version = 2 WHERE realm = ? AND cookie_namespace = ? AND view_id = ?") { statement =>
+    db.sql("UPDATE spoonbill_view_snapshot SET schema_version = 2 WHERE realm = ? AND namespace = ? AND view_id = ?") { statement =>
       db.scope(statement); statement.executeUpdate()
     }
     await(db.bound(schema = next).load()) shouldBe Left(ViewSnapshotError.MalformedSnapshot)
@@ -146,7 +146,7 @@ class JdbcViewSnapshotsSpec extends AnyFlatSpec with Matchers {
 
   it should "report a missing view as a stale owner" in Using.resource(new Fixture) { db =>
     val store = db.bound()
-    db.sql("DELETE FROM spoonbill_browser_view WHERE realm=? AND cookie_namespace=? AND view_id=?") { q =>
+    db.sql("DELETE FROM spoonbill_browser_view WHERE realm=? AND namespace=? AND view_id=?") { q =>
       db.scope(q)
       q.executeUpdate() shouldBe 1
     }
@@ -190,7 +190,7 @@ class JdbcViewSnapshotsSpec extends AnyFlatSpec with Matchers {
         }
         blocker.commit()
         await(writing) shouldBe Left(ViewSnapshotError.AccessDenied)
-        db.sql("SELECT snapshot_revision FROM spoonbill_browser_view WHERE realm=? AND cookie_namespace=? AND view_id=?") { q =>
+        db.sql("SELECT snapshot_revision FROM spoonbill_browser_view WHERE realm=? AND namespace=? AND view_id=?") { q =>
           db.scope(q)
           Using.resource(q.executeQuery()) { rows => rows.next() shouldBe true; rows.getLong(1) shouldBe revision.toLong }
         }

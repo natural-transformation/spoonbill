@@ -7,6 +7,8 @@ import cats.effect.{FiberIO, IO}
 import cats.effect.unsafe.{IORuntime, IORuntimeConfig}
 import java.io.PrintWriter
 import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
+import java.nio.charset.StandardCharsets
+import java.nio.file.{Files, Paths}
 import java.security.{MessageDigest, SecureRandom}
 import java.sql.{Connection, PreparedStatement, SQLException, SQLFeatureNotSupportedException, Timestamp}
 import java.time.Instant
@@ -49,6 +51,73 @@ import spoonbill.web.{PathAndQuery, Request}
 import BrowserTestSecrets.{bindingSecret, sessionToken}
 
 class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
+  // Every inherited law first runs normally, including its overlapping begins.
+  // A second pass freezes ordered SQL in one operation lane; the independent
+  // durable clock still uses its own connection while the domain lease is held.
+  // two-connection lock suites and the ordinary pass retain their concurrency.
+  private var sqlBaselineFixtures = Option.empty[scala.collection.mutable.ArrayBuffer[Fixture]]
+
+  override protected def withFixture(test: NoArgTest): org.scalatest.Outcome = {
+    val ordinary = super.withFixture(test)
+    val conformance = test.name.startsWith("A browser persistence provider should ") ||
+      test.name.startsWith("An authenticated replacement provider should ")
+    if (!ordinary.isSucceeded || !conformance) ordinary
+    else {
+      val fixtures = scala.collection.mutable.ArrayBuffer.empty[Fixture]
+      sqlBaselineFixtures = Some(fixtures)
+      val replay = try super.withFixture(test) finally sqlBaselineFixtures = None
+      if (!replay.isSucceeded) replay
+      else org.scalatest.OutcomeOf.outcomeOf {
+        fixtures should not be empty
+        fixtures.foreach(db => withClue(s"${test.name}: trace must execute SQL in one lane: ") {
+          db.maximumSqlExecutions.get() should be <= 1
+        })
+        val actual = fixtures.zipWithIndex.toVector.flatMap { case (db, index) =>
+          s"-- fixture ${index + 1}" +: db.statementConnections.asScala.toVector.zip(db.statements.asScala.toVector)
+            .map { case (connection, sql) => s"connection $connection | $sql" }
+        }
+        val file = test.name.toLowerCase(java.util.Locale.ROOT).replaceAll("[^a-z0-9]+", "-") + ".txt"
+        sys.env.get("SPOONBILL_JDBC_SQL_BASELINE_DIR") match {
+          case Some(directory) =>
+            // Explicit candidate-generation mode; CI never updates expectations.
+            val target = Paths.get(directory).resolve(file)
+            Files.createDirectories(target.getParent)
+            // Store each SQL text once per law, then retain every ordered index.
+            val dictionary = fixtures.toVector.flatMap(_.statements.asScala).distinct
+            val encoded = dictionary.zipWithIndex.map { case (sql, index) => s"sql\t$index\t$sql" } ++
+              fixtures.zipWithIndex.map { case (db, index) =>
+                val ordered = db.statementConnections.asScala.zip(db.statements.asScala)
+                  .map { case (connection, sql) => s"$connection:${dictionary.indexOf(sql)}" }
+                val sequence = ordered.mkString(",")
+                s"fixture\t${index + 1}\t${if (sequence.isEmpty) "-" else sequence}" }
+            Files.write(target, (encoded.mkString("\n") + "\n").getBytes(StandardCharsets.UTF_8))
+            info(s"SQL baseline candidate: $target (${actual.count(!_.startsWith("--"))} statements)")
+          case None =>
+            val path = s"/spoonbill/conformance-sql/$file"
+            val resource = Option(getClass.getResourceAsStream(path)).getOrElse(fail(s"Missing SQL baseline $path"))
+            val encoded = Using.resource(scala.io.Source.fromInputStream(resource))(_.getLines().toVector)
+            val dictionary = encoded.filter(_.startsWith("sql\t")).map(_.split("\t", 3)).map { parts =>
+              parts(1).toInt -> parts(2)
+            }.toMap
+            val expected = encoded.filter(_.startsWith("fixture\t")).flatMap { line =>
+              val parts = line.split("\t", 3)
+              s"-- fixture ${parts(1)}" +: parts(2).split(",").toVector.filter(entry => entry.nonEmpty && entry != "-").map { entry =>
+                val Array(connection, statement) = entry.split(":")
+                s"connection $connection | ${dictionary(statement.toInt)}"
+              }
+            }
+            val difference = expected.zipAll(actual, "<end>", "<end>").indexWhere { case (left, right) => left != right }
+            withClue(s"${test.name}: ordered SQL changed; expected ${expected.size - fixtures.size} statements, " +
+              s"actual ${actual.size - fixtures.size}; first differing line ${difference + 1}. " +
+              s"Expected: ${expected.lift(difference).getOrElse("<end>")}. " +
+              s"Actual: ${actual.lift(difference).getOrElse("<end>")}. Baseline: $path. ") {
+              difference shouldBe -1
+            }
+        }
+      }
+    }
+  }
+
   private given Effect[Future]              = Effect.futureEffect
   private given ExecutionContext            = ExecutionContext.global
   private def await[A](value: Future[A]): A = Await.result(value, 20.seconds)
@@ -64,12 +133,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         val sql = Using.resource(
           scala.io.Source.fromInputStream(getClass.getResourceAsStream(s"/spoonbill/migrations/postgresql/$name"))
         )(_.mkString)
-        sql.linesIterator
-          .filterNot(_.trim.startsWith("--"))
-          .mkString("\n")
-          .split(";")
-          .filter(_.trim.nonEmpty)
-          .foreach(statement => Using.resource(connection.createStatement())(_.executeUpdate(statement)))
+        // PostgreSQL parses the complete script, including V8's DO blocks.
+        Using.resource(connection.createStatement())(_.execute(sql))
       }
       connection.commit()
     } catch { case error: Throwable => connection.rollback(); throw error }
@@ -195,6 +260,10 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     val replacementCallbacks  = new AtomicInteger()
     val recordSql = new AtomicBoolean()
     val statements = new ConcurrentLinkedQueue[String]()
+    val statementConnections = new ConcurrentLinkedQueue[Int]()
+    private val recordedConnections = new AtomicInteger()
+    private val currentSqlExecutions = new AtomicInteger()
+    val maximumSqlExecutions = new AtomicInteger()
     // Committed transactions that touched the durable clock, and a lost acknowledgment of the next one.
     val clockCommits             = new AtomicInteger()
     val loseClockAcknowledgement = new AtomicBoolean()
@@ -222,6 +291,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           connection.setSchema(name)
         }
         openedConnections.incrementAndGet()
+        val recordedConnection = if (recordSql.get()) recordedConnections.incrementAndGet() else 0
         Proxy.newProxyInstance(getClass.getClassLoader, Array(classOf[Connection]), new InvocationHandler {
           // Whether the open transaction on this connection touched the durable clock.
           private var clockTransaction = false
@@ -229,7 +299,10 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
             val arguments = Option(args).getOrElse(Array.empty[Object])
             if (method.getName == "prepareStatement" && arguments.nonEmpty) {
               val text = arguments(0).toString
-              if (recordSql.get()) statements.add(text.replaceAll("\\s+", " ").trim)
+              if (recordSql.get()) {
+                statements.add(text.replaceAll("\\s+", " ").trim)
+                statementConnections.add(recordedConnection)
+              }
               if (text.contains("spoonbill_auth_clock")) clockTransaction = true
             }
             val result =
@@ -244,7 +317,20 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
               case "rollback" => clockTransaction = false
               case _          => ()
             }
-            result
+            if (method.getName == "prepareStatement" && recordSql.get())
+              Proxy.newProxyInstance(getClass.getClassLoader, Array(classOf[PreparedStatement]), new InvocationHandler {
+                def invoke(proxy: Object, statementMethod: Method, args: Array[Object]): Object = {
+                  val executing = statementMethod.getName.startsWith("execute")
+                  if (executing) {
+                    val active = currentSqlExecutions.incrementAndGet()
+                    maximumSqlExecutions.updateAndGet(previous => math.max(previous, active))
+                  }
+                  try statementMethod.invoke(result, Option(args).getOrElse(Array.empty[Object])*)
+                  catch { case error: InvocationTargetException => throw error.getCause }
+                  finally if (executing) currentSqlExecutions.decrementAndGet()
+                }
+              }).asInstanceOf[PreparedStatement]
+            else result
           }
         }).asInstanceOf[Connection]
       }
@@ -665,7 +751,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     def seedViewEpoch(view: BrowserView[String], epoch: Long): Unit =
       Using.resource(source.getConnection) { connection =>
         Using.resource(connection.prepareStatement(
-          "UPDATE spoonbill_browser_view SET epoch=? WHERE realm=? AND cookie_namespace='session' AND view_id=?"
+          "UPDATE spoonbill_browser_view SET epoch=? WHERE realm=? AND namespace='session' AND view_id=?"
         )) { query =>
           query.setLong(1, epoch); query.setString(2, realm); query.setString(3, BrowserView.key(view.qsid))
           query.executeUpdate() shouldBe 1
@@ -674,7 +760,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     def storedViewOwnership(view: BrowserView[String]): Option[(Long, Boolean)] =
       Using.resource(source.getConnection) { connection =>
         Using.resource(connection.prepareStatement(
-          "SELECT epoch,owner_id FROM spoonbill_browser_view WHERE realm=? AND cookie_namespace='session' AND view_id=?"
+          "SELECT epoch,owner_id FROM spoonbill_browser_view WHERE realm=? AND namespace='session' AND view_id=?"
         )) { query =>
           query.setString(1, realm); query.setString(2, BrowserView.key(view.qsid))
           Using.resource(query.executeQuery()) { rows =>
@@ -685,7 +771,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     /** The stored snapshot revision of a view. */
     def viewRevision(id: Qsid = qsid): Long = Using.resource(source.getConnection) { connection =>
       Using.resource(connection.prepareStatement(
-        "SELECT snapshot_revision FROM spoonbill_browser_view WHERE realm=? AND cookie_namespace='session' AND view_id=?"
+        "SELECT snapshot_revision FROM spoonbill_browser_view WHERE realm=? AND namespace='session' AND view_id=?"
       )) { query =>
         query.setString(1, realm); query.setString(2, BrowserView.key(id))
         Using.resource(query.executeQuery()) { rows => rows.next() shouldBe true; rows.getLong(1) }
@@ -805,14 +891,45 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       )
     }
   }
-  protected def fixture(): BrowserReplacementConformance.Fixture = new Fixture
+  private def conformanceFixture(
+    limits: BrowserPersistenceLimits = BrowserPersistenceLimits(),
+    successorSessionSeconds: Long = 600
+  ): BrowserReplacementConformance.Fixture = {
+    val db = new Fixture(limits = limits, successorSessionSeconds = successorSessionSeconds)
+    sqlBaselineFixtures match {
+      case None => db
+      case Some(fixtures) =>
+        db.recordSql.set(true)
+        fixtures += db
+        new BrowserReplacementConformance.Fixture {
+          // The six overlapping begins become six completed operations only in
+          // this replay. The ordinary pass above still exercises their overlap.
+          val persistence = new Forwarding(db.persistence, forward = true, serialBegin = true)
+          def clock = db.clock
+          def prepare(ceremony: BrowserCeremony, fail: Boolean) = db.prepare(ceremony, fail)
+          def committedSessions = db.committedSessions
+          def deliveryMaterials = db.deliveryMaterials
+          def exhaustedRecoveryFailure = db.exhaustedRecoveryFailure
+          def seedViewEpoch(view: BrowserView[String], epoch: Long): Unit = db.seedViewEpoch(view, epoch)
+          def storedViewOwnership(view: BrowserView[String]) = db.storedViewOwnership(view)
+          def prepareReplacement(ceremony: BrowserReplacementCeremony, invocation: BrowserReplacementInvocation,
+            predecessorSessionId: UUID, fail: Boolean) =
+            db.prepareReplacement(ceremony, invocation, predecessorSessionId, fail)
+          def successorCompletion(view: BrowserView[String]) = db.successorCompletion(view)
+          def revokeHost(view: BrowserView[String]): Unit = db.revokeHost(view)
+          def close(): Unit = db.close()
+        }
+    }
+  }
+
+  protected def fixture(): BrowserReplacementConformance.Fixture = conformanceFixture()
   override protected def fixture(limits: BrowserPersistenceLimits): BrowserReplacementConformance.Fixture =
-    new Fixture(limits = limits)
+    conformanceFixture(limits = limits)
   override protected def fixture(
     limits: BrowserPersistenceLimits,
     successorSessionSeconds: Long
   ): BrowserReplacementConformance.Fixture =
-    new Fixture(limits = limits, successorSessionSeconds = successorSessionSeconds)
+    conformanceFixture(limits = limits, successorSessionSeconds = successorSessionSeconds)
   private val qsid                                               = Qsid.of("provider-device", "provider-view")
 
   private val tinyRetention = BrowserPersistenceLimits(
@@ -847,7 +964,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
   }
 
   private def retainedCeremonyIds(db: Fixture): Set[UUID] = Using.resource(db.source.getConnection) { connection =>
-    Using.resource(connection.prepareStatement("SELECT id,attempt FROM spoonbill_auth_ceremony WHERE realm=? AND namespace='session'")) { query =>
+    Using.resource(connection.prepareStatement("SELECT id,completion_id FROM spoonbill_auth_ceremony WHERE realm=? AND namespace='session'")) { query =>
       query.setString(1, db.realm)
       Using.resource(query.executeQuery()) { rows =>
         val result = Set.newBuilder[UUID]
@@ -891,7 +1008,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     // Reach the last generation via a normal activation, keeping the previous session in history.
     Using.resource(db.source.getConnection) { connection =>
       Using.resource(connection.prepareStatement(
-        "UPDATE spoonbill_browser_slot SET generation=? WHERE realm=? AND cookie_namespace='session' AND binding_hash=?"
+        "UPDATE spoonbill_browser_slot SET generation=? WHERE realm=? AND namespace='session' AND binding_hash=?"
       )) { query =>
         query.setLong(1, Long.MaxValue - 1)
         query.setString(2, db.realm)
@@ -1231,7 +1348,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           query.setTimestamp(4, Timestamp.from(legacyExpiry)); query.executeUpdate()
         }
         Using.resource(connection.prepareStatement(
-          "INSERT INTO spoonbill_browser_slot(realm,cookie_namespace,binding_hash,generation) VALUES (?,'session',?,0)"
+          "INSERT INTO spoonbill_browser_slot(realm,namespace,binding_hash,generation) VALUES (?,'session',?,0)"
         )) { query =>
           query.setString(1, db.realm); query.setBytes(2, bindingHash.bytes); query.executeUpdate()
         }
@@ -1592,8 +1709,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         Using.resource(
           connection.prepareStatement(
             """UPDATE spoonbill_auth_material SET payload=(
-              SELECT payload FROM spoonbill_auth_material WHERE realm=? AND namespace='session' AND attempt=?
-            ) WHERE realm=? AND namespace='session' AND attempt=?"""
+              SELECT payload FROM spoonbill_auth_material WHERE realm=? AND namespace='session' AND completion_id=?
+            ) WHERE realm=? AND namespace='session' AND completion_id=?"""
           )
         ) { update =>
           update.setString(1, db.realm); update.setObject(2, first.completionId)
@@ -2876,13 +2993,13 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
               c.acknowledged_at,h.acknowledged,r.generation,r.predecessor_session_id,r.successor_session_id
               FROM spoonbill_browser_completion c
               JOIN spoonbill_browser_session s ON s.realm=c.realm
-                AND s.cookie_namespace=c.cookie_namespace AND s.token_hash=c.token_hash
+                AND s.namespace=c.namespace AND s.token_hash=c.token_hash
               JOIN spoonbill_browser_slot b ON b.realm=s.realm
-                AND b.cookie_namespace=s.cookie_namespace AND b.binding_hash=s.binding_hash
+                AND b.namespace=s.namespace AND b.binding_hash=s.binding_hash
               JOIN spoonbill_auth_test_host h ON h.realm=s.realm AND h.id=s.host_session_id
               LEFT JOIN spoonbill_browser_replacement r ON r.realm=s.realm
-                AND r.namespace=s.cookie_namespace AND r.successor_session_id=s.host_session_id
-              WHERE c.realm=? AND c.cookie_namespace='session' AND c.completion_id=?"""
+                AND r.namespace=s.namespace AND r.successor_session_id=s.host_session_id
+              WHERE c.realm=? AND c.namespace='session' AND c.completion_id=?"""
           )) { query =>
             query.setString(1, db.realm); query.setObject(2, completion)
             Using.resource(query.executeQuery()) { rows =>
@@ -3193,7 +3310,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           Using.resource(
             connection.prepareStatement(
               s"""UPDATE spoonbill_browser_session SET $mutation
-                WHERE realm=? AND cookie_namespace='session' AND host_session_id=?"""
+                WHERE realm=? AND namespace='session' AND host_session_id=?"""
             )
           ) { query =>
             query.setString(1, db.realm); query.setObject(2, identity.sessionId.get)
@@ -3203,7 +3320,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
             connection.prepareStatement(
               """SELECT s.generation,h.enabled,h.expires_at FROM spoonbill_browser_slot s
                 JOIN spoonbill_auth_test_host h ON h.realm=s.realm AND h.id=s.current_session_id
-                WHERE s.realm=? AND s.cookie_namespace='session' AND s.current_session_id=?"""
+                WHERE s.realm=? AND s.namespace='session' AND s.current_session_id=?"""
             )
           ) { query =>
             query.setString(1, db.realm); query.setObject(2, identity.sessionId.get)
@@ -3537,7 +3654,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       Using.resource(db.source.getConnection) { connection =>
         def ciphertext(): Vector[Byte] = Using.resource(
           connection.prepareStatement(
-            "SELECT payload FROM spoonbill_auth_material WHERE realm=? AND namespace='session' AND attempt=?"
+            "SELECT payload FROM spoonbill_auth_material WHERE realm=? AND namespace='session' AND completion_id=?"
           )
         ) { query =>
           query.setString(1, db.realm); query.setObject(2, receipt.completionId)
@@ -3573,7 +3690,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     }
   }
 
-  it should "install frozen V4 through V7 with the same schema as runtime initialization" in Using
+  it should "install frozen V4 through V7 and V8 with the same schema as runtime initialization" in Using
     .resource(new Fixture(isolatedSchema = true)) { db =>
       Using.resource(db.source.getConnection) { connection =>
         val runtimeSchema = connection.getSchema
@@ -3582,13 +3699,45 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         Using.resource(connection.createStatement())(_.executeUpdate(s"CREATE SCHEMA $freshSchema"))
         try {
           connection.setSchema(freshSchema)
-          applyMigrations(connection, "V4__browser_auth.sql", "V5__authenticated_session_replacement.sql", "V6__browser_retention.sql", "V7__snapshot_references.sql")
+          applyMigrations(connection, "V4__browser_auth.sql", "V5__authenticated_session_replacement.sql", "V6__browser_retention.sql", "V7__snapshot_references.sql", "V8__normalize_browser_auth_columns.sql")
           val installed = frameworkSchema(connection)
           assertSuccessorIndex(installed)
           installed shouldBe expected
+          db.persistence.initialize(connection)
+          frameworkSchema(connection) shouldBe expected
         } finally {
           connection.setSchema(runtimeSchema)
           Using.resource(connection.createStatement())(_.executeUpdate(s"DROP SCHEMA $freshSchema CASCADE"))
+        }
+      }
+    }
+
+  it should "refuse legacy and partially renamed schemas before initialization changes any catalog entry" in Using
+    .resource(new Fixture(isolatedSchema = true)) { db =>
+      Using.resource(db.source.getConnection) { connection =>
+        val runtimeSchema = connection.getSchema
+        Vector(false, true).foreach { throughV7 =>
+          val legacySchema = "legacy_" + UUID.randomUUID().toString.replace("-", "")
+          Using.resource(connection.createStatement())(_.executeUpdate(s"CREATE SCHEMA $legacySchema"))
+          try {
+            connection.setSchema(legacySchema)
+            applyMigrations(connection, "V4__browser_auth.sql")
+            if (throughV7) {
+              applyMigrations(connection, "V5__authenticated_session_replacement.sql", "V6__browser_retention.sql", "V7__snapshot_references.sql")
+              Using.resource(connection.createStatement())(
+                _.executeUpdate("ALTER TABLE spoonbill_browser_slot RENAME COLUMN cookie_namespace TO namespace")
+              )
+            }
+            val before = frameworkSchema(connection)
+            val failure = intercept[SQLException](db.persistence.initialize(connection))
+            failure.getSQLState shouldBe "55000"
+            failure.getMessage should include("V8__normalize_browser_auth_columns.sql")
+            failure.getMessage should include(if (throughV7) "spoonbill_browser_session" else "spoonbill_browser_slot")
+            frameworkSchema(connection) shouldBe before
+          } finally {
+            connection.setSchema(runtimeSchema)
+            Using.resource(connection.createStatement())(_.executeUpdate(s"DROP SCHEMA $legacySchema CASCADE"))
+          }
         }
       }
     }
@@ -3603,7 +3752,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           connection.setSchema(freshSchema)
           applyMigrations(connection, "V4__browser_auth.sql", "V5__authenticated_session_replacement.sql", "V6__browser_retention.sql")
           val namespace   = "session"
-          val viewId      = "legacy-inline-view"
+          val legacyViewId = "13:legacy-deviceinline-view"
+          val viewId       = "13,legacy-deviceinline-view"
           val bindingHash = accepted(Sha256Digest.fromBytes(Array.fill[Byte](32)(7)))
           val ownerId     = UUID.randomUUID()
           val ownerEpoch  = accepted(ViewOwnershipEpoch.fromLong(2))
@@ -3629,14 +3779,14 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           }
           insert("""INSERT INTO spoonbill_browser_view
             (realm,cookie_namespace,view_id,binding_hash,owner_id,epoch,snapshot_revision) VALUES (?,?,?,?,?,?,?)""") { statement =>
-            statement.setString(1, db.realm); statement.setString(2, namespace); statement.setString(3, viewId)
+            statement.setString(1, db.realm); statement.setString(2, namespace); statement.setString(3, legacyViewId)
             statement.setBytes(4, bindingHash.bytes); statement.setObject(5, ownerId)
             statement.setLong(6, ownerEpoch.toLong); statement.setLong(7, revision.toLong)
           }
           insert("""INSERT INTO spoonbill_view_snapshot
             (realm,cookie_namespace,view_id,revision,subject_key,scope_key,session_id,
              security_generation,slot_generation,schema_id,schema_version,payload) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""") { statement =>
-            statement.setString(1, db.realm); statement.setString(2, namespace); statement.setString(3, viewId)
+            statement.setString(1, db.realm); statement.setString(2, namespace); statement.setString(3, legacyViewId)
             statement.setLong(4, revision.toLong); statement.setString(5, identity.subject.value)
             statement.setString(6, identity.scope.value); statement.setObject(7, identity.sessionId)
             statement.setLong(8, identity.securityGeneration.toLong); statement.setLong(9, identity.slotGeneration.toLong)
@@ -3665,6 +3815,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
             }
           }
           assertInline()
+          applyMigrations(connection, "V8__normalize_browser_auth_columns.sql")
           val data = new JdbcViewSnapshotData(db.realm, namespace, viewId, bindingHash, ownerId, ownerEpoch, identity, format)
           data.revision(connection) shouldBe Right(revision)
           data.load(connection, revision) shouldBe Right(SnapshotLoad.Restored(revision, "saved before V7"))
@@ -3758,7 +3909,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
                   countRows(connection, "SELECT count(*) FROM spoonbill_auth_test_host WHERE realm=?"),
                   countRows(
                     connection,
-                    "SELECT count(*) FROM spoonbill_browser_session WHERE realm=? AND cookie_namespace='session'"
+                    "SELECT count(*) FROM spoonbill_browser_session WHERE realm=? AND namespace='session'"
                   ),
                   countRows(
                     connection,
@@ -4028,11 +4179,11 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           query.setString(1, db.realm); query.setTimestamp(2, Timestamp.from(deadline)); query.setInt(3, rows)
           query.executeUpdate() shouldBe rows
         }
-        seed("""INSERT INTO spoonbill_browser_slot(realm,cookie_namespace,binding_hash,generation,last_seen)
+        seed("""INSERT INTO spoonbill_browser_slot(realm,namespace,binding_hash,generation,last_seen)
           SELECT ?,'session',decode(repeat(md5(i::text),2),'hex'),0,? FROM generate_series(1,?) ids(i)""", db.clock.get())
-        seed("""INSERT INTO spoonbill_browser_view(realm,cookie_namespace,view_id,binding_hash,owner_id,epoch,last_seen)
+        seed("""INSERT INTO spoonbill_browser_view(realm,namespace,view_id,binding_hash,owner_id,epoch,last_seen)
           SELECT ?,'session','seed-'||i,decode(repeat(md5(i::text),2),'hex'),NULL,1,? FROM generate_series(1,?) ids(i)""", db.clock.get())
-        seed("""INSERT INTO spoonbill_auth_ceremony(realm,namespace,id,attempt,binding_hash,generation,purpose,phase,expires_at)
+        seed("""INSERT INTO spoonbill_auth_ceremony(realm,namespace,id,completion_id,binding_hash,generation,purpose,phase,expires_at)
           SELECT ?,'session',md5('ceremony-'||i)::uuid,md5('attempt-'||i)::uuid,
           decode(repeat(md5(i::text),2),'hex'),0,'login','Begun',? FROM generate_series(1,?) ids(i)""", db.clock.get().plusSeconds(7200))
       }
@@ -4295,7 +4446,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         held.setAutoCommit(false)
         // Lock the view row first, the reverse of a check's slot-then-view order.
         Using.resource(held.prepareStatement(
-          "SELECT 1 FROM spoonbill_browser_view WHERE realm=? AND cookie_namespace=? AND view_id=? FOR UPDATE"
+          "SELECT 1 FROM spoonbill_browser_view WHERE realm=? AND namespace=? AND view_id=? FOR UPDATE"
         )) { query =>
           query.setString(1, db.realm); query.setString(2, "session"); query.setString(3, BrowserView.key(qsid))
           Using.resource(query.executeQuery())(_.next()) shouldBe true
@@ -4311,7 +4462,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         waiting shouldBe true
         // Waiting for the slot row now closes the cycle; PostgreSQL aborts the check, which retries.
         Using.resource(held.prepareStatement(
-          "SELECT 1 FROM spoonbill_browser_slot WHERE realm=? AND cookie_namespace=? AND binding_hash=? FOR UPDATE"
+          "SELECT 1 FROM spoonbill_browser_slot WHERE realm=? AND namespace=? AND binding_hash=? FOR UPDATE"
         )) { query =>
           query.setString(1, db.realm); query.setString(2, "session")
           query.setBytes(3, MessageDigest.getInstance("SHA-256").digest(binding.reveal.getBytes("UTF-8")))
@@ -4468,7 +4619,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
               )
             case "spoonbill_browser_slot" =>
               new db.HeldLock(
-                "SELECT 1 FROM spoonbill_browser_slot WHERE realm=? AND cookie_namespace='session' FOR UPDATE",
+                "SELECT 1 FROM spoonbill_browser_slot WHERE realm=? AND namespace='session' FOR UPDATE",
                 _.setString(1, db.realm)
               )
             case _ =>
@@ -4629,7 +4780,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     val (view, _) = signedIn(db, db.persistence)
     db.disable()
     val slot = new db.HeldLock(
-      "SELECT 1 FROM spoonbill_browser_slot WHERE realm=? AND cookie_namespace='session' FOR UPDATE",
+      "SELECT 1 FROM spoonbill_browser_slot WHERE realm=? AND namespace='session' FOR UPDATE",
       _.setString(1, db.realm)
     )
     try Await.result(db.persistence.authorize(view), 5.seconds) shouldBe Left(BrowserFailure.Denied)
@@ -5235,7 +5386,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       // Before the hook: the check holds its slot and waits for the view row, which the test holds.
       val before = (db.domainTransactions.get(), db.hostAccepted.get())
       val viewRow = new db.HeldLock(
-        "SELECT 1 FROM spoonbill_browser_view WHERE realm=? AND cookie_namespace='session' AND view_id=? FOR UPDATE",
+        "SELECT 1 FROM spoonbill_browser_view WHERE realm=? AND namespace='session' AND view_id=? FOR UPDATE",
         query => { query.setString(1, db.realm); query.setString(2, viewKey) }
       )
       val retried = viewRow.holding {
@@ -5243,7 +5394,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         val retried = provider.authorize(view)
         db.awaitLockWait("spoonbill_browser_view")
         // Waiting for the check's slot closes the cycle; PostgreSQL aborts the check, which runs once more.
-        viewRow.lock("SELECT 1 FROM spoonbill_browser_slot WHERE realm=? AND cookie_namespace='session' FOR UPDATE")(
+        viewRow.lock("SELECT 1 FROM spoonbill_browser_slot WHERE realm=? AND namespace='session' FOR UPDATE")(
           _.setString(1, db.realm)
         ) shouldBe true
         retried
@@ -5476,7 +5627,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
 }
 
 /** A provider decorator that forwards, or hides, the inner provider's guarded write observations. */
-private final class Forwarding(inner: JdbcBrowserPersistence[Future, String], forward: Boolean)(using Effect[Future])
+private final class Forwarding(inner: JdbcBrowserPersistence[Future, String], forward: Boolean, serialBegin: Boolean = false)(using Effect[Future])
     extends BrowserPersistence[Future, String] {
   def scope: BrowserProviderScope                                    = inner.scope
   def capabilities: BrowserProviderCapabilities                      = inner.capabilities
@@ -5499,7 +5650,9 @@ private final class Forwarding(inner: JdbcBrowserPersistence[Future, String], fo
     if (forward) inner.guardedWriteObservations else None
   def replacement: Option[BrowserReplacementCapability[Future, String]] = inner.replacement
   def release(view: BrowserView[String])                            = inner.release(view)
-  def begin(view: BrowserView[String], purpose: String)             = inner.begin(view, purpose)
+  def begin(view: BrowserView[String], purpose: String) =
+    if (serialBegin) Future.fromTry(scala.util.Try(Await.result(inner.begin(view, purpose), 20.seconds)))
+    else inner.begin(view, purpose)
   def bindChallenge(ceremony: BrowserCeremony, challenge: BrowserChallenge) = inner.bindChallenge(ceremony, challenge)
   def resume(view: BrowserView[String], id: CeremonyId, purpose: String) = inner.resume(view, id, purpose)
   def pending(view: BrowserView[String])                            = inner.pending(view)

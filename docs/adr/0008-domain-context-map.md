@@ -1,6 +1,6 @@
 # ADR 0008 — Browser authority and provider boundaries
 
-**Status** — Proposed for 12.0. The domain laws describe the current models. PostgreSQL verification covers the lock-order rules and exceptions below. V8 remains a planned migration.
+**Status** — Proposed for 12.0. The domain laws describe the current models. PostgreSQL verification covers the lock-order rules and exceptions below. PostgreSQL V8 implements the schema and key encodings below.
 
 ## Context
 
@@ -63,18 +63,16 @@ Browser session SQL runs inside provider-admitted transactions. The provider kee
 
 On `c6f6f6fc`, all 193 cases in the four lock suites and JDBC browser persistence suite passed against disposable PostgreSQL. The fresh-insert exception covers ordinary and replacement begin under the tested foreign-key layout. The due-sweep exception applies while exclusive realm admission is held. During mixed-material maintenance, independent transactions could lock all four material rows while maintenance waited for the live host. [PostgreSQL CI run](https://github.com/natural-transformation/spoonbill/actions/runs/46729919941/job/142938132749#step:4:1)
 
-### Planned V8 schema
+### V8 schema
 
 | Existing column | V8 column | Tables |
 | --- | --- | --- |
 | `cookie_namespace` | `namespace` | `spoonbill_browser_slot`, `spoonbill_browser_session`, `spoonbill_browser_completion`, `spoonbill_browser_view`, `spoonbill_view_snapshot`, `spoonbill_snapshot_reference`, `spoonbill_snapshot_read_pin` |
 | `attempt` | `completion_id` | `spoonbill_auth_ceremony`, `spoonbill_auth_material` |
 
-Keep V4–V7 immutable. V8 must align five foreign-key names and four unique-constraint names, including their backing unique indexes, with a freshly initialized catalog. Drain old readers and writers before migration. For rollback, drain 12.0 instances before reversing the renames. Fresh initialization should create V8 directly and direct an unmigrated 11.x installation to the migration. Any key rewrite must preserve the immediate snapshot-to-view foreign key in both directions. [Existing migrations](../../modules/security-jdbc/src/main/resources/spoonbill/migrations/postgresql) · [Schema export](../../scripts/export-browser-auth-schema.mjs)
+V4–V7 are immutable. V8 aligns five foreign-key names and four unique-constraint names, including their backing indexes, with a freshly initialized catalog. `initialize` creates V8 on empty schemas and directs legacy deployments to the versioned migration. [Migrations](../../modules/security-jdbc/src/main/resources/spoonbill/migrations/postgresql)
 
-Before any V8 changes, decode the 11.x `view_id` in each of `spoonbill_browser_view`, `spoonbill_view_snapshot`, `spoonbill_browser_replacement`, `spoonbill_snapshot_reference` and `spoonbill_snapshot_read_pin`. Validate both components against the 12.0 device and session rules, whichever separator 12.0 adopts. If a key cannot be decoded or either component is invalid, stop with the 11.x schema and data intact. Report the affected scope, table and failed rule. The V8 upgrade instructions must explain how operators can locate the affected records, keep serving on 11.x, and retry after supported remediation of the view and its dependent state. [Identifier rules](../../modules/core/src/main/scala/spoonbill/core/security/ViewKey.scala) · [Transport parser](../../modules/spoonbill/src/main/scala/spoonbill/server/internal/SpoonbillServiceImpl.scala)
-
-Test a populated 11.x scope with a valid live view and a second view whose one-character device ID and 61-character ASCII session ID fit the old combined-key limit. Give both views snapshots and references. The first upgrade attempt must report the incompatible session and leave both views and their data readable on 11.x. After resolving the incompatible records, retry the upgrade. Compare the catalog with fresh V8, use the surviving session to open its view on 12.0, and read its snapshot and references. Repeat the reads on 11.x after rollback.
+Use the canonical comma-delimited `ViewKey` in both PostgreSQL and repository-backed state. Its length prefix distinguishes device/session pairs containing hyphens, and the comma is valid in Windows filenames. V8 validates the historical colon keys in all five view-ID tables before rewriting any row. The forward and reverse migrations create the destination view rows, move the dependents and remove the source rows while the immediate snapshot foreign key stays valid. Host repositories migrate their own keys. [Upgrade, refusal and rollback](../migration-v12.md#postgresql-browser-authentication) · [Identifier rules](../../modules/core/src/main/scala/spoonbill/core/security/ViewKey.scala)
 
 ## Consequences
 

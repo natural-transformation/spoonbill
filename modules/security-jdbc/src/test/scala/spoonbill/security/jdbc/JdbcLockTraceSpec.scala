@@ -12,7 +12,7 @@ class JdbcLockTraceSpec extends AnyFlatSpec with Matchers {
     val targets = List("spoonbill_browser_view" -> LockStage.View, "spoonbill_browser_slot" -> LockStage.Slot)
     for ((table, stage) <- targets) {
       val sql = s"""WITH removed AS (DELETE FROM $table v WHERE v.realm=? AND v.last_seen<=?
-                   |  RETURNING realm,cookie_namespace)
+                   |  RETURNING realm,namespace)
                    |UPDATE spoonbill_browser_retention m SET view_floor=m.view_floor+1
                    |FROM removed WHERE m.realm=removed.realm""".stripMargin
       classify(sql, 1 -> "realm", 2 -> "cutoff") shouldBe Some(LockEvent(stage, LockKind.Delete, None))
@@ -47,7 +47,7 @@ class JdbcLockTraceSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "distinguish a fresh insert from conflict handling on another unique ceremony key" in {
-    val insert = "INSERT INTO spoonbill_auth_ceremony(realm,namespace,id,attempt) VALUES (?,?,?,?)"
+    val insert = "INSERT INTO spoonbill_auth_ceremony(realm,namespace,id,completion_id) VALUES (?,?,?,?)"
     val params = List(1 -> "realm", 2 -> "scope", 3 -> "new-id", 4 -> "attempt")
     classify(insert, params*) shouldBe Some(LockEvent(LockStage.Ceremony, LockKind.Insert, Some("new-id")))
 
@@ -56,7 +56,7 @@ class JdbcLockTraceSpec extends AnyFlatSpec with Matchers {
       LockEvent(LockStage.View, LockKind.SelectForUpdate, Some("view"))
     )
     for (action <- List("DO UPDATE SET expires_at=EXCLUDED.expires_at", "DO NOTHING")) {
-      val sql = s"$insert ON CONFLICT(realm,namespace,attempt) $action"
+      val sql = s"$insert ON CONFLICT(realm,namespace,completion_id) $action"
       val conflict = classify(sql, params*).getOrElse(fail(s"Missing lock event for $sql"))
       conflict shouldBe LockEvent(LockStage.Ceremony, LockKind.ConflictInsert, None)
       JdbcLockTrace.checkMonotonicRowLocks(earlier :+ conflict).isLeft shouldBe true
@@ -78,7 +78,7 @@ class JdbcLockTraceSpec extends AnyFlatSpec with Matchers {
     val unsupported = List(
       "SELECT * FROM spoonbill_auth_ceremony FOR KEY SHARE",
       "SELECT * FROM ONLY spoonbill_auth_test_host FOR UPDATE",
-      "INSERT INTO spoonbill_auth_material(attempt) SELECT attempt FROM source",
+      "INSERT INTO spoonbill_auth_material(completion_id) SELECT completion_id FROM source",
       "SELECT * FROM spoonbill_browser_slot s JOIN spoonbill_browser_view v USING (binding_hash) FOR UPDATE",
       "UPDATE public.spoonbill_browser_slot SET generation=generation+1",
       """UPDATE "spoonbill_browser_slot" SET generation=generation+1""",

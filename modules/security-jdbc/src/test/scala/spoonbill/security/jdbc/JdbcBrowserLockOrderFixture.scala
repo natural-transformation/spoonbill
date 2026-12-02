@@ -55,11 +55,11 @@ private[jdbc] class JdbcBrowserLockOrderFixture(using ec: ExecutionContext) exte
   val sqlRealmShared = "SELECT pg_advisory_xact_lock_shared(hashtextextended(?,0))"
   val sqlCeremony    = "SELECT 1 FROM spoonbill_auth_ceremony WHERE realm=? AND namespace='session' AND id=? FOR UPDATE"
   val sqlHost        = "SELECT 1 FROM spoonbill_auth_test_host WHERE realm=? AND id=? FOR UPDATE"
-  val sqlSlot        = "SELECT 1 FROM spoonbill_browser_slot WHERE realm=? AND cookie_namespace='session' FOR UPDATE"
+  val sqlSlot        = "SELECT 1 FROM spoonbill_browser_slot WHERE realm=? AND namespace='session' FOR UPDATE"
   val sqlView =
-    "SELECT 1 FROM spoonbill_browser_view WHERE realm=? AND cookie_namespace='session' AND view_id=? FOR UPDATE"
+    "SELECT 1 FROM spoonbill_browser_view WHERE realm=? AND namespace='session' AND view_id=? FOR UPDATE"
   val sqlMaterial =
-    "SELECT 1 FROM spoonbill_auth_material WHERE realm=? AND namespace='session' AND attempt=? FOR UPDATE"
+    "SELECT 1 FROM spoonbill_auth_material WHERE realm=? AND namespace='session' AND completion_id=? FOR UPDATE"
 
   def rawConnection(): Connection = {
     val props = new Properties()
