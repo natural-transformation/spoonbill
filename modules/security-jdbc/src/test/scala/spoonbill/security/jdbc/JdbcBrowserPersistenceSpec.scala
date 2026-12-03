@@ -19,7 +19,7 @@ import java.util.logging.Logger
 import javax.sql.DataSource
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
-import scala.util.Using
+import scala.util.{Success, Try, Using}
 import scala.jdk.CollectionConverters.*
 import spoonbill.core.auth.{
   BrowserChallenge,
@@ -5057,13 +5057,11 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     val armed         = new AtomicBoolean()
     val settled       = new CountDownLatch(1)
     val delivery      = Promise[Unit]()
-    /** Transactions this runner has started, held or not. */
-    val transactions  = new AtomicInteger()
     private val inner = new JdbcTransactionExecutor[IO](source, ExecutionContext.global)
     val program       = TransactionProgram.direct
     val scopePolicy   = TransactionScopePolicy.ThreadConfined
     def transact[A](body: Connection => A): IO[Either[TransactionFailure, A]] =
-      IO(transactions.incrementAndGet()) *> inner.transact(body).flatMap { result =>
+      inner.transact(body).flatMap { result =>
         if (armed.compareAndSet(true, false)) IO(settled.countDown()) *> IO.fromFuture(IO(delivery.future)).as(result)
         else IO.pure(result)
       }
@@ -5078,6 +5076,27 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       stepped.step() // Marks the fiber cancelled, then waits for it to end.
       delivery.success(())
       while (!cancelled.isCompleted) stepped.step()
+    }
+  }
+
+  /**
+   * A runner that counts its `transact` calls and the transactions whose body
+   * ran on a connection, and runs `beforeBody` before each body.
+   */
+  private final class CountingRunner[F[_]](
+    source: DataSource,
+    blocking: ExecutionContext = ExecutionContext.global,
+    beforeBody: () => Unit = () => ()
+  )(using Effect[F])
+      extends TransactionExecutor[F, Direct, Connection] {
+    val transactCalls = new AtomicInteger()
+    val transactions  = new AtomicInteger()
+    private val inner = new JdbcTransactionExecutor[F](source, blocking)
+    val program       = TransactionProgram.direct
+    val scopePolicy   = TransactionScopePolicy.ThreadConfined
+    def transact[A](body: Connection => A): F[Either[TransactionFailure, A]] = {
+      transactCalls.incrementAndGet()
+      inner.transact { connection => transactions.incrementAndGet(); beforeBody(); body(connection) }
     }
   }
 
@@ -5144,8 +5163,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
   ) { db =>
     import cats.effect.unsafe.implicits.global as runtime
     given Effect[IO] = new spoonbill.cats.IO3Effect(runtime)
-    // Never armed: the runner only counts the transactions that maintenance starts.
-    val runner   = new HeldResultRunner(db.source)
+    val runner   = new CountingRunner[IO](db.source)
     val provider = ioProvider(db, Some(runner))
     closing(await(provider.close().unsafeToFuture())) {
       /*
@@ -5170,6 +5188,10 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           while (!cancelled.isCompleted || !outcome.isCompleted) stepped.step()
         }
         withClue(s"Cancelled after $steps steps: ") {
+          // A tick that finished first succeeded. A cancelled one ended by the cancellation, or it had succeeded
+          // first; no other failure counts as a pass.
+          if (!cancelling) outcome.value.exists(_.isSuccess) shouldBe true
+          outcome.value.foreach(_.failed.foreach(_ shouldBe a[CancellationException]))
           val before = runner.transactions.get()
           provider.maintenance().unsafeRunSync()
           runner.transactions.get() shouldBe before + 1
@@ -5181,6 +5203,105 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       points should be > 1
     }
   }
+
+  it should "run the next maintenance tick after the Future instrumentation hook throws in any continuation of a tick" in Using
+    .resource(new Fixture(exclusive = false, held = true)) { db =>
+      // The built-in checked Future effect runs this hook in each delay, map and flatMap; the hook may throw.
+      val calls    = new AtomicInteger()
+      val throwAt  = new AtomicInteger(-1)
+      val failure  = new IllegalStateException("instrumentation hook")
+      def observe(): Unit = if (calls.incrementAndGet() == throwAt.get()) throw failure
+      given Effect[Future] = Effect.future(Effect.FutureInstrumentation(continuation = Some(() => observe())))
+      // Transactions run on the calling thread, so a tick has settled, its release included, when its Future
+      // ends; a hook failure in an outer continuation would otherwise end it while the transaction still runs.
+      val runner   = new CountingRunner[Future](db.source, ExecutionContext.parasitic)
+      val provider = new JdbcBrowserPersistence[Future, String](
+        db.source, ExecutionContext.global, db.realm, "session", () => db.clock.get(),
+        JdbcOwnershipMode.SharedHeld(db.heldHostSessions), db.credentialVault, existingRunner = Some(runner)
+      )
+      closing(await(provider.close())) {
+        /*
+         * One maintenance tick whose `position`-th hook call throws; then,
+         * without the failure, the next tick must run its transaction. A
+         * claim that the failure skipped the release of used to make every
+         * later tick return without one. False when the tick made fewer
+         * hook calls than `position`.
+         */
+        def thrownAt(position: Int): Boolean = {
+          calls.set(0)
+          throwAt.set(position)
+          val first   = Try(await(provider.maintenance()))
+          val reached = calls.get() >= position
+          throwAt.set(-1)
+          withClue(s"Hook failure at call $position: ") {
+            // Without a hook failure the tick succeeds. With one, it succeeds or fails; the next tick decides.
+            if (!reached) first shouldBe a[Success[?]]
+            val before = runner.transactions.get()
+            await(provider.maintenance())
+            runner.transactions.get() shouldBe before + 1
+          }
+          reached
+        }
+        val points = Iterator.from(1).takeWhile(thrownAt).size
+        info(s"Hook calls in one maintenance tick: $points")
+        points should be > 1
+      }
+    }
+
+  it should "hold an operation's lane until its transaction settles, then release it, when the Future instrumentation hook throws in any continuation" in Using
+    .resource(new Fixture(exclusive = false, held = true)) { db =>
+      val calls   = new AtomicInteger()
+      val throwAt = new AtomicInteger(-1)
+      def observe(): Unit = if (calls.incrementAndGet() == throwAt.get()) throw new IllegalStateException("instrumentation hook")
+      given Effect[Future] = Effect.future(Effect.FutureInstrumentation(continuation = Some(() => observe())))
+      /*
+       * One maintenance tick on a fresh provider whose `position`-th hook
+       * call throws. Its transaction body waits until `maintenance()` has
+       * returned, then records whether the operation's lane is still held.
+       * A failure right after the admission used to leave the lane entered,
+       * so `close()` never finished; one after the body had started used to
+       * finish the lane while the transaction still ran. False when the tick
+       * made fewer hook calls than `position`.
+       */
+      def thrownAt(position: Int): Boolean = {
+        val provider     = new AtomicReference[JdbcBrowserPersistence[Future, String]]()
+        val returned     = new CountDownLatch(1)
+        val heldWhileRun = new AtomicReference[Option[Boolean]](None)
+        val runner = new CountingRunner[Future](
+          db.source,
+          beforeBody = () => {
+            returned.await(10, TimeUnit.SECONDS)
+            heldWhileRun.set(Some(provider.get().admittedOperations > 0))
+          }
+        )
+        provider.set(new JdbcBrowserPersistence[Future, String](
+          db.source, ExecutionContext.global, db.realm, "session", () => db.clock.get(),
+          JdbcOwnershipMode.SharedHeld(db.heldHostSessions), db.credentialVault, existingRunner = Some(runner)
+        ))
+        calls.set(0)
+        throwAt.set(position)
+        val tick = provider.get().maintenance()
+        returned.countDown()
+        Try(Await.ready(tick, 20.seconds))
+        // The tick's Future can end before its transaction does. A transaction it started records the lane first;
+        // then the lane must drain once the body settles.
+        val deadline = System.nanoTime() + 10.seconds.toNanos
+        if (runner.transactCalls.get() > 0)
+          while (heldWhileRun.get().isEmpty && System.nanoTime() < deadline) Thread.sleep(5)
+        while (provider.get().admittedOperations != 0 && System.nanoTime() < deadline) Thread.sleep(5)
+        val reached = calls.get() >= position
+        throwAt.set(-1)
+        withClue(s"Hook failure at call $position: ") {
+          provider.get().admittedOperations shouldBe 0
+          if (runner.transactCalls.get() > 0) heldWhileRun.get() shouldBe Some(true)
+          Await.result(provider.get().close(), 10.seconds)
+        }
+        reached
+      }
+      val points = Iterator.from(1).takeWhile(thrownAt).size
+      info(s"Hook calls in one maintenance tick: $points")
+      points should be > 1
+    }
 
   it should "leave the same session usable after a cancellation at any scheduling point of its initialization" in Using
     .resource(new Fixture(exclusive = false, held = true)) { db =>

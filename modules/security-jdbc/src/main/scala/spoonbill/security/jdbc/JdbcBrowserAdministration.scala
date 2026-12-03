@@ -3,7 +3,9 @@ package spoonbill.security.jdbc
 import java.sql.{Connection, Timestamp}
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.util.Using
+import scala.util.control.NonFatal
 import spoonbill.core.auth.{BrowserOwnedView, BrowserOwnedViewPage, BrowserPersistenceUsage}
 import spoonbill.auth.*
 import spoonbill.effect.Effect
@@ -201,23 +203,37 @@ private[jdbc] final class JdbcBrowserAdministration[F[_], P, Tx](context: JdbcBr
     }
   /**
    * One maintenance pass at a time; a tick that finds one running does
-   * nothing. The claim, the transaction and the release form one uncancelable
-   * region: the transaction already is (see `owned`), and a cancellation
-   * observed between the claim and the release would otherwise leave
-   * `maintaining` set and turn every later tick into a no-op.
+   * nothing. A claim that is never released turns every later tick into a
+   * no-op, so:
+   *  - The claim, the transaction and the release form one uncancelable
+   *    region. The transaction already is (see `owned`); a cancellation
+   *    observed between the claim and the release would keep the claim.
+   *  - The claim and the tick that releases it are made in one step, so no
+   *    continuation runs between them. The built-in checked Future effect
+   *    runs an instrumentation hook in each continuation, and the hook may
+   *    throw.
+   *  - The release runs in the `map` callback and again in `recoverF`, which
+   *    also sees a hook failure in that `map`. It is idempotent per tick, so
+   *    the second call never clears a newer tick's claim.
    */
   def maintenance(retireMaintenanceMaterial: (Connection, Instant) => Unit): F[Unit] = F.uncancelable {
-    F.flatMap(F.delay(maintaining.compareAndSet(false, true))) {
-      case false => F.unit
-      case true =>
-        F.guarantee(F.map(owned(Lane.Cleanup)(transaction { connection =>
+    F.delayAsync {
+      if (!maintaining.compareAndSet(false, true)) F.unit
+      else {
+        val released        = new AtomicBoolean()
+        def release(): Unit = if (released.compareAndSet(false, true)) maintaining.set(false)
+        F.recoverF(F.map(owned(Lane.Cleanup)(transaction { connection =>
           reconcileOwnedViews(connection)
           retireMaintenanceMaterial(connection, now())
           reap(connection)
-        })) {
-          case Right(_) | Left(TransactionFailure.Rejected(OperationError.ScopeClosed)) => ()
-          case Left(_)                                                                  => reject(OperationError.StorageFailure)
-        })(F.delay(maintaining.set(false)))
+        })) { result =>
+          release()
+          result match {
+            case Right(_) | Left(TransactionFailure.Rejected(OperationError.ScopeClosed)) => ()
+            case Left(_)                                                                  => reject(OperationError.StorageFailure)
+          }
+        }) { case NonFatal(error) => release(); F.fail(error) }
+      }
     }
   }
 

@@ -55,33 +55,52 @@ private[jdbc] final class JdbcBrowserExecution[F[_], P](context: JdbcBrowserCont
     }
     waiters.foreach(_(Right(())))
   }
+  /**
+   * Runs `body` inside an admitted lane, which `close()` waits to drain. The
+   * lane is finished exactly when `body` settles:
+   *  - The admission and the body are made in one step, so no continuation
+   *    runs between them. The built-in checked Future effect runs an
+   *    instrumentation hook in each continuation, and the hook may throw: one
+   *    after the admission would skip the release and leave the lane entered.
+   *  - The release is attached to `body` itself, in `map` and again in
+   *    `recoverF`, which also sees a hook failure in that `map`. A failure in
+   *    an outer continuation may end the returned effect early, but the lane
+   *    stays entered until the body has settled.
+   */
   def owned[A](
     lane: Lane = Lane.Ordinary
   )(body: => F[Either[TransactionFailure, A]]): F[Either[TransactionFailure, A]] =
     F.uncancelable {
-      F.flatMap(F.delay(lifecycle.synchronized {
-        val before = laneState(lane)
-        val budget = lane match {
-          case Lane.Ordinary | Lane.Cleanup => ordinaryAdmissionBudget
-          case Lane.Check                  => checkAdmissionBudget
-        }
-        DrainGateMachine.admission(before, budget) match {
-          case DrainGateMachine.Admission.Closed => Some(OperationError.ScopeClosed)
-          case DrainGateMachine.Admission.AtCapacity => Some(OperationError.CapacityExceeded)
-          case DrainGateMachine.Admission.Accepted =>
-            updateLane(lane, DrainGateMachine.entered(before))
-            None
-        }
-      })) {
-        case Some(error) => F.pure(Left(TransactionFailure.Rejected(error)))
-        case None =>
-          val released        = new AtomicBoolean()
-          def release(): Unit = if (released.compareAndSet(false, true)) finish(lane)
-          F.recoverF(F.map(F.delayAsync(body)) { result =>
-            release(); result
-          }) { case NonFatal(error) =>
-            release(); F.fail(error)
+      F.delayAsync {
+        val rejection = lifecycle.synchronized {
+          val before = laneState(lane)
+          val budget = lane match {
+            case Lane.Ordinary | Lane.Cleanup => ordinaryAdmissionBudget
+            case Lane.Check                  => checkAdmissionBudget
           }
+          DrainGateMachine.admission(before, budget) match {
+            case DrainGateMachine.Admission.Closed => Some(OperationError.ScopeClosed)
+            case DrainGateMachine.Admission.AtCapacity => Some(OperationError.CapacityExceeded)
+            case DrainGateMachine.Admission.Accepted =>
+              updateLane(lane, DrainGateMachine.entered(before))
+              None
+          }
+        }
+        rejection match {
+          case Some(error) => F.pure(Left(TransactionFailure.Rejected(error)))
+          case None =>
+            val released        = new AtomicBoolean()
+            def release(): Unit = if (released.compareAndSet(false, true)) finish(lane)
+            // A body that throws while it is built never runs: finish the lane before the failure goes on.
+            val started =
+              try body
+              catch { case NonFatal(error) => release(); throw error }
+            F.recoverF(F.map(started) { result =>
+              release(); result
+            }) { case NonFatal(error) =>
+              release(); F.fail(error)
+            }
+        }
       }
     }
   def transaction[A](body: Connection => A): F[Either[TransactionFailure, A]] = {
