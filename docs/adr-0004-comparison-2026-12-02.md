@@ -116,3 +116,26 @@ build also met the four 11.1.0-relative numerical budgets in this particular
 collection. The compact representation remains experimental. This diagnostic
 does not qualify a production change or supersede the earlier misses.
 [Protocol, source change and raw data](../misc/extension-contention/evidence/2026-12-03-compact-notification-group.json)
+
+## Synchronous settle of lane steps
+
+Candidate `3691784c` stops observing a lane step whose default Future has
+already succeeded. It is a changed candidate, so it opened a new collection.
+The `c2d63dc1` verdicts stand. One predeclared qualification run measured it
+against both references, each on its own runner, and both comparisons passed.
+
+| Workload | Historical `3d8c6853` p99 | 11.1.0 `e9304607` p99 |
+| --- | ---: | ---: |
+| Independent views | 92.16% | 94.56% |
+| Four writers, one view | 40.67% | 32.68% |
+| Eight writers, eight extensions | 78.52% | 74.02% |
+| Sustained backlog | 89.23% | 63.71% |
+
+Throughput ranged from 106.45% to 149.61% of the references, and bytes per
+notification from 21.74% to 25.91%. In every cell each candidate trial had a
+lower p99 than each reference trial. The predeclared theory was that p99 in
+the eight-extension and backlog workloads contained young GC pauses. GC pauses
+per measurement fell from 7 to 2 and from 5 to 1 in those workloads.
+[Mechanism and results](../misc/extension-contention/README.md#settling-lane-steps-that-have-already-succeeded) ·
+[Protocol and all trials](../misc/extension-contention/evidence/2026-12-03-sync-settle.json) ·
+[Qualification run](https://github.com/natural-transformation/spoonbill/actions/runs/47089863303)

@@ -79,6 +79,48 @@ budgets. Relative to the busy-lane change, independent-view p99 fell from
 in the separate check. The allocation saving repeated in both.
 [All trials and the separate control](evidence/2026-11-25-extension-received-state.json)
 
+## Settling lane steps that have already succeeded
+
+With the default Future instance, the lane no longer observes a step whose
+Future has already succeeded. Such a step has nothing to report and nobody to
+resume, so the worker goes on with the next step. Before, each step allocated
+a flattening promise, an `onComplete` transformation, a callback, a `Right`
+and its handoff `AtomicInteger`. A failed, pending or null result, a handler
+that throws, the instrumented Future instances and custom effects keep the
+original path.
+
+The change targets the delivery tail through garbage collection. A young GC
+pause delays every notification in flight. In this closed-loop fixture their
+share of all notifications is about the window times the bytes per
+notification, divided by the bytes allocated per young-generation cycle. At
+`c2d63dc1` that share was about 2.9% for eight extensions and 5.7% for the
+backlog workload. Both are above 1%, so p99 contained GC pauses. The
+predictions recorded before timing: at least 50% fewer bytes per
+notification and at least half the GC pauses in every workload, and no
+workload with lower throughput.
+
+A diagnostic screen against `c2d63dc1` on a 16-core M4 Max met the ADR budgets
+in all four workloads. Bytes per notification fell to 23–26% and GC pauses per
+measurement from 8 to 2 for eight extensions and from 5 to 1 for the backlog.
+
+The release qualification then ran the steps of the
+[release comparison](../../.github/workflows/runtime-release-comparison.yml) on
+`3691784c`, each reference on its own runner, three alternating pairs per
+workload. Both comparisons passed. In all eight cells every candidate trial
+had a lower p99 than every reference trial.
+
+| Workload | Historical `3d8c6853`: throughput, p99, bytes | 11.1.0 `e9304607`: throughput, p99, bytes |
+| --- | --- | --- |
+| Independent views | 111.15%, 92.16%, 24.80% | 110.78%, 94.56%, 25.55% |
+| Four writers, one view | 149.61%, 40.67%, 23.39% | 137.13%, 32.68%, 24.40% |
+| Eight writers, eight extensions | 111.51%, 78.52%, 21.74% | 109.24%, 74.02%, 23.01% |
+| Sustained backlog | 107.74%, 89.23%, 25.64% | 106.45%, 63.71%, 25.91% |
+
+The startup loads were 1.88 and 1.84. All 72 trials passed the fixture's
+count, order, drain, allocation-boundary and histogram checks.
+[Protocol, all trials, manifests and recording hashes](evidence/2026-12-03-sync-settle.json) ·
+[Qualification run](https://github.com/natural-transformation/spoonbill/actions/runs/47089863303)
+
 ## Workloads and controls
 
 Each fresh JVM uses G1, a 256 MiB heap and `ActiveProcessorCount=8`. Five-second
