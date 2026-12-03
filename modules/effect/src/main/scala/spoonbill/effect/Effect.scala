@@ -93,6 +93,28 @@ object Effect {
   def apply[F[_]: Effect]: Effect[F] = implicitly[Effect[F]]
 
   /**
+   * Starts one Unit step of a serial lane: `delayAsync(handle(item))`, except
+   * that null means the step has already succeeded. The caller then goes on
+   * without observing it: a success has nothing to report and nobody to
+   * resume. Otherwise the caller observes the returned effect with
+   * `runAsync`.
+   *
+   * Only the uninstrumented default instance can tell that a Future has
+   * already succeeded. A handler that throws, a null result and a Future that
+   * is pending or has failed take the original `delayAsync`, with its error
+   * normalization. Every other instance, including a custom one, gets its own
+   * `delayAsync`.
+   */
+  private[spoonbill] def startUnitStep[F[_], A](effect: Effect[F])(handle: A => F[Unit], item: A): F[Unit] =
+    effect match {
+      // Here F is Future. Spell the types out instead of relying on the
+      // pattern's type refinement; the casts are erased.
+      case default: DefaultFutureEffect =>
+        default.startUnitStep[A](handle.asInstanceOf[A => Future[Unit]], item).asInstanceOf[F[Unit]]
+      case _ => effect.delayAsync(handle(item))
+    }
+
+  /**
    * Optional instrumentation for the fixed built-in Future implementation.
    * Startup hooks run synchronously on the caller of `start`: `beforeStart`
    * runs before dispatch, and `afterStart` receives the child's completion
@@ -207,6 +229,25 @@ object Effect {
         }
       }
     }
+
+    /** See [[Effect.startUnitStep]]. Null when the step has already succeeded. */
+    def startUnitStep[A](handle: A => Future[Unit], item: A): Future[Unit] = {
+      // The handler runs here, on the caller, as it does inside `delay`.
+      var thrown: Throwable = null
+      val returned =
+        try handle(item)
+        catch { case error: Throwable => thrown = error; null }
+      if (thrown != null)
+        // `delay` boxes a fatal error, and `flatMap` follows a non-local return
+        // that carries a Future. Keep both by taking the original path.
+        delayAsync[Unit](throw thrown)
+      else if ((returned eq Future.unit) || (returned != null && succeeded(returned))) null
+      // Pending, failed or null: observe it exactly as before.
+      else delayAsync(returned)
+    }
+
+    private def succeeded(step: Future[Unit]): Boolean =
+      step.isCompleted && step.value.exists(_.isSuccess)
   }
 
   private final class PlainFutureEffect(instrumentation: FutureInstrumentation)

@@ -141,7 +141,97 @@ class FutureInstanceSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  it should "expose factories rather than an extensible implementation class" in {
+  "A lane step" should "need no observation once its default Future has succeeded" in {
+    val distinct = Promise.successful(()).future
+    (distinct eq Future.unit) shouldBe false
+    val caller = Thread.currentThread()
+    for (result <- List(Future.unit, distinct)) {
+      val entered = ArrayBuffer.empty[Thread]
+      val started = Effect.startUnitStep(Effect.futureEffect)(
+        (_: Unit) => { entered += Thread.currentThread(); result },
+        ()
+      )
+      started shouldBe null
+      // The handler ran once, on the caller, as inside delay.
+      entered.toList shouldBe List(caller)
+    }
+  }
+
+  it should "keep the normalization of delayAsync for a failure, a thrown error, null and a non-local return" in {
+    def observe(step: => Future[Unit]): Either[Throwable, Unit] = {
+      val started = Effect.startUnitStep(Effect.futureEffect)((_: Unit) => step, ())
+      started should not be null
+      val seen = Promise[Either[Throwable, Unit]]()
+      Effect.futureEffect.runAsync(started) { result =>
+        seen.success(result); ()
+      }
+      await(seen.future)
+    }
+    val failure = new IllegalStateException("step")
+    observe(throw failure) shouldBe Left(failure)
+    observe(Future.failed(failure)) shouldBe Left(failure)
+    for (fatal <- List(new InterruptedException("interrupted"), new AssertionError("assertion"))) {
+      val error = observe(throw fatal).left.toOption.get
+      error shouldBe a[ExecutionException]
+      error.getCause should be theSameInstanceAs fatal
+    }
+    observe(null).left.toOption.get shouldBe a[NullPointerException]
+    // Scala's Promise turns a non-local return into its carried value. When
+    // that is a Future, delayAsync flattens it.
+    observe(
+      throw new scala.runtime.NonLocalReturnControl(new Object, Future.failed[Unit](failure))
+    ) shouldBe Left(failure)
+  }
+
+  it should "observe a pending Future once, on the thread that completes it" in {
+    val step    = Promise[Unit]()
+    var entered = 0
+    val started = Effect.startUnitStep(Effect.futureEffect)((_: Unit) => { entered += 1; step.future }, ())
+    started should not be null
+    val seen = Promise[(Thread, Either[Throwable, Unit])]()
+    Effect.futureEffect.runAsync(started) { result =>
+      seen.success(Thread.currentThread() -> result); ()
+    }
+    seen.isCompleted shouldBe false
+    val worker = new Thread(() => { step.success(()); () })
+    worker.start()
+    await(seen.future) shouldBe (worker -> Right(()))
+    worker.join()
+    entered shouldBe 1
+  }
+
+  it should "use the delayAsync of every other instance, with its continuation hooks" in {
+    val events = ArrayBuffer.empty[String]
+    val instrumented =
+      Effect.future(Effect.FutureInstrumentation(continuation = Some(() => { events += "hook"; () })))
+    val started = Effect.startUnitStep(instrumented)((_: Unit) => { events += "step"; Future.unit }, ())
+    started should not be null
+    instrumented.runAsync(started) { result =>
+      result shouldBe Right(())
+      events += "callback"
+      ()
+    }
+    events.toList shouldBe List("hook", "step", "hook", "callback")
+
+    final class Custom extends Effect[Future] {
+      export Effect.futureEffect.{
+        pure, delay, uncancelable, fail, unit, never, fromTry,
+        promise, promiseF, flatMap, map, recover, recoverF, start,
+        blocking, fork, sequence, runAsync, run, toFuture
+      }
+      override def delayAsync[A](operation: => Future[A]): Future[A] = {
+        events += "delayAsync"
+        super.delayAsync(operation)
+      }
+    }
+    events.clear()
+    val custom = Effect.startUnitStep(new Custom)((_: Unit) => { events += "step"; Future.unit }, ())
+    custom should not be null
+    events.toList shouldBe List("delayAsync", "step")
+  }
+
+  // The original subject, so this test keeps its name.
+  "Built-in Future primitives" should "expose factories rather than an extensible implementation class" in {
     assertDoesNotCompile("new spoonbill.effect.Effect.FutureEffect")
     assertDoesNotCompile(
       "new spoonbill.effect.Effect.BuiltinFutureEffect(spoonbill.effect.Effect.FutureInstrumentation()) {}"

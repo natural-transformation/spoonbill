@@ -110,6 +110,41 @@ class SerialLaneSpec extends AnyFlatSpec with Matchers {
     f.taken().size shouldBe 200000
   }
 
+  it should "go on in the same task after handlers whose own Futures have already succeeded" in {
+    val f = new Fixture(_ => Future.successful(()))
+    f.offer(1, 2, 3)
+    f.worker.pending shouldBe 1
+    f.worker.one()
+    f.handled.asScala.toList shouldBe List(1, 2, 3)
+    f.failures.isEmpty shouldBe true
+    f.worker.pending shouldBe 0
+  }
+
+  it should "pass an already-failed Future to the failure hook in the same task, and keep going" in {
+    val failed = new IllegalStateException("failed")
+    val f      = new Fixture(id => if (id == 2) Future.failed(failed) else Future.unit)
+    f.offer(1, 2, 3)
+    f.worker.one()
+    f.handled.asScala.toList shouldBe List(1, 2, 3)
+    f.failures.asScala.toList shouldBe List(2 -> failed)
+    f.worker.pending shouldBe 0
+  }
+
+  it should "observe every handler through another Future instance, as before" in {
+    val worker             = new Worker
+    given ExecutionContext = worker
+    val hooks              = new AtomicInteger(0)
+    given Effect[Future] =
+      Effect.future(Effect.FutureInstrumentation(continuation = Some(() => { hooks.incrementAndGet(); () })))
+    val handled = new ConcurrentLinkedQueue[Int]()
+    val lane    = new SerialLane[Future, Item](item => { handled.add(item.id); Future.unit })
+    (1 to 3).foreach(id => lane.offer(new Item(id)))
+    worker.drain()
+    handled.asScala.toList shouldBe List(1, 2, 3)
+    // delayAsync runs the hook before each handler and again before flattening.
+    hooks.get() shouldBe 6
+  }
+
   it should "drop the waiting items when it is closed, and finish the handler in flight" in {
     val gate = Promise[Unit]()
     val f    = new Fixture(id => if (id == 1) gate.future else Future.unit)
