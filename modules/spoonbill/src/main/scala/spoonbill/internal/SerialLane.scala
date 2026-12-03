@@ -27,7 +27,9 @@ import spoonbill.effect.Effect
  *   - With the default `Future` instance, a handler whose Future has already
  *     succeeded when it returns is not observed through `runAsync`. The loop
  *     goes on with the next item, as it would after a callback that ran at
- *     once, but without allocating the callback and its handoff state.
+ *     once, but without allocating the callback and its handoff state. Every
+ *     result of any other instance, null included, is observed through that
+ *     instance's `runAsync`.
  *
  * A handler that never settles stalls the lane.
  *
@@ -122,20 +124,23 @@ private[internal] final class SerialLane[F[_]: Effect, A <: AnyRef](
     }
   }
 
-  /** Starts the handler of one item. True when it has settled already. */
-  private def start(item: A): Boolean = {
-    val started =
-      try Effect.startUnitStep(Effect[F])(handle, item)
-      catch {
-        // The effect could not be started at all. Its failure settles it.
-        case NonFatal(error) =>
-          guard(failed(item, error))
-          null.asInstanceOf[F[Unit]]
-      }
-    // Null: the handler has succeeded already, or could not start. Neither
-    // needs an observation, so no callback and no handoff state is allocated.
-    (started.asInstanceOf[AnyRef] eq null) || observe(item, started)
-  }
+  // Observes a handler that may settle later. One function for the life of the
+  // lane, so passing it on allocates nothing per item.
+  private val observer: (A, F[Unit]) => Boolean = observe
+
+  /**
+   * Starts the handler of one item. True when it has settled already. A
+   * handler that has already succeeded needs no observation, so no callback
+   * and no handoff state is allocated for it.
+   */
+  private def start(item: A): Boolean =
+    try Effect.runUnitStep(Effect[F])(handle, item, observer)
+    catch {
+      // The effect could not be started at all. Its failure settles it.
+      case NonFatal(error) =>
+        guard(failed(item, error))
+        true
+    }
 
   /**
    * Observes a handler that may settle later, possibly on another thread.

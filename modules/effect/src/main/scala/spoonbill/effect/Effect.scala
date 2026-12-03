@@ -93,25 +93,33 @@ object Effect {
   def apply[F[_]: Effect]: Effect[F] = implicitly[Effect[F]]
 
   /**
-   * Starts one Unit step of a serial lane: `delayAsync(handle(item))`, except
-   * that null means the step has already succeeded. The caller then goes on
-   * without observing it: a success has nothing to report and nobody to
-   * resume. Otherwise the caller observes the returned effect with
-   * `runAsync`.
+   * Runs one Unit step of a serial lane, `delayAsync(handle(item))`, and passes
+   * it to `observe` unless it has already succeeded. True when the step has
+   * settled already: it succeeded at once, or `observe` returned true.
    *
-   * Only the uninstrumented default instance can tell that a Future has
-   * already succeeded. A handler that throws, a null result and a Future that
+   * Only the uninstrumented default instance skips `observe`, and only for a
+   * Future that has already succeeded: such a step has nothing to report and
+   * nobody to resume. A handler that throws, a null result and a Future that
    * is pending or has failed take the original `delayAsync`, with its error
    * normalization. Every other instance, including a custom one, gets its own
-   * `delayAsync`.
+   * `delayAsync`, and `observe` receives each of its results, null included:
+   * only that instance's `runAsync` knows what a result means.
    */
-  private[spoonbill] def startUnitStep[F[_], A](effect: Effect[F])(handle: A => F[Unit], item: A): F[Unit] =
+  private[spoonbill] def runUnitStep[F[_], A](effect: Effect[F])(
+    handle: A => F[Unit],
+    item: A,
+    observe: (A, F[Unit]) => Boolean
+  ): Boolean =
     effect match {
       // Here F is Future. Spell the types out instead of relying on the
       // pattern's type refinement; the casts are erased.
       case default: DefaultFutureEffect =>
-        default.startUnitStep[A](handle.asInstanceOf[A => Future[Unit]], item).asInstanceOf[F[Unit]]
-      case _ => effect.delayAsync(handle(item))
+        default.runUnitStep[A](
+          handle.asInstanceOf[A => Future[Unit]],
+          item,
+          observe.asInstanceOf[(A, Future[Unit]) => Boolean]
+        )
+      case _ => observe(item, effect.delayAsync(handle(item)))
     }
 
   /**
@@ -230,8 +238,8 @@ object Effect {
       }
     }
 
-    /** See [[Effect.startUnitStep]]. Null when the step has already succeeded. */
-    def startUnitStep[A](handle: A => Future[Unit], item: A): Future[Unit] = {
+    /** See [[Effect.runUnitStep]]. */
+    def runUnitStep[A](handle: A => Future[Unit], item: A, observe: (A, Future[Unit]) => Boolean): Boolean = {
       // The handler runs here, on the caller, as it does inside `delay`.
       var thrown: Throwable = null
       val returned =
@@ -240,10 +248,11 @@ object Effect {
       if (thrown != null)
         // `delay` boxes a fatal error, and `flatMap` follows a non-local return
         // that carries a Future. Keep both by taking the original path.
-        delayAsync[Unit](throw thrown)
-      else if ((returned eq Future.unit) || (returned != null && succeeded(returned))) null
+        observe(item, delayAsync[Unit](throw thrown))
+      // Already succeeded: nothing to report and nobody to resume.
+      else if ((returned eq Future.unit) || (returned != null && succeeded(returned))) true
       // Pending, failed or null: observe it exactly as before.
-      else delayAsync(returned)
+      else observe(item, delayAsync(returned))
     }
 
     private def succeeded(step: Future[Unit]): Boolean =

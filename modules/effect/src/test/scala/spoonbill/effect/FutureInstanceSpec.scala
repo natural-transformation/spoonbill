@@ -141,17 +141,29 @@ class FutureInstanceSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  /**
+   * Runs one lane step. Returns whether it settled at once, and every effect
+   * that `observe` received; this observer answers "not settled yet".
+   */
+  private def laneStep(effect: Effect[Future])(step: => Future[Unit]): (Boolean, List[Future[Unit]]) = {
+    val observed = ArrayBuffer.empty[Future[Unit]]
+    val settled = Effect.runUnitStep(effect)(
+      (_: Unit) => step,
+      (),
+      (_: Unit, started: Future[Unit]) => { observed += started; false }
+    )
+    (settled, observed.toList)
+  }
+
   "A lane step" should "need no observation once its default Future has succeeded" in {
     val distinct = Promise.successful(()).future
     (distinct eq Future.unit) shouldBe false
     val caller = Thread.currentThread()
     for (result <- List(Future.unit, distinct)) {
-      val entered = ArrayBuffer.empty[Thread]
-      val started = Effect.startUnitStep(Effect.futureEffect)(
-        (_: Unit) => { entered += Thread.currentThread(); result },
-        ()
-      )
-      started shouldBe null
+      val entered             = ArrayBuffer.empty[Thread]
+      val (settled, observed) = laneStep(Effect.futureEffect) { entered += Thread.currentThread(); result }
+      settled shouldBe true
+      observed shouldBe empty
       // The handler ran once, on the caller, as inside delay.
       entered.toList shouldBe List(caller)
     }
@@ -159,10 +171,11 @@ class FutureInstanceSpec extends AnyFlatSpec with Matchers {
 
   it should "keep the normalization of delayAsync for a failure, a thrown error, null and a non-local return" in {
     def observe(step: => Future[Unit]): Either[Throwable, Unit] = {
-      val started = Effect.startUnitStep(Effect.futureEffect)((_: Unit) => step, ())
-      started should not be null
+      val (settled, observed) = laneStep(Effect.futureEffect)(step)
+      settled shouldBe false
+      observed.size shouldBe 1
       val seen = Promise[Either[Throwable, Unit]]()
-      Effect.futureEffect.runAsync(started) { result =>
+      Effect.futureEffect.runAsync(observed.head) { result =>
         seen.success(result); ()
       }
       await(seen.future)
@@ -184,12 +197,13 @@ class FutureInstanceSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "observe a pending Future once, on the thread that completes it" in {
-    val step    = Promise[Unit]()
-    var entered = 0
-    val started = Effect.startUnitStep(Effect.futureEffect)((_: Unit) => { entered += 1; step.future }, ())
-    started should not be null
+    val step                = Promise[Unit]()
+    var entered             = 0
+    val (settled, observed) = laneStep(Effect.futureEffect) { entered += 1; step.future }
+    settled shouldBe false
+    observed.size shouldBe 1
     val seen = Promise[(Thread, Either[Throwable, Unit])]()
-    Effect.futureEffect.runAsync(started) { result =>
+    Effect.futureEffect.runAsync(observed.head) { result =>
       seen.success(Thread.currentThread() -> result); ()
     }
     seen.isCompleted shouldBe false
@@ -204,9 +218,11 @@ class FutureInstanceSpec extends AnyFlatSpec with Matchers {
     val events = ArrayBuffer.empty[String]
     val instrumented =
       Effect.future(Effect.FutureInstrumentation(continuation = Some(() => { events += "hook"; () })))
-    val started = Effect.startUnitStep(instrumented)((_: Unit) => { events += "step"; Future.unit }, ())
-    started should not be null
-    instrumented.runAsync(started) { result =>
+    val (settled, observed) = laneStep(instrumented) { events += "step"; Future.unit }
+    // Even an already-successful Future of another instance is observed.
+    settled shouldBe false
+    observed.size shouldBe 1
+    instrumented.runAsync(observed.head) { result =>
       result shouldBe Right(())
       events += "callback"
       ()
@@ -225,9 +241,29 @@ class FutureInstanceSpec extends AnyFlatSpec with Matchers {
       }
     }
     events.clear()
-    val custom = Effect.startUnitStep(new Custom)((_: Unit) => { events += "step"; Future.unit }, ())
-    custom should not be null
+    val (customSettled, customObserved) = laneStep(new Custom) { events += "step"; Future.unit }
+    customSettled shouldBe false
+    customObserved.size shouldBe 1
     events.toList shouldBe List("delayAsync", "step")
+  }
+
+  it should "pass every result of another instance to observe, null included, and return its answer" in {
+    // This instance gives null a meaning, its never. Only its runAsync knows
+    // that, so a null result must not be read as a settled step.
+    final class StrictNullable extends Effect[Future] {
+      export Effect.futureEffect.{
+        pure, delay, uncancelable, fail, unit, fromTry,
+        promise, promiseF, flatMap, map, recover, recoverF, start,
+        blocking, fork, sequence, runAsync, run, toFuture
+      }
+      def never[T]: Future[T] = null
+      override def delayAsync[A](operation: => Future[A]): Future[A] = operation
+    }
+    val effect              = new StrictNullable
+    val (settled, observed) = laneStep(effect)(effect.never[Unit])
+    settled shouldBe false
+    observed shouldBe List(null)
+    Effect.runUnitStep(effect)((_: Unit) => effect.never[Unit], (), (_: Unit, _: Future[Unit]) => true) shouldBe true
   }
 
   // The original subject, so this test keeps its name.
