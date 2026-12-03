@@ -1,17 +1,20 @@
 # Native Scala 3 Pekko publication check
 
-The initial v4 dependency pair is Pekko **1.7.0** / Pekko HTTP **1.4.0**, with
-Scala **3.3.8**. The HTTP `_3` POM requires scala3-library 3.3.8; the actor and
-stream 1.7.0 POMs use 3.3.7. No `_2.13`/`_3` binary substitutions or exclusions
-are used. Other version pairs are not claimed supported until this fixture and
-the transport lifecycle suites pass against them.
+The current dependency pair is Pekko **2.0.0** / Pekko HTTP **2.0.1**, with
+Scala **3.3.9**. The actor, stream, typed, persistence and HTTP `_3` POMs all
+require scala3-library 3.3.9, and Pekko HTTP 2.0.1 builds against Pekko 2.0.0.
+No `_2.13`/`_3` binary substitutions or exclusions are used. Other version pairs
+are not claimed supported until this fixture and the transport lifecycle suites
+pass against them.
+
+The v4 to v12 pair was Pekko 1.7.0 / Pekko HTTP 1.4.0 with Scala 3.3.8.
 
 The native artifacts were verified directly in Maven Central:
 
-- [Pekko actor 1.7.0](https://repo.maven.apache.org/maven2/org/apache/pekko/pekko-actor_3/1.7.0/pekko-actor_3-1.7.0.pom)
-- [Pekko HTTP 1.4.0](https://repo.maven.apache.org/maven2/org/apache/pekko/pekko-http_3/1.4.0/pekko-http_3-1.4.0.pom)
-- [Typed actors 1.7.0](https://repo.maven.apache.org/maven2/org/apache/pekko/pekko-actor-typed_3/1.7.0/pekko-actor-typed_3-1.7.0.pom)
-- [Persistence 1.7.0](https://repo.maven.apache.org/maven2/org/apache/pekko/pekko-persistence_3/1.7.0/pekko-persistence_3-1.7.0.pom)
+- [Pekko actor 2.0.0](https://repo.maven.apache.org/maven2/org/apache/pekko/pekko-actor_3/2.0.0/pekko-actor_3-2.0.0.pom)
+- [Pekko HTTP 2.0.1](https://repo.maven.apache.org/maven2/org/apache/pekko/pekko-http_3/2.0.1/pekko-http_3-2.0.1.pom)
+- [Typed actors 2.0.0](https://repo.maven.apache.org/maven2/org/apache/pekko/pekko-actor-typed_3/2.0.0/pekko-actor-typed_3-2.0.0.pom)
+- [Persistence 2.0.0](https://repo.maven.apache.org/maven2/org/apache/pekko/pekko-persistence_3/2.0.0/pekko-persistence_3-2.0.0.pom)
 
 This separate sbt build resolves the published Spoonbill artifact metadata. It
 does not use `dependsOn` or repository classes. The consumer creates a typed

@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- **Pekko 2.** `spoonbill-pekko` now uses Pekko 2.0.0 and Pekko HTTP 2.0.1.
+  Pekko 2.0 requires Java 17 or later and is not binary compatible with 1.x, so
+  applications move to Pekko 2 together with this adapter and recompile. See
+  the Pekko 2.0 migration guide.
+- Spoonbill WebSockets on Pekko decline `permessage-deflate`, which Pekko HTTP
+  2.0 negotiates by default. Its inflate cap (256 KiB by default) would
+  otherwise drop browser messages that `wsMaxMessageBytes` permits, and smaller
+  limits would no longer bound the inflated allocation. The wire behaviour
+  matches Pekko HTTP 1.x.
+- Avocet 2.0.2, which speeds up diffing elements with many attributes.
+- Every module builds with Scala 3.3.9, the version the Pekko 2.0 artifacts
+  require. Published POMs declare scala3-library 3.3.9.
+
 ## 12.0.0 — 2026-12-03
 
 Spoonbill 12.0.0 changes packages and value types, service and JDBC ownership
