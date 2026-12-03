@@ -18,6 +18,7 @@ try {
 }catch(_){console.error('Use the owned loopback database from scripts/with-test-postgres.sh');process.exit(1);}
 NODE
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$repo_root/scripts/classpath-command.sh"
 output_root="$1"
 if [[ -e "$output_root" ]]; then
   printf '%s\n' 'The measurement output directory must not already exist.' >&2
@@ -120,7 +121,7 @@ compile() {
   (
     cd "$directory"
     nix develop --no-write-lock-file --command sbt --batch --supershell=false -Dsbt.server.autostart=false \
-      'browserAuthExample/compile' 'export browserAuthExample/Runtime/fullClasspath'
+      'browserAuthExample/compile' "$(classpath_command "$directory" browserAuthExample/Runtime)"
   ) > "$output_root/$label-compile.log" 2>&1 || {
     tail -n 80 "$output_root/$label-compile.log" >&2
     return 1

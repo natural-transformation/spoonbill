@@ -20,7 +20,8 @@ libraryDependencies ++= Seq(
   "com.natural-transformation" %% "spoonbill-auth-testkit" % spoonbillVersion % Test
 )
 
-lazy val verifyKitGraph = taskKey[Unit]("Reject JDBC or private module dependencies in the provider's resolved graph")
+// Transient: sbt 2 caches tasks by default; this check runs every time.
+@transient lazy val verifyKitGraph = taskKey[Unit]("Reject JDBC or private module dependencies in the provider's resolved graph")
 verifyKitGraph := {
   val modules = update.value.allModules
   require(modules.exists(_.name == "spoonbill-auth-testkit_3"), "The auth conformance kit did not resolve")

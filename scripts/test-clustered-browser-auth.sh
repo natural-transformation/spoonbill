@@ -24,7 +24,7 @@ if [[ $# -eq 1 ]]; then
   cp -- "$1" "$test_root/classpath"
 else
   sbt --batch --supershell=false -Dsbt.server.autostart=false \
-    'browserAuthExample/compile' 'export browserAuthExample/Runtime/fullClasspath' > "$test_root/compile.log" 2>&1 || {
+    'browserAuthExample/compile' 'browserAuthExample/Runtime/printClasspath' > "$test_root/compile.log" 2>&1 || {
     cat "$test_root/compile.log" >&2; exit 1;
   }
   node - "$test_root/compile.log" "$test_root/classpath" <<'NODE'

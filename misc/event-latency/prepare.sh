@@ -7,13 +7,18 @@ here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd -- "$here/../.." && pwd)"
 mkdir -p "$here/target"
 # The local variant links the working tree's classes, not a published artifact.
+# printClasspath prints one absolute classpath line per command (see build.sbt).
 (cd "$root" && sbt --batch --supershell=false -Dsbt.server.autostart=false \
-  'export pekko/Runtime/fullClasspath' 'export securityJdbc/Runtime/fullClasspath') |
+  'pekko/Runtime/printClasspath' 'securityJdbc/Runtime/printClasspath') |
   grep '^/' | tr ':' '\n' | awk 'NF && !seen[$0]++' | paste -sd: - > "$here/target/local-classpath.txt"
+# The three lines come in command order: v1, v8, local.
 (cd "$here" && sbt --batch --supershell=false -Dsbt.server.autostart=false \
-  'export v1/Runtime/fullClasspath' 'export v8/Runtime/fullClasspath' 'export local/Runtime/fullClasspath') |
+  'v1/Runtime/printClasspath' 'v8/Runtime/printClasspath' 'local/Runtime/printClasspath') |
   grep '^/' > "$here/target/classpaths.txt"
+test "$(wc -l < "$here/target/classpaths.txt")" -eq 3
+line=1
 for variant in v1 v8 local; do
-  grep -F "/target/$variant/" "$here/target/classpaths.txt" > "$here/target/cp-$variant.txt"
+  sed -n "${line}p" "$here/target/classpaths.txt" > "$here/target/cp-$variant.txt"
+  line=$((line + 1))
 done
 wc -l "$here"/target/cp-*.txt

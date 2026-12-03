@@ -3,6 +3,7 @@
 set -euo pipefail
 [[ -n "${IN_NIX_SHELL:-}" ]] || { echo 'Run through nix develop.' >&2; exit 1; }
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+source "$here/../../../scripts/classpath-command.sh"
 checkout="$1"
 output="$2"
 case "$3" in
@@ -13,7 +14,7 @@ esac
 mkdir -p "$(dirname -- "$output")"
 (cd "$checkout" && sbt --batch --supershell=false -Dsbt.server.autostart=false \
   "set effect / Test / unmanagedSources := Seq(file(\"$here/StreamOperatorBenchmarkV3.scala\"), file(\"$adapter\"))" \
-  'effect/Test/compile' 'export effect/Test/fullClasspath') > "$output.compile.log" 2>&1
+  'effect/Test/compile' "$(classpath_command "$checkout" effect/Test)") > "$output.compile.log" 2>&1
 node - "$output.compile.log" "$output" <<'NODE'
 const fs = require('node:fs');
 const log = fs.readFileSync(process.argv[2], 'utf8');

@@ -49,7 +49,7 @@ else
     SBT_OPTS='-Xms128m -Xmx2g -XX:ActiveProcessorCount=2 -Dsbt.supershell=false' \
     timeout --kill-after=10s 1200s \
     sbt --batch --supershell=false -Dsbt.server.autostart=false \
-    'standalone/Test/compile' 'export standalone/Test/fullClasspath' > "$test_root/compile.log" 2>&1 || {
+    'standalone/Test/compile' 'standalone/Test/printClasspath' > "$test_root/compile.log" 2>&1 || {
     cat "$test_root/compile.log" >&2; exit 1;
   }
   classpath="$(node - "$test_root/compile.log" <<'NODE'

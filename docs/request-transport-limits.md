@@ -169,8 +169,10 @@ default parser is not claimed. Separate default-ZIO tests send immediately after
 101 with both values of `avoidContextSwitching` and verify the payload is intact.
 
 CI must also run `zioHttpRuntime/packageBin`, `zioHttpRuntime/packageSrc`, and
-`zioHttpRuntime/makePom`, and export `zioHttp/Runtime/fullClasspath` to a file
-containing only its platform-separated path list. Verify those exact artifacts:
+`zioHttpRuntime/makePom`, and `zioHttp/Runtime/printClasspath`, which writes the
+runtime classpath to
+`target/out/jvm/scala-3.3.9/spoonbill-zio-http/runtime-classpath.txt` as one
+platform-separated path list. Verify those exact artifacts:
 
 ```sh
 nix develop --no-write-lock-file -c node misc/check-zio-http-runtime.mjs \

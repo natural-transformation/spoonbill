@@ -69,12 +69,12 @@ jobs:
           env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --command \
             sbt --batch --supershell=false -Dsbt.server.autostart=false \
             'zioHttpRuntime/packageBin' 'zioHttpRuntime/packageSrc' 'zioHttpRuntime/makePom' \
-            'export zioHttp/Runtime/fullClasspath'
+            'zioHttp/Runtime/printClasspath'
           nix develop --no-write-lock-file --command node misc/check-zio-http-runtime.mjs \
-            --jar "interop/zio-http-runtime/target/scala-3.3.8/spoonbill-zio-http-runtime_3-${RELEASE_VERSION}.jar" \
-            --pom "interop/zio-http-runtime/target/scala-3.3.8/spoonbill-zio-http-runtime_3-${RELEASE_VERSION}.pom" \
-            --sources "interop/zio-http-runtime/target/scala-3.3.8/spoonbill-zio-http-runtime_3-${RELEASE_VERSION}-sources.jar" \
-            --classpath-file interop/zio-http/target/streams/runtime/fullClasspath/_global/streams/export
+            --jar "target/out/jvm/scala-3.3.9/spoonbill-zio-http-runtime/spoonbill-zio-http-runtime_3-${RELEASE_VERSION}.jar" \
+            --pom "target/out/jvm/scala-3.3.9/spoonbill-zio-http-runtime/spoonbill-zio-http-runtime_3-${RELEASE_VERSION}.pom" \
+            --sources "target/out/jvm/scala-3.3.9/spoonbill-zio-http-runtime/spoonbill-zio-http-runtime_3-${RELEASE_VERSION}-sources.jar" \
+            --classpath-file target/out/jvm/scala-3.3.9/spoonbill-zio-http/runtime-classpath.txt
 
       - name: Import GPG key
         id: import_gpg
@@ -85,19 +85,15 @@ jobs:
 
       - name: Publish Signed Artifacts
         env:
-          # Release credentials (Sonatype Central / OSSRH Staging API Service).
+          # Central Portal user token, read by build.sbt for host central.sonatype.com.
           SONATYPE_CENTRAL_USERNAME: ${{ secrets.SONATYPE_CENTRAL_USERNAME }}
           SONATYPE_CENTRAL_PASSWORD: ${{ secrets.SONATYPE_CENTRAL_PASSWORD }}
-          SONATYPE_STAGING_USERNAME: ${{ secrets.SONATYPE_STAGING_USERNAME }}
-          SONATYPE_STAGING_PASSWORD: ${{ secrets.SONATYPE_STAGING_PASSWORD }}
-        # publishes for Scala 3.
+        # Signs and stages the bundle locally in target/sona-staging for Scala 3.
         run: env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --command sbt --batch --supershell=false -Dsbt.server.autostart=false publishSigned
 
       - name: Sonatype Central Release
         env:
-          # Release credentials (Sonatype Central / OSSRH Staging API Service).
+          # Central Portal user token, read by build.sbt for host central.sonatype.com.
           SONATYPE_CENTRAL_USERNAME: ${{ secrets.SONATYPE_CENTRAL_USERNAME }}
           SONATYPE_CENTRAL_PASSWORD: ${{ secrets.SONATYPE_CENTRAL_PASSWORD }}
-          SONATYPE_STAGING_USERNAME: ${{ secrets.SONATYPE_STAGING_USERNAME }}
-          SONATYPE_STAGING_PASSWORD: ${{ secrets.SONATYPE_STAGING_PASSWORD }}
-        run: env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --command sbt --batch --supershell=false -Dsbt.server.autostart=false sonatypeCentralRelease
+        run: env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --command sbt --batch --supershell=false -Dsbt.server.autostart=false sonaRelease

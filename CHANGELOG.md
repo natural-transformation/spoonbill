@@ -14,6 +14,18 @@
 - Avocet 2.0.2, which speeds up diffing elements with many attributes.
 - Every module builds with Scala 3.3.9, the version the Pekko 2.0 artifacts
   require. Published POMs declare scala3-library 3.3.9.
+- **Build: sbt 2.1.2.** The repository and its consumer fixtures build with
+  sbt 2. For contributors:
+  - Build output moves to `target/out/jvm/scala-3.3.9/<module>/`, for example
+    `target/out/jvm/scala-3.3.9/spoonbill-pekko/spoonbill-pekko_3-<version>.pom`.
+  - `test` reruns only failed or changed tests; `testFull` runs all of them.
+  - `export <project>/<Config>/fullClasspath` no longer prints a usable
+    classpath. Use `<project>/<Config>/printClasspath`; benchmark scripts pick
+    the right command for older sbt 1 checkouts.
+  - `.sbtopts` passes `--server`, so `sbt` keeps the JVM launcher instead of the
+    native client that sbt 2 starts by default.
+  - Releases stage the signed bundle locally and publish it with sbt's built-in
+    `sonaRelease`, which replaces the sbt-sonatype plugin.
 
 ## 12.0.0 — 2026-12-03
 

@@ -47,7 +47,7 @@ NODE
 )"
 else
   sbt --batch --supershell=false -Dsbt.server.autostart=false \
-    'browserAuthExample/compile' 'export browserAuthExample/Runtime/fullClasspath' > "$test_root/compile.log" 2>&1 || {
+    'browserAuthExample/compile' 'browserAuthExample/Runtime/printClasspath' > "$test_root/compile.log" 2>&1 || {
     cat "$test_root/compile.log" >&2; exit 1;
   }
   classpath="$(node - "$test_root/compile.log" <<'NODE'

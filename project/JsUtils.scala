@@ -11,7 +11,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.util
 import sbt.{File, IO, Logger}
-import scala.collection.JavaConverters._
+import scala.jdk.CollectionConverters._
 
 object JsUtils {
 
@@ -74,7 +74,7 @@ object JsUtils {
           val charset = StandardCharsets.UTF_8
           SourceFile.fromFile(path, charset)
         }
-        util.Arrays.asList[SourceFile](xs: _*)
+        util.Arrays.asList[SourceFile](xs*)
       }
       val options = {
         val options = new CompilerOptions()

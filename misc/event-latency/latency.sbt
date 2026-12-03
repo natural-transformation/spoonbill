@@ -32,12 +32,12 @@ def variant(sources: File*) = Seq(Compile / unmanagedSourceDirectories ++= sourc
 
 lazy val v1 = project
   .in(file("target/v1"))
-  .settings(variant(plainSources): _*)
+  .settings(variant(plainSources)*)
   .settings(libraryDependencies += "com.natural-transformation" %% "spoonbill-pekko" % "1.1.1")
 
 lazy val v8 = project
   .in(file("target/v8"))
-  .settings(variant(plainSources, guardedSources): _*)
+  .settings(variant(plainSources, guardedSources)*)
   .settings(
     Compile / unmanagedSources ++= Seq(
       before12Aliases,
@@ -54,7 +54,7 @@ lazy val v8 = project
 // Repository classes and their dependency jars, exported by prepare.sh.
 lazy val local = project
   .in(file("target/local"))
-  .settings(variant(plainSources, guardedSources, localOnlySources): _*)
+  .settings(variant(plainSources, guardedSources, localOnlySources)*)
   .settings(
     Compile / unmanagedSources ++= Seq(
       localOwnershipLayout / "SerialJdbc.scala",
@@ -62,10 +62,25 @@ lazy val local = project
       sessionSupport / localSessionLayout / "configureBrowser.scala",
       sessionSupport / localVaultLayout / "vault.scala"
     ),
-    Compile / unmanagedClasspath ++= {
-      val listing = file("target/local-classpath.txt").getAbsoluteFile
-      IO.read(listing).trim.split(java.io.File.pathSeparator).toSeq.distinct.map(path => Attributed.blank(file(path)))
+    // Uncached: the listing is rewritten by prepare.sh, and sbt 2 would otherwise restore
+    // an earlier classpath from its cache.
+    Compile / unmanagedClasspath ++= Def.uncached {
+      val converter = fileConverter.value
+      val listing   = file("target/local-classpath.txt").getAbsoluteFile
+      IO.read(listing).trim.split(java.io.File.pathSeparator).toSeq.distinct
+        .map(path => Attributed.blank(converter.toVirtualFile(file(path).toPath): xsbti.HashedVirtualFileRef))
     },
     Runtime / unmanagedClasspath ++= (Compile / unmanagedClasspath).value,
     libraryDependencies ++= jdbcDrivers
   )
+
+// sbt 2 prints classpaths as virtual references, so prepare.sh reads this line
+// instead of `export`; the same task as in the repository build.
+@transient lazy val printClasspath =
+  taskKey[Unit]("Print the absolute runtime classpath on one line")
+
+Runtime / printClasspath := Def.uncached {
+  val converter = fileConverter.value
+  println((Runtime / fullClasspath).value.map(entry => converter.toPath(entry.data).toAbsolutePath.toString)
+    .mkString(java.io.File.pathSeparator))
+}
