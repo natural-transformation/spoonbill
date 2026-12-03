@@ -162,8 +162,10 @@ The guard and attachment stay fenced until that write settles. Diagnose the
 outstanding write in the application's storage or projection adapter before
 attempting to reopen the view.
 
-A cancelled projected-snapshot initialization can be retried on the same
-session. After a successful durable commit, its local revision is acknowledged
+If cancellation happens before projected-snapshot initialization publishes its
+revision, retry on the same session. Once the revision is published, the
+session is initialized and can accept commits even if its caller missed the
+initialization result. After a successful durable commit, its local revision is acknowledged
 inside the same cancellation mask, so a later commit uses the correct revision.
 Guarded attach cancellation also releases late guards on Cats Effect 3.5.7.
 [Cancellation verification](lifecycle-cancellation-verification-2026-12-02.md)

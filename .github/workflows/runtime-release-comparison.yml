@@ -50,9 +50,7 @@ jobs:
           test "$(git rev-parse v11.1.0^{commit})" = e9304607cc74eaf19b2684c689b49e08fcffd5a5
           # Use Maven Central's canonical endpoint for the launcher and the build.
           # The default repo1 endpoint returned 429 before historical sbt could start.
-          printf '%s\n' '[repositories]' 'local' 'maven-central: https://repo.maven.apache.org/maven2' \
-            'sbt-plugin-releases: https://repo.scala-sbt.org/scalasbt/sbt-plugin-releases/, [organization]/[module]/(scala_[scalaVersion]/)(sbt_[sbtVersion]/)[revision]/[type]s/[artifact](-[classifier]).[ext]' > "$RUNNER_TEMP/adr-repositories"
-          export JAVA_TOOL_OPTIONS="-Dsbt.repository.config=$RUNNER_TEMP/adr-repositories -Dsbt.override.build.repos=true"
+          export JAVA_TOOL_OPTIONS="-Dsbt.repository.config=$GITHUB_WORKSPACE/.github/sbt-repositories -Dsbt.override.build.repos=true"
           git worktree add --detach "$RUNNER_TEMP/reference" "$REF"
           for variant in reference candidate; do
             checkout="$GITHUB_WORKSPACE"

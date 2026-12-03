@@ -7,6 +7,10 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+# Compile every checkout against the same Maven Central and sbt plugin endpoints.
+env:
+  JAVA_TOOL_OPTIONS: -Dsbt.repository.config=${{ github.workspace }}/.github/sbt-repositories -Dsbt.override.build.repos=true
+
 jobs:
   build:
 

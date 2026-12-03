@@ -80,7 +80,39 @@ notification's existing check and callback steps with one queue operation.
 The experiment preserved per-step scheduling and passed 183 correctness tests.
 Startup load was 1.67. The original, unmodified integrated build also ran in
 this collection. Against 11.1.0, its eight-extension p99 was 101.78% while its
-contended p99 was 111.88%. The queue-publication candidate measured 100.89%
-and 112.33% respectively. The contended result exceeded the 110% ceiling,
+contended p99 was 111.88% and contended throughput was 92.40% of the reference
+(floor 95%). The queue-publication candidate measured 100.89% and 112.33%
+for those p99 cells, with contended throughput at 98.27%. Its contended p99 exceeded the 110% ceiling,
 so the change stays out of the release. All 36 trials are retained separately
 from the GitHub measurements. [Protocol, source change and raw data](../misc/extension-contention/evidence/2026-12-03-queue-publication-comparison.json)
+
+## Historical comparison after resolver repair
+
+At `259de3e1`, both references compiled from Maven Central. Against the
+original rollout reference, all four workloads met the ADR budgets. Throughput
+ranged from 100.95% to 122.17% of reference, delivery p99 from 87.70% to
+102.01%, and allocation from 95.00% to 96.35%. The startup load was 1.79.
+
+The independent 11.1.0 collection on the same candidate missed delivery p99
+in the contended (230.48%) and eight-extension (111.23%) workloads. Its
+startup load was 1.81. All four throughput and allocation comparisons passed.
+The resolver and reporting changes left the measured runtime implementation
+unchanged. This collection supplements the previous 11.1.0 result; the
+two-reference qualification failed. [All 48 rows and both verdicts](../misc/extension-contention/evidence/2026-12-03-spoonbill-12-historical-and-upgrade.json) · [Run](https://github.com/natural-transformation/spoonbill/actions/runs/47001589225)
+
+## Compact queue entries
+
+A final 36-trial diagnostic tested keeping the same steps in one queue entry
+per multi-handler notification. Four or nine logical steps occupied one entry
+and retained the existing per-step effect and scheduling boundaries. The
+candidate passed 187 focused correctness tests, including asynchronous guard
+denial with several handlers. Startup load on the 16-core M4 Max was 1.98.
+
+All four candidate workloads met the 11.1.0-relative numerical budgets. For
+eight extensions the candidate used 95.06% of the unmodified integrated build's
+bytes per notification. Its p99 was 101.79% of that same build, missing the
+predeclared requirement to improve the targeted tail latency. The unmodified
+build also met the four 11.1.0-relative numerical budgets in this particular
+collection. The compact representation remains experimental. This diagnostic
+does not qualify a production change or supersede the earlier misses.
+[Protocol, source change and raw data](../misc/extension-contention/evidence/2026-12-03-compact-notification-group.json)
