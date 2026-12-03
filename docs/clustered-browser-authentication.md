@@ -1,6 +1,6 @@
 # Shared PostgreSQL browser authentication
 
-Spoonbill 10.0.1 supports an opt-in shared-store mode through the ordinary
+Spoonbill 12.0.0 supports an opt-in shared-store mode through the ordinary
 `JdbcBrowserPersistence` / `BrowserAuthentication` integration. Multiple web
 processes can use the same realm, cookie namespace, host database and credential
 vault. Each physical view has one current database owner. A reconnect claims a
@@ -12,15 +12,15 @@ Shared-store mode has been available since 5.0.0. Existing single-owner
 applications keep their explicit exclusive mode and do not acquire the clustered
 snapshot cost unless they opt into it.
 
-For current applications, use matching **10.0.1** Spoonbill modules, the
+For current applications, use matching **12.0.0** Spoonbill modules, the
 [browser authentication guide](browser-authentication.md), and the
-[10.0 migration guide](migration-v10.md). Recompile custom integrations before
+[12.0 migration guide](migration-v12.md). Recompile custom integrations before
 running the correctness fixture below. Release-specific measurements in the
 [v5 validation report](browser-auth-v5-validation.md),
 [5.0 snapshot testing guide](migration-testing-5.0.0-snapshot.md),
 [4.1 snapshot validation report](clustered-browser-authentication-validation.md),
 and [consumer feedback](snapshot-4.1.0-consumer-feedback.md) remain historical
-records; they are not performance acceptance evidence for 10.0.1.
+records; they are not performance acceptance evidence for 12.0.0.
 
 ## External payload storage
 
@@ -87,8 +87,8 @@ closed. Incompatible readers, writers and retention workers must not reach a
 scope whose writers publish references: drain the deployment before the first
 reference-backed writer starts. The optional mode needs the
 [V7 migration](request-admission-lifecycle.md#postgresql-v7-snapshot-references-migration),
-which every 10.x JDBC deployment applies. Adapter authors qualify a store with
-the published `spoonbill-recovery-testkit`; see the
+which every JDBC deployment has applied since 10.0; 12.0 also requires V8.
+Adapter authors qualify a store with the published `spoonbill-recovery-testkit`; see the
 [qualification guide](recovery-adapter-qualification.md). The example application
 selects this mode with `SPOONBILL_AUTH_SNAPSHOT_STORAGE=reference`, storing
 payloads in its own PostgreSQL table through a fencing adapter.
@@ -365,6 +365,22 @@ does not imply admitted database work was canceled. Reconnect is deliberately
 ordered after the probe to avoid racing its cookie delivery. A cheaper lookup
 or parallel reconnect would need separate race/authority tests; the sequential
 performance evidence does not establish burst capacity.
+
+## Upgrading to 12.0 and the V8 schema
+
+Spoonbill 12.0 uses PostgreSQL schema V8. All realms and namespaces in the
+schema upgrade together, so every node of a shared scope moves at once. Drain
+and stop every 11.x node, reader, writer and retention or payload-cleanup
+worker, apply
+[V8](../modules/security-jdbc/src/main/resources/spoonbill/migrations/postgresql/V8__normalize_browser_auth_columns.sql)
+once, then start the 12.0 nodes with the same realm, namespace, host, vault and
+payload adapter. V8 validates every stored view key before its first change
+and rewrites the keys to the 12.0 encoding. `initialize` refuses existing tables
+that have not been migrated to V8. Each node also selects its
+`JdbcOwnershipMode`, as described under
+[Application integration](#application-integration). See the
+[12.0 migration guide](migration-v12.md#postgresql-browser-authentication) for
+the full procedure and rollback.
 
 ## Upgrading to the V7 snapshot reference schema
 

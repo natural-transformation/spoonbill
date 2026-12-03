@@ -15,7 +15,7 @@ not deployment defaults.
 For multiple live web nodes and rolling handoff, use the explicit
 [shared PostgreSQL mode and presentation projection](clustered-browser-authentication.md).
 Explicit exclusive mode retains its single-owner deployment contract.
-The installation below targets the **12.0.0-SNAPSHOT** development branch.
+The installation below targets Spoonbill **12.0.0**.
 Use matching versions for all Spoonbill modules and recompile application
 integrations when upgrading.
 
@@ -276,6 +276,7 @@ from the typed-outcome example above:
 
 ```scala
 import scala.concurrent.duration.*
+import spoonbill.core.sensitive.*
 import spoonbill.sensitive.*
 
 def disclose(
@@ -307,11 +308,17 @@ encryption key and results are process-local. The JDBC example keeps encrypted
 results in host tables and uses deployment-owned vault keys. Applications must
 bound and expire their own results; the reference `Accounts.maintenance` does so.
 
-For upgrades from before 10.0, complete the V7 migration after V4–V6 for
+Spoonbill 12.0 uses PostgreSQL schema V8. An existing JDBC installation
+applies V8 once, after draining and stopping every older reader, writer and
+retention or payload-cleanup worker; `initialize` refuses existing tables that
+have not been migrated to V8. A fresh database can call
+`JdbcBrowserPersistence.initialize`. The [12.0 migration guide](migration-v12.md#postgresql-browser-authentication)
+gives the upgrade and rollback procedure.
+For upgrades from before 10.0, first complete the V7 migration after V4–V6 for
 every JDBC deployment, including inline-only deployments. Drain older serving,
 writing and retention binaries before starting the upgraded provider.
 [10.0 migration guide](migration-v10.md)
-Upgrades from 10.0.0 require no additional database migration; see the
+Upgrading from 10.0.0 to 10.0.1 needed no database migration; see the
 [10.0.1 patch notes](migration-v10.md#upgrading-from-1000-to-1001).
 Deploy compatible serving binaries and refresh browser pages onto their client
 bundle. When upgrading an installation that predates authenticated replacement,

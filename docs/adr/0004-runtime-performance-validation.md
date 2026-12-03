@@ -1,6 +1,6 @@
 # ADR 0004 — Runtime performance validation
 
-Status: measurement policy adopted. Aggregate performance acceptance for PR #34 remains unresolved. The latest full comparison, `d057488e`, fails contended delivery p99.
+Status: measurement policy adopted. Spoonbill 12.0.0 met the four-workload gate against both the original rollout's parent `3d8c6853` and the 11.1.0 release; see [acceptance for Spoonbill 12.0](#acceptance-for-spoonbill-120). The two comparisons for PR #34 below, `d806539c` and `d057488e`, remain failed records.
 
 ## Decision
 
@@ -100,6 +100,19 @@ correctly. Eight two-second smoke rows are excluded from the metrics.
 Collected 2026-11-18 18:42:13Z–18:46:58Z on Zulu 21.0.8. Load averages were
 6.88, 5.29, and 5.59 at the start and 9.04, 9.45, and 7.63 at the end. The
 same three-trial median rule applies. **Aggregate acceptance is not established.**
+
+## Acceptance for Spoonbill 12.0
+
+The final head of the 12.0 work, `543f8d5b`, met all four workload budgets
+against `3d8c6853`, the parent of the original rollout, and against the
+11.1.0 release, `e9304607`. It merged into `main` as `47f36d59`, with the
+same tree. Each reference ran on its own runner, with three alternating pairs
+per workload and startup loads of 1.88 and 1.90. Delivery p99 was at most
+99.53% of a reference, throughput at least 105.56% and bytes per notification
+at most 26.97%. The thresholds did not change and no waiver was used. Earlier
+12.0 heads that failed keep their own records.
+[Qualification summary](../adr-0004-release-qualification-2026-12-03.md) ·
+[Evidence](../../misc/extension-contention/evidence/2026-12-03-runtime-543f8d5b.json)
 
 ## Scope and consequences
 

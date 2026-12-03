@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 12.0.0 — 2026-12-03
+
+Spoonbill 12.0.0 changes packages and value types, service and JDBC ownership
+configuration, and the PostgreSQL browser-authentication schema (V8). Upgrade
+all Spoonbill modules together and see the [migration guide](docs/migration-v12.md).
 
 - **PostgreSQL schema upgrade.** Drain all 11.x instances and retention workers
   before applying V8. The migration renames browser-auth columns and preserves

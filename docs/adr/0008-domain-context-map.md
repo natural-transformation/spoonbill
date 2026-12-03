@@ -1,6 +1,6 @@
 # ADR 0008 — Browser authority and provider boundaries
 
-**Status** — Proposed for 12.0. The domain laws describe the current models. PostgreSQL verification covers the lock-order rules and exceptions below. PostgreSQL V8 implements the schema and key encodings below.
+**Status** — Accepted for 12.0.0. The domain laws describe the current models. PostgreSQL verification covers the lock-order rules and exceptions below. PostgreSQL V8 implements the schema and key encodings below.
 
 ## Context
 

@@ -9,7 +9,7 @@
 | Transport setup, timeouts, or incremental decoders | [0005 — Transport deadlines and framing](0005-transport-deadlines-and-framing.md) |
 | A legacy attach, a missing session state, or when a page is told to reload | [0006 — A legacy attach needs its stored state](0006-legacy-attach-needs-stored-state.md) |
 | History events of an unguarded view, their confirmation, or the URL that a render sends | [0007 — An unguarded view confirms a navigation once its route is published](0007-navigation-confirmation.md) |
-| Browser authority models, provider conformance, JDBC lock order or the planned V8 schema | [0008 — Browser authority and provider boundaries (proposed)](0008-domain-context-map.md) |
+| Browser authority models, provider conformance, JDBC lock order or the V8 schema | [0008 — Browser authority and provider boundaries](0008-domain-context-map.md) |
 
 For application code migrating from `FutureEffect`, see the
 [Future instance guide](../effect-future-instances.md).
