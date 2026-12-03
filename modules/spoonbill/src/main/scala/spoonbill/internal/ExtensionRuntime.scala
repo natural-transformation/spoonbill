@@ -236,10 +236,9 @@ private[spoonbill] final class ExtensionRuntime[F[_]: Effect, S, M](
     else {
       if (ExtensionMachine.endsDelivery(current.machine, call)) progress.set(None)
       val entry = current.handlers(call.slot)
-      call.check.notification match {
-        case Notification.State(_) =>
-          entry.received = ExtensionMachine.received(entry.received, call.check.notification)
-        case _ => ()
+      ExtensionMachine.receiptAction(call.check.notification) match {
+        case state: Notification.State[S, M] => entry.received = state
+        case ExtensionMachine.KeepReceipt   => ()
       }
       entry
     }

@@ -199,8 +199,9 @@ class ExtensionMachineSpec extends AnyFlatSpec with Matchers with ScalaCheckProp
 
   it should "keep the entered state notification across messages, including a delivered null" in {
     val state: Notification[String, String] = Notification.State(null)
+    receiptAction(state) should be theSameInstanceAs state
+    receiptAction(Notification.Message("message")) shouldBe KeepReceipt
     val seen = received(NeverReceived, state)
-    seen should be theSameInstanceAs state
     received(seen, Notification.Message("message")) should be theSameInstanceAs state
     lastState(seen, Some("fallback")) shouldBe Some(null)
     val unseen: Received[String, String] = received(NeverReceived, Notification.Message("before state"))
@@ -209,6 +210,12 @@ class ExtensionMachineSpec extends AnyFlatSpec with Matchers with ScalaCheckProp
     lastState(unseen, Some(null)) shouldBe Some(null)
     lastState(unseen, None) shouldBe None
   }
+
+  private def received[S, M](before: Received[S, M], notification: Notification[S, M]): Received[S, M] =
+    receiptAction(notification) match {
+      case state: Notification.State[S, M] => state
+      case KeepReceipt                    => before
+    }
 
   it should "track the last entered state independently for generated lane histories" in {
     forAll(Gen.listOf(Gen.zip(Gen.choose(0, 1000), Gen.oneOf(true, false), Gen.oneOf(true, false)))) { history =>

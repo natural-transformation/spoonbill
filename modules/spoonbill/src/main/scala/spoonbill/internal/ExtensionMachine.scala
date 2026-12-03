@@ -126,11 +126,13 @@ private[spoonbill] object ExtensionMachine {
 
   object NeverReceived
   type Received[S, M] = Notification.State[S, M] | NeverReceived.type
+  object KeepReceipt
+  type ReceiptAction[S, M] = Notification.State[S, M] | KeepReceipt.type
 
-  /** Each handler keeps the state notification whose callback it last entered. */
-  def received[S, M](before: Received[S, M], notification: Notification[S, M]): Received[S, M] = notification match {
+  /** Record the exact entered state notification; messages keep the existing receipt. */
+  def receiptAction[S, M](notification: Notification[S, M]): ReceiptAction[S, M] = notification match {
     case state @ Notification.State(_) => state
-    case Notification.Message(_)       => before
+    case Notification.Message(_)       => KeepReceipt
   }
 
   /** Only a handler that entered no state callback falls back to the admitted state. */
