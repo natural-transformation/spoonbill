@@ -291,6 +291,10 @@
   `IllegalArgumentException` that says what the presentation needs. A missing
   audience used to be disclosed, and a missing region or purpose answered
   `Uncertain` without sending the payload.
+- With the default Future instance, extension delivery no longer observes a
+  callback whose Future has already succeeded, and allocates about a quarter
+  of the bytes per notification it used to. See the
+  [benchmark results](misc/extension-contention/README.md#settling-lane-steps-that-have-already-succeeded).
 
 ## 11.1.0 — 2026-11-26
 

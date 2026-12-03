@@ -7,6 +7,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
+import scala.util.Try
 import spoonbill.effect.Effect
 import spoonbill.internal.TimerTestSupport.Worker
 
@@ -108,6 +109,62 @@ class SerialLaneSpec extends AnyFlatSpec with Matchers {
     // loop would overflow the stack long before this many items.
     f.offer((1 to 200000)*)
     f.taken().size shouldBe 200000
+  }
+
+  it should "go on in the same task after handlers whose own Futures have already succeeded" in {
+    val f = new Fixture(_ => Future.successful(()))
+    f.offer(1, 2, 3)
+    f.worker.pending shouldBe 1
+    f.worker.one()
+    f.handled.asScala.toList shouldBe List(1, 2, 3)
+    f.failures.isEmpty shouldBe true
+    f.worker.pending shouldBe 0
+  }
+
+  it should "pass an already-failed Future to the failure hook in the same task, and keep going" in {
+    val failed = new IllegalStateException("failed")
+    val f      = new Fixture(id => if (id == 2) Future.failed(failed) else Future.unit)
+    f.offer(1, 2, 3)
+    f.worker.one()
+    f.handled.asScala.toList shouldBe List(1, 2, 3)
+    f.failures.asScala.toList shouldBe List(2 -> failed)
+    f.worker.pending shouldBe 0
+  }
+
+  it should "observe every handler through another Future instance, as before" in {
+    val worker             = new Worker
+    given ExecutionContext = worker
+    val hooks              = new AtomicInteger(0)
+    given Effect[Future] =
+      Effect.future(Effect.FutureInstrumentation(continuation = Some(() => { hooks.incrementAndGet(); () })))
+    val handled = new ConcurrentLinkedQueue[Int]()
+    val lane    = new SerialLane[Future, Item](item => { handled.add(item.id); Future.unit })
+    (1 to 3).foreach(id => lane.offer(new Item(id)))
+    worker.drain()
+    handled.asScala.toList shouldBe List(1, 2, 3)
+    // delayAsync runs the hook before each handler and again before flattening.
+    hooks.get() shouldBe 6
+  }
+
+  it should "observe every result of another effect, null included, and wait for it" in {
+    import SerialLaneSpec.NullableTasks
+    import NullableTasks.{Task, given}
+    val worker             = new Worker
+    given ExecutionContext = worker
+    val handled            = new ConcurrentLinkedQueue[Int]()
+    val lane = new SerialLane[Task, Item](item => {
+      handled.add(item.id)
+      if (item.id == 1) NullableTasks.never[Unit] else NullableTasks.unit
+    })
+    lane.offer(new Item(1))
+    lane.offer(new Item(2))
+    worker.drain()
+    // The first handler never settles, so the second stays queued.
+    handled.asScala.toList shouldBe List(1)
+    lane.size shouldBe 1
+    lane.close()
+    // That handler still runs, so the closed lane is not idle.
+    NullableTasks.completed(lane.idle) shouldBe false
   }
 
   it should "drop the waiting items when it is closed, and finish the handler in flight" in {
@@ -237,5 +294,57 @@ class SerialLaneSpec extends AnyFlatSpec with Matchers {
         own shouldBe own.sorted
       }
     } finally pool.shutdownNow()
+  }
+}
+
+object SerialLaneSpec {
+
+  /**
+   * A custom effect whose values may be null: null is its `never`. Only its
+   * own `runAsync` knows that, so the lane must hand it every result.
+   */
+  object NullableTasks {
+    opaque type Task[A] = Future[A] | Null
+
+    private val base = Effect.futureEffect
+
+    private def toFuture[A](task: Task[A]): Future[A] =
+      if (task == null) Future.never else task.asInstanceOf[Future[A]]
+
+    def never[A]: Task[A] = null
+    def unit: Task[Unit]  = base.unit
+
+    def completed(task: Task[Unit]): Boolean = toFuture(task).isCompleted
+
+    given Effect[Task] = new Effect[Task] {
+      def pure[A](value: A): Task[A]              = base.pure(value)
+      def delay[A](value: => A): Task[A]          = base.delay(value)
+      def uncancelable[A](task: => Task[A]): Task[A] = task
+      // Strict, like the built-in Future: a never stays null.
+      override def delayAsync[A](value: => Task[A]): Task[A] =
+        try value
+        catch { case error: Throwable => base.delayAsync[A](throw error) }
+      def fail[A](e: Throwable): Task[A]          = base.fail(e)
+      def unit: Task[Unit]                        = base.unit
+      def never[T]: Task[T]                       = null
+      def fromTry[A](value: => Try[A]): Task[A]   = base.fromTry(value)
+      def promise[A](cb: (Either[Throwable, A] => Unit) => Unit): Task[A] = base.promise(cb)
+      def promiseF[A](cb: (Either[Throwable, A] => Unit) => Task[Unit]): Task[A] =
+        base.promiseF(complete => toFuture(cb(complete)))
+      def flatMap[A, B](m: Task[A])(f: A => Task[B]): Task[B] = base.flatMap(toFuture(m))(value => toFuture(f(value)))
+      def map[A, B](m: Task[A])(f: A => B): Task[B]           = base.map(toFuture(m))(f)
+      def recover[A, AA >: A](m: Task[A])(f: PartialFunction[Throwable, AA]): Task[AA] = base.recover(toFuture(m))(f)
+      def recoverF[A, AA >: A](m: Task[A])(f: PartialFunction[Throwable, Task[AA]]): Task[AA] =
+        base.recoverF(toFuture(m))(f.andThen(task => toFuture(task)))
+      def start[A](create: => Task[A])(implicit ec: ExecutionContext): Task[Effect.Fiber[Task, A]] =
+        base.map(base.start(toFuture(create)))(fiber => new Effect.Fiber[Task, A] { def join(): Task[A] = fiber.join() })
+      def blocking[T](f: => T)(implicit ec: ExecutionContext): Task[T]   = base.blocking(f)
+      def fork[A](m: => Task[A])(implicit ec: ExecutionContext): Task[A] = base.fork(toFuture(m))
+      def sequence[A](in: List[Task[A]]): Task[List[A]]                  = base.sequence(in.map(task => toFuture(task)))
+      def runAsync[A](m: Task[A])(callback: Either[Throwable, A] => Unit): Unit =
+        base.runAsync(toFuture(m))(callback)
+      def run[A](m: Task[A]): Either[Throwable, A] = base.run(toFuture(m))
+      def toFuture[A](m: Task[A]): Future[A]       = NullableTasks.toFuture(m)
+    }
   }
 }

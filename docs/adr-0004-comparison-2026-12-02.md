@@ -116,3 +116,38 @@ build also met the four 11.1.0-relative numerical budgets in this particular
 collection. The compact representation remains experimental. This diagnostic
 does not qualify a production change or supersede the earlier misses.
 [Protocol, source change and raw data](../misc/extension-contention/evidence/2026-12-03-compact-notification-group.json)
+
+## Synchronous settle of lane steps
+
+The change stops observing a lane step whose default Future has already
+succeeded. Each candidate opened a new collection, and the `c2d63dc1` verdicts
+stand. The predeclared theory was that p99 in the eight-extension and backlog
+workloads contained young GC pauses. One predeclared qualification run measured
+each candidate against both references, each on its own runner.
+
+| Workload | `3691784c`, historical p99 | `3691784c`, 11.1.0 p99 | `9246e147`, historical p99 | `9246e147`, 11.1.0 p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Independent views | 92.16% | 94.56% | 95.50% | 86.39% |
+| Four writers, one view | 40.67% | 32.68% | 56.82% | 25.60% |
+| Eight writers, eight extensions | 78.52% | 74.02% | 68.96% | 62.35% |
+| Sustained backlog | 89.23% | 63.71% | 72.06% | 92.30% |
+
+- **First candidate `3691784c`:** passed both comparisons. In every cell each
+  candidate trial had a lower p99 than each reference trial, and GC pauses per
+  measurement fell from 7 to 2 and from 5 to 1 in the two target workloads.
+- **Corrected candidate `9246e147`:** follows a review finding. A custom
+  effect's null result must reach its `runAsync`. The correction did not change
+  the default Future path. Its local screen missed four-writer throughput at
+  90.30% of the parent, because two parent JVMs ran in a fast mode; that failure
+  stands. The maintainer chose to run the qualification anyway, and it passed
+  both comparisons.
+- **Both candidates:** throughput was 105.85% to 168.45% of the references, and
+  bytes per notification 21.74% to 27.53%.
+- **One overlap:** in the backlog against 11.1.0 for `9246e147`, one candidate
+  trial was above the lowest reference trial.
+
+[Mechanism and results](../misc/extension-contention/README.md#settling-lane-steps-that-have-already-succeeded) ·
+[First candidate's record](../misc/extension-contention/evidence/2026-12-03-sync-settle.json) ·
+[Corrected candidate's record](../misc/extension-contention/evidence/2026-12-03-sync-settle-9246e147.json) ·
+[First run](https://github.com/natural-transformation/spoonbill/actions/runs/47089863303) ·
+[Corrected run](https://github.com/natural-transformation/spoonbill/actions/runs/47106372462)
