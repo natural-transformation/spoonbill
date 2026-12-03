@@ -40,6 +40,10 @@ env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --comm
 rg '^/.*target/.*:' /tmp/spoonbill-ws-candidate.compile.log > /tmp/spoonbill-ws-candidate.classpath
 ```
 
+On a checkout whose `project/build.properties` names sbt 2, replace
+`'export standalone/Test/fullClasspath'` with `'standalone/Test/printClasspath'`:
+sbt 2 prints virtual references there instead of paths.
+
 Copy this fixture directory unchanged into the baseline export before compiling.
 For the baseline export, run the same command from `/tmp/spoonbill-ws-baseline`,
 replace `candidate/WebSocketBenchmarkResponse.scala` with

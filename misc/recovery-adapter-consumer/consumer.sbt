@@ -1,4 +1,4 @@
-scalaVersion := sys.props.getOrElse("spoonbill.scala.version", "3.3.8")
+scalaVersion := sys.props.getOrElse("spoonbill.scala.version", "3.3.9")
 
 val spoonbillVersion = sys.props.getOrElse("spoonbill.version", "12.0.0-SNAPSHOT")
 // Release evidence must not silently resolve a locally published candidate.
@@ -18,7 +18,8 @@ libraryDependencies ++= Seq(
   "com.natural-transformation" %% "spoonbill-recovery-testkit" % spoonbillVersion % Test
 )
 
-lazy val verifyKitGraph = taskKey[Unit]("Reject JDBC or private module dependencies in the adapter's resolved graph")
+// Transient: sbt 2 caches tasks by default; this check runs every time.
+@transient lazy val verifyKitGraph = taskKey[Unit]("Reject JDBC or private module dependencies in the adapter's resolved graph")
 verifyKitGraph := {
   val modules = update.value.allModules
   require(modules.exists(_.name == "spoonbill-recovery-testkit_3"), "The conformance kit did not resolve")

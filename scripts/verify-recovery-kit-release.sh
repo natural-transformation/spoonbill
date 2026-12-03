@@ -42,13 +42,15 @@ echo "Verifying Spoonbill $release_version and its recovery kit from https://rep
 cd "$verification_root/consumer"
 # Keep the Nix toolchain, but discard inherited JVM, sbt and resolver overrides.
 # HOME itself is unchanged; Java and sbt use explicit disposable directories.
+# --server keeps the JVM launcher: for sbt 2 builds the runner otherwise starts
+# the native client and a background server.
 env -i PATH="$PATH" HOME="${HOME:-}" JAVA_HOME="${JAVA_HOME:-}" \
   TMPDIR="$verification_root/tmp" \
   XDG_CONFIG_HOME="$verification_root/config" XDG_CACHE_HOME="$verification_root/cache" \
   SBT_ETC_FILE="$verification_root/sbtopts" \
   COURSIER_CACHE="$verification_root/coursier" \
   COURSIER_REPOSITORIES="https://repo.maven.apache.org/maven2" SBT_NATIVE_CLIENT=false \
-  sbt --batch --supershell=false \
+  sbt --server --batch --supershell=false \
   -J-Xms256m -J-Xmx2g -J-XX:MaxMetaspaceSize=768m -J-XX:ActiveProcessorCount=2 \
   "-J-Duser.home=$verification_root/home" \
   "-J-Djava.io.tmpdir=$verification_root/tmp" \

@@ -43,7 +43,7 @@ NODE
 )"
 else
   sbt --batch --supershell=false -Dsbt.server.autostart=false \
-    'zioHttp/Test/compile' 'export zioHttp/Test/fullClasspath' > "$test_root/compile.log" 2>&1 || {
+    'zioHttp/Test/compile' 'zioHttp/Test/printClasspath' > "$test_root/compile.log" 2>&1 || {
     cat "$test_root/compile.log" >&2; exit 1;
   }
   classpath="$(node - "$test_root/compile.log" <<'NODE'

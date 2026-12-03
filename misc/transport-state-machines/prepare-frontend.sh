@@ -2,6 +2,7 @@
 set -euo pipefail
 [[ -n "${IN_NIX_SHELL:-}" ]] || { echo 'Run through nix develop.' >&2; exit 1; }
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+source "$here/../../scripts/classpath-command.sh"
 checkout="$1"
 output="$2"
 fixture="${3:-$here/FrontendFrameBenchmark.scala}"
@@ -14,7 +15,7 @@ fi
 mkdir -p "$(dirname -- "$output")"
 (cd "$checkout" && sbt --batch --supershell=false -Dsbt.server.autostart=false \
   "set spoonbill / Test / unmanagedSources ++= Seq($sources)" \
-  'spoonbill/Test/compile' 'export spoonbill/Test/fullClasspath') > "$output.compile.log" 2>&1
+  'spoonbill/Test/compile' "$(classpath_command . spoonbill/Test)") > "$output.compile.log" 2>&1
 node - "$output.compile.log" "$output" <<'NODE'
 const fs = require('node:fs');
 const log = fs.readFileSync(process.argv[2], 'utf8');

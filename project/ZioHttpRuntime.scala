@@ -17,6 +17,10 @@ object ZioHttpRuntime {
   private def digest(file: File): String =
     MessageDigest.getInstance("SHA-256").digest(IO.readBytes(file)).map(b => f"${b & 0xff}%02x").mkString
 
+  /** sbt 2 package mappings name hashed file references, not plain files. */
+  private def refs(converter: xsbti.FileConverter, mappings: Seq[(File, String)]): Seq[(xsbti.HashedVirtualFileRef, String)] =
+    mappings.map { case (file, path) => (converter.toVirtualFile(file.toPath): xsbti.HashedVirtualFileRef) -> path }
+
   private def verify(file: File, expected: String): Unit = {
     val actual = digest(file)
     require(actual == expected, s"Pinned zio-http input changed: ${file.getName}; expected $expected, got $actual")
@@ -40,7 +44,7 @@ object ZioHttpRuntime {
     }
   }
 
-  val settings: Seq[Def.Setting[_]] = Seq(
+  val settings: Seq[Def.Setting[?]] = Seq(
     normalizedName := "spoonbill-zio-http-runtime",
     description := "ZIO HTTP 3.11.6 with bounded pre-conversion WebSocket ingress",
     libraryDependencies ++= dependencies(baseDirectory.value / "upstream.pom"),
@@ -59,8 +63,11 @@ object ZioHttpRuntime {
         s"""{"upstreamVersion":"$upstreamVersion","binarySha256":"$binarySha","sourcesSha256":"$sourcesSha","pomSha256":"$pomSha","originalHandlerSha256":"$handlerSha","dependencyOverrides":{"dev.zio:zio_3":"$zioVersion","dev.zio:zio-streams_3":"$zioVersion"},"patchSources":{$hashes}}""")
       Seq(manifest)
     }.taskValue,
-    Compile / packageBin / mappings += (baseDirectory.value / "upstream.pom") -> "META-INF/zio-http-upstream.pom",
-    Compile / packageBin / mappings ++= {
+    Compile / packageBin / mappings ++=
+      refs(fileConverter.value, Seq((baseDirectory.value / "upstream.pom") -> "META-INF/zio-http-upstream.pom")),
+    // Uncached: sbt 2 could otherwise restore these mappings from its cache and skip the
+    // pinned-hash checks and the unpacking below.
+    Compile / packageBin / mappings ++= Def.uncached {
       val files = update.value.allFiles
       def artifact(suffix: String): File = files.find(_.getName == s"$artifactName-$upstreamVersion$suffix.jar")
         .getOrElse(sys.error(s"Missing pinned zio-http artifact: $suffix"))
@@ -74,23 +81,23 @@ object ZioHttpRuntime {
       val unpacked = target.value / "verified-upstream-runtime"
       IO.delete(unpacked)
       IO.unzip(binary, unpacked)
-      Path.allSubpaths(unpacked).filter { case (_, path) =>
+      refs(fileConverter.value, Path.allSubpaths(unpacked).filter { case (_, path) =>
         !path.startsWith("zio/http/netty/WebSocketAppHandler") &&
           path != "META-INF/MANIFEST.MF" &&
           !path.endsWith(".SF") && !path.endsWith(".RSA") && !path.endsWith(".DSA")
-      }.toSeq
+      }.toSeq)
     },
-    Compile / packageSrc / mappings ++= {
+    Compile / packageSrc / mappings ++= Def.uncached {
       val sources = update.value.allFiles.find(_.getName == s"$artifactName-$upstreamVersion-sources.jar")
         .getOrElse(sys.error("Missing pinned zio-http sources"))
       verify(sources, sourcesSha)
       val unpacked = target.value / "verified-upstream-sources"
       IO.unzip(sources, unpacked)
-      Path.allSubpaths(unpacked).filter { case (_, path) =>
+      refs(fileConverter.value, Path.allSubpaths(unpacked).filter { case (_, path) =>
         path != "zio/http/netty/WebSocketAppHandler.scala" && path != "META-INF/MANIFEST.MF"
-      }.toSeq
+      }.toSeq)
     },
-    pomPostProcess := { pom: Node =>
+    pomPostProcess := { (pom: Node) =>
       new RuleTransformer(new RewriteRule {
         override def transform(node: Node): NodeSeq = node match {
           case elem: Elem if elem.label == "dependency" &&

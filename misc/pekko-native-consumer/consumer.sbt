@@ -1,8 +1,8 @@
-scalaVersion := sys.props.getOrElse("spoonbill.scala.version", "3.3.8")
+scalaVersion := sys.props.getOrElse("spoonbill.scala.version", "3.3.9")
 
 val spoonbillVersion = sys.props.getOrElse("spoonbill.version", "12.0.0-SNAPSHOT")
-val pekkoVersion = sys.props.getOrElse("pekko.version", "1.7.0")
-val pekkoHttpVersion = sys.props.getOrElse("pekko.http.version", "1.4.0")
+val pekkoVersion = sys.props.getOrElse("pekko.version", "2.0.0")
+val pekkoHttpVersion = sys.props.getOrElse("pekko.http.version", "2.0.1")
 
 libraryDependencies ++= Seq(
   "com.natural-transformation" %% "spoonbill-pekko" % spoonbillVersion,
@@ -11,7 +11,8 @@ libraryDependencies ++= Seq(
   "org.apache.pekko" %% "pekko-http" % pekkoHttpVersion
 )
 
-lazy val verifyNativeGraph = taskKey[Unit]("Reject mixed Scala 2.13/3 Pekko artifacts in the downstream consumer")
+// Transient: sbt 2 caches tasks by default; this check runs every time.
+@transient lazy val verifyNativeGraph = taskKey[Unit]("Reject mixed Scala 2.13/3 Pekko artifacts in the downstream consumer")
 verifyNativeGraph := {
   val modules = update.value.allModules.filter(_.organization == "org.apache.pekko")
   require(modules.nonEmpty, "The downstream fixture did not resolve Pekko")

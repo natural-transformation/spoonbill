@@ -9,6 +9,7 @@ on:
       - 'misc/extension-contention/run.sh'
       - 'misc/extension-contention/analyze.mjs'
       - 'misc/extension-contention/check-gate.mjs'
+      - 'scripts/classpath-command.sh'
   workflow_dispatch:
 
 permissions:
@@ -45,7 +46,8 @@ jobs:
           out="$RUNNER_TEMP/adr-0004"
           mkdir "$out"
           git rev-parse HEAD > "$out/candidate.revision"
-          sha256sum "$source"/{ExtensionRuntimeBenchmark.scala,prepare.sh,prepare-release.sh,run.sh,analyze.mjs,check-gate.mjs} > "$out/harness.sha256"
+          sha256sum "$source"/{ExtensionRuntimeBenchmark.scala,prepare.sh,prepare-release.sh,run.sh,analyze.mjs,check-gate.mjs} \
+            "$GITHUB_WORKSPACE/scripts/classpath-command.sh" > "$out/harness.sha256"
           printf '%s\n' '4 workloads; 3 independent JVM pairs each; 5s warmup + 5s measured; baseline/pilot, pilot/baseline, baseline/pilot; no pooling or replacement of failed trials' > "$out/protocol.txt"
           test "$(git rev-parse v11.1.0^{commit})" = e9304607cc74eaf19b2684c689b49e08fcffd5a5
           # Use Maven Central's canonical endpoint for the launcher and the build.

@@ -1,14 +1,12 @@
-import xerial.sbt.Sonatype._
+val scala3Version = "3.3.9"
 
-val scala3Version = "3.3.8"
-
-val avocetVersion = "2.0.1"
+val avocetVersion = "2.0.2"
 
 val akkaVersion     = "2.6.19"
 val akkaHttpVersion = "10.2.9"
 
-val pekkoVersion     = "1.7.0"
-val pekkoHttpVersion = "1.4.0"
+val pekkoVersion     = "2.0.0"
+val pekkoHttpVersion = "2.0.1"
 
 val circeVersion = "0.14.1"
 val ce2Version   = "2.5.5"
@@ -41,18 +39,16 @@ Global / excludeLintKeys ++= Set(headerLicense, mainClass)
 // OSSRH (Nexus 2) is sunset; publishing happens via Sonatype Central.
 //
 // - SNAPSHOTs: publish directly to the Central Portal snapshots repository.
-// - Releases: use sbt-sonatype's *Central* commands (sonatypeCentralUpload/sonatypeCentralRelease),
-//   which talk to the OSSRH Staging API Service (a compatibility layer backed by Central).
+// - Releases: `publishSigned` stages the signed bundle locally (sbt's `localStaging`), then
+//   sbt's built-in `sonaRelease` uploads it to the Central Portal and releases it.
 //
 // Docs:
 // - https://central.sonatype.org/pages/ossrh-eol/
 // - https://central.sonatype.org/publish/publish-portal-snapshots/
-val CentralPortalHost           = "central.sonatype.com"
-val CentralPortalSnapshotsRepo  = "https://central.sonatype.com/repository/maven-snapshots/"
-val CentralNexusRealm           = "Sonatype Nexus Repository Manager"
-val OssrhStagingApiHost         = "ossrh-staging-api.central.sonatype.com"
-val OssrhStagingApiServiceLocal = "https://ossrh-staging-api.central.sonatype.com/service/local"
-val OssrhStagingApiRealm        = "OSSRH Staging API Service"
+// - https://www.scala-sbt.org/1.x/docs/Using-Sonatype.html
+val CentralPortalHost          = "central.sonatype.com"
+val CentralPortalSnapshotsRepo = "https://central.sonatype.com/repository/maven-snapshots/"
+val CentralNexusRealm          = "Sonatype Nexus Repository Manager"
 
 // Dependency resolution:
 // If we depend on SNAPSHOT artifacts (eg avocet during local development), we must add the
@@ -62,12 +58,9 @@ ThisBuild / resolvers ++=
    else Nil)
 
 // Publishing credentials (env vars):
-// - SONATYPE_CENTRAL_*: Central Portal snapshots repository (central.sonatype.com)
-// - SONATYPE_STAGING_*: OSSRH Staging API Service for releases (ossrh-staging-api.central.sonatype.com)
+// - SONATYPE_CENTRAL_*: the Central Portal user token, used for snapshots and for `sonaRelease`
 val CentralUserEnvVar = "SONATYPE_CENTRAL_USERNAME"
 val CentralPassEnvVar = "SONATYPE_CENTRAL_PASSWORD"
-val StagingUserEnvVar = "SONATYPE_STAGING_USERNAME"
-val StagingPassEnvVar = "SONATYPE_STAGING_PASSWORD"
 
 def envUserPass(userKey: String, passKey: String): Option[(String, String)] = {
   val user = sys.env.getOrElse(userKey, "")
@@ -78,9 +71,11 @@ def envUserPass(userKey: String, passKey: String): Option[(String, String)] = {
 // Publishing credentials:
 //
 // We support either:
-// - ~/.sbt/sonatype_credentials (local; user/pass reused for both endpoints)
-// - SONATYPE_CENTRAL_USERNAME / SONATYPE_CENTRAL_PASSWORD (Central Portal snapshots)
-// - SONATYPE_STAGING_USERNAME / SONATYPE_STAGING_PASSWORD (release publishing via OSSRH Staging API Service)
+// - ~/.sbt/sonatype_credentials (local)
+// - SONATYPE_CENTRAL_USERNAME / SONATYPE_CENTRAL_PASSWORD (CI)
+//
+// Both the snapshots repository and sbt's Central client look the credential up by the host
+// `central.sonatype.com`, so one credential serves both.
 def sonatypeCredentials: Seq[Credentials] = {
   val credsFile = Path.userHome / ".sbt" / "sonatype_credentials"
   val userPassFromFile: Option[(String, String)] =
@@ -104,35 +99,15 @@ def sonatypeCredentials: Seq[Credentials] = {
       if (user.nonEmpty && pass.nonEmpty) Some((user, pass)) else None
     } else None
 
-  val centralUserPass: Option[(String, String)] =
-    envUserPass(CentralUserEnvVar, CentralPassEnvVar).orElse(userPassFromFile)
-
-  val stagingUserPass: Option[(String, String)] =
-    envUserPass(StagingUserEnvVar, StagingPassEnvVar).orElse(userPassFromFile)
-
-  val creds = Seq.newBuilder[Credentials]
-
-  centralUserPass.foreach { case (user, pass) =>
-    // Central Portal snapshots (for -SNAPSHOT versions)
-    creds += Credentials(CentralNexusRealm, CentralPortalHost, user, pass)
+  envUserPass(CentralUserEnvVar, CentralPassEnvVar).orElse(userPassFromFile).toSeq.map { case (user, pass) =>
+    Credentials(CentralNexusRealm, CentralPortalHost, user, pass)
   }
-
-  stagingUserPass.foreach { case (user, pass) =>
-    // OSSRH Staging API Service (for releases; backed by Central)
-    creds += Credentials(OssrhStagingApiRealm, OssrhStagingApiHost, user, pass)
-  }
-
-  creds.result()
 }
 
 // IMPORTANT:
-// The release CI runs `sbt sonatypeCentralRelease` from the root aggregator project.
-// Root does NOT use `publishSettings`, so we must wire Sonatype settings at the build level too.
+// The release CI runs `sbt sonaRelease` from the root aggregator project.
+// Root does NOT use `publishSettings`, so the credentials are wired at the build level.
 ThisBuild / credentials ++= sonatypeCredentials
-ThisBuild / sonatypeCredentialHost := CentralPortalHost
-ThisBuild / sonatypeRepository     := OssrhStagingApiServiceLocal
-ThisBuild / sonatypeProfileName    := "com.natural-transformation"
-ThisBuild / sonatypeProjectHosting := Some(GitHubHosting("natural-transformation", "spoonbill", "zli@natural-transformation.com"))
 
 val dontPublishSettings = Seq(
   publish         := {},
@@ -145,22 +120,17 @@ val publishSettings = Seq(
   publishMavenStyle      := true,
   Test / publishArtifact := false,
   pomIncludeRepository   := { _ => false },
-  // Credentials are configured at `ThisBuild` scope above so `sonatypeCentralRelease` works
-  // even when invoked from the root aggregator project.
   // For snapshots, publish directly to the Central Portal snapshots repository.
-  // For releases, keep using sbt-sonatype's bundle flow (which uses the staging API host below).
+  // For releases, stage the bundle locally; `sonaRelease` uploads and releases it.
   publishTo := {
     if (version.value.endsWith("-SNAPSHOT")) Some("central-portal-snapshots" at CentralPortalSnapshotsRepo)
-    else sonatypePublishToBundle.value
+    else localStaging.value
   },
-  // sbt-sonatype Central commands use the OSSRH Staging API Service (backed by Central).
-  // sonatypeCentral* commands require the credential host to be `central.sonatype.com`.
-  sonatypeCredentialHost := CentralPortalHost,
-  sonatypeRepository     := OssrhStagingApiServiceLocal,
-  sonatypeProfileName    := "com.natural-transformation",
-  sonatypeProjectHosting := Some(GitHubHosting("natural-transformation", "spoonbill", "zli@natural-transformation.com")),
+  homepage      := Some(uri("https://github.com/natural-transformation/spoonbill")),
+  scmInfo       := Some(ScmInfo(uri("https://github.com/natural-transformation/spoonbill"), "git@github.com:natural-transformation/spoonbill.git")),
+  developers    := List(Developer("natural-transformation", "natural-transformation", "zli@natural-transformation.com", uri("https://github.com/natural-transformation"))),
   headerLicense := Some(HeaderLicense.ALv2("2024", "Natural Transformation BV")),
-  licenses      := Seq("Apache-2.0" -> url("http://www.apache.org/licenses/LICENSE-2.0.txt"))
+  licenses      := Seq("Apache-2.0" -> uri("http://www.apache.org/licenses/LICENSE-2.0.txt"))
 )
 
 val commonSettings = publishSettings ++ Seq(
@@ -192,7 +162,7 @@ val interop  = file("interop")
 val examples = file("examples")
 val misc     = file("misc")
 
-lazy val generateBrowserProtocol = taskKey[File]("Regenerate browser protocol constants from Scala")
+@transient lazy val generateBrowserProtocol = taskKey[File]("Regenerate browser protocol constants from Scala")
 
 // The entries of every published JAR of the root aggregate, as JSON: one
 // object per module with its artifact name and the paths in its main JAR. The
@@ -200,18 +170,43 @@ lazy val generateBrowserProtocol = taskKey[File]("Regenerate browser protocol co
 // the compiled classes (the ZIO HTTP runtime adds upstream classes).
 // scripts/check-split-packages.mjs reads the file and refuses a package that
 // two modules an application can install together both contain.
-lazy val publishedJarEntries =
+// Transient: the task writes the file each time; sbt 2 does not cache it.
+@transient lazy val publishedJarEntries =
   taskKey[File]("List the entries of the main JAR of every published module")
+
+// sbt 1's `export <project>/<Config>/fullClasspath` printed the absolute classpath on one
+// line, and benchmark and browser scripts read that line from the log. sbt 2 prints
+// virtual references (`${OUT}/...`) instead, so this task prints the absolute paths the
+// same way: `sbt <project>/<Config>/printClasspath`. Like sbt 1's export stream, it also
+// writes the line to `<target>/<config>-classpath.txt` (for example
+// target/out/jvm/scala-3.3.9/spoonbill-zio-http/runtime-classpath.txt).
+// scripts/classpath-command.sh picks the right command for a checkout on either sbt version.
+@transient lazy val printClasspath =
+  taskKey[Unit]("Print the absolute fullClasspath on one line, like sbt 1's export")
+
+def printClasspathIn(config: Configuration): Setting[?] =
+  config / printClasspath := Def.uncached {
+    val converter = fileConverter.value
+    val paths     = (config / fullClasspath).value.map(entry => converter.toPath(entry.data).toAbsolutePath.toString)
+    val line      = paths.mkString(java.io.File.pathSeparator)
+    IO.write(target.value / s"${config.id.toLowerCase}-classpath.txt", line + "\n")
+    println(line)
+  }
+
+// Bare settings apply to every subproject in sbt 2.
+printClasspathIn(Compile)
+printClasspathIn(Runtime)
+printClasspathIn(Test)
 
 lazy val core = project
   .in(modules / "core")
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(normalizedName := "spoonbill-core")
 
 lazy val bytes = project
   .in(modules / "bytes")
 
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     normalizedName := "spoonbill-bytes"
   )
@@ -219,7 +214,7 @@ lazy val bytes = project
 lazy val effect = project
   .in(modules / "effect")
 
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     normalizedName := "spoonbill-effect"
   )
@@ -228,7 +223,7 @@ lazy val effect = project
 lazy val web = project
   .in(modules / "web")
 
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     description    := "Collection of data classes for Web Standards support",
     normalizedName := "spoonbill-web"
@@ -237,7 +232,7 @@ lazy val web = project
 lazy val http = project
   .in(modules / "http")
 
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     normalizedName := "spoonbill-http",
     libraryDependencies ++= Seq(
@@ -251,7 +246,7 @@ lazy val http = project
 lazy val webDsl = project
   .in(modules / "web-dsl")
 
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     description    := "Convenient DSL for web purposes",
     normalizedName := "spoonbill-web-dsl"
@@ -261,7 +256,7 @@ lazy val webDsl = project
 lazy val spoonbill = project
   .in(modules / "spoonbill")
 
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     normalizedName := "spoonbill",
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "extension-runtime-tests",
@@ -275,7 +270,7 @@ lazy val spoonbill = project
       val target = (Compile / resourceManaged).value / "static"
       val log    = streams.value.log
       val root   = (LocalRootProject / baseDirectory).value
-      val inputs = (source ** "*.js").get.toSet ++ Set(frontend, root / "project" / "JsUtils.scala",
+      val inputs = (source ** "*.js").get().toSet ++ Set(frontend, root / "project" / "JsUtils.scala",
         root / "project" / "plugins.sbt", root / "build.sbt")
       // Repeated compile/test/publish tasks share the verified emitted client.
       // Hash inputs and outputs so protocol or build changes still regenerate it.
@@ -292,7 +287,7 @@ lazy val spoonbill = project
 
 lazy val securityJdbc = project
   .in(modules / "security-jdbc")
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     normalizedName := "spoonbill-security-jdbc",
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "performance-support" / "scala",
@@ -309,7 +304,7 @@ lazy val securityJdbc = project
 // them against the in-memory provider, which lives in the module it depends on.
 lazy val authTestkit = project
   .in(modules / "auth-testkit")
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     normalizedName := "spoonbill-auth-testkit",
     description    := "Conformance laws and the fixture contract for browser persistence providers",
@@ -322,7 +317,7 @@ lazy val authTestkit = project
 // so an independent adapter project consumes them in test scope.
 lazy val recoveryTestkit = project
   .in(modules / "recovery-testkit")
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     normalizedName := "spoonbill-recovery-testkit",
     description    := "Conformance laws and reference fixtures for portable UI recovery adapters",
@@ -333,7 +328,7 @@ lazy val recoveryTestkit = project
 lazy val standalone = project
   .in(modules / "standalone")
 
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     normalizedName := "spoonbill-standalone"
   )
@@ -342,7 +337,7 @@ lazy val standalone = project
 lazy val testkit = project
   .in(modules / "testkit")
 
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     normalizedName                         := "spoonbill-testkit",
     libraryDependencies += "org.graalvm.js" % "js" % "20.3.0"
@@ -354,7 +349,7 @@ lazy val testkit = project
 lazy val akka = project
   .in(interop / "akka")
 
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     normalizedName := "spoonbill-akka",
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "reactive-streams-tests",
@@ -369,7 +364,7 @@ lazy val akka = project
 lazy val pekko = project
   .in(interop / "pekko")
 
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     normalizedName := "spoonbill-pekko",
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "reactive-streams-tests",
@@ -387,13 +382,13 @@ lazy val pekko = project
 
 lazy val zioHttpRuntime = project
   .in(interop / "zio-http-runtime")
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(ZioHttpRuntime.settings)
 
 lazy val zioHttp = project
   .in(interop / "zio-http")
 
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     normalizedName                   := "spoonbill-zio-http",
     description := "Spoonbill integration with the bounded ZIO HTTP runtime"
@@ -403,7 +398,7 @@ lazy val zioHttp = project
 lazy val slf4j = project
   .in(interop / "slf4j")
 
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     normalizedName                    := "spoonbill-slf4j",
     libraryDependencies += "org.slf4j" % "slf4j-api" % "1.7.25"
@@ -413,7 +408,7 @@ lazy val slf4j = project
 lazy val ce2 = project
   .in(interop / "ce2")
 
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     normalizedName                         := "spoonbill-ce2",
     libraryDependencies += "org.typelevel" %% "cats-effect" % ce2Version
@@ -423,7 +418,7 @@ lazy val ce2 = project
 lazy val ce3 = project
   .in(interop / "ce3")
 
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     normalizedName                         := "spoonbill-ce3",
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "render-timers-tests",
@@ -435,7 +430,7 @@ lazy val ce3 = project
 lazy val monix = project
   .in(interop / "monix")
 
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     normalizedName := "spoonbill-monix",
     libraryDependencies ++= List(
@@ -448,7 +443,7 @@ lazy val monix = project
 lazy val zio = project
   .in(interop / "zio")
 
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     normalizedName                   := "spoonbill-zio",
     libraryDependencies += "dev.zio" %% "zio" % zioVersion
@@ -458,7 +453,7 @@ lazy val zio = project
 lazy val zio2 = project
   .in(interop / "zio2")
 
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     normalizedName := "spoonbill-zio2",
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "render-timers-tests",
@@ -476,7 +471,7 @@ lazy val zio2 = project
 lazy val zioStreams = project
   .in(interop / "zio-streams")
 
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     normalizedName                   := "spoonbill-zio-streams",
     libraryDependencies += "dev.zio" %% "zio-streams" % zioVersion
@@ -486,7 +481,7 @@ lazy val zioStreams = project
 lazy val zio2Streams = project
   .in(interop / "zio2-streams")
 
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     normalizedName                   := "spoonbill-zio2-streams",
     libraryDependencies += "dev.zio" %% "zio-streams" % zio2Version
@@ -496,7 +491,7 @@ lazy val zio2Streams = project
 lazy val fs2ce2 = project
   .in(interop / "fs2-ce2")
 
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     normalizedName                  := "spoonbill-fs2-ce2",
     libraryDependencies += "co.fs2" %% "fs2-core" % fs2ce2Version
@@ -506,7 +501,7 @@ lazy val fs2ce2 = project
 lazy val fs2ce3 = project
   .in(interop / "fs2-ce3")
 
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     normalizedName                  := "spoonbill-fs2-ce3",
     libraryDependencies += "co.fs2" %% "fs2-core" % fs2ce3Version
@@ -516,7 +511,7 @@ lazy val fs2ce3 = project
 lazy val scodec = project
   .in(interop / "scodec")
 
-  .settings(commonSettings: _*)
+  .settings(commonSettings*)
   .settings(
     normalizedName                      := "spoonbill-scodec",
     libraryDependencies += "org.scodec" %% "scodec-bits" % scodecVersion
@@ -527,35 +522,35 @@ lazy val scodec = project
 
 lazy val simpleExample = (project in examples / "simple")
   .disablePlugins(HeaderPlugin)
-  .settings(exampleSettings: _*)
+  .settings(exampleSettings*)
   .settings(mainClass := Some("SimpleExample"))
   .dependsOn(akka)
 
 lazy val routingExample = project
   .in(examples / "routing")
   .disablePlugins(HeaderPlugin)
-  .settings(exampleSettings: _*)
+  .settings(exampleSettings*)
   .settings(mainClass := Some("RoutingExample"))
   .dependsOn(akka)
 
 lazy val gameOfLifeExample = project
   .in(examples / "game-of-life")
   .disablePlugins(HeaderPlugin)
-  .settings(exampleSettings: _*)
+  .settings(exampleSettings*)
   .settings(mainClass := Some("GameOfLife"))
   .dependsOn(akka)
 
 lazy val formDataExample = project
   .in(examples / "form-data")
   .disablePlugins(HeaderPlugin)
-  .settings(exampleSettings: _*)
+  .settings(exampleSettings*)
   .settings(mainClass := Some("FormDataExample"))
   .dependsOn(akka)
 
 lazy val `file-streaming-example` = project
   .in(examples / "file-streaming")
   .disablePlugins(HeaderPlugin)
-  .settings(exampleSettings: _*)
+  .settings(exampleSettings*)
   .settings(mainClass := Some("FileStreamingExample"))
   .settings(Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "render-timers-tests")
   .dependsOn(akka, monix)
@@ -563,105 +558,105 @@ lazy val `file-streaming-example` = project
 lazy val delayExample = project
   .in(examples / "delay")
   .disablePlugins(HeaderPlugin)
-  .settings(exampleSettings: _*)
+  .settings(exampleSettings*)
   .settings(mainClass := Some("DelayExample"))
   .dependsOn(akka)
 
 lazy val focusExample = project
   .in(examples / "focus")
   .disablePlugins(HeaderPlugin)
-  .settings(exampleSettings: _*)
+  .settings(exampleSettings*)
   .settings(mainClass := Some("FocusExample"))
   .dependsOn(akka)
 
 lazy val webComponentExample = project
   .in(examples / "web-component")
   .disablePlugins(HeaderPlugin)
-  .settings(exampleSettings: _*)
+  .settings(exampleSettings*)
   .settings(mainClass := Some("WebComponentExample"))
   .dependsOn(akka)
 
 lazy val componentExample = project
   .in(examples / "component")
   .disablePlugins(HeaderPlugin)
-  .settings(exampleSettings: _*)
+  .settings(exampleSettings*)
   .settings(mainClass := Some("ComponentExample"))
   .dependsOn(akka)
 
 lazy val akkaHttpExample = project
   .in(examples / "akka-http")
   .disablePlugins(HeaderPlugin)
-  .settings(exampleSettings: _*)
+  .settings(exampleSettings*)
   .settings(mainClass := Some("AkkaHttpExample"))
   .dependsOn(akka)
 
 lazy val pekkoHttpExample = project
   .in(examples / "pekko-http")
   .disablePlugins(HeaderPlugin)
-  .settings(exampleSettings: _*)
+  .settings(exampleSettings*)
   .settings(mainClass := Some("PekkoHttpExample"))
   .dependsOn(pekko)
 
 lazy val zioHttpExample = project
   .in(examples / "zio-http")
   .disablePlugins(HeaderPlugin)
-  .settings(exampleSettings: _*)
+  .settings(exampleSettings*)
   .settings(mainClass := Some("ZioHttpExample"))
   .dependsOn(zio2, zioHttp)
 
 lazy val catsEffectExample = project
   .in(examples / "cats")
   .disablePlugins(HeaderPlugin)
-  .settings(exampleSettings: _*)
+  .settings(exampleSettings*)
   .settings(mainClass := Some("CatsIOExample"))
   .dependsOn(ce3, akka)
 
 lazy val zioExample = project
   .in(examples / "zio")
   .disablePlugins(HeaderPlugin)
-  .settings(exampleSettings: _*)
+  .settings(exampleSettings*)
   .settings(mainClass := Some("ZioExample"))
   .dependsOn(zio2, standalone, testkit % Test)
 
 lazy val monixExample = project
   .in(examples / "monix")
   .disablePlugins(HeaderPlugin)
-  .settings(exampleSettings: _*)
+  .settings(exampleSettings*)
   .settings(mainClass := Some("MonixExample"))
   .dependsOn(monix, akka)
 
 lazy val eventDataExample = project
   .in(examples / "event-data")
   .disablePlugins(HeaderPlugin)
-  .settings(exampleSettings: _*)
+  .settings(exampleSettings*)
   .settings(mainClass := Some("EventDataExample"))
   .dependsOn(akka)
 
 lazy val evalJsExample = project
   .in(examples / "evalJs")
   .disablePlugins(HeaderPlugin)
-  .settings(exampleSettings: _*)
+  .settings(exampleSettings*)
   .settings(mainClass := Some("EvalJsExample"))
   .dependsOn(akka)
 
 lazy val contextScopeExample = project
   .in(examples / "context-scope")
   .disablePlugins(HeaderPlugin)
-  .settings(exampleSettings: _*)
+  .settings(exampleSettings*)
   .settings(mainClass := Some("ContextScopeExample"))
   .dependsOn(akka)
 
 lazy val extensionExample = project
   .in(examples / "extension")
   .disablePlugins(HeaderPlugin)
-  .settings(exampleSettings: _*)
+  .settings(exampleSettings*)
   .settings(mainClass := Some("ExtensionExample"))
   .dependsOn(akka)
 
 lazy val browserAuthExample = project
   .in(examples / "browser-auth")
   .disablePlugins(HeaderPlugin)
-  .settings(exampleSettings: _*)
+  .settings(exampleSettings*)
   .settings(
     libraryDependencies += "org.postgresql" % "postgresql" % "42.7.13",
     mainClass := Some("example.browserauth.Main")
@@ -674,7 +669,7 @@ lazy val `performance-benchmark` = project
   .in(misc / "performance-benchmark")
   .disablePlugins(HeaderPlugin)
   .settings(commonSettings)
-  .settings(dontPublishSettings: _*)
+  .settings(dontPublishSettings*)
   .settings(
     run / fork := true,
     libraryDependencies ++= Seq(
@@ -690,7 +685,7 @@ lazy val `performance-benchmark` = project
 lazy val root = project
   .in(file("."))
   .disablePlugins(HeaderPlugin)
-  .settings(dontPublishSettings: _*)
+  .settings(dontPublishSettings*)
   .settings(name := "Spoonbill Project")
   .settings(
     publishedJarEntries := {

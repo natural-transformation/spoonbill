@@ -39,6 +39,10 @@ env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --comm
   'export spoonbill/Test/fullClasspath'
 ```
 
+On a checkout whose `project/build.properties` names sbt 2, replace
+`'export spoonbill/Test/fullClasspath'` with `'spoonbill/Test/printClasspath'`:
+sbt 2 prints virtual references there instead of paths.
+
 Copy this fixture directory unchanged into the baseline export. For baseline use
 that checkout and the `baseline/CoreResponseAccess.scala` factory.
 Copy the matching `configureGuard.scala` from `misc/performance-support/` into

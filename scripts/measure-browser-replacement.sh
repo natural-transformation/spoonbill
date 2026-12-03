@@ -18,6 +18,7 @@ try {
 }catch(_){console.error('Use the owned loopback database from scripts/with-test-postgres.sh');process.exit(1);}
 NODE
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$repo_root/scripts/classpath-command.sh"
 output_root="$1"
 if [[ -e "$output_root" ]]; then
   printf '%s\n' 'The measurement output directory must not already exist.' >&2
@@ -57,6 +58,7 @@ trap 'exit 143' TERM
 cd "$repo_root"
 cp -- "$repo_root/misc/replacement-performance-tests.cjs" "$output_root/harness.cjs"
 cp -- "$repo_root/scripts/measure-browser-replacement.sh" "$output_root/collector.sh"
+cp -- "$repo_root/scripts/classpath-command.sh" "$output_root/classpath-command.sh"
 mkdir -p -- "$baseline"
 git archive --format=tar "$baseline_revision" | tar -xf - -C "$baseline"
 java -version > "$output_root/java-version.txt" 2>&1
@@ -96,7 +98,7 @@ function visit(relative) {
   }
 }
 for (const item of ['modules', 'interop', 'examples/browser-auth', 'misc/replacement-performance-tests.cjs',
-  'scripts/measure-browser-replacement.sh', 'project', 'build.sbt', 'flake.nix', 'flake.lock']) visit(item);
+  'scripts/measure-browser-replacement.sh', 'scripts/classpath-command.sh', 'project', 'build.sbt', 'flake.nix', 'flake.lock']) visit(item);
 const metadata=path.dirname(output);
 const version=file=>fs.readFileSync(path.join(metadata,file),'utf8').trim();
 fs.writeFileSync(output, JSON.stringify({protocol: 'authenticated-replacement-browser-v1', frozen: '2026-10-16',
@@ -120,7 +122,7 @@ compile() {
   (
     cd "$directory"
     nix develop --no-write-lock-file --command sbt --batch --supershell=false -Dsbt.server.autostart=false \
-      'browserAuthExample/compile' 'export browserAuthExample/Runtime/fullClasspath'
+      'browserAuthExample/compile' "$(classpath_command . browserAuthExample/Runtime)"
   ) > "$output_root/$label-compile.log" 2>&1 || {
     tail -n 80 "$output_root/$label-compile.log" >&2
     return 1
@@ -255,7 +257,7 @@ function visit(relative){
   }
 }
 for(const item of ['modules','interop','examples/browser-auth','misc/replacement-performance-tests.cjs',
-  'scripts/measure-browser-replacement.sh','project','build.sbt','flake.nix','flake.lock'])visit(item);
+  'scripts/measure-browser-replacement.sh','scripts/classpath-command.sh','project','build.sbt','flake.nix','flake.lock'])visit(item);
 if(hash.digest('hex')!==protocol.candidateSourceSha256)throw new Error('Candidate source changed during collection; this attempt is invalid');
 const rows=[];
 function retained(provider,variant,flow){

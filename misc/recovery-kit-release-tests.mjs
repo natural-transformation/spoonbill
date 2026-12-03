@@ -76,7 +76,7 @@ test('release verification uses a clean consumer and private Central-only caches
   assert.ok(invocation.hasAdapter && invocation.hasLaws);
   assert.match(invocation.build, /Resolver.mavenCentral/);
   assert.deepEqual(invocation.args.slice(-2), ['verifyKitGraph', 'test']);
-  for (const expected of ['-Dspoonbill.version=10.0.0', '-Dspoonbill.released=true',
+  for (const expected of ['--server', '-Dspoonbill.version=10.0.0', '-Dspoonbill.released=true',
     '-Dsbt.override.build.repos=true', '-Dsbt.server.autostart=false']) {
     assert.ok(invocation.args.includes(expected), expected);
   }
