@@ -148,6 +148,13 @@ checks.
 [Protocol, screen, diagnostic and all trials](evidence/2026-12-03-sync-settle-9246e147.json) ·
 [Qualification run](https://github.com/natural-transformation/spoonbill/actions/runs/47106372462)
 
+**Merged head `543f8d5b`.** One more run of the release comparison measured
+the head that merged into `main`. Its candidate and reference classpath
+manifests match those of the `9246e147` run, and it passed both comparisons
+again. GC pauses per measurement fell from 7 to 2 for eight extensions
+against the historical reference and from 5 to 1 for the backlog against
+11.1.0. [Results](#120-release-comparison)
+
 ## Workloads and controls
 
 Each fresh JVM uses G1, a 256 MiB heap and `ActiveProcessorCount=8`. Five-second
@@ -277,3 +284,22 @@ comparisons separately with `check-gate.mjs`. For each comparison, all four
 workloads must independently meet the throughput, delivery p99 and allocation
 budgets in ADR 0004. A later repeat is supplemental evidence. A changed
 candidate opens a new collection.
+
+The final head of PR #70, `543f8d5b`, passed both comparisons. `main`
+received it as `47f36d59`, with the same tree. Startup loads were 1.88 and
+1.90:
+
+| Workload | Historical `3d8c6853`: throughput, p99, bytes | 11.1.0 `e9304607`: throughput, p99, bytes |
+| --- | --- | --- |
+| Independent views | 110.05%, 99.53%, 26.97% | 106.93%, 96.85%, 25.29% |
+| Four writers, one view | 165.41%, 35.13%, 23.46% | 199.20%, 40.12%, 24.39% |
+| Eight writers, eight extensions | 110.64%, 80.00%, 21.84% | 108.32%, 78.96%, 22.75% |
+| Sustained backlog | 105.56%, 98.69%, 25.00% | 106.67%, 77.08%, 25.66% |
+
+In seven of the eight cells every candidate trial had a lower p99 than every
+reference trial; in the historical independent-view cell the ranges overlap.
+Maven Central returned HTTP 429 while the first historical job downloaded
+sbt, before any trial, and only that job ran again. Earlier heads keep their
+own verdicts. [All trials and both attempts](evidence/2026-12-03-runtime-543f8d5b.json) ·
+[Qualification summary](../../docs/adr-0004-release-qualification-2026-12-03.md) ·
+[Run](https://github.com/natural-transformation/spoonbill/actions/runs/47110716446)

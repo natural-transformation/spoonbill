@@ -32,16 +32,18 @@ database adapter is shipped.
 
 ```scala
 // build.sbt
-libraryDependencies += "com.natural-transformation" %% "spoonbill" % "11.1.0"
+libraryDependencies += "com.natural-transformation" %% "spoonbill" % "12.0.0"
 ```
 
-The latest release is [Spoonbill 11.1.0](https://github.com/natural-transformation/spoonbill/releases/tag/v11.1.0),
+The latest release is [Spoonbill 12.0.0](https://github.com/natural-transformation/spoonbill/releases/tag/v12.0.0),
 published for Scala 3. Upgrade every Spoonbill module together and recompile
-consumers. The [11.0 migration guide](docs/migration-v11.md) covers extensions,
-Future effect instances and stream behavior. Upgrades from 10.0.1 use the
-existing database schema. When upgrading from before 10, follow the
-[10.0 migration guide](docs/migration-v10.md) first. Its V7 schema cutover
-applies to all JDBC deployments, including inline-only deployments. Start with the
+consumers. The [12.0 migration guide](docs/migration-v12.md) covers packages,
+value types, session and JDBC ownership modes, and the PostgreSQL V8 schema
+upgrade. Deployments older than 11 apply the
+[11.0 migration guide](docs/migration-v11.md) first. When upgrading from
+before 10, also follow the [10.0 migration guide](docs/migration-v10.md). Its
+V7 schema cutover applies to all JDBC deployments, including inline-only
+deployments. Start with the
 [user guide](docs/user-guide.adoc) and [working examples](examples/). See the
 [browser authentication example](examples/browser-auth/) for password/factor
 login, recovery, protected actions and logout without application JavaScript.
@@ -55,6 +57,7 @@ the managed IO application.
 | `spoonbill` | Application runtime, browser coordinator and memory provider |
 | `spoonbill-security-jdbc` | Optional PostgreSQL browser, transaction and snapshot integration |
 | `spoonbill-recovery-testkit` | Conformance laws and reference fixtures for portable recovery adapters |
+| `spoonbill-auth-testkit` | Conformance laws and the fixture contract for browser persistence providers |
 | `spoonbill-pekko` | Native Scala 3 Pekko HTTP/WebSocket adapter |
 
 ## Documentation
@@ -66,6 +69,7 @@ the managed IO application.
 * [Browser authentication](docs/browser-authentication.md)
 * [Shared PostgreSQL browser authentication](docs/clustered-browser-authentication.md)
 * [Qualifying a payload adapter](docs/recovery-adapter-qualification.md) — portable UI recovery for external snapshot storage
+* [Migrating to 12.0: packages, value types and the V8 schema](docs/migration-v12.md)
 * [Migrating to 11.0: extensions, Future instances and streams](docs/migration-v11.md)
 * [Migrating to 10.0: Avocet 2 and portable UI recovery](docs/migration-v10.md)
 * [Migrating to 8.0: bounded resources and retention](docs/migration-v8.md)

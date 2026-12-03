@@ -1,7 +1,7 @@
 # Migrating to Spoonbill 12.0
 
 Upgrade all Spoonbill artifacts together and recompile the application and its
-adapters. The preview builds use `12.0.0-SNAPSHOT`. For deployments older
+adapters. The release version is `12.0.0`. For deployments older
 than 11, apply the [11.x migration guide](migration-v11.md) and its prerequisites first.
 
 ## Packages and value types
@@ -21,7 +21,7 @@ Replace the removed in-memory security-store traits with the relevant browser
 persistence or operation-authorization API. `GrantDefinition` and
 `InvocationStatus` live in `spoonbill.core.security`. The changelog lists
 the removed methods, optional-argument changes and new failure cases.
-[12.0 changelog](../CHANGELOG.md#unreleased)
+[12.0.0 changelog](../CHANGELOG.md#1200--2026-12-03)
 
 ## Service configuration
 

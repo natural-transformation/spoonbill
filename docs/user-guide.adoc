@@ -1,15 +1,13 @@
-= Spoonbill 11 User Guide
+= Spoonbill 12 User Guide
 Aleksey Fomkin <a@fomkin.org>
 :source-highlighter: highlight.js
 :sectnums:
 :toc:
-:version: 11.1.0
+:version: 12.0.0
 :scala-version: 3.3.8
 :code: https://github.com/natural-transformation/spoonbill/blob/v{version}/
-// The {code} links follow the release tag. From the 12.0 tag on, sources live in spoonbill/
-// directories, and KorolevApp.scala and KorolevServiceConfig.scala are SpoonbillApp.scala and
-// SpoonbillServiceConfig.scala: update these paths and the sentence about korolev directory names below.
-// 12.0 also moves packages (see CHANGELOG.md): SpoonbillApp and buildServer are in spoonbill.standalone.
+// The {code} links follow the release tag. When :version: changes, check that every
+// linked path exists in the tagged tree; files can move between releases.
 
 == What Spoonbill does
 
@@ -23,13 +21,20 @@ interaction.
 This guide describes *Spoonbill {version}*, built with Scala {scala-version}.
 The repository's Nix environment supplies JDK 21. Maven coordinates use the
 organization `com.natural-transformation` and Scala 3 artifacts. Scala packages
-are named `spoonbill`; many source directories retain the historical `korolev`
-name. Source links below are pinned to the release tag.
+and source directories are named `spoonbill`. Source links below are pinned to
+the release tag.
 
 Presentation state is distinct from domain storage and authentication authority.
 The browser remains an untrusted input source. For account-bearing applications,
 use the guarded authentication integration described in <<authentication>>.
 The small public examples below intentionally have no accounts.
+
+Version 12 changes packages and value types, service and JDBC ownership
+configuration, and the PostgreSQL browser-authentication schema. The standalone
+server moved to `spoonbill.standalone`. Existing PostgreSQL browser-authentication
+schemas need the V8 upgrade. Upgrade every Spoonbill module together and
+recompile consumers. See
+link:migration-v12.md[the 12.0 migration guide].
 
 Version 11 changes the extension contract, Future effect instances and stream
 behavior. Upgrade every Spoonbill module together and recompile consumers. See
@@ -117,7 +122,8 @@ its shutdown hook. It defaults to `localhost:8080`.
 import avocet.dsl.*
 import avocet.dsl.html.*
 import scala.concurrent.Future
-import spoonbill.server.{SpoonbillApp, SpoonbillServiceConfig, StateLoader}
+import spoonbill.server.{SpoonbillServiceConfig, StateLoader}
+import spoonbill.standalone.SpoonbillApp
 import spoonbill.state.javaSerialization.*
 
 object Counter extends SpoonbillApp[Future, Array[Byte], Int, Any] {
@@ -150,8 +156,8 @@ For an existing server, construct `spoonbillService(config)` and use an HTTP
 adapter. For explicit standalone lifecycle ownership, use
 `standalone.buildServer`; it returns a handler with `localAddress`,
 `stopServingRequests()` and `awaitShutdown()`.
-See {code}modules/standalone/src/main/scala/korolev/server/standalone.scala[the standalone adapter]
-and {code}modules/standalone/src/main/scala/korolev/server/KorolevApp.scala[SpoonbillApp].
+See {code}modules/standalone/src/main/scala/spoonbill/standalone/standalone.scala[the standalone adapter]
+and {code}modules/standalone/src/main/scala/spoonbill/standalone/SpoonbillApp.scala[SpoonbillApp].
 
 == Rendering, state and events
 
@@ -202,7 +208,7 @@ transactions; changing a display counter is not a database commit.
 `event("click")` and `event("submit")` bind handlers returning `F[Unit]`.
 Bindings support an event phase and optional propagation stopping. An `Access`
 provides state operations, browser properties, files and other view operations.
-See {code}modules/spoonbill/src/main/scala/korolev/Context.scala[Context].
+See {code}modules/spoonbill/src/main/scala/spoonbill/Context.scala[Context].
 
 `access.transition(reduce)` enqueues a state transformation. Its completion means
 the transition was queued, not that rendering finished or the browser painted.
@@ -242,7 +248,8 @@ import avocet.dsl.html.*
 import scala.concurrent.Future
 import spoonbill.ActionForms
 import spoonbill.action.*
-import spoonbill.server.{SpoonbillApp, SpoonbillServiceConfig, StateLoader}
+import spoonbill.server.{SpoonbillServiceConfig, StateLoader}
+import spoonbill.standalone.SpoonbillApp
 import spoonbill.state.javaSerialization.*
 
 final case class GreetingPage(displayName: String = "visitor", message: String = "")
@@ -332,9 +339,9 @@ For an ordinary browser navigation or an HTTP endpoint such as logout, use
 The destination must validate its own origin/CSRF and authorization. Typed
 `onSubmit` takes precedence if both markers are present.
 
-Sources: {code}modules/spoonbill/src/main/scala/korolev/action/InputSchema.scala[input schemas],
-{code}modules/spoonbill/src/main/scala/korolev/action/Action.scala[actions and dispatch],
-and {code}modules/spoonbill/src/main/scala/korolev/ActionForms.scala[form bindings].
+Sources: {code}modules/spoonbill/src/main/scala/spoonbill/action/InputSchema.scala[input schemas],
+{code}modules/spoonbill/src/main/scala/spoonbill/action/Action.scala[actions and dispatch],
+and {code}modules/spoonbill/src/main/scala/spoonbill/ActionForms.scala[form bindings].
 
 [[state-updates]]
 == Explicit state updates in version 7
@@ -414,7 +421,7 @@ becoming defects. A reducer failure still follows the existing queued
 transition/reporting behavior; enqueueing does not guarantee observing a later
 render failure in the action effect.
 
-See {code}modules/spoonbill/src/main/scala/korolev/action/UiOutcome.scala[the algebra]
+See {code}modules/spoonbill/src/main/scala/spoonbill/action/UiOutcome.scala[the algebra]
 and link:migration-v7.md[the migration details].
 
 [[authentication]]
@@ -507,7 +514,7 @@ acknowledgement completes. Its callback runs after baseline adoption, including
 snapshot restoration when configured.
 
 This contract is already part of version 6 and remains required in version 7.
-See {code}modules/spoonbill/src/main/scala/korolev/server/SessionAccessControl.scala[the guard API]
+See {code}modules/spoonbill/src/main/scala/spoonbill/server/SessionAccessControl.scala[the guard API]
 and link:clustered-browser-authentication.md#custom-session-guard-initialization[custom guard initialization].
 
 == Sensitive presentation
@@ -558,8 +565,8 @@ memory erasure. Keep plaintext out of logs and generic serialization.
 Version 7 lets a successful acknowledgement return `NoUpdate`, so it does not
 itself replace handlers or publish a new guarded revision. Returning
 `Modify(identity)` deliberately retains publication behavior.
-See {code}modules/core/src/main/scala/spoonbill/sensitive/SensitivePresentation.scala[disclosure outcomes]
-and {code}modules/spoonbill/src/main/scala/korolev/SensitiveRegion.scala[region hosts].
+See {code}modules/core/src/main/scala/spoonbill/core/sensitive/SensitivePresentation.scala[disclosure outcomes]
+and {code}modules/spoonbill/src/main/scala/spoonbill/SensitiveRegion.scala[region hosts].
 
 == Build larger interfaces
 
@@ -595,7 +602,7 @@ uses `:?` for the first query pair and `:&` for subsequent pairs when ordering
 and arity matter. See the compiled
 {code}examples/routing/src/main/scala/RoutingExample.scala[routing example],
 {code}examples/routing/src/main/scala/PathAndQueryRoutingExample.scala[query example]
-and {code}modules/web/src/test/scala/korolev/web/PathAndQuerySpec.scala[path tests].
+and {code}modules/web/src/test/scala/spoonbill/web/PathAndQuerySpec.scala[path tests].
 
 For a nested deployment such as `/ui/`, set `SpoonbillServiceConfig.rootPath` to
 `PathAndQuery.Root / "ui"`. This is a service setting, not a `Router` constructor
@@ -890,9 +897,9 @@ eagerly and do not introduce a scheduling barrier. These distinctions matter for
 callbacks and resource ownership.
 
 Sources and examples:
-{code}interop/ce3/src/main/scala/korolev/cats/IO3Effect.scala[IO adapter],
+{code}interop/ce3/src/main/scala/spoonbill/cats/IO3Effect.scala[IO adapter],
 {code}examples/cats/src/main/scala/CatsIOExample.scala[IO application],
-{code}interop/zio2/src/main/scala/korolev/zio/Zio2Effect.scala[ZIO 2 adapter],
+{code}interop/zio2/src/main/scala/spoonbill/zio/Zio2Effect.scala[ZIO 2 adapter],
 {code}examples/zio/src/main/scala/ZioExample.scala[ZIO application], and
 {code}examples/monix/src/main/scala/MonixExample.scala[Monix application].
 
@@ -901,7 +908,7 @@ Sources and examples:
 [cols="1,1,2",options="header"]
 |===
 |Server |Artifact |Entry point
-|Standalone |`spoonbill-standalone` |`spoonbill.server.standalone.buildServer` or `SpoonbillApp`.
+|Standalone |`spoonbill-standalone` |`spoonbill.standalone.buildServer` or `SpoonbillApp`.
 |Pekko HTTP |`spoonbill-pekko` |`spoonbill.pekko.pekkoHttpService(config)` with `PekkoHttpServerConfig`.
 |Akka HTTP |`spoonbill-akka` |`spoonbill.akka.akkaHttpService(config)` with `AkkaHttpServerConfig`.
 |ZIO HTTP |`spoonbill-zio-http` |`new ZioHttpSpoonbill[R].service(config)` with a compatible ZIO 2 effect/runtime.
@@ -922,7 +929,7 @@ ordering/cancellation, and execute `release()` when the upgrade is abandoned or
 the transport ends. Let the adapter own live transport teardown before awaiting
 session release; recursive release can deadlock. Never infer disposition from
 payload bytes or turn an authorization failure into successful output. See
-{code}modules/spoonbill/src/main/scala/korolev/server/WebSocketResponse.scala[the transport contract].
+{code}modules/spoonbill/src/main/scala/spoonbill/server/WebSocketResponse.scala[the transport contract].
 
 === Stream conversion and logging
 
@@ -935,9 +942,9 @@ Adapters bridge it to application streaming libraries:
 
 Use the matching runtime version and preserve cancellation when bridging.
 See the release's
-{code}interop/fs2-ce3/src/main/scala/korolev/fs2.scala[FS2 extensions],
-{code}interop/zio2-streams/src/main/scala/korolev/zio/streams/package.scala[ZIO 2 stream extensions]
-and {code}interop/pekko/src/main/scala/korolev/pekko/instances.scala[Pekko stream instances]
+{code}interop/fs2-ce3/src/main/scala/spoonbill/fs2/fs2.scala[FS2 extensions],
+{code}interop/zio2-streams/src/main/scala/spoonbill/zio/streams/package.scala[ZIO 2 stream extensions]
+and {code}interop/pekko/src/main/scala/spoonbill/pekko/instances.scala[Pekko stream instances]
 for conversion and resource semantics.
 
 The default reporter writes to standard output. Add `spoonbill-slf4j` and set
@@ -952,7 +959,7 @@ to use `spoonbill.testkit.Browser`. It supplies property/form/file fixtures,
 JavaScript mocks, handler execution and simulated DOM event propagation.
 Assertions inspect recorded `Action` values. See
 {code}examples/zio/src/test/scala/ZioExampleSpec.scala[the compiled test example]
-and {code}modules/testkit/src/main/scala/korolev/testkit/Browser.scala[testkit capabilities].
+and {code}modules/testkit/src/main/scala/spoonbill/testkit/Browser.scala[testkit capabilities].
 
 The testkit is not a real browser or a substitute for guarded transport tests.
 Its legacy access fixture does not supply the full typed-submission/authority
@@ -995,7 +1002,7 @@ operations. Lower-level `StateManager.cached` and `serialized` expose reusable
 storage mechanics. Guarded authentication instead owns its installed storage
 bundle and explicit snapshot projection; do not replace it with a generic
 repository adapter. See
-{code}modules/spoonbill/src/main/scala/korolev/state/StateStorage.scala[state storage].
+{code}modules/spoonbill/src/main/scala/spoonbill/state/StateStorage.scala[state storage].
 
 === Development and render scheduling
 
@@ -1018,7 +1025,7 @@ equality or an empty DOM diff to bypass publication of changed handlers.
 
 Classpath resources under `static` are served beneath the service's static path,
 such as `/static/` at the root mount. Use appropriate external hosting for large
-assets. See {code}modules/spoonbill/src/main/scala/korolev/server/KorolevServiceConfig.scala[service settings].
+assets. See {code}modules/spoonbill/src/main/scala/spoonbill/server/SpoonbillServiceConfig.scala[service settings].
 
 === Connections and operations
 

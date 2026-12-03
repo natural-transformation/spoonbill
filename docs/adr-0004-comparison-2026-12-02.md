@@ -1,5 +1,10 @@
 # ADR 0004 comparison for Spoonbill 12.0
 
+The final integrated head, `543f8d5b`, passed all four workloads against both
+references. PR #70 merged into `main` as `47f36d59`, with the same tree. The
+sections below record each candidate in order, each with its own verdict.
+[Final integrated head](#final-integrated-head)
+
 Candidate `8888419f` passed the throughput, delivery p99 and allocation budgets
 in all four workloads against both reference revisions. Each comparison used
 a separate quiet GitHub-hosted VM. Each number below is the candidate median
@@ -151,3 +156,33 @@ each candidate against both references, each on its own runner.
 [Corrected candidate's record](../misc/extension-contention/evidence/2026-12-03-sync-settle-9246e147.json) ·
 [First run](https://github.com/natural-transformation/spoonbill/actions/runs/47089863303) ·
 [Corrected run](https://github.com/natural-transformation/spoonbill/actions/runs/47106372462)
+
+## Final integrated head
+
+PR #72 merged into the PR #70 branch as `543f8d5b`. That head also contains
+`main` up to `9ed3ff91`. One run of the release comparison measured it
+against both references, each on its own runner. All four workloads met the
+throughput, delivery p99 and allocation budgets in both comparisons.
+
+| Workload | Historical p99 | 11.1.0 p99 |
+| --- | ---: | ---: |
+| Independent views | 99.53% | 96.85% |
+| Four writers, one view | 35.13% | 40.12% |
+| Eight writers, eight extensions | 80.00% | 78.96% |
+| Sustained backlog | 98.69% | 77.08% |
+
+- **Other budgets:** throughput was 105.56% to 199.20% of the references, and
+  bytes per notification 21.84% to 26.97%.
+- **The two cells that failed at `c2d63dc1`:** eight extensions against the
+  historical reference and the backlog against 11.1.0. In both, every
+  candidate trial had a lower p99 than every reference trial.
+- **Same measured code:** the candidate and reference classpath manifests
+  match those of the `9246e147` run.
+- **One retry:** Maven Central returned HTTP 429 while the first historical
+  job downloaded sbt, before any trial. Only that job ran again.
+
+PR #70 then merged into `main` as `47f36d59`, which has the same tree as
+`543f8d5b`.
+[Final head's record](../misc/extension-contention/evidence/2026-12-03-runtime-543f8d5b.json) ·
+[Qualification summary](adr-0004-release-qualification-2026-12-03.md) ·
+[Run](https://github.com/natural-transformation/spoonbill/actions/runs/47110716446)
