@@ -1,0 +1,51 @@
+name: PR 70 state-free extension experiments
+on:
+  push:
+    branches: [codex/pr70-extension-experiment-screen]
+permissions:
+  contents: read
+jobs:
+  screen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      SBT_NATIVE_CLIENT: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v20
+      - name: Prepare identical toolchains and freeze three classpaths
+        run: |
+          set -euo pipefail
+          unset JAVA_HOME
+          export JAVA_OPTS="-Dsbt.repository.config=$GITHUB_WORKSPACE/.github/sbt-repositories -Dsbt.override.build.repos=true"
+          root="$RUNNER_TEMP/experiments"
+          mkdir "$root"
+          for name in base receipt observer; do
+            ref=$(cat "experiment-inputs/$name.revision")
+            git worktree add --detach "$RUNNER_TEMP/$name" "$ref"
+            (cd "$RUNNER_TEMP/$name" && nix develop --no-write-lock-file --command bash misc/extension-contention/prepare-release.sh "$PWD" "$root/$name.cp")
+            git -C "$RUNNER_TEMP/$name" rev-parse HEAD > "$root/$name.revision"
+          done
+      - name: Measure six rotating rounds
+        run: |
+          set -euo pipefail
+          unset JAVA_HOME
+          root="$RUNNER_TEMP/experiments"
+          cd "$RUNNER_TEMP/base"
+          lscpu > "$root/machine"
+          nix develop --no-write-lock-file --command bash "$GITHUB_WORKSPACE/experiment-inputs/measure.sh" "$root"
+      - name: Preserve recording hashes
+        if: always()
+        run: |
+          root="$RUNNER_TEMP/experiments"
+          if [[ -d "$root/screen" ]]; then (cd "$root/screen" && sha256sum ./*.jfr > recordings.sha256); fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: extension-experiment-screen
+          path: |
+            ${{ runner.temp }}/experiments/
+            !${{ runner.temp }}/experiments/screen/*.jfr
