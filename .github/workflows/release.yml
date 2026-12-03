@@ -42,6 +42,9 @@ jobs:
     environment: release
     env:
       RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+      # The same repository override as the build workflow: the sbt launcher reads JAVA_OPTS, and
+      # Maven Central's canonical endpoint replaces repo1, which answered HTTP 429 to the launcher.
+      JAVA_OPTS: -Dsbt.repository.config=${{ github.workspace }}/.github/sbt-repositories -Dsbt.override.build.repos=true
     steps:
       - name: Require the configured release protection boundary
         env:
@@ -64,10 +67,11 @@ jobs:
         with:
           extra_nix_config: sandbox = true
 
-      - name: Verify bounded runtime artifacts before accessing signing credentials
+      - name: Verify bounded runtime artifacts and package boundaries before accessing signing credentials
         run: |
           env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --command \
             sbt --batch --supershell=false -Dsbt.server.autostart=false \
+            publishedJarEntries \
             'zioHttpRuntime/packageBin' 'zioHttpRuntime/packageSrc' 'zioHttpRuntime/makePom' \
             'zioHttp/Runtime/printClasspath'
           nix develop --no-write-lock-file --command node misc/check-zio-http-runtime.mjs \
@@ -75,6 +79,8 @@ jobs:
             --pom "target/out/jvm/scala-3.3.9/spoonbill-zio-http-runtime/spoonbill-zio-http-runtime_3-${RELEASE_VERSION}.pom" \
             --sources "target/out/jvm/scala-3.3.9/spoonbill-zio-http-runtime/spoonbill-zio-http-runtime_3-${RELEASE_VERSION}-sources.jar" \
             --classpath-file target/out/jvm/scala-3.3.9/spoonbill-zio-http/runtime-classpath.txt
+          nix develop --no-write-lock-file --command node scripts/check-split-packages.mjs \
+            target/out/jvm/scala-3.3.9/spoonbill-project/published-jar-entries.json
 
       - name: Import GPG key
         id: import_gpg
