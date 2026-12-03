@@ -5401,7 +5401,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         if (calls.incrementAndGet() == pauseAt.get()) {
           pauseAt.set(-1)
           pausedLatch.get().countDown()
-          if (!resumeLatch.get().await(10, TimeUnit.SECONDS)) resumedInTime.set(false)
+          // Marked blocking: the pause holds a global worker, and the second tick needs one for its JDBC work.
+          if (!scala.concurrent.blocking(resumeLatch.get().await(10, TimeUnit.SECONDS))) resumedInTime.set(false)
         }
       given Effect[Future] = Effect.future(Effect.FutureInstrumentation(continuation = Some(() => observe())))
       /*
