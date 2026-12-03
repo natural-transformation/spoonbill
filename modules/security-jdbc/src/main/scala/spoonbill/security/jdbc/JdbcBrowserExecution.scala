@@ -91,10 +91,11 @@ private[jdbc] final class JdbcBrowserExecution[F[_], P](context: JdbcBrowserCont
           case None =>
             val released        = new AtomicBoolean()
             def release(): Unit = if (released.compareAndSet(false, true)) finish(lane)
-            // A body that throws while it is built never runs: finish the lane before the failure goes on.
+            // A body that throws while it is built never runs: finish the lane before the failure goes on. Any
+            // throwable counts, an interrupted submission (InterruptedException is not NonFatal) included.
             val started =
               try body
-              catch { case NonFatal(error) => release(); throw error }
+              catch { case error: Throwable => release(); throw error }
             F.recoverF(F.map(started) { result =>
               release(); result
             }) { case NonFatal(error) =>

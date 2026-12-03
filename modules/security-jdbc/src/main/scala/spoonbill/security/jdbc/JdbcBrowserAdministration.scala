@@ -212,9 +212,16 @@ private[jdbc] final class JdbcBrowserAdministration[F[_], P, Tx](context: JdbcBr
    *    continuation runs between them. The built-in checked Future effect
    *    runs an instrumentation hook in each continuation, and the hook may
    *    throw.
-   *  - The release runs in the `map` callback and again in `recoverF`, which
+   *  - Once `owned` admits the tick and builds its transaction, the claim is
+   *    released when that transaction settles, as the lane is. A hook
+   *    failure can end the effect that `owned` returns before then; releasing
+   *    the claim there would let the next tick queue a second cleanup beside
+   *    the first.
+   *  - A tick that is never admitted (rejected, or failed before admission)
+   *    releases the claim when the effect from `owned` ends.
+   *  - Each release runs in a `map` callback and again in `recoverF`, which
    *    also sees a hook failure in that `map`. It is idempotent per tick, so
-   *    the second call never clears a newer tick's claim.
+   *    a second call never clears a newer tick's claim.
    */
   def maintenance(retireMaintenanceMaterial: (Connection, Instant) => Unit): F[Unit] = F.uncancelable {
     F.delayAsync {
@@ -222,17 +229,27 @@ private[jdbc] final class JdbcBrowserAdministration[F[_], P, Tx](context: JdbcBr
       else {
         val released        = new AtomicBoolean()
         def release(): Unit = if (released.compareAndSet(false, true)) maintaining.set(false)
-        F.recoverF(F.map(owned(Lane.Cleanup)(transaction { connection =>
-          reconcileOwnedViews(connection)
-          retireMaintenanceMaterial(connection, now())
-          reap(connection)
-        })) { result =>
-          release()
+        // Set when `owned` admits the tick and builds its transaction; from then on the transaction releases.
+        val admitted                     = new AtomicBoolean()
+        def releaseUnlessAdmitted(): Unit = if (!admitted.get()) release()
+        def cleanup = {
+          admitted.set(true)
+          val settled =
+            try transaction { connection =>
+              reconcileOwnedViews(connection)
+              retireMaintenanceMaterial(connection, now())
+              reap(connection)
+            }
+            catch { case error: Throwable => release(); throw error }
+          F.recoverF(F.map(settled) { result => release(); result }) { case NonFatal(error) => release(); F.fail(error) }
+        }
+        F.recoverF(F.map(owned(Lane.Cleanup)(cleanup)) { result =>
+          releaseUnlessAdmitted()
           result match {
             case Right(_) | Left(TransactionFailure.Rejected(OperationError.ScopeClosed)) => ()
             case Left(_)                                                                  => reject(OperationError.StorageFailure)
           }
-        }) { case NonFatal(error) => release(); F.fail(error) }
+        }) { case NonFatal(error) => releaseUnlessAdmitted(); F.fail(error) }
       }
     }
   }
