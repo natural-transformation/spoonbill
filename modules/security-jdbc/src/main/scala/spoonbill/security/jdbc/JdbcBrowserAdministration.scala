@@ -4,7 +4,6 @@ import java.sql.{Connection, Timestamp}
 import java.time.Instant
 import java.util.UUID
 import scala.util.Using
-import scala.util.control.NonFatal
 import spoonbill.core.auth.{BrowserOwnedView, BrowserOwnedViewPage, BrowserPersistenceUsage}
 import spoonbill.auth.*
 import spoonbill.effect.Effect
@@ -200,20 +199,26 @@ private[jdbc] final class JdbcBrowserAdministration[F[_], P, Tx](context: JdbcBr
       }
       result
     }
-  def maintenance(retireMaintenanceMaterial: (Connection, Instant) => Unit): F[Unit] = F.flatMap(F.delay(maintaining.compareAndSet(false, true))) {
-    case false => F.unit
-    case true =>
-      F.recoverF(F.map(owned(Lane.Cleanup)(transaction { connection =>
-        reconcileOwnedViews(connection)
-        retireMaintenanceMaterial(connection, now())
-        reap(connection)
-      })) { result =>
-        maintaining.set(false)
-        result match {
+  /**
+   * One maintenance pass at a time; a tick that finds one running does
+   * nothing. The claim, the transaction and the release form one uncancelable
+   * region: the transaction already is (see `owned`), and a cancellation
+   * observed between the claim and the release would otherwise leave
+   * `maintaining` set and turn every later tick into a no-op.
+   */
+  def maintenance(retireMaintenanceMaterial: (Connection, Instant) => Unit): F[Unit] = F.uncancelable {
+    F.flatMap(F.delay(maintaining.compareAndSet(false, true))) {
+      case false => F.unit
+      case true =>
+        F.guarantee(F.map(owned(Lane.Cleanup)(transaction { connection =>
+          reconcileOwnedViews(connection)
+          retireMaintenanceMaterial(connection, now())
+          reap(connection)
+        })) {
           case Right(_) | Left(TransactionFailure.Rejected(OperationError.ScopeClosed)) => ()
           case Left(_)                                                                  => reject(OperationError.StorageFailure)
-        }
-      }) { case NonFatal(error) => maintaining.set(false); F.fail(error) }
+        })(F.delay(maintaining.set(false)))
+    }
   }
 
 }

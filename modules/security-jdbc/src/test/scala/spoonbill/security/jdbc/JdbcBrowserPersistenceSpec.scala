@@ -5057,11 +5057,13 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     val armed         = new AtomicBoolean()
     val settled       = new CountDownLatch(1)
     val delivery      = Promise[Unit]()
+    /** Transactions this runner has started, held or not. */
+    val transactions  = new AtomicInteger()
     private val inner = new JdbcTransactionExecutor[IO](source, ExecutionContext.global)
     val program       = TransactionProgram.direct
     val scopePolicy   = TransactionScopePolicy.ThreadConfined
     def transact[A](body: Connection => A): IO[Either[TransactionFailure, A]] =
-      inner.transact(body).flatMap { result =>
+      IO(transactions.incrementAndGet()) *> inner.transact(body).flatMap { result =>
         if (armed.compareAndSet(true, false)) IO(settled.countDown()) *> IO.fromFuture(IO(delivery.future)).as(result)
         else IO.pure(result)
       }
@@ -5134,6 +5136,49 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       session.initialize(Page("", "draft")).unsafeRunSync() shouldBe Page("", "draft")
       session.commit(Page("typed", "draft")).unsafeRunSync()
       db.viewRevision() should be > 0L
+    }
+  }
+
+  it should "run the next maintenance tick after a cancellation at any scheduling point of a tick" in Using.resource(
+    new Fixture(exclusive = false, held = true)
+  ) { db =>
+    import cats.effect.unsafe.implicits.global as runtime
+    given Effect[IO] = new spoonbill.cats.IO3Effect(runtime)
+    // Never armed: the runner only counts the transactions that maintenance starts.
+    val runner   = new HeldResultRunner(db.source)
+    val provider = ioProvider(db, Some(runner))
+    closing(await(provider.close().unsafeToFuture())) {
+      /*
+       * One maintenance tick, cancelled after `steps` of its tasks; then the
+       * next tick must run its transaction. A cancellation seen after the
+       * claim and before the release used to keep the claim forever, so
+       * every later tick returned without one. False when the tick finished
+       * within those steps.
+       */
+      def cancelledAfter(steps: Int): Boolean = {
+        val stepped = new SteppedExecutor
+        // A cancellation check at every step and a yield after each, so the test can cancel between any two steps.
+        val (outcome, cancel) = provider.maintenance().unsafeToFutureCancelable()(stepped.runtime(IORuntimeConfig(1, 2)))
+        (1 to steps).iterator.takeWhile(_ => !outcome.isCompleted).foreach(_ => stepped.step())
+        val cancelling = !outcome.isCompleted
+        if (cancelling) {
+          // The cancellation is requested before the paused tick runs on.
+          val paused    = stepped.hold()
+          val cancelled = cancel()
+          stepped.step()
+          stepped.resume(paused)
+          while (!cancelled.isCompleted || !outcome.isCompleted) stepped.step()
+        }
+        withClue(s"Cancelled after $steps steps: ") {
+          val before = runner.transactions.get()
+          provider.maintenance().unsafeRunSync()
+          runner.transactions.get() shouldBe before + 1
+        }
+        cancelling
+      }
+      val points = Iterator.from(1).takeWhile(cancelledAfter).size
+      info(s"Cancellation points in one maintenance tick: $points")
+      points should be > 1
     }
   }
 
