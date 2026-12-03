@@ -15,6 +15,13 @@ candidate_label="${7:-locked}"
 }
 [[ ! -e "$output" ]] || { echo 'Choose a new output directory; preserve every run.' >&2; exit 1; }
 mkdir -p "$output"
+if [[ "${SPOONBILL_ADR_RELEASE_GATE:-0}" == 1 ]]; then
+  [[ "$repetitions" == 3 && "$seconds" == 5 && -z "$candidate_cp" ]] || {
+    echo 'The release protocol requires exactly three alternating pairs and 5s warmup/measurement.' >&2; exit 1;
+  }
+  node -e 'const os = require("node:os"); const load = os.loadavg(); console.log(JSON.stringify({at: new Date().toISOString(), load})); if (load[0] > 2) process.exit(1);' \
+    > "$output/start-load.json"
+fi
 java -version > "$output/java-version.txt" 2>&1
 # Alternate pair order to limit a fixed thermal/JIT ordering bias. Each run is
 # a separate fixed-heap JVM, and all callback counts/order must pass to emit JSON.
@@ -42,10 +49,14 @@ for scenario in isolated contended extensions backlog; do
         "$candidate_label") classpath="$candidate_cp" ;;
       esac
       label="$scenario-$variant-$round"
+      printf '%s start %s %s\n' "$label" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(uptime)" >> "$output/load.log"
+      status=0
       java -Xms256m -Xmx256m -XX:+UseG1GC -XX:ActiveProcessorCount=8 \
         -cp "$(cat "$classpath")" spoonbill.internal.ExtensionRuntimeBenchmark \
         "$label" "${configuration[@]}" "$seconds" "$seconds" "$output/$label.jfr" \
-        > "$output/$label.jsonl" 2> "$output/$label.stderr"
+        > "$output/$label.jsonl" 2> "$output/$label.stderr" || status=$?
+      printf '%s end exit=%s %s %s\n' "$label" "$status" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(uptime)" >> "$output/load.log"
+      (( status == 0 )) || exit "$status"
       cat "$output/$label.jsonl"
     done
   done

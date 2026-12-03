@@ -42,7 +42,8 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
   idleTiming: Option[SessionsService.IdleTiming[F]] = None,
   // The clock of the fresh-page records. It chooses between a view and a
   // reload; it never decides that a removal is safe.
-  nanoTime: () => Long = () => System.nanoTime()
+  nanoTime: () => Long = () => System.nanoTime(),
+  drainTiming: Option[SessionsService.RequiredTiming[F]] = None
 ) {
 
   import config.reporter.Implicit
@@ -220,6 +221,12 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
    * timeout cannot cancel an already-running external database operation.
    */
   private def scheduleRequired(job: => F[Unit]): F[Scheduler.JobHandler[F, Unit]] = requiredTiming match {
+    case Some(timing) => timing.scheduleOnce(10.seconds)(job)
+    case None        => scheduler.scheduleOnce(10.seconds)(job)
+  }
+
+  /** A diagnostic deadline only: it neither cancels writes nor releases the attachment. */
+  private[services] def scheduleDrainWarning(job: => F[Unit]): F[Scheduler.JobHandler[F, Unit]] = drainTiming match {
     case Some(timing) => timing.scheduleOnce(10.seconds)(job)
     case None        => scheduler.scheduleOnce(10.seconds)(job)
   }

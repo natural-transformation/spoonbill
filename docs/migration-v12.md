@@ -1,5 +1,76 @@
 # Migrating to Spoonbill 12.0
 
+Upgrade all Spoonbill artifacts together and recompile the application and its
+adapters. The preview builds use `12.0.0-SNAPSHOT`. For deployments older
+than 11, apply the [11.x migration guide](migration-v11.md) and its prerequisites first.
+
+## Packages and value types
+
+| 11.x usage | 12.0 migration |
+| --- | --- |
+| Pure types imported from `spoonbill.auth`, `security` or `sensitive` | Import their counterparts from `spoonbill.core.auth`, `spoonbill.core.security` or `spoonbill.core.sensitive`. Runtime coordinators, secret types and ports retain runtime packages. |
+| HTTP sockets under `spoonbill.effect.io` | Import them from `spoonbill.http.io`. File I/O stays in `spoonbill.effect.io`. |
+| Standalone `SpoonbillApp`, `buildServer` | Import `spoonbill.standalone.SpoonbillApp` and `spoonbill.standalone.buildServer`. The fs2 and scodec extensions live in packages `spoonbill.fs2` and `spoonbill.scodec`. |
+| Raw device/session strings or a UUID-based view fence | Validate with `DeviceId.fromString` and `SessionId.fromString`. Use `Qsid.of` for known-valid literals. Build a `ViewFence` with its `ViewKey`, owner and epoch. Update custom ID generators. |
+| Raw SHA-256 bytes, `RequestDigest` or JDBC `Digest256` | Use `spoonbill.core.security.Sha256Digest.fromBytes` at the storage boundary. It validates the 32-byte width. |
+| Construct a browser configuration and then inspect `errors` | Handle `BrowserConfiguration.create(...)` when building the service. It reports all invalid settings before startup. |
+| Raw binding strings and session tokens | Use `spoonbill.server.BrowserBindingSecret.fromString` and `BrowserSessionToken.fromString` at cookie ingress. Update provider decorators and completion callbacks to accept the corresponding types. |
+| Construct records directly from stored rows | Use the validating `reconstitute` factories on `BrowserCeremonyRecord`, `BrowserSlot`, `ViewOwnership`, `BrowserReplacementReservation` and `OperationAuthorization`. Handle a refused row as a storage error. |
+
+Replace the removed in-memory security-store traits with the relevant browser
+persistence or operation-authorization API. `GrantDefinition` and
+`InvocationStatus` live in `spoonbill.core.security`. The changelog lists
+the removed methods, optional-argument changes and new failure cases.
+[12.0 changelog](../CHANGELOG.md#unreleased)
+
+## Service configuration
+
+Select a single `sessionMode` in `SpoonbillServiceConfig`.
+
+| Application | Configuration and lifetime |
+| --- | --- |
+| Ordinary state storage | `SessionMode.Legacy()` allocates a store for each service. Pass `SessionMode.Legacy(Some(store))` for a host-supplied store. |
+| Custom guard | `SessionMode.CustomGuard(access, completion, bootstrapStorage)` takes optional completion settings and storage. The service removes acquired bootstrap state during teardown and retries a failed removal before restoration. The host closes its external resources. |
+| Browser authentication | Build `BrowserAuthentication` with the desired reporter and set `sessionMode = SessionMode.BrowserAuth(browser.bundle())`. The bundle installs access control, completion and the coordinator's presentation store together. The host closes the coordinator, including if startup fails. |
+
+Remove the separate `stateStorage`, `sessionAccessControl`,
+`authenticationCompletion` and `browserSecurityInstallation` arguments.
+Keep WebSockets enabled and compression disabled for guarded sessions. Use the
+public-action overloads of `begin`, `resume` and `recover` for sign-in and the
+replacement operations for an authenticated change. Handle `AlreadyActive` in
+exhaustive matches. Optional callback and transport arguments now take
+`Some(value)` or `None`. [Session modes](../modules/spoonbill/src/main/scala/spoonbill/server/SessionMode.scala)
+
+## Providers and JDBC ownership
+
+Pass one `JdbcOwnershipMode` to `JdbcBrowserPersistence`. Choose the mode
+that matches the host resolution protocol and the number of active owners.
+
+| Configuration | Mode |
+| --- | --- |
+| One owner | `Exclusive(host)` |
+| One owner with concurrent checks | `Exclusive(host, Some(checks))` |
+| Shared views with ordinary host resolution | `Shared(host)` |
+| Shared views with held resolution | `SharedHeld(heldHost)` |
+| Shared views with held resolution and concurrent checks | `SharedHeld(heldHost, Some(checks))` |
+
+An 11.x shared host that implemented `JdbcHeldHostSessions` automatically
+used its held resolution hook. Select `SharedHeld` explicitly to preserve
+the hook, idle refresh and clock-checkpoint behavior. Keep the reserved clock
+source for concurrent checks. Use `JdbcBrowserPersistence.transact` for
+protected host writes, `projectedSnapshots` for inline recovery, and
+`snapshotReferences` for reference-backed recovery. Migrate direct calls
+to the retired v3 session and snapshot engines to those provider APIs.
+
+An external provider must implement `BrowserPersistence.replacement`.
+Return `None` if it only supports ordinary authentication. For replacement,
+return a `BrowserReplacementCapability` whose operations honor the wrapper's
+policy. Preserve transaction ownership in `prepare` and `prepareReplacement`:
+a host rejection aborts the transaction and an unknown commit outcome requires
+reconciliation. Use the shared `spoonbill.security.CredentialVault` and run the
+published `spoonbill-auth-testkit` laws against the adapter.
+[External provider example](../misc/auth-provider-consumer/README.md)
+
 ## PostgreSQL browser authentication
 
 12.0 uses PostgreSQL schema V8. A fresh database can use
@@ -81,3 +152,36 @@ copy or rename each legacy record under `ViewKey(device, session).value`.
 Verify the state before switching all callbacks to the new key. Resolve any
 collision using host records: splitting a legacy key on a hyphen is ambiguous.
 Reverse that mapping before resuming the old default on rollback.
+
+
+## Cancellation and guarded shutdown
+
+If a guarded session is waiting on an admitted write for ten seconds, the
+reporter emits `event=guarded_cleanup_stalled` with `stage=DrainWrites`.
+The guard and attachment stay fenced until that write settles. Diagnose the
+outstanding write in the application's storage or projection adapter before
+attempting to reopen the view.
+
+If cancellation happens before projected-snapshot initialization publishes its
+revision, retry on the same session. Once the revision is published, the
+session is initialized and can accept commits even if its caller missed the
+initialization result. After a successful durable commit, its local revision is acknowledged
+inside the same cancellation mask, so a later commit uses the correct revision.
+Guarded attach cancellation also releases late guards on Cats Effect 3.5.7.
+[Cancellation verification](lifecycle-cancellation-verification-2026-12-02.md)
+
+## PairTime and VAT SaaS
+
+For a PairTime installation using a held JDBC host to renew idle sessions,
+select the matching `SharedHeld` mode above. Exercise login, idle renewal,
+reconnect on a second node, and recovery of an existing projection in the
+application's own staging scope. Keep its vault and payload adapter configured
+through the V8 drain and restart. [Clustered deployment guide](clustered-browser-authentication.md)
+
+For a VAT SaaS integration using ZIO HTTP, align the ZIO 2 and ZIO HTTP
+Spoonbill artifacts with the runtime version, recompile the application’s
+guard and cookie callbacks, then verify an authenticated page and a second
+request over the same keep-alive connection. Apply the PostgreSQL procedure
+where that installation uses Spoonbill's JDBC provider. The release's native
+browser jobs use the public example, so application-specific routing, host
+authorization and storage need their own staging checks. [ZIO HTTP example smoke](../scripts/test-zio-http-browser-auth.sh)

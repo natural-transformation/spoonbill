@@ -194,3 +194,15 @@ sample. A manual run compares the selected branch with the supplied baseline.
 Select `shared` for the three observation budgets or `all` to include three
 trials of each exclusive workload. The Phase 2 comparison also includes the
 parent of PR #64 and uses identical wire-counting clients for all three builds.
+
+The [end-of-Phase-2 comparison](evidence/2026-12-03-phase2-same-runner.json)
+records all 27 samples for the parent of #64, Phase 2a and Phase 2d. Every
+shared authorization observation used 33, 17 or 16 statements for legacy,
+held serial and held concurrent respectively. Each click window also includes
+timed clock or maintenance work. Its whole-click wire counts vary slightly
+even when the authorization SQL is identical.
+
+[Phase 3 and integrated release measurements](evidence/2026-12-03-shared-after-splits.json)
+repeat the three shared workloads. All 20 observations in each workload at
+each revision stayed within the same SQL budget. Every measured click
+completed without a reconnect.

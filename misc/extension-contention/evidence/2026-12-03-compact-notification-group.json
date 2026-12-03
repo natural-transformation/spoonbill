@@ -1,0 +1,2599 @@
+{
+  "candidate": "484bd9c45d50edfc9f04e7e757b3618b5a60214a",
+  "variants": {
+    "baseline": "e9304607",
+    "cas": "e4d7db30",
+    "group": "484bd9c45d50edfc9f04e7e757b3618b5a60214a"
+  },
+  "startup": {
+    "utc": "2026-12-03T00:19:23.797Z",
+    "load": [
+      1.9775390625,
+      2.513671875,
+      3.1552734375
+    ],
+    "cpus": 16
+  },
+  "machine": "Apple M4 Max, 16 cores, 128 GiB, macOS 27.2.1",
+  "java": "openjdk version \"21.0.8\" 2025-07-15 LTS\nOpenJDK Runtime Environment Zulu21.44+17-CA (build 21.0.8+9-LTS)\nOpenJDK 64-Bit Server VM Zulu21.44+17-CA (build 21.0.8+9-LTS, mixed mode, sharing)",
+  "protocol": "# Compact notification group experiment\n\nThe first single-publication experiment retained one CLQ node per step and missed the contended p99 ceiling. The new candidate represents one multi-handler notification as one queued group containing its original check and callback steps. A single worker still starts and settles each step independently. The intended mechanism is fewer queue nodes and fewer operations on the shared queue, reducing backlogged worker cost. No callback fusion, rescheduling heuristic or benchmark workload change is permitted.\n\nUse a separate quiet-window collection on the M4 Max 16-core host, with every build stopped and the one-minute load checked inside Nix immediately before collection. The cutoff is <=2. The original upper bounds are unchanged, and the timing configuration is identical to the first local collection: 36 independent JVM trials, four workloads, three rounds rotated across baseline = 11.1.0 e9304607, cas = integrated 12.0 e4d7db30, group = the tested single-queue-entry candidate. Freeze all classpaths before timing. Each JVM uses five seconds warmup, five seconds measured and eight active processors.\n\nOnly consider promotion if the group meets every ADR threshold against 11.1.0, reduces eight-extension p99 relative to its immediate parent in the same window, and shows the intended reduction in measured bytes/notification. Keep all raw rows, gate summaries, load and hashes and retain all preceding failures. A failed or unsupported hypothesis ends this optimization experiment. A passing candidate must still qualify on the final release workflow and pass review and full CI. This diagnostic cannot replace any earlier failed result.\n",
+  "sourceDiff": "diff --git a/modules/spoonbill/src/main/scala/spoonbill/internal/ExtensionRuntime.scala b/modules/spoonbill/src/main/scala/spoonbill/internal/ExtensionRuntime.scala\nindex 3668a3f5..572ddd59 100644\n--- a/modules/spoonbill/src/main/scala/spoonbill/internal/ExtensionRuntime.scala\n+++ b/modules/spoonbill/src/main/scala/spoonbill/internal/ExtensionRuntime.scala\n@@ -86,11 +86,22 @@ private[spoonbill] final class ExtensionRuntime[F[_]: Effect, S, M](\n    */\n   private def enqueue(notification: Notification[S, M], targets: Int, names: Vector[String]): Unit = {\n     val check = Step.Check(notification)\n-    lane.enqueue(check)\n-    var index = 0\n-    while (index < targets) {\n-      lane.enqueue(Step.Call(check, index, names(index)))\n-      index += 1\n+    if (targets > 1) {\n+      val steps = new Array[Step[S, M]](targets + 1)\n+      steps(0) = check\n+      var index = 0\n+      while (index < targets) {\n+        steps(index + 1) = Step.Call(check, index, names(index))\n+        index += 1\n+      }\n+      lane.enqueueGroup(steps)\n+    } else {\n+      lane.enqueue(check)\n+      var index = 0\n+      while (index < targets) {\n+        lane.enqueue(Step.Call(check, index, names(index)))\n+        index += 1\n+      }\n     }\n   }\n \ndiff --git a/modules/spoonbill/src/main/scala/spoonbill/internal/SerialLane.scala b/modules/spoonbill/src/main/scala/spoonbill/internal/SerialLane.scala\nindex 80130c80..68afb37b 100644\n--- a/modules/spoonbill/src/main/scala/spoonbill/internal/SerialLane.scala\n+++ b/modules/spoonbill/src/main/scala/spoonbill/internal/SerialLane.scala\n@@ -41,14 +41,24 @@ private[internal] final class SerialLane[F[_]: Effect, A <: AnyRef](\n \n   import SerialLane.*\n \n-  private val queue = new ConcurrentLinkedQueue[A]()\n+  private val queue = new ConcurrentLinkedQueue[AnyRef]()\n   // Who owns the lane. See the states in the companion.\n   private val state = new AtomicInteger(Idle)\n   // The callers of `idle`. None once the lane is closed and no handler runs.\n   private val waiters = new AtomicReference(Option(List.empty[Effect.Promise[Unit]]))\n \n   /** Adds an item without waking the lane. Call [[wake]] afterwards. */\n-  def enqueue(item: A): Unit =\n+  def enqueue(item: A): Unit = append(item)\n+\n+  /**\n+   * Transfers ownership of the array to the lane. The caller must not use it\n+   * again. Grouping changes queue storage only: every step starts and settles\n+   * separately, including across asynchronous effects and scheduling refusal.\n+   */\n+  def enqueueGroup(items: Array[A]): Unit =\n+    if (items.nonEmpty) append(new Group(items))\n+\n+  private def append(item: AnyRef): Unit =\n     if (!closed) {\n       queue.add(item)\n       // `close` can clear the queue between the check and the add.\n@@ -90,7 +100,31 @@ private[internal] final class SerialLane[F[_]: Effect, A <: AnyRef](\n   }\n \n   /** The number of items that wait. For tests and diagnostics. */\n-  def size: Int = queue.size()\n+  def size: Int = {\n+    var pending = 0\n+    val queued = queue.iterator()\n+    while (queued.hasNext) pending += (queued.next() match {\n+      case group: Group[?] => group.remaining\n+      case _               => 1\n+    })\n+    pending\n+  }\n+\n+  /**\n+   * A group stays at the queue head until its final step is selected. There is\n+   * one consumer; only terminal close can remove its head meanwhile. Return\n+   * the selected step, never a later item that close allowed poll to remove.\n+   * No group reference survives this method on a blocked handler's stack.\n+   */\n+  private def poll(): A = queue.peek() match {\n+    case group: Group[?] =>\n+      val item = group.asInstanceOf[Group[A]].take()\n+      if (group.remaining == 0) queue.poll()\n+      item\n+    case item =>\n+      if (item != null) queue.poll()\n+      item.asInstanceOf[A]\n+  }\n \n   private def closed: Boolean = state.get() >= Draining\n \n@@ -111,7 +145,7 @@ private[internal] final class SerialLane[F[_]: Effect, A <: AnyRef](\n   private def loop(): Unit = {\n     var continue = true\n     while (continue) {\n-      val item = if (state.get() == Running) queue.poll() else null.asInstanceOf[A]\n+      val item = if (state.get() == Running) poll() else null.asInstanceOf[A]\n       if (item == null) continue = release()\n       else {\n         val step = new AtomicInteger(Started)\n@@ -169,6 +203,19 @@ private[internal] final class SerialLane[F[_]: Effect, A <: AnyRef](\n \n private[internal] object SerialLane {\n \n+  /** Private queue tag: a regular A can never be mistaken for a group. */\n+  private final class Group[A <: AnyRef](private val items: Array[A]) {\n+    @volatile private var offset = 0\n+    def remaining: Int = items.length - offset\n+    def take(): A = {\n+      val index = offset\n+      val item = items(index)\n+      items(index) = null.asInstanceOf[A]\n+      offset = index + 1\n+      item\n+    }\n+  }\n+\n   // The lane: nobody owns it, a loop is submitted, a loop owns it, it was\n   // closed while a loop owned it, and closed for good. Only the owner leaves\n   // `Running` and `Draining`.\n",
+  "classpaths": {
+    "baseline": {
+      "classpath": "bf0db706046e6c0102d08a649474c0dd2fb25f929d4deb7dde60687967d341f1",
+      "manifest": "9e731014101198cd795acf94e5bdfe862b341e7db5da7f7159a121bcf5e07d54",
+      "fixture": "afdaa6b4fb2ab0ac9e1e7e13d4c09a15fecb6212019c5dc5fb375f284bab511b"
+    },
+    "cas": {
+      "classpath": "206e13f9d8a495d85a595b7d4c4cb2770cc9a3e4fddc093b5c07e2b777529a3f",
+      "manifest": "f36fd4c602073d6c7bb68ec524ae4ba4a8958e170b07eed88ce1deed7ee1e0e9",
+      "fixture": "afdaa6b4fb2ab0ac9e1e7e13d4c09a15fecb6212019c5dc5fb375f284bab511b"
+    },
+    "group": {
+      "classpath": "a237629665931f4462736a1e8be6e7e2289d9f21781f8bfa26ed488f2d269303",
+      "manifest": "398a518b72696551b98d1ecddd980e2132cbab7c7e4237faa433e5ef447fe8bf",
+      "fixture": "afdaa6b4fb2ab0ac9e1e7e13d4c09a15fecb6212019c5dc5fb375f284bab511b"
+    }
+  },
+  "load": [
+    "isolated-baseline-1 start 2026-12-03T00:19:23Z  01:19:23  up 10 days  5:37,  31 users,  load average: 1.98, 2.51, 3.16",
+    "isolated-baseline-1 end exit=0 2026-12-03T00:19:34Z  01:19:34  up 10 days  5:38,  31 users,  load average: 5.67, 3.29, 3.42",
+    "isolated-cas-1 start 2026-12-03T00:19:34Z  01:19:34  up 10 days  5:38,  31 users,  load average: 5.67, 3.29, 3.42",
+    "isolated-cas-1 end exit=0 2026-12-03T00:19:44Z  01:19:44  up 10 days  5:38,  31 users,  load average: 9.51, 4.18, 3.74",
+    "isolated-group-1 start 2026-12-03T00:19:44Z  01:19:44  up 10 days  5:38,  31 users,  load average: 9.51, 4.18, 3.74",
+    "isolated-group-1 end exit=0 2026-12-03T00:19:54Z  01:19:54  up 10 days  5:38,  31 users,  load average: 12.69, 5.19, 4.11",
+    "isolated-cas-2 start 2026-12-03T00:19:55Z  01:19:55  up 10 days  5:38,  31 users,  load average: 12.69, 5.19, 4.11",
+    "isolated-cas-2 end exit=0 2026-12-03T00:20:05Z  01:20:05  up 10 days  5:38,  31 users,  load average: 14.51, 5.83, 4.35",
+    "isolated-group-2 start 2026-12-03T00:20:05Z  01:20:05  up 10 days  5:38,  31 users,  load average: 14.51, 5.83, 4.35",
+    "isolated-group-2 end exit=0 2026-12-03T00:20:15Z  01:20:15  up 10 days  5:38,  31 users,  load average: 16.19, 6.47, 4.59",
+    "isolated-baseline-2 start 2026-12-03T00:20:15Z  01:20:15  up 10 days  5:38,  31 users,  load average: 16.19, 6.47, 4.59",
+    "isolated-baseline-2 end exit=0 2026-12-03T00:20:26Z  01:20:26  up 10 days  5:38,  31 users,  load average: 17.77, 7.13, 4.85",
+    "isolated-group-3 start 2026-12-03T00:20:26Z  01:20:26  up 10 days  5:38,  31 users,  load average: 17.77, 7.13, 4.85",
+    "isolated-group-3 end exit=0 2026-12-03T00:20:36Z  01:20:36  up 10 days  5:39,  31 users,  load average: 19.28, 7.80, 5.11",
+    "isolated-baseline-3 start 2026-12-03T00:20:36Z  01:20:36  up 10 days  5:39,  31 users,  load average: 19.28, 7.80, 5.11",
+    "isolated-baseline-3 end exit=0 2026-12-03T00:20:46Z  01:20:46  up 10 days  5:39,  31 users,  load average: 20.71, 8.48, 5.38",
+    "isolated-cas-3 start 2026-12-03T00:20:46Z  01:20:46  up 10 days  5:39,  31 users,  load average: 20.71, 8.48, 5.38",
+    "isolated-cas-3 end exit=0 2026-12-03T00:20:57Z  01:20:57  up 10 days  5:39,  31 users,  load average: 21.61, 9.08, 5.63",
+    "contended-baseline-1 start 2026-12-03T00:20:57Z  01:20:57  up 10 days  5:39,  31 users,  load average: 21.61, 9.08, 5.63",
+    "contended-baseline-1 end exit=0 2026-12-03T00:21:07Z  01:21:07  up 10 days  5:39,  31 users,  load average: 19.05, 8.94, 5.62",
+    "contended-cas-1 start 2026-12-03T00:21:07Z  01:21:07  up 10 days  5:39,  31 users,  load average: 19.05, 8.94, 5.62",
+    "contended-cas-1 end exit=0 2026-12-03T00:21:17Z  01:21:17  up 10 days  5:39,  31 users,  load average: 16.88, 8.81, 5.62",
+    "contended-group-1 start 2026-12-03T00:21:17Z  01:21:17  up 10 days  5:39,  31 users,  load average: 16.88, 8.81, 5.62",
+    "contended-group-1 end exit=0 2026-12-03T00:21:28Z  01:21:28  up 10 days  5:39,  31 users,  load average: 15.38, 8.75, 5.63",
+    "contended-cas-2 start 2026-12-03T00:21:28Z  01:21:28  up 10 days  5:39,  31 users,  load average: 15.38, 8.75, 5.63",
+    "contended-cas-2 end exit=0 2026-12-03T00:21:38Z  01:21:38  up 10 days  5:40,  31 users,  load average: 13.94, 8.66, 5.63",
+    "contended-group-2 start 2026-12-03T00:21:38Z  01:21:38  up 10 days  5:40,  31 users,  load average: 13.94, 8.66, 5.63",
+    "contended-group-2 end exit=0 2026-12-03T00:21:48Z  01:21:48  up 10 days  5:40,  31 users,  load average: 12.92, 8.62, 5.66",
+    "contended-baseline-2 start 2026-12-03T00:21:48Z  01:21:48  up 10 days  5:40,  31 users,  load average: 12.92, 8.62, 5.66",
+    "contended-baseline-2 end exit=0 2026-12-03T00:21:59Z  01:21:59  up 10 days  5:40,  31 users,  load average: 11.85, 8.53, 5.66",
+    "contended-group-3 start 2026-12-03T00:21:59Z  01:21:59  up 10 days  5:40,  31 users,  load average: 11.85, 8.53, 5.66",
+    "contended-group-3 end exit=0 2026-12-03T00:22:09Z  01:22:09  up 10 days  5:40,  31 users,  load average: 10.72, 8.40, 5.65",
+    "contended-baseline-3 start 2026-12-03T00:22:09Z  01:22:09  up 10 days  5:40,  31 users,  load average: 10.72, 8.40, 5.65",
+    "contended-baseline-3 end exit=0 2026-12-03T00:22:19Z  01:22:19  up 10 days  5:40,  31 users,  load average: 9.92, 8.30, 5.64",
+    "contended-cas-3 start 2026-12-03T00:22:19Z  01:22:19  up 10 days  5:40,  31 users,  load average: 9.92, 8.30, 5.64",
+    "contended-cas-3 end exit=0 2026-12-03T00:22:30Z  01:22:30  up 10 days  5:41,  31 users,  load average: 8.99, 8.17, 5.64",
+    "extensions-baseline-1 start 2026-12-03T00:22:30Z  01:22:30  up 10 days  5:41,  31 users,  load average: 8.99, 8.17, 5.64",
+    "extensions-baseline-1 end exit=0 2026-12-03T00:22:40Z  01:22:40  up 10 days  5:41,  31 users,  load average: 8.15, 8.02, 5.62",
+    "extensions-cas-1 start 2026-12-03T00:22:40Z  01:22:40  up 10 days  5:41,  31 users,  load average: 8.15, 8.02, 5.62",
+    "extensions-cas-1 end exit=0 2026-12-03T00:22:50Z  01:22:50  up 10 days  5:41,  31 users,  load average: 7.65, 7.92, 5.61",
+    "extensions-group-1 start 2026-12-03T00:22:50Z  01:22:50  up 10 days  5:41,  31 users,  load average: 7.65, 7.92, 5.61",
+    "extensions-group-1 end exit=0 2026-12-03T00:23:01Z  01:23:01  up 10 days  5:41,  31 users,  load average: 8.46, 8.07, 5.69",
+    "extensions-cas-2 start 2026-12-03T00:23:01Z  01:23:01  up 10 days  5:41,  31 users,  load average: 8.46, 8.07, 5.69",
+    "extensions-cas-2 end exit=0 2026-12-03T00:23:11Z  01:23:11  up 10 days  5:41,  31 users,  load average: 7.47, 7.87, 5.65",
+    "extensions-group-2 start 2026-12-03T00:23:11Z  01:23:11  up 10 days  5:41,  31 users,  load average: 7.47, 7.87, 5.65",
+    "extensions-group-2 end exit=0 2026-12-03T00:23:21Z  01:23:21  up 10 days  5:41,  31 users,  load average: 6.71, 7.69, 5.61",
+    "extensions-baseline-2 start 2026-12-03T00:23:22Z  01:23:22  up 10 days  5:41,  31 users,  load average: 6.71, 7.69, 5.61",
+    "extensions-baseline-2 end exit=0 2026-12-03T00:23:32Z  01:23:32  up 10 days  5:42,  31 users,  load average: 5.98, 7.51, 5.57",
+    "extensions-group-3 start 2026-12-03T00:23:32Z  01:23:32  up 10 days  5:42,  31 users,  load average: 5.98, 7.51, 5.57",
+    "extensions-group-3 end exit=0 2026-12-03T00:23:42Z  01:23:42  up 10 days  5:42,  31 users,  load average: 5.75, 7.41, 5.55",
+    "extensions-baseline-3 start 2026-12-03T00:23:42Z  01:23:42  up 10 days  5:42,  31 users,  load average: 5.75, 7.41, 5.55",
+    "extensions-baseline-3 end exit=0 2026-12-03T00:23:53Z  01:23:53  up 10 days  5:42,  31 users,  load average: 5.26, 7.25, 5.52",
+    "extensions-cas-3 start 2026-12-03T00:23:53Z  01:23:53  up 10 days  5:42,  31 users,  load average: 5.26, 7.25, 5.52",
+    "extensions-cas-3 end exit=0 2026-12-03T00:24:03Z  01:24:03  up 10 days  5:42,  31 users,  load average: 4.76, 7.07, 5.48",
+    "backlog-baseline-1 start 2026-12-03T00:24:03Z  01:24:03  up 10 days  5:42,  31 users,  load average: 4.76, 7.07, 5.48",
+    "backlog-baseline-1 end exit=0 2026-12-03T00:24:13Z  01:24:13  up 10 days  5:42,  31 users,  load average: 4.57, 6.95, 5.45",
+    "backlog-cas-1 start 2026-12-03T00:24:13Z  01:24:13  up 10 days  5:42,  31 users,  load average: 4.57, 6.95, 5.45",
+    "backlog-cas-1 end exit=0 2026-12-03T00:24:24Z  01:24:24  up 10 days  5:42,  31 users,  load average: 4.25, 6.81, 5.42",
+    "backlog-group-1 start 2026-12-03T00:24:24Z  01:24:24  up 10 days  5:42,  31 users,  load average: 4.25, 6.81, 5.42",
+    "backlog-group-1 end exit=0 2026-12-03T00:24:34Z  01:24:34  up 10 days  5:43,  31 users,  load average: 4.13, 6.70, 5.40",
+    "backlog-cas-2 start 2026-12-03T00:24:34Z  01:24:34  up 10 days  5:43,  31 users,  load average: 4.13, 6.70, 5.40",
+    "backlog-cas-2 end exit=0 2026-12-03T00:24:45Z  01:24:45  up 10 days  5:43,  31 users,  load average: 4.83, 6.71, 5.42",
+    "backlog-group-2 start 2026-12-03T00:24:45Z  01:24:45  up 10 days  5:43,  31 users,  load average: 4.83, 6.71, 5.42",
+    "backlog-group-2 end exit=0 2026-12-03T00:24:55Z  01:24:55  up 10 days  5:43,  31 users,  load average: 5.27, 6.74, 5.45",
+    "backlog-baseline-2 start 2026-12-03T00:24:55Z  01:24:55  up 10 days  5:43,  31 users,  load average: 5.27, 6.74, 5.45",
+    "backlog-baseline-2 end exit=0 2026-12-03T00:25:06Z  01:25:06  up 10 days  5:43,  31 users,  load average: 5.00, 6.63, 5.42",
+    "backlog-group-3 start 2026-12-03T00:25:06Z  01:25:06  up 10 days  5:43,  31 users,  load average: 5.00, 6.63, 5.42",
+    "backlog-group-3 end exit=0 2026-12-03T00:25:16Z  01:25:16  up 10 days  5:43,  31 users,  load average: 4.62, 6.50, 5.39",
+    "backlog-baseline-3 start 2026-12-03T00:25:16Z  01:25:16  up 10 days  5:43,  31 users,  load average: 4.62, 6.50, 5.39",
+    "backlog-baseline-3 end exit=0 2026-12-03T00:25:27Z  01:25:27  up 10 days  5:43,  31 users,  load average: 4.45, 6.40, 5.37",
+    "backlog-cas-3 start 2026-12-03T00:25:27Z  01:25:27  up 10 days  5:43,  31 users,  load average: 4.45, 6.40, 5.37",
+    "backlog-cas-3 end exit=0 2026-12-03T00:25:37Z  01:25:37  up 10 days  5:44,  31 users,  load average: 4.44, 6.34, 5.36"
+  ],
+  "summary": {
+    "repetitions": 3,
+    "trials": 36,
+    "variants": [
+      "baseline",
+      "cas",
+      "group"
+    ],
+    "allocationBoundary": "producers-alive-through-sample",
+    "statistics": "median and range of independent JVM trials; no confidence interval",
+    "results": [
+      {
+        "scenario": "isolated",
+        "baseline": {
+          "notificationsPerSecond": {
+            "median": 1111917.9967739352,
+            "min": 1107068.2541155673,
+            "max": 1124265.2200513599
+          },
+          "bytesPerNotification": {
+            "median": 1025.8550955419678,
+            "min": 930.6537002281477,
+            "max": 1027.2035937922253
+          },
+          "allocatedBytesPerSecond": {
+            "median": 1137184489.2007954,
+            "min": 1034810598.0479323,
+            "max": 1153333204.730299
+          },
+          "deliveryP99Ms": {
+            "median": 2.822,
+            "min": 2.707,
+            "max": 2.872
+          },
+          "deliveryP999Ms": {
+            "median": 18.4,
+            "min": 18.3,
+            "max": 18.7
+          },
+          "admissionP99Ms": {
+            "median": 0.002,
+            "min": 0.002,
+            "max": 0.003
+          },
+          "gcPauseMsPerSecond": {
+            "median": 3.171288719644283,
+            "min": 3.012313952928529,
+            "max": 3.2170671170186296
+          },
+          "gcPauseMaxMs": {
+            "median": 0.688459,
+            "min": 0.654958,
+            "max": 0.709667
+          }
+        },
+        "cas": {
+          "notificationsPerSecond": {
+            "median": 1126153.5560220645,
+            "min": 1110501.5258822436,
+            "max": 1131118.1666200412
+          },
+          "bytesPerNotification": {
+            "median": 1025.2255542161913,
+            "min": 1025.1214319634914,
+            "max": 1025.6730126383723
+          },
+          "allocatedBytesPerSecond": {
+            "median": 1154561403.6052558,
+            "min": 1138398914.4100478,
+            "max": 1160157377.6071699
+          },
+          "deliveryP99Ms": {
+            "median": 2.982,
+            "min": 2.843,
+            "max": 3.137
+          },
+          "deliveryP999Ms": {
+            "median": 18.5,
+            "min": 17.6,
+            "max": 20.9
+          },
+          "admissionP99Ms": {
+            "median": 0.002,
+            "min": 0.002,
+            "max": 0.002
+          },
+          "gcPauseMsPerSecond": {
+            "median": 3.2377159579561576,
+            "min": 3.203477340543641,
+            "max": 3.260227259716898
+          },
+          "gcPauseMaxMs": {
+            "median": 0.663708,
+            "min": 0.652209,
+            "max": 0.685375
+          }
+        },
+        "group": {
+          "notificationsPerSecond": {
+            "median": 1108040.8405856877,
+            "min": 1099702.96971044,
+            "max": 1140906.8186506098
+          },
+          "bytesPerNotification": {
+            "median": 1010.0576339863029,
+            "min": 1009.2280435011625,
+            "max": 1010.4842203732147
+          },
+          "allocatedBytesPerSecond": {
+            "median": 1119185109.8021739,
+            "min": 1111232497.9899628,
+            "max": 1151435156.4038904
+          },
+          "deliveryP99Ms": {
+            "median": 2.894,
+            "min": 2.73,
+            "max": 2.921
+          },
+          "deliveryP999Ms": {
+            "median": 16.3,
+            "min": 14.8,
+            "max": 16.3
+          },
+          "admissionP99Ms": {
+            "median": 0.002,
+            "min": 0.002,
+            "max": 0.002
+          },
+          "gcPauseMsPerSecond": {
+            "median": 3.1429675731526077,
+            "min": 3.1104422166832473,
+            "max": 3.1994239752178495
+          },
+          "gcPauseMaxMs": {
+            "median": 0.653417,
+            "min": 0.644416,
+            "max": 0.672083
+          }
+        },
+        "ratios": {
+          "cas": {
+            "notificationsPerSecond": 1.0128027060353657,
+            "bytesPerNotification": 0.9993863252924197,
+            "allocatedBytesPerSecond": 1.0152806466931965,
+            "deliveryP99Ms": 1.0566973777462794,
+            "deliveryP999Ms": 1.0054347826086958,
+            "admissionP99Ms": 1,
+            "gcPauseMsPerSecond": 1.020946449277985,
+            "gcPauseMaxMs": 0.9640486942577553
+          },
+          "group": {
+            "notificationsPerSecond": 0.9965130916133236,
+            "bytesPerNotification": 0.9846006890989619,
+            "allocatedBytesPerSecond": 0.9841719795076774,
+            "deliveryP99Ms": 1.0255138199858256,
+            "deliveryP999Ms": 0.8858695652173915,
+            "admissionP99Ms": 1,
+            "gcPauseMsPerSecond": 0.9910695149526304,
+            "gcPauseMaxMs": 0.9491008179136303
+          }
+        }
+      },
+      {
+        "scenario": "contended",
+        "baseline": {
+          "notificationsPerSecond": {
+            "median": 2850797.783347344,
+            "min": 2811354.540788866,
+            "max": 2856152.614974594
+          },
+          "bytesPerNotification": {
+            "median": 1017.7740537257508,
+            "min": 1017.4359487372425,
+            "max": 1017.897970082088
+          },
+          "allocatedBytesPerSecond": {
+            "median": 2900504147.358033,
+            "min": 2861672080.2500477,
+            "max": 2906918025.002096
+          },
+          "deliveryP99Ms": {
+            "median": 0.491,
+            "min": 0.485,
+            "max": 0.528
+          },
+          "deliveryP999Ms": {
+            "median": 1.434,
+            "min": 1.276,
+            "max": 1.484
+          },
+          "admissionP99Ms": {
+            "median": 0.007,
+            "min": 0.004,
+            "max": 0.01
+          },
+          "gcPauseMsPerSecond": {
+            "median": 10.045996248968668,
+            "min": 9.884131406528228,
+            "max": 10.305639235562005
+          },
+          "gcPauseMaxMs": {
+            "median": 0.773209,
+            "min": 0.690833,
+            "max": 0.774833
+          }
+        },
+        "cas": {
+          "notificationsPerSecond": {
+            "median": 2986602.7388096293,
+            "min": 2797235.4317727434,
+            "max": 3478964.5364853675
+          },
+          "bytesPerNotification": {
+            "median": 1017.6061643253132,
+            "min": 1016.4462183564949,
+            "max": 1017.914869892569
+          },
+          "allocatedBytesPerSecond": {
+            "median": 3039185357.403542,
+            "min": 2847347540.591836,
+            "max": 3536180346.906908
+          },
+          "deliveryP99Ms": {
+            "median": 0.476,
+            "min": 0.401,
+            "max": 0.533
+          },
+          "deliveryP999Ms": {
+            "median": 1.338,
+            "min": 1.121,
+            "max": 2.092
+          },
+          "admissionP99Ms": {
+            "median": 0.007,
+            "min": 0.007,
+            "max": 0.021
+          },
+          "gcPauseMsPerSecond": {
+            "median": 10.45506509988886,
+            "min": 9.842860973930843,
+            "max": 12.148989825168215
+          },
+          "gcPauseMaxMs": {
+            "median": 0.680875,
+            "min": 0.675959,
+            "max": 0.807916
+          }
+        },
+        "group": {
+          "notificationsPerSecond": {
+            "median": 3003018.1421511658,
+            "min": 2975491.146637865,
+            "max": 3128991.635514835
+          },
+          "bytesPerNotification": {
+            "median": 1001.5234660371611,
+            "min": 1001.4390742171819,
+            "max": 1001.6915454157942
+          },
+          "allocatedBytesPerSecond": {
+            "median": 3007339708.133265,
+            "min": 2980524325.046696,
+            "max": 3133758548.002103
+          },
+          "deliveryP99Ms": {
+            "median": 0.471,
+            "min": 0.426,
+            "max": 0.475
+          },
+          "deliveryP999Ms": {
+            "median": 1.285,
+            "min": 1.227,
+            "max": 1.347
+          },
+          "admissionP99Ms": {
+            "median": 0.006,
+            "min": 0.003,
+            "max": 0.007
+          },
+          "gcPauseMsPerSecond": {
+            "median": 10.900280315339508,
+            "min": 10.38362995022541,
+            "max": 11.173191156094399
+          },
+          "gcPauseMaxMs": {
+            "median": 0.711333,
+            "min": 0.698458,
+            "max": 0.87325
+          }
+        },
+        "ratios": {
+          "cas": {
+            "notificationsPerSecond": 1.047637526679576,
+            "bytesPerNotification": 0.9998350425619291,
+            "allocatedBytesPerSecond": 1.0478127949487088,
+            "deliveryP99Ms": 0.9694501018329938,
+            "deliveryP999Ms": 0.9330543933054394,
+            "admissionP99Ms": 1,
+            "gcPauseMsPerSecond": 1.0407195902509108,
+            "gcPauseMaxMs": 0.8805833868979797
+          },
+          "group": {
+            "notificationsPerSecond": 1.053395705473395,
+            "bytesPerNotification": 0.984033206948928,
+            "allocatedBytesPerSecond": 1.0368334452727967,
+            "deliveryP99Ms": 0.9592668024439918,
+            "deliveryP999Ms": 0.896094839609484,
+            "admissionP99Ms": 0.8571428571428571,
+            "gcPauseMsPerSecond": 1.085037267106141,
+            "gcPauseMaxMs": 0.9199750649565641
+          }
+        }
+      },
+      {
+        "scenario": "extensions",
+        "baseline": {
+          "notificationsPerSecond": {
+            "median": 108209.4661689382,
+            "min": 107847.44417264246,
+            "max": 108286.08893195514
+          },
+          "bytesPerNotification": {
+            "median": 2249.5094837126144,
+            "min": 2249.1106936315146,
+            "max": 2250.701789326855
+          },
+          "allocatedBytesPerSecond": {
+            "median": 243418220.3745058,
+            "min": 242732435.57369444,
+            "max": 243547400.58839345
+          },
+          "deliveryP99Ms": {
+            "median": 22.9,
+            "min": 22.3,
+            "max": 22.9
+          },
+          "deliveryP999Ms": {
+            "median": 29.9,
+            "min": 27.9,
+            "max": 34.1
+          },
+          "admissionP99Ms": {
+            "median": 0.001,
+            "min": 0.001,
+            "max": 0.001
+          },
+          "gcPauseMsPerSecond": {
+            "median": 3.604346006782289,
+            "min": 3.2936578211948224,
+            "max": 3.819030497466286
+          },
+          "gcPauseMaxMs": {
+            "median": 2.594042,
+            "min": 2.523042,
+            "max": 2.623125
+          }
+        },
+        "cas": {
+          "notificationsPerSecond": {
+            "median": 107945.15772488255,
+            "min": 107883.55004685272,
+            "max": 108073.5320767852
+          },
+          "bytesPerNotification": {
+            "median": 2248.8427751333775,
+            "min": 2248.762176878282,
+            "max": 2249.779765851388
+          },
+          "allocatedBytesPerSecond": {
+            "median": 242742987.86887637,
+            "min": 242714227.96362484,
+            "max": 243040381.7940237
+          },
+          "deliveryP99Ms": {
+            "median": 22.3,
+            "min": 22.2,
+            "max": 23.7
+          },
+          "deliveryP999Ms": {
+            "median": 26.5,
+            "min": 26.4,
+            "max": 30.7
+          },
+          "admissionP99Ms": {
+            "median": 0.001,
+            "min": 0.001,
+            "max": 0.001
+          },
+          "gcPauseMsPerSecond": {
+            "median": 3.118431020336313,
+            "min": 3.097648367583874,
+            "max": 3.3855222102950107
+          },
+          "gcPauseMaxMs": {
+            "median": 2.426375,
+            "min": 2.184042,
+            "max": 2.443792
+          }
+        },
+        "group": {
+          "notificationsPerSecond": {
+            "median": 108620.19095539229,
+            "min": 108562.30658383436,
+            "max": 108751.470616455
+          },
+          "bytesPerNotification": {
+            "median": 2137.7722522020167,
+            "min": 2137.6806796591445,
+            "max": 2138.007565260003
+          },
+          "allocatedBytesPerSecond": {
+            "median": 232205230.25332212,
+            "min": 232107032.7783137,
+            "max": 232475917.621315
+          },
+          "deliveryP99Ms": {
+            "median": 22.7,
+            "min": 21.9,
+            "max": 23.6
+          },
+          "deliveryP999Ms": {
+            "median": 29.4,
+            "min": 27.1,
+            "max": 30.1
+          },
+          "admissionP99Ms": {
+            "median": 0.001,
+            "min": 0.001,
+            "max": 0.001
+          },
+          "gcPauseMsPerSecond": {
+            "median": 2.7919773541139308,
+            "min": 2.698144494714352,
+            "max": 4.773126419658661
+          },
+          "gcPauseMaxMs": {
+            "median": 2.251166,
+            "min": 2.136875,
+            "max": 10.727833
+          }
+        },
+        "ratios": {
+          "cas": {
+            "notificationsPerSecond": 0.9975574369469394,
+            "bytesPerNotification": 0.9997036204630102,
+            "allocatedBytesPerSecond": 0.9972260395931308,
+            "deliveryP99Ms": 0.9737991266375546,
+            "deliveryP999Ms": 0.8862876254180603,
+            "admissionP99Ms": 1,
+            "gcPauseMsPerSecond": 0.8651863651459568,
+            "gcPauseMaxMs": 0.9353645777516325
+          },
+          "group": {
+            "notificationsPerSecond": 1.0037956456213624,
+            "bytesPerNotification": 0.9503281794010553,
+            "allocatedBytesPerSecond": 0.9539352883940563,
+            "deliveryP99Ms": 0.9912663755458515,
+            "deliveryP999Ms": 0.9832775919732442,
+            "admissionP99Ms": 1,
+            "gcPauseMsPerSecond": 0.7746141321782853,
+            "gcPauseMaxMs": 0.8678217237808794
+          }
+        }
+      },
+      {
+        "scenario": "backlog",
+        "baseline": {
+          "notificationsPerSecond": {
+            "median": 142836.20941767667,
+            "min": 142640.8936451651,
+            "max": 143155.79273627035
+          },
+          "bytesPerNotification": {
+            "median": 1041.2786839983655,
+            "min": 947.8352974427323,
+            "max": 1041.6716989591318
+          },
+          "allocatedBytesPerSecond": {
+            "median": 148788436.9369936,
+            "min": 135200073.8556622,
+            "max": 149065075.46716636
+          },
+          "deliveryP99Ms": {
+            "median": 64.2,
+            "min": 63.8,
+            "max": 65.7
+          },
+          "deliveryP999Ms": {
+            "median": 68.6,
+            "min": 67.9,
+            "max": 77.1
+          },
+          "admissionP99Ms": {
+            "median": 0.002,
+            "min": 0.001,
+            "max": 0.002
+          },
+          "gcPauseMsPerSecond": {
+            "median": 3.5342016169101496,
+            "min": 3.514627541774854,
+            "max": 3.6419478017998514
+          },
+          "gcPauseMaxMs": {
+            "median": 3.750042,
+            "min": 3.735,
+            "max": 3.824917
+          }
+        },
+        "cas": {
+          "notificationsPerSecond": {
+            "median": 142944.51782135476,
+            "min": 142722.77478542138,
+            "max": 143036.04632026594
+          },
+          "bytesPerNotification": {
+            "median": 1041.3378389233117,
+            "min": 1041.2170452221308,
+            "max": 1042.2602809049354
+          },
+          "allocatedBytesPerSecond": {
+            "median": 148931569.50984314,
+            "min": 148622625.8601892,
+            "max": 148985393.29830575
+          },
+          "deliveryP99Ms": {
+            "median": 65.4,
+            "min": 63.5,
+            "max": 65.6
+          },
+          "deliveryP999Ms": {
+            "median": 73.5,
+            "min": 67.3,
+            "max": 75.4
+          },
+          "admissionP99Ms": {
+            "median": 0.001,
+            "min": 0.001,
+            "max": 0.002
+          },
+          "gcPauseMsPerSecond": {
+            "median": 3.4128114624226864,
+            "min": 3.2650827706580996,
+            "max": 3.5431965648312453
+          },
+          "gcPauseMaxMs": {
+            "median": 3.831666,
+            "min": 3.823417,
+            "max": 3.9245
+          }
+        },
+        "group": {
+          "notificationsPerSecond": {
+            "median": 141791.8987747067,
+            "min": 141778.0029521026,
+            "max": 142002.11481970872
+          },
+          "bytesPerNotification": {
+            "median": 1025.7679126748824,
+            "min": 1025.546819283883,
+            "max": 1026.1510247209933
+          },
+          "allocatedBytesPerSecond": {
+            "median": 145485643.01219606,
+            "min": 145445580.0403391,
+            "max": 145629817.18493703
+          },
+          "deliveryP99Ms": {
+            "median": 67.3,
+            "min": 64.2,
+            "max": 67.7
+          },
+          "deliveryP999Ms": {
+            "median": 70.5,
+            "min": 69.9,
+            "max": 71.9
+          },
+          "admissionP99Ms": {
+            "median": 0.001,
+            "min": 0.001,
+            "max": 0.001
+          },
+          "gcPauseMsPerSecond": {
+            "median": 3.6187281418213475,
+            "min": 3.483737792338348,
+            "max": 3.6877871308693106
+          },
+          "gcPauseMaxMs": {
+            "median": 4.026167,
+            "min": 3.799709,
+            "max": 4.375375
+          }
+        },
+        "ratios": {
+          "cas": {
+            "notificationsPerSecond": 1.0007582699381317,
+            "bytesPerNotification": 1.00005680988755,
+            "allocatedBytesPerSecond": 1.0009619872067756,
+            "deliveryP99Ms": 1.0186915887850467,
+            "deliveryP999Ms": 1.0714285714285716,
+            "admissionP99Ms": 0.5,
+            "gcPauseMsPerSecond": 0.9656527364181359,
+            "gcPauseMaxMs": 1.0217661562190503
+          },
+          "group": {
+            "notificationsPerSecond": 0.9926887541525536,
+            "bytesPerNotification": 0.9851041113566985,
+            "allocatedBytesPerSecond": 0.9778020792960131,
+            "deliveryP99Ms": 1.0482866043613706,
+            "deliveryP999Ms": 1.0276967930029155,
+            "admissionP99Ms": 0.5,
+            "gcPauseMsPerSecond": 1.0239167240790006,
+            "gcPauseMaxMs": 1.0736325086492364
+          }
+        }
+      }
+    ]
+  },
+  "gate": {
+    "passed": true,
+    "numericalGatePassed": true,
+    "allocationBoundaryVerified": true,
+    "gate": {
+      "throughputMin": 0.95,
+      "deliveryP99Max": 1.1,
+      "allocationMax": 1.1
+    },
+    "rows": [
+      {
+        "scenario": "isolated",
+        "throughputRatio": 0.9965130916133236,
+        "p99Ratio": 1.0255138199858256,
+        "allocationRatio": 0.9846006890989619,
+        "passed": true,
+        "main": {
+          "throughput": {
+            "median": 1111917.9967739352,
+            "min": 1107068.2541155673,
+            "max": 1124265.2200513599
+          },
+          "p99": {
+            "median": 2.822,
+            "min": 2.707,
+            "max": 2.872
+          },
+          "allocation": {
+            "median": 1025.8550955419678,
+            "min": 930.6537002281477,
+            "max": 1027.2035937922253
+          }
+        },
+        "candidate": {
+          "throughput": {
+            "median": 1108040.8405856877,
+            "min": 1099702.96971044,
+            "max": 1140906.8186506098
+          },
+          "p99": {
+            "median": 2.894,
+            "min": 2.73,
+            "max": 2.921
+          },
+          "allocation": {
+            "median": 1010.0576339863029,
+            "min": 1009.2280435011625,
+            "max": 1010.4842203732147
+          }
+        }
+      },
+      {
+        "scenario": "contended",
+        "throughputRatio": 1.053395705473395,
+        "p99Ratio": 0.9592668024439918,
+        "allocationRatio": 0.984033206948928,
+        "passed": true,
+        "main": {
+          "throughput": {
+            "median": 2850797.783347344,
+            "min": 2811354.540788866,
+            "max": 2856152.614974594
+          },
+          "p99": {
+            "median": 0.491,
+            "min": 0.485,
+            "max": 0.528
+          },
+          "allocation": {
+            "median": 1017.7740537257508,
+            "min": 1017.4359487372425,
+            "max": 1017.897970082088
+          }
+        },
+        "candidate": {
+          "throughput": {
+            "median": 3003018.1421511658,
+            "min": 2975491.146637865,
+            "max": 3128991.635514835
+          },
+          "p99": {
+            "median": 0.471,
+            "min": 0.426,
+            "max": 0.475
+          },
+          "allocation": {
+            "median": 1001.5234660371611,
+            "min": 1001.4390742171819,
+            "max": 1001.6915454157942
+          }
+        }
+      },
+      {
+        "scenario": "extensions",
+        "throughputRatio": 1.0037956456213624,
+        "p99Ratio": 0.9912663755458515,
+        "allocationRatio": 0.9503281794010553,
+        "passed": true,
+        "main": {
+          "throughput": {
+            "median": 108209.4661689382,
+            "min": 107847.44417264246,
+            "max": 108286.08893195514
+          },
+          "p99": {
+            "median": 22.9,
+            "min": 22.3,
+            "max": 22.9
+          },
+          "allocation": {
+            "median": 2249.5094837126144,
+            "min": 2249.1106936315146,
+            "max": 2250.701789326855
+          }
+        },
+        "candidate": {
+          "throughput": {
+            "median": 108620.19095539229,
+            "min": 108562.30658383436,
+            "max": 108751.470616455
+          },
+          "p99": {
+            "median": 22.7,
+            "min": 21.9,
+            "max": 23.6
+          },
+          "allocation": {
+            "median": 2137.7722522020167,
+            "min": 2137.6806796591445,
+            "max": 2138.007565260003
+          }
+        }
+      },
+      {
+        "scenario": "backlog",
+        "throughputRatio": 0.9926887541525536,
+        "p99Ratio": 1.0482866043613706,
+        "allocationRatio": 0.9851041113566985,
+        "passed": true,
+        "main": {
+          "throughput": {
+            "median": 142836.20941767667,
+            "min": 142640.8936451651,
+            "max": 143155.79273627035
+          },
+          "p99": {
+            "median": 64.2,
+            "min": 63.8,
+            "max": 65.7
+          },
+          "allocation": {
+            "median": 1041.2786839983655,
+            "min": 947.8352974427323,
+            "max": 1041.6716989591318
+          }
+        },
+        "candidate": {
+          "throughput": {
+            "median": 141791.8987747067,
+            "min": 141778.0029521026,
+            "max": 142002.11481970872
+          },
+          "p99": {
+            "median": 67.3,
+            "min": 64.2,
+            "max": 67.7
+          },
+          "allocation": {
+            "median": 1025.7679126748824,
+            "min": 1025.546819283883,
+            "max": 1026.1510247209933
+          }
+        }
+      }
+    ]
+  },
+  "trials": [
+    {
+      "label": "backlog-baseline-1",
+      "views": 1,
+      "writers": 4,
+      "extensions": 3,
+      "windowPerView": 8192,
+      "callbackNanos": 2000,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 724376,
+      "callbacks": 2173128,
+      "elapsedSeconds": 5.060053709,
+      "notificationsPerSecond": 143155.79273627035,
+      "allocatedBytes": 754277288,
+      "producerAllocatedBytes": 185547136,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1041.2786839983655,
+      "allocatedBytesPerSecond": 149065075.46716636,
+      "gcPauses": 5,
+      "gcPauseTotalMs": 17.88325,
+      "gcPauseP99Ms": 3.750042,
+      "gcPauseMaxMs": 3.750042,
+      "delivery": {
+        "count": 724376,
+        "p50Ms": 56.8,
+        "p95Ms": 59.7,
+        "p99Ms": 63.8,
+        "p999Ms": 67.9,
+        "maxMs": 69.919959,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 724376,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.001,
+        "p999Ms": 0.006,
+        "maxMs": 3.806542,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "d5791f1d283eacc4d34aa0cc184603acbc0ec67247362ee573232d74cebda62e"
+    },
+    {
+      "label": "backlog-baseline-2",
+      "views": 1,
+      "writers": 4,
+      "extensions": 3,
+      "windowPerView": 8192,
+      "callbackNanos": 2000,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 722666,
+      "callbacks": 2167998,
+      "elapsedSeconds": 5.059403375,
+      "notificationsPerSecond": 142836.20941767667,
+      "allocatedBytes": 752780720,
+      "producerAllocatedBytes": 185312088,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1041.6716989591318,
+      "allocatedBytesPerSecond": 148788436.9369936,
+      "gcPauses": 5,
+      "gcPauseTotalMs": 18.426083,
+      "gcPauseP99Ms": 3.735,
+      "gcPauseMaxMs": 3.735,
+      "delivery": {
+        "count": 722666,
+        "p50Ms": 56.9,
+        "p95Ms": 60.4,
+        "p99Ms": 64.2,
+        "p999Ms": 68.6,
+        "maxMs": 70.804625,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 722666,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.002,
+        "p999Ms": 0.006,
+        "maxMs": 3.798875,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "e8d54bfb0efaea537eaa0901dcc7d0dbda495432ee4c530605536871621fafd8"
+    },
+    {
+      "label": "backlog-baseline-3",
+      "views": 1,
+      "writers": 4,
+      "extensions": 3,
+      "windowPerView": 8192,
+      "callbackNanos": 2000,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 721786,
+      "callbacks": 2165358,
+      "elapsedSeconds": 5.060161792,
+      "notificationsPerSecond": 142640.8936451651,
+      "allocatedBytes": 684134248,
+      "producerAllocatedBytes": 184883504,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 947.8352974427323,
+      "allocatedBytesPerSecond": 135200073.8556622,
+      "gcPauses": 5,
+      "gcPauseTotalMs": 17.784584,
+      "gcPauseP99Ms": 3.824917,
+      "gcPauseMaxMs": 3.824917,
+      "delivery": {
+        "count": 721786,
+        "p50Ms": 56.9,
+        "p95Ms": 60.6,
+        "p99Ms": 65.7,
+        "p999Ms": 77.1,
+        "maxMs": 79.770125,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 721786,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.002,
+        "p999Ms": 0.007,
+        "maxMs": 0.549292,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "ce9b490fe8340044aa35357e17e85790a8760f734d35f046c33859c2ff0647c1"
+    },
+    {
+      "label": "backlog-cas-1",
+      "views": 1,
+      "writers": 4,
+      "extensions": 3,
+      "windowPerView": 8192,
+      "callbackNanos": 2000,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 722066,
+      "callbacks": 2166198,
+      "elapsedSeconds": 5.059220584,
+      "notificationsPerSecond": 142722.77478542138,
+      "allocatedBytes": 751914648,
+      "producerAllocatedBytes": 185017472,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1041.3378389233117,
+      "allocatedBytesPerSecond": 148622625.8601892,
+      "gcPauses": 5,
+      "gcPauseTotalMs": 17.266166,
+      "gcPauseP99Ms": 3.831666,
+      "gcPauseMaxMs": 3.831666,
+      "delivery": {
+        "count": 722066,
+        "p50Ms": 57.0,
+        "p95Ms": 60.1,
+        "p99Ms": 63.5,
+        "p999Ms": 67.3,
+        "maxMs": 69.123834,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 722066,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.001,
+        "p999Ms": 0.006,
+        "maxMs": 3.579417,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "de9b7ababd55886950d8567b4a9cf945fd9f516fd146e60860eb3b4dff687e40"
+    },
+    {
+      "label": "backlog-cas-2",
+      "views": 1,
+      "writers": 4,
+      "extensions": 3,
+      "windowPerView": 8192,
+      "callbackNanos": 2000,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 723628,
+      "callbacks": 2170884,
+      "elapsedSeconds": 5.059060416,
+      "notificationsPerSecond": 143036.04632026594,
+      "allocatedBytes": 753453808,
+      "producerAllocatedBytes": 185054448,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1041.2170452221308,
+      "allocatedBytesPerSecond": 148931569.50984314,
+      "gcPauses": 5,
+      "gcPauseTotalMs": 16.518251,
+      "gcPauseP99Ms": 3.9245,
+      "gcPauseMaxMs": 3.9245,
+      "delivery": {
+        "count": 723628,
+        "p50Ms": 57.0,
+        "p95Ms": 59.4,
+        "p99Ms": 65.6,
+        "p999Ms": 73.5,
+        "maxMs": 75.653958,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 723628,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.001,
+        "p999Ms": 0.007,
+        "maxMs": 3.061,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "7ba720ed0e4001966f7c7af5de696e443db5ff6364cf99d47ddcc6bc65a1bd6d"
+    },
+    {
+      "label": "backlog-cas-3",
+      "views": 1,
+      "writers": 4,
+      "extensions": 3,
+      "windowPerView": 8192,
+      "callbackNanos": 2000,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 723234,
+      "callbacks": 2169702,
+      "elapsedSeconds": 5.059543458,
+      "notificationsPerSecond": 142944.51782135476,
+      "allocatedBytes": 753798072,
+      "producerAllocatedBytes": 185261488,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1042.2602809049354,
+      "allocatedBytesPerSecond": 148985393.29830575,
+      "gcPauses": 5,
+      "gcPauseTotalMs": 17.926957,
+      "gcPauseP99Ms": 3.823417,
+      "gcPauseMaxMs": 3.823417,
+      "delivery": {
+        "count": 723234,
+        "p50Ms": 56.8,
+        "p95Ms": 60.6,
+        "p99Ms": 65.4,
+        "p999Ms": 75.4,
+        "maxMs": 77.865875,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 723234,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.002,
+        "p999Ms": 0.007,
+        "maxMs": 3.875375,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "02c2373bd1217605304106f43c6cbf6e3315ef32f47739400fe8ea9440e6b3e6"
+    },
+    {
+      "label": "backlog-group-1",
+      "views": 1,
+      "writers": 4,
+      "extensions": 3,
+      "windowPerView": 8192,
+      "callbackNanos": 2000,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 717411,
+      "callbacks": 2152233,
+      "elapsedSeconds": 5.059605,
+      "notificationsPerSecond": 141791.8987747067,
+      "allocatedBytes": 735897184,
+      "producerAllocatedBytes": 172321544,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1025.7679126748824,
+      "allocatedBytesPerSecond": 145445580.0403391,
+      "gcPauses": 5,
+      "gcPauseTotalMs": 18.309335,
+      "gcPauseP99Ms": 3.799709,
+      "gcPauseMaxMs": 3.799709,
+      "delivery": {
+        "count": 717411,
+        "p50Ms": 57.3,
+        "p95Ms": 61.1,
+        "p99Ms": 64.2,
+        "p999Ms": 69.9,
+        "maxMs": 71.974125,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 717411,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.001,
+        "p999Ms": 0.007,
+        "maxMs": 3.629958,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "ca4abcaeb0be6f960c5e9aeed40ff65e71dab4b9cd1291cab40b701faf933304"
+    },
+    {
+      "label": "backlog-group-2",
+      "views": 1,
+      "writers": 4,
+      "extensions": 3,
+      "windowPerView": 8192,
+      "callbackNanos": 2000,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 718486,
+      "callbacks": 2155458,
+      "elapsedSeconds": 5.059685209,
+      "notificationsPerSecond": 142002.11481970872,
+      "allocatedBytes": 736841032,
+      "producerAllocatedBytes": 172597168,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1025.546819283883,
+      "allocatedBytesPerSecond": 145629817.18493703,
+      "gcPauses": 5,
+      "gcPauseTotalMs": 18.659042,
+      "gcPauseP99Ms": 4.375375,
+      "gcPauseMaxMs": 4.375375,
+      "delivery": {
+        "count": 718486,
+        "p50Ms": 57.2,
+        "p95Ms": 60.7,
+        "p99Ms": 67.7,
+        "p999Ms": 70.5,
+        "maxMs": 71.236708,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 718486,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.001,
+        "p999Ms": 0.007,
+        "maxMs": 4.447,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "c082d6339d3892a643543ed73c3e0ed2cf722e30ba9b640ffaa813beac6d0e2b"
+    },
+    {
+      "label": "backlog-group-3",
+      "views": 1,
+      "writers": 4,
+      "extensions": 3,
+      "windowPerView": 8192,
+      "callbackNanos": 2000,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 717366,
+      "callbacks": 2152098,
+      "elapsedSeconds": 5.0597835,
+      "notificationsPerSecond": 141778.0029521026,
+      "allocatedBytes": 736125856,
+      "producerAllocatedBytes": 172400496,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1026.1510247209933,
+      "allocatedBytesPerSecond": 145485643.01219606,
+      "gcPauses": 5,
+      "gcPauseTotalMs": 17.626959,
+      "gcPauseP99Ms": 4.026167,
+      "gcPauseMaxMs": 4.026167,
+      "delivery": {
+        "count": 717366,
+        "p50Ms": 57.3,
+        "p95Ms": 61.0,
+        "p99Ms": 67.3,
+        "p999Ms": 71.9,
+        "maxMs": 73.079291,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 717366,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.001,
+        "p999Ms": 0.016,
+        "maxMs": 3.733792,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "4362d19da271c83ec418d4bfc6c5566a511143d15b6a9216135d0a2f831b4d72"
+    },
+    {
+      "label": "contended-baseline-1",
+      "views": 1,
+      "writers": 4,
+      "extensions": 3,
+      "windowPerView": 1024,
+      "callbackNanos": 0,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 14254637,
+      "callbacks": 42763911,
+      "elapsedSeconds": 5.000227334,
+      "notificationsPerSecond": 2850797.783347344,
+      "allocatedBytes": 14503180120,
+      "producerAllocatedBytes": 3325850696,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1017.4359487372425,
+      "allocatedBytesPerSecond": 2900504147.358033,
+      "gcPauses": 92,
+      "gcPauseTotalMs": 51.530539,
+      "gcPauseP99Ms": 0.690833,
+      "gcPauseMaxMs": 0.690833,
+      "delivery": {
+        "count": 14254637,
+        "p50Ms": 0.351,
+        "p95Ms": 0.378,
+        "p99Ms": 0.491,
+        "p999Ms": 1.434,
+        "maxMs": 7.875542,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 14254637,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.01,
+        "p999Ms": 0.03,
+        "maxMs": 1.3615,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "80c354bf3a7d2f537ec8c8cb4fdf6a35b8009102805971210af25e00666138c6"
+    },
+    {
+      "label": "contended-baseline-2",
+      "views": 1,
+      "writers": 4,
+      "extensions": 3,
+      "windowPerView": 1024,
+      "callbackNanos": 0,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 14057465,
+      "callbacks": 42172395,
+      "elapsedSeconds": 5.00024625,
+      "notificationsPerSecond": 2811354.540788866,
+      "allocatedBytes": 14309065088,
+      "producerAllocatedBytes": 3285631600,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1017.897970082088,
+      "allocatedBytesPerSecond": 2861672080.2500477,
+      "gcPauses": 90,
+      "gcPauseTotalMs": 49.423091,
+      "gcPauseP99Ms": 0.773209,
+      "gcPauseMaxMs": 0.773209,
+      "delivery": {
+        "count": 14057465,
+        "p50Ms": 0.353,
+        "p95Ms": 0.386,
+        "p99Ms": 0.528,
+        "p999Ms": 1.484,
+        "maxMs": 8.357083,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 14057465,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.004,
+        "p999Ms": 0.022,
+        "maxMs": 1.061917,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "8a67840a92568689d1c0cc02062ce48f6082cbdfe163c35bfd2653c4531bf61d"
+    },
+    {
+      "label": "contended-baseline-3",
+      "views": 1,
+      "writers": 4,
+      "extensions": 3,
+      "windowPerView": 1024,
+      "callbackNanos": 0,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 14281457,
+      "callbacks": 42844371,
+      "elapsedSeconds": 5.000242958,
+      "notificationsPerSecond": 2856152.614974594,
+      "allocatedBytes": 14535296384,
+      "producerAllocatedBytes": 3336035736,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1017.7740537257508,
+      "allocatedBytesPerSecond": 2906918025.002096,
+      "gcPauses": 92,
+      "gcPauseTotalMs": 50.232422,
+      "gcPauseP99Ms": 0.774833,
+      "gcPauseMaxMs": 0.774833,
+      "delivery": {
+        "count": 14281457,
+        "p50Ms": 0.348,
+        "p95Ms": 0.379,
+        "p99Ms": 0.485,
+        "p999Ms": 1.276,
+        "maxMs": 6.539167,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 14281457,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.007,
+        "p999Ms": 0.024,
+        "maxMs": 0.818292,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "d20ea5ce2633000f888ed6ed2f101cf2c9f507f6acb1a843f69e40ad97b213df"
+    },
+    {
+      "label": "contended-cas-1",
+      "views": 1,
+      "writers": 4,
+      "extensions": 3,
+      "windowPerView": 1024,
+      "callbackNanos": 0,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 13986826,
+      "callbacks": 41960478,
+      "elapsedSeconds": 5.000231958,
+      "notificationsPerSecond": 2797235.4317727434,
+      "allocatedBytes": 14237398168,
+      "producerAllocatedBytes": 3268396992,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1017.914869892569,
+      "allocatedBytesPerSecond": 2847347540.591836,
+      "gcPauses": 90,
+      "gcPauseTotalMs": 49.216588,
+      "gcPauseP99Ms": 0.675959,
+      "gcPauseMaxMs": 0.675959,
+      "delivery": {
+        "count": 13986826,
+        "p50Ms": 0.355,
+        "p95Ms": 0.386,
+        "p99Ms": 0.533,
+        "p999Ms": 2.092,
+        "maxMs": 8.120583,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 13986826,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.007,
+        "p999Ms": 0.024,
+        "maxMs": 0.735458,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "e3b5e0a6e1b41c8025133e6a908d1ccb90c66139cfa2ffd8cc1ca33c6fcf7633"
+    },
+    {
+      "label": "contended-cas-2",
+      "views": 1,
+      "writers": 4,
+      "extensions": 3,
+      "windowPerView": 1024,
+      "callbackNanos": 0,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 17397330,
+      "callbacks": 52191990,
+      "elapsedSeconds": 5.000720708,
+      "notificationsPerSecond": 3478964.5364853675,
+      "allocatedBytes": 17683450288,
+      "producerAllocatedBytes": 4041215312,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1016.4462183564949,
+      "allocatedBytesPerSecond": 3536180346.906908,
+      "gcPauses": 112,
+      "gcPauseTotalMs": 60.753705,
+      "gcPauseP99Ms": 0.676292,
+      "gcPauseMaxMs": 0.680875,
+      "delivery": {
+        "count": 17397330,
+        "p50Ms": 0.275,
+        "p95Ms": 0.356,
+        "p99Ms": 0.401,
+        "p999Ms": 1.121,
+        "maxMs": 10.594625,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 17397330,
+        "p50Ms": 0.001,
+        "p95Ms": 0.002,
+        "p99Ms": 0.021,
+        "p999Ms": 0.047,
+        "maxMs": 4.776625,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "4abfe0181e6cea6cbb8694a3d43cecd15318b9eb4dca1258dd699173d36507f2"
+    },
+    {
+      "label": "contended-cas-3",
+      "views": 1,
+      "writers": 4,
+      "extensions": 3,
+      "windowPerView": 1024,
+      "callbackNanos": 0,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 14933670,
+      "callbacks": 44801010,
+      "elapsedSeconds": 5.00021975,
+      "notificationsPerSecond": 2986602.7388096293,
+      "allocatedBytes": 15196594648,
+      "producerAllocatedBytes": 3485858136,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1017.6061643253132,
+      "allocatedBytesPerSecond": 3039185357.403542,
+      "gcPauses": 96,
+      "gcPauseTotalMs": 52.277623,
+      "gcPauseP99Ms": 0.807916,
+      "gcPauseMaxMs": 0.807916,
+      "delivery": {
+        "count": 14933670,
+        "p50Ms": 0.332,
+        "p95Ms": 0.364,
+        "p99Ms": 0.476,
+        "p999Ms": 1.338,
+        "maxMs": 8.375791,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 14933670,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.007,
+        "p999Ms": 0.024,
+        "maxMs": 0.891625,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "167f870eff9d177a7d8275392aa6240d9bdba4b84f1f59894023b3f4853ae83d"
+    },
+    {
+      "label": "contended-group-1",
+      "views": 1,
+      "writers": 4,
+      "extensions": 3,
+      "windowPerView": 1024,
+      "callbackNanos": 0,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 14878106,
+      "callbacks": 44634318,
+      "elapsedSeconds": 5.000218541,
+      "notificationsPerSecond": 2975491.146637865,
+      "allocatedBytes": 14903272992,
+      "producerAllocatedBytes": 3236561880,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1001.6915454157942,
+      "allocatedBytesPerSecond": 2980524325.046696,
+      "gcPauses": 94,
+      "gcPauseTotalMs": 51.920419,
+      "gcPauseP99Ms": 0.711333,
+      "gcPauseMaxMs": 0.711333,
+      "delivery": {
+        "count": 14878106,
+        "p50Ms": 0.334,
+        "p95Ms": 0.365,
+        "p99Ms": 0.475,
+        "p999Ms": 1.285,
+        "maxMs": 8.183042,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 14878106,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.003,
+        "p999Ms": 0.019,
+        "maxMs": 0.786667,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "c46dc6fcf74f78c109c294fb8e4dc47cbeadd2c96be3fc3e8ef448cd5c5449e5"
+    },
+    {
+      "label": "contended-group-2",
+      "views": 1,
+      "writers": 4,
+      "extensions": 3,
+      "windowPerView": 1024,
+      "callbackNanos": 0,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 15015876,
+      "callbacks": 45047628,
+      "elapsedSeconds": 5.0002615,
+      "notificationsPerSecond": 3003018.1421511658,
+      "allocatedBytes": 15037484960,
+      "producerAllocatedBytes": 3263158800,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1001.4390742171819,
+      "allocatedBytesPerSecond": 3007339708.133265,
+      "gcPauses": 95,
+      "gcPauseTotalMs": 54.504252,
+      "gcPauseP99Ms": 0.87325,
+      "gcPauseMaxMs": 0.87325,
+      "delivery": {
+        "count": 15015876,
+        "p50Ms": 0.333,
+        "p95Ms": 0.362,
+        "p99Ms": 0.471,
+        "p999Ms": 1.227,
+        "maxMs": 5.54225,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 15015876,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.007,
+        "p999Ms": 0.023,
+        "maxMs": 0.76225,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "41f50b411f743ee2635e1bfc9a885345e86624bac1391c5bbbbd201bb040a086"
+    },
+    {
+      "label": "contended-group-3",
+      "views": 1,
+      "writers": 4,
+      "extensions": 3,
+      "windowPerView": 1024,
+      "callbackNanos": 0,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 15645718,
+      "callbacks": 46937154,
+      "elapsedSeconds": 5.000242833,
+      "notificationsPerSecond": 3128991.635514835,
+      "allocatedBytes": 15669553720,
+      "producerAllocatedBytes": 3400109504,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1001.5234660371611,
+      "allocatedBytesPerSecond": 3133758548.002103,
+      "gcPauses": 99,
+      "gcPauseTotalMs": 55.868669,
+      "gcPauseP99Ms": 0.698458,
+      "gcPauseMaxMs": 0.698458,
+      "delivery": {
+        "count": 15645718,
+        "p50Ms": 0.318,
+        "p95Ms": 0.346,
+        "p99Ms": 0.426,
+        "p999Ms": 1.347,
+        "maxMs": 9.200292,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 15645718,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.006,
+        "p999Ms": 0.023,
+        "maxMs": 1.823833,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "85a04a8f830e2c4e2e4416a29f465a3af8022ce8e83586118b59708b96e21add"
+    },
+    {
+      "label": "extensions-baseline-1",
+      "views": 1,
+      "writers": 8,
+      "extensions": 8,
+      "windowPerView": 2048,
+      "callbackNanos": 1000,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 543089,
+      "callbacks": 4344712,
+      "elapsedSeconds": 5.01886775,
+      "notificationsPerSecond": 108209.4661689382,
+      "allocatedBytes": 1221683856,
+      "producerAllocatedBytes": 273337680,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 2249.5094837126144,
+      "allocatedBytesPerSecond": 243418220.3745058,
+      "gcPauses": 8,
+      "gcPauseTotalMs": 19.167209,
+      "gcPauseP99Ms": 2.523042,
+      "gcPauseMaxMs": 2.523042,
+      "delivery": {
+        "count": 543089,
+        "p50Ms": 18.8,
+        "p95Ms": 19.1,
+        "p99Ms": 22.9,
+        "p999Ms": 29.9,
+        "maxMs": 33.595125,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 543089,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.001,
+        "p999Ms": 0.004,
+        "maxMs": 2.584542,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "131b979212df0e16ab3aec8dea71a7fbcef0fb7bf3111599b68c22b1a233a4ff"
+    },
+    {
+      "label": "extensions-baseline-2",
+      "views": 1,
+      "writers": 8,
+      "extensions": 8,
+      "windowPerView": 2048,
+      "callbackNanos": 1000,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 541265,
+      "callbacks": 4330120,
+      "elapsedSeconds": 5.018802292,
+      "notificationsPerSecond": 107847.44417264246,
+      "allocatedBytes": 1218226104,
+      "producerAllocatedBytes": 272353624,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 2250.701789326855,
+      "allocatedBytesPerSecond": 242732435.57369444,
+      "gcPauses": 8,
+      "gcPauseTotalMs": 18.0895,
+      "gcPauseP99Ms": 2.623125,
+      "gcPauseMaxMs": 2.623125,
+      "delivery": {
+        "count": 541265,
+        "p50Ms": 18.8,
+        "p95Ms": 20.1,
+        "p99Ms": 22.9,
+        "p999Ms": 34.1,
+        "maxMs": 39.299458,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 541265,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.001,
+        "p999Ms": 0.006,
+        "maxMs": 2.289958,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "f1fcd43a0c9e830733c34b0453ac5bb4f088f79e3953fdd55e3f2d8fd13944c0"
+    },
+    {
+      "label": "extensions-baseline-3",
+      "views": 1,
+      "writers": 8,
+      "extensions": 8,
+      "windowPerView": 2048,
+      "callbackNanos": 1000,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 543473,
+      "callbacks": 4347784,
+      "elapsedSeconds": 5.018862583,
+      "notificationsPerSecond": 108286.08893195514,
+      "allocatedBytes": 1222330936,
+      "producerAllocatedBytes": 273512344,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 2249.1106936315146,
+      "allocatedBytesPerSecond": 243547400.58839345,
+      "gcPauses": 8,
+      "gcPauseTotalMs": 16.530416,
+      "gcPauseP99Ms": 2.594042,
+      "gcPauseMaxMs": 2.594042,
+      "delivery": {
+        "count": 543473,
+        "p50Ms": 18.8,
+        "p95Ms": 19.1,
+        "p99Ms": 22.3,
+        "p999Ms": 27.9,
+        "maxMs": 37.527625,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 543473,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.001,
+        "p999Ms": 0.006,
+        "maxMs": 6.915709,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "31e7ec64053cc03157b0e2b13d986813b72938241fca83b01e9eddc48b624452"
+    },
+    {
+      "label": "extensions-cas-1",
+      "views": 1,
+      "writers": 8,
+      "extensions": 8,
+      "windowPerView": 2048,
+      "callbackNanos": 1000,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 542446,
+      "callbacks": 4339568,
+      "elapsedSeconds": 5.019230792,
+      "notificationsPerSecond": 108073.5320767852,
+      "allocatedBytes": 1219875768,
+      "producerAllocatedBytes": 272970704,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 2248.8427751333775,
+      "allocatedBytesPerSecond": 243040381.7940237,
+      "gcPauses": 8,
+      "gcPauseTotalMs": 15.652125,
+      "gcPauseP99Ms": 2.426375,
+      "gcPauseMaxMs": 2.426375,
+      "delivery": {
+        "count": 542446,
+        "p50Ms": 18.8,
+        "p95Ms": 20.3,
+        "p99Ms": 22.3,
+        "p999Ms": 26.4,
+        "maxMs": 29.91825,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 542446,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.001,
+        "p999Ms": 0.005,
+        "maxMs": 2.497875,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "da91fbd2c04ade4c9ca8b51dfe66279df4d84ede9c7aca947d1431fd30977598"
+    },
+    {
+      "label": "extensions-cas-2",
+      "views": 1,
+      "writers": 8,
+      "extensions": 8,
+      "windowPerView": 2048,
+      "callbackNanos": 1000,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 541451,
+      "callbacks": 4331608,
+      "elapsedSeconds": 5.018846708,
+      "notificationsPerSecond": 107883.55004685272,
+      "allocatedBytes": 1218145504,
+      "producerAllocatedBytes": 272466440,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 2249.779765851388,
+      "allocatedBytesPerSecond": 242714227.96362484,
+      "gcPauses": 8,
+      "gcPauseTotalMs": 16.991417,
+      "gcPauseP99Ms": 2.443792,
+      "gcPauseMaxMs": 2.443792,
+      "delivery": {
+        "count": 541451,
+        "p50Ms": 18.8,
+        "p95Ms": 19.6,
+        "p99Ms": 23.7,
+        "p999Ms": 30.7,
+        "maxMs": 33.760542,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 541451,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.001,
+        "p999Ms": 0.009,
+        "maxMs": 2.52025,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "59dec604b008e2024216d0ebfd9f415e75b5cdc2faa99704cbce48bf3a40b6dc"
+    },
+    {
+      "label": "extensions-cas-3",
+      "views": 1,
+      "writers": 8,
+      "extensions": 8,
+      "windowPerView": 2048,
+      "callbackNanos": 1000,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 541785,
+      "callbacks": 4334280,
+      "elapsedSeconds": 5.019076459,
+      "notificationsPerSecond": 107945.15772488255,
+      "allocatedBytes": 1218345616,
+      "producerAllocatedBytes": 272508360,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 2248.762176878282,
+      "allocatedBytesPerSecond": 242742987.86887637,
+      "gcPauses": 8,
+      "gcPauseTotalMs": 15.547334,
+      "gcPauseP99Ms": 2.184042,
+      "gcPauseMaxMs": 2.184042,
+      "delivery": {
+        "count": 541785,
+        "p50Ms": 18.8,
+        "p95Ms": 19.8,
+        "p99Ms": 22.2,
+        "p999Ms": 26.5,
+        "maxMs": 30.164583,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 541785,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.001,
+        "p999Ms": 0.005,
+        "maxMs": 4.868708,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "fb3cf5d74f0bb5e1ed17a003782f29726aa700157b4ad7d5a710cab141e866fb"
+    },
+    {
+      "label": "extensions-group-1",
+      "views": 1,
+      "writers": 8,
+      "extensions": 8,
+      "windowPerView": 2048,
+      "callbackNanos": 1000,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 544859,
+      "callbacks": 4358872,
+      "elapsedSeconds": 5.018859834,
+      "notificationsPerSecond": 108562.30658383436,
+      "allocatedBytes": 1164912664,
+      "producerAllocatedBytes": 213166520,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 2138.007565260003,
+      "allocatedBytesPerSecond": 232107032.7783137,
+      "gcPauses": 8,
+      "gcPauseTotalMs": 14.012543,
+      "gcPauseP99Ms": 2.251166,
+      "gcPauseMaxMs": 2.251166,
+      "delivery": {
+        "count": 544859,
+        "p50Ms": 18.7,
+        "p95Ms": 20.1,
+        "p99Ms": 22.7,
+        "p999Ms": 30.1,
+        "maxMs": 33.734042,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 544859,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.001,
+        "p999Ms": 0.007,
+        "maxMs": 2.33325,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "49b868173c99018dd28a42403ecf7e89717d42378376328f7ab05cf5cde3acab"
+    },
+    {
+      "label": "extensions-group-2",
+      "views": 1,
+      "writers": 8,
+      "extensions": 8,
+      "windowPerView": 2048,
+      "callbackNanos": 1000,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 545803,
+      "callbacks": 4366424,
+      "elapsedSeconds": 5.018810292,
+      "notificationsPerSecond": 108751.470616455,
+      "allocatedBytes": 1166752528,
+      "producerAllocatedBytes": 213657656,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 2137.6806796591445,
+      "allocatedBytesPerSecond": 232475917.621315,
+      "gcPauses": 8,
+      "gcPauseTotalMs": 23.955416,
+      "gcPauseP99Ms": 10.727833,
+      "gcPauseMaxMs": 10.727833,
+      "delivery": {
+        "count": 545803,
+        "p50Ms": 18.7,
+        "p95Ms": 19.1,
+        "p99Ms": 23.6,
+        "p999Ms": 29.4,
+        "maxMs": 32.010541,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 545803,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.001,
+        "p999Ms": 0.006,
+        "maxMs": 1.695833,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "387f6cee40cac4c76a7bca8ea4333708505585ebf07611506dd995c3a240855b"
+    },
+    {
+      "label": "extensions-group-3",
+      "views": 1,
+      "writers": 8,
+      "extensions": 8,
+      "windowPerView": 2048,
+      "callbackNanos": 1000,
+      "workers": 4,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 545182,
+      "callbacks": 4361456,
+      "elapsedSeconds": 5.019158917,
+      "notificationsPerSecond": 108620.19095539229,
+      "allocatedBytes": 1165474952,
+      "producerAllocatedBytes": 213315488,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 2137.7722522020167,
+      "allocatedBytesPerSecond": 232205230.25332212,
+      "gcPauses": 7,
+      "gcPauseTotalMs": 13.542416,
+      "gcPauseP99Ms": 2.136875,
+      "gcPauseMaxMs": 2.136875,
+      "delivery": {
+        "count": 545182,
+        "p50Ms": 18.7,
+        "p95Ms": 19.2,
+        "p99Ms": 21.9,
+        "p999Ms": 27.1,
+        "maxMs": 29.796667,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 545182,
+        "p50Ms": 0.001,
+        "p95Ms": 0.001,
+        "p99Ms": 0.001,
+        "p999Ms": 0.006,
+        "maxMs": 2.221583,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "2cd8db3d5c125d627d8428573305667365d7cdfb3ea4cb32d0d527d6ab1ade21"
+    },
+    {
+      "label": "isolated-baseline-1",
+      "views": 16,
+      "writers": 16,
+      "extensions": 3,
+      "windowPerView": 32,
+      "callbackNanos": 1000,
+      "workers": 16,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 5559995,
+      "callbacks": 16679985,
+      "elapsedSeconds": 5.00036425,
+      "notificationsPerSecond": 1111917.9967739352,
+      "allocatedBytes": 5174429920,
+      "producerAllocatedBytes": 1340080336,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 930.6537002281477,
+      "allocatedBytesPerSecond": 1034810598.0479323,
+      "gcPauses": 34,
+      "gcPauseTotalMs": 15.062667,
+      "gcPauseP99Ms": 0.688459,
+      "gcPauseMaxMs": 0.688459,
+      "delivery": {
+        "count": 5559995,
+        "p50Ms": 0.272,
+        "p95Ms": 1.015,
+        "p99Ms": 2.707,
+        "p999Ms": 18.4,
+        "maxMs": 125.5215,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 5559995,
+        "p50Ms": 0.001,
+        "p95Ms": 0.002,
+        "p99Ms": 0.002,
+        "p999Ms": 0.005,
+        "maxMs": 2.717875,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "d9d2776506eed7030bf2f2bc23aa1190f2c936c658faf9fc019a3f24abd2838e"
+    },
+    {
+      "label": "isolated-baseline-2",
+      "views": 16,
+      "writers": 16,
+      "extensions": 3,
+      "windowPerView": 32,
+      "callbackNanos": 1000,
+      "workers": 16,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 5621718,
+      "callbacks": 16865154,
+      "elapsedSeconds": 5.000348583,
+      "notificationsPerSecond": 1124265.2200513599,
+      "allocatedBytes": 5767068056,
+      "producerAllocatedBytes": 1352966384,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1025.8550955419678,
+      "allocatedBytesPerSecond": 1153333204.730299,
+      "gcPauses": 38,
+      "gcPauseTotalMs": 16.086457,
+      "gcPauseP99Ms": 0.709667,
+      "gcPauseMaxMs": 0.709667,
+      "delivery": {
+        "count": 5621718,
+        "p50Ms": 0.267,
+        "p95Ms": 0.865,
+        "p99Ms": 2.822,
+        "p999Ms": 18.7,
+        "maxMs": 125.31875,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 5621718,
+        "p50Ms": 0.001,
+        "p95Ms": 0.002,
+        "p99Ms": 0.002,
+        "p999Ms": 0.01,
+        "maxMs": 2.245834,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "d4e93f41d942fc1f2b1d77218f702663ffe87f02f2d57bb46d8786e050b8e921"
+    },
+    {
+      "label": "isolated-baseline-3",
+      "views": 16,
+      "writers": 16,
+      "extensions": 3,
+      "windowPerView": 32,
+      "callbackNanos": 1000,
+      "workers": 16,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 5535768,
+      "callbacks": 16607304,
+      "elapsedSeconds": 5.000385459,
+      "notificationsPerSecond": 1107068.2541155673,
+      "allocatedBytes": 5686360784,
+      "producerAllocatedBytes": 1333542664,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1027.2035937922253,
+      "allocatedBytesPerSecond": 1137184489.2007954,
+      "gcPauses": 37,
+      "gcPauseTotalMs": 15.857666,
+      "gcPauseP99Ms": 0.654958,
+      "gcPauseMaxMs": 0.654958,
+      "delivery": {
+        "count": 5535768,
+        "p50Ms": 0.272,
+        "p95Ms": 1.043,
+        "p99Ms": 2.872,
+        "p999Ms": 18.3,
+        "maxMs": 125.346208,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 5535768,
+        "p50Ms": 0.001,
+        "p95Ms": 0.002,
+        "p99Ms": 0.003,
+        "p999Ms": 0.008,
+        "maxMs": 2.348375,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "46b7402f4b254014ca593f038d7183bebbed1d3376273a3aefc72c771356135c"
+    },
+    {
+      "label": "isolated-cas-1",
+      "views": 16,
+      "writers": 16,
+      "extensions": 3,
+      "windowPerView": 32,
+      "callbackNanos": 1000,
+      "workers": 16,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 5656029,
+      "callbacks": 16968087,
+      "elapsedSeconds": 5.000387375,
+      "notificationsPerSecond": 1131118.1666200412,
+      "allocatedBytes": 5801236304,
+      "producerAllocatedBytes": 1359279432,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1025.6730126383723,
+      "allocatedBytesPerSecond": 1160157377.6071699,
+      "gcPauses": 37,
+      "gcPauseTotalMs": 16.189834,
+      "gcPauseP99Ms": 0.663708,
+      "gcPauseMaxMs": 0.663708,
+      "delivery": {
+        "count": 5656029,
+        "p50Ms": 0.262,
+        "p95Ms": 0.83,
+        "p99Ms": 2.843,
+        "p999Ms": 18.5,
+        "maxMs": 126.446917,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 5656029,
+        "p50Ms": 0.001,
+        "p95Ms": 0.002,
+        "p99Ms": 0.002,
+        "p999Ms": 0.004,
+        "maxMs": 2.231125,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "5be15a9c74548312eddf3d60d6ac32d17fb0359ef63c8abfaf08cb5079acce55"
+    },
+    {
+      "label": "isolated-cas-2",
+      "views": 16,
+      "writers": 16,
+      "extensions": 3,
+      "windowPerView": 32,
+      "callbackNanos": 1000,
+      "workers": 16,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 5631196,
+      "callbacks": 16893588,
+      "elapsedSeconds": 5.00038025,
+      "notificationsPerSecond": 1126153.5560220645,
+      "allocatedBytes": 5773246040,
+      "producerAllocatedBytes": 1355917368,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1025.2255542161913,
+      "allocatedBytesPerSecond": 1154561403.6052558,
+      "gcPauses": 37,
+      "gcPauseTotalMs": 16.302376,
+      "gcPauseP99Ms": 0.685375,
+      "gcPauseMaxMs": 0.685375,
+      "delivery": {
+        "count": 5631196,
+        "p50Ms": 0.265,
+        "p95Ms": 0.882,
+        "p99Ms": 2.982,
+        "p999Ms": 20.9,
+        "maxMs": 125.467459,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 5631196,
+        "p50Ms": 0.001,
+        "p95Ms": 0.002,
+        "p99Ms": 0.002,
+        "p999Ms": 0.007,
+        "maxMs": 3.676917,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "eb5d507a93f7eff44156d0c7db17c074ed328993c20c920859a762c2ff15e650"
+    },
+    {
+      "label": "isolated-cas-3",
+      "views": 16,
+      "writers": 16,
+      "extensions": 3,
+      "windowPerView": 32,
+      "callbackNanos": 1000,
+      "workers": 16,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 5552879,
+      "callbacks": 16658637,
+      "elapsedSeconds": 5.000334417,
+      "notificationsPerSecond": 1110501.5258822436,
+      "allocatedBytes": 5692375272,
+      "producerAllocatedBytes": 1337315576,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1025.1214319634914,
+      "allocatedBytesPerSecond": 1138398914.4100478,
+      "gcPauses": 37,
+      "gcPauseTotalMs": 16.018458,
+      "gcPauseP99Ms": 0.652209,
+      "gcPauseMaxMs": 0.652209,
+      "delivery": {
+        "count": 5552879,
+        "p50Ms": 0.268,
+        "p95Ms": 1.025,
+        "p99Ms": 3.137,
+        "p999Ms": 17.6,
+        "maxMs": 125.331917,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 5552879,
+        "p50Ms": 0.001,
+        "p95Ms": 0.002,
+        "p99Ms": 0.002,
+        "p999Ms": 0.005,
+        "maxMs": 12.984875,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "9c74959773f1795d2056049923ce617a028691bba501a927263978eb41a5cac7"
+    },
+    {
+      "label": "isolated-group-1",
+      "views": 16,
+      "writers": 16,
+      "extensions": 3,
+      "windowPerView": 32,
+      "callbackNanos": 1000,
+      "workers": 16,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 5540585,
+      "callbacks": 16621755,
+      "elapsedSeconds": 5.000343667,
+      "notificationsPerSecond": 1108040.8405856877,
+      "allocatedBytes": 5596310176,
+      "producerAllocatedBytes": 1247344992,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1010.0576339863029,
+      "allocatedBytesPerSecond": 1119185109.8021739,
+      "gcPauses": 36,
+      "gcPauseTotalMs": 15.715918,
+      "gcPauseP99Ms": 0.653417,
+      "gcPauseMaxMs": 0.653417,
+      "delivery": {
+        "count": 5540585,
+        "p50Ms": 0.271,
+        "p95Ms": 1.106,
+        "p99Ms": 2.894,
+        "p999Ms": 16.3,
+        "maxMs": 125.540167,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 5540585,
+        "p50Ms": 0.001,
+        "p95Ms": 0.002,
+        "p99Ms": 0.002,
+        "p999Ms": 0.004,
+        "maxMs": 1.7635,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "a855cef05ca9abd37b67f935b419c7039d6ff71b32b973b610be216b2d03b15d"
+    },
+    {
+      "label": "isolated-group-2",
+      "views": 16,
+      "writers": 16,
+      "extensions": 3,
+      "windowPerView": 32,
+      "callbackNanos": 1000,
+      "workers": 16,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 5704951,
+      "callbacks": 17114853,
+      "elapsedSeconds": 5.000365417,
+      "notificationsPerSecond": 1140906.8186506098,
+      "allocatedBytes": 5757596536,
+      "producerAllocatedBytes": 1280802920,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1009.2280435011625,
+      "allocatedBytesPerSecond": 1151435156.4038904,
+      "gcPauses": 37,
+      "gcPauseTotalMs": 15.998289,
+      "gcPauseP99Ms": 0.644416,
+      "gcPauseMaxMs": 0.644416,
+      "delivery": {
+        "count": 5704951,
+        "p50Ms": 0.263,
+        "p95Ms": 0.986,
+        "p99Ms": 2.921,
+        "p999Ms": 16.3,
+        "maxMs": 125.291042,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 5704951,
+        "p50Ms": 0.001,
+        "p95Ms": 0.002,
+        "p99Ms": 0.002,
+        "p999Ms": 0.005,
+        "maxMs": 3.078375,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "551d94c5de5c20e6e28f3b5a4353baf0b50243ef3ce0285640d3f6125a9c34f3"
+    },
+    {
+      "label": "isolated-group-3",
+      "views": 16,
+      "writers": 16,
+      "extensions": 3,
+      "windowPerView": 32,
+      "callbackNanos": 1000,
+      "workers": 16,
+      "seconds": 5,
+      "warmupSeconds": 5,
+      "completed": 5498926,
+      "callbacks": 16496778,
+      "elapsedSeconds": 5.000373875,
+      "notificationsPerSecond": 1099702.96971044,
+      "allocatedBytes": 5556577952,
+      "producerAllocatedBytes": 1237185632,
+      "allocationBoundary": "producers-alive-through-sample",
+      "bytesPerNotification": 1010.4842203732147,
+      "allocatedBytesPerSecond": 1111232497.9899628,
+      "gcPauses": 36,
+      "gcPauseTotalMs": 15.553374,
+      "gcPauseP99Ms": 0.672083,
+      "gcPauseMaxMs": 0.672083,
+      "delivery": {
+        "count": 5498926,
+        "p50Ms": 0.275,
+        "p95Ms": 1.176,
+        "p99Ms": 2.73,
+        "p999Ms": 14.8,
+        "maxMs": 125.294541,
+        "overflow": 0
+      },
+      "admission": {
+        "count": 5498926,
+        "p50Ms": 0.001,
+        "p95Ms": 0.002,
+        "p99Ms": 0.002,
+        "p999Ms": 0.005,
+        "maxMs": 2.935958,
+        "overflow": 0
+      },
+      "java": "21.0.8",
+      "processors": 8,
+      "maxHeapBytes": 268435456,
+      "correct": true,
+      "recordingSha256": "a17bb8b6ec191884fbaf1ef9d1f6a5110bf1fecac90a03d96a7815ab05d90b49"
+    }
+  ]
+}

@@ -1,0 +1,412 @@
+{
+  "job": "https://github.com/natural-transformation/spoonbill/actions/runs/46986604211/job/143841924337",
+  "suite": "3 exclusive serial + 3 exclusive concurrent + shared legacy, held serial and held concurrent per revision",
+  "sampling": "All checkouts build their own Scala harness against their revision. All use the same pgdelay.mjs, latency.mjs and run.sh. dbRoundTripsPerClick includes session setup and warmup. measuredRoundTripsPerClick covers only the shared measured window.",
+  "parameters": "PG_DELAY_MS=0.25, 8/16 exclusive users x 60 clicks + 10 warmup, think 200 ms, cap 8 concurrent, maintenance 600000 ms. Shared: 1 user x 100 clicks + 30 warmup, 20 authorization observations, cap 0/0/8, ordinary snapshots and default maintenance.",
+  "startLoad": "1.78 2.29 1.12 1/263 4840",
+  "endLoad": "0.35 0.49 0.50 1/262 13252",
+  "environment": [
+    "Linux x86_64",
+    "Architecture:                            x86_64",
+    "CPU op-mode(s):                          32-bit, 64-bit",
+    "Address sizes:                           48 bits physical, 48 bits virtual",
+    "Byte Order:                              Little Endian",
+    "CPU(s):                                  4",
+    "On-line CPU(s) list:                     0-3",
+    "Vendor ID:                               AuthenticAMD",
+    "Model name:                              AMD EPYC 9V74 80-Core Processor",
+    "CPU family:                              25",
+    "Model:                                   17",
+    "Thread(s) per core:                      2",
+    "Core(s) per socket:                      2",
+    "Socket(s):                               1",
+    "Stepping:                                1",
+    "BogoMIPS:                                5192.26",
+    "Flags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology tsc_reliable nonstop_tsc cpuid extd_apicid aperfmperf tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm cmp_legacy svm cr8_legacy abm sse4a misalignsse 3dnowprefetch osvw topoext vmmcall fsgsbase bmi1 avx2 smep bmi2 erms invpcid avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves user_shstk avx512_bf16 clzero xsaveerptr rdpru arat npt nrip_save tsc_scale vmcb_clean flushbyasid decodeassists pausefilter pfthreshold v_vmsave_vmload avx512vbmi umip avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg avx512_vpopcntdq rdpid fsrm",
+    "Virtualization:                          AMD-V",
+    "Hypervisor vendor:                       Microsoft",
+    "Virtualization type:                     full",
+    "L1d cache:                               64 KiB (2 instances)",
+    "L1i cache:                               64 KiB (2 instances)",
+    "L2 cache:                                2 MiB (2 instances)",
+    "L3 cache:                                32 MiB (1 instance)",
+    "NUMA node(s):                            1",
+    "NUMA node0 CPU(s):                       0-3",
+    "Vulnerability Gather data sampling:      Not affected",
+    "Vulnerability Ghostwrite:                Not affected",
+    "Vulnerability Indirect target selection: Not affected",
+    "Vulnerability Itlb multihit:             Not affected",
+    "Vulnerability L1tf:                      Not affected",
+    "Vulnerability Mds:                       Not affected",
+    "Vulnerability Meltdown:                  Not affected",
+    "Vulnerability Mmio stale data:           Not affected",
+    "Vulnerability Old microcode:             Not affected",
+    "Vulnerability Reg file data sampling:    Not affected",
+    "Vulnerability Retbleed:                  Not affected",
+    "Vulnerability Spec rstack overflow:      Vulnerable: Safe RET, no microcode",
+    "Vulnerability Spec store bypass:         Vulnerable",
+    "Vulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization",
+    "Vulnerability Spectre v2:                Mitigation; Retpolines; STIBP disabled; RSB filling; PBRSB-eIBRS Not affected; BHI Not affected",
+    "Vulnerability Srbds:                     Not affected",
+    "Vulnerability Tsa:                       Vulnerable: No microcode",
+    "Vulnerability Tsx async abort:           Not affected",
+    "Vulnerability Vmscape:                   Not affected",
+    "warning: not writing modified lock file of flake 'git+file:///home/runner/work/spoonbill/spoonbill':",
+    "\u2022 Removed input 'gitignore'",
+    "\u2022 Removed input 'gitignore/nixpkgs'",
+    "\u2022 Removed input 'sbtix'",
+    "\u2022 Removed input 'sbtix/flake-parts'",
+    "\u2022 Removed input 'sbtix/flake-parts/nixpkgs-lib'",
+    "\u2022 Removed input 'sbtix/hercules-ci-effects'",
+    "\u2022 Removed input 'sbtix/hercules-ci-effects/flake-parts'",
+    "\u2022 Removed input 'sbtix/hercules-ci-effects/flake-parts/nixpkgs-lib'",
+    "\u2022 Removed input 'sbtix/hercules-ci-effects/nixpkgs'",
+    "\u2022 Removed input 'sbtix/nixpkgs'",
+    "openjdk version \"21.0.9\" 2025-10-21",
+    "OpenJDK Runtime Environment (build 21.0.9+-nixos)",
+    "OpenJDK 64-Bit Server VM (build 21.0.9+-nixos, mixed mode, sharing)",
+    "v24.12.0",
+    "postgres (PostgreSQL) 14.20"
+  ],
+  "results": {
+    "pre64": {
+      "revision": "5960ed6bad4adb94dff6053caf3d2a0317904d21",
+      "samples": {
+        "exclusive-concurrent-1": {
+          "samples": 960,
+          "clicksPerSecond": 23,
+          "dbRoundTripsPerClick": 42.7,
+          "reconnects": 0,
+          "rejections": 0
+        },
+        "exclusive-concurrent-2": {
+          "samples": 960,
+          "clicksPerSecond": 25,
+          "dbRoundTripsPerClick": 42.7,
+          "reconnects": 0,
+          "rejections": 0
+        },
+        "exclusive-concurrent-3": {
+          "samples": 960,
+          "clicksPerSecond": 24,
+          "dbRoundTripsPerClick": 42.7,
+          "reconnects": 0,
+          "rejections": 0
+        },
+        "exclusive-serial-1": {
+          "samples": 480,
+          "clicksPerSecond": 3,
+          "dbRoundTripsPerClick": 49,
+          "reconnects": 0
+        },
+        "exclusive-serial-2": {
+          "samples": 480,
+          "clicksPerSecond": 3,
+          "dbRoundTripsPerClick": 48.9,
+          "reconnects": 0
+        },
+        "exclusive-serial-3": {
+          "samples": 480,
+          "clicksPerSecond": 3,
+          "dbRoundTripsPerClick": 48.9,
+          "reconnects": 0
+        },
+        "shared-held-0": {
+          "samples": 100,
+          "clicksPerSecond": 1.8,
+          "dbRoundTripsPerClick": 113.9,
+          "reconnects": 0,
+          "measuredRoundTripsPerClick": 107.77,
+          "observations": 20,
+          "sqlPerObservation": {
+            "min": 17.0,
+            "max": 17.0,
+            "mean": 17.0
+          },
+          "perMeasuredClick": {
+            "providerTransactions": 6.05,
+            "snapshotSaves": 1,
+            "clockTransactions": 6.08,
+            "otherClockPoolTransactions": 0.04,
+            "hostResolves": 6.02,
+            "rollbacks": 0,
+            "maintenanceRuns": 0.02,
+            "roundTrips": 107.77
+          }
+        },
+        "shared-held-8": {
+          "samples": 100,
+          "clicksPerSecond": 1.8,
+          "dbRoundTripsPerClick": 108.5,
+          "reconnects": 0,
+          "measuredRoundTripsPerClick": 102.31,
+          "observations": 20,
+          "sqlPerObservation": {
+            "min": 16.0,
+            "max": 16.0,
+            "mean": 16.0
+          },
+          "perMeasuredClick": {
+            "providerTransactions": 6.05,
+            "snapshotSaves": 1,
+            "clockTransactions": 6.08,
+            "otherClockPoolTransactions": 0.04,
+            "hostResolves": 6.02,
+            "rollbacks": 0,
+            "maintenanceRuns": 0.02,
+            "roundTrips": 102.31
+          }
+        },
+        "shared-legacy-0": {
+          "samples": 100,
+          "clicksPerSecond": 0.6,
+          "dbRoundTripsPerClick": 215.3,
+          "reconnects": 0,
+          "measuredRoundTripsPerClick": 207.15,
+          "observations": 20,
+          "sqlPerObservation": {
+            "min": 33.0,
+            "max": 33.0,
+            "mean": 33.0
+          },
+          "perMeasuredClick": {
+            "providerTransactions": 6.13,
+            "snapshotSaves": 1,
+            "clockTransactions": 30.4,
+            "otherClockPoolTransactions": 0.1,
+            "hostResolves": 12.1,
+            "rollbacks": 0,
+            "maintenanceRuns": 0.05,
+            "roundTrips": 207.15
+          }
+        }
+      }
+    },
+    "baseline": {
+      "revision": "32483a80eb93563f8bb502cbdc6112e7c88ce960",
+      "samples": {
+        "exclusive-concurrent-1": {
+          "samples": 960,
+          "clicksPerSecond": 25,
+          "dbRoundTripsPerClick": 42.7,
+          "reconnects": 0,
+          "rejections": 0
+        },
+        "exclusive-concurrent-2": {
+          "samples": 960,
+          "clicksPerSecond": 22,
+          "dbRoundTripsPerClick": 42.8,
+          "reconnects": 0,
+          "rejections": 0
+        },
+        "exclusive-concurrent-3": {
+          "samples": 960,
+          "clicksPerSecond": 25,
+          "dbRoundTripsPerClick": 42.7,
+          "reconnects": 0,
+          "rejections": 0
+        },
+        "exclusive-serial-1": {
+          "samples": 480,
+          "clicksPerSecond": 3,
+          "dbRoundTripsPerClick": 49,
+          "reconnects": 0
+        },
+        "exclusive-serial-2": {
+          "samples": 480,
+          "clicksPerSecond": 3,
+          "dbRoundTripsPerClick": 48.9,
+          "reconnects": 0
+        },
+        "exclusive-serial-3": {
+          "samples": 480,
+          "clicksPerSecond": 3,
+          "dbRoundTripsPerClick": 49,
+          "reconnects": 0
+        },
+        "shared-held-0": {
+          "samples": 100,
+          "clicksPerSecond": 1.8,
+          "dbRoundTripsPerClick": 113.7,
+          "reconnects": 0,
+          "measuredRoundTripsPerClick": 107.51,
+          "observations": 20,
+          "sqlPerObservation": {
+            "min": 17.0,
+            "max": 17.0,
+            "mean": 17.0
+          },
+          "perMeasuredClick": {
+            "providerTransactions": 6.05,
+            "snapshotSaves": 1,
+            "clockTransactions": 6.08,
+            "otherClockPoolTransactions": 0.04,
+            "hostResolves": 6.02,
+            "rollbacks": 0,
+            "maintenanceRuns": 0.02,
+            "roundTrips": 107.51
+          }
+        },
+        "shared-held-8": {
+          "samples": 100,
+          "clicksPerSecond": 1.8,
+          "dbRoundTripsPerClick": 108.6,
+          "reconnects": 0,
+          "measuredRoundTripsPerClick": 102.03,
+          "observations": 20,
+          "sqlPerObservation": {
+            "min": 16.0,
+            "max": 16.0,
+            "mean": 16.0
+          },
+          "perMeasuredClick": {
+            "providerTransactions": 6.03,
+            "snapshotSaves": 1,
+            "clockTransactions": 6.04,
+            "otherClockPoolTransactions": 0.02,
+            "hostResolves": 6.01,
+            "rollbacks": 0,
+            "maintenanceRuns": 0.01,
+            "roundTrips": 102.03
+          }
+        },
+        "shared-legacy-0": {
+          "samples": 100,
+          "clicksPerSecond": 0.6,
+          "dbRoundTripsPerClick": 216,
+          "reconnects": 0,
+          "measuredRoundTripsPerClick": 207.91,
+          "observations": 20,
+          "sqlPerObservation": {
+            "min": 33.0,
+            "max": 33.0,
+            "mean": 33.0
+          },
+          "perMeasuredClick": {
+            "providerTransactions": 6.13,
+            "snapshotSaves": 1,
+            "clockTransactions": 30.4,
+            "otherClockPoolTransactions": 0.1,
+            "hostResolves": 12.1,
+            "rollbacks": 0,
+            "maintenanceRuns": 0.05,
+            "roundTrips": 207.91
+          }
+        }
+      }
+    },
+    "candidate": {
+      "revision": "f8d3c551272141879a82812a7afd75e35ccfffbf",
+      "samples": {
+        "exclusive-concurrent-1": {
+          "samples": 960,
+          "clicksPerSecond": 24,
+          "dbRoundTripsPerClick": 42.7,
+          "reconnects": 0,
+          "rejections": 0
+        },
+        "exclusive-concurrent-2": {
+          "samples": 960,
+          "clicksPerSecond": 25,
+          "dbRoundTripsPerClick": 42.7,
+          "reconnects": 0,
+          "rejections": 0
+        },
+        "exclusive-concurrent-3": {
+          "samples": 960,
+          "clicksPerSecond": 25,
+          "dbRoundTripsPerClick": 42.7,
+          "reconnects": 0,
+          "rejections": 0
+        },
+        "exclusive-serial-1": {
+          "samples": 480,
+          "clicksPerSecond": 3,
+          "dbRoundTripsPerClick": 48.9,
+          "reconnects": 0
+        },
+        "exclusive-serial-2": {
+          "samples": 480,
+          "clicksPerSecond": 3,
+          "dbRoundTripsPerClick": 48.9,
+          "reconnects": 0
+        },
+        "exclusive-serial-3": {
+          "samples": 480,
+          "clicksPerSecond": 3,
+          "dbRoundTripsPerClick": 48.9,
+          "reconnects": 0
+        },
+        "shared-held-0": {
+          "samples": 100,
+          "clicksPerSecond": 1.8,
+          "dbRoundTripsPerClick": 113.7,
+          "reconnects": 0,
+          "measuredRoundTripsPerClick": 107.49,
+          "observations": 20,
+          "sqlPerObservation": {
+            "min": 17.0,
+            "max": 17.0,
+            "mean": 17.0
+          },
+          "perMeasuredClick": {
+            "providerTransactions": 6.05,
+            "snapshotSaves": 1,
+            "clockTransactions": 6.08,
+            "otherClockPoolTransactions": 0.04,
+            "hostResolves": 6.02,
+            "rollbacks": 0,
+            "maintenanceRuns": 0.02,
+            "roundTrips": 107.49
+          }
+        },
+        "shared-held-8": {
+          "samples": 100,
+          "clicksPerSecond": 1.8,
+          "dbRoundTripsPerClick": 108.5,
+          "reconnects": 0,
+          "measuredRoundTripsPerClick": 102.18,
+          "observations": 20,
+          "sqlPerObservation": {
+            "min": 16.0,
+            "max": 16.0,
+            "mean": 16.0
+          },
+          "perMeasuredClick": {
+            "providerTransactions": 6.05,
+            "snapshotSaves": 1,
+            "clockTransactions": 6.07,
+            "otherClockPoolTransactions": 0.04,
+            "hostResolves": 6.02,
+            "rollbacks": 0,
+            "maintenanceRuns": 0.01,
+            "roundTrips": 102.18
+          }
+        },
+        "shared-legacy-0": {
+          "samples": 100,
+          "clicksPerSecond": 0.6,
+          "dbRoundTripsPerClick": 215.8,
+          "reconnects": 0,
+          "measuredRoundTripsPerClick": 207.67,
+          "observations": 20,
+          "sqlPerObservation": {
+            "min": 33.0,
+            "max": 33.0,
+            "mean": 33.0
+          },
+          "perMeasuredClick": {
+            "providerTransactions": 6.13,
+            "snapshotSaves": 1,
+            "clockTransactions": 30.4,
+            "otherClockPoolTransactions": 0.1,
+            "hostResolves": 12.1,
+            "rollbacks": 0,
+            "maintenanceRuns": 0.05,
+            "roundTrips": 207.67
+          }
+        }
+      }
+    }
+  }
+}

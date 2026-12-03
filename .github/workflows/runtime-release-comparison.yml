@@ -1,0 +1,105 @@
+name: Runtime release comparison
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/runtime-release-comparison.yml'
+      - 'misc/extension-contention/ExtensionRuntimeBenchmark.scala'
+      - 'misc/extension-contention/prepare*.sh'
+      - 'misc/extension-contention/run.sh'
+      - 'misc/extension-contention/analyze.mjs'
+      - 'misc/extension-contention/check-gate.mjs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    # Each matrix job gets a fresh GitHub-hosted VM exclusively for this comparison.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - reference: 3d8c68538f50003b1c7225465bf75d642f3c0aa8
+            label: adr-historical
+          - reference: e9304607cc74eaf19b2684c689b49e08fcffd5a5
+            label: release-v11.1.0
+    env:
+      REF: ${{ matrix.reference }}
+      SBT_NATIVE_CLIENT: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: cachix/install-nix-action@v20
+      - name: Compile the unchanged fixture and freeze preparation manifests
+        run: |
+          set -euo pipefail
+          unset JAVA_HOME
+          source="$GITHUB_WORKSPACE/misc/extension-contention"
+          out="$RUNNER_TEMP/adr-0004"
+          mkdir "$out"
+          git rev-parse HEAD > "$out/candidate.revision"
+          sha256sum "$source"/{ExtensionRuntimeBenchmark.scala,prepare.sh,prepare-release.sh,run.sh,analyze.mjs,check-gate.mjs} > "$out/harness.sha256"
+          printf '%s\n' '4 workloads; 3 independent JVM pairs each; 5s warmup + 5s measured; baseline/pilot, pilot/baseline, baseline/pilot; no pooling or replacement of failed trials' > "$out/protocol.txt"
+          test "$(git rev-parse v11.1.0^{commit})" = e9304607cc74eaf19b2684c689b49e08fcffd5a5
+          # Use Maven Central's canonical endpoint for the launcher and the build.
+          # The default repo1 endpoint returned 429 before historical sbt could start.
+          export JAVA_TOOL_OPTIONS="-Dsbt.repository.config=$GITHUB_WORKSPACE/.github/sbt-repositories -Dsbt.override.build.repos=true"
+          git worktree add --detach "$RUNNER_TEMP/reference" "$REF"
+          for variant in reference candidate; do
+            checkout="$GITHUB_WORKSPACE"
+            if [[ "$variant" = reference ]]; then checkout="$RUNNER_TEMP/reference"; fi
+            git -C "$checkout" rev-parse HEAD > "$out/$variant.revision"
+            (cd "$checkout" && nix develop --no-write-lock-file --command bash "$source/prepare-release.sh" \
+              "$checkout" "$out/$variant.cp") > "$out/$variant.prepare.log" 2>&1
+          done
+      - name: Collect exactly three alternating pairs per workload
+        env:
+          SPOONBILL_ADR_RELEASE_GATE: '1'
+        run: |
+          set -euo pipefail
+          unset JAVA_HOME
+          out="$RUNNER_TEMP/adr-0004"
+          lscpu > "$out/machine"
+          # No other build or test runs in this VM during collection.
+          for attempt in {1..90}; do
+            if awk '$1 <= 2 { eligible=1 } END { exit !eligible }' /proc/loadavg; then break; fi
+            sleep 10
+          done
+          cat /proc/loadavg > "$out/start-load"
+          awk '$1 > 2 { exit 1 }' "$out/start-load"
+          # run.sh checks startup load again inside Nix immediately before collection.
+          nix develop --no-write-lock-file --command bash misc/extension-contention/run.sh \
+            "$out/reference.cp" "$out/candidate.cp" "$out/trials" 3 5 \
+            > "$out/collection.log" 2>&1
+      - name: Analyze complete rows and apply every ADR 0004 threshold
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/adr-0004"
+          nix develop --no-write-lock-file --command node misc/extension-contention/analyze.mjs \
+            "$out/trials" 3 > "$out/analysis.log" 2>&1
+          nix develop --no-write-lock-file --command node misc/extension-contention/check-gate.mjs \
+            "$out/trials/summary.json" > "$out/gate.json" 2> "$out/gate.stderr"
+      - name: Fingerprint every recording, including failed trials
+        if: always()
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/adr-0004"
+          mkdir -p "$out"
+          if [[ -d "$out/trials" ]]; then
+            find "$out/trials" -name '*.jfr' -type f -print0 | sort -z | xargs -0 -r sha256sum > "$out/recordings.sha256"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: adr-0004-${{ matrix.label }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/adr-0004/
+            !${{ runner.temp }}/adr-0004/trials/*.jfr
+          retention-days: 30

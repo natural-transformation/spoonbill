@@ -24,6 +24,12 @@ import spoonbill.effect.Effect
  *   - The loop is stack-safe. A handler that settles at once does not deepen
  *     the stack, however many items wait. This matters for `Future`, whose
  *     effect instance runs callbacks on the completing thread.
+ *   - With the default `Future` instance, a handler whose Future has already
+ *     succeeded when it returns is not observed through `runAsync`. The loop
+ *     goes on with the next item, as it would after a callback that ran at
+ *     once, but without allocating the callback and its handoff state. Every
+ *     result of any other instance, null included, is observed through that
+ *     instance's `runAsync`.
  *
  * A handler that never settles stalls the lane.
  *
@@ -112,27 +118,50 @@ private[internal] final class SerialLane[F[_]: Effect, A <: AnyRef](
     var continue = true
     while (continue) {
       val item = if (state.get() == Running) queue.poll() else null.asInstanceOf[A]
-      if (item == null) continue = release()
-      else {
-        val step = new AtomicInteger(Started)
-        try
-          Effect[F].runAsync(Effect[F].delayAsync(handle(item))) { result =>
-            result.left.foreach(error => guard(failed(item, error)))
-            // The handler settled after this loop returned. Go on in a new task,
-            // not on the thread that settled it.
-            if (step.getAndSet(Settled) == Returned) resume()
-          }
-        catch {
-          // The effect could not be started at all.
-          case NonFatal(error) =>
-            guard(failed(item, error))
-            step.set(Settled)
-        }
-        // The handler settled already: take the next item in this loop, not on
-        // a deeper stack.
-        continue = step.getAndSet(Returned) == Settled
-      }
+      // The handler settled already: take the next item in this loop, not on
+      // a deeper stack.
+      continue = if (item == null) release() else start(item)
     }
+  }
+
+  // Observes a handler that may settle later. One function for the life of the
+  // lane, so passing it on allocates nothing per item.
+  private val observer: (A, F[Unit]) => Boolean = observe
+
+  /**
+   * Starts the handler of one item. True when it has settled already. A
+   * handler that has already succeeded needs no observation, so no callback
+   * and no handoff state is allocated for it.
+   */
+  private def start(item: A): Boolean =
+    try Effect.runUnitStep(Effect[F])(handle, item, observer)
+    catch {
+      // The effect could not be started at all. Its failure settles it.
+      case NonFatal(error) =>
+        guard(failed(item, error))
+        true
+    }
+
+  /**
+   * Observes a handler that may settle later, possibly on another thread.
+   * True when it settled before this call returned.
+   */
+  private def observe(item: A, started: F[Unit]): Boolean = {
+    val step = new AtomicInteger(Started)
+    try
+      Effect[F].runAsync(started) { result =>
+        result.left.foreach(error => guard(failed(item, error)))
+        // The handler settled after this loop returned. Go on in a new task,
+        // not on the thread that settled it.
+        if (step.getAndSet(Settled) == Returned) resume()
+      }
+    catch {
+      // The effect could not be observed at all.
+      case NonFatal(error) =>
+        guard(failed(item, error))
+        step.set(Settled)
+    }
+    step.getAndSet(Returned) == Settled
   }
 
   /**
