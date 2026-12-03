@@ -94,6 +94,12 @@ final class JdbcBrowserPersistence[F[_], P](
   private[jdbc] def renewingInBackground: Boolean = execution.renewingInBackground
   private[jdbc] def ownedViewCount: Int = context.ownedViewCount
 
+  /** Admitted operations that have not finished their lane yet; `close()` waits for them. */
+  private[jdbc] def admittedOperations: Int = context.lifecycle.synchronized {
+    import spoonbill.effect.DrainGateMachine.count
+    count(context.lanes.ordinary) + count(context.lanes.cleanup) + count(context.lanes.checks)
+  }
+
   def accepts(receipt: CommittedAuthentication): Boolean = context.accepts(receipt)
 
   /** Create a fresh V8 schema; existing installations must apply the versioned migrations first. */

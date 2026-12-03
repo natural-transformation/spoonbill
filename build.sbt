@@ -743,6 +743,7 @@ lazy val root = project
     webComponentExample,
     componentExample,
     akkaHttpExample,
+    pekkoHttpExample,
     contextScopeExample,
     eventDataExample,
     extensionExample,

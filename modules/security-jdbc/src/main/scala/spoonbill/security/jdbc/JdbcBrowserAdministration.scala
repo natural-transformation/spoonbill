@@ -3,6 +3,7 @@ package spoonbill.security.jdbc
 import java.sql.{Connection, Timestamp}
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.util.Using
 import scala.util.control.NonFatal
 import spoonbill.core.auth.{BrowserOwnedView, BrowserOwnedViewPage, BrowserPersistenceUsage}
@@ -200,20 +201,55 @@ private[jdbc] final class JdbcBrowserAdministration[F[_], P, Tx](context: JdbcBr
       }
       result
     }
-  def maintenance(retireMaintenanceMaterial: (Connection, Instant) => Unit): F[Unit] = F.flatMap(F.delay(maintaining.compareAndSet(false, true))) {
-    case false => F.unit
-    case true =>
-      F.recoverF(F.map(owned(Lane.Cleanup)(transaction { connection =>
-        reconcileOwnedViews(connection)
-        retireMaintenanceMaterial(connection, now())
-        reap(connection)
-      })) { result =>
-        maintaining.set(false)
-        result match {
-          case Right(_) | Left(TransactionFailure.Rejected(OperationError.ScopeClosed)) => ()
-          case Left(_)                                                                  => reject(OperationError.StorageFailure)
+  /**
+   * One maintenance pass at a time; a tick that finds one running does
+   * nothing. A claim that is never released turns every later tick into a
+   * no-op, so:
+   *  - The claim, the transaction and the release form one uncancelable
+   *    region. The transaction already is (see `owned`); a cancellation
+   *    observed between the claim and the release would keep the claim.
+   *  - The claim and the tick that releases it are made in one step, so no
+   *    continuation runs between them. The built-in checked Future effect
+   *    runs an instrumentation hook in each continuation, and the hook may
+   *    throw.
+   *  - Once `owned` admits the tick, the claim is released right after
+   *    `owned` finishes the tick's cleanup lane (`afterFinish`), also when
+   *    building the transaction failed. A hook failure can end the effect that
+   *    `owned` returns before then; releasing the claim there would let the
+   *    next tick queue a second cleanup beside the first. Releasing it before
+   *    the lane is finished would let the next tick claim maintenance and
+   *    find the last cleanup slot still taken.
+   *  - A tick that is never admitted (rejected, or failed before admission)
+   *    releases the claim when the effect from `owned` ends.
+   *  - The release is idempotent per tick, so a second call never clears a
+   *    newer tick's claim.
+   */
+  def maintenance(retireMaintenanceMaterial: (Connection, Instant) => Unit): F[Unit] = F.uncancelable {
+    F.delayAsync {
+      if (!maintaining.compareAndSet(false, true)) F.unit
+      else {
+        val released        = new AtomicBoolean()
+        def release(): Unit = if (released.compareAndSet(false, true)) maintaining.set(false)
+        // Set when `owned` admits the tick and builds its transaction; from then on `owned` releases the claim.
+        val admitted                     = new AtomicBoolean()
+        def releaseUnlessAdmitted(): Unit = if (!admitted.get()) release()
+        def cleanup = {
+          admitted.set(true)
+          transaction { connection =>
+            reconcileOwnedViews(connection)
+            retireMaintenanceMaterial(connection, now())
+            reap(connection)
+          }
         }
-      }) { case NonFatal(error) => maintaining.set(false); F.fail(error) }
+        F.recoverF(F.map(owned(Lane.Cleanup, afterFinish = () => release())(cleanup)) { result =>
+          releaseUnlessAdmitted()
+          result match {
+            case Right(_) | Left(TransactionFailure.Rejected(OperationError.ScopeClosed)) => ()
+            case Left(_)                                                                  => reject(OperationError.StorageFailure)
+          }
+        }) { case NonFatal(error) => releaseUnlessAdmitted(); F.fail(error) }
+      }
+    }
   }
 
 }

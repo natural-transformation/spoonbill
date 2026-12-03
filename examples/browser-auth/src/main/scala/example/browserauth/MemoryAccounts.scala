@@ -18,6 +18,7 @@ import spoonbill.core.auth.{
 import spoonbill.effect.Effect
 import spoonbill.effect.syntax.*
 import spoonbill.security.transaction.{OperationError, OperationProtocolException, TransactionFailure}
+import spoonbill.server.SessionAccessDenied
 import spoonbill.sensitive.SensitiveAccess
 import spoonbill.core.sensitive.{Audience, Purpose}
 
@@ -98,9 +99,9 @@ final class MemoryAccounts[F[_]](
             if (purpose == RecoveryResults.purpose)
               provider.withSuccessorCompletion(view)((_, _) => Audience.fromUuid(session)).flatMap {
                 case Right(audience) => F.pure(audience)
-                case Left(_)         => F.fail(new IllegalStateException("The recovery-code successor is no longer current"))
+                case Left(_)         => F.fail(new SessionAccessDenied)
               }
-            else F.fail(new IllegalStateException("Unknown sensitive purpose"))
+            else F.fail(new SessionAccessDenied)
         }
       }
   )
