@@ -7,9 +7,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
-# Compile every checkout against the same Maven Central and sbt plugin endpoints.
+# The sbt launcher reads JAVA_OPTS. Worker JVMs keep their own stdout/stderr protocol.
 env:
-  JAVA_TOOL_OPTIONS: -Dsbt.repository.config=${{ github.workspace }}/.github/sbt-repositories -Dsbt.override.build.repos=true
+  JAVA_OPTS: -Dsbt.repository.config=${{ github.workspace }}/.github/sbt-repositories -Dsbt.override.build.repos=true
 
 jobs:
   build:
