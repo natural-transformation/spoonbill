@@ -86,8 +86,9 @@ Future has already succeeded. Such a step has nothing to report and nobody to
 resume, so the worker goes on with the next step. Before, each step allocated
 a flattening promise, an `onComplete` transformation, a callback, a `Right`
 and its handoff `AtomicInteger`. A failed, pending or null result, a handler
-that throws, the instrumented Future instances and custom effects keep the
-original path.
+that throws and the instrumented Future instances keep the original path.
+Every result of a custom effect, null included, is observed through that
+instance's `runAsync`.
 
 The change targets the delivery tail through garbage collection. A young GC
 pause delays every notification in flight. In this closed-loop fixture their
@@ -99,27 +100,52 @@ predictions recorded before timing: at least 50% fewer bytes per
 notification and at least half the GC pauses in every workload, and no
 workload with lower throughput.
 
-A diagnostic screen against `c2d63dc1` on a 16-core M4 Max met the ADR budgets
-in all four workloads. Bytes per notification fell to 23–26% and GC pauses per
-measurement from 8 to 2 for eight extensions and from 5 to 1 for the backlog.
+Two candidates were measured, each with a diagnostic screen against
+`c2d63dc1` on a 16-core M4 Max and one release qualification. Each
+qualification ran the steps of the
+[release comparison](../../.github/workflows/runtime-release-comparison.yml)
+on the candidate commit, each reference on its own runner, three alternating
+pairs per workload.
 
-The release qualification then ran the steps of the
-[release comparison](../../.github/workflows/runtime-release-comparison.yml) on
-`3691784c`, each reference on its own runner, three alternating pairs per
-workload. Both comparisons passed. In all eight cells every candidate trial
-had a lower p99 than every reference trial.
+**First candidate `3691784c`.** Its screen met the ADR budgets in all four
+workloads, with 23–26% of the parent's bytes per notification. Its
+qualification passed both comparisons. In all eight cells every candidate trial
+had a lower p99 than every reference trial. GC pauses per measurement fell from
+7 to 2 for eight extensions and from 5 to 1 for the backlog.
+[Protocol and all trials](evidence/2026-12-03-sync-settle.json) ·
+[Qualification run](https://github.com/natural-transformation/spoonbill/actions/runs/47089863303)
+
+**Corrected candidate `9246e147`.** A review found that the first candidate
+also read a null result of a custom effect as "already succeeded". Such an
+effect could use null as its `never`, so the lane would advance past a handler
+that never completes. The correction leaves the default Future path as it was.
+
+Its screen did not pass. Four-writer throughput was 90.30% of the parent,
+below the 95% floor, because two of the parent's three JVMs ran at about
+3.5M notifications/s in that workload. A supplemental four-writer diagnostic
+rotated the parent and both candidates over six rounds. Their medians were 2.85, 3.14
+and 3.20M/s, and the parent's fast mode occurred in 2 of its 12 JVMs. With
+four writers on that machine the faster lane keeps up with the writers, goes
+idle and needs more wake-ups, which caps it near 3.2M/s. The failed screen
+stands; the maintainer chose to run the decisive qualification anyway. It
+passed both comparisons:
 
 | Workload | Historical `3d8c6853`: throughput, p99, bytes | 11.1.0 `e9304607`: throughput, p99, bytes |
 | --- | --- | --- |
-| Independent views | 111.15%, 92.16%, 24.80% | 110.78%, 94.56%, 25.55% |
-| Four writers, one view | 149.61%, 40.67%, 23.39% | 137.13%, 32.68%, 24.40% |
-| Eight writers, eight extensions | 111.51%, 78.52%, 21.74% | 109.24%, 74.02%, 23.01% |
-| Sustained backlog | 107.74%, 89.23%, 25.64% | 106.45%, 63.71%, 25.91% |
+| Independent views | 107.98%, 95.50%, 24.51% | 123.11%, 86.39%, 27.53% |
+| Four writers, one view | 168.45%, 56.82%, 23.46% | 167.09%, 25.60%, 24.40% |
+| Eight writers, eight extensions | 110.32%, 68.96%, 21.86% | 108.54%, 62.35%, 22.76% |
+| Sustained backlog | 106.63%, 72.06%, 24.95% | 105.85%, 92.30%, 25.77% |
 
-The startup loads were 1.88 and 1.84. All 72 trials passed the fixture's
-count, order, drain, allocation-boundary and histogram checks.
-[Protocol, all trials, manifests and recording hashes](evidence/2026-12-03-sync-settle.json) ·
-[Qualification run](https://github.com/natural-transformation/spoonbill/actions/runs/47089863303)
+The startup loads were 1.83 and 1.98. In seven cells every candidate trial had
+a lower p99 than every reference trial. In the backlog against 11.1.0 one
+candidate trial, 94.6 ms, was above the lowest reference trial, 93.7 ms. Two of
+the three candidate JVMs there had p999 above 125 ms with one GC pause each, so
+on that runner part of the tail is not GC. All trials of both qualifications
+passed the fixture's count, order, drain, allocation-boundary and histogram
+checks.
+[Protocol, screen, diagnostic and all trials](evidence/2026-12-03-sync-settle-9246e147.json) ·
+[Qualification run](https://github.com/natural-transformation/spoonbill/actions/runs/47106372462)
 
 ## Workloads and controls
 
