@@ -123,10 +123,11 @@ that never completes. The correction leaves the default Future path as it was.
 Its screen did not pass. Four-writer throughput was 90.30% of the parent,
 below the 95% floor, because two of the parent's three JVMs ran at about
 3.5M notifications/s in that workload. A supplemental four-writer diagnostic
-rotated the parent and both candidates over six rounds. Their medians were 2.85, 3.14
-and 3.20M/s, and the parent's fast mode occurred in 2 of its 12 JVMs. With
-four writers on that machine the faster lane keeps up with the writers, goes
-idle and needs more wake-ups, which caps it near 3.2M/s. The failed screen
+rotated the parent and both candidates over six rounds. Their median rates were
+2.849, 3.140 and 3.195 million notifications/s. The parent's fast mode occurred
+in 2 of its 12 JVMs. One possible explanation for the candidates' rates is that
+the lane catches up with the four writers and needs more wake-ups. Testing that
+explanation would require measuring lane idleness and wake-ups. The failed screen
 stands; the maintainer chose to run the decisive qualification anyway. It
 passed both comparisons:
 

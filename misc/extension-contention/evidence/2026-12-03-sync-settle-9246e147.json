@@ -1330,7 +1330,7 @@
       "first": "3691784cd88ffa0f12e91138f084cfd2684fbffb",
       "corrected": "9246e147fd1770700171b183cf559a3e3f8cd0d6"
     },
-    "finding": "Medians: parent 2.849M/s, first 3.140M/s, corrected 3.195M/s (101.73% of first, overlapping ranges). The parent stayed between 2.75M/s and 3.22M/s; its 3.5M/s mode occurred in 2 of its 12 JVMs across both screens and this diagnostic. With four writers on this machine the faster lane keeps up with the writers, goes idle and needs more wake-ups, which caps it near 3.2M/s.",
+    "finding": "Medians: parent 2.849M/s, first 3.140M/s, corrected 3.195M/s (101.73% of first, overlapping ranges). The parent stayed between 2.75M/s and 3.22M/s; its 3.5M/s mode occurred in 2 of its 12 JVMs across both screens and this diagnostic. One possible explanation for the candidates' rates is that the lane catches up with the four writers and needs more wake-ups. Testing that explanation would require measuring lane idleness and wake-ups.",
     "rawRows": [
       {
         "label": "contended-corrected-1",
