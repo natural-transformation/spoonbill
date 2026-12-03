@@ -42,9 +42,45 @@ measures the cost of upgrading an 11.1 installation. The measurements belong to
 this candidate and protocol. The previously recorded failed collections remain
 part of the history in [ADR 0004](adr/0004-runtime-performance-validation.md).
 
-Proposed ADR status for this candidate:
+### Correctness scope of the historical reference
 
-```diff
--Status: measurement policy adopted. Aggregate performance acceptance for PR #34 remains unresolved. The latest full comparison, `d057488e`, fails contended delivery p99.
-+Status: measurement policy adopted. The 12.0 candidate at `8888419f` passed all four workloads in separate quiet comparisons with historical main and 11.1.0. Earlier rollout measurements retain their recorded outcomes.
-```
+Both `3d8c6853` and the integrated candidate `e4d7db30` passed the same 71 direct
+extension and lane tests in nine suites. The original implementation already
+included snapshot-error redaction, per-extension last-delivered state, cleanup of
+late setup results, bounded teardown, scheduling refusal handling and guard-failure
+semantics. The comparison used the final contract sources with two internal
+`retainedDelivery` assertions omitted on both arms because that diagnostic did
+not exist on the original. Representation-specific allocation and retention
+probes and transport contracts are outside this shared test set. This establishes
+the tested behaviors of the direct Future workload. The historical comparison
+does not qualify application transport or native-effect lifecycle changes.
+
+## Integrated candidate
+
+At `e4d7db30`, all 24 trials against 11.1.0 satisfied the delivery and
+allocation-boundary checks. The eight-extension workload missed the delivery p99
+budget. The reference median was 28.4 ms and the candidate median was 34.1 ms,
+or 120.07% of the reference. The allowed maximum was 31.24 ms. Three candidate
+trials measured 34.1, 41.2 and 26.7 ms. The corresponding reference trials
+measured 28.4, 26.5 and 34.0 ms. Throughput was 100.23% of reference, bytes per
+notification were 99.97%, and the other three workloads passed. Startup load
+was 1.78 on the four-vCPU runner. The historical comparison stopped during sbt
+dependency resolution after HTTP 429 responses, before it collected a trial.
+[Integrated measurements](../misc/extension-contention/evidence/2026-12-03-spoonbill-12-integrated.json) · [Run](https://github.com/natural-transformation/spoonbill/actions/runs/46995778366)
+
+The benchmark fixture, extension runtime, serial lane, Future interpreter and
+dependency JARs had identical class or JAR hashes in the two candidate
+collections. The failure applies to the integrated run. The data do not
+establish a cause or support pooling the two collections.
+
+## Queue publication experiment
+
+A separate 36-trial comparison on a 16-core M4 Max tested publishing a
+notification's existing check and callback steps with one queue operation.
+The experiment preserved per-step scheduling and passed 183 correctness tests.
+Startup load was 1.67. The original, unmodified integrated build also ran in
+this collection. Against 11.1.0, its eight-extension p99 was 101.78% while its
+contended p99 was 111.88%. The queue-publication candidate measured 100.89%
+and 112.33% respectively. The contended result exceeded the 110% ceiling,
+so the change stays out of the release. All 36 trials are retained separately
+from the GitHub measurements. [Protocol, source change and raw data](../misc/extension-contention/evidence/2026-12-03-queue-publication-comparison.json)

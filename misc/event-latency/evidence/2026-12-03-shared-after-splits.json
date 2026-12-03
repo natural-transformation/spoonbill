@@ -1,0 +1,198 @@
+{
+  "scope": "Shared authorization observation budgets and steady-state click measurements after the Phase 3 splits and in the integrated 12.0 candidate. Each comparison uses its own runner.",
+  "workload": "One user, 100 measured clicks after 30 warmup, 20 serial authorization observations in each of legacy, held serial and held concurrent. PG_DELAY_MS=0.25, ordinary snapshots, held concurrent cap 8.",
+  "comparisons": [
+    {
+      "phase": "phase3",
+      "run": "https://github.com/natural-transformation/spoonbill/actions/runs/46995623886/job/143874101193",
+      "startLoad": "1.80 1.93 0.88 1/276 4288",
+      "endLoad": "0.23 0.42 0.56 1/259 6516",
+      "results": {
+        "baseline": {
+          "revision": "be3b38381d91690466de86c1bf5fa6ca706d431a",
+          "samples": {
+            "shared-held-0": {
+              "samples": 100,
+              "clicksPerSecond": 1.8,
+              "dbRoundTripsPerClick": 113.8,
+              "reconnects": 0,
+              "measuredRoundTripsPerClick": 107.67,
+              "observations": 20,
+              "sqlPerObservation": {
+                "min": 17.0,
+                "max": 17.0,
+                "mean": 17.0
+              }
+            },
+            "shared-held-8": {
+              "samples": 100,
+              "clicksPerSecond": 1.8,
+              "dbRoundTripsPerClick": 108.7,
+              "reconnects": 0,
+              "measuredRoundTripsPerClick": 102.2,
+              "observations": 20,
+              "sqlPerObservation": {
+                "min": 16.0,
+                "max": 16.0,
+                "mean": 16.0
+              }
+            },
+            "shared-legacy-0": {
+              "samples": 100,
+              "clicksPerSecond": 0.6,
+              "dbRoundTripsPerClick": 215.9,
+              "reconnects": 0,
+              "measuredRoundTripsPerClick": 207.75,
+              "observations": 20,
+              "sqlPerObservation": {
+                "min": 33.0,
+                "max": 33.0,
+                "mean": 33.0
+              }
+            }
+          }
+        },
+        "candidate": {
+          "revision": "9745f81dc640e10ec65dd5d56af01d86ea7dc94c",
+          "samples": {
+            "shared-held-0": {
+              "samples": 100,
+              "clicksPerSecond": 1.8,
+              "dbRoundTripsPerClick": 113.7,
+              "reconnects": 0,
+              "measuredRoundTripsPerClick": 107.03,
+              "observations": 20,
+              "sqlPerObservation": {
+                "min": 17.0,
+                "max": 17.0,
+                "mean": 17.0
+              }
+            },
+            "shared-held-8": {
+              "samples": 100,
+              "clicksPerSecond": 1.8,
+              "dbRoundTripsPerClick": 108.7,
+              "reconnects": 0,
+              "measuredRoundTripsPerClick": 102.64,
+              "observations": 20,
+              "sqlPerObservation": {
+                "min": 16.0,
+                "max": 16.0,
+                "mean": 16.0
+              }
+            },
+            "shared-legacy-0": {
+              "samples": 100,
+              "clicksPerSecond": 0.6,
+              "dbRoundTripsPerClick": 216.2,
+              "reconnects": 0,
+              "measuredRoundTripsPerClick": 208.3,
+              "observations": 20,
+              "sqlPerObservation": {
+                "min": 33.0,
+                "max": 33.0,
+                "mean": 33.0
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "phase": "release",
+      "run": "https://github.com/natural-transformation/spoonbill/actions/runs/46995796426",
+      "startLoad": "1.92 1.35 0.55 1/261 4250",
+      "endLoad": "0.23 0.30 0.36 1/251 6427",
+      "results": {
+        "baseline": {
+          "revision": "9745f81dc640e10ec65dd5d56af01d86ea7dc94c",
+          "samples": {
+            "shared-held-0": {
+              "samples": 100,
+              "clicksPerSecond": 1.9,
+              "dbRoundTripsPerClick": 113.5,
+              "reconnects": 0,
+              "measuredRoundTripsPerClick": 107.31,
+              "observations": 20,
+              "sqlPerObservation": {
+                "min": 17.0,
+                "max": 17.0,
+                "mean": 17.0
+              }
+            },
+            "shared-held-8": {
+              "samples": 100,
+              "clicksPerSecond": 1.9,
+              "dbRoundTripsPerClick": 108.6,
+              "reconnects": 0,
+              "measuredRoundTripsPerClick": 102.5,
+              "observations": 20,
+              "sqlPerObservation": {
+                "min": 16.0,
+                "max": 16.0,
+                "mean": 16.0
+              }
+            },
+            "shared-legacy-0": {
+              "samples": 100,
+              "clicksPerSecond": 0.6,
+              "dbRoundTripsPerClick": 215.4,
+              "reconnects": 0,
+              "measuredRoundTripsPerClick": 207.27,
+              "observations": 20,
+              "sqlPerObservation": {
+                "min": 33.0,
+                "max": 33.0,
+                "mean": 33.0
+              }
+            }
+          }
+        },
+        "candidate": {
+          "revision": "e4d7db306f99c8fc14891fbb3a823fcd9d6a9fef",
+          "samples": {
+            "shared-held-0": {
+              "samples": 100,
+              "clicksPerSecond": 1.8,
+              "dbRoundTripsPerClick": 114,
+              "reconnects": 0,
+              "measuredRoundTripsPerClick": 107.93,
+              "observations": 20,
+              "sqlPerObservation": {
+                "min": 17.0,
+                "max": 17.0,
+                "mean": 17.0
+              }
+            },
+            "shared-held-8": {
+              "samples": 100,
+              "clicksPerSecond": 1.9,
+              "dbRoundTripsPerClick": 108.6,
+              "reconnects": 0,
+              "measuredRoundTripsPerClick": 102.47,
+              "observations": 20,
+              "sqlPerObservation": {
+                "min": 16.0,
+                "max": 16.0,
+                "mean": 16.0
+              }
+            },
+            "shared-legacy-0": {
+              "samples": 100,
+              "clicksPerSecond": 0.6,
+              "dbRoundTripsPerClick": 215,
+              "reconnects": 0,
+              "measuredRoundTripsPerClick": 206.82,
+              "observations": 20,
+              "sqlPerObservation": {
+                "min": 33.0,
+                "max": 33.0,
+                "mean": 33.0
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}
