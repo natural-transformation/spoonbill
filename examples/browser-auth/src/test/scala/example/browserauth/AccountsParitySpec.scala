@@ -159,8 +159,7 @@ class AccountsParitySpec extends AnyFlatSpec with Matchers {
       try {
         await(guard.authorize(Page()))
         val sensitive = guard.sensitive.getOrElse(fail("Missing host sensitive policy"))
-        val denied    = intercept[Exception](await(sensitive.authorize(RecoveryResults.purpose, Page())))
-        assert(denied.isInstanceOf[SessionAccessDenied] || denied.isInstanceOf[IllegalStateException])
+        intercept[SessionAccessDenied](await(sensitive.authorize(RecoveryResults.purpose, Page())))
       } finally await(guard.close())
     }
 
@@ -173,7 +172,7 @@ class AccountsParitySpec extends AnyFlatSpec with Matchers {
         val sensitive = guard.sensitive.getOrElse(fail("Missing host sensitive policy"))
         await(sensitive.authorize(RecoveryResults.purpose, Page())) shouldBe
           Audience.fromUuid(successor.view.identity.sessionId.get)
-        intercept[Exception](await(sensitive.authorize(Purpose.parse("other-purpose").toOption.get, Page())))
+        intercept[SessionAccessDenied](await(sensitive.authorize(Purpose.parse("other-purpose").toOption.get, Page())))
         accepted(await(f.consume(successor.view))).nonEmpty shouldBe true
         f.logout(successor)
         intercept[SessionAccessDenied](await(sensitive.authorize(RecoveryResults.purpose, Page())))
