@@ -116,8 +116,8 @@ private[internal] final class SerialLane[F[_]: Effect, A <: AnyRef](
     var continue = true
     while (continue) {
       val item = if (state.get() == Running) queue.poll() else null.asInstanceOf[A]
-      // A handler that settled already: take the next item in this loop, not
-      // on a deeper stack.
+      // The handler settled already: take the next item in this loop, not on
+      // a deeper stack.
       continue = if (item == null) release() else start(item)
     }
   }
