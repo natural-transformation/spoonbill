@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 13.0.0 — 2026-12-03
+
+Spoonbill 13.0.0 moves `spoonbill-pekko` to Pekko 2 and Pekko HTTP 2.0.1. Move
+Pekko applications to Pekko 2, upgrade all Spoonbill modules together and
+recompile. Applications without `spoonbill-pekko` need no code change.
 
 - **Pekko 2.** `spoonbill-pekko` now uses Pekko 2.0.0 and Pekko HTTP 2.0.1.
   Pekko 2.0 requires Java 17 or later and is not binary compatible with 1.x, so
@@ -26,6 +30,27 @@
     native client that sbt 2 starts by default.
   - Releases stage the signed bundle locally and publish it with sbt's built-in
     `sonaRelease`, which replaces the sbt-sonatype plugin.
+
+### Fixes
+
+- **JDBC maintenance after a cancellation.** A maintenance tick on a cancelable
+  effect (Cats Effect, ZIO) that was cancelled between claiming maintenance and
+  releasing it kept the claim, so every later tick on that provider did nothing.
+  The claim, the cleanup transaction and the release are now uncancelable.
+  Present since 11.1.0.
+- **JDBC lanes with a throwing Future instrumentation hook.** With
+  `Effect.future(FutureInstrumentation(continuation = Some(hook)))` and a hook
+  that throws, an operation could leave its admission lane entered, so
+  `close()` never completed, or finish it while its transaction still ran.
+  Maintenance could also keep its claim, or queue a second cleanup beside a
+  pending one. Each lane and the maintenance claim are now released when the
+  admitted transaction settles, also when submitting it was interrupted.
+- The browser-authentication example's memory adapter refuses sensitive access
+  with `SessionAccessDenied`, as the JDBC adapter does.
+- Contributors: the release job uses the build's repository override and checks
+  package boundaries before the signing key is imported; CI compiles the Pekko
+  HTTP example; `flake.lock` no longer lists the removed `gitignore` and
+  `sbtix` inputs.
 
 ## 12.0.0 — 2026-12-03
 

@@ -32,7 +32,7 @@ nix develop --no-write-lock-file --command sbt --batch --supershell=false \
   'spoonbill/publishLocal' 'pekko/publishLocal' 'pekko/makePom'
 nix develop --no-write-lock-file --command node \
   misc/pekko-native-consumer/check-pom.mjs \
-  target/out/jvm/scala-3.3.9/spoonbill-pekko/spoonbill-pekko_3-12.0.0-SNAPSHOT.pom
+  target/out/jvm/scala-3.3.9/spoonbill-pekko/spoonbill-pekko_3-13.0.0-SNAPSHOT.pom
 nix develop --no-write-lock-file --command bash -c \
   'cd misc/pekko-native-consumer && sbt --batch --supershell=false verifyNativeGraph compile run'
 ```
