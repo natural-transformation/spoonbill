@@ -34,19 +34,9 @@ final class MemoryAccounts[F[_]](
   deliveryLimit: Int = 3
 )(using F: Effect[F], ec: ExecutionContext)
     extends Accounts[F] {
-  private case class Account(
-    principal: Principal,
-    password: Vector[Byte],
-    factor: Option[Vector[Byte]],
-    recoveryHashes: Vector[Vector[Byte]] = Vector.empty,
-    credentialVersion: Long = 1L,
-    policyVersion: Long = 1L,
-    enabled: Boolean = true
-  )
   private case class Session(
     subject: UUID,
-    securityVersion: Long,
-    policyVersion: Long,
+    version: Long,
     expires: Instant,
     completion: UUID,
     acknowledged: Boolean = false
@@ -55,16 +45,15 @@ final class MemoryAccounts[F[_]](
   private case class HostState(
     accounts: Map[UUID, Account],
     sessions: Map[UUID, Session] = Map.empty,
+    recoveryHashes: Map[UUID, Vector[Vector[Byte]]] = Map.empty,
     consumed: Set[String] = Set.empty,
     audits: Vector[Audit] = Vector.empty,
     counters: Map[UUID, Int] = Map.empty,
     results: Map[UUID, RecoveryResults.Record] = Map.empty
   )
-  private val passwordDigest    = DomainPolicy.passwordHash("password")
-  private val enrollmentFactor  = DomainPolicy.factorHash("123456")
-  private val replacementFactor = DomainPolicy.factorHash("654321")
+  private val passwordDigest = DomainPolicy.passwordHash("password")
   private val initial = HostState(DomainPolicy.accounts.iterator.map { seed =>
-    seed.id -> Account(Principal(seed.id, seed.name), passwordDigest, seed.factor.map(DomainPolicy.factorHash))
+    seed.id -> Account(seed.id, seed.name, 1L, true, passwordDigest, seed.factor.map(DomainPolicy.factorHash))
   }.toMap)
   private val byName          = DomainPolicy.accounts.iterator.map(account => account.name -> account.id).toMap
   private val rate            = new DomainPolicy.RateLimit(clock)
@@ -75,13 +64,12 @@ final class MemoryAccounts[F[_]](
       def resolve(state: HostState, sessionId: UUID, time: Instant): Option[HostPrincipal[Principal]] = for {
         session <- state.sessions.get(sessionId)
         account <- state.accounts.get(session.subject)
-        if account.enabled && account.credentialVersion == session.securityVersion &&
-          account.policyVersion == session.policyVersion && time.isBefore(session.expires)
+        if account.enabled && account.version == session.version && time.isBefore(session.expires)
       } yield HostPrincipal(
         account.principal,
         session.subject.toString,
-        session.securityVersion,
-        session.policyVersion,
+        session.version,
+        session.version,
         session.expires
       )
       override def acknowledge(state: HostState, completionId: UUID, sessionId: UUID, time: Instant): HostState = {
@@ -159,10 +147,7 @@ final class MemoryAccounts[F[_]](
   private def reject(): Nothing = throw new OperationProtocolException(OperationError.HostDenied)
   private def current(tx: provider.Tx, expected: Account): Account = {
     val account = tx.hostState.accounts.getOrElse(expected.principal.subject, reject())
-    if (
-      !account.enabled || account.credentialVersion != expected.credentialVersion ||
-      account.policyVersion != expected.policyVersion
-    ) reject()
+    if (!account.enabled || account.version != expected.version) reject()
     account
   }
   private def completed(
@@ -182,8 +167,8 @@ final class MemoryAccounts[F[_]](
           ceremony.challenge.foreach { challenge =>
             if (
               challenge.subject != account.principal.subject.toString ||
-              challenge.credentialVersion != account.credentialVersion ||
-              challenge.policyVersion != account.policyVersion ||
+              challenge.credentialVersion != account.version ||
+              challenge.policyVersion != account.version ||
               !DomainPolicy.challengeDeadline(challenge.reference).exists(time.isBefore)
             ) reject()
           }
@@ -203,8 +188,7 @@ final class MemoryAccounts[F[_]](
                 sessionId,
                 Session(
                   account.principal.subject,
-                  account.credentialVersion,
-                  account.policyVersion,
+                  account.version,
                   expires,
                   completionId
                 )
@@ -241,8 +225,8 @@ final class MemoryAccounts[F[_]](
                     case Some(_) =>
                       val challenge = BrowserChallenge(
                         account.principal.subject.toString,
-                        account.credentialVersion,
-                        account.policyVersion,
+                        account.version,
+                        account.version,
                         DomainPolicy.challengeReference(clock(), ceremony.expiresAt)
                       )
                       provider.bindChallenge(ceremony, challenge).map {
@@ -296,13 +280,12 @@ final class MemoryAccounts[F[_]](
           case Right(state) =>
             state.accounts.get(subject.get) match {
               case Some(expected)
-                  if expected.enabled && captured.host.exists(p =>
-                    p.securityVersion == expected.credentialVersion && p.policyVersion == expected.policyVersion
-                  ) =>
+                  if expected.enabled && captured.host
+                    .exists(p => p.securityVersion == expected.version && p.policyVersion == expected.version) =>
                 val challenge = BrowserChallenge(
                   expected.principal.subject.toString,
-                  expected.credentialVersion,
-                  expected.policyVersion,
+                  expected.version,
+                  expected.version,
                   DomainPolicy.challengeReference(clock(), ceremony.expiresAt)
                 )
                 provider.bindReplacementChallenge(ceremony, challenge).flatMap {
@@ -329,7 +312,7 @@ final class MemoryAccounts[F[_]](
                                 val predecessor = tx.hostState.sessions.getOrElse(captured.sessionId.get, reject())
                                 if (
                                   predecessor.subject != account.principal.subject ||
-                                  predecessor.securityVersion != account.credentialVersion || predecessor.policyVersion != account.policyVersion ||
+                                  predecessor.version != account.version ||
                                   !time.isBefore(predecessor.expires) ||
                                   !DomainPolicy.challengeDeadline(challenge.reference).exists(time.isBefore) ||
                                   tx.hostState.consumed.contains(challenge.reference)
@@ -341,42 +324,32 @@ final class MemoryAccounts[F[_]](
                                       .exists(_.subject == account.principal.subject)
                                 }
                                 if (
-                                  account.credentialVersion == Long.MaxValue || account.policyVersion == Long.MaxValue ||
                                   tx.hostState.consumed.size >= DomainPolicy.retainedEntries ||
                                   tx.hostState.sessions.size >= DomainPolicy.retainedEntries ||
                                   tx.hostState.audits.size >= DomainPolicy.auditRecords ||
                                   (generated.nonEmpty && retained.size >= 256)
                                 )
                                   throw new OperationProtocolException(OperationError.CapacityExceeded)
-                                val factor = operation.get match {
-                                  case SecurityChange.RegenerateRecovery => account.factor
-                                  case SecurityChange.EnableFactor =>
-                                    if (account.factor.nonEmpty) reject()
-                                    Some(enrollmentFactor)
-                                  case SecurityChange.ReplaceFactor =>
-                                    if (account.factor.isEmpty) reject()
-                                    Some(replacementFactor)
-                                  case SecurityChange.DisableFactor =>
-                                    if (account.factor.isEmpty) reject()
-                                    None
-                                }
                                 if (generated.exists(g => !time.isBefore(g.record.expiresAt))) reject()
-                                val changed = account.copy(
-                                  factor = factor,
-                                  recoveryHashes = generated.fold(Vector.empty[Vector[Byte]])(_.hashes),
-                                  credentialVersion = account.credentialVersion + 1L,
-                                  policyVersion = account.policyVersion + 1L
-                                )
+                                val changed = account
+                                  .applySecurityChange(operation.get)
+                                  .fold(
+                                    error => throw new OperationProtocolException(error),
+                                    identity
+                                  )
                                 val expires = time.plusSeconds(DomainPolicy.sessionSeconds)
                                 tx.modify(s =>
                                   s.copy(
                                     accounts = s.accounts.updated(subject.get, changed),
+                                    recoveryHashes = s.recoveryHashes.updated(
+                                      subject.get,
+                                      generated.fold(Vector.empty[Vector[Byte]])(_.hashes)
+                                    ),
                                     sessions = (s.sessions - captured.sessionId.get).updated(
                                       sessionId,
                                       Session(
                                         subject.get,
-                                        changed.credentialVersion,
-                                        changed.policyVersion,
+                                        changed.version,
                                         expires,
                                         completionId
                                       )
@@ -414,7 +387,7 @@ final class MemoryAccounts[F[_]](
     view: BrowserView[Principal],
     invocation: BrowserReplacementInvocation
   ): F[Either[TransactionFailure, Option[RecoveryResults.Consumed]]] =
-    if (!invocation.matchesView(view)) F.pure(Left(TransactionFailure.Rejected(OperationError.HostDenied)))
+    if (!invocation.matchesView(view)) F.pure(Left(TransactionFailure.Rejected(OperationError.ForeignPermit)))
     else
       provider
         .withSuccessorCompletion(view) { (tx, completion) =>

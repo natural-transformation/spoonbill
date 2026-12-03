@@ -21,7 +21,7 @@ import spoonbill.data.Bytes
 import spoonbill.effect.Stream
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.security.CredentialVault
-import spoonbill.security.transaction.{OperationError, TransactionFailure}
+import spoonbill.security.transaction.{OperationError, OperationProtocolException, TransactionFailure}
 import spoonbill.server.{BrowserBindingSecret, BrowserSessionToken, spoonbillService}
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.{PathAndQuery, Request}
@@ -51,6 +51,7 @@ class JdbcAccountsSpec extends AnyFlatSpec with Matchers {
     private val schema          = "replacement_example_" + UUID.randomUUID().toString.replace("-", "")
     val clock                   = new AtomicReference(Instant.parse("2026-10-16T12:00:00Z"))
     val loseConsumptionCommit   = new AtomicBoolean()
+    val rejectNextAudit         = new AtomicBoolean()
     val consumptionQueryStarted = new CountDownLatch(1)
     // sbt can reload this test classloader after DriverManager discovery.
     private val driver = new org.postgresql.Driver()
@@ -85,19 +86,29 @@ class JdbcAccountsSpec extends AnyFlatSpec with Matchers {
                   case sql: String => sql.startsWith("DELETE FROM example_recovery_result WHERE completion=")
                   case _           => false
                 }
+                val auditStatement = method.getName == "prepareStatement" && args.headOption.exists {
+                  case sql: String => sql.startsWith("INSERT INTO example_audit(")
+                  case _           => false
+                }
                 if (consumptionStatement) consumed.set(true)
                 try {
                   val result = method.invoke(underlying, args*)
                   if (method.getName == "commit" && consumed.get() && loseConsumptionCommit.compareAndSet(true, false))
                     throw new SQLException("Synthetic lost consumption commit acknowledgement")
-                  if (!consumptionStatement) result
+                  if (!consumptionStatement && !auditStatement) result
                   else
                     Proxy.newProxyInstance(
                       classOf[PreparedStatement].getClassLoader,
                       Array(classOf[PreparedStatement]),
                       new InvocationHandler {
                         def invoke(proxy: Object, method: Method, arguments: Array[Object]): Object = {
-                          if (method.getName == "executeQuery") consumptionQueryStarted.countDown()
+                          if (consumptionStatement && method.getName == "executeQuery")
+                            consumptionQueryStarted.countDown()
+                          if (
+                            auditStatement && method.getName == "executeUpdate" && rejectNextAudit
+                              .compareAndSet(true, false)
+                          )
+                            throw new OperationProtocolException(OperationError.HostDenied)
                           try method.invoke(result, Option(arguments).getOrElse(Array.empty[Object])*)
                           catch { case error: InvocationTargetException => throw error.getCause }
                         }
@@ -198,6 +209,28 @@ class JdbcAccountsSpec extends AnyFlatSpec with Matchers {
         }
       }
     }
+    def durableSecurityState(subject: UUID): Map[String, Vector[String]] = Using.resource(raw()) { connection =>
+      Vector(
+        "example_account"         -> "id=?",
+        "example_session"         -> "subject=?",
+        "example_consumed_proof"  -> "subject=?",
+        "example_recovery_code"   -> "subject=?",
+        "example_recovery_result" -> "session IN (SELECT id FROM example_session WHERE subject=?)",
+        "example_audit"           -> "subject=?"
+      ).map { case (table, predicate) =>
+        val records = Using.resource(
+          connection.prepareStatement(s"SELECT row_to_json(entry)::text FROM $table entry WHERE $predicate")
+        ) { query =>
+          query.setObject(1, subject)
+          Using.resource(query.executeQuery()) { rows =>
+            val result = Vector.newBuilder[String]
+            while (rows.next()) result += rows.getString(1)
+            result.result().sorted
+          }
+        }
+        table -> records
+      }.toMap
+    }
     def consume(view: BrowserView[Principal]): Future[Either[TransactionFailure, Option[RecoveryResults.Consumed]]] =
       accounts.consumeRecovery(view, MemoryReplacementTestAccess.invocation(view))
     def withLockedResult[A](body: => A): A = Using.resource(raw()) { connection =>
@@ -260,6 +293,30 @@ class JdbcAccountsSpec extends AnyFlatSpec with Matchers {
       db.resultCount shouldBe 0
       accepted(await(db.consume(successor))) shouldBe None
     }
+
+  it should "roll back account, session, proof and recovery writes when the final audit insert is refused" in withFixture {
+    db =>
+      // Keep an existing recovery result so rollback must restore deleted material as well as remove new writes.
+      val (predecessor, _) = db.replace(db.login("bob"))
+      val subject          = predecessor.principal.get.value.subject
+      val before           = db.durableSecurityState(subject)
+      before("example_recovery_code").size shouldBe 4
+      before("example_recovery_result").size shouldBe 1
+      val ceremony =
+        accepted(await(db.accounts.persistence.beginReplacement(predecessor, SecurityChange.ReplaceFactor.purpose)))
+      db.rejectNextAudit.set(true)
+      await(db.accounts.replace(ceremony, MemoryReplacementTestAccess.invocation(predecessor), "password")) shouldBe
+        a[SessionReplacement.Rejected]
+      // The audit is inserted after all account, session, proof and recovery writes in the same transaction.
+      db.rejectNextAudit.get() shouldBe false
+      db.durableSecurityState(subject) shouldBe before
+      accepted(
+        await(db.accounts.persistence.authorize(predecessor))
+      ).authorityStamp shouldBe predecessor.identity.authorityStamp
+      accepted(await(db.accounts.increment(predecessor))) shouldBe 1
+      accepted(await(db.consume(predecessor))).nonEmpty shouldBe true
+      accepted(await(db.consume(predecessor))) shouldBe None
+  }
 
   it should "retire expired encrypted results through host maintenance" in withFixture { db =>
     val (successor, _) = db.replace(db.login())

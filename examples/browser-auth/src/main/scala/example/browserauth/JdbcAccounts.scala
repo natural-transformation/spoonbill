@@ -48,14 +48,6 @@ final class JdbcAccounts(
   reservationSeconds: Long = 120
 )(using ec: ExecutionContext)
     extends Accounts[Future] {
-  private case class Account(
-    id: UUID,
-    name: String,
-    version: Long,
-    enabled: Boolean,
-    password: Vector[Byte],
-    factor: Option[Vector[Byte]]
-  )
   private val names           = DomainPolicy.accounts.map(value => value.name -> value.id).toMap
   private val rate            = new DomainPolicy.RateLimit(clock)
   private val recoveryResults = new RecoveryResults(vault, clock)
@@ -183,11 +175,12 @@ final class JdbcAccounts(
       view.identity.sessionId.map { session =>
         new SensitiveAccess[Future, Page] {
           def authorize(purpose: Purpose, page: Page): Future[Audience] =
-            persistence.authorize(view).flatMap {
-              case Right(current) if purpose == RecoveryResults.purpose && current.sessionId.contains(session) =>
-                Future.successful(Audience.fromUuid(session))
-              case _ => Future.failed(new SessionAccessDenied)
-            }
+            if (purpose == RecoveryResults.purpose)
+              persistence.withSuccessorCompletion(view)((_, _) => Audience.fromUuid(session)).flatMap {
+                case Right(audience) => Future.successful(audience)
+                case Left(_)         => Future.failed(new SessionAccessDenied)
+              }
+            else Future.failed(new SessionAccessDenied)
         }
       }
   )
@@ -372,6 +365,7 @@ final class JdbcAccounts(
             DomainPolicy.challengeReference(clock(), ceremony.expiresAt)
           )
           persistence.bindReplacementChallenge(ceremony, challenge).flatMap {
+            case Left(BrowserFailure.Used) => Future.successful(SessionReplacement.Unresolved(ceremony.id))
             case Left(_) =>
               Future.successful(SessionReplacement.Rejected("This security change expired or was revoked."))
             case Right(bound) =>
@@ -393,19 +387,16 @@ final class JdbcAccounts(
                         val time       = tx.now
                         if (
                           !current.enabled || current.version != observed.version || current.password != observed.password ||
-                          current.version == Long.MaxValue || bound.challenge != Some(challenge) ||
+                          bound.challenge != Some(challenge) ||
                           !DomainPolicy.challengeDeadline(challenge.reference).exists(time.isBefore) ||
                           generated.exists(value => !time.isBefore(value.record.expiresAt))
                         ) deny()
-                        val factor = change.get match {
-                          case SecurityChange.RegenerateRecovery => current.factor
-                          case SecurityChange.EnableFactor if current.factor.isEmpty =>
-                            Some(DomainPolicy.factorHash("123456"))
-                          case SecurityChange.ReplaceFactor if current.factor.nonEmpty =>
-                            Some(DomainPolicy.factorHash("654321"))
-                          case SecurityChange.DisableFactor if current.factor.nonEmpty => None
-                          case _                                                       => deny()
-                        }
+                        val changed = current
+                          .applySecurityChange(change.get)
+                          .fold(
+                            error => throw new OperationProtocolException(error),
+                            identity
+                          )
                         sql(
                           connection,
                           "INSERT INTO example_consumed_proof(ceremony,subject,challenge_reference) VALUES (?,?,?)"
@@ -416,10 +407,10 @@ final class JdbcAccounts(
                         }
                         sql(
                           connection,
-                          "UPDATE example_account SET version=version+1,factor_hash=? WHERE id=? AND version=?"
+                          "UPDATE example_account SET version=?,factor_hash=? WHERE id=? AND version=?"
                         ) { query =>
-                          query.setBytes(1, factor.map(_.toArray).orNull); query.setObject(2, current.id);
-                          query.setLong(3, current.version)
+                          query.setLong(1, changed.version); query.setBytes(2, changed.factor.map(_.toArray).orNull);
+                          query.setObject(3, current.id); query.setLong(4, current.version)
                           if (query.executeUpdate() != 1) deny()
                         }
                         sql(
@@ -437,7 +428,7 @@ final class JdbcAccounts(
                           "INSERT INTO example_session(id,completion,subject,version,enabled,expires_at) VALUES (?,?,?,?,TRUE,?)"
                         ) { query =>
                           query.setObject(1, session); query.setObject(2, completion); query.setObject(3, current.id)
-                          query.setLong(4, current.version + 1L); query.setTimestamp(5, Timestamp.from(expires));
+                          query.setLong(4, changed.version); query.setTimestamp(5, Timestamp.from(expires));
                           query.executeUpdate()
                         }
                         sql(connection, "DELETE FROM example_recovery_code WHERE subject=?") { query =>
