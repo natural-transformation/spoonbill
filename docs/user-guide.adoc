@@ -1,10 +1,10 @@
-= Spoonbill 12 User Guide
+= Spoonbill 13 User Guide
 Aleksey Fomkin <a@fomkin.org>
 :source-highlighter: highlight.js
 :sectnums:
 :toc:
-:version: 12.0.0
-:scala-version: 3.3.8
+:version: 13.0.0
+:scala-version: 3.3.9
 :code: https://github.com/natural-transformation/spoonbill/blob/v{version}/
 // The {code} links follow the release tag. When :version: changes, check that every
 // linked path exists in the tagged tree; files can move between releases.
@@ -28,6 +28,12 @@ Presentation state is distinct from domain storage and authentication authority.
 The browser remains an untrusted input source. For account-bearing applications,
 use the guarded authentication integration described in <<authentication>>.
 The small public examples below intentionally have no accounts.
+
+Version 13 moves `spoonbill-pekko` to Pekko 2.0.0 and Pekko HTTP 2.0.1, which
+are not binary compatible with Pekko 1, and builds with Scala 3.3.9. Move Pekko
+applications to Pekko 2, upgrade every Spoonbill module together and recompile
+consumers. Applications without `spoonbill-pekko` need no code change. See
+link:../CHANGELOG.md#1300--2026-12-03[the 13.0.0 changelog].
 
 Version 12 changes packages and value types, service and JDBC ownership
 configuration, and the PostgreSQL browser-authentication schema. The standalone
@@ -94,7 +100,7 @@ scalaVersion := "{scala-version}"
 libraryDependencies += "com.natural-transformation" %% "spoonbill-standalone" % "{version}"
 ----
 
-Use `sbt.version=1.10.7` in `project/build.properties`, matching this release's
+Use `sbt.version=2.1.2` in `project/build.properties`, matching this release's
 build. Save an application below under `src/main/scala/`. Enter that application's
 Nix environment before running sbt. If you are deliberately reusing the Spoonbill
 checkout's environment, run this from the application directory, replacing the

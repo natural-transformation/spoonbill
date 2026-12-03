@@ -32,14 +32,16 @@ database adapter is shipped.
 
 ```scala
 // build.sbt
-libraryDependencies += "com.natural-transformation" %% "spoonbill" % "12.0.0"
+libraryDependencies += "com.natural-transformation" %% "spoonbill" % "13.0.0"
 ```
 
-The latest release is [Spoonbill 12.0.0](https://github.com/natural-transformation/spoonbill/releases/tag/v12.0.0),
+The latest release is [Spoonbill 13.0.0](https://github.com/natural-transformation/spoonbill/releases/tag/v13.0.0),
 published for Scala 3. Upgrade every Spoonbill module together and recompile
-consumers. The [12.0 migration guide](docs/migration-v12.md) covers packages,
-value types, session and JDBC ownership modes, and the PostgreSQL V8 schema
-upgrade. Deployments older than 11 apply the
+consumers. Version 13 moves `spoonbill-pekko` to Pekko 2 and Pekko HTTP 2.0.1;
+see the [13.0.0 changelog](CHANGELOG.md#1300--2026-12-03). Deployments older
+than 12 apply the [12.0 migration guide](docs/migration-v12.md) first. It covers
+packages, value types, session and JDBC ownership modes, and the PostgreSQL V8
+schema upgrade. Deployments older than 11 apply the
 [11.0 migration guide](docs/migration-v11.md) first. When upgrading from
 before 10, also follow the [10.0 migration guide](docs/migration-v10.md). Its
 V7 schema cutover applies to all JDBC deployments, including inline-only
