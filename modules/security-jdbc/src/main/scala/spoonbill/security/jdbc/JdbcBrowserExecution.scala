@@ -66,9 +66,14 @@ private[jdbc] final class JdbcBrowserExecution[F[_], P](context: JdbcBrowserCont
    *    `recoverF`, which also sees a hook failure in that `map`. A failure in
    *    an outer continuation may end the returned effect early, but the lane
    *    stays entered until the body has settled.
+   *  - `afterFinish` runs once, right after the lane is finished, and only for
+   *    an admitted call. A caller that guards its own work with a claim
+   *    releases it there, so the claim is never free while the lane still
+   *    holds the slot.
    */
   def owned[A](
-    lane: Lane = Lane.Ordinary
+    lane: Lane = Lane.Ordinary,
+    afterFinish: () => Unit = () => ()
   )(body: => F[Either[TransactionFailure, A]]): F[Either[TransactionFailure, A]] =
     F.uncancelable {
       F.delayAsync {
@@ -90,7 +95,7 @@ private[jdbc] final class JdbcBrowserExecution[F[_], P](context: JdbcBrowserCont
           case Some(error) => F.pure(Left(TransactionFailure.Rejected(error)))
           case None =>
             val released        = new AtomicBoolean()
-            def release(): Unit = if (released.compareAndSet(false, true)) finish(lane)
+            def release(): Unit = if (released.compareAndSet(false, true)) { finish(lane); afterFinish() }
             // A body that throws while it is built never runs: finish the lane before the failure goes on. Any
             // throwable counts, an interrupted submission (InterruptedException is not NonFatal) included.
             val started =

@@ -5389,6 +5389,71 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       points should be > 1
     }
 
+  it should "let a maintenance tick that meets another in any continuation succeed when the cleanup lane has one slot" in Using
+    .resource(new Fixture(exclusive = false, held = true)) { db =>
+      // The hook pauses the first tick at one continuation, on whichever thread runs it; it never throws.
+      val calls         = new AtomicInteger()
+      val pauseAt       = new AtomicInteger(-1)
+      val pausedLatch   = new AtomicReference(new CountDownLatch(1))
+      val resumeLatch   = new AtomicReference(new CountDownLatch(1))
+      val resumedInTime = new AtomicBoolean(true)
+      def observe(): Unit =
+        if (calls.incrementAndGet() == pauseAt.get()) {
+          pauseAt.set(-1)
+          pausedLatch.get().countDown()
+          if (!resumeLatch.get().await(10, TimeUnit.SECONDS)) resumedInTime.set(false)
+        }
+      given Effect[Future] = Effect.future(Effect.FutureInstrumentation(continuation = Some(() => observe())))
+      /*
+       * On a fresh provider with one cleanup slot, a first tick paused at
+       * its `position`-th continuation. Meanwhile a second tick must succeed:
+       * it finds maintenance claimed and returns, or runs a pass of its own.
+       * A claim freed before the lane used to let it claim maintenance and
+       * find the slot still taken, which it reported as a storage failure.
+       * After both, a third tick runs a transaction. False when the first
+       * tick finished before its `position`-th continuation.
+       */
+      def pausedAt(position: Int): Boolean = {
+        val paused = new CountDownLatch(1)
+        val resume = new CountDownLatch(1)
+        pausedLatch.set(paused)
+        resumeLatch.set(resume)
+        val runner = new CountingRunner[Future](db.source)
+        val provider = new JdbcBrowserPersistence[Future, String](
+          db.source, ExecutionContext.global, db.realm, "session", () => db.clock.get(),
+          JdbcOwnershipMode.SharedHeld(db.heldHostSessions), db.credentialVault,
+          limits = BrowserPersistenceLimits(pendingJobs = 1), existingRunner = Some(runner)
+        )
+        calls.set(0)
+        pauseAt.set(position)
+        // Off the test thread, so a pause while the tick is built holds only that thread.
+        val first    = Future(provider.maintenance())(ExecutionContext.global).flatten
+        val deadline = System.nanoTime() + 20.seconds.toNanos
+        while (paused.getCount != 0 && !first.isCompleted && System.nanoTime() < deadline) Thread.sleep(1)
+        val reached = paused.getCount == 0
+        // A tick that finished first must not pause the ticks below.
+        if (!reached) pauseAt.set(-1)
+        withClue(s"Paused at continuation $position: ") {
+          val second = Try(await(provider.maintenance()))
+          resume.countDown()
+          Await.ready(first, 20.seconds)
+          first.value.get shouldBe a[Success[?]]
+          second shouldBe a[Success[?]]
+          resumedInTime.get() shouldBe true
+          while (provider.admittedOperations != 0 && System.nanoTime() < deadline) Thread.sleep(5)
+          provider.admittedOperations shouldBe 0
+          val before = runner.transactions.get()
+          await(provider.maintenance())
+          runner.transactions.get() shouldBe before + 1
+          Await.result(provider.close(), 10.seconds)
+        }
+        reached
+      }
+      val points = Iterator.from(1).takeWhile(pausedAt).size
+      info(s"Continuations of one maintenance tick: $points")
+      points should be > 1
+    }
+
   it should "leave the same session usable after a cancellation at any scheduling point of its initialization" in Using
     .resource(new Fixture(exclusive = false, held = true)) { db =>
       import cats.effect.unsafe.implicits.global as runtime
