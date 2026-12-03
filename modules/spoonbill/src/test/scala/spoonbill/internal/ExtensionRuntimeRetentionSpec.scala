@@ -104,9 +104,14 @@ class ExtensionRuntimeRetentionSpec extends AnyFlatSpec with Matchers {
       export Effect.futureEffect.{
         pure, delay, uncancelable, fail, unit, never, fromTry,
         promise, promiseF, flatMap, map, recover, recoverF, start,
-        blocking, fork, sequence, runAsync, run, toFuture
+        blocking, fork, sequence, run, toFuture
       }
       var untilRefusal = 0
+      var observations = 0
+      def runAsync[A](value: Future[A])(callback: Either[Throwable, A] => Unit): Unit = {
+        observations += 1
+        Effect.futureEffect.runAsync(value)(callback)
+      }
       override def delayAsync[A](operation: => Future[A]): Future[A] = {
         if (untilRefusal > 0) {
           untilRefusal -= 1
@@ -136,9 +141,11 @@ class ExtensionRuntimeRetentionSpec extends AnyFlatSpec with Matchers {
     worker.drain()
     // The check starts, then the effect wrapper rejects the sole call before
     // evaluating its by-name body. SerialLane still owns the rejected step.
+    val before = effect.observations
     effect.untilRefusal = 2
     runtime.message("message")
     worker.drain()
+    effect.observations shouldBe before + 1
     called shouldBe false
     runtime.pending shouldBe 0
     runtime.retainedDelivery shouldBe false

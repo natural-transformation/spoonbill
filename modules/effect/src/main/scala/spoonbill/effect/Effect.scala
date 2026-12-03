@@ -92,6 +92,13 @@ object Effect {
 
   def apply[F[_]: Effect]: Effect[F] = implicitly[Effect[F]]
 
+  /** Observe a delayed lane step without allocating its known Unit success. */
+  private[spoonbill] def runAsyncUnit[F[_]](effect: Effect[F])(step: F[Unit])(complete: Promise[Unit]): Unit =
+    effect match {
+      case default: DefaultFutureEffect => default.runAsyncUnit(step)(complete)
+      case _                            => effect.runAsync(step)(complete)
+    }
+
   /**
    * Optional instrumentation for the fixed built-in Future implementation.
    * Startup hooks run synchronously on the caller of `start`: `beforeStart`
@@ -199,6 +206,14 @@ object Effect {
   }
 
   private final class DefaultFutureEffect extends BuiltinFutureEffect(FutureInstrumentation()) {
+    private val unitSuccess: Either[Throwable, Unit] = Right(())
+
+    def runAsyncUnit(step: Future[Unit])(complete: Promise[Unit]): Unit =
+      step.onComplete {
+        case Success(_)     => complete(unitSuccess)
+        case Failure(error) => complete(Left(error))
+      }(BuiltinFutureEffect.immediate)
+
     override def start[A](create: => Future[A])(implicit ec: ExecutionContext): Future[Fiber[Future, A]] = {
       val f = Future(create)(ec).flatten
       Future.successful {

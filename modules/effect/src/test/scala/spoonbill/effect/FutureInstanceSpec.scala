@@ -147,4 +147,119 @@ class FutureInstanceSpec extends AnyFlatSpec with Matchers {
       "new spoonbill.effect.Effect.BuiltinFutureEffect(spoonbill.effect.Effect.FutureInstrumentation()) {}"
     )
   }
+
+  "Unit observation" should "observe singleton and distinct completed steps once on the caller" in {
+    val distinct = Promise.successful(()).future
+    (distinct eq Future.unit) shouldBe false
+    val caller = Thread.currentThread()
+    for (step <- List(Future.unit, distinct)) {
+      var constructions = 0
+      val results = ArrayBuffer.empty[Either[Throwable, Unit]]
+      Effect.runAsyncUnit(Effect.futureEffect)(Effect.futureEffect.delayAsync {
+        constructions += 1
+        step
+      }) { result =>
+        Thread.currentThread() should be theSameInstanceAs caller
+        results += result
+        ()
+      }
+      constructions shouldBe 1
+      results.toList shouldBe List(Right(()))
+    }
+  }
+
+  it should "observe pending success and failure on their completing thread" in {
+    val failure = new IllegalStateException("pending")
+    for (outcome <- List(Right(()), Left(failure))) {
+      val step = Promise[Unit]()
+      val seen = Promise[(Thread, Either[Throwable, Unit])]()
+      Effect.runAsyncUnit(Effect.futureEffect)(Effect.futureEffect.delayAsync(step.future)) { result =>
+        seen.success(Thread.currentThread() -> result)
+        ()
+      }
+      seen.isCompleted shouldBe false
+      val worker = new Thread(() => { step.complete(outcome.toTry); () })
+      worker.start()
+      await(seen.future) shouldBe (worker -> outcome)
+      worker.join()
+    }
+  }
+
+  it should "retain construction normalization and flattening" in {
+    def observe(step: => Future[Unit]): Either[Throwable, Unit] = {
+      val seen = Promise[Either[Throwable, Unit]]()
+      Effect.runAsyncUnit(Effect.futureEffect)(Effect.futureEffect.delayAsync(step)) { result =>
+        seen.success(result)
+        ()
+      }
+      await(seen.future)
+    }
+    val failure = new IllegalStateException("step")
+    observe(throw failure) shouldBe Left(failure)
+    observe(Future.failed(failure)) shouldBe Left(failure)
+    for (fatal <- List(new InterruptedException("interrupted"), new AssertionError("assertion"))) {
+      val result = observe(throw fatal).left.toOption.get
+      result shouldBe a[ExecutionException]
+      result.getCause should be theSameInstanceAs fatal
+    }
+    observe(null).left.toOption.get shouldBe a[NullPointerException]
+    observe(throw new scala.runtime.NonLocalReturnControl(new Object, Future.failed[Unit](failure))) shouldBe Left(failure)
+  }
+
+  it should "report observer exceptions through the default execution context" in {
+    for (step <- List(Future.unit, Future.failed[Unit](new IllegalStateException("step")))) {
+      var reports = 0
+      val callbackError = new IllegalStateException("observer") {
+        override def printStackTrace(): Unit = { reports += 1 }
+      }
+      Effect.runAsyncUnit(Effect.futureEffect)(Effect.futureEffect.delayAsync(step))(_ => throw callbackError)
+      reports shouldBe 1
+    }
+  }
+
+  it should "retain instrumented construction and flattening hooks" in {
+    val events = ArrayBuffer.empty[String]
+    val effect = Effect.future(Effect.FutureInstrumentation(continuation = Some(() => { events += "hook"; () })))
+    Effect.runAsyncUnit(effect)(effect.delayAsync { events += "step"; Future.unit }) { result =>
+      result shouldBe Right(())
+      events += "callback"
+      ()
+    }
+    events.toList shouldBe List("hook", "step", "hook", "callback")
+  }
+
+  it should "use a custom instance's delayAsync and runAsync, including startup refusal" in {
+    val events = ArrayBuffer.empty[String]
+    val refused = new IllegalStateException("refused observation")
+    final class ObservingEffect extends Effect[Future] {
+      export Effect.futureEffect.{
+        pure, delay, uncancelable, fail, unit, never, fromTry,
+        promise, promiseF, flatMap, map, recover, recoverF, start,
+        blocking, fork, sequence, run, toFuture
+      }
+      var refuse = false
+      override def delayAsync[A](operation: => Future[A]): Future[A] = {
+        events += "delayAsync"
+        super.delayAsync(operation)
+      }
+      def runAsync[A](value: Future[A])(callback: Either[Throwable, A] => Unit): Unit = {
+        events += "runAsync"
+        if (refuse) throw refused
+        Effect.futureEffect.runAsync(value)(callback)
+      }
+    }
+    val effect = new ObservingEffect
+    Effect.runAsyncUnit(effect)(effect.delayAsync { events += "step"; Future.unit }) { result =>
+      result shouldBe Right(())
+      events += "callback"
+      ()
+    }
+    events.toList shouldBe List("delayAsync", "step", "runAsync", "callback")
+    events.clear()
+    effect.refuse = true
+    intercept[IllegalStateException] {
+      Effect.runAsyncUnit(effect)(effect.delayAsync { events += "step"; Future.unit })(_ => fail("unexpected callback"))
+    } should be theSameInstanceAs refused
+    events.toList shouldBe List("delayAsync", "step", "runAsync")
+  }
 }

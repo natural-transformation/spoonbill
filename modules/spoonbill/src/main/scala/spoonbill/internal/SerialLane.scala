@@ -116,7 +116,7 @@ private[internal] final class SerialLane[F[_]: Effect, A <: AnyRef](
       else {
         val step = new AtomicInteger(Started)
         try
-          Effect[F].runAsync(Effect[F].delayAsync(handle(item))) { result =>
+          Effect.runAsyncUnit(Effect[F])(Effect[F].delayAsync(handle(item))) { result =>
             result.left.foreach(error => guard(failed(item, error)))
             // The handler settled after this loop returned. Go on in a new task,
             // not on the thread that settled it.
