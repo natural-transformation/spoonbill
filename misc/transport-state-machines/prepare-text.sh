@@ -9,7 +9,7 @@ fixture="${3:-$here/TextAccumulatorBenchmark.scala}"
 mkdir -p "$(dirname -- "$output")"
 (cd "$checkout" && sbt --batch --supershell=false -Dsbt.server.autostart=false \
   "set web / Test / unmanagedSources += file(\"$fixture\")" \
-  'web/Test/compile' "$(classpath_command "$checkout" web/Test)") > "$output.compile.log" 2>&1
+  'web/Test/compile' "$(classpath_command . web/Test)") > "$output.compile.log" 2>&1
 node - "$output.compile.log" "$output" <<'NODE'
 const fs = require('node:fs');
 const log = fs.readFileSync(process.argv[2], 'utf8');

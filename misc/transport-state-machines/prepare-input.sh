@@ -13,7 +13,7 @@ access="$here/input-access/$layout/SetupInputAccess.scala"
 mkdir -p "$(dirname -- "$output")"
 (cd "$checkout" && sbt --batch --supershell=false -Dsbt.server.autostart=false \
   "set standalone / Test / unmanagedSources ++= Seq(file(\"$fixture\"), file(\"$access\"))" \
-  'standalone/Test/compile' "$(classpath_command "$checkout" standalone/Test)") > "$output.compile.log" 2>&1
+  'standalone/Test/compile' "$(classpath_command . standalone/Test)") > "$output.compile.log" 2>&1
 node - "$output.compile.log" "$output" <<'NODE'
 const fs = require('node:fs');
 const log = fs.readFileSync(process.argv[2], 'utf8');

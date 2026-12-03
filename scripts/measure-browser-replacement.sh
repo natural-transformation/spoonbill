@@ -121,7 +121,7 @@ compile() {
   (
     cd "$directory"
     nix develop --no-write-lock-file --command sbt --batch --supershell=false -Dsbt.server.autostart=false \
-      'browserAuthExample/compile' "$(classpath_command "$directory" browserAuthExample/Runtime)"
+      'browserAuthExample/compile' "$(classpath_command . browserAuthExample/Runtime)"
   ) > "$output_root/$label-compile.log" 2>&1 || {
     tail -n 80 "$output_root/$label-compile.log" >&2
     return 1

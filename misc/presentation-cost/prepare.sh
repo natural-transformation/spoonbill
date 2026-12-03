@@ -25,7 +25,7 @@ sources="$sources, file(\"$here/../performance-support/$fences/BenchmarkFences.s
 mkdir -p "$(dirname -- "$output")"
 (cd "$checkout" && sbt --batch --supershell=false -Dsbt.server.autostart=false \
   "set spoonbill / Test / unmanagedSources := Seq($sources)" \
-  'spoonbill/Test/compile' "$(classpath_command "$checkout" spoonbill/Test)") > "$output.compile.log" 2>&1
+  'spoonbill/Test/compile' "$(classpath_command . spoonbill/Test)") > "$output.compile.log" 2>&1
 node - "$output.compile.log" "$frozen" "$output" <<'NODE'
 const fs = require('node:fs');
 const path = require('node:path');
