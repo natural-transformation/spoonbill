@@ -1,0 +1,110 @@
+import SpoonbillCore.Capacity
+import SpoonbillCore.Records
+import SpoonbillCore.Tables.Codec
+
+/-! # Tables of the limits, the retention policy and the capacity warnings -/
+
+namespace SpoonbillCore.Tables
+
+open Capacity
+
+/-- The defaults of `BrowserPersistenceLimits`. -/
+def defaultLimits : Limits :=
+  { retainedCeremonies := 32768, ceremoniesPerBinding := 16, retainedBindings := 32768,
+    retainedViews := 131072, activeViewsPerBinding := 16, deliveryMaterials := 1024, maxDeliveries := 3,
+    pendingJobs := 256, ceremonySeconds := 120, deliverySeconds := 60, anonymousBindings := 1024 }
+
+def limitsText (limits : Limits) : List String :=
+  [long limits.retainedCeremonies, long limits.ceremoniesPerBinding, long limits.retainedBindings,
+    long limits.retainedViews, long limits.activeViewsPerBinding, long limits.deliveryMaterials,
+    long limits.maxDeliveries, long limits.pendingJobs, long limits.ceremonySeconds,
+    long limits.deliverySeconds, long limits.anonymousBindings]
+
+/-- The warnings: `name:used:limit:exhausted` for each, comma-separated. -/
+def warningsText (warnings : List (String × Int × Int)) : String :=
+  ",".intercalate (warnings.map fun warning =>
+    s!"{warning.1}:{long warning.2.1}:{long warning.2.2}:{bool (exhausted warning.2.1 warning.2.2)}")
+
+def capacity : Array String := Id.run do
+  let mut out := #[]
+  let percents : List Int := [-1, 0, 1, 50, 80, 99, 100, 101]
+  -- One count and one limit for all seven resources.
+  for limit in ([1, 2, 3, 7, 16, 100, 1024, 32768, maxInt] : List Int) do
+    let limits : Limits :=
+      { defaultLimits with
+        retainedCeremonies := limit, ceremoniesPerBinding := limit, retainedBindings := limit,
+        retainedViews := limit, activeViewsPerBinding := limit, deliveryMaterials := limit,
+        anonymousBindings := limit }
+    for atPercent in percents do
+      let warnAt := threshold limit atPercent
+      for used in ([minLong, -1, 0, 1, warnAt - 1, warnAt, warnAt + 1, limit - 1, limit, limit + 1,
+          maxLong] : List Int) do
+        let usage : Usage :=
+          { retainedBindings := used, retainedViews := used, retainedCeremonies := used,
+            deliveryMaterials := used, maxActiveViewsPerBinding := used, maxCeremoniesPerBinding := used,
+            anonymousBindings := used, limits }
+        out := out.push (row ["warnings", long used, long limit, long atPercent,
+          orThrows warningsText (usage.warnings atPercent)])
+  -- A count of its own for each resource, against the default limits: the names and their order.
+  for step in ([0, 1, 2, 3, 4, 5, 6, 7] : List Nat) do
+    let pick (index : Nat) (limit : Int) : Int := if index = step then limit else 0
+    let usage : Usage :=
+      { retainedBindings := pick 0 32768, retainedViews := pick 1 131072, retainedCeremonies := pick 2 32768,
+        deliveryMaterials := pick 3 1024, maxActiveViewsPerBinding := pick 4 16,
+        maxCeremoniesPerBinding := pick 5 16, anonymousBindings := pick 6 1024, limits := defaultLimits }
+    out := out.push (row ["warningsEach", long usage.retainedBindings, long usage.retainedViews,
+      long usage.retainedCeremonies, long usage.deliveryMaterials, long usage.maxActiveViewsPerBinding,
+      long usage.maxCeremoniesPerBinding, long usage.anonymousBindings,
+      orThrows warningsText (usage.warnings 80)])
+  -- A limit of its own for each resource. One resource at a time stands just below its threshold
+  -- and at it, so a warning that read another resource's limit would start at another count.
+  let distinct : Limits :=
+    { defaultLimits with
+      retainedCeremonies := 10, ceremoniesPerBinding := 20, retainedBindings := 30, retainedViews := 40,
+      activeViewsPerBinding := 50, deliveryMaterials := 60, anonymousBindings := 70 }
+  for atPercent in ([50, 80, 100] : List Int) do
+    for step in ([0, 1, 2, 3, 4, 5, 6] : List Nat) do
+      for offset in ([-1, 0] : List Int) do
+        let pick (index : Nat) (limit : Int) : Int :=
+          if index = step then threshold limit atPercent + offset else 0
+        let usage : Usage :=
+          { retainedBindings := pick 0 30, retainedViews := pick 1 40, retainedCeremonies := pick 2 10,
+            deliveryMaterials := pick 3 60, maxActiveViewsPerBinding := pick 4 50,
+            maxCeremoniesPerBinding := pick 5 20, anonymousBindings := pick 6 70, limits := distinct }
+        out := out.push (row (["warningsDistinct", long usage.retainedBindings, long usage.retainedViews,
+          long usage.retainedCeremonies, long usage.deliveryMaterials, long usage.maxActiveViewsPerBinding,
+          long usage.maxCeremoniesPerBinding, long usage.anonymousBindings] ++ limitsText distinct ++
+          [long atPercent, orThrows warningsText (usage.warnings atPercent)]))
+  -- Each limit at zero, at one and negative, the others at their default.
+  for value in ([0, 1, -1] : List Int) do
+    for limits in ([
+        { defaultLimits with retainedCeremonies := value }, { defaultLimits with ceremoniesPerBinding := value },
+        { defaultLimits with retainedBindings := value }, { defaultLimits with retainedViews := value },
+        { defaultLimits with activeViewsPerBinding := value }, { defaultLimits with deliveryMaterials := value },
+        { defaultLimits with maxDeliveries := value }, { defaultLimits with pendingJobs := value },
+        { defaultLimits with ceremonySeconds := value }, { defaultLimits with deliverySeconds := value },
+        { defaultLimits with anonymousBindings := value }] : List Limits) do
+      out := out.push (row (["limits"] ++ limitsText limits ++ [orThrows (fun _ => "valid") limits.make]))
+  -- Each retention window at its bounds, the others at their default.
+  for value in ([0, 1, oneYear, oneYear + 1, -1] : List Int) do
+    for index in ([0, 1, 2, 3, 4] : List Nat) do
+      let pick (position : Nat) (standard : Int) : Int := if position = index then value else standard
+      let windows : List Int := [pick 0 600, pick 1 3600, pick 2 120, pick 3 86400, pick 4 30]
+      out := out.push (row (["retention"] ++ windows.map long ++
+        [orThrows (fun _ => "valid")
+          (Retention.make (pick 0 600) (pick 1 3600) (pick 2 120) (pick 3 86400) (pick 4 30))]))
+  -- The two records of `BrowserModels.scala` that check a subject, a reference and versions.
+  let texts : List Text := [⟨1, 7⟩, ⟨0, 0⟩, ⟨1, 1⟩, ⟨1, 256⟩, ⟨1, 257⟩]
+  let versions : List Int := [0, -1, 7, maxLong]
+  for subject in texts do
+    for first in versions do
+      for second in versions do
+        out := out.push (row ["hostPrincipal", s!"s{subject.n}x{subject.length}", long first, long second,
+          orThrows (fun _ => "valid") (Records.HostPrincipal.make subject first second)])
+        for reference in texts do
+          out := out.push (row ["browserChallenge", s!"s{subject.n}x{subject.length}", long first,
+            long second, s!"s{reference.n}x{reference.length}",
+            orThrows (fun _ => "valid") (Records.Challenge.make subject first second reference)])
+  return out
+
+end SpoonbillCore.Tables

@@ -1,0 +1,75 @@
+name: Core formal probes
+
+# The probes change the sources of the pure core one step at a time, in a copy
+# of the repository, and check that the formal check notices each change. They
+# take far longer than the check itself, so they run only when the core, its
+# formal check or the probes change, and on request.
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'modules/core/**'
+      - 'misc/core-formal-probes/**'
+      - 'scripts/verify-core-formal.sh'
+      - 'build.sbt'
+      - 'project/**'
+      - 'flake.nix'
+      - 'flake.lock'
+      - '.github/workflows/core-formal-probes.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'modules/core/**'
+      - 'misc/core-formal-probes/**'
+      - 'scripts/verify-core-formal.sh'
+      - 'build.sbt'
+      - 'project/**'
+      - 'flake.nix'
+      - 'flake.lock'
+      - '.github/workflows/core-formal-probes.yml'
+  workflow_dispatch:
+
+# The sbt launcher reads JAVA_OPTS. Worker JVMs keep their own stdout/stderr protocol.
+env:
+  JAVA_OPTS: -Dsbt.repository.config=${{ github.workspace }}/.github/sbt-repositories -Dsbt.override.build.repos=true
+  # How long a probe waits for one answer of sbt. Its first answer includes a
+  # cold compilation of the core in the probe's copy of the repository, which
+  # can take a hosted runner longer than the five minutes of the default.
+  PROBE_ANSWER_SECONDS: 900
+
+jobs:
+  probes:
+    runs-on: ubuntu-latest
+    # About twenty minutes of sbt and Lean work on a laptop, in one sbt session
+    # per probe. A hosted runner is slower and downloads the Lean toolchain first.
+    timeout-minutes: 120
+
+    steps:
+    - name: Check out repository
+      uses: actions/checkout@v3
+
+    - name: Install Nix (with flake support)
+      uses: cachix/install-nix-action@v20
+      with:
+        extra_nix_config: sandbox = true
+
+    - name: Verify the core and print the decision tables
+      # The probes of the Scala sources read the tables that this step leaves.
+      run: |
+        env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop .#formal --no-write-lock-file --command \
+          bash scripts/verify-core-formal.sh
+
+    - name: Plant each listed defect in the Scala sources
+      run: nix develop --no-write-lock-file --command node misc/core-formal-probes/scala-mutants.mjs
+
+    - name: Move every bound of the Scala sources by one step
+      run: nix develop --no-write-lock-file --command node misc/core-formal-probes/boundary-sweep.mjs
+
+    - name: Drop every condition of the Scala sources
+      run: nix develop --no-write-lock-file --command node misc/core-formal-probes/condition-sweep.mjs
+
+    - name: Plant each listed defect in a copy of the Lean models
+      run: nix develop --no-write-lock-file --command node misc/core-formal-probes/lean-mutants.mjs
+
+    - name: Plant each fault that the verification script must refuse
+      run: nix develop .#formal --no-write-lock-file --command bash misc/core-formal-probes/check-the-checks.sh

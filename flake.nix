@@ -49,6 +49,14 @@
           SPOONBILL_PLAYWRIGHT_EGL_VENDOR = nixpkgs.lib.optionalString newPkgs.stdenv.isLinux
             "${newPkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json";
         };
+        # Lean checks the models and proofs of the pure core in
+        # modules/core/formal. The check also runs the Scala code against the
+        # models, so this shell has sbt and the JDK too. Lean stays out of the
+        # default shell: no other job needs its closure.
+        devShells.formal = newPkgs.mkShell {
+          nativeBuildInputs = with newPkgs; [ sbt jdk lean4 ];
+          SBT_OPTS = config.devShells.default.SBT_OPTS;
+        };
         # Minimal profiling shell supplying Playwright and GNU time for
         # scripts/measure-browser-replacement.sh.
         devShells.profiling = newPkgs.mkShell {

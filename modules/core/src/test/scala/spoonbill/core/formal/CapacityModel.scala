@@ -1,0 +1,102 @@
+package spoonbill.core.formal
+
+import Codec.*
+import spoonbill.core.auth.*
+
+/**
+ * The limits, the retention policy, the capacity warnings and the checked
+ * records against their models.
+ */
+private[formal] object CapacityModel {
+  private def show(warnings: Vector[BrowserCapacityWarning]): String =
+    warnings.map(warning => s"${warning.resource}:${warning.used}:${warning.limit}:${warning.exhausted}").mkString(",")
+
+  /** The seven counts that have a limit, in the order of the table's cells. */
+  private def usage(counts: Vector[Long], limits: BrowserPersistenceLimits): BrowserPersistenceUsage = {
+    if (counts.size != 7) sys.error(s"Expected seven counts: $counts")
+    BrowserPersistenceUsage(
+      retainedBindings = counts(0),
+      retainedViews = counts(1),
+      // The active views have no limit, so no warning reads them.
+      activeViews = 0L,
+      retainedCeremonies = counts(2),
+      deliveryMaterials = counts(3),
+      maxActiveViewsPerBinding = counts(4),
+      maxCeremoniesPerBinding = counts(5),
+      limits = limits,
+      anonymousBindings = counts(6)
+    )
+  }
+
+  /**
+   * The eleven limits, in the order of the table's cells. The constructor may
+   * refuse them.
+   */
+  private def limits(value: Vector[Long]): BrowserPersistenceLimits =
+    BrowserPersistenceLimits(
+      retainedCeremonies = value(0).toInt,
+      ceremoniesPerBinding = value(1).toInt,
+      retainedBindings = value(2).toInt,
+      retainedViews = value(3).toInt,
+      activeViewsPerBinding = value(4).toInt,
+      deliveryMaterials = value(5).toInt,
+      maxDeliveries = value(6).toInt,
+      pendingJobs = value(7).toInt,
+      ceremonySeconds = value(8),
+      deliverySeconds = value(9),
+      anonymousBindings = value(10).toInt
+    )
+
+  val table: ModelTable = ModelTable(
+    "capacity",
+    Map(
+      // One count and one limit for all seven resources.
+      "warnings" -> { row =>
+        val limit = long(row(1)).toInt
+        val limits = BrowserPersistenceLimits(
+          retainedCeremonies = limit,
+          ceremoniesPerBinding = limit,
+          retainedBindings = limit,
+          retainedViews = limit,
+          activeViewsPerBinding = limit,
+          deliveryMaterials = limit,
+          anonymousBindings = limit
+        )
+        val counted   = usage(Vector.fill(7)(long(row(0))), limits)
+        val atPercent = long(row(2)).toInt
+        built(counted.warnings(atPercent))(show)
+      },
+      "warningsEach" -> { row =>
+        val counted = usage(row.map(long), BrowserPersistenceLimits())
+        built(counted.warnings(80))(show)
+      },
+      // Seven counts, then a limit of its own for each resource, then the percentage.
+      "warningsDistinct" -> { row =>
+        val value = row.map(long)
+        if (value.size != 19) sys.error(s"Expected seven counts, eleven limits and a percentage: $row")
+        val counted = usage(value.take(7), limits(value.slice(7, 18)))
+        built(counted.warnings(value(18).toInt))(show)
+      },
+      "limits" -> { row =>
+        val value = row.map(long)
+        if (value.size != 11) sys.error(s"Expected eleven limits: $row")
+        built(limits(value))(_ => "valid")
+      },
+      "retention" -> { row =>
+        val value = row.map(long)
+        if (value.size != 5) sys.error(s"Expected five windows: $row")
+        built(BrowserRetentionPolicy(value(0), value(1), value(2), value(3), value(4)))(_ => "valid")
+      },
+      // The two records of `BrowserModels.scala` that check a subject, a reference and versions.
+      "hostPrincipal" -> { row =>
+        val (subject, securityVersion, policyVersion) = (text(row(0)), long(row(1)), long(row(2)))
+        built(HostPrincipal((), subject, securityVersion, policyVersion, java.time.Instant.EPOCH))(_ => "valid")
+      },
+      "browserChallenge" -> { row =>
+        val (subject, credentialVersion, policyVersion, reference) =
+          (text(row(0)), long(row(1)), long(row(2)), text(row(3)))
+        built(BrowserChallenge(subject, credentialVersion, policyVersion, reference))(_ => "valid")
+      }
+    )
+  )
+}

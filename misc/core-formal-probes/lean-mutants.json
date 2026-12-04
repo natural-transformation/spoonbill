@@ -1,0 +1,162 @@
+[
+  {
+    "file": "Deadlines.lean",
+    "from": "| some time, some limit => decide (time < limit)",
+    "to": "| some time, some limit => decide (time ≤ limit)"
+  },
+  {
+    "file": "Versions.lean",
+    "from": "if value = maxLong then .error .exhausted else .ok (ladd value 1)",
+    "to": "if value = maxLong + 1 then .error .exhausted else .ok (ladd value 1)"
+  },
+  {
+    "file": "BrowserSlot.lean",
+    "from": "{ generation := ladd slot.generation 1, current := session, replacement := none }",
+    "to": "{ generation := slot.generation, current := session, replacement := none }"
+  },
+  {
+    "file": "BrowserSlot.lean",
+    "from": "    else if slot.generation = maxLong then .error .exhausted\n    else .ok { slot with replacement := some handoff.ceremony }",
+    "to": "    else .ok { slot with replacement := some handoff.ceremony }"
+  },
+  {
+    "file": "BrowserSlot.lean",
+    "from": "if session = none ∨ slot.replacement ≠ none ∨ slot.generation ≠ expected then .error .denied",
+    "to": "if session = none ∨ slot.generation ≠ expected then .error .denied"
+  },
+  {
+    "file": "BrowserSlot.lean",
+    "from": "successor = none ∨ successor = predecessor ∨\n      ¬(slot.replacement ≠ none ∧ slot.replacement = usable ceremony) ∨",
+    "to": "successor = none ∨ successor = predecessor ∨"
+  },
+  {
+    "file": "ViewOwnership.lean",
+    "from": "| .ok () => .ok { record with epoch := releasedEpoch record.epoch, owner := none }",
+    "to": "| .ok () => .ok { record with epoch := record.epoch, owner := none }"
+  },
+  {
+    "file": "ViewOwnership.lean",
+    "from": "    else if record.epoch ≠ expectedEpoch then .error .staleEpoch\n",
+    "to": ""
+  },
+  {
+    "file": "ViewOwnership.lean",
+    "from": "| some owner => if owner ≠ fence.owner then .error .wrongOwner else .ok ()",
+    "to": "| some _ => .ok ()"
+  },
+  {
+    "file": "OperationAuthorization.lean",
+    "from": "    if grant.policy = .consumeOnAttempt then some .burned else none",
+    "to": "    none"
+  },
+  {
+    "file": "OperationAuthorization.lean",
+    "from": "  | .reserved owner _ => { grant with state := .reserved owner (some .revoked) }",
+    "to": "  | .reserved owner mark => { grant with state := .reserved owner mark }"
+  },
+  {
+    "file": "OperationAuthorization.lean",
+    "from": "        if before now (some grant.expiresAt) = false then .error .expired\n        else .ok ({ grant with state := .reserved invocation none }, .acquired)",
+    "to": "        .ok ({ grant with state := .reserved invocation none }, .acquired)"
+  },
+  {
+    "file": "BrowserCeremony.lean",
+    "from": "  if record.phase = .committed then record else { record with phase := .notCommitted }",
+    "to": "  { record with phase := .notCommitted }"
+  },
+  {
+    "file": "BrowserCeremony.lean",
+    "from": "  | .begun | .challenged => .ok { record with phase := .admitted }",
+    "to": "  | .begun | .challenged | .admitted => .ok { record with phase := .admitted }"
+  },
+  {
+    "file": "BrowserCeremony.lean",
+    "from": "    if record.phase ≠ .begun ∨ record.challenge ≠ none then .error .used",
+    "to": "    if record.challenge ≠ none then .error .used"
+  },
+  {
+    "file": "SensitivePresentation.lean",
+    "from": "  | .emitted => { presentation with phase := .closed reason .uncertain }",
+    "to": "  | .emitted => { presentation with phase := .closed reason .notSent }"
+  },
+  {
+    "file": "SensitivePresentation.lean",
+    "from": "      if before now (some presentation.expiresAt) = false ∨ before now (some presentation.issuedAt) = true\n",
+    "to": "      if before now (some presentation.expiresAt) = false\n"
+  },
+  {
+    "file": "SensitivePresentation.lean",
+    "from": "  | .closed _ _ => presentation\n  | .prepared =>",
+    "to": "  | .closed _ outcome => { presentation with phase := .closed reason outcome }\n  | .prepared =>"
+  },
+  {
+    "file": "ViewKey.lean",
+    "from": "| some device, some session => if key device session = text then some (key device session) else none",
+    "to": "| some device, some session => some (key device session)"
+  },
+  {
+    "file": "ViewKey.lean",
+    "from": "def key (device session : Str) : Str := decimal device.length ++ comma :: (device ++ session)",
+    "to": "def key (device session : Str) : Str := device ++ comma :: session"
+  },
+  {
+    "file": "ViewKey.lean",
+    "from": "  else [48 + n / 100, 48 + n / 10 % 10, 48 + n % 10]",
+    "to": "  else [48 + n / 100, 48 + n % 10]"
+  },
+  {
+    "file": "BrowserReplacement.lean",
+    "from": "      reservation.generation < maxLong ∧ generation = ladd reservation.generation 1 ∧\n        currentSessionId = .some (some reservation.successorSession) ∧ pendingAttempt = .none\n    let pending",
+    "to": "      generation = ladd reservation.generation 1 ∧\n        currentSessionId = .some (some reservation.successorSession) ∧ pendingAttempt = .none\n    let pending"
+  },
+  {
+    "file": "BrowserReplacement.lean",
+    "from": "    reservation.successorPrincipal.subject = reservation.predecessorHost.subject ∧\n    reservation.successorSession ≠ reservation.predecessorSession ∧\n",
+    "to": "    reservation.successorPrincipal.subject = reservation.predecessorHost.subject ∧\n"
+  },
+  {
+    "file": "BrowserReplacement.lean",
+    "from": "        if before now (some facts.predecessorHost.expiresAt) = false ∨\n            predecessorAuthorizedAfterMutation = true then .error .denied",
+    "to": "        if before now (some facts.predecessorHost.expiresAt) = false then .error .denied"
+  },
+  {
+    "file": "BrowserReplacement.lean",
+    "from": "            facts.ceremony.expiresAt < deadline ∨ facts.successorExpiresAt < deadline then .error .expired",
+    "to": "            facts.ceremony.expiresAt < deadline then .error .expired"
+  },
+  {
+    "file": "Capacity.lean",
+    "from": "def threshold (limit atPercent : Int) : Int := ldiv (ladd (lmul limit atPercent) 99) 100",
+    "to": "def threshold (limit atPercent : Int) : Int := ldiv (lmul limit atPercent) 100"
+  },
+  {
+    "file": "BrowserPolicy.lean",
+    "from": " ∧\n      (secureCookies = true ∨ parsed.host = some .loopback))",
+    "to": ")"
+  },
+  {
+    "file": "Sha256Digest.lean",
+    "from": "      some ((heap.allocate (heap.contents source)).1, { internal := (heap.allocate (heap.contents source)).2 })",
+    "to": "      some (heap, { internal := source })"
+  },
+  {
+    "file": "Sha256Digest.lean",
+    "from": "def Digest.bytes (digest : Digest) (heap : Heap) : Heap × Ref := heap.allocate (heap.contents digest.internal)",
+    "to": "def Digest.bytes (digest : Digest) (heap : Heap) : Heap × Ref := (heap, digest.internal)"
+  },
+  {
+    "file": "InvocationDecision.lean",
+    "from": "  | some .committed | some .notCommitted => .keepOutcome",
+    "to": "  | some .committed => .keepOutcome"
+  },
+  {
+    "file": "BrowserCeremony.lean",
+    "from": "  reconstitute id completionId bindingKey generation purpose expiresAt .none (some .begun)",
+    "to": "  reconstitute id completionId bindingKey (if generation = 1 then -1 else generation) purpose expiresAt .none (some .begun)"
+  },
+  {
+    "file": "OperationAuthorization.lean",
+    "from": "decide (definition.id = some grant.id ∧",
+    "to": "decide (definition.id.map (fun _ => grant.id) = some grant.id ∧"
+  }
+]
