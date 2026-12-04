@@ -181,6 +181,12 @@ of the probes. What it found, by kind, and what changed:
   that differs, or an exception that sbt reports, counts as a catch. A lost
   session is asked once more, and a choice of nothing is refused.
 
+The first run of the probes on GitHub then stopped at once. sbt colours its
+log lines where the variable `CI` is set, and the runner read plain text, so
+it did not see that the unchanged sources passed. It takes the colour codes
+out now, a test gives it coloured lines, and a failed first check says why.
+The runner had only run on a laptop until then.
+
 ### When to revisit
 
 - A verifier accepts the core's Scala sources as they are. Then it can prove

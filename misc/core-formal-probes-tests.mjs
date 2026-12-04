@@ -121,35 +121,40 @@ test('every record of unreachable.json names a change of the sources as they are
 });
 
 // The runner, with a stand-in for sbt. The stand-in answers as sbt does for
-// the commands of the probes. The unchanged source passes. For the changed
-// source it does what SBT_DOUBLE says.
+// the commands of the probes. The unchanged source passes, unless
+// SBT_BASELINE says otherwise. For the changed source it does what SBT_DOUBLE
+// says. With SBT_COLOUR it colours its log lines as sbt does when CI is set.
 const standIn = `#!${process.execPath}
 const {existsSync, readFileSync, writeFileSync} = require('node:fs');
 writeFileSync('sbt.pid', String(process.pid));
-const pass = () => console.log('fixture: 1 rows, 0 problems\\nThe Scala code agrees with the Lean models on 1 rows.\\n[success] elapsed time: 0 s');
+const colours = {info: '', success: '\\u001b[32m', error: '\\u001b[31m'};
+const coloured = line => line.replace(/^\\[(info|success|error)\\] (.*)$/, (whole, level, rest) =>
+  '\\u001b[0m[\\u001b[0m' + colours[level] + level + '\\u001b[0m] \\u001b[0m\\u001b[0m' + rest + '\\u001b[0m');
+const say = text => console.log(process.env.SBT_COLOUR ? text.split('\\n').map(coloured).join('\\n') : text);
+const pass = () => say('fixture: 1 rows, 0 problems\\nThe Scala code agrees with the Lean models on 1 rows.\\n[success] elapsed time: 0 s');
 let silent = false;
 require('node:readline').createInterface({input: process.stdin}).on('line', line => {
   if (silent) return;
   if (line.startsWith('core/Test/runMain')) {
     const changed = readFileSync('modules/core/src/main/scala/spoonbill/core/Fixture.scala', 'utf8').includes('val one = 2');
-    const mode = changed ? process.env.SBT_DOUBLE : 'pass';
+    const mode = changed ? process.env.SBT_DOUBLE : (process.env.SBT_BASELINE ?? 'pass');
     if (mode === 'exit' || (mode === 'exit-once' && !existsSync('exited'))) {
       writeFileSync('exited', '');
       process.exit(42);
     } else if (mode === 'hang') silent = true;
-    else if (mode === 'mismatch' || mode === 'exit-once') console.log('fixture: 1 rows, 1 problems\\n[error] 1 differences');
-    else if (mode === 'throw') console.log('[error] java.lang.ExceptionInInitializerError');
-    else if (mode === 'no-evidence') console.log('[error] (core / Test / runMain) failed');
-    else if (mode === 'compile') console.log('[error] (core / Compile / compileIncremental) Compilation failed');
+    else if (mode === 'mismatch' || mode === 'exit-once') say('fixture: 1 rows, 1 problems\\n[error] 1 differences');
+    else if (mode === 'throw') say('[error] java.lang.ExceptionInInitializerError');
+    else if (mode === 'no-evidence') say('[error] (core / Test / runMain) failed');
+    else if (mode === 'compile') say('[error] (core / Compile / compileIncremental) Compilation failed');
     else pass();
-  } else if (line === 'core/testFull') console.log('[info] Tests: succeeded 1, failed 0, canceled 0\\n[info] All tests passed.');
+  } else if (line === 'core/testFull') say('[info] Tests: succeeded 1, failed 0, canceled 0\\n[info] All tests passed.');
   else if (line === 'exit') process.exit(0);
-  else console.log('[error] Not a valid command: ' + line);
+  else say('[error] Not a valid command: ' + line);
 });
 `;
 
-/** A repository with one source and one change of it, and the stand-in as its sbt. */
-function fixture(records = []) {
+/** A repository with one source and one change of it, and the stand-in as its sbt. `settings` are more variables for the stand-in. */
+function fixture(records = [], settings = {}) {
   const home = mkdtempSync(join(tmpdir(), 'spoonbill-probes-'));
   const kit = join(home, 'misc/core-formal-probes');
   const source = join(home, 'modules/core/src/main/scala/spoonbill/core/Fixture.scala');
@@ -172,8 +177,11 @@ function fixture(records = []) {
   writeFileSync(join(home, 'bin/sbt'), standIn);
   chmodSync(join(home, 'bin/sbt'), 0o755);
   const command = [join(kit, 'one-change.mjs')];
+  // The stand-in answers at once, but a busy machine can take seconds to start it. So an answer has a
+  // minute, and only the case that waits for silence sets a short limit of its own.
   const environment = mode => ({
-    ...process.env, PATH: `${join(home, 'bin')}${delimiter}${process.env.PATH}`, SBT_DOUBLE: mode, PROBE_ANSWER_SECONDS: '1',
+    ...process.env, PATH: `${join(home, 'bin')}${delimiter}${process.env.PATH}`, SBT_DOUBLE: mode, PROBE_ANSWER_SECONDS: '60',
+    ...settings,
   });
   return {
     copy: join(home, 'target/core-formal/copy-for-fixture'),
@@ -188,8 +196,8 @@ function fixture(records = []) {
 }
 
 /** Runs one case in a fixture of its own and removes it afterwards. */
-function withFixture(records, use) {
-  const made = fixture(records);
+function withFixture(records, use, settings) {
+  const made = fixture(records, settings);
   return Promise.resolve(use(made)).finally(made.remove);
 }
 
@@ -241,9 +249,9 @@ test('an sbt that ends is no catch', () =>
 test('an sbt that stays silent is no catch', () =>
   withFixture([], made => {
     const result = made.run('hang');
-    assert.match(result.stdout, /: no answer \[no answer within 1 s\]/);
+    assert.match(result.stdout, /: no answer \[no answer within 5 s\]/);
     assert.equal(result.status, 1);
-  }));
+  }, {PROBE_ANSWER_SECONDS: '5'}));
 
 test('a session that is lost once is asked again, and its answer counts', () =>
   withFixture([], made => {
@@ -268,6 +276,44 @@ test('an exception from the changed code is a catch, a failure without evidence 
     assert.match(result.stdout, /: does not compile/);
     assert.equal(result.status, 1);
   });
+});
+
+test('the runner reads the coloured log lines that sbt prints when CI is set', async () => {
+  const colour = {SBT_COLOUR: '1'};
+  await withFixture([], made => {
+    const result = made.run('mismatch');
+    assert.match(result.stdout, /baseline: passes/);
+    assert.match(result.stdout, /: caught \[fixture\]/);
+    assert.equal(result.status, 0);
+  }, colour);
+  await withFixture([], made => {
+    const result = made.run('throw');
+    assert.match(result.stdout, /: caught, stopped \[java\.lang\.ExceptionInInitializerError\]/);
+    assert.equal(result.status, 0);
+  }, colour);
+  await withFixture([], made => {
+    const result = made.run('pass');
+    assert.match(result.stdout, /: SURVIVED \[the unit tests pass too\]/);
+    assert.equal(result.status, 1);
+  }, colour);
+  await withFixture([], made => {
+    const result = made.run('compile');
+    assert.match(result.stdout, /: does not compile/);
+    assert.equal(result.status, 1);
+  }, colour);
+});
+
+test('unchanged sources that do not pass are refused with the reason and the end of what sbt printed', async () => {
+  await withFixture([], made => {
+    const result = made.run('mismatch');
+    assert.match(result.stderr, /must pass before any change is made: sbt gave no reason\.\n.*\(core \/ Test \/ runMain\) failed/s);
+    assert.equal(result.status, 2);
+  }, {SBT_BASELINE: 'no-evidence'});
+  await withFixture([], made => {
+    const result = made.run('mismatch');
+    assert.match(result.stderr, /must pass before any change is made: tables differ: fixture\./);
+    assert.equal(result.status, 2);
+  }, {SBT_BASELINE: 'mismatch'});
 });
 
 test('a choice of nothing is refused before sbt starts', () =>
@@ -295,7 +341,8 @@ test('an interrupt ends sbt and leaves the checkout as it was', () =>
     const probe = made.start('hang');
     const ended = new Promise(resolve => probe.on('exit', (status, signal) => resolve(status ?? signal)));
     const changed = join(made.copy, 'modules/core/src/main/scala/spoonbill/core/Fixture.scala');
-    for (let waited = 0; waited < 200 && !(existsSync(changed) && readFileSync(changed, 'utf8').includes('val one = 2')); waited++) {
+    // Up to a minute: the bound only ends a test that is broken.
+    for (let waited = 0; waited < 2400 && !(existsSync(changed) && readFileSync(changed, 'utf8').includes('val one = 2')); waited++) {
       await new Promise(resolve => setTimeout(resolve, 25));
     }
     assert.ok(readFileSync(changed, 'utf8').includes('val one = 2'), 'the change is in place, in the copy');
@@ -304,7 +351,7 @@ test('an interrupt ends sbt and leaves the checkout as it was', () =>
     assert.equal(await ended, 130);
     assert.ok(made.untouched());
     const sbt = Number(readFileSync(join(made.copy, 'sbt.pid'), 'utf8'));
-    for (let waited = 0; waited < 80; waited++) {
+    for (let waited = 0; waited < 1200; waited++) {
       try { process.kill(sbt, 0); } catch { return; }
       await new Promise(resolve => setTimeout(resolve, 25));
     }

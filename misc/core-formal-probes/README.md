@@ -74,7 +74,12 @@ catch. A probe fails for a change that `SURVIVED`, that does not compile, or
 that gave no answer or no evidence. It also fails for a record whose change
 is caught after all, and for a record that names no change, so the list
 cannot go stale. The unchanged sources must pass before the first change and
-after the last one.
+after the last one. If they do not, the probe says why and shows the end of
+what sbt printed.
+
+The runner reads what sbt prints. sbt colours its log lines when the
+environment variable `CI` is set, so the runner takes the colour codes out
+first. To see a probe as GitHub runs it, set `CI=true`.
 
 sbt has five minutes for each answer. `PROBE_ANSWER_SECONDS` sets another
 limit.
@@ -118,6 +123,6 @@ check or these probes change, and on request.
 
 The scanners, the two generators and the runner have unit tests of their own.
 The tests of the runner give it a stand-in for sbt: one that ends, one that
-stays silent, one that fails without a reason, and an interrupt in the middle
-of a change.
+stays silent, one that fails without a reason, one that colours its lines,
+and an interrupt in the middle of a change.
 [Tests](../core-formal-probes-tests.mjs)

@@ -32,6 +32,23 @@ function workingCopy(name) {
 }
 
 /**
+ * sbt colours its log lines when the environment variable CI is set, as it is
+ * on GitHub. `[success]` then arrives as `[`, a colour code, `success`, a colour
+ * code and `]`, and no pattern for the plain text finds it. So the codes are
+ * taken out of everything that the probes read.
+ */
+const plain = text => text.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '');
+
+/** The last lines of what sbt printed: what a reader needs when a check fails without a reason. */
+const lastLines = text => text.trimEnd().split('\n').slice(-20).join('\n');
+
+/** Why a check did not pass, in a line. */
+const reason = result => !result.answered ? result.silent
+  : result.differing.length > 0 ? `tables differ: ${result.differing.join(', ')}`
+  : !result.compiles ? 'the sources do not compile'
+  : result.stopped ?? 'sbt gave no reason';
+
+/**
  * One sbt session for many runs of the model check. A new sbt for every run
  * loads the whole build again, which takes most of a machine for twenty
  * seconds. A session compiles only what changed.
@@ -74,13 +91,13 @@ function openSession(directory, answerWithinMs) {
   };
   start();
 
-  /** Gives sbt one command. Returns what it printed, or why no answer came. */
+  /** Gives sbt one command. Returns what it printed, without colour codes, or why no answer came. */
   async function ask(command) {
     const marker = `endOfRun${++runs}x${process.pid}`;
     const from = output.length;
     sbt.stdin.write(`${command}\n${marker}\n`);
     try {
-      const text = await new Promise((resolveRun, reject) => {
+      const printed = await new Promise((resolveRun, reject) => {
         const timer = setTimeout(() => reject(new Error(`no answer within ${answerWithinMs / 1000} s`)), answerWithinMs);
         const done = act => value => {
           clearTimeout(timer);
@@ -96,8 +113,8 @@ function openSession(directory, answerWithinMs) {
         };
         waiting.look();
       });
-      output = output.slice(from + text.length);
-      return {text};
+      output = output.slice(from + printed.length);
+      return {text: plain(printed)};
     } catch (error) {
       return {silent: error.message};
     }
@@ -115,7 +132,7 @@ function openSession(directory, answerWithinMs) {
     const compiles = !/\[error\].*(Compilation failed|compileIncremental)/.test(text);
     const stopped = text.split('\n').find(line => /^\[error\] .*(Exception|Error)\b/.test(line));
     const passed = /The Scala code agrees with the Lean models/.test(text) && /\[success\]/.test(text);
-    return {answered: true, passed, differing, compiles, stopped: stopped?.replace('[error] ', '').trim()};
+    return {answered: true, passed, differing, compiles, stopped: stopped?.replace('[error] ', '').trim(), end: lastLines(text)};
   }
 
   /**
@@ -233,7 +250,7 @@ export async function run(changes, what, probe) {
   const baseline = await session.check();
   if (!baseline.answered || !baseline.passed) {
     session.stop(true);
-    refuse(`The unchanged sources must pass before any ${what} is made. ${baseline.silent ?? baseline.stopped ?? ''}`);
+    refuse(`The unchanged sources must pass before any ${what} is made: ${reason(baseline)}.\n${baseline.end ?? ''}`);
   }
   console.log(`baseline: passes; ${chosen.length} of ${all.length} ${what}s in this run, in ${relative(root, copy)}`);
 
@@ -284,7 +301,9 @@ export async function run(changes, what, probe) {
     `${count('passes, as recorded')} pass as recorded; ${count('SURVIVED')} survived; ` +
     `${count('does not compile')} do not compile; ${stale} are caught though recorded; ${unsettled} gave no answer or no evidence`);
   for (const record of lost) console.log(`A record of unreachable.json names no ${what}: ${record.file}: ${record.change}`);
-  if (!after.answered || !after.passed) console.log('The unchanged sources do not pass after the run: its outcomes cannot be trusted.');
+  if (!after.answered || !after.passed) {
+    console.log(`The unchanged sources do not pass after the run, so its outcomes cannot be trusted: ${reason(after)}.`);
+  }
   const sound = count('SURVIVED') + count('does not compile') + stale + unsettled + lost.length === 0 &&
     after.answered && after.passed;
   process.exitCode = sound ? 0 : 1;
