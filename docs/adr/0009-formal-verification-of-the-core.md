@@ -154,14 +154,15 @@ that stands alone becomes both. Of 440 drops the tables missed 26.
 What no sweep covers is which answer a branch gives, and each value of a
 record that is compared as a whole. The rows cover those as they were chosen.
 
-A second review showed both limits at work. It changed four answers of the
+A second review showed both limits at work. It made four changes to the
 Scala sources and the gate passed. It also found three faults in the runner
 of the probes. What it found, by kind, and what changed:
 
 - Rows that shared their settings. Every configuration that `create`
   accepted had the same cookie names, lifetime, origin and redirect, so a
-  factory that stored another lifetime passed. The accepted rows now carry
-  settings of their own, and a row compares all nine.
+  factory that stored another lifetime passed. Three accepted configurations
+  now have settings in which every value differs from its default, and a row
+  compares all nine.
 - An answer that was compared with less than it holds. A refused name was
   read as no name, so another refusal passed. The model has the refusal now,
   and the check compares it.
@@ -171,9 +172,9 @@ of the probes. What it found, by kind, and what changed:
   differ in each of the 32 bytes in turn.
 - One more row of the catalogue without its qualifier. Every row was then
   read against the hypotheses of its theorems, by trying to build a
-  counterexample in the model. Seventeen more rows are narrower now, one
-  section states the range it assumes, and nine rows cite a theorem that they
-  lacked.
+  counterexample in the model. Seventeen more rows are narrower or more exact
+  now, one section states the range it assumes, and nine rows cite a theorem
+  that they lacked.
 - A runner that counted a lost sbt session as a catch, that left its change
   in the sources when it was interrupted, and that passed when a number
   named no change. It works in a copy of the repository now. Only a table
