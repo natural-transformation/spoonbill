@@ -178,5 +178,45 @@
     "file": "BrowserPolicy.lean",
     "from": "cookieMaxAgeSeconds := configuration.cookieMaxAgeSeconds, logoutRedirect := .some configuration.logoutRedirect }",
     "to": "cookieMaxAgeSeconds := configuration.cookieMaxAgeSeconds, logoutRedirect := .none }"
+  },
+  {
+    "file": "Records.lean",
+    "from": "    if principal.Valid then some principal else none\n  | _, _ => none",
+    "to": "    if principal.Valid then some principal else none\n  | some subject, none =>\n    let principal : HostPrincipal := { subject, securityVersion, policyVersion, expiresAt := 0 }\n    if principal.Valid then some principal else none\n  | _, _ => none"
+  },
+  {
+    "file": "Records.lean",
+    "from": "    if challenge.Valid then some challenge else none\n  | _, _ => none",
+    "to": "    if challenge.Valid then some challenge else none\n  | some subject, none =>\n    let challenge : Challenge := { subject, credentialVersion, policyVersion, reference := subject }\n    if challenge.Valid then some challenge else none\n  | _, _ => none"
+  },
+  {
+    "file": "Records.lean",
+    "from": "(reference : Option Text) : Option Challenge :=\n  Challenge.make subject credentialVersion policyVersion reference",
+    "to": "(reference : Option Text) : Option Challenge :=\n  if credentialVersion = 0 then none else Challenge.make subject credentialVersion policyVersion reference"
+  },
+  {
+    "file": "Capacity.lean",
+    "from": "  | some policy => if limits.Valid then some (limits, policy) else none\n  | none => none",
+    "to": "  | some policy => if limits.Valid then some (limits, policy) else none\n  | none => if limits.Valid then some (limits, ⟨600, 3600, 120, 86400, 30⟩) else none"
+  },
+  {
+    "file": "Capacity.lean",
+    "from": "  | some policy => if limits.Valid then some (limits, policy) else none",
+    "to": "  | some _ => if limits.Valid then some (limits, ⟨600, 3600, 120, 86400, 30⟩) else none"
+  },
+  {
+    "file": "Capacity.lean",
+    "from": "           limits := limits }\n  | none => none",
+    "to": "           limits := limits }\n  | none =>\n    some ⟨retainedBindings, retainedViews, retainedCeremonies, deliveryMaterials, maxActiveViewsPerBinding,\n      maxCeremoniesPerBinding, anonymousBindings, ⟨1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1⟩⟩"
+  },
+  {
+    "file": "Capacity.lean",
+    "from": "    some { retainedBindings := retainedBindings, retainedViews := retainedViews,\n           retainedCeremonies := retainedCeremonies,",
+    "to": "    some { retainedBindings := retainedBindings, retainedViews := retainedCeremonies,\n           retainedCeremonies := retainedViews,"
+  },
+  {
+    "file": "Sha256Digest.lean",
+    "from": "  | some _ => Digest.make (heap.allocate computed).1 (some (heap.allocate computed).2)\n  | none => none",
+    "to": "  | some _ => Digest.make (heap.allocate computed).1 (some (heap.allocate computed).2)\n  | none => Digest.make (heap.allocate computed).1 (some (heap.allocate computed).2)"
   }
 ]

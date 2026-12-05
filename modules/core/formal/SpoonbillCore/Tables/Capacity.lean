@@ -25,13 +25,34 @@ def retentionText (retention : Retention) : String :=
   ",".intercalate [long retention.idleBindingSeconds, long retention.idleViewSeconds,
     long retention.historySeconds, long retention.maxSessionSeconds, long retention.workIntervalSeconds]
 
+/-- The defaults of `BrowserRetentionPolicy`. -/
+def defaultRetention : Retention :=
+  { idleBindingSeconds := 600, idleViewSeconds := 3600, historySeconds := 120, maxSessionSeconds := 86400,
+    workIntervalSeconds := 30 }
+
+/-- `limits`: the eleven limits and the retention policy, then what the constructor built. -/
+def limitsRow (limits : Limits) (retention : Option Retention) : String :=
+  row (["limits"] ++ limitsText limits ++ [nullable retentionText retention,
+    orThrows (fun made => ",".intercalate (limitsText made.1) ++ "/" ++ retentionText made.2)
+      (limits.make retention)])
+
+/-- `usage`: the seven counts that have a limit and the limits, then what the constructor built. -/
+def usageRow (counts : List Int) (limits : Option Limits) : String :=
+  let count (index : Nat) : Int := counts.getD index 0
+  row (["usage"] ++ counts.map long ++ [nullable (fun present => ",".intercalate (limitsText present)) limits,
+    orThrows (fun (made : Usage) =>
+        ",".intercalate ([made.retainedBindings, made.retainedViews, made.retainedCeremonies, made.deliveryMaterials,
+          made.maxActiveViewsPerBinding, made.maxCeremoniesPerBinding, made.anonymousBindings].map long) ++ "/" ++
+        ",".intercalate (limitsText made.limits))
+      (Usage.make (count 0) (count 1) (count 2) (count 3) (count 4) (count 5) (count 6) limits)])
+
 /-- A text: `s`, its number, `x`, its length. -/
 def subjectText (value : Text) : String := s!"s{value.n}x{value.length}"
 
 /-- A stamp: its subject, its two versions and its expiry, separated by `:`. -/
 def stampText (stamp : Records.Stamp) : String :=
   ":".intercalate [subjectText stamp.subject, long stamp.securityVersion, long stamp.policyVersion,
-    nullable time stamp.expiresAt]
+    time stamp.expiresAt]
 
 def challengeText (challenge : Records.Challenge) : String :=
   ":".intercalate [subjectText challenge.subject, long challenge.credentialVersion,
@@ -131,8 +152,30 @@ def capacity : Array String := Id.run do
         { defaultLimits with ceremonySeconds := value }, { defaultLimits with deliverySeconds := value },
         { defaultLimits with anonymousBindings := value }] : List Limits) do
       -- The limits that exist are the ones that were given, each in its own place.
-      out := out.push (row (["limits"] ++ limitsText limits ++
-        [orThrows (fun made => ",".intercalate (limitsText made)) limits.make]))
+      out := out.push (limitsRow limits (some defaultRetention))
+  -- The retention policy that the limits keep: each window alone takes a second value, and a
+  -- missing policy is refused.
+  out := out.push (limitsRow defaultLimits (some defaultRetention))
+  for index in ([0, 1, 2, 3, 4] : List Nat) do
+    let pick (position : Nat) (standard : Int) : Int := if position = index then standard + 1 else standard
+    out := out.push (limitsRow defaultLimits
+      (some ⟨pick 0 600, pick 1 3600, pick 2 120, pick 3 86400, pick 4 30⟩))
+  out := out.push (limitsRow defaultLimits none)
+  -- The usage that exists holds its counts and its limits, each in its own place; missing limits
+  -- are refused. Each count and each limit alone takes a second value.
+  let counts : List Int := [1, 2, 3, 4, 5, 6, 7]
+  out := out.push (usageRow counts (some defaultLimits))
+  for index in List.range 7 do
+    out := out.push (usageRow (counts.set index (counts[index]! + 10)) (some defaultLimits))
+  for limits in ([
+      { defaultLimits with retainedCeremonies := 32769 }, { defaultLimits with ceremoniesPerBinding := 17 },
+      { defaultLimits with retainedBindings := 32769 }, { defaultLimits with retainedViews := 131073 },
+      { defaultLimits with activeViewsPerBinding := 17 }, { defaultLimits with deliveryMaterials := 1025 },
+      { defaultLimits with maxDeliveries := 4 }, { defaultLimits with pendingJobs := 257 },
+      { defaultLimits with ceremonySeconds := 121 }, { defaultLimits with deliverySeconds := 61 },
+      { defaultLimits with anonymousBindings := 1025 }] : List Limits) do
+    out := out.push (usageRow counts (some limits))
+  out := out.push (usageRow counts none)
   -- Each retention window at its bounds, the others at their default.
   for value in ([0, 1, oneYear, oneYear + 1, -1] : List Int) do
     for index in ([0, 1, 2, 3, 4] : List Nat) do
@@ -141,22 +184,27 @@ def capacity : Array String := Id.run do
       out := out.push (row (["retention"] ++ windows.map long ++
         [orThrows retentionText
           (Retention.make (pick 0 600) (pick 1 3600) (pick 2 120) (pick 3 86400) (pick 4 30))]))
-  -- The two records of `BrowserModels.scala` that check a subject, a reference and versions.
-  let texts : List Text := [⟨1, 7⟩, ⟨0, 0⟩, ⟨1, 1⟩, ⟨1, 256⟩, ⟨1, 257⟩]
+  -- The two records of `BrowserModels.scala` that check a subject, a reference and versions. A
+  -- text may be missing.
+  let texts : List (Option Text) := [some ⟨1, 7⟩, none, some ⟨0, 0⟩, some ⟨1, 1⟩, some ⟨1, 256⟩, some ⟨1, 257⟩]
   let versions : List Int := [0, -1, 7, maxLong]
   for subject in texts do
     for first in versions do
       for second in versions do
         -- A principal that exists gives its stamp: the two versions differ in most rows, so a
-        -- stamp that exchanged them would show. The expiry is not checked, so a missing one stays.
+        -- stamp that exchanged them would show. A missing expiry is refused.
         for expiresAt in ([some 600, none, some 601] : List (Option Int)) do
-          out := out.push (row ["hostPrincipal", subjectText subject, long first, long second,
+          out := out.push (row ["hostPrincipal", nullable subjectText subject, long first, long second,
             nullable time expiresAt,
             orThrows stampText ((Records.HostPrincipal.make subject first second expiresAt).map (·.stamp))])
         for reference in texts do
-          out := out.push (row ["browserChallenge", subjectText subject, long first,
-            long second, subjectText reference,
+          out := out.push (row ["browserChallenge", nullable subjectText subject, long first,
+            long second, nullable subjectText reference,
             orThrows challengeText (Records.Challenge.make subject first second reference)])
+          -- A stored challenge is read back where the constructor builds one, and is none elsewhere.
+          out := out.push (row ["reconstituteChallenge", nullable subjectText subject, long first,
+            long second, nullable subjectText reference,
+            found challengeText (Records.Challenge.reconstitute subject first second reference)])
   return out
 
 end SpoonbillCore.Tables

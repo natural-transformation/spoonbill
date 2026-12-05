@@ -26,16 +26,48 @@ final case class HostPrincipal[P](
   policyVersion: Long,
   expiresAt: Instant
 ) {
-  require(subject.nonEmpty && subject.length <= 256)
+  // A missing subject or expiry is refused like a value out of range, with
+  // `IllegalArgumentException`, as the other records of the core do.
+  require(subject != null && subject.nonEmpty && subject.length <= 256)
+  require(expiresAt != null, "Missing principal expiry")
   require(securityVersion >= 0 && policyVersion >= 0)
   def stamp: HostPrincipalStamp = HostPrincipalStamp(subject, securityVersion, policyVersion, expiresAt)
 }
 
 /** Host-defined metadata; never the proof or its verifier secret. */
 final case class BrowserChallenge(subject: String, credentialVersion: Long, policyVersion: Long, reference: String) {
-  require(subject.nonEmpty && subject.length <= 256)
-  require(reference.nonEmpty && reference.length <= 256)
-  require(credentialVersion >= 0 && policyVersion >= 0)
+  // The JVM constructor and the case-class mirror are public, so they check
+  // the same rule as reconstitute.
+  locally {
+    require(BrowserChallenge.valid(subject, credentialVersion, policyVersion, reference), "Not a browser challenge")
+  }
+}
+
+object BrowserChallenge {
+
+  /**
+   * A challenge read back from storage. `None` when a text is missing or a
+   * value is out of range, where the constructor throws
+   * `IllegalArgumentException`.
+   */
+  def reconstitute(
+    subject: String,
+    credentialVersion: Long,
+    policyVersion: Long,
+    reference: String
+  ): Option[BrowserChallenge] =
+    Option.when(valid(subject, credentialVersion, policyVersion, reference))(
+      new BrowserChallenge(subject, credentialVersion, policyVersion, reference)
+    )
+
+  /**
+   * The one rule of the constructor and of `reconstitute`: a subject and a
+   * reference of 1 to 256 characters, and versions that are not negative.
+   */
+  private def valid(subject: String, credentialVersion: Long, policyVersion: Long, reference: String): Boolean =
+    subject != null && subject.nonEmpty && subject.length <= 256 &&
+      reference != null && reference.nonEmpty && reference.length <= 256 &&
+      credentialVersion >= 0 && policyVersion >= 0
 }
 
 final case class BrowserContinuation(
@@ -200,4 +232,5 @@ final case class BrowserPersistenceLimits(
     ).forall(_ > 0)
   )
   require(ceremonySeconds > 0 && deliverySeconds > 0)
+  require(retention != null, "Missing retention policy")
 }

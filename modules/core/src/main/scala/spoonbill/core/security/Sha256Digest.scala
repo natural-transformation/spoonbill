@@ -42,7 +42,12 @@ object Sha256Digest {
   def fromBytes(value: Array[Byte]): Either[DigestError, Sha256Digest] =
     if (value != null && value.length == Length) Right(new Sha256Digest(value)) else Left(DigestError.InvalidLength)
 
-  /** The digest of the UTF-8 bytes of a text. */
-  def ofUtf8(text: String): Sha256Digest =
+  /**
+   * The digest of the UTF-8 bytes of a text. A missing text is refused with
+   * `IllegalArgumentException`, as a missing array is by the constructor.
+   */
+  def ofUtf8(text: String): Sha256Digest = {
+    require(text != null, "Missing text for SHA-256 digest")
     new Sha256Digest(MessageDigest.getInstance("SHA-256").digest(text.getBytes(UTF_8)))
+  }
 }

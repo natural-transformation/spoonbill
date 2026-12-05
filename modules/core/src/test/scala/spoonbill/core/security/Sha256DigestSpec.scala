@@ -16,6 +16,11 @@ class Sha256DigestSpec extends AnyFlatSpec with Matchers {
     value.toString shouldBe "Sha256Digest(<redacted>)"
   }
 
+  it should "refuse a missing text to hash" in {
+    intercept[IllegalArgumentException](Sha256Digest.ofUtf8(null))
+    Sha256Digest.ofUtf8("") shouldBe Sha256Digest.ofUtf8("")
+  }
+
   it should "accept exactly 32 bytes" in {
     for (length <- Vector(0, 31, 33))
       Sha256Digest.fromBytes(new Array[Byte](length)) shouldBe Left(DigestError.InvalidLength)

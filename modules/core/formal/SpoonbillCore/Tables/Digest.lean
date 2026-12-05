@@ -41,6 +41,14 @@ def sha256Digest : Array String := Id.run do
       match Digest.make source.1 (some source.2) with
       | some built => "ok:" ++ hex (built.1.contents built.2.internal)
       | none => "throws"])
+  -- `ofUtf8` refuses a missing text. For a present one it keeps the 32 bytes that `MessageDigest`
+  -- returns. The model does not compute SHA-256, so it is given 32 bytes, and a row shows how many
+  -- bytes the digest holds; `Sha256DigestSpec` checks known digests.
+  for text in ([none, some ⟨0, 0⟩, some ⟨1, 7⟩, some ⟨2, 300⟩] : List (Option Text)) do
+    out := out.push (row ["ofUtf8", nullable (fun (value : Text) => s!"s{value.n}x{value.length}") text,
+      match ofUtf8 Heap.empty text (bytesFrom 1 32) with
+      | some built => "ok:" ++ toString (built.1.contents built.2.internal).length
+      | none => "throws"])
   for index in ([0, 15, 31] : List Nat) do
     for value in ([0, 7, 255] : List Nat) do
       match digestFrom 1 with
