@@ -1,0 +1,261 @@
+[
+  {
+    "table": "browser-ceremony",
+    "operation": "bind",
+    "parts": ["1/7/+ch/1", "1/7/+ch/2", "1/7/+ch/3", "1/7/+ch/4"],
+    "state": "never decides",
+    "why": "`bind` refuses a record that has a challenge already, as `Used`, whatever that challenge holds."
+  },
+  {
+    "table": "browser-ceremony",
+    "operation": "validate",
+    "parts": ["1/1", "1/2", "1/8", "1/7/+ch/1", "1/7/+ch/2", "1/7/+ch/3", "1/7/+ch/4"],
+    "state": "never decides",
+    "why": "`validate` reads the binding key, the generation, the purpose and the expiry of a record. Its two ids, its challenge and its phase are for the other decisions."
+  },
+  {
+    "table": "browser-policy",
+    "operation": "uri",
+    "parts": ["1#characters"],
+    "state": "some characters never decide",
+    "why": "The rule on an origin is no set of characters. `java.net.URI` reads the text, and the model decides from the parts that it reads. These rows hold what it reads for each origin of the tables."
+  },
+  {
+    "table": "browser-policy",
+    "operation": "errors",
+    "parts": ["3#characters", "3/1#characters", "3/2#characters"],
+    "state": "some characters never decide",
+    "why": "The rule on an origin is no set of characters. `java.net.URI` reads the text, and the model decides from the parts that it reads. The rows of `uri` hold what it reads for each origin of the tables."
+  },
+  {
+    "table": "browser-policy",
+    "operation": "create",
+    "parts": ["4#characters", "4/1#characters", "4/2#characters"],
+    "state": "some characters never decide",
+    "why": "The rule on an origin is no set of characters. `java.net.URI` reads the text, and the model decides from the parts that it reads. The rows of `uri` hold what it reads for each origin of the tables."
+  },
+  {
+    "table": "browser-policy",
+    "operation": "construct",
+    "parts": ["4#characters", "4/1#characters", "4/2#characters"],
+    "state": "some characters never decide",
+    "why": "The rule on an origin is no set of characters. `java.net.URI` reads the text, and the model decides from the parts that it reads. The rows of `uri` hold what it reads for each origin of the tables."
+  },
+  {
+    "table": "browser-policy",
+    "operation": "redirect",
+    "parts": ["1#characters"],
+    "state": "some characters never decide",
+    "why": "The rule on a redirect asks `java.net.URI` whether the text is a path of this site, and the model takes its answer for each redirect of the tables. The characters that the rule names itself have rows: the second slash, the backslash, the space and the tab."
+  },
+  {
+    "table": "browser-policy",
+    "operation": "errors",
+    "parts": ["6#characters"],
+    "state": "some characters never decide",
+    "why": "The rule on a redirect asks `java.net.URI` whether the text is a path of this site, and the model takes its answer for each redirect of the tables. The rows of `redirect` hold that answer."
+  },
+  {
+    "table": "browser-policy",
+    "operation": "create",
+    "parts": ["7#characters"],
+    "state": "some characters never decide",
+    "why": "The rule on a redirect asks `java.net.URI` whether the text is a path of this site, and the model takes its answer for each redirect of the tables. The rows of `redirect` hold that answer."
+  },
+  {
+    "table": "browser-policy",
+    "operation": "construct",
+    "parts": ["7#characters"],
+    "state": "some characters never decide",
+    "why": "The rule on a redirect asks `java.net.URI` whether the text is a path of this site, and the model takes its answer for each redirect of the tables. The rows of `redirect` hold that answer."
+  },
+  {
+    "table": "browser-replacement",
+    "operation": "reconstituteMissingAttempt",
+    "parts": ["1/1", "1/2", "1/3/h/1", "1/3/h/2", "1/3/h/3", "1/3/h/4", "1/4", "2"],
+    "state": "one value",
+    "why": "The one row of this operation says that a reservation without an attempt is refused. It gives the first successor and the first deadline, and asks nothing about them: the rows of `reconstitute` do."
+  },
+  {
+    "table": "browser-replacement",
+    "operation": "constructMissingAttempt",
+    "parts": ["1/1", "1/2", "1/3/h/1", "1/3/h/2", "1/3/h/3", "1/3/h/4", "1/4", "2"],
+    "state": "one value",
+    "why": "The one row of this operation says that the constructor refuses a reservation without an attempt. It gives the first successor and the first deadline, and asks nothing about them: the rows of `construct` do."
+  },
+  {
+    "table": "browser-replacement",
+    "operation": "recover",
+    "parts": ["1/2", "1/5", "1/6", "1/7/+ch/2", "1/7/+ch/4", "2/2/4/+h/2", "2/2/4/+h/4"],
+    "state": "never decides",
+    "why": "`recover` reads the scope, the binding key, the generation, the two sessions, the two credentials, the id of the ceremony, the successor's principal and the two deadlines. The completion id, the purpose and the expiry of the ceremony, its challenge and the captured host are for `prepare`."
+  },
+  {
+    "table": "browser-replacement",
+    "operation": "recover",
+    "parts": ["1/3", "2/2/1"],
+    "state": "decides together",
+    "why": "A reservation names its binding key in the ceremony and in the captured authority, and `reconstitute` refuses one where they differ (`BrowserReplacement.Reservation.Consistent`). So the two differ together."
+  },
+  {
+    "table": "browser-replacement",
+    "operation": "recover",
+    "parts": ["1/4", "2/2/2"],
+    "state": "decides together",
+    "why": "A reservation names its generation in the ceremony and in the captured authority, and `reconstitute` refuses one where they differ (`BrowserReplacement.Reservation.Consistent`). So the two differ together."
+  },
+  {
+    "table": "browser-replacement",
+    "operation": "recover",
+    "parts": ["1/7/+ch/1", "2/2/4/+h/1", "3/3/h/1"],
+    "state": "decides together",
+    "why": "A reservation names its subject in the challenge, in the captured host and in the successor's principal, and `reconstitute` refuses one where they differ (`BrowserReplacement.Reservation.Consistent`). So the three differ together."
+  },
+  {
+    "table": "browser-replacement",
+    "operation": "recover",
+    "parts": ["1/7/+ch/3", "2/2/4/+h/3"],
+    "state": "never decides together",
+    "why": "A challenge names the policy version of the captured host, so the two differ together. `recover` reads neither: the challenge and the captured host are for `prepare`."
+  },
+  {
+    "table": "browser-replacement",
+    "operation": "recover",
+    "parts": ["1/8", "2/4"],
+    "state": "one value",
+    "why": "A stored reservation holds a committed ceremony and was made with the view fence held: `reconstitute` refuses any other, as its own rows show. So `recover` is never asked about another phase or a missing fence."
+  },
+  {
+    "table": "browser-slot",
+    "operation": "activate",
+    "parts": ["1/2", "1/3"],
+    "state": "never decides",
+    "why": "`activate` puts the new session in the place of the current one, whoever that is, and refuses a slot with a pending replacement, whichever ceremony that is."
+  },
+  {
+    "table": "browser-slot",
+    "operation": "holds",
+    "parts": ["1/3"],
+    "state": "never decides",
+    "why": "`holds` compares the generation and the current session. A pending replacement does not change who holds the slot."
+  },
+  {
+    "table": "browser-slot",
+    "operation": "reserve",
+    "parts": ["1/3", "2/4", "2/5"],
+    "state": "never decides",
+    "why": "`reserve` refuses a slot with a pending replacement, whichever ceremony that is. It stores the ceremony of the reservation. The successor and the deadline are for `activateReplacement`."
+  },
+  {
+    "table": "browser-slot",
+    "operation": "retire",
+    "parts": ["1/2", "1/3"],
+    "state": "never decides",
+    "why": "`retire` moves to the next generation with no session and nothing pending, whatever the slot held."
+  },
+  {
+    "table": "capacity",
+    "operation": "warningsDistinct",
+    "parts": ["14", "15", "16", "17"],
+    "state": "never decides",
+    "why": "A warning compares a count with its limit. These four limits have no count: the deliveries of one material, the pending jobs, and the two lifetimes."
+  },
+  {
+    "table": "operation-authorization",
+    "operation": "commit",
+    "parts": ["1/5/R/2", "1/5/U/2"],
+    "state": "never decides",
+    "why": "`commit` records an outcome that is already established, also after an expiry or a revocation. So it drops the mark of a reserved or an unknown grant, whatever the mark is."
+  },
+  {
+    "table": "operation-authorization",
+    "operation": "markUnknown",
+    "parts": ["1/5/C/1"],
+    "state": "never decides",
+    "why": "`markUnknown` refuses a committed grant as `AlreadyCommitted`, whoever owns it."
+  },
+  {
+    "table": "operation-authorization",
+    "operation": "matchesDefinition",
+    "parts": ["1/5/R/1", "1/5/R/2", "1/5/U/1", "1/5/U/2", "1/5/C/1", "1/5/I/1"],
+    "state": "never decides",
+    "why": "`matchesDefinition` compares the id, the binding, the expiry and the policy of a grant with a definition, whatever the state of the grant is."
+  },
+  {
+    "table": "operation-authorization",
+    "operation": "reconcileNotCommitted",
+    "parts": ["1/5/R/1", "1/5/R/2", "1/5/C/1"],
+    "state": "never decides",
+    "why": "`reconcileNotCommitted` is for a grant whose outcome is unknown. It refuses a reserved grant as `ReconciliationRequired` and a committed one as `AlreadyCommitted`, whoever owns it."
+  },
+  {
+    "table": "operation-authorization",
+    "operation": "release",
+    "parts": ["1/5/U/1", "1/5/U/2", "1/5/C/1"],
+    "state": "never decides",
+    "why": "`release` is for a reserved grant. It refuses one whose outcome is unknown as `ReconciliationRequired` and a committed one as `AlreadyCommitted`, whoever owns it."
+  },
+  {
+    "table": "operation-authorization",
+    "operation": "revoke",
+    "parts": ["1/5/R/2", "1/5/U/2"],
+    "state": "never decides",
+    "why": "`revoke` marks a reserved or an unknown grant as revoked, in the place of any mark that it had."
+  },
+  {
+    "table": "sensitive-presentation",
+    "operation": "emitted",
+    "parts": ["1/5/Closed/1", "1/5/Closed/2"],
+    "state": "never decides",
+    "why": "`emitted` refuses a closed presentation as `Closed`, whatever closed it and whatever the browser may have received."
+  },
+  {
+    "table": "sensitive-presentation",
+    "operation": "acknowledge",
+    "parts": ["1/5/Closed/1", "1/5/Closed/2"],
+    "state": "never decides",
+    "why": "`acknowledge` refuses a closed presentation as `Closed`, whatever closed it and whatever the browser may have received."
+  },
+  {
+    "table": "sha256-digest",
+    "operation": "differsAt",
+    "parts": ["1"],
+    "state": "never decides",
+    "why": "Two digests that differ in one byte are unequal, wherever that byte is. The rows say so for each of the 32 places, so every answer is `false`."
+  },
+  {
+    "table": "sha256-digest",
+    "operation": "equalsOther",
+    "parts": ["1"],
+    "state": "never decides",
+    "why": "A digest equals no value of another kind: not `null`, not a text and not an array of bytes. So every answer is `false`."
+  },
+  {
+    "table": "sha256-digest",
+    "operation": "toString",
+    "parts": ["1"],
+    "state": "never decides",
+    "why": "The text of a digest shows no byte of it, so it is the same text for every digest."
+  },
+  {
+    "table": "view-ownership",
+    "operation": "acquire",
+    "parts": ["1/4"],
+    "state": "never decides",
+    "why": "`acquire` hands the view to the new owner at the expected epoch, whoever owned it before: a claim takes the view over."
+  },
+  {
+    "table": "view-ownership",
+    "operation": "fence",
+    "parts": ["1/2"],
+    "state": "never decides",
+    "why": "A fence names the view, the owner and the epoch. The binding of the record is no part of it."
+  },
+  {
+    "table": "view-ownership",
+    "operation": "validate",
+    "parts": ["1/2"],
+    "state": "never decides",
+    "why": "`validate` compares the view, the epoch and the owner of a record with a fence. A fence holds no binding, so the binding of the record is not asked."
+  }
+]

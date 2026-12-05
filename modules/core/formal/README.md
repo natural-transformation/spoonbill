@@ -1,0 +1,374 @@
+# Formal verification of the pure core
+
+This directory holds Lean 4 models of the decisions in `modules/core`, and
+machine-checked proofs of their invariants. A second check compares the Scala
+code with the models, so that the theorems say something about the code that
+ships.
+
+Run everything with one command, from any directory of the checkout:
+
+```sh
+nix develop .#formal --no-write-lock-file --command bash scripts/verify-core-formal.sh
+```
+
+The script does four things and fails if any of them fails.
+
+1. **Proofs.** `lake build` checks every theorem. A warning fails the build.
+2. **Audit.** `Audit.lean` checks three things that the build lets through.
+   Every theorem rests on Lean's three standard axioms at most: a proof with
+   `sorry`, or one that trusts the compiler (`native_decide`), does not pass.
+   Every model runs as its definition says: `implemented_by`, `extern`,
+   `unsafe`, `partial`, `opaque` and an axiom of the library do not pass. And
+   every source file of the library is a module that Lean has read.
+3. **Catalogue.** Every row of the tables below names a theorem in backticks,
+   and every theorem that a row names exists. Each row between the heading of
+   the invariants and the next heading is read, whatever its spacing: one
+   that is no invariant with three cells fails the check.
+4. **Scala against the models.** `Tables.lean` prints what each model decides
+   for a finite set of inputs. `CheckCoreModels` (in the core's test sources)
+   calls the Scala code with the same inputs and compares every answer.
+
+## What a theorem here means
+
+A model is a pure Lean function that mirrors one Scala decision. Each model
+names the Scala member it mirrors in its comment. A theorem is proved for
+**every** input of the model: no bound on generations, epochs, ids or time.
+
+A theorem is about the model. Step 4 is what connects it to the Scala code: on
+every row of the tables, the Scala code and the model give the same answer. The
+tables cover each state shape, each refusal, both sides of every bound (a
+counter at `0`, `1`, `Long.MaxValue - 1` and `Long.MaxValue`, a length, a
+version, a lifetime, a port), time before, at and after each deadline, and
+every way a reference can be missing. They also call each constructor that
+Scala marks private the way Java code can call it, through the case-class
+mirror or by reflection.
+
+Two things hold of every table, and a
+[probe](../../../misc/core-formal-probes/README.md) checks them on the printed
+rows. Every value of an input stands beside a second one: two rows differ in
+that value alone, and the model answers them differently. So code that
+ignores the value, or reads a fixed one in its place, fails one of the two
+rows. And a rule that is a set of characters is asked about every ASCII
+character, in the first and in the last place of a text. Where a model does
+not read a value in an operation, or the rule on a text is no set of
+characters, a record of the probe says why.
+
+The tables are finite, so this step is a test, not a proof.
+[What is not verified](#what-is-not-verified) lists the rest of the gap.
+
+## Models
+
+Each model file holds the Scala decisions as Lean functions. Its theorems are
+in the same file, or in the directory of the same name.
+
+| Model | Scala source | Decision table |
+| --- | --- | --- |
+| [Versions](SpoonbillCore/Versions.lean) | `Versions` in [Identifiers.scala](../src/main/scala/spoonbill/core/security/Identifiers.scala) | `versions` |
+| [Deadlines](SpoonbillCore/Deadlines.lean) | [Deadlines.scala](../src/main/scala/spoonbill/core/security/Deadlines.scala) | `deadlines` |
+| [InvocationDecision](SpoonbillCore/InvocationDecision.lean) | [InvocationDecisionMachine.scala](../src/main/scala/spoonbill/core/security/InvocationDecisionMachine.scala) | `invocation-decision` |
+| [OperationAuthorization](SpoonbillCore/OperationAuthorization.lean) | [OperationAuthorization.scala](../src/main/scala/spoonbill/core/security/OperationAuthorization.scala) | `operation-authorization` |
+| [ViewKey](SpoonbillCore/ViewKey.lean) | [ViewKey.scala](../src/main/scala/spoonbill/core/security/ViewKey.scala) | `view-key` |
+| [ViewOwnership](SpoonbillCore/ViewOwnership.lean) | [ViewOwnership.scala](../src/main/scala/spoonbill/core/security/ViewOwnership.scala) | `view-ownership` |
+| [Sha256Digest](SpoonbillCore/Sha256Digest.lean) | [Sha256Digest.scala](../src/main/scala/spoonbill/core/security/Sha256Digest.scala) | `sha256-digest` |
+| [BrowserSlot](SpoonbillCore/BrowserSlot.lean) | [BrowserSlot.scala](../src/main/scala/spoonbill/core/auth/BrowserSlot.scala) | `browser-slot` |
+| [BrowserCeremony](SpoonbillCore/BrowserCeremony.lean) | `BrowserCeremonyRecord` in [BrowserModels.scala](../src/main/scala/spoonbill/core/auth/BrowserModels.scala) | `browser-ceremony` |
+| [BrowserReplacement](SpoonbillCore/BrowserReplacement.lean) | [BrowserReplacementModels.scala](../src/main/scala/spoonbill/core/auth/BrowserReplacementModels.scala) | `browser-replacement` |
+| [Capacity](SpoonbillCore/Capacity.lean) | [BrowserPersistenceUsage.scala](../src/main/scala/spoonbill/core/auth/BrowserPersistenceUsage.scala), [BrowserRetentionPolicy.scala](../src/main/scala/spoonbill/core/auth/BrowserRetentionPolicy.scala), `BrowserPersistenceLimits` | `capacity` |
+| [Records](SpoonbillCore/Records.lean) | `HostPrincipal`, its stamp, and `BrowserChallenge` in [BrowserModels.scala](../src/main/scala/spoonbill/core/auth/BrowserModels.scala) | `capacity` |
+| [BrowserPolicy](SpoonbillCore/BrowserPolicy.lean) | [BrowserPolicyValidation.scala](../src/main/scala/spoonbill/core/auth/BrowserPolicyValidation.scala), [BrowserConfiguration.scala](../src/main/scala/spoonbill/core/auth/BrowserConfiguration.scala), the names of [SensitivePresentation.scala](../src/main/scala/spoonbill/core/sensitive/SensitivePresentation.scala) | `browser-policy` |
+| [SensitivePresentation](SpoonbillCore/SensitivePresentation.lean) | [SensitivePresentation.scala](../src/main/scala/spoonbill/core/sensitive/SensitivePresentation.scala) | `sensitive-presentation` |
+
+## The invariants
+
+Each row is one invariant and the theorems that prove it. A theorem's full name
+starts with `SpoonbillCore.`. A *history* is any sequence of successful
+transitions, of any length.
+
+### A. Counters
+
+`SlotGeneration`, `SecurityGeneration`, `ViewOwnershipEpoch` and `ViewRevision`.
+
+| Id | Invariant | Theorems |
+| --- | --- | --- |
+| A1 | A counter is never negative, and its first value is 0. `fromLong` accepts exactly the longs from 0 and returns them unchanged. | `Versions.fromLong_ok_iff`, `Versions.fromLong_error_iff`, `Versions.fromLong_isCounter`, `Versions.initial_eq`, `Versions.initial_isCounter`, `Versions.next_isCounter` |
+| A2 | A counter never wraps. `next` is refused at the last value and nowhere else; otherwise it is the exact successor. | `Versions.next_error_iff`, `Versions.next_ok`, `Versions.next_isCounter` |
+| A3 | A counter never repeats. `next` moves strictly up, and two counters with one successor are the same. | `Versions.next_increases`, `Versions.next_injective` |
+
+### B. Deadlines
+
+| Id | Invariant | Theorems |
+| --- | --- | --- |
+| B1 | A missing time or a missing deadline fails closed: a missing time is before no deadline, and no time is before a missing deadline. | `Deadlines.before_iff`, `Deadlines.before_missing_time`, `Deadlines.before_missing_deadline` |
+| B2 | The deadline itself is too late, and expiry is permanent: once a present time is not before the deadline, no later time is. A missing time is not before it either (B1), and that says nothing about a later decision. | `Deadlines.not_before_itself`, `Deadlines.expired_stays_expired`, `Deadlines.before_of_earlier`, `Deadlines.before_of_later_deadline` |
+
+### C. Invocation decisions
+
+| Id | Invariant | Theorems |
+| --- | --- | --- |
+| C1 | A conditional attempt needs its exact definition: a matching intent, the policy that burns on attempt, and its own identity. | `InvocationDecision.definition_accepts_iff`, `InvocationDecision.exact_accepts_iff` |
+| C2 | Only a prepared attempt executes. | `InvocationDecision.executePrepared_accepts_iff` |
+| C3 | `settle` keeps a recorded outcome and asks for every other record to be recorded as not committed. The core holds this decision only: a host applies it. For a host that applies it to the record it read, a committed record stays committed, everything else ends as not committed, and settling twice is settling once. | `InvocationDecision.settle_keeps_iff`, `InvocationDecision.settled_is_outcome`, `InvocationDecision.settled_keeps_commit`, `InvocationDecision.settled_idempotent` |
+| C4 | An attempt is fresh only strictly before its deadline. A missing time or deadline is expired. | `InvocationDecision.fresh_accepts_iff`, `InvocationDecision.fresh_missing_time`, `InvocationDecision.fresh_missing_deadline` |
+
+### D. Operation authorization
+
+| Id | Invariant | Theorems |
+| --- | --- | --- |
+| D1 | Every decision on a valid grant gives a valid grant, so the constructor never refuses a value inside a decision. A valid grant has a complete binding: its subject, realm, session, purpose and resource scope are present, and its security generation is not negative. | `OperationAuthorization.Step.valid`, `OperationAuthorization.valid_binding` |
+| D2 | A grant keeps its id, binding, expiry and policy for as long as it exists. It matches a definition exactly when the id, binding, expiry and policy are its own, in every state. | `OperationAuthorization.Step.identity`, `OperationAuthorization.history_identity`, `OperationAuthorization.matchesDefinition_iff`, `OperationAuthorization.history_matchesDefinition` |
+| D3 | While an invocation holds the grant, a decision keeps that holder or leaves the grant without one: no decision hands a held grant to another invocation. An `Acquired` reservation makes its invocation the holder. | `OperationAuthorization.Step.owner`, `OperationAuthorization.acquired_owner` |
+| D4 | A reservation is `Acquired` only for the grant's binding, a present invocation, an available grant and a time strictly before the expiry. | `OperationAuthorization.acquired_iff` |
+| D5 | A committed grant stays committed by the same invocation. | `OperationAuthorization.Step.committed_final`, `OperationAuthorization.history_committed_final` |
+| D6 | A grant in the state `Invalidated` stays in that state, with the same reason. | `OperationAuthorization.Step.invalidated_final`, `OperationAuthorization.history_invalidated_final` |
+| D7 | Revocation is permanent: after a revocation no reservation is ever `Acquired` again. | `OperationAuthorization.revoke_spent`, `OperationAuthorization.Step.spent`, `OperationAuthorization.revoked_never_acquired` |
+| D8 | A definite failure never revives an expired or revoked grant: a release or a reconciliation at or after the expiry, or at a missing time, invalidates the grant, and an invalidation mark survives. | `OperationAuthorization.afterDefiniteFailure_state`, `OperationAuthorization.definite_failure_after_expiry`, `OperationAuthorization.definite_failure_keeps_mark`, `OperationAuthorization.release_ok_iff`, `OperationAuthorization.reconcile_ok_iff` |
+| D9 | A grant that burns on attempt is acquired at most once in its whole history. | `OperationAuthorization.consume_on_attempt_acquired_once`, `OperationAuthorization.spent_never_acquired` |
+| D10 | While an invocation holds the grant, no reservation is `Acquired`. | `OperationAuthorization.held_never_acquired` |
+| D11 | While one invocation holds the grant, every decision refuses another invocation. | `OperationAuthorization.non_holder_refused` |
+| D12 | Every decision that takes an invocation id refuses a missing one first, whatever the state. | `OperationAuthorization.missing_invocation_refused` |
+| D13 | The holder's commit is recorded from `Reserved` and `Unknown`, also when the held grant carries an invalidation mark. | `OperationAuthorization.commit_ok_iff`, `OperationAuthorization.markUnknown_ok_iff` |
+| D14 | An unknown outcome is never released: only its holder commits it or reconciles it. | `OperationAuthorization.release_ok_iff`, `OperationAuthorization.reconcile_ok_iff`, `OperationAuthorization.commit_ok_iff` |
+| D15 | Every successful reservation that is not `Acquired` is a retry of the holder and changes nothing. | `OperationAuthorization.retry_iff` |
+| D16 | A new grant is available and matches its definition. A grant burned before it was prepared is invalidated. Every valid grant reads back. | `OperationAuthorization.create_some`, `OperationAuthorization.burnedConditional_some`, `OperationAuthorization.reconstitute_some_iff`, `OperationAuthorization.reconstitute_of_valid` |
+
+### E. View keys
+
+| Id | Invariant | Theorems |
+| --- | --- | --- |
+| E1 | A device id has 1 to 128 allowed characters; a session id has 1 to 60 and is neither `.` nor `..`. An allowed character is an ASCII letter, a digit, or one of `.`, `_`, `~` and `-`. So it is printable, and it is none of the characters that separate or escape in a cookie, a URL path or a file name. No id holds a comma, which ends the length of a key. | `ViewKey.deviceId_some_iff`, `ViewKey.sessionId_some_iff`, `ViewKey.deviceId_shape`, `ViewKey.sessionId_shape`, `ViewKey.allowed_iff`, `ViewKey.allowed_is_plain`, `ViewKey.allowed_ne_comma`, `ViewKey.comma_eq` |
+| E2 | A key has at most 192 characters. | `ViewKey.key_length_le`, `ViewKey.maxLength_eq`, `ViewKey.decimal_length_le`, `ViewKey.apply_some_iff` |
+| E3 | No two pairs of ids give the same key. | `ViewKey.key_injective`, `ViewKey.decimal_injective`, `ViewKey.append_comma_inj` |
+| E4 | `parse` reads back every key that `apply` builds. | `ViewKey.parse_key`, `ViewKey.asciiToInt_readsLengths`, `ViewKey.apply_some_iff` |
+| E5 | `parse` accepts only what `apply` builds, and returns the text itself: a view has one stored form. | `ViewKey.parse_closed`, `ViewKey.parse_some_iff`, `ViewKey.parse_idempotent` |
+| E6 | Where `parse` builds a key, `apply` accepts the ids, so its check never throws there. | `ViewKey.apply_of_valid`, `ViewKey.apply_some_iff` |
+
+### F. View ownership
+
+| Id | Invariant | Theorems |
+| --- | --- | --- |
+| F1 | Every transition keeps the record valid: an owner holds an epoch of at least 1. The fence of a record is a valid fence, with an epoch from 1 to the last one. A fence exists only for a canonical view, a present owner and an epoch of at least 1, and it holds exactly these. | `ViewOwnership.Step.valid`, `ViewOwnership.create_valid`, `ViewOwnership.firstClaim_valid`, `ViewOwnership.firstClaim_ok_iff`, `ViewOwnership.fence_valid`, `ViewOwnership.fence_epoch`, `ViewOwnership.Fence.make_some_iff` |
+| F2 | A record keeps its view and its binding. | `ViewOwnership.history_identity` |
+| F3 | The epoch never falls. An acquisition issues an epoch above every epoch the record has had. | `ViewOwnership.Step.epoch_le`, `ViewOwnership.history_epoch_le`, `ViewOwnership.acquire_issues_new_epoch` |
+| F4 | At most one fence validates at any time: the record's own. A record has one exactly while it has an owner. | `ViewOwnership.validate_ok_iff`, `ViewOwnership.validates_iff`, `ViewOwnership.fence_ok_iff` |
+| F5 | A fence that has stopped validating never validates again. Any acquisition or release ends the current fence. | `ViewOwnership.step_ends_fence`, `ViewOwnership.validates_between`, `ViewOwnership.fence_never_validates_again` |
+| F6 | Only the view's binding acquires, only at the epoch it read, and the epoch rises by one. | `ViewOwnership.acquire_ok_iff` |
+| F7 | A release needs the current owner's fence and never fails for an exhausted epoch. A record released at the last epoch is final. | `ViewOwnership.release_ok_iff`, `ViewOwnership.release_never_exhausted`, `ViewOwnership.released_last_epoch_is_final` |
+| F8 | `reconstitute` accepts exactly the records that the factories and transitions reach. | `ViewOwnership.reconstitute_some_iff`, `ViewOwnership.reconstitute_of_valid`, `ViewOwnership.valid_iff_reachable` |
+
+### G. Browser slot
+
+| Id | Invariant | Theorems |
+| --- | --- | --- |
+| G1 | Every transition keeps the slot valid. | `BrowserSlot.Step.valid`, `BrowserSlot.history_valid`, `BrowserSlot.initial_valid` |
+| G2 | The generation never falls. | `BrowserSlot.Step.generation_le`, `BrowserSlot.history_generation_le` |
+| G3 | A change of the current session advances the generation by exactly one. At the same generation the current session is the same. | `BrowserSlot.Step.advances_on_change`, `BrowserSlot.Step.current_of_same_generation`, `BrowserSlot.history_current_of_same_generation` |
+| G4 | Captured authority is never regained. If a generation and session hold at two points of a history, they hold at every point between. | `BrowserSlot.holds_between`, `BrowserSlot.holds_never_regained` |
+| G5 | A reservation is a terminal fence. While it is pending, no ordinary activation and no second reservation succeeds. Only a retirement ends it, or an activation that names the pending ceremony, the captured generation and the predecessor, for another successor and before the deadline it presents. The slot keeps the ceremony id alone: it activates the reserved successor when the reservation that is presented is the one that was reserved. | `BrowserSlot.pending_refuses_activate`, `BrowserSlot.pending_refuses_reserve`, `BrowserSlot.pending_step_is_handoff_or_retire`, `BrowserSlot.reserved_activates_iff`, `BrowserSlot.reserved_successor_activates`, `BrowserSlot.pending_step`, `BrowserSlot.retire_ok_iff` |
+| G6 | No transition clears a reservation and keeps the generation. Once a reservation has ended, its predecessor never holds the slot again at the captured generation. The same session id can become current again only by a new activation, at a later generation. A pending reservation can always be retired. | `BrowserSlot.pending_step`, `BrowserSlot.ended_reservation_never_restores`, `BrowserSlot.pending_can_retire` |
+| G7 | The generation never wraps. At the last generation no transition succeeds, so the slot stays as a fence. | `BrowserSlot.last_generation_is_final`, `BrowserSlot.history_generation_in_range` |
+| G8 | An activation needs the exact generation that its decision read; a replacement also needs the pending ceremony, the current predecessor, another successor and a time before the deadline. | `BrowserSlot.activate_ok_iff`, `BrowserSlot.activateReplacementFields_ok_iff`, `BrowserSlot.reserve_ok_iff`, `BrowserSlot.retire_ok_iff` |
+| G9 | `reconstitute` accepts exactly the slots that some history reaches. | `BrowserSlot.reconstitute_some_iff`, `BrowserSlot.reconstitute_of_valid`, `BrowserSlot.valid_iff_reachable` |
+
+### H. Browser ceremony
+
+| Id | Invariant | Theorems |
+| --- | --- | --- |
+| H1 | Every transition keeps the record valid. A valid record has a generation from 0 to the last one and a purpose of 1 to 96 characters; a begun ceremony has no challenge, a challenged one has one. | `BrowserCeremony.Step.valid`, `BrowserCeremony.history_valid`, `BrowserCeremony.begin_some`, `BrowserCeremony.valid_fields` |
+| H2 | A ceremony only moves forward, and both ends are final: committed stays committed, not committed stays not committed. | `BrowserCeremony.Step.rank_le`, `BrowserCeremony.history_rank_le`, `BrowserCeremony.history_committed_final`, `BrowserCeremony.history_notCommitted_final` |
+| H3 | Only an admitted ceremony commits, and each move happens at most once: one challenge, one admission, one commit. | `BrowserCeremony.committed_ok_iff`, `BrowserCeremony.admit_ok_iff`, `BrowserCeremony.bind_once`, `BrowserCeremony.admit_once`, `BrowserCeremony.commit_once`, `BrowserCeremony.bind_ok_iff` |
+| H4 | A challenge is bound only to a begun ceremony that has none, and never changes afterwards. | `BrowserCeremony.bind_ok_iff`, `BrowserCeremony.history_challenge_kept`, `BrowserCeremony.Step.challenge_after_admission` |
+| H5 | Reconciling keeps a commit and ends everything else as not committed. Doing it twice changes nothing more. | `BrowserCeremony.reconciled_phase`, `BrowserCeremony.reconciled_idempotent`, `BrowserCeremony.Step.notCommitted_final` |
+| H6 | A ceremony keeps the facts it captured: id, completion id, binding, generation, purpose and deadline. | `BrowserCeremony.history_identity` |
+| H7 | A ceremony validates only for its binding, generation and purpose, strictly before its deadline. A mismatch is denied before the deadline is read. | `BrowserCeremony.validate_ok_iff`, `BrowserCeremony.validate_denied_first` |
+| H8 | `reconstitute` accepts exactly the records that a ceremony reaches. | `BrowserCeremony.reconstitute_some_iff`, `BrowserCeremony.reconstitute_of_valid`, `BrowserCeremony.valid_iff_reachable` |
+
+### I. Session replacement
+
+| Id | Invariant | Theorems |
+| --- | --- | --- |
+| I1 | Whatever `prepare` and `reconstitute` accept is a valid reservation, so the constructor never refuses it. `reconstitute` rebuilds what `prepare` built. | `BrowserReplacement.prepare_ok`, `BrowserReplacement.reconstitute_some`, `BrowserReplacement.reconstitute_of_valid`, `BrowserReplacement.reconstitute_of_prepare`, `BrowserReplacement.consistent_some`, `BrowserReplacement.consistent_of_facts` |
+| I2 | `prepare` succeeds only for an admitted ceremony, a predecessor whose principal is live and no longer authorized, and deadlines that are all still ahead. The ceremony is then committed, and a committed ceremony prepares no second reservation. In the other direction, `prepare` accepts every admitted attempt that leads to a valid reservation, at every time at which the predecessor's principal is live and the deadline is ahead: a deadline at the ceremony's own, or at the end of the successor's session, is accepted. | `BrowserReplacement.prepare_ok`, `BrowserReplacement.prepare_once`, `BrowserReplacement.prepare_of_valid`, `BrowserReplacement.deadline_bounds`, `Deadlines.before_of_later_deadline` |
+| I3 | The handoff deadline never outlives the ceremony, the successor session or the successor's principal. The successor's session never outlives its principal; it may end at the same instant. | `BrowserReplacement.deadline_bounds`, `BrowserReplacement.successor_session_within_principal` |
+| I4 | The successor is another session of the same subject, with another credential and no weaker versions. The ceremony was begun for the captured binding and generation. A challenge of the ceremony names the predecessor's subject and its policy version: one for another subject, or one issued under another policy version, belongs to no reservation. The captured predecessor has a generation that is not negative, a subject of 1 to 256 characters and versions that are not negative, and so has the successor's principal. | `BrowserReplacement.successor_differs`, `BrowserReplacement.ceremony_matches`, `BrowserReplacement.challenge_names_predecessor`, `BrowserReplacement.predecessor_complete`, `BrowserReplacement.successor_principal_complete` |
+| I5 | A missing ceremony, predecessor, successor, deadline or time never prepares a reservation. A ceremony that is not admitted is `Used` before anything else is read. | `BrowserReplacement.prepare_needs_every_input`, `BrowserReplacement.prepare_used_first` |
+| I6 | Recovery refuses only as `Denied`, and exactly for a foreign scope or binding, an unknown credential or a missing observation. Anything but `Unavailable` needs the successor's live principal. At a time that is not before the reservation's deadline, recovery answers `Unavailable` or `AlreadyActive`: it offers neither activation nor delivery. A missing time makes nothing available. | `BrowserReplacement.recover_denied_iff`, `BrowserReplacement.unrelated_credential_denied`, `BrowserReplacement.recover_ok`, `BrowserReplacement.pending_ends_at_deadline`, `BrowserReplacement.recover_missing_time`, `BrowserReplacement.active_generation`, `BrowserReplacement.recover_refusal_is_denied` |
+| I7 | A reservation and its slot agree. Reserving a slot with a reservation leaves what its recovery reads as pending. Activating the slot with the same reservation leaves what it reads as active. The successor's credential is then answered `AlreadyActive` while the slot stays so, the current principal is the successor's own, and the time is before the expiry of the successor's session and of its principal. The handoff deadline does not count for this answer. | `BrowserReplacement.reserve_gives_pending`, `BrowserReplacement.activation_gives_active`, `BrowserReplacement.recover_while_pending`, `BrowserReplacement.recover_after_activation`, `BrowserReplacement.handoff_sessions_differ` |
+
+### J. Sensitive presentation
+
+| Id | Invariant | Theorems |
+| --- | --- | --- |
+| J1 | The metadata never changes, so a presentation stays valid. A valid presentation has a complete binding: its connection, region, presentation id and audience are present. Its deadline is after its issue time, and at most five minutes after it. | `SensitivePresentation.Step.valid`, `SensitivePresentation.history_identity`, `SensitivePresentation.valid_fields`, `SensitivePresentation.lifetime_bounded`, `SensitivePresentation.maximumLifetime_eq` |
+| J2 | A presentation only moves forward, and `Closed` is final: the reason and the outcome never change, and nothing is emitted or acknowledged afterwards. | `SensitivePresentation.Step.rank_le`, `SensitivePresentation.history_closed_final`, `SensitivePresentation.closed_refuses` |
+| J3 | The recorded outcome is never less than what was disclosed. Clearing and expiring never change it; a presentation closed as `NotSent` was never emitted; an acknowledged one is never recorded as less than processed. | `SensitivePresentation.close_keeps_disclosure`, `SensitivePresentation.history_disclosure_le`, `SensitivePresentation.emitted_disclosure`, `SensitivePresentation.not_sent_means_never_emitted`, `SensitivePresentation.acknowledged_stays_processed` |
+| J4 | Nothing is sent outside the window: an emission or an acknowledgement needs the presentation's binding and a time from the issue time up to, not at, the deadline. | `SensitivePresentation.check_ok_iff`, `SensitivePresentation.sent_inside_window`, `SensitivePresentation.sent_within_lifetime`, `SensitivePresentation.emitted_ok_iff` |
+| J5 | At a present time `expire` succeeds only at or after the deadline. At a missing time it succeeds too (J7). `clear` is another transition: it reads no time and records the reason it is given, also `Expired`. So a record closed as `Expired` does not show that the deadline had passed. | `SensitivePresentation.expire_ok_iff` |
+| J6 | An acknowledgement needs an emitted presentation; a second one changes nothing. | `SensitivePresentation.acknowledge_ok_iff` |
+| J7 | A missing time fails closed: nothing is emitted or acknowledged at it, and an expiry at it clears the presentation. | `SensitivePresentation.missing_time_refused`, `SensitivePresentation.expire_missing_time` |
+| J8 | A presentation is prepared only for a complete binding, a purpose and a lifetime of at most five minutes. The constructor asks the same, and a phase with no missing part. | `SensitivePresentation.prepare_ok_iff`, `SensitivePresentation.construct_some_iff` |
+
+### K. Capacity warnings
+
+In this section a limit is from 1 to `Int.MaxValue` and a percentage is from
+1 to 100. `warnings` gives no answer for another percentage
+(`Capacity.warnings_some_iff`). L2 says where the bound of a limit comes from.
+
+| Id | Invariant | Theorems |
+| --- | --- | --- |
+| K1 | The warning threshold never overflows and is the exact ceiling of the percentage of the limit. | `Capacity.product_bounds`, `Capacity.threshold_exact` |
+| K2 | A resource warns exactly when its count has reached the percentage of its limit. | `Capacity.warns_iff`, `Capacity.warnings_some_iff` |
+| K3 | An exhausted resource warns at every percentage from 1 to 100; at 100 percent a resource warns exactly when it is exhausted. | `Capacity.exhausted_warns`, `Capacity.warns_at_hundred_iff` |
+| K4 | An unused resource never warns. A higher count keeps a warning, and so does a lower percentage, down to 1. | `Capacity.unused_never_warns`, `Capacity.warns_of_more`, `Capacity.warns_of_lower_percent` |
+
+### L. Records that check their fields
+
+| Id | Invariant | Theorems |
+| --- | --- | --- |
+| L1 | A retention policy that exists holds the five windows it was given, each from 1 second to 31536000 seconds, which is one year. | `Capacity.Retention.make_some_iff`, `Capacity.Retention.windows_of_made` |
+| L2 | Persistence limits that exist are the ones that were given, and each of the eleven is positive. A limit that a warning reads is a Scala `Int`, so it is at most `Int.MaxValue`, which is 2^31 - 1; the model takes that bound as a hypothesis. For such limits and a percentage from 1 to 100, every warning threshold is in range. | `Capacity.Limits.make_some_iff`, `Capacity.Limits.positive_of_made`, `Capacity.Limits.resources_in_range`, `Capacity.maxInt_eq` |
+| L3 | A host principal or a challenge that exists has a subject (and a reference) of 1 to 256 characters and versions that are not negative, and it holds the values it was given. The stamp of a principal carries its subject, its two versions and its expiry, each in its own place. The expiry is not checked: a missing one is kept. | `Records.HostPrincipal.make_some_iff`, `Records.HostPrincipal.stamp_of_made`, `Records.Challenge.make_some_iff`, `Records.Challenge.fields_of_made` |
+
+### M. Browser policy and configuration
+
+| Id | Invariant | Theorems |
+| --- | --- | --- |
+| M1 | A configuration exists only when every rule holds: `create` and the constructor refuse every other one. `create` then returns `errors`, the list that the model builds with one entry for each broken rule. That list is empty exactly when every rule holds. | `BrowserPolicy.Policy.errors_nil_iff`, `BrowserPolicy.Configuration.errors_nil_iff`, `BrowserPolicy.Configuration.create_ok_iff`, `BrowserPolicy.Configuration.create_error_iff` |
+| M2 | With secure cookies every allowed origin is an exact HTTPS origin, as `java.net.URI` reads its parts: the scheme `https`, a host, no user information, no path, no query, no fragment, and no port or one from 1 to 65535. | `BrowserPolicy.secure_origins_are_https`, `BrowserPolicy.origin_is_exact`, `BrowserPolicy.origin_scheme` |
+| M3 | Insecure cookies are allowed only when every origin is a loopback host with the scheme `http` or `https`, and never with a cookie whose name starts with `__Host-`. | `BrowserPolicy.insecure_only_on_loopback`, `BrowserPolicy.origin_scheme`, `BrowserPolicy.hasHostPrefix_iff` |
+| M4 | A valid policy has at least one origin, two different cookie names and a lifetime of at most a year. It may hold no logout redirect, as the completion transport has none; a valid configuration always holds one. A redirect that a valid policy holds, and so the redirect of every valid configuration, is a path as the rule reads one: one leading slash and no second one after it, no backslash, no character at or below the space, and no scheme or authority for `java.net.URI`. So it holds no space and no control character below the space. DELETE and the control characters above it are left to `java.net.URI`. | `BrowserPolicy.valid_policy_basics`, `BrowserPolicy.valid_policy_redirect`, `BrowserPolicy.Configuration.redirect_is_relative_path`, `BrowserPolicy.redirect_is_relative_path` |
+| M5 | A token has exactly 43 characters, each an ASCII letter, a digit, `_` or `-`. A cookie name has 1 to 80 of these, so it holds no semicolon, no equals sign, no comma and no space. A scope is present, and each of its two parts has 1 to 96 of these characters or full stops. A region id or a purpose has 1 to 64 characters: a lower-case letter, then lower-case letters, digits, `_`, `.` and `-`. `parse` returns the text itself, and refuses every other text with `InvalidName`. | `BrowserPolicy.token_length`, `BrowserPolicy.token_iff`, `BrowserPolicy.tokenChar_iff`, `BrowserPolicy.cookieName_iff`, `BrowserPolicy.cookieName_has_no_separator`, `BrowserPolicy.scope_iff`, `BrowserPolicy.name_iff`, `BrowserPolicy.name_length`, `BrowserPolicy.parseName_ok_iff`, `BrowserPolicy.parseName_error_iff` |
+
+### N. SHA-256 digest
+
+| Id | Invariant | Theorems |
+| --- | --- | --- |
+| N1 | A digest holds exactly 32 bytes: the bytes of its input. | `Sha256Digest.make_some_iff`, `Sha256Digest.fromBytes_ok_iff`, `Sha256Digest.make_content` |
+| N2 | The constructor keeps a copy. A caller's references name arrays that existed before the construction, so right after it none of them names the digest's array. | `Sha256Digest.make_sealed` |
+| N3 | No caller can change a digest. Whatever a caller writes, allocates or asks for, in any order, the digest keeps its bytes; `bytes` returns another array. A write does change the array it is aimed at, so the claim is about writes that take effect. | `Sha256Digest.Act.keeps`, `Sha256Digest.bytes_never_change`, `Sha256Digest.bytes_is_a_copy`, `Sha256Digest.write_elsewhere`, `Sha256Digest.write_target`, `Sha256Digest.sealed_iff` |
+| N4 | Two digests are equal exactly when their bytes are, whichever arrays they came from. A digest equals nothing that is no digest, which includes a missing reference. | `Sha256Digest.equals_iff`, `Sha256Digest.equal_of_same_bytes`, `Sha256Digest.equalsAny_iff` |
+| N5 | The text of a digest is the same for every digest: it shows none of the bytes. | `Sha256Digest.render_constant` |
+
+## What is not verified
+
+- **The Scala code itself.** Lean proves the models. The Scala code is compared
+  with them on the rows of the tables, which is a test. A difference outside
+  the tables would not be seen. The tables are large. A row stands at every
+  bound of the Scala sources, and a row depends on every condition of them,
+  as far as an input can reach the bound or the condition alone: the
+  [probes](../../../misc/core-formal-probes/README.md) sweep both. Planted
+  defects show what else the tables catch
+  ([ADR 0009](../../../docs/adr/0009-formal-verification-of-the-core.md)).
+  Every part of an input decides a row, or a record says why the model does
+  not read it there: a probe reads the tables for that. They are still
+  finite: which answer a branch gives is checked by the rows as they are
+  chosen, not by a sweep. And a value that the model does not read in an
+  operation is shown to change no answer in the rows that hold it, not in
+  every state.
+- **The tables themselves.** A table is printed by a Lean function that calls
+  the model and writes down its answer, and Lean's interpreter runs it.
+  Nothing proves that a table says what its model decides. The audit refuses
+  the ways to make a model run other code than its definition; that each
+  table calls its model, and writes the answer as it is, is read in review.
+- **What no theorem states.** The theorems are the catalogue, and a rule of a
+  model that no theorem depends on would be a rule without an invariant. A
+  probe drops every condition of the models and moves every bound, and each
+  such change must break a proof
+  ([model-sweep](../../../misc/core-formal-probes/README.md)). It does not
+  exchange the answers of a branch: the listed defects do that for some.
+- **Atomicity and concurrency.** The core decides on one record at a time. A
+  provider must read, decide and write atomically, as the Scala sources say.
+  No model here has two writers.
+- **Which reservation a provider presents.** A slot keeps the ceremony id of
+  its reservation and nothing else of it. At activation it reads the successor
+  and the deadline from the reservation that is presented for that ceremony
+  (`BrowserSlot.reserved_activates_iff`). They are the reserved ones when the
+  provider presents the reservation that it reserved
+  (`BrowserSlot.reserved_successor_activates`). The core gives one half of
+  that: a ceremony whose committed record is stored prepares no second
+  reservation (`BrowserReplacement.prepare_once`). Storing that record with
+  the reservation, keeping one reservation for a ceremony and presenting it
+  again is the provider's part.
+- **The clock.** Every time is the caller's, and no model assumes that it moves
+  forward. A later time stays expired (B2). A caller whose clock goes back is
+  answered as before the deadline again: an available grant, a ceremony, a
+  pending handoff or a presentation is not marked when a decision finds it
+  expired.
+- **What a browser does with a logout redirect.** M4 states what the rule
+  accepts as a text. How a browser resolves that text is not modelled.
+- **The JDK and the Scala library.** The models take these as given:
+  `UUID` and `Sha256Digest` equality, the order of `Instant`, exact `Long`
+  arithmetic where the theorems show it does not wrap, `String.matches` for the
+  character rules, `java.net.URI` for origins and redirects, and
+  `String.toIntOption` for the decimal text of a length. The tables test each
+  of them on samples. `ViewKey.parse_closed` holds whatever `toIntOption`
+  answers.
+- **Cryptography and timing.** That `Sha256Digest.ofUtf8` computes SHA-256, and
+  that comparing two digests takes constant time, are properties of
+  `MessageDigest`.
+- **Casts around an opaque type.** A cast can forge a counter or an id. The
+  records check their fields in the constructor for that reason, and the models
+  cover those checks. A presentation is the exception for its two names: it
+  asks that its region id and its purpose are present, not that they have the
+  syntax of a name, so a cast puts any text there, also an empty one. The
+  models hold these two names as ids, which is how the Scala code compares
+  them. Nothing here covers code that reads a forged value without building a
+  record.
+- **The form of an origin.** M2 states the parts that `java.net.URI` reads.
+  The rule accepts texts that are not the form a browser sends: an empty port
+  (`https://app.example:`), a port with a leading zero, a host in capitals and
+  a host with a last full stop. The tables hold a row for each. How a provider
+  compares an allowed origin with the origin of a request is not part of the
+  core.
+- **A missing text.** The models of `HostPrincipal` and `BrowserChallenge`
+  take the subject and the reference as present, and the model of the digest
+  takes the text of `ofUtf8` as present. For a missing one the Scala code
+  throws `NullPointerException`, where the other records of the core throw
+  `IllegalArgumentException`.
+- **A missing reference in the capacity records.** The model of
+  `BrowserPersistenceUsage` takes its limits as present, and the model of the
+  limits takes their retention policy as present. The Scala records check
+  neither reference.
+- **The epoch floor of a new view.** A new view takes its first owner at the
+  floor that the provider passes in. That the floor is above every epoch the
+  provider has reaped is the provider's rule. F3 and F5 speak of the history
+  of one record.
+- **Records without a model.** `BrowserOwnedView`, `BrowserOwnedViewPage`,
+  `BrowserProviderCapabilities`, `BrowserContinuation` and the two stamps are
+  plain data without a decision of their own. `BrowserCapacityWarning` has
+  one, `exhausted`, which the model of the warnings holds (K3).
+- **The text of a record.** `BrowserAuthorityStamp`, `SensitivePresentation`
+  and the owned views print a fixed text for themselves, so that a log shows
+  none of their values. Only the text of a digest is modelled (N5).
+
+## When the Scala code changes
+
+1. Change the model the same way. Each model names the Scala member it mirrors.
+2. Run `lake build` in this directory (inside the formal shell). Lean names
+   every theorem that no longer holds. Either the change broke an invariant, or
+   the invariant changed and its theorem needs a new statement.
+3. Run the script. Step 4 fails until the model and the code agree again.
+4. For a new invariant, add its theorem, and its row to the tables above.
+5. Run the [probes](../../../misc/core-formal-probes/README.md). They move
+   every bound and drop every condition, one at a time, of the Scala sources
+   and of the models. A change of the Scala sources that the tables miss
+   needs a row. A change of a model that breaks no proof needs a theorem.
+   Either one may instead need a record that says why nothing can tell the
+   change from the code as it is. A new field of a record needs a second
+   value in the rows of each operation that takes the record, or a record of
+   the probe that says why the operation does not read it.
+
+A change that step 4 of the script does not see is a hole in the tables: add
+rows for it in `SpoonbillCore/Tables`. The probes look for such holes.
+
+## Layout
+
+| Path | Content |
+| --- | --- |
+| `SpoonbillCore/Prelude.lean` | The shared vocabulary: missing values, JVM `Long` arithmetic, ids, time, histories. |
+| `SpoonbillCore/*.lean` | One model per file: the Scala decisions as Lean functions. |
+| `SpoonbillCore/<Model>/*.lean` | The theorems of a model: what each decision does (`Decisions`), and what holds along every history (`Invariants` and its neighbours). A short model keeps its theorems in its own file. |
+| `SpoonbillCore/Tables/*.lean` | The decision tables of each model, and their text form. |
+| `Tables.lean` | Writes the tables into a directory. |
+| `Audit.lean` | Checks the axioms of every theorem, that every model runs as its definition says, and that Lean has read every source file. Lists the theorems. |
+| `../src/test/scala/spoonbill/core/formal` | `CheckCoreModels`: the Scala code against the tables. |
+| `../../../misc/core-formal-probes` | The probes of the table check and of the theorems: a sweep of every bound and of every condition, of the Scala sources and of the models, planted defects, a check of what the tables ask, and faults for the script. |

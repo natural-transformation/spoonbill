@@ -1,0 +1,567 @@
+[
+  {
+    "file": "security/Deadlines.scala",
+    "from": "now.isBefore(deadline)",
+    "to": "!now.isAfter(deadline)"
+  },
+  {
+    "file": "security/Identifiers.scala",
+    "from": "if (value < 0) Left(VersionError.Negative)",
+    "to": "if (value < -1) Left(VersionError.Negative)"
+  },
+  {
+    "file": "security/Identifiers.scala",
+    "from": "if (value == Long.MaxValue) Left(VersionError.Exhausted)",
+    "to": "if (false) Left(VersionError.Exhausted)"
+  },
+  {
+    "file": "security/InvocationDecisionMachine.scala",
+    "from": "case RecordState.Committed | RecordState.NotCommitted => Settlement.KeepOutcome",
+    "to": "case RecordState.Committed => Settlement.KeepOutcome"
+  },
+  {
+    "file": "security/InvocationDecisionMachine.scala",
+    "from": "Option.when(!intentMatches || policy != ReservationPolicy.ConsumeOnAttempt)",
+    "to": "Option.when(!intentMatches)"
+  },
+  {
+    "file": "auth/BrowserSlot.scala",
+    "from": "if (session == null || replacement.nonEmpty || generation != expected)",
+    "to": "if (session == null || generation != expected)"
+  },
+  {
+    "file": "auth/BrowserSlot.scala",
+    "from": "successor == null || successor == predecessor ||",
+    "to": "successor == null ||"
+  },
+  {
+    "file": "auth/BrowserSlot.scala",
+    "from": "if (!Deadlines.before(now, expiresAt)) Left(BrowserSlotError.Expired)",
+    "to": "if (!Deadlines.before(now, expiresAt)) Left(BrowserSlotError.Denied)"
+  },
+  {
+    "file": "auth/BrowserSlot.scala",
+    "from": "new BrowserSlot(generation + 1L, session, None)",
+    "to": "new BrowserSlot(generation + 2L, session, None)"
+  },
+  {
+    "file": "auth/BrowserSlot.scala",
+    "from": "(current.isEmpty || generation > 0)",
+    "to": "(current.isEmpty || generation >= 0)"
+  },
+  {
+    "file": "auth/BrowserSlot.scala",
+    "from": "else if (generation == Long.MaxValue) Left(BrowserSlotError.Exhausted)\n      else Right(new BrowserSlot(generation, current, Some(value.attempt.ceremony.id)))",
+    "to": "else Right(new BrowserSlot(generation, current, Some(value.attempt.ceremony.id)))"
+  },
+  {
+    "file": "auth/BrowserSlot.scala",
+    "from": "this.generation == generation && current == session",
+    "to": "this.generation == generation"
+  },
+  {
+    "file": "security/ViewOwnership.scala",
+    "from": "new ViewOwnership(view, binding, epoch.next.getOrElse(epoch), None)",
+    "to": "new ViewOwnership(view, binding, epoch, None)"
+  },
+  {
+    "file": "security/ViewOwnership.scala",
+    "from": "else if (epoch != expectedEpoch) Left(OwnershipError.StaleEpoch)",
+    "to": "else if (false) Left(OwnershipError.StaleEpoch)"
+  },
+  {
+    "file": "security/ViewOwnership.scala",
+    "from": "case Some(value) if value != presented.ownerId => Left(OwnershipError.WrongOwner)",
+    "to": "case Some(value) if false => Left(OwnershipError.WrongOwner)"
+  },
+  {
+    "file": "security/ViewOwnership.scala",
+    "from": "(owner.isEmpty || epoch.toLong >= 1)",
+    "to": "(owner.isEmpty || epoch.toLong >= 0)"
+  },
+  {
+    "file": "security/ViewOwnership.scala",
+    "from": "else if (floor.toLong < 1L) Left(OwnershipError.StaleEpoch)",
+    "to": "else if (floor.toLong < 0L) Left(OwnershipError.StaleEpoch)"
+  },
+  {
+    "file": "security/ViewOwnership.scala",
+    "from": "else if (binding != this.binding) Left(OwnershipError.WrongBinding)",
+    "to": "else if (false) Left(OwnershipError.WrongBinding)"
+  },
+  {
+    "file": "security/OperationAuthorization.scala",
+    "from": ".orElse(Option.when(policy == ReservationPolicy.ConsumeOnAttempt)(GrantInvalidation.Burned))",
+    "to": ".orElse(Option.when(false)(GrantInvalidation.Burned))"
+  },
+  {
+    "file": "security/OperationAuthorization.scala",
+    "from": "case Reserved(owner, _)            => copy(state = Reserved(owner, Some(GrantInvalidation.Revoked)))",
+    "to": "case Reserved(owner, mark)         => copy(state = Reserved(owner, mark))"
+  },
+  {
+    "file": "security/OperationAuthorization.scala",
+    "from": "if (!Deadlines.before(now, expiresAt)) Left(Error.Expired)",
+    "to": "if (false) Left(Error.Expired)"
+  },
+  {
+    "file": "security/OperationAuthorization.scala",
+    "from": "case Unknown(_, _)       => Left(Error.ReconciliationRequired)",
+    "to": "case Unknown(_, _)       => Left(Error.NotReserved)"
+  },
+  {
+    "file": "security/OperationAuthorization.scala",
+    "from": "case Committed(owner)    => owned(owner, invocationId).map(_ => this)",
+    "to": "case Committed(owner)    => Right(this)"
+  },
+  {
+    "file": "security/OperationAuthorization.scala",
+    "from": "else if (binding != presented) Left(Error.BindingMismatch)",
+    "to": "else if (false) Left(Error.BindingMismatch)"
+  },
+  {
+    "file": "auth/BrowserModels.scala",
+    "from": "if (phase == BrowserCeremonyPhase.Committed) this else copy(phase = BrowserCeremonyPhase.NotCommitted)",
+    "to": "copy(phase = BrowserCeremonyPhase.NotCommitted)"
+  },
+  {
+    "file": "auth/BrowserModels.scala",
+    "from": "case BrowserCeremonyPhase.Begun | BrowserCeremonyPhase.Challenged =>",
+    "to": "case BrowserCeremonyPhase.Begun | BrowserCeremonyPhase.Challenged | BrowserCeremonyPhase.Admitted =>"
+  },
+  {
+    "file": "auth/BrowserModels.scala",
+    "from": "purpose.length <= 96",
+    "to": "purpose.length <= 97"
+  },
+  {
+    "file": "auth/BrowserModels.scala",
+    "from": "if (binding != bindingKey || currentGeneration != generation || expectedPurpose != purpose)",
+    "to": "if (binding != bindingKey || expectedPurpose != purpose)"
+  },
+  {
+    "file": "auth/BrowserModels.scala",
+    "from": "(phase != BrowserCeremonyPhase.Challenged || challenge.nonEmpty)",
+    "to": "true"
+  },
+  {
+    "file": "auth/BrowserReplacementModels.scala",
+    "from": "!predecessor.validAt(now) || predecessorAuthorizedAfterMutation",
+    "to": "!predecessor.validAt(now)"
+  },
+  {
+    "file": "auth/BrowserReplacementModels.scala",
+    "from": "successor.principal.securityVersion >= host.securityVersion",
+    "to": "successor.principal.securityVersion > host.securityVersion"
+  },
+  {
+    "file": "auth/BrowserReplacementModels.scala",
+    "from": "val active = captured.generation < Long.MaxValue && generation == captured.generation + 1 &&",
+    "to": "val active = generation == captured.generation + 1 &&"
+  },
+  {
+    "file": "auth/BrowserReplacementModels.scala",
+    "from": "else if (!pending) BrowserReplacementAvailability.Unavailable",
+    "to": "else if (false) BrowserReplacementAvailability.Unavailable"
+  },
+  {
+    "file": "auth/BrowserReplacementModels.scala",
+    "from": "!expiresAt.isAfter(attempt.ceremony.expiresAt) && !expiresAt.isAfter(successor.expiresAt)",
+    "to": "!expiresAt.isAfter(attempt.ceremony.expiresAt)"
+  },
+  {
+    "file": "auth/BrowserReplacementModels.scala",
+    "from": "host.subject.length <= 256",
+    "to": "host.subject.length <= 257"
+  },
+  {
+    "file": "auth/BrowserReplacementModels.scala",
+    "from": "!captured.sessionId.contains(successor.sessionId) &&",
+    "to": ""
+  },
+  {
+    "file": "auth/BrowserReplacementModels.scala",
+    "from": "hash != null && (hash == predecessor.credentialHash || hash == successor.credentialHash)",
+    "to": "hash != null"
+  },
+  {
+    "file": "sensitive/SensitivePresentation.scala",
+    "from": "case PresentationPhase.Emitted => next(PresentationPhase.Closed(reason, DisclosureOutcome.Uncertain))",
+    "to": "case PresentationPhase.Emitted => next(PresentationPhase.Closed(reason, DisclosureOutcome.NotSent))"
+  },
+  {
+    "file": "sensitive/SensitivePresentation.scala",
+    "from": "case _ if !Deadlines.before(now, expiresAt) || now.isBefore(issuedAt) =>",
+    "to": "case _ if !Deadlines.before(now, expiresAt) =>"
+  },
+  {
+    "file": "sensitive/SensitivePresentation.scala",
+    "from": "Duration.between(issuedAt, expiresAt).compareTo(maximumLifetime) > 0",
+    "to": "Duration.between(issuedAt, expiresAt).compareTo(maximumLifetime) >= 0"
+  },
+  {
+    "file": "sensitive/SensitivePresentation.scala",
+    "from": "case PresentationPhase.BrowserAcknowledged => Right(this)",
+    "to": "case PresentationPhase.BrowserAcknowledged => Left(SensitiveError.InvalidTransition)"
+  },
+  {
+    "file": "sensitive/SensitivePresentation.scala",
+    "from": "[a-z][a-z0-9_.-]{0,63}",
+    "to": "[a-z][a-z0-9_.-]{0,64}"
+  },
+  {
+    "file": "sensitive/SensitivePresentation.scala",
+    "from": "case PresentationPhase.Closed(_, _) => this\n",
+    "to": "case PresentationPhase.Closed(_, outcome) => next(PresentationPhase.Closed(reason, outcome))\n"
+  },
+  {
+    "file": "security/ViewKey.scala",
+    "from": "Option.when(ViewIds.valid(value, MaxLength) && value != \".\" && value != \"..\")(value)",
+    "to": "Option.when(ViewIds.valid(value, MaxLength) && value != \".\")(value)"
+  },
+  {
+    "file": "security/ViewKey.scala",
+    "from": "        key      = ViewKey(device, session)\n        if key == text\n",
+    "to": "        key      = ViewKey(device, session)\n"
+  },
+  {
+    "file": "security/ViewKey.scala",
+    "from": "c == '~' || c == '-'",
+    "to": "c == '-'"
+  },
+  {
+    "file": "security/ViewKey.scala",
+    "from": "val MaxLength: Int = 128",
+    "to": "val MaxLength: Int = 129"
+  },
+  {
+    "file": "security/ViewKey.scala",
+    "from": "Option(value).filter(_.length <= MaxLength)",
+    "to": "Option(value).filter(_.length < MaxLength)"
+  },
+  {
+    "file": "auth/BrowserPersistenceUsage.scala",
+    "from": "(value.limit * atPercent + 99L) / 100L",
+    "to": "(value.limit * atPercent) / 100L"
+  },
+  {
+    "file": "auth/BrowserPersistenceUsage.scala",
+    "from": "BrowserCapacityWarning(\"activeViewsPerBinding\", maxActiveViewsPerBinding, limits.activeViewsPerBinding)",
+    "to": "BrowserCapacityWarning(\"activeViewsPerBinding\", activeViews, limits.activeViewsPerBinding)"
+  },
+  {
+    "file": "auth/BrowserRetentionPolicy.scala",
+    "from": "value > 0 && value <= 31536000L",
+    "to": "value > 0 && value < 31536000L"
+  },
+  {
+    "file": "auth/BrowserModels.scala",
+    "from": "require(ceremonySeconds > 0 && deliverySeconds > 0)",
+    "to": "require(ceremonySeconds > 0)"
+  },
+  {
+    "file": "auth/BrowserPolicyValidation.scala",
+    "from": "[A-Za-z0-9_-]{43}",
+    "to": "[A-Za-z0-9_-]{42,43}"
+  },
+  {
+    "file": "auth/BrowserPolicyValidation.scala",
+    "from": "(uri.getPort == -1 || (uri.getPort > 0 && uri.getPort <= 65535)) && (secureCookies || loopback)",
+    "to": "(uri.getPort == -1 || (uri.getPort > 0 && uri.getPort <= 65535))"
+  },
+  {
+    "file": "auth/BrowserPolicyValidation.scala",
+    "from": "uri.getPort > 0 && uri.getPort <= 65535",
+    "to": "uri.getPort >= 0 && uri.getPort <= 65535"
+  },
+  {
+    "file": "auth/BrowserPolicyValidation.scala",
+    "from": "value.startsWith(\"/\") && !value.startsWith(\"//\") &&",
+    "to": "value.startsWith(\"/\") &&"
+  },
+  {
+    "file": "auth/BrowserPolicyValidation.scala",
+    "from": "cookieMaxAgeSeconds > 31536000L",
+    "to": "cookieMaxAgeSeconds >= 31536000L"
+  },
+  {
+    "file": "auth/BrowserPolicyValidation.scala",
+    "from": "Option.when(names.contains(\"deviceId\"))",
+    "to": "Option.when(false)"
+  },
+  {
+    "file": "auth/BrowserConfiguration.scala",
+    "from": "capacityWarningPercent <= 0 || capacityWarningPercent >= 100",
+    "to": "capacityWarningPercent <= 0 || capacityWarningPercent > 100"
+  },
+  {
+    "file": "auth/BrowserConfiguration.scala",
+    "from": "[A-Za-z0-9_.-]{1,96}",
+    "to": "[A-Za-z0-9_.-]{1,97}"
+  },
+  {
+    "file": "security/Sha256Digest.scala",
+    "from": "private val value: Array[Byte] = input.clone()",
+    "to": "private val value: Array[Byte] = input"
+  },
+  {
+    "file": "security/Sha256Digest.scala",
+    "from": "def bytes: Array[Byte]        = value.clone()",
+    "to": "def bytes: Array[Byte]        = value"
+  },
+  {
+    "file": "security/Sha256Digest.scala",
+    "from": "if (value != null && value.length == Length) Right(new Sha256Digest(value))",
+    "to": "if (value != null && value.length >= Length) Right(new Sha256Digest(value))"
+  },
+  {
+    "file": "auth/BrowserModels.scala",
+    "from": "require(reference.nonEmpty && reference.length <= 256)",
+    "to": "require(reference.nonEmpty && reference.length <= 257)"
+  },
+  {
+    "file": "auth/BrowserModels.scala",
+    "from": "  require(securityVersion >= 0 && policyVersion >= 0)\n  def stamp",
+    "to": "  require(securityVersion >= 0)\n  def stamp"
+  },
+  {
+    "file": "auth/BrowserConfiguration.scala",
+    "from": "      found.isEmpty,",
+    "to": "      false,"
+  },
+  {
+    "file": "security/ViewOwnership.scala",
+    "from": "new ViewOwnership(view, this.binding, next, Some(newOwner))",
+    "to": "new ViewOwnership(view, this.binding, next, Some(ViewOwnerId.fromUuid(new java.util.UUID(1L, newOwner.toUuid.getLeastSignificantBits))))"
+  },
+  {
+    "file": "security/ViewOwnership.scala",
+    "from": "new ViewOwnership(view, this.binding, next, Some(newOwner))",
+    "to": "new ViewOwnership(view, this.binding, next, Some(ViewOwnerId.fromUuid(new java.util.UUID(0L, newOwner.toUuid.getLeastSignificantBits))))"
+  },
+  {
+    "file": "auth/BrowserPersistenceUsage.scala",
+    "from": "BrowserCapacityWarning(\"retainedBindings\", retainedBindings, limits.retainedBindings)",
+    "to": "BrowserCapacityWarning(\"retainedBindings\", retainedBindings, limits.retainedCeremonies)"
+  },
+  {
+    "file": "auth/BrowserReplacementModels.scala",
+    "from": "successor.principal.policyVersion >= host.policyVersion",
+    "to": "successor.principal.policyVersion > host.policyVersion"
+  },
+  {
+    "file": "auth/BrowserReplacementModels.scala",
+    "from": "!successor.expiresAt.isAfter(successor.principal.expiresAt)",
+    "to": "successor.expiresAt.isBefore(successor.principal.expiresAt)"
+  },
+  {
+    "file": "security/OperationAuthorization.scala",
+    "from": "definition != null && id == definition.id && binding == definition.binding &&",
+    "to": "definition != null && binding == definition.binding &&"
+  },
+  {
+    "file": "security/OperationAuthorization.scala",
+    "from": "definition != null && id == definition.id && binding == definition.binding &&",
+    "to": "definition != null && id == definition.id &&"
+  },
+  {
+    "file": "security/OperationAuthorization.scala",
+    "from": "      expiresAt == definition.expiresAt && policy == definition.policy",
+    "to": "      policy == definition.policy"
+  },
+  {
+    "file": "security/OperationAuthorization.scala",
+    "from": "      expiresAt == definition.expiresAt && policy == definition.policy",
+    "to": "      expiresAt == definition.expiresAt"
+  },
+  {
+    "file": "auth/BrowserConfiguration.scala",
+    "from": "        secureCookies,\n        cookieMaxAgeSeconds,\n        maxPendingOperations,\n        logoutRedirect,\n        capacityWarningPercent\n      ),\n      found",
+    "to": "        secureCookies,\n        3600L,\n        maxPendingOperations,\n        logoutRedirect,\n        capacityWarningPercent\n      ),\n      found"
+  },
+  {
+    "file": "auth/BrowserConfiguration.scala",
+    "from": "        bindingCookieName,\n        sessionCookieName,\n        secureCookies,\n        cookieMaxAgeSeconds,\n        maxPendingOperations,\n        logoutRedirect,\n        capacityWarningPercent\n      ),\n      found",
+    "to": "        sessionCookieName,\n        bindingCookieName,\n        secureCookies,\n        cookieMaxAgeSeconds,\n        maxPendingOperations,\n        logoutRedirect,\n        capacityWarningPercent\n      ),\n      found"
+  },
+  {
+    "file": "auth/BrowserSlot.scala",
+    "from": "    require(BrowserSlot.valid(generation, current, replacement), \"Not a browser slot\")",
+    "to": "    if (generation == 0L && current != null && current.nonEmpty) throw new IllegalStateException(\"planted\")\n    require(BrowserSlot.valid(generation, current, replacement), \"Not a browser slot\")"
+  },
+  {
+    "file": "sensitive/SensitivePresentation.scala",
+    "from": "    else Left(SensitiveError.InvalidName)\n}",
+    "to": "    else Left(SensitiveError.InvalidTransition)\n}"
+  },
+  {
+    "file": "security/Sha256Digest.scala",
+    "from": "case that: Sha256Digest => MessageDigest.isEqual(value, that.value)",
+    "to": "case that: Sha256Digest => MessageDigest.isEqual(value.take(31), that.value.take(31))"
+  },
+  {
+    "file": "auth/BrowserReplacementModels.scala",
+    "from": "challenge.subject == host.subject && challenge.policyVersion == host.policyVersion",
+    "to": "challenge.subject == host.subject && challenge.policyVersion <= host.policyVersion"
+  },
+  {
+    "file": "auth/BrowserReplacementModels.scala",
+    "from": "val active = captured.generation < Long.MaxValue && generation == captured.generation + 1 &&",
+    "to": "val active = generation > captured.generation &&"
+  },
+  {
+    "file": "auth/BrowserPolicyValidation.scala",
+    "from": "value.matches(\"[A-Za-z0-9_-]{1,80}\")",
+    "to": "value.matches(\"[A-Za-z_.,=-]{1,80}\")"
+  },
+  {
+    "file": "sensitive/SensitivePresentation.scala",
+    "from": "value.matches(\"[a-z][a-z0-9_.-]{0,63}\")",
+    "to": "value.matches(\"[a-y_.-][a-z1-9_.-]{0,63}\")"
+  },
+  {
+    "file": "security/ViewOwnership.scala",
+    "from": "else if (binding != this.binding) Left(OwnershipError.WrongBinding)",
+    "to": "else if (binding != Sha256Digest.ofUtf8(\"digest 1\")) Left(OwnershipError.WrongBinding)"
+  },
+  {
+    "file": "security/ViewOwnership.scala",
+    "from": "else Right(new ViewOwnership(view, binding, floor, Some(owner)))",
+    "to": "else Right(new ViewOwnership(view, Sha256Digest.ofUtf8(\"digest 1\"), floor, Some(ViewOwnerId.fromUuid(new java.util.UUID(~1L, 1L)))))"
+  },
+  {
+    "file": "security/ViewOwnership.scala",
+    "from": "ViewKey.parse(view.value).isDefined && owner.toUuid != null && epoch.toLong >= 1",
+    "to": "view.value != null && view.value.contains(',') && owner.toUuid != null && epoch.toLong >= 1"
+  },
+  {
+    "file": "security/Sha256Digest.scala",
+    "from": "  private val value: Array[Byte] = input.clone()\n\n  /** A copy, so no caller can change the digest. */\n  def bytes: Array[Byte]        = value.clone()\n  override def toString: String = \"Sha256Digest(<redacted>)\"\n  override def equals(other: Any): Boolean = other match {\n    case that: Sha256Digest => MessageDigest.isEqual(value, that.value)\n    case _                  => false\n  }\n  override def hashCode(): Int = java.util.Arrays.hashCode(value)\n}\n\nobject Sha256Digest {\n  val Length: Int = 32\n\n  /**\n   * A digest that was stored or received. The bytes are copied. Missing bytes\n   * have no length of 32, so they are refused like any other length.\n   */\n  def fromBytes(value: Array[Byte]): Either[DigestError, Sha256Digest] =\n    if (value != null && value.length == Length) Right(new Sha256Digest(value))",
+    "to": "  private val value: Array[Byte] = input\n\n  /** A copy, so no caller can change the digest. */\n  def bytes: Array[Byte]        = value.clone()\n  override def toString: String = \"Sha256Digest(<redacted>)\"\n  override def equals(other: Any): Boolean = other match {\n    case that: Sha256Digest => MessageDigest.isEqual(value, that.value)\n    case _                  => false\n  }\n  override def hashCode(): Int = java.util.Arrays.hashCode(value)\n}\n\nobject Sha256Digest {\n  val Length: Int = 32\n\n  /**\n   * A digest that was stored or received. The bytes are copied. Missing bytes\n   * have no length of 32, so they are refused like any other length.\n   */\n  def fromBytes(value: Array[Byte]): Either[DigestError, Sha256Digest] =\n    if (value != null && value.length == Length) Right(new Sha256Digest(value.clone()))"
+  },
+  {
+    "file": "security/Sha256Digest.scala",
+    "from": "case _                  => false",
+    "to": "case _                  => true"
+  },
+  {
+    "file": "sensitive/SensitivePresentation.scala",
+    "from": ".toLeft(new SensitivePresentation(binding, purpose, issuedAt, expiresAt, PresentationPhase.Prepared))",
+    "to": ".toLeft(new SensitivePresentation(binding, purpose.asInstanceOf[String].stripPrefix(\"purpose\").asInstanceOf[Purpose], issuedAt, expiresAt, PresentationPhase.Prepared))"
+  },
+  {
+    "file": "auth/BrowserReplacementModels.scala",
+    "from": "host.subject != null && host.subject.nonEmpty && host.subject.length <= 256",
+    "to": "host.subject != null && host.subject.length >= 7 && host.subject.length <= 256"
+  },
+  {
+    "file": "auth/BrowserPersistenceUsage.scala",
+    "from": "BrowserCapacityWarning(\"ceremoniesPerBinding\", maxCeremoniesPerBinding, limits.ceremoniesPerBinding)\n    )",
+    "to": "BrowserCapacityWarning(\"ceremoniesPerBinding\", maxCeremoniesPerBinding, limits.ceremoniesPerBinding),\n      BrowserCapacityWarning(\"activeViews\", activeViews, limits.retainedViews)\n    )"
+  },
+  {
+    "file": "auth/BrowserModels.scala",
+    "from": "def stamp: HostPrincipalStamp = HostPrincipalStamp(subject, securityVersion, policyVersion, expiresAt)",
+    "to": "def stamp: HostPrincipalStamp = HostPrincipalStamp(subject, policyVersion, securityVersion, expiresAt)"
+  },
+  {
+    "file": "auth/BrowserPolicyValidation.scala",
+    "from": "value.matches(\"[A-Za-z0-9_-]{43}\")",
+    "to": "value.matches(\"[B-Za-y1-9_-]{43}\")"
+  },
+  {
+    "file": "auth/BrowserPolicyValidation.scala",
+    "from": "value.matches(\"[A-Za-z0-9_-]{43}\")",
+    "to": "value.matches(\"[@-\\\\[`-{/-:_-]{43}\")"
+  },
+  {
+    "file": "auth/BrowserConfiguration.scala",
+    "from": "part.matches(\"[A-Za-z0-9_.-]{1,96}\")",
+    "to": "part.matches(\"[B-Za-y1-9_.-]{1,96}\")"
+  },
+  {
+    "file": "auth/BrowserConfiguration.scala",
+    "from": "part.matches(\"[A-Za-z0-9_.-]{1,96}\")",
+    "to": "part.matches(\"[@-\\\\[`-{/-:_.-]{1,96}\")"
+  },
+  {
+    "file": "security/ViewKey.scala",
+    "from": "c == '~' || c == '-'",
+    "to": "c == '~' || c == '-' || c == ';' || c == '=' || c == '\"' || c == '?' || c == '\\\\' || c == '\\r' || c == '\\u0000' || c == '\\u007f'"
+  },
+  {
+    "file": "security/ViewKey.scala",
+    "from": "ViewIds.valid(value, MaxLength) && value != \".\" && value != \"..\"",
+    "to": "value != null && value.nonEmpty && value.length <= MaxLength && value.forall(c => (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || \"._~-/:%;=\\\"?\\\\\\r\\u0000\\u007f\".contains(c)) && value != \".\" && value != \"..\""
+  },
+  {
+    "file": "sensitive/SensitivePresentation.scala",
+    "from": "if (binding != presented) Left(SensitiveError.WrongBinding)",
+    "to": "if (presented == null || (presented.connectionId: Any) == null || (presented.regionId: Any) == null || (presented.presentationId: Any) == null || binding.audience != presented.audience) Left(SensitiveError.WrongBinding)"
+  },
+  {
+    "file": "sensitive/SensitivePresentation.scala",
+    "from": ".toLeft(new SensitivePresentation(binding, purpose, issuedAt, expiresAt, PresentationPhase.Prepared))",
+    "to": ".toLeft(new SensitivePresentation(PresentationBinding(ConnectionId.fromUuid(new UUID(~1L, 1L)), RegionId.parse(\"region2\").toOption.get, PresentationId.fromUuid(new UUID(~3L, 3L)), binding.audience), Purpose.parse(\"purpose5\").toOption.get, Instant.ofEpochSecond(0L, 100L), expiresAt, PresentationPhase.Prepared))"
+  },
+  {
+    "file": "auth/BrowserModels.scala",
+    "from": "currentGeneration != generation",
+    "to": "currentGeneration != 3L"
+  },
+  {
+    "file": "auth/BrowserModels.scala",
+    "from": "if (!Deadlines.before(now, expiresAt)) Left(BrowserCeremonyError.Expired)",
+    "to": "if (!Deadlines.before(now, Instant.ofEpochSecond(0L, 10L))) Left(BrowserCeremonyError.Expired)"
+  },
+  {
+    "file": "security/OperationAuthorization.scala",
+    "from": "expiresAt == definition.expiresAt",
+    "to": "Instant.ofEpochSecond(0L, 10L) == definition.expiresAt"
+  },
+  {
+    "file": "security/OperationAuthorization.scala",
+    "from": "if (!Deadlines.before(now, expiresAt)) Left(Error.Expired)",
+    "to": "if (!Deadlines.before(now, Instant.ofEpochSecond(0L, 10L))) Left(Error.Expired)"
+  },
+  {
+    "file": "sensitive/SensitivePresentation.scala",
+    "from": "if (Deadlines.before(now, expiresAt)) Left(SensitiveError.NotExpired)",
+    "to": "if (Deadlines.before(now, Instant.ofEpochSecond(0L, 200L))) Left(SensitiveError.NotExpired)"
+  },
+  {
+    "file": "auth/BrowserReplacementModels.scala",
+    "from": "Deadlines.before(now, successor.expiresAt) && Deadlines.before(now, successor.principal.expiresAt)",
+    "to": "Deadlines.before(now, Instant.ofEpochSecond(0L, 300L)) && Deadlines.before(now, successor.principal.expiresAt)"
+  },
+  {
+    "file": "auth/BrowserReplacementModels.scala",
+    "from": "pendingAttempt.contains(attempt.ceremony.id) && Deadlines.before(now, expiresAt)",
+    "to": "pendingAttempt.contains(attempt.ceremony.id) && Deadlines.before(now, Instant.ofEpochSecond(0L, 60L))"
+  },
+  {
+    "file": "auth/BrowserReplacementModels.scala",
+    "from": "currentSessionId.contains(successor.sessionId)",
+    "to": "currentSessionId.contains(new UUID(~6L, 6L))"
+  },
+  {
+    "file": "auth/BrowserReplacementModels.scala",
+    "from": "hash == predecessor.credentialHash || hash == successor.credentialHash",
+    "to": "hash == Sha256Digest.ofUtf8(\"digest 2\") || hash == successor.credentialHash"
+  },
+  {
+    "file": "auth/BrowserSlot.scala",
+    "from": "if (!Deadlines.before(now, expiresAt)) Left(BrowserSlotError.Expired)",
+    "to": "if (!Deadlines.before(now, Instant.ofEpochSecond(0L, 10L))) Left(BrowserSlotError.Expired)"
+  },
+  {
+    "file": "auth/BrowserModels.scala",
+    "from": "binding != bindingKey",
+    "to": "binding != Sha256Digest.ofUtf8(\"digest 1\")"
+  },
+  {
+    "file": "sensitive/SensitivePresentation.scala",
+    "from": "now.isBefore(issuedAt)",
+    "to": "now.isBefore(Instant.ofEpochSecond(0L, 100L))"
+  }
+]

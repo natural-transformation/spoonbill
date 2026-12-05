@@ -1,0 +1,13 @@
+# Lean models and proofs of the invariants of `modules/core`.
+# The toolchain comes from the repository flake: `nix develop .#formal`.
+name = "spoonbillCore"
+defaultTargets = ["SpoonbillCore"]
+
+[leanOptions]
+# A name that is not bound is a mistake, not a new variable.
+autoImplicit = false
+# `sorry` is a warning in Lean. Here every warning fails the build.
+warningAsError = true
+
+[[lean_lib]]
+name = "SpoonbillCore"

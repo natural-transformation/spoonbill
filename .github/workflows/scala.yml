@@ -77,6 +77,9 @@ jobs:
           misc/replacement-bootstrap-tests.mjs \
           misc/browser-auth-completion-loss-tests.mjs \
           misc/core-purity-tests.mjs \
+          misc/core-formal-probes-tests.mjs \
+          misc/core-formal-probes-runner-tests.mjs \
+          misc/core-formal-probes-table-tests.mjs \
           misc/split-packages-tests.mjs \
           misc/package-layout-tests.mjs \
           misc/performance-regression-tests.mjs
@@ -116,6 +119,28 @@ jobs:
           'spoonbill/publishLocal' 'authTestkit/publishLocal'
         env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --command \
           bash -c 'cd misc/auth-provider-consumer && sbt --batch --supershell=false -Dsbt.server.autostart=false verifyKitGraph test'
+
+  core-formal:
+    runs-on: ubuntu-latest
+    # Lean checks the proofs in under a minute; most of the time is the download
+    # of the Lean toolchain and the first start of sbt.
+    timeout-minutes: 20
+
+    steps:
+    - name: Check out repository
+      uses: actions/checkout@v3
+
+    - name: Install Nix (with flake support)
+      uses: cachix/install-nix-action@v20
+      with:
+        extra_nix_config: sandbox = true
+
+    - name: Verify the core invariants in Lean and the Scala code against the models
+      # A job of its own: the Lean toolchain is a large download that the
+      # other jobs do not need.
+      run: |
+        env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop .#formal --no-write-lock-file --command \
+          bash scripts/verify-core-formal.sh
 
   native-browser:
     runs-on: ubuntu-latest
