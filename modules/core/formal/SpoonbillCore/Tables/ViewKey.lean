@@ -66,6 +66,23 @@ def viewKey : Array String := Id.run do
     out := out.push (row ["deviceId", nullable str device, found str (deviceId device)])
   for session in sessions do
     out := out.push (row ["sessionId", nullable str session, found str (sessionId session)])
+  -- Every character in the first and in the last place of an id, beside an `x`: the full stop
+  -- is allowed there, so the character alone decides. The same ids are then the two arguments
+  -- of a key, and the two ids inside the text of a key.
+  for unit in everyCharacter do
+    for id in ([[unit, 120], [120, unit]] : List Str) do
+      out := out.push (row ["deviceId", str id, found str (deviceId (some id))])
+      out := out.push (row ["sessionId", str id, found str (sessionId (some id))])
+      out := out.push (row ["apply", str id, str (units "view"),
+        orThrows str (ViewKey.apply (some id) (some (units "view")))])
+      out := out.push (row ["apply", str (units "device"), str id,
+        orThrows str (ViewKey.apply (some (units "device")) (some id))])
+      for text in ([units "2," ++ id ++ units "view", units "6,device" ++ id] : List Str) do
+        out := out.push (row ["parse", str text, found str (parse asciiToInt (some text))])
+    -- Every character as the first of the text of a key, where only `1` is the length of the
+    -- device id `a`, and as the last one, where it is the whole session id.
+    for text in ([unit :: units ",ab", units "1,a" ++ [unit]] : List Str) do
+      out := out.push (row ["parse", str text, found str (parse asciiToInt (some text))])
   for device in devices do
     for session in sessions do
       out := out.push (row ["apply", nullable str device, nullable str session,

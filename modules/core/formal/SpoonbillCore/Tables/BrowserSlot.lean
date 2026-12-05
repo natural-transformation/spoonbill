@@ -39,14 +39,18 @@ def slots : List Slot :=
       (none :: slotCeremonies.map some).map fun replacement =>
         ({ generation, current, replacement } : Slot)).filter fun value => decide value.Valid
 
-/-- Reservations over every ceremony, generation and pair of distinct sessions. -/
+/--
+Reservations over every ceremony, generation and pair of distinct sessions,
+and each of them with a second deadline: at 10 the first has passed and the
+second has not.
+-/
 def handoffs : List Handoff :=
   slotCeremonies.flatMap fun ceremony =>
     slotGenerations.flatMap fun generation =>
       slotSessions.flatMap fun predecessor =>
-        ([⟨1⟩, ⟨2⟩, ⟨3⟩] : List Uuid).filterMap fun successor =>
-          if successor = predecessor then none
-          else some { ceremony, generation, predecessor, successor, expiresAt := 10 }
+        ([⟨1⟩, ⟨2⟩, ⟨3⟩] : List Uuid).flatMap fun successor =>
+          if successor = predecessor then []
+          else ([10, 11] : List Int).map fun expiresAt => { ceremony, generation, predecessor, successor, expiresAt }
 
 def browserSlot : Array String := Id.run do
   let mut out := #[]
@@ -58,11 +62,13 @@ def browserSlot : Array String := Id.run do
     [none, some ⟨none⟩, some ⟨some ⟨11⟩⟩, some ⟨some ⟨12⟩⟩]
   -- A deadline and a decision time: before it, at it, after it, and each one missing.
   let clocks : List (Option Int × Option Int) :=
-    [(some 10, some 9), (some 10, some 10), (some 10, some 11), (none, some 9), (some 10, none), (none, none)]
+    [(some 10, some 9), (some 10, some 10), (some 10, some 11), (none, some 9), (some 10, none), (none, none),
+      -- A second deadline at the same decision time: it is still ahead.
+      (some 11, some 10)]
   for floor in [minLong, -1, 0, 1, maxLong - 1, maxLong] do
     out := out.push (row ["initial", long floor, orThrows slot (initial floor)])
   for generation in [minLong, -1, 0, 1, 2, maxLong - 1, maxLong] do
-    for current in rawSessions.take 4 do
+    for current in rawSessions.take 5 do
       for replacement in
           ([.null, .none, .some none, .some (some ⟨none⟩), .some (some ⟨some ⟨11⟩⟩)] :
             List (RawOption RawCeremonyId)) do

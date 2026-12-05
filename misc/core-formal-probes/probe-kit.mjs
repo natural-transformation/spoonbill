@@ -195,7 +195,7 @@ export async function run(changes, what, probe) {
       : result.differing.join(', ');
     console.log(`${label(one)}: ${outcome} [${detail}]\n    ${one.source}`);
     // What sbt printed last, where the outcome says nothing about the change.
-    if (outcome === 'does not compile' || outcome === 'no evidence') console.log(result.end);
+    if (['does not compile', 'no evidence', 'no answer'].includes(outcome) && result.end) console.log(result.end);
   }
   // The copy has the sources of the checkout again. They must still pass: else the session went wrong.
   const after = await session.check();

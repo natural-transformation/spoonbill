@@ -7,6 +7,7 @@ import {moves} from './core-formal-probes/boundary-sweep.mjs';
 import {drops} from './core-formal-probes/condition-sweep.mjs';
 import {brokenTheorems, declarations, structure as leanStructure} from './core-formal-probes/lean-source.mjs';
 import {drops as modelDrops, moves as modelMoves} from './core-formal-probes/model-sweep.mjs';
+import {outcomeOf, recordedOutcomes, soundOutcomes} from './core-formal-probes/lean-kit.mjs';
 
 // How the probes read the sources and what changes they make of them. The
 // runner of the probes has tests of its own: core-formal-probes-runner-tests.mjs.
@@ -132,6 +133,9 @@ test('every record of unreachable.json names a change of the sources as they are
     for (const record of records.filter(one => one.probe === probe)) {
       assert.ok(names.has(nameOf(record)), `${probe}: ${record.file}: ${record.change}`);
       assert.ok(record.why.length > 20, `${record.file}: ${record.change} needs its reason`);
+      // A change of a model can pass or fail to build. Its record says which, so the other one is seen.
+      assert.equal(recordedOutcomes.includes(record.outcome), probe === 'model-sweep',
+        `${record.file}: ${record.change}: only a record of a model change names its outcome, and it must`);
     }
   }
   assert.ok(records.every(record => record.probe in generate));
@@ -216,4 +220,52 @@ test('the errors of a build are read through the colours of a terminal', () => {
   const coloured = `\u001b[31merror\u001b[0m: SpoonbillCore/Sample.lean:3:4: unsolved goals`;
   assert.deepEqual(brokenTheorems(coloured, () => leanSource), ['write_elsewhere']);
   assert.deepEqual(brokenTheorems(`\u001b[1m${leanError(11)}\u001b[0m`, () => leanSource), ['before_some']);
+});
+
+test('an error in a command, or below a comment that names a theorem, belongs to no theorem', () => {
+  const source = [
+    'theorem foo : True := trivial',        // 1
+    'attribute [simp] nonexistent',          // 2
+    '/- theorem inside_comment : True :=',   // 3
+    '  trivial -/',                          // 4
+    'end MissingNamespace',                  // 5
+    '@[simp]',                               // 6
+    'theorem bar : True := trivial',         // 7
+    '#eval nonexistent',                     // 8
+    'set_option maxHeartbeats 100 in',       // 9
+    'def plain : Nat := nonexistent',        // 10
+  ].join('\n');
+  const broken = line => brokenTheorems(leanError(line), () => source);
+  assert.deepEqual(broken(1), ['foo']);
+  // The command below a theorem is not a part of it.
+  assert.deepEqual(broken(2), []);
+  // A theorem in a comment is no theorem.
+  assert.deepEqual(broken(5), []);
+  // Attributes on a line of their own belong to the declaration below them.
+  assert.deepEqual(broken(6), ['bar']);
+  assert.deepEqual(broken(7), ['bar']);
+  assert.deepEqual(broken(8), []);
+  assert.deepEqual(broken(9), []);
+  assert.deepEqual(broken(10), []);
+  // A line that the file does not have.
+  assert.deepEqual(broken(99), []);
+});
+
+test('a record of a model change says whether the change builds, and the other outcome fails the run', () => {
+  const builds = {answered: true, passed: true};
+  const fails = {answered: true, passed: false};
+  const passes = {outcome: 'passes'};
+  const noBuild = {outcome: 'does not build'};
+  assert.equal(outcomeOf(builds, [], passes), 'passes, as recorded');
+  assert.equal(outcomeOf(fails, [], noBuild), 'does not build, as recorded');
+  // A change that was recorded as not building and now builds: no theorem depends on what it took away.
+  assert.equal(outcomeOf(builds, [], noBuild), 'passes, though recorded as not building');
+  assert.equal(outcomeOf(fails, [], passes), 'does not build, though recorded as passing');
+  assert.equal(outcomeOf(fails, ['some_theorem'], passes), 'breaks a proof, though recorded');
+  assert.equal(outcomeOf(fails, ['some_theorem'], noBuild), 'breaks a proof, though recorded');
+  assert.equal(outcomeOf(fails, ['some_theorem'], undefined), 'breaks a proof');
+  assert.equal(outcomeOf(builds, [], undefined), 'SURVIVED');
+  assert.equal(outcomeOf(fails, [], undefined), 'fails without a broken proof');
+  assert.equal(outcomeOf({answered: false, passed: false}, [], passes), 'no answer');
+  assert.deepEqual([...soundOutcomes].sort(), ['breaks a proof', 'does not build, as recorded', 'passes, as recorded']);
 });

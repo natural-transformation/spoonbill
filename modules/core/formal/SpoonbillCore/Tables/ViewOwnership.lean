@@ -37,16 +37,19 @@ def viewOwnership : Array String := Id.run do
   let bindings : List (Option Digest) := [none, some ⟨1⟩, some ⟨2⟩]
   let epochs : List Int := [minLong, -1, 0, 1, 2, maxLong - 1, maxLong]
   let owners : List (Option Uuid) := [none, some ⟨1⟩, some ⟨2⟩, some ⟨3⟩]
-  let rawOwners : List (RawOption Uuid) := [.null, .none, .some none, .some (some ⟨1⟩)]
-  -- Every valid record of one view and one binding, and some of another view and another
-  -- binding: a decision that read the binding or the view of the first would answer wrongly there.
+  let rawOwners : List (RawOption Uuid) := [.null, .none, .some none, .some (some ⟨1⟩), .some (some ⟨2⟩)]
+  -- Every valid record of one view and one binding, and some of another view, of another
+  -- binding, and of both: a decision that read the binding or the view of the first would
+  -- answer wrongly there, and each of the two differs alone from a record of the first.
   let records : List Ownership :=
     ((([0, 1, 2, maxLong - 1, maxLong] : List Int).flatMap fun epoch =>
       ([none, some ⟨1⟩, some ⟨2⟩] : List (Option Uuid)).map fun owner =>
         ({ view := ⟨1⟩, binding := ⟨1⟩, epoch, owner } : Ownership)) ++
       (([0, 2, maxLong] : List Int).flatMap fun epoch =>
-        ([none, some ⟨2⟩] : List (Option Uuid)).map fun owner =>
-          ({ view := ⟨2⟩, binding := ⟨2⟩, epoch, owner } : Ownership))).filter fun record => decide record.Valid
+        ([none, some ⟨2⟩] : List (Option Uuid)).flatMap fun owner =>
+          ([(⟨2⟩, ⟨2⟩), (⟨2⟩, ⟨1⟩), (⟨1⟩, ⟨2⟩)] : List (View × Digest)).map fun (recordView, binding) =>
+            ({ view := recordView, binding, epoch, owner } : Ownership))).filter fun record =>
+      decide record.Valid
   -- Fences of both views, three owners and every epoch a fence can have.
   let fences : List (Option Fence) :=
     none :: (([⟨1⟩, ⟨2⟩] : List View).flatMap fun fenceView =>

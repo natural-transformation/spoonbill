@@ -1,9 +1,10 @@
 name: Core formal probes
 
 # The probes change the sources of the pure core and its models one step at a
-# time, in copies, and check that the formal check notices each change. They
-# take far longer than the check itself, so they run only when the core, its
-# formal check or the probes change, and on request.
+# time, in copies, and check that the formal check notices each change. One
+# probe reads the decision tables and checks what they ask. They take far
+# longer than the check itself, so they run only when the core, its formal
+# check or the probes change, and on request.
 on:
   push:
     branches: [ main ]
@@ -62,6 +63,10 @@ jobs:
       run: |
         env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop .#formal --no-write-lock-file --command \
           bash scripts/verify-core-formal.sh
+
+    - name: Check that every part of an input decides a row of the tables
+      # It reads the tables alone: no sbt, and a few seconds.
+      run: nix develop --no-write-lock-file --command node misc/core-formal-probes/table-parts.mjs
 
     - name: Plant each listed defect in the Scala sources
       run: nix develop --no-write-lock-file --command node misc/core-formal-probes/scala-mutants.mjs

@@ -39,12 +39,22 @@ every row of the tables, the Scala code and the model give the same answer. The
 tables cover each state shape, each refusal, both sides of every bound (a
 counter at `0`, `1`, `Long.MaxValue - 1` and `Long.MaxValue`, a length, a
 version, a lifetime, a port), time before, at and after each deadline, and
-every way a reference can be missing. A rule that is a set of characters is
-asked about every ASCII character, in the first and in the last place of a
-text. They also call each constructor that Scala marks private the way Java
-code can call it, through the case-class mirror or by reflection. They are
-finite, so this step is a test, not a proof. [What is not verified](#what-is-not-verified)
-lists the rest of the gap.
+every way a reference can be missing. They also call each constructor that
+Scala marks private the way Java code can call it, through the case-class
+mirror or by reflection.
+
+Two things hold of every table, and a
+[probe](../../../misc/core-formal-probes/README.md) checks them on the printed
+rows. Every value of an input stands beside a second one: two rows differ in
+that value alone, and the model answers them differently. So code that
+ignores the value, or reads a fixed one in its place, fails one of the two
+rows. And a rule that is a set of characters is asked about every ASCII
+character, in the first and in the last place of a text. Where a model does
+not read a value in an operation, or the rule on a text is no set of
+characters, a record of the probe says why.
+
+The tables are finite, so this step is a test, not a proof.
+[What is not verified](#what-is-not-verified) lists the rest of the gap.
 
 ## Models
 
@@ -248,9 +258,12 @@ In this section a limit is from 1 to `Int.MaxValue` and a percentage is from
   [probes](../../../misc/core-formal-probes/README.md) sweep both. Planted
   defects show what else the tables catch
   ([ADR 0009](../../../docs/adr/0009-formal-verification-of-the-core.md)).
-  They are still finite: which answer a branch gives, and each value of a
-  record that is compared as a whole, are checked by the rows as they are
-  chosen, not by a sweep.
+  Every part of an input decides a row, or a record says why the model does
+  not read it there: a probe reads the tables for that. They are still
+  finite: which answer a branch gives is checked by the rows as they are
+  chosen, not by a sweep. And a value that the model does not read in an
+  operation is shown to change no answer in the rows that hold it, not in
+  every state.
 - **The tables themselves.** A table is printed by a Lean function that calls
   the model and writes down its answer, and Lean's interpreter runs it.
   Nothing proves that a table says what its model decides. The audit refuses
@@ -340,7 +353,9 @@ In this section a limit is from 1 to `Int.MaxValue` and a percentage is from
    and of the models. A change of the Scala sources that the tables miss
    needs a row. A change of a model that breaks no proof needs a theorem.
    Either one may instead need a record that says why nothing can tell the
-   change from the code as it is.
+   change from the code as it is. A new field of a record needs a second
+   value in the rows of each operation that takes the record, or a record of
+   the probe that says why the operation does not read it.
 
 A change that step 4 of the script does not see is a hole in the tables: add
 rows for it in `SpoonbillCore/Tables`. The probes look for such holes.
@@ -356,4 +371,4 @@ rows for it in `SpoonbillCore/Tables`. The probes look for such holes.
 | `Tables.lean` | Writes the tables into a directory. |
 | `Audit.lean` | Checks the axioms of every theorem, that every model runs as its definition says, and that Lean has read every source file. Lists the theorems. |
 | `../src/test/scala/spoonbill/core/formal` | `CheckCoreModels`: the Scala code against the tables. |
-| `../../../misc/core-formal-probes` | The probes of the table check and of the theorems: a sweep of every bound and of every condition, of the Scala sources and of the models, planted defects, and faults for the script. |
+| `../../../misc/core-formal-probes` | The probes of the table check and of the theorems: a sweep of every bound and of every condition, of the Scala sources and of the models, planted defects, a check of what the tables ask, and faults for the script. |

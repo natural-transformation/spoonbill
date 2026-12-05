@@ -66,18 +66,34 @@ const head = new RegExp(
   '(?:(?:private|protected|noncomputable|unsafe|partial|nonrec|local|scoped)\\s+)*' +
   '(theorem|lemma|def|abbrev|instance|structure|inductive|class|opaque|axiom|example)(?![\\w.])\\s*([^\\s:({\\[]*)');
 
-/** What ends a declaration without starting one. */
-const boundary = /^(end|namespace|section|open|variable|import|deriving|attribute)(?![\w.])/;
+/**
+ * What ends a declaration without starting one: a command of another kind.
+ * An error in such a line is in no declaration.
+ */
+const boundary = new RegExp(
+  '^(?:#|(?:end|namespace|section|open|variable|universe|import|deriving|attribute|set_option|mutual|' +
+  'macro|syntax|notation|infix|infixl|infixr|prefix|postfix|elab|initialize)(?![\\w.]))');
 
-/** The declarations of a source, given its structure: the kind, the name, and where each starts and ends. */
+/** A line that holds attributes alone. They belong to the declaration below them. */
+const attributesAlone = /^(?:@\[[^\]]*\]\s*)+$/;
+
+/**
+ * The declarations of a source, given its structure: the kind, the name, and
+ * where each starts and ends. A declaration starts at its attributes and ends
+ * where the next one starts, or at a command of another kind.
+ */
 export function declarations(code) {
   const found = [];
   let offset = 0;
+  let attributes = null;
   for (const line of code.split('\n')) {
     const match = head.exec(line);
+    const alone = !match && attributesAlone.test(line);
     const open = found.length > 0 && found[found.length - 1].to === undefined;
-    if (open && (match || boundary.test(line))) found[found.length - 1].to = offset;
-    if (match) found.push({kind: match[1], name: match[2], from: offset});
+    if (open && (match || alone || boundary.test(line))) found[found.length - 1].to = offset;
+    if (match) found.push({kind: match[1], name: match[2], from: attributes ?? offset});
+    if (alone) attributes ??= offset;
+    else if (match || line.trim() !== '') attributes = null;
     offset += line.length + 1;
   }
   if (found.length > 0 && found[found.length - 1].to === undefined) found[found.length - 1].to = code.length;
@@ -86,21 +102,26 @@ export function declarations(code) {
 
 /**
  * The theorems that hold a failing line. Each error of a build belongs to the
- * declaration that starts above it, whatever its kind: an error inside a
+ * declaration that its line is in, whatever its kind: an error inside a
  * structure or a definition is no broken proof, also when a theorem stands
- * above that. `sourceOf` gives the text of a file of the library.
+ * above that. An error in a command between two declarations belongs to
+ * neither, and a comment holds no declaration. `sourceOf` gives the text of a
+ * file of the library.
  */
 export function brokenTheorems(output, sourceOf) {
   const names = [];
+  const read = new Map();
   for (const [, file, line] of plain(output).matchAll(/error: (SpoonbillCore\/[A-Za-z0-9/]+\.lean):(\d+):\d+/g)) {
-    const lines = sourceOf(file).split('\n');
-    for (let at = Number(line) - 1; at >= 0; at--) {
-      const match = head.exec(lines[at] ?? '');
-      if (match) {
-        if ((match[1] === 'theorem' || match[1] === 'lemma') && !names.includes(match[2])) names.push(match[2]);
-        break;
-      }
+    if (!read.has(file)) {
+      const text = sourceOf(file);
+      const starts = [0];
+      for (let at = text.indexOf('\n'); at >= 0; at = text.indexOf('\n', at + 1)) starts.push(at + 1);
+      read.set(file, {starts, found: declarations(structure(text))});
     }
+    const {starts, found} = read.get(file);
+    const at = starts[Number(line) - 1];
+    const inside = found.find(one => one.from <= at && at < one.to);
+    if (inside && (inside.kind === 'theorem' || inside.kind === 'lemma') && !names.includes(inside.name)) names.push(inside.name);
   }
   return names;
 }

@@ -44,6 +44,32 @@ def ceremonyRecords : List Record :=
           expiresAt := 10, challenge := bound, phase := recordPhase } : Record)).filter fun record =>
     decide record.Valid
 
+/-- Each challenge that differs from `firstChallenge` in exactly one value. -/
+def otherChallenges : List Challenge :=
+  [{ firstChallenge with subject := ⟨3, 7⟩ }, { firstChallenge with credentialVersion := 12 },
+    { firstChallenge with policyVersion := 3 }, { firstChallenge with reference := ⟨4, 5⟩ }]
+
+/--
+Each way a record differs from itself in one value alone. The second values
+are the ones that the rows of `validate` present, so a changed record is also
+accepted once. A change of the challenge leaves a record without one as it is.
+-/
+def ceremonyChanges : List (Record → Record) :=
+  [fun record => { record with id := ⟨⟨51⟩⟩ }, fun record => { record with completionId := ⟨52⟩ },
+    fun record => { record with bindingKey := ⟨2⟩ }, fun record => { record with generation := 4 },
+    fun record => { record with purpose := ⟨2, 5⟩ }, fun record => { record with expiresAt := 11 }] ++
+    otherChallenges.map fun changed record => { record with challenge := record.challenge.map fun _ => changed }
+
+/--
+The records of the tables: every valid record, and beside each one every
+record that differs from it in one value alone. So no row holds a value that
+every other row holds too.
+-/
+def ceremonyRecordsAndNear : List Record :=
+  ceremonyRecords.flatMap fun record =>
+    record :: (ceremonyChanges.map (· record)).filter fun changed =>
+      decide changed.Valid ∧ ceremonyRecord changed ≠ ceremonyRecord record
+
 def browserCeremony : Array String := Id.run do
   let mut out := #[]
   let ids : List (Option RawCeremonyId) := [some ⟨some ⟨1⟩⟩, none, some ⟨none⟩]
@@ -77,13 +103,35 @@ def browserCeremony : Array String := Id.run do
                     nullable time expiresAt, rawOption challenge bound, nullable phase recordPhase,
                     orThrows ceremonyRecord
                       (reconstitute id completion binding generation purpose expiresAt bound recordPhase)])
-  for record in ceremonyRecords do
+  -- One value alone. Each argument that the rows above give one present value takes a second
+  -- one here, beside the first values of the others: a factory that kept the first value
+  -- would return the first record. A stored record is challenged, so it holds a challenge.
+  let firstId : Option RawCeremonyId := some ⟨some ⟨1⟩⟩
+  let firstPurpose : Option Text := some ⟨1, 5⟩
+  let storedRows (completion : Option Uuid) (binding : Option Digest) (expiresAt : Option Int)
+      (bound : Challenge) : Array String :=
+    let cells : List String :=
+      [rawCeremonyId firstId, nullable uuid completion, nullable digest binding, long 3,
+        nullable text firstPurpose, nullable time expiresAt, rawOption challenge (.some (some bound)),
+        nullable phase (some .challenged)]
+    let made :=
+      reconstitute firstId completion binding 3 firstPurpose expiresAt (.some (some bound)) (some .challenged)
+    #[row (["reconstitute"] ++ cells ++ [found ceremonyRecord made]),
+      row (["construct"] ++ cells ++ [orThrows ceremonyRecord made])]
+  for (completion, binding, expiresAt) in ([(some ⟨52⟩, some ⟨1⟩, some 10), (some ⟨2⟩, some ⟨2⟩, some 10),
+      (some ⟨2⟩, some ⟨1⟩, some 11)] : List (Option Uuid × Option Digest × Option Int)) do
+    out := out.push (row ["begin", rawCeremonyId firstId, nullable uuid completion, nullable digest binding,
+      long 3, nullable text firstPurpose, nullable time expiresAt,
+      orThrows ceremonyRecord (begin firstId completion binding 3 firstPurpose expiresAt)])
+    out := out ++ storedRows completion binding expiresAt firstChallenge
+  for bound in otherChallenges do
+    out := out ++ storedRows (some ⟨2⟩) (some ⟨1⟩) (some 10) bound
+  for record in ceremonyRecordsAndNear do
     out := out.push (row ["admit", ceremonyRecord record, except ceremonyError ceremonyRecord record.admit])
     out := out.push (row ["committed", ceremonyRecord record,
       except ceremonyError ceremonyRecord record.committed])
     out := out.push (row ["reconciled", ceremonyRecord record, ceremonyRecord record.reconciled])
-    for bound in ([none, some firstChallenge, some { firstChallenge with policyVersion := 3 }] :
-        List (Option Challenge)) do
+    for bound in ([none, some firstChallenge] : List (Option Challenge)) ++ otherChallenges.map some do
       out := out.push (row ["bind", ceremonyRecord record, nullable challenge bound,
         except ceremonyError ceremonyRecord (record.bind bound)])
     for binding in ([some ⟨1⟩, none, some ⟨2⟩] : List (Option Digest)) do

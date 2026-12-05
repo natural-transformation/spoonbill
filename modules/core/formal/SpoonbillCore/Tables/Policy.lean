@@ -163,9 +163,10 @@ def browserPolicy : Array String := Id.run do
       some (units "a.b-c_d9"), some (units "aB"), some [233], some [97, 10], some (units "region")] :
       List (Option Str)) do
     out := out.push (row ["name", nullable str value, except sensitiveError str (parseName value)])
-  -- Every character as the first of a name, after the first, and as the last of the longest name.
+  -- Every character as the whole name, as the first of two, after the first, and as the last of
+  -- the longest name.
   for unit in everyCharacter do
-    for value in ([[unit], [97, unit], 97 :: List.replicate 62 122 ++ [unit]] : List Str) do
+    for value in ([[unit], [unit, 97], [97, unit], 97 :: List.replicate 62 122 ++ [unit]] : List Str) do
       out := out.push (row ["name", str value, except sensitiveError str (parseName (some value))])
   for sample in originSamples do
     out := out.push (row ["uri", nullable str sample.text, found uriText sample.uri])
@@ -220,6 +221,16 @@ def browserPolicy : Array String := Id.run do
     out := out.push (row ["errors", str (units "spoonbill_binding"), str (units "spoonbill_session"),
       originSet (some [exactOrigin]), bool true, long 3600,
       rawOption (fun value => str value.text) (.some (some redirect)), rules (policy.errors.map policyError)])
+  -- The first of two origins alone: beside the same second origin, one that the rule refuses.
+  for origins in ([[exactOrigin, secondOrigin], [plainHttp, secondOrigin]] : List (List OriginSample)) do
+    let policy : Policy :=
+      { bindingCookieName := some (units "spoonbill_binding"),
+        sessionCookieName := some (units "spoonbill_session"), allowedOrigins := some (origins.map (·.uri)),
+        secureCookies := true, cookieMaxAgeSeconds := 3600,
+        logoutRedirect := .some (some (redirectSample "/" true)) }
+    out := out.push (row ["errors", str (units "spoonbill_binding"), str (units "spoonbill_session"),
+      originSet (some origins), bool true, long 3600, rawOption (fun value => str value.text)
+        (.some (some (redirectSample "/" true))), rules (policy.errors.map policyError)])
   -- Each lifetime and each cookie name at its bounds, with every other setting valid.
   let standardBinding : Option Str := some (units "spoonbill_binding")
   let standardSession : Option Str := some (units "spoonbill_session")
@@ -268,12 +279,32 @@ def browserPolicy : Array String := Id.run do
       for percent in ([80, 0, 1, 99, 100, -1] : List Int) do
         for (bindingName, origins, redirect) in settings do
           out := out ++ configurationRows scope bindingName standardSession origins true 3600 redirect pending percent
-  -- Every character in the first and in the last place of each part of a scope.
+  -- Every character in the first and in the last place of each part of a scope, and of each
+  -- cookie name as the factory and the constructor take it.
+  let standardScope : Option ScopeText := some ⟨some (units "realm"), some (units "browser")⟩
   for unit in everyCharacter do
     for part in ([[unit, 120], [120, unit]] : List Str) do
       for scope in ([⟨some part, some (units "browser")⟩, ⟨some (units "realm"), some part⟩] : List ScopeText) do
         out := out ++ configurationRows (some scope) standardBinding standardSession (some [exactOrigin]) true
           3600 (some (redirectSample "/" true)) 256 80
+      out := out ++ configurationRows standardScope (some part) standardSession (some [exactOrigin]) true
+        3600 (some (redirectSample "/" true)) 256 80
+      out := out ++ configurationRows standardScope standardBinding (some part) (some [exactOrigin]) true
+        3600 (some (redirectSample "/" true)) 256 80
+  -- One setting alone. Each row differs from the standard configuration in one setting of the
+  -- policy, and that one breaks a rule: a factory that took the standard value in its place
+  -- would accept the row. The origins differ as one set, and as each of two origins.
+  let standardRedirect : Option Redirect := some (redirectSample "/" true)
+  for origins in ([[plainHttp], [exactOrigin, secondOrigin], [plainHttp, secondOrigin],
+      [exactOrigin, plainHttp]] : List (List OriginSample)) do
+    out := out ++ configurationRows standardScope standardBinding standardSession (some origins) true 3600
+      standardRedirect 256 80
+  out := out ++ configurationRows standardScope standardBinding standardSession (some [exactOrigin]) false 3600
+    standardRedirect 256 80
+  out := out ++ configurationRows standardScope standardBinding standardSession (some [exactOrigin]) true 0
+    standardRedirect 256 80
+  out := out ++ configurationRows standardScope standardBinding standardSession (some [exactOrigin]) true 3600
+    (some (redirectSample "//evil.example" false)) 256 80
   -- Valid settings in which every value differs from its default and from the other values. A
   -- factory that replaced one of them, or took one for another, would return other settings than
   -- it was given. The cookies are secure, then not secure on a loopback origin.

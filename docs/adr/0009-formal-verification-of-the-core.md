@@ -42,8 +42,10 @@ and the theorems are a list. The probes move every bound and drop every
 condition, of the Scala sources and of the models, plant listed defects in
 both, and plant faults that the script must refuse. A change of the Scala
 sources must fail the table check, and a change of a model must break a
-proof. Each change is made in a copy, never in the checkout. They run in a
-workflow of their own, when the core, its check or the probes change.
+proof. Each change is made in a copy, never in the checkout. One probe reads
+the tables: every value of an input must decide a row beside a second value,
+and every ASCII character at the two ends of a text. They run in a workflow
+of their own, when the core, its check or the probes change.
 [Probes](../../misc/core-formal-probes/README.md)
 
 ### Why Lean
@@ -82,7 +84,8 @@ rule of a model stands in some theorem, and the theorems pin the model down.
 
 A table is printed by a Lean function that calls its model. That each one
 does, and writes the answer as it is, is read in review: no probe changes
-those functions.
+those functions. What a table asks is checked: every part of an input decides
+a row, or a record says why the model does not read it there.
 
 ## Consequences
 
@@ -243,6 +246,43 @@ accepts texts that no browser sends, and a presentation takes a region id and
 a purpose as they are. The catalogue names both under what is not verified,
 and nothing was changed for them.
 
+A fourth review planted four more changes in the Scala sources, and all four
+passed. Two were in the rule on the characters of a device id and of a
+session id: the sentence above, that such a rule is asked about every ASCII
+character, held of four rules and not of these two. Two were in the
+presentation: a comparison that skipped three ids of a binding, and a factory
+that wrote fixed values into its result. The table had one value for each.
+
+That was the fourth time that a review found a value which every row of a
+table held. So the question went to the tables themselves. A probe now reads
+the printed rows and splits each cell of an input into its parts. A part must
+decide: two rows differ in it alone, and the model answers them differently.
+And every ASCII character must decide in the first and in the last place of
+a text. Run over the tables as they were, it found 363 of 695 parts that
+never decided a row. The characters of the two ids were asked nowhere: not
+for an id alone, not as an argument of a key, and not inside the text of a
+key. Twelve more changes were then planted in the ceremony, the grant, the
+replacement, the slot and the presentation. Each read the value of the
+table's first record where it should read a stored one, and eleven of them
+passed.
+
+Every table now holds, beside each record, the records that differ from it
+in one value alone, and each factory is asked about a second value of each
+argument. 628 parts and texts decide a row. For 59 parts the answer stays,
+and a record says what the operation reads instead: `validate` of a ceremony
+does not read its ids, and a closed presentation is refused whatever closed
+it. Seven parts hold a value that a reservation names in two or three
+places, so they differ together, and the rows show that. Eighteen parts have
+nothing to ask, and fourteen texts are origins and redirects, which
+`java.net.URI` reads. The tables grew from 283,572 rows to 394,609, and the
+fifteen planted changes fail the check now.
+
+The review also found three gaps in the helpers of the probes. A record of a
+model change did not say whether the change builds, so one that started to
+build would have passed as recorded. An error of a build in a command below
+a theorem counted as a broken proof. And a session that gave no answer
+showed nothing of what sbt had printed. Each is closed, with a test.
+
 ### When to revisit
 
 - A verifier accepts the core's Scala sources as they are. Then it can prove
@@ -255,7 +295,8 @@ and nothing was changed for them.
 A redesign has to keep four things: the catalogue of invariants in plain
 words; proofs for every input of the history properties; a mechanical check
 that ties the proofs to the code that ships; and planted defects, with a sweep
-of every bound and every condition, that show the check works.
+of every bound and every condition and a check of what the tables ask, that
+show the check works.
 
 ## Evidence
 
@@ -264,12 +305,13 @@ the fourth on.
 
 | Check | Result |
 | --- | --- |
-| Theorems | 310 written in the sources. With the ones Lean derives, 1,372 theorems rest on the standard axioms at most. None of the library's 3,541 constants runs other code than its definition. |
+| Theorems | 310 written in the sources. With the ones Lean derives, 1,372 theorems rest on the standard axioms at most. None of the library's 3,556 constants runs other code than its definition. |
 | Invariants in the catalogue | 88, which cite 265 of the theorems. |
-| Rows on which the Scala code answers as the models do | 283,572 of 283,572, in 13 tables. |
-| Planted defects in the Scala sources, one at a time | 97. All fail the check, and none by stopping it. The first run, of 63, caught 60. Three reviews then made 19 changes to the sources that passed: a defect for each is in this list now. |
+| Rows on which the Scala code answers as the models do | 394,609 of 394,609, in 13 tables. |
+| Parts of the inputs of the tables, and the characters of their texts | 695 parts and 31 texts. 628 decide a row: two rows differ in the part alone, and the model answers them differently. 7 hold a value that a reservation names in two or three places, and decide together. 59 are not read by the model in that operation, 18 have nothing to ask, and 14 texts are origins and redirects, which `java.net.URI` reads: each has a record with its reason. Before the tables were extended for it, 363 of the 695 parts never decided a row. |
+| Planted defects in the Scala sources, one at a time | 113. All fail the check, and none by stopping it. The first run, of 63, caught 60. Four reviews then made 23 changes to the sources that passed. Twelve more of the last review's kind were planted, and eleven of them passed. All of these are in this list now. |
 | Planted defects in the Lean models, one at a time | 36. Each breaks at least one proof. The first review planted three that broke none. Two of them are in this list now. The third changes rows of a table, so the comparison fails. The third review weakened one relation, which is in this list too. |
 | Bounds of the Scala sources, each moved by one step | 207 moves. 193 change a row. 8 stop the check before it compares every row. 6 cannot be told apart by any input. |
 | Conditions of the Scala sources, each dropped | 448 drops. 425 change a row. 7 stop the check before it compares every row. 16 cannot be told apart by any input. |
 | Conditions of the Lean models, each dropped, and their bounds, each moved by one step | 700 changes. 693 break a proof. 4 decide nothing alone, and 3 cannot be made alone: each of the 7 has a record with its reason. |
-| Faults planted in the gate itself | 17. In the proofs: a `sorry`, a `sorry` with warnings allowed, a `native_decide`, `implemented_by`, `extern`, an unsafe and a partial definition, an axiom, and a source file that no module imports. In the catalogue: a row that names a theorem that does not exist, one that names none, the same row with other spacing, a name without backticks, a row that does not close its last cell, an id that is marked up, an id that is there twice, and a row below every other table. Each is refused in the step that is meant to refuse it. |
+| Faults planted in the gate itself | 17. In the proofs: a `sorry`, a `native_decide`, `implemented_by`, `extern`, an unsafe and a partial definition, an axiom, a source file that no module imports, and a `sorry` with warnings allowed. In the catalogue: a row that names a theorem that does not exist, one that names none, the same row with other spacing, a name without backticks, a row that does not close its last cell, an id that is marked up, an id that is there twice, and a row below every other table. Each is refused in the step that is meant to refuse it. |

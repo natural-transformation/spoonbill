@@ -97,10 +97,17 @@ export function openSession(directory, tables, answerWithinMs) {
   };
   start();
 
-  /** Gives sbt one command. Returns what it printed, as a reader sees it, or why no answer came. */
+  /** What sbt has printed since its last answer, without its lines about the markers. */
+  const soFar = () => lastLines(plain(output).split('\n').filter(line => !ofMarker(line)).join('\n'));
+
+  /**
+   * Gives sbt one command. Returns what it printed, as a reader sees it. When
+   * no answer came, it returns why, and the end of what sbt printed until
+   * then: that shows where it stalled.
+   */
   async function ask(command) {
     const marker = `endOfRun${++runs}x${process.pid}`;
-    if (sbt.exitCode !== null || sbt.signalCode !== null) return {silent: 'sbt ended'};
+    if (sbt.exitCode !== null || sbt.signalCode !== null) return {silent: 'sbt ended', end: soFar()};
     sbt.stdin.write(`${command}\n${marker}\n`);
     try {
       const printed = await new Promise((resolveRun, reject) => {
@@ -126,7 +133,7 @@ export function openSession(directory, tables, answerWithinMs) {
       });
       return {text: printed.split('\n').filter(line => !ofMarker(line)).join('\n')};
     } catch (error) {
-      return {silent: error.message};
+      return {silent: error.message, end: soFar()};
     }
   }
 
@@ -137,8 +144,8 @@ export function openSession(directory, tables, answerWithinMs) {
    * where it runs: a checkout may be in a directory with a space in its name.
    */
   async function check() {
-    const {text, silent} = await ask(`core/Test/runMain spoonbill.core.formal.CheckCoreModels ${tables}`);
-    if (silent) return {answered: false, silent};
+    const {text, silent, end} = await ask(`core/Test/runMain spoonbill.core.formal.CheckCoreModels ${tables}`);
+    if (silent) return {answered: false, silent, end};
     const lines = text.split('\n');
     const reports = lines.filter(line => / rows, \d+ problems$/.test(line));
     const differing = reports.filter(line => !line.endsWith(' 0 problems')).map(line => line.split(':')[0]);

@@ -111,14 +111,17 @@ def otherBindings : List Binding :=
     { baseBinding with sessionId := some ⟨33⟩ }, { baseBinding with securityGeneration := 1 },
     { baseBinding with purpose := some ⟨34⟩ }, { baseBinding with resourceScope := some ⟨35⟩ }]
 
+/-- The definition that a grant was issued from. -/
+def ownDefinition (value : Grant) : Definition :=
+  { id := some value.id, binding := some value.binding, expiresAt := some value.expiresAt,
+    policy := some value.policy }
+
 /--
 No definition, the grant's own, and each definition that differs from its own
 in exactly one value: a comparison that skipped one value would match it.
 -/
 def definitionsNear (value : Grant) : List (Option Definition) :=
-  let own : Definition :=
-    { id := some value.id, binding := some value.binding, expiresAt := some value.expiresAt,
-      policy := some value.policy }
+  let own := ownDefinition value
   let otherPolicy : ReservationPolicy :=
     match value.policy with
     | .releaseAfterDefiniteFailure => .consumeOnAttempt
@@ -129,6 +132,23 @@ def definitionsNear (value : Grant) : List (Option Definition) :=
     some { own with policy := none }, some { own with policy := some otherPolicy }] ++
     otherBindings.map fun binding => some { own with binding := some binding }
 
+/-- The state with another owner, where a state has one. -/
+def otherOwner : State → State
+  | .reserved _ mark => .reserved ⟨8⟩ mark
+  | .unknown _ mark => .unknown ⟨8⟩ mark
+  | .committed _ => .committed ⟨8⟩
+  | state => state
+
+/--
+Each way a grant differs from itself in one value alone: its id, one value of
+its binding, its expiry and its owner. The second expiry and the second owner
+are values that the rows present, so a changed grant is also accepted once.
+-/
+def grantChanges : List (Grant → Grant) :=
+  [fun value => { value with id := ⟨19⟩ }, fun value => { value with expiresAt := 11 },
+    fun value => { value with state := otherOwner value.state }] ++
+    otherBindings.map fun binding value => { value with binding }
+
 def operationAuthorization : Array String := Id.run do
   let mut out := #[]
   let marks : List (Option Invalidation) := [none, some .expired, some .revoked, some .burned]
@@ -136,10 +156,14 @@ def operationAuthorization : Array String := Id.run do
     [.available] ++ marks.map (State.reserved ⟨7⟩) ++ marks.map (State.unknown ⟨7⟩) ++
       [.committed ⟨7⟩, .invalidated .expired, .invalidated .revoked, .invalidated .burned]
   let policies : List ReservationPolicy := [.releaseAfterDefiniteFailure, .consumeOnAttempt]
-  let grants : List Grant :=
+  -- The first grant in each state and with each policy, and beside it each grant that differs
+  -- from it in one value alone. So no row holds a value that every other row holds too.
+  -- Each grant comes with the first one that it stands beside.
+  let grants : List (Grant × Grant) :=
     policies.flatMap fun grantPolicy =>
-      states.map fun state =>
-        ({ id := ⟨9⟩, binding := baseBinding, expiresAt := 10, policy := grantPolicy, state } : Grant)
+      states.flatMap fun state =>
+        let first : Grant := { id := ⟨9⟩, binding := baseBinding, expiresAt := 10, policy := grantPolicy, state }
+        (first :: (grantChanges.map (· first)).filter (· ≠ first)).map fun value => (first, value)
   let presented : List (Option Binding) :=
     [some baseBinding, none, some { baseBinding with purpose := none }] ++ otherBindings.map some
   let invocations : List (Option Uuid) := [none, some ⟨7⟩, some ⟨8⟩]
@@ -156,8 +180,18 @@ def operationAuthorization : Array String := Id.run do
     [none, some .available, some (.committed none), some (.committed (some ⟨7⟩)),
       some (.invalidated none), some (.invalidated (some .burned))] ++
       (([none, some ⟨7⟩] : List (Option Uuid)).flatMap fun owner =>
-        rawMarks.flatMap fun mark => [some (.reserved owner mark), some (.unknown owner mark)])
-  for definition in definitions do
+        rawMarks.flatMap fun mark => [some (.reserved owner mark), some (.unknown owner mark)]) ++
+      -- Another owner, another reason and another mark, each alone.
+      [some (.committed (some ⟨8⟩)), some (.invalidated (some .expired)),
+        some (.reserved (some ⟨8⟩) (.some (some .revoked))), some (.unknown (some ⟨8⟩) (.some (some .revoked))),
+        some (.reserved (some ⟨7⟩) (.some (some .expired))), some (.unknown (some ⟨7⟩) (.some (some .expired)))]
+  -- A definition with each binding that differs from the first in one value alone, under each
+  -- policy: only a grant that is consumed on its attempt has a burned form.
+  let nearDefinitions : List (Option Definition) :=
+    otherBindings.flatMap fun other =>
+      policies.map fun grantPolicy =>
+        some { id := some ⟨9⟩, binding := some other, expiresAt := some 10, policy := some grantPolicy }
+  for definition in definitions ++ nearDefinitions do
     out := out.push (row ["create", nullable definitionText definition, orThrows grant (create definition)])
     out := out.push (row ["burnedConditional", nullable definitionText definition,
       found grant (burnedConditional definition)])
@@ -173,9 +207,24 @@ def operationAuthorization : Array String := Id.run do
             out := out.push (row ["construct", nullable uuid id, nullable operationBinding binding,
               nullable time expiresAt, nullable policy grantPolicy, nullable rawGrantState state,
               orThrows grant (reconstitute id binding expiresAt grantPolicy state)])
-  for value in grants do
+  -- One value alone. The id, the expiry, the policy and each value of the binding take a
+  -- second value here, beside the first values of the others, for a grant that is available.
+  for (id, binding, expiresAt, grantPolicy) in
+      ([(some ⟨19⟩, some baseBinding, some 10, some .consumeOnAttempt),
+        (some ⟨9⟩, some baseBinding, some 11, some .consumeOnAttempt),
+        (some ⟨9⟩, some baseBinding, some 10, some .releaseAfterDefiniteFailure)] ++
+        otherBindings.map fun binding => (some ⟨9⟩, some binding, some 10, some .consumeOnAttempt) :
+        List (Option Uuid × Option Binding × Option Int × Option ReservationPolicy)) do
+    out := out.push (row ["reconstitute", nullable uuid id, nullable operationBinding binding,
+      nullable time expiresAt, nullable policy grantPolicy, nullable rawGrantState (some .available),
+      found grant (reconstitute id binding expiresAt grantPolicy (some .available))])
+    out := out.push (row ["construct", nullable uuid id, nullable operationBinding binding,
+      nullable time expiresAt, nullable policy grantPolicy, nullable rawGrantState (some .available),
+      orThrows grant (reconstitute id binding expiresAt grantPolicy (some .available))])
+  for (first, value) in grants do
     out := out.push (row ["revoke", grant value, grant value.revoke])
-    for definition in definitionsNear value do
+    -- A changed grant is also asked about the definition of the first one, which it no longer matches.
+    for definition in definitionsNear value ++ (if value = first then [] else [some (ownDefinition first)]) do
       out := out.push (row ["matchesDefinition", grant value, nullable definitionText definition,
         bool (value.matchesDefinition definition)])
     for invocation in invocations do

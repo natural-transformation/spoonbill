@@ -92,6 +92,35 @@ def capacity : Array String := Id.run do
           long usage.retainedCeremonies, long usage.deliveryMaterials, long usage.maxActiveViewsPerBinding,
           long usage.maxCeremoniesPerBinding, long usage.anonymousBindings] ++ limitsText distinct ++
           [long atPercent, orThrows warningsText (usage.warnings atPercent)]))
+  -- One limit alone, and the percentage alone. Each limit takes a second value beside the
+  -- same counts: a warning that read the first limit would still start at the first threshold.
+  -- A limit without a count changes no warning. At the threshold of 80 percent, a warning at
+  -- 100 percent has not started.
+  -- The counts of the rows above: one resource at its threshold under `distinct`, the others at zero.
+  let atThreshold (limits : Limits) (step : Nat) (atPercent : Int) : Usage :=
+    let pick (index : Nat) (limit : Int) : Int := if index = step then threshold limit atPercent else 0
+    { retainedBindings := pick 0 30, retainedViews := pick 1 40, retainedCeremonies := pick 2 10,
+      deliveryMaterials := pick 3 60, maxActiveViewsPerBinding := pick 4 50, maxCeremoniesPerBinding := pick 5 20,
+      anonymousBindings := pick 6 70, limits }
+  let distinctRow (usage : Usage) (atPercent : Int) : String :=
+    row (["warningsDistinct", long usage.retainedBindings, long usage.retainedViews,
+      long usage.retainedCeremonies, long usage.deliveryMaterials, long usage.maxActiveViewsPerBinding,
+      long usage.maxCeremoniesPerBinding, long usage.anonymousBindings] ++ limitsText usage.limits ++
+      [long atPercent, orThrows warningsText (usage.warnings atPercent)])
+  for limits in ([
+      { distinct with retainedCeremonies := 110 }, { distinct with ceremoniesPerBinding := 120 },
+      { distinct with retainedBindings := 130 }, { distinct with retainedViews := 140 },
+      { distinct with activeViewsPerBinding := 150 }, { distinct with deliveryMaterials := 160 },
+      { distinct with maxDeliveries := distinct.maxDeliveries + 1 },
+      { distinct with pendingJobs := distinct.pendingJobs + 1 },
+      { distinct with ceremonySeconds := distinct.ceremonySeconds + 1 },
+      { distinct with deliverySeconds := distinct.deliverySeconds + 1 },
+      { distinct with anonymousBindings := 170 }] : List Limits) do
+    for atPercent in ([50, 80, 100] : List Int) do
+      for step in ([0, 1, 2, 3, 4, 5, 6] : List Nat) do
+        out := out.push (distinctRow (atThreshold limits step atPercent) atPercent)
+  for step in ([0, 1, 2, 3, 4, 5, 6] : List Nat) do
+    out := out.push (distinctRow (atThreshold distinct step 80) 100)
   -- Each limit at zero, at one and negative, the others at their default.
   for value in ([0, 1, -1] : List Int) do
     for limits in ([
@@ -120,7 +149,7 @@ def capacity : Array String := Id.run do
       for second in versions do
         -- A principal that exists gives its stamp: the two versions differ in most rows, so a
         -- stamp that exchanged them would show. The expiry is not checked, so a missing one stays.
-        for expiresAt in ([some 600, none] : List (Option Int)) do
+        for expiresAt in ([some 600, none, some 601] : List (Option Int)) do
           out := out.push (row ["hostPrincipal", subjectText subject, long first, long second,
             nullable time expiresAt,
             orThrows stampText ((Records.HostPrincipal.make subject first second expiresAt).map (·.stamp))])

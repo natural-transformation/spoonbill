@@ -483,5 +483,85 @@
     "file": "auth/BrowserConfiguration.scala",
     "from": "part.matches(\"[A-Za-z0-9_.-]{1,96}\")",
     "to": "part.matches(\"[@-\\\\[`-{/-:_.-]{1,96}\")"
+  },
+  {
+    "file": "security/ViewKey.scala",
+    "from": "c == '~' || c == '-'",
+    "to": "c == '~' || c == '-' || c == ';' || c == '=' || c == '\"' || c == '?' || c == '\\\\' || c == '\\r' || c == '\\u0000' || c == '\\u007f'"
+  },
+  {
+    "file": "security/ViewKey.scala",
+    "from": "ViewIds.valid(value, MaxLength) && value != \".\" && value != \"..\"",
+    "to": "value != null && value.nonEmpty && value.length <= MaxLength && value.forall(c => (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || \"._~-/:%;=\\\"?\\\\\\r\\u0000\\u007f\".contains(c)) && value != \".\" && value != \"..\""
+  },
+  {
+    "file": "sensitive/SensitivePresentation.scala",
+    "from": "if (binding != presented) Left(SensitiveError.WrongBinding)",
+    "to": "if (presented == null || (presented.connectionId: Any) == null || (presented.regionId: Any) == null || (presented.presentationId: Any) == null || binding.audience != presented.audience) Left(SensitiveError.WrongBinding)"
+  },
+  {
+    "file": "sensitive/SensitivePresentation.scala",
+    "from": ".toLeft(new SensitivePresentation(binding, purpose, issuedAt, expiresAt, PresentationPhase.Prepared))",
+    "to": ".toLeft(new SensitivePresentation(PresentationBinding(ConnectionId.fromUuid(new UUID(~1L, 1L)), RegionId.parse(\"region2\").toOption.get, PresentationId.fromUuid(new UUID(~3L, 3L)), binding.audience), Purpose.parse(\"purpose5\").toOption.get, Instant.ofEpochSecond(0L, 100L), expiresAt, PresentationPhase.Prepared))"
+  },
+  {
+    "file": "auth/BrowserModels.scala",
+    "from": "currentGeneration != generation",
+    "to": "currentGeneration != 3L"
+  },
+  {
+    "file": "auth/BrowserModels.scala",
+    "from": "if (!Deadlines.before(now, expiresAt)) Left(BrowserCeremonyError.Expired)",
+    "to": "if (!Deadlines.before(now, Instant.ofEpochSecond(0L, 10L))) Left(BrowserCeremonyError.Expired)"
+  },
+  {
+    "file": "security/OperationAuthorization.scala",
+    "from": "expiresAt == definition.expiresAt",
+    "to": "Instant.ofEpochSecond(0L, 10L) == definition.expiresAt"
+  },
+  {
+    "file": "security/OperationAuthorization.scala",
+    "from": "if (!Deadlines.before(now, expiresAt)) Left(Error.Expired)",
+    "to": "if (!Deadlines.before(now, Instant.ofEpochSecond(0L, 10L))) Left(Error.Expired)"
+  },
+  {
+    "file": "sensitive/SensitivePresentation.scala",
+    "from": "if (Deadlines.before(now, expiresAt)) Left(SensitiveError.NotExpired)",
+    "to": "if (Deadlines.before(now, Instant.ofEpochSecond(0L, 200L))) Left(SensitiveError.NotExpired)"
+  },
+  {
+    "file": "auth/BrowserReplacementModels.scala",
+    "from": "Deadlines.before(now, successor.expiresAt) && Deadlines.before(now, successor.principal.expiresAt)",
+    "to": "Deadlines.before(now, Instant.ofEpochSecond(0L, 300L)) && Deadlines.before(now, successor.principal.expiresAt)"
+  },
+  {
+    "file": "auth/BrowserReplacementModels.scala",
+    "from": "pendingAttempt.contains(attempt.ceremony.id) && Deadlines.before(now, expiresAt)",
+    "to": "pendingAttempt.contains(attempt.ceremony.id) && Deadlines.before(now, Instant.ofEpochSecond(0L, 60L))"
+  },
+  {
+    "file": "auth/BrowserReplacementModels.scala",
+    "from": "currentSessionId.contains(successor.sessionId)",
+    "to": "currentSessionId.contains(new UUID(~6L, 6L))"
+  },
+  {
+    "file": "auth/BrowserReplacementModels.scala",
+    "from": "hash == predecessor.credentialHash || hash == successor.credentialHash",
+    "to": "hash == Sha256Digest.ofUtf8(\"digest 2\") || hash == successor.credentialHash"
+  },
+  {
+    "file": "auth/BrowserSlot.scala",
+    "from": "if (!Deadlines.before(now, expiresAt)) Left(BrowserSlotError.Expired)",
+    "to": "if (!Deadlines.before(now, Instant.ofEpochSecond(0L, 10L))) Left(BrowserSlotError.Expired)"
+  },
+  {
+    "file": "auth/BrowserModels.scala",
+    "from": "binding != bindingKey",
+    "to": "binding != Sha256Digest.ofUtf8(\"digest 1\")"
+  },
+  {
+    "file": "sensitive/SensitivePresentation.scala",
+    "from": "now.isBefore(issuedAt)",
+    "to": "now.isBefore(Instant.ofEpochSecond(0L, 100L))"
   }
 ]

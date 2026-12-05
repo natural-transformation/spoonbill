@@ -79,7 +79,12 @@ def ceremonyChoices (phase : BrowserCeremony.Phase) : List (Option Record) :=
     some { base with challenge := none },
     some { base with challenge := some { baseChallenge with subject := ⟨9, 7⟩ } },
     some { base with challenge := some { baseChallenge with policyVersion := 3 } },
-    some { base with expiresAt := 30 }, some { base with expiresAt := 0 }]
+    some { base with expiresAt := 30 }, some { base with expiresAt := 0 },
+    -- The values that no rule compares, each alone: a factory that kept the first would lose them.
+    some { base with id := ⟨⟨54⟩⟩ }, some { base with completionId := ⟨55⟩ },
+    some { base with purpose := ⟨2, 7⟩ },
+    some { base with challenge := some { baseChallenge with credentialVersion := 12 } },
+    some { base with challenge := some { baseChallenge with reference := ⟨4, 5⟩ } }]
 
 def authorityChoices : List (Option Authority) :=
   [none, some { baseAuthority with bindingKey := none }, some { baseAuthority with bindingKey := some ⟨9⟩ },
@@ -112,6 +117,7 @@ def predecessorChoices : List (Option Predecessor) :=
   [some basePredecessor, none, some { basePredecessor with scope := none },
     some { basePredecessor with scope := some { baseScope with realm := none } },
     some { basePredecessor with scope := some { baseScope with cookieNamespace := some ⟨2, false⟩ } },
+    some { basePredecessor with scope := some { baseScope with realm := some ⟨9, true⟩ } },
     some { basePredecessor with credentialHash := none },
     some { basePredecessor with credentialHash := some ⟨3⟩ },
     some { basePredecessor with viewFence := false }] ++
@@ -143,6 +149,71 @@ def successorChoices : List (Option Successor) :=
     -- An empty subject. It equals the predecessor's when that one is empty too, and a ceremony
     -- without a challenge names none: only the rule on the predecessor's subject refuses the three.
     some { baseSuccessor with principal := some { basePrincipal with subject := some ⟨0, 0⟩ } }]
+
+/-- One row of `recover`: a stored reservation, what was observed, and the model's answer. -/
+def recoverRow (value : Reservation) (scope : Option RawScope) (bindingKey : Option Digest) (generation : Int)
+    (session : RawOption Uuid) (attempt : RawOption RawCeremonyId) (current : RawOption Host)
+    (supplied : RawOption Digest) (material : Bool) (deliveries : Int) (now : Option Int) : String :=
+  row (["recover", ceremonyRecord value.ceremony, predecessor value.rawPredecessor, successor value.rawSuccessor,
+    time value.expiresAt, nullable rawScope scope, nullable digest bindingKey, long generation,
+    rawOption uuid session, rawOption (fun id => rawCeremonyId (some id)) attempt, rawOption host current,
+    rawOption digest supplied, bool material, long deliveries, nullable time now,
+    except ceremonyError availability
+      (value.recover scope bindingKey generation session attempt current supplied material deliveries now)])
+
+/--
+Each stored reservation that differs from the first one in one value alone.
+Only what `reconstitute` accepts is kept: a reservation is consistent, so some
+of its values cannot differ alone. Those differ together, in every place that
+holds them.
+-/
+def nearReservations : List Reservation :=
+  let committed : Record := { baseCeremony with phase := .committed }
+  let ceremonies : List Record :=
+    [{ committed with id := ⟨⟨54⟩⟩ }, { committed with completionId := ⟨55⟩ }, { committed with bindingKey := ⟨9⟩ },
+      { committed with generation := 4 }, { committed with purpose := ⟨2, 7⟩ }, { committed with expiresAt := 130 },
+      { committed with challenge := some { baseChallenge with subject := ⟨9, 7⟩ } },
+      { committed with challenge := some { baseChallenge with credentialVersion := 12 } },
+      { committed with challenge := some { baseChallenge with policyVersion := 3 } },
+      { committed with challenge := some { baseChallenge with reference := ⟨4, 5⟩ } }]
+  let hosts : List Host :=
+    [{ baseHost with subject := some ⟨9, 7⟩ }, { baseHost with securityVersion := 6 },
+      { baseHost with policyVersion := 1 }, { baseHost with expiresAt := some 700 }]
+  let withHost (changed : Host) : Predecessor :=
+    { basePredecessor with authority := some { baseAuthority with host := .some (some changed) } }
+  let predecessors : List Predecessor :=
+    [{ basePredecessor with scope := some { baseScope with realm := some ⟨9, true⟩ } },
+      { basePredecessor with scope := some { baseScope with cookieNamespace := some ⟨9, true⟩ } },
+      { basePredecessor with credentialHash := some ⟨9⟩ }, { basePredecessor with viewFence := false },
+      { basePredecessor with authority := some { baseAuthority with bindingKey := some ⟨9⟩ } },
+      { basePredecessor with authority := some { baseAuthority with generation := 4 } },
+      { basePredecessor with authority := some { baseAuthority with sessionId := .some (some ⟨9⟩) } }] ++
+      hosts.map withHost
+  let principals : List Host :=
+    [{ basePrincipal with subject := some ⟨9, 7⟩ }, { basePrincipal with securityVersion := 9 },
+      { basePrincipal with policyVersion := 4 }, { basePrincipal with expiresAt := some 700 }]
+  let successors : List Successor :=
+    [{ baseSuccessor with sessionId := some ⟨9⟩ }, { baseSuccessor with credentialHash := some ⟨9⟩ },
+      { baseSuccessor with expiresAt := some 310 }] ++
+      principals.map fun changed => { baseSuccessor with principal := some changed }
+  let stored (ceremony : Record) (captured : Predecessor) (next : Successor) (expiresAt : Int) :=
+    reconstitute (some ⟨some ceremony, some captured⟩) (some next) (some expiresAt)
+  -- Values that a reservation holds in two or three places, changed in all of them: the binding
+  -- key, the generation, the subject, and the policy version that the challenge names.
+  let together : List (Option Reservation) :=
+    [stored { committed with bindingKey := ⟨9⟩ }
+        { basePredecessor with authority := some { baseAuthority with bindingKey := some ⟨9⟩ } } baseSuccessor 60,
+      stored { committed with generation := 4 }
+        { basePredecessor with authority := some { baseAuthority with generation := 4 } } baseSuccessor 60,
+      stored { committed with challenge := some { baseChallenge with subject := ⟨9, 7⟩ } }
+        (withHost { baseHost with subject := some ⟨9, 7⟩ })
+        { baseSuccessor with principal := some { basePrincipal with subject := some ⟨9, 7⟩ } } 60,
+      stored { committed with challenge := some { baseChallenge with policyVersion := 3 } }
+        (withHost { baseHost with policyVersion := 3 }) baseSuccessor 60]
+  (ceremonies.map (stored · basePredecessor baseSuccessor 60) ++
+    predecessors.map (stored committed · baseSuccessor 60) ++
+    successors.map (stored committed basePredecessor · 60) ++
+    [stored committed basePredecessor baseSuccessor 59] ++ together).filterMap id
 
 def browserReplacement : Array String := Id.run do
   let mut out := #[]
@@ -219,21 +290,28 @@ def browserReplacement : Array String := Id.run do
           (some ⟨some { baseCeremony with phase := .committed, generation },
             some { basePredecessor with authority := some { baseAuthority with generation } }⟩)
           (some baseSuccessor) (some 60)
+  -- One value alone. Each reservation that differs from the first in one value is asked with
+  -- what was observed for the first: the slot at its generation and one above, each of the two
+  -- sessions, with and without the pending attempt, each credential, and the times around the
+  -- two deadlines. A decision that read the first reservation's value in place of the stored
+  -- one would answer as for the first.
+  for first in (stored.take 1).filterMap id do
+    for value in nearReservations do
+      for generation in ([first.generation, ladd first.generation 1] : List Int) do
+        for session in ([.some (some first.predecessorSession), .some (some first.successorSession)] :
+            List (RawOption Uuid)) do
+          for attempt in ([.some first.ceremony.id.raw, .none] : List (RawOption RawCeremonyId)) do
+            for current in ([.none, .some (some first.successorPrincipal.raw)] : List (RawOption Host)) do
+              for supplied in ([.none, .some (some first.predecessorCredential),
+                  .some (some first.successorCredential)] : List (RawOption Digest)) do
+                for now in ([some 0, some 59, some 60, some 299, some 300] : List (Option Int)) do
+                  out := out.push (recoverRow value (some first.scope.raw) (some first.bindingKey) generation
+                    session attempt current supplied true 1 now)
   for value in stored.filterMap id do
-    let cells : List String :=
-      [ceremonyRecord value.ceremony, predecessor value.rawPredecessor, successor value.rawSuccessor,
-        time value.expiresAt]
     let pending : RawOption RawCeremonyId := .some value.ceremony.id.raw
     let sameScope := some value.scope.raw
     let sameBinding := some value.bindingKey
-    let recovered (scope : Option RawScope) (bindingKey : Option Digest) (generation : Int)
-        (session : RawOption Uuid) (attempt : RawOption RawCeremonyId) (current : RawOption Host)
-        (supplied : RawOption Digest) (material : Bool) (deliveries : Int) (now : Option Int) : String :=
-      row (["recover"] ++ cells ++ [nullable rawScope scope, nullable digest bindingKey, long generation,
-        rawOption uuid session, rawOption (fun id => rawCeremonyId (some id)) attempt, rawOption host current,
-        rawOption digest supplied, bool material, long deliveries, nullable time now,
-        except ceremonyError availability
-          (value.recover scope bindingKey generation session attempt current supplied material deliveries now)])
+    let recovered := recoverRow value
     let credentials : List (RawOption Digest) :=
       [.none, .some (some value.predecessorCredential), .some (some value.successorCredential)]
     -- Who is refused: the scope, the binding and the supplied credential.

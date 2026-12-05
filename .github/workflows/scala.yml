@@ -79,6 +79,7 @@ jobs:
           misc/core-purity-tests.mjs \
           misc/core-formal-probes-tests.mjs \
           misc/core-formal-probes-runner-tests.mjs \
+          misc/core-formal-probes-table-tests.mjs \
           misc/split-packages-tests.mjs \
           misc/package-layout-tests.mjs \
           misc/performance-regression-tests.mjs

@@ -42,7 +42,10 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     if (mode === 'exit' || (mode === 'exit-once' && !existsSync('exited'))) {
       writeFileSync('exited', '');
       process.exit(42);
-    } else if (mode === 'hang') silent = true;
+    } else if (mode === 'hang') {
+      say('[info] compiling 1 Scala source to target/classes ...');
+      silent = true;
+    }
     else if (mode === 'mismatch' || mode === 'exit-once') say('fixture: 1 rows, 1 problems\\n[error] 1 differences');
     else if (mode === 'stopped') say('${stoppedLine}: java.lang.IllegalArgumentException: requirement failed\\n' +
       failed('java.lang.ExceptionInInitializerError'));
@@ -184,6 +187,9 @@ test('an sbt that stays silent is no catch, and each one is gone, with what it s
   withFixture([], async made => {
     const result = made.run('hang');
     assert.match(result.stdout, /: no answer \[no answer within 5 s\]/);
+    // What sbt printed last shows where it stalled, without the lines about the runner's own markers.
+    assert.match(result.stdout, /val one = 1 \}\n\[info\] compiling 1 Scala source to target\/classes \.\.\.\n/);
+    assert.doesNotMatch(result.stdout, /endOfRun/);
     assert.equal(result.status, 1);
     // The first session, the one that was asked again, and the one for the last check of the unchanged source.
     assert.equal(readFileSync(join(made.copy, 'children.pids'), 'utf8').trim().split('\n').length, 3);
@@ -284,6 +290,13 @@ test('unchanged sources that do not pass are refused with the reason and the end
     assert.equal(result.status, 2);
   }, {SBT_BASELINE: 'mismatch'});
 });
+
+test('unchanged sources that give no answer are refused with the end of what sbt printed', () =>
+  withFixture([], made => {
+    const result = made.run('pass');
+    assert.match(result.stderr, /must pass before any change is made: no answer within 5 s\.\n\[info\] compiling 1 Scala source/);
+    assert.equal(result.status, 2);
+  }, {PROBE_ANSWER_SECONDS: '5', SBT_BASELINE: 'hang'}));
 
 test('a choice of nothing is refused before sbt starts', () =>
   withFixture([], made => {
