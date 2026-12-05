@@ -7,8 +7,9 @@ what an application changes.
 
 ### Fixes
 
-- **Missing values in core records.** The records of `spoonbill-core` refuse a
-  missing value with `IllegalArgumentException`, as their other checks do:
+- **Missing values in core records.** `HostPrincipal`, `BrowserChallenge`, the
+  two capacity records and `Sha256Digest.ofUtf8` refuse a missing value with
+  `IllegalArgumentException`, as their other checks do:
   - `HostPrincipal` refuses a missing subject, where it threw
     `NullPointerException`, and a missing expiry, which it kept until then.
   - `BrowserChallenge` refuses a missing subject or reference, where it threw

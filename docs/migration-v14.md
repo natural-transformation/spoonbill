@@ -2,14 +2,18 @@
 
 Status: in development. This guide grows with each change of the 14.0.0
 train. The release version will be `14.0.0`. Upgrade all Spoonbill artifacts
-together and recompile the application and its adapters. For deployments
-older than 13, apply the [12.0 migration guide](migration-v12.md) first.
+together and recompile the application and its adapters. Deployments on
+12.x first follow the [13.0.0 changelog](../CHANGELOG.md#1300--2026-12-03):
+`spoonbill-pekko` moves to Pekko 2. Deployments older than 12 apply the
+[12.0 migration guide](migration-v12.md) first.
 
 ## Missing values in core records
 
-The records of `spoonbill-core` refuse a missing (`null`) value with
-`IllegalArgumentException`, as their range checks already do. Code that
-builds these records from valid values needs no change.
+`HostPrincipal`, `BrowserChallenge`, `BrowserPersistenceLimits`,
+`BrowserPersistenceUsage` and `Sha256Digest.ofUtf8` now refuse a missing
+(`null`) value with `IllegalArgumentException`, as their range checks already
+do. Other records of `spoonbill-core` are unchanged. Code that builds these
+records from valid values needs no change.
 
 | 13.x behaviour | 14.0 behaviour | What to change |
 | --- | --- | --- |
