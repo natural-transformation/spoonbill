@@ -300,4 +300,39 @@ theorem parseName_error_iff {value : Option Str} {refusal : SensitivePresentatio
       · intro h; cases h; exact ⟨rfl, invalid⟩
       · rintro ⟨rfl, _⟩; rfl
 
+/--
+The constructor of a region id or a purpose builds exactly the names that
+`parse` returns, so Java code that calls it builds no other text.
+-/
+theorem constructName_some_iff {value : Option Str} {name : Str} :
+    constructName value = some name ↔ parseName value = .ok name := by
+  rw [parseName_ok_iff]
+  unfold constructName
+  split
+  · rename_i valid
+    constructor
+    · intro same; exact ⟨same, valid⟩
+    · rintro ⟨same, _⟩; exact same
+  · rename_i invalid
+    constructor
+    · intro h; cases h
+    · rintro ⟨_, valid⟩; exact absurd valid invalid
+
+/-- The constructor throws for every text that is not a name, also a missing one. -/
+theorem constructName_none_iff {value : Option Str} : constructName value = none ↔ ¬IsName value := by
+  unfold constructName
+  split
+  · rename_i valid
+    constructor
+    · intro missing
+      subst missing
+      exact absurd valid (fun name => name.elim)
+    · intro invalid; exact absurd valid invalid
+  · rename_i invalid
+    exact ⟨fun _ => invalid, fun _ => rfl⟩
+
+/-- Two region ids, or two purposes, are equal exactly when their names are. -/
+theorem sameName_iff {left right : Str} : sameName left right = true ↔ left = right := by
+  simp [sameName]
+
 end SpoonbillCore.BrowserPolicy

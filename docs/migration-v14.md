@@ -11,9 +11,9 @@ together and recompile the application and its adapters. Deployments on
 
 `HostPrincipal`, `BrowserChallenge`, `BrowserPersistenceLimits`,
 `BrowserPersistenceUsage` and `Sha256Digest.ofUtf8` now refuse a missing
-(`null`) value with `IllegalArgumentException`, as their range checks already
-do. Other records of `spoonbill-core` are unchanged. Code that builds these
-records from valid values needs no change.
+(`null`) value with `IllegalArgumentException`, the exception of the core's
+other checks. `BrowserOwnedViewPage` prints a fixed text. Code that builds
+these records from valid values needs no change.
 
 | 13.x behaviour | 14.0 behaviour | What to change |
 | --- | --- | --- |
@@ -32,3 +32,19 @@ A provider that reads a challenge from storage can use
 It returns `None` where the constructor throws, so a refused row becomes a
 storage error without catching an exception. `JdbcBrowserPersistence` uses it
 for the challenge columns of a ceremony row.
+
+## Region ids and purposes
+
+`RegionId` and `Purpose` in `spoonbill.core.sensitive` are now final classes
+instead of opaque types over `String`. Their constructor checks the rule of
+`parse`, so neither a cast nor Java code can make a name that `parse` refuses,
+such as an empty one or one with a line break. Scala code that builds names
+with `parse` and reads `value` compiles unchanged.
+
+| 13.x behaviour | 14.0 behaviour | What to change |
+| --- | --- | --- |
+| A cast such as `"text".asInstanceOf[RegionId]` made a name of any text | The cast throws `ClassCastException` | Build names with `RegionId.parse` and `Purpose.parse`. |
+| Java code passed a `String` where a name was expected | Java code passes a `RegionId` or a `Purpose`; the constructor throws `IllegalArgumentException` for a name that `parse` refuses | Build names with `parse`. |
+| `value` was an extension method | `value` is a member, `value()` from Java | Nothing in Scala. |
+| A name was a `String` at run time, so it equalled its text, and a region id equalled a purpose with the same text | A name equals only a name of its own kind with the same text | Compare `value` with a text. |
+| A name printed its text | Unchanged: `toString` is the name | Nothing. |

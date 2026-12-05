@@ -43,7 +43,7 @@ private[formal] object SensitivePresentationModel {
   private def show(value: PresentationBinding): String =
     Vector(
       showNullable(value.connectionId.asInstanceOf[UUID])(Codec.show),
-      showNullable(value.regionId.asInstanceOf[String])(showName("region")),
+      showNullable(value.regionId)(id => showName("region")(id.value)),
       showNullable(value.presentationId.asInstanceOf[UUID])(Codec.show),
       showNullable(value.audience.asInstanceOf[UUID])(Codec.show)
     ).mkString(",")

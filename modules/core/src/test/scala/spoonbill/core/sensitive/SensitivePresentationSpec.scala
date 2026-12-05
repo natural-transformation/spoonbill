@@ -1,4 +1,4 @@
-package spoonbill.sensitive
+package spoonbill.core.sensitive
 
 import java.time.Instant
 import java.util.UUID
@@ -138,5 +138,41 @@ class SensitivePresentationSpec extends AnyFlatSpec with Matchers {
     an[IllegalArgumentException] should be thrownBy initial.clear(null)
     an[IllegalArgumentException] should be thrownBy initial.clear(ClearReason.Requested).clear(null)
     initial.phase shouldBe PresentationPhase.Prepared
+  }
+
+  "A region id and a purpose" should "refuse a name that parse refuses when JVM code calls the constructor" in {
+    // Scala's private constructor is public in bytecode, so Java code can call it.
+    Vector(classOf[RegionId], classOf[Purpose]).foreach { kind =>
+      val constructor = kind.getDeclaredConstructors.head
+      constructor.setAccessible(true)
+      def build(name: String) = constructor.newInstance(Array[AnyRef](name)*)
+      build("mfa.recovery-codes").toString shouldBe "mfa.recovery-codes"
+      Vector[String](null, "", "BAD\nNAME", "bad/name", "x" * 65).foreach { name =>
+        val refused = intercept[java.lang.reflect.InvocationTargetException](build(name))
+        refused.getCause shouldBe an[IllegalArgumentException]
+      }
+    }
+  }
+
+  it should "not be made from a string by a cast" in {
+    // Both were opaque types over String, so a cast passed any text to a presentation.
+    a[ClassCastException] should be thrownBy { val forged: RegionId = ("": Any).asInstanceOf[RegionId]; forged }
+    a[ClassCastException] should be thrownBy {
+      val forged: Purpose = ("BAD\nNAME": Any).asInstanceOf[Purpose]; forged
+    }
+  }
+
+  it should "compare by name, print the name, and never equal a name of the other kind" in {
+    val region = accepted(RegionId.parse("recovery"))
+    region shouldBe accepted(RegionId.parse("recovery"))
+    region.hashCode shouldBe accepted(RegionId.parse("recovery")).hashCode
+    region should not be accepted(RegionId.parse("recovery2"))
+    accepted(Purpose.parse("recovery")) shouldBe accepted(Purpose.parse("recovery"))
+    accepted(Purpose.parse("recovery")).hashCode shouldBe accepted(Purpose.parse("recovery")).hashCode
+    accepted(Purpose.parse("recovery")) should not be accepted(Purpose.parse("recovery2"))
+    (region: Any) should not be accepted(Purpose.parse("recovery"))
+    region.value shouldBe "recovery"
+    region.toString shouldBe "recovery"
+    s"$purpose" shouldBe "mfa.recovery-codes"
   }
 }

@@ -111,6 +111,10 @@ private[formal] object BrowserPolicyModel {
       )
   }
 
+  // Scala's `private` does not reach the JVM: this is how Java code calls the constructors.
+  private val regionConstructor  = classOf[RegionId].getDeclaredConstructor(classOf[String])
+  private val purposeConstructor = classOf[Purpose].getDeclaredConstructor(classOf[String])
+
   val table: ModelTable = ModelTable(
     "browser-policy",
     Map(
@@ -122,6 +126,27 @@ private[formal] object BrowserPolicyModel {
         val region  = RegionId.parse(value).map(_.value)
         val purpose = Purpose.parse(value).map(_.value)
         if (region == purpose) showEither(region)(showString) else s"region $region, purpose $purpose"
+      },
+      // The two constructors, as Java code can call them: the name, or `throws`.
+      "constructName" -> { row =>
+        val value   = nullable(row(0))(string)
+        val region =
+          built(regionConstructor.newInstance(Array[AnyRef](value)*).asInstanceOf[RegionId])(made => showString(made.value))
+        val purpose =
+          built(purposeConstructor.newInstance(Array[AnyRef](value)*).asInstanceOf[Purpose])(made => showString(made.value))
+        if (region == purpose) region else s"region $region, purpose $purpose"
+      },
+      // `equals` of two names that `parse` returned. Equal names must also have
+      // equal hashes, or a map keyed by them loses its entries.
+      "sameName" -> { row =>
+        val (left, right) = (nullable(row(0))(string), nullable(row(1))(string))
+        def same(first: Any, second: Any): String =
+          if (first != second) "false"
+          else if (first.hashCode == second.hashCode) "true"
+          else "equal, with another hash"
+        val region  = for (first <- RegionId.parse(left); second <- RegionId.parse(right)) yield same(first, second)
+        val purpose = for (first <- Purpose.parse(left); second <- Purpose.parse(right)) yield same(first, second)
+        if (region == purpose) showEither(region)(identity) else s"region $region, purpose $purpose"
       },
       "uri" -> (row => parts(nullable(row(0))(string))),
       "redirect" -> (row =>

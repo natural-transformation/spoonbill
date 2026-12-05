@@ -205,7 +205,7 @@ transitions, of any length.
 | J5 | At a present time `expire` succeeds only at or after the deadline. At a missing time it succeeds too (J7). `clear` is another transition: it reads no time and records the reason it is given, also `Expired`. So a record closed as `Expired` does not show that the deadline had passed. | `SensitivePresentation.expire_ok_iff` |
 | J6 | An acknowledgement needs an emitted presentation; a second one changes nothing. | `SensitivePresentation.acknowledge_ok_iff` |
 | J7 | A missing time fails closed: nothing is emitted or acknowledged at it, and an expiry at it clears the presentation. | `SensitivePresentation.missing_time_refused`, `SensitivePresentation.expire_missing_time` |
-| J8 | A presentation is prepared only for a complete binding, a purpose and a lifetime of at most five minutes. The constructor asks the same, and a phase with no missing part. | `SensitivePresentation.prepare_ok_iff`, `SensitivePresentation.construct_some_iff` |
+| J8 | A presentation is prepared only for a complete binding, a purpose and a lifetime of at most five minutes. The constructor asks the same, and a phase with no missing part. The model holds the region id and the purpose as ids; M5 says which texts they can be. | `SensitivePresentation.prepare_ok_iff`, `SensitivePresentation.construct_some_iff` |
 
 ### K. Capacity warnings
 
@@ -238,7 +238,7 @@ exists.
 | M2 | With secure cookies every allowed origin is an exact HTTPS origin, as `java.net.URI` reads its parts: the scheme `https`, a host, no user information, no path, no query, no fragment, and no port or one from 1 to 65535. | `BrowserPolicy.secure_origins_are_https`, `BrowserPolicy.origin_is_exact`, `BrowserPolicy.origin_scheme` |
 | M3 | Insecure cookies are allowed only when every origin is a loopback host with the scheme `http` or `https`, and never with a cookie whose name starts with `__Host-`. | `BrowserPolicy.insecure_only_on_loopback`, `BrowserPolicy.origin_scheme`, `BrowserPolicy.hasHostPrefix_iff` |
 | M4 | A valid policy has at least one origin, two different cookie names and a lifetime of at most a year. It may hold no logout redirect, as the completion transport has none; a valid configuration always holds one. A redirect that a valid policy holds, and so the redirect of every valid configuration, is a path as the rule reads one: one leading slash and no second one after it, no backslash, no character at or below the space, and no scheme or authority for `java.net.URI`. So it holds no space and no control character below the space. DELETE and the control characters above it are left to `java.net.URI`. | `BrowserPolicy.valid_policy_basics`, `BrowserPolicy.valid_policy_redirect`, `BrowserPolicy.Configuration.redirect_is_relative_path`, `BrowserPolicy.redirect_is_relative_path` |
-| M5 | A token has exactly 43 characters, each an ASCII letter, a digit, `_` or `-`. A cookie name has 1 to 80 of these, so it holds no semicolon, no equals sign, no comma and no space. A scope is present, and each of its two parts has 1 to 96 of these characters or full stops. A region id or a purpose has 1 to 64 characters: a lower-case letter, then lower-case letters, digits, `_`, `.` and `-`. `parse` returns the text itself, and refuses every other text with `InvalidName`. | `BrowserPolicy.token_length`, `BrowserPolicy.token_iff`, `BrowserPolicy.tokenChar_iff`, `BrowserPolicy.cookieName_iff`, `BrowserPolicy.cookieName_has_no_separator`, `BrowserPolicy.scope_iff`, `BrowserPolicy.name_iff`, `BrowserPolicy.name_length`, `BrowserPolicy.parseName_ok_iff`, `BrowserPolicy.parseName_error_iff` |
+| M5 | A token has exactly 43 characters, each an ASCII letter, a digit, `_` or `-`. A cookie name has 1 to 80 of these, so it holds no semicolon, no equals sign, no comma and no space. A scope is present, and each of its two parts has 1 to 96 of these characters or full stops. A region id or a purpose has 1 to 64 characters: a lower-case letter, then lower-case letters, digits, `_`, `.` and `-`. `parse` returns the text itself, and refuses every other text with `InvalidName`. The constructor of each, as Java code can call it, builds exactly the names that `parse` returns and throws for every other text, a missing one too. Two region ids, or two purposes, are equal exactly when their names are. | `BrowserPolicy.token_length`, `BrowserPolicy.token_iff`, `BrowserPolicy.tokenChar_iff`, `BrowserPolicy.cookieName_iff`, `BrowserPolicy.cookieName_has_no_separator`, `BrowserPolicy.scope_iff`, `BrowserPolicy.name_iff`, `BrowserPolicy.name_length`, `BrowserPolicy.parseName_ok_iff`, `BrowserPolicy.parseName_error_iff`, `BrowserPolicy.constructName_some_iff`, `BrowserPolicy.constructName_none_iff`, `BrowserPolicy.sameName_iff` |
 
 ### N. SHA-256 digest
 
@@ -310,12 +310,11 @@ exists.
   `MessageDigest`.
 - **Casts around an opaque type.** A cast can forge a counter or an id. The
   records check their fields in the constructor for that reason, and the models
-  cover those checks. A presentation is the exception for its two names: it
-  asks that its region id and its purpose are present, not that they have the
-  syntax of a name, so a cast puts any text there, also an empty one. The
-  models hold these two names as ids, which is how the Scala code compares
-  them. Nothing here covers code that reads a forged value without building a
-  record.
+  cover those checks. A region id and a purpose are classes, not opaque types:
+  a cast cannot make one from a text, and their constructors check the name
+  (M5). So a presentation asks only that both are present. The models hold
+  these two names as ids, which is how the Scala code compares them. Nothing
+  here covers code that reads a forged value without building a record.
 - **The form of an origin.** M2 states the parts that `java.net.URI` reads.
   The rule accepts texts that are not the form a browser sends: an empty port
   (`https://app.example:`), a port with a leading zero, a host in capitals and

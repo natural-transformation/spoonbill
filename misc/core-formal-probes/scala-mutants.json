@@ -391,8 +391,28 @@
   },
   {
     "file": "sensitive/SensitivePresentation.scala",
-    "from": "    else Left(SensitiveError.InvalidName)\n}",
-    "to": "    else Left(SensitiveError.InvalidTransition)\n}"
+    "from": "Either.cond(Names.valid(value), new RegionId(value), SensitiveError.InvalidName)",
+    "to": "Either.cond(Names.valid(value), new RegionId(value), SensitiveError.InvalidTransition)"
+  },
+  {
+    "file": "sensitive/SensitivePresentation.scala",
+    "from": "Either.cond(Names.valid(value), new Purpose(value), SensitiveError.InvalidName)",
+    "to": "Either.cond(value != null && value.nonEmpty, new Purpose(value), SensitiveError.InvalidName)"
+  },
+  {
+    "file": "sensitive/SensitivePresentation.scala",
+    "from": "require(Names.valid(value), \"Not a region id\")",
+    "to": "require(value != null, \"Not a region id\")"
+  },
+  {
+    "file": "sensitive/SensitivePresentation.scala",
+    "from": "case that: Purpose => value == that.value",
+    "to": "case that: Purpose => value.length == that.value.length"
+  },
+  {
+    "file": "sensitive/SensitivePresentation.scala",
+    "from": "override def hashCode(): Int  = value.hashCode\n  override def toString: String = value\n}\n\nobject Purpose {",
+    "to": "override def hashCode(): Int  = System.identityHashCode(this)\n  override def toString: String = value\n}\n\nobject Purpose {"
   },
   {
     "file": "security/Sha256Digest.scala",
@@ -447,7 +467,7 @@
   {
     "file": "sensitive/SensitivePresentation.scala",
     "from": ".toLeft(new SensitivePresentation(binding, purpose, issuedAt, expiresAt, PresentationPhase.Prepared))",
-    "to": ".toLeft(new SensitivePresentation(binding, purpose.asInstanceOf[String].stripPrefix(\"purpose\").asInstanceOf[Purpose], issuedAt, expiresAt, PresentationPhase.Prepared))"
+    "to": ".toLeft(new SensitivePresentation(binding, Purpose.parse(purpose.value.stripPrefix(\"pur\")).toOption.get, issuedAt, expiresAt, PresentationPhase.Prepared))"
   },
   {
     "file": "auth/BrowserReplacementModels.scala",

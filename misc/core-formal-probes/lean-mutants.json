@@ -218,5 +218,15 @@
     "file": "Sha256Digest.lean",
     "from": "  | some _ => Digest.make (heap.allocate computed).1 (some (heap.allocate computed).2)\n  | none => none",
     "to": "  | some _ => Digest.make (heap.allocate computed).1 (some (heap.allocate computed).2)\n  | none => Digest.make (heap.allocate computed).1 (some (heap.allocate computed).2)"
+  },
+  {
+    "file": "BrowserPolicy.lean",
+    "from": "  if IsName value then value else none",
+    "to": "  if IsName value then value.map List.reverse else none"
+  },
+  {
+    "file": "BrowserPolicy.lean",
+    "from": "def sameName (left right : Str) : Bool := left == right",
+    "to": "def sameName (left right : Str) : Bool := left.length == right.length"
   }
 ]

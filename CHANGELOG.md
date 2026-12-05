@@ -26,6 +26,12 @@ what an application changes.
   `BrowserOwnedViewPage(<redacted>)`, as `BrowserOwnedView` does. It printed
   the number of views, and threw `NullPointerException` for a page without
   them.
+- **Region ids and purposes.** `RegionId` and `Purpose` are classes instead of
+  opaque types over `String`. Their constructor checks the rule of `parse`, so
+  a cast or Java code can no longer give a sensitive presentation a name that
+  `parse` refuses, such as an empty one or one with a line break. A name
+  equals only a name of its kind with the same text and prints its text. A
+  cast from a `String` now throws `ClassCastException`.
 
 The Lean models of `modules/core` hold these checks, with a theorem for each
 and rows in the decision tables.

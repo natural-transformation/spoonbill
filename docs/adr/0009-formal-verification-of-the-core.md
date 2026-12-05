@@ -244,7 +244,9 @@ runner. What it found, by kind, and what changed:
 Two findings are about the core and not about its check. The origin rule
 accepts texts that no browser sends, and a presentation takes a region id and
 a purpose as they are. The catalogue names both under what is not verified,
-and nothing was changed for them.
+and nothing was changed for them. Since 14.0.0 a region id and a purpose are
+classes whose constructor checks the name, so a cast no longer makes one from
+a text; catalogue row M5 states it.
 
 A fourth review planted four more changes in the Scala sources, and all four
 passed. Two were in the rule on the characters of a device id and of a

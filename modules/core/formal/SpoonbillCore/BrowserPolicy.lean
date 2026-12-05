@@ -98,6 +98,20 @@ def parseName (value : Option Str) : Except SensitivePresentation.SensitiveError
   | some name => if IsName value then .ok name else .error .invalidName
   | none => .error .invalidName
 
+/--
+The constructor of `RegionId` and of `Purpose`, as Java code can call it: the
+name, or `none` where it throws `IllegalArgumentException`.
+-/
+def constructName (value : Option Str) : Option Str :=
+  if IsName value then value else none
+
+/--
+`equals` of `RegionId` and of `Purpose`: two names of one kind are equal when
+their texts are. A region id never equals a purpose; the model keeps the two
+kinds apart by where it holds them.
+-/
+def sameName (left right : Str) : Bool := left == right
+
 /-- `BrowserProviderScope` as the JVM passes it, with its two parts as texts. -/
 structure ScopeText where
   realm : Option Str

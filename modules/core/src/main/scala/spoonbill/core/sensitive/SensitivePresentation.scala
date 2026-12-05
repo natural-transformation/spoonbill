@@ -5,22 +5,54 @@ import java.util.UUID
 import spoonbill.core.security.Deadlines
 import spoonbill.core.security.Identifiers.ConnectionId
 
-opaque type RegionId = String
-object RegionId {
-  def parse(value: String): Either[SensitiveError, RegionId] = Names.checked(value)
-  extension (id: RegionId) def value: String = id
+/**
+ * The name of a region of a page that shows sensitive output. A class, not an
+ * opaque type over `String`, so that a cast or Java code cannot pass a text
+ * that `parse` refuses. Two region ids are equal when their names are, and the
+ * text of one is its name.
+ */
+final class RegionId private (val value: String) {
+  // Scala's `private` does not reach the JVM: Java code can call this
+  // constructor. So it checks the rule that `parse` reports as a value.
+  require(Names.valid(value), "Not a region id")
+
+  override def equals(other: Any): Boolean = other match {
+    case that: RegionId => value == that.value
+    case _              => false
+  }
+  override def hashCode(): Int  = value.hashCode
+  override def toString: String = value
 }
 
-opaque type Purpose = String
+object RegionId {
+  def parse(value: String): Either[SensitiveError, RegionId] =
+    Either.cond(Names.valid(value), new RegionId(value), SensitiveError.InvalidName)
+}
+
+/**
+ * What a sensitive presentation is for. A class for the same reason as
+ * `RegionId`, with the same rule; a purpose never equals a region id.
+ */
+final class Purpose private (val value: String) {
+  // As in `RegionId`: Java code can call this constructor.
+  require(Names.valid(value), "Not a purpose")
+
+  override def equals(other: Any): Boolean = other match {
+    case that: Purpose => value == that.value
+    case _             => false
+  }
+  override def hashCode(): Int  = value.hashCode
+  override def toString: String = value
+}
+
 object Purpose {
-  def parse(value: String): Either[SensitiveError, Purpose] = Names.checked(value)
-  extension (purpose: Purpose) def value: String = purpose
+  def parse(value: String): Either[SensitiveError, Purpose] =
+    Either.cond(Names.valid(value), new Purpose(value), SensitiveError.InvalidName)
 }
 
 private object Names {
-  def checked(value: String): Either[SensitiveError, String] =
-    if (value != null && value.matches("[a-z][a-z0-9_.-]{0,63}")) Right(value)
-    else Left(SensitiveError.InvalidName)
+  // A lower-case letter, then up to 63 lower-case letters, digits, `_`, `.` or `-`.
+  def valid(value: String): Boolean = value != null && value.matches("[a-z][a-z0-9_.-]{0,63}")
 }
 
 /** Host-issued identity for one authorized subject/scope/session generation or
