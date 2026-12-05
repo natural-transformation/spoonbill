@@ -9,7 +9,8 @@ Model of `Sha256Digest.scala`, as far as its bytes go: a digest holds exactly
 A digest keeps its bytes in an array of its own. The second claim is about
 references, so the model has a heap of byte arrays. The constructor copies its
 input and `bytes` returns a copy. The proof shows that the digest's own array
-is then out of every caller's reach.
+is then out of every caller's reach. `ofUtf8` refuses a missing text, and
+otherwise builds a digest of the bytes that `MessageDigest` returns.
 
 Not modelled: that `ofUtf8` computes SHA-256, and that `equals` takes the same
 time for every pair of digests. Both are properties of the JDK's
@@ -73,6 +74,17 @@ def fromBytes (heap : Heap) (value : Option Ref) : Except DigestError (Heap × D
   match Digest.make heap value with
   | some built => .ok built
   | none => .error .invalidLength
+
+/--
+`Sha256Digest.ofUtf8`: `none` when it throws `IllegalArgumentException` for a
+missing text. Otherwise the constructor's digest of `computed`, the bytes that
+`MessageDigest` returns in a new array. Which bytes those are is not
+modelled: the caller of the model gives them.
+-/
+def ofUtf8 (heap : Heap) (text : Option Text) (computed : List Nat) : Option (Heap × Digest) :=
+  match text with
+  | some _ => Digest.make (heap.allocate computed).1 (some (heap.allocate computed).2)
+  | none => none
 
 /-- `bytes`: a copy of the digest's array. -/
 def Digest.bytes (digest : Digest) (heap : Heap) : Heap × Ref := heap.allocate (heap.contents digest.internal)
@@ -153,6 +165,33 @@ theorem make_content {heap result : Heap} {source : Ref} {digest : Digest}
   obtain ⟨other, same, sized, internal, rfl⟩ := make_some_iff.mp made
   cases same
   simp [Heap.allocate, internal, sized]
+
+/-- N6: a missing text is refused, whatever `MessageDigest` would return. -/
+theorem ofUtf8_missing (heap : Heap) (computed : List Nat) : ofUtf8 heap none computed = none := rfl
+
+/--
+N6: for a text that is present, `ofUtf8` builds a digest exactly when the
+bytes it computed are 32, and the digest holds those bytes.
+-/
+theorem ofUtf8_present {heap : Heap} {text : Text} {computed : List Nat} :
+    (∃ built, ofUtf8 heap (some text) computed = some built) ↔ computed.length = length := by
+  unfold ofUtf8
+  simp only
+  constructor
+  · rintro ⟨⟨result, digest⟩, made⟩
+    obtain ⟨source, same, sized, _⟩ := make_some_iff.mp made
+    cases same
+    simpa [Heap.allocate] using sized
+  · intro sized
+    simp [Digest.make, Heap.allocate, sized]
+
+/-- N6: the digest of a present text holds the bytes that `MessageDigest` computed. -/
+theorem ofUtf8_content {heap result : Heap} {text : Text} {computed : List Nat} {digest : Digest}
+    (made : ofUtf8 heap (some text) computed = some (result, digest)) :
+    result.contents digest.internal = computed := by
+  unfold ofUtf8 at made
+  have content := (make_content made).1
+  simpa [Heap.allocate] using content
 
 /-! ## N2 and N3: no caller can change a digest -/
 

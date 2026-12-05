@@ -84,11 +84,14 @@ expect_failure native-decide-fails-the-audit 2 "planted.* rests on .*Lean.ofRedu
 
 # 3. `implemented_by` gives no warning and no axiom. Lean then runs other code
 #    than the definition that the theorems are about, so a table would say what
-#    no theorem says. Here every host principal would be accepted.
+#    no theorem says. Here every host principal with a subject and an expiry
+#    would be accepted.
 fresh
-plant 'def SpoonbillCore.Records.planted (subject : SpoonbillCore.Text) (securityVersion policyVersion : Int)
+plant 'def SpoonbillCore.Records.planted (subject : Option SpoonbillCore.Text) (securityVersion policyVersion : Int)
     (expiresAt : Option Int) : Option SpoonbillCore.Records.HostPrincipal :=
-  some { subject, securityVersion, policyVersion, expiresAt }'
+  match subject, expiresAt with
+  | some subject, some expiresAt => some { subject, securityVersion, policyVersion, expiresAt }
+  | _, _ => none'
 plant 'attribute [implemented_by SpoonbillCore.Records.planted] SpoonbillCore.Records.HostPrincipal.make'
 expect_failure implemented-by-fails-the-audit 2 "Records.HostPrincipal.make runs other code than its definition"
 

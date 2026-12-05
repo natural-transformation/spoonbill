@@ -37,6 +37,11 @@ private[formal] object Sha256DigestModel {
         val source = if (row(0) == "null") null else bytes(1, row(0).toInt)
         built(constructor.newInstance(source))(made => hex(made.bytes))
       },
+      // A missing text is refused; a present one gives a digest of 32 bytes.
+      "ofUtf8" -> { row =>
+        val source = nullable(row(0))(text)
+        built(Sha256Digest.ofUtf8(source))(made => made.bytes.length.toString)
+      },
       // The caller writes into the array it built the digest from.
       "writeSource" -> { row =>
         val source = bytes(1, 32)

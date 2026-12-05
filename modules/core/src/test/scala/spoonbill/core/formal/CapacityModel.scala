@@ -29,10 +29,14 @@ private[formal] object CapacityModel {
   }
 
   /**
-   * The eleven limits, in the order of the table's cells. The constructor may
-   * refuse them.
+   * The eleven limits, in the order of the table's cells, with the default
+   * retention policy unless another one is given. The constructor may refuse
+   * them.
    */
-  private def limits(value: Vector[Long]): BrowserPersistenceLimits =
+  private def limits(
+    value: Vector[Long],
+    retention: BrowserRetentionPolicy = BrowserRetentionPolicy()
+  ): BrowserPersistenceLimits =
     BrowserPersistenceLimits(
       retainedCeremonies = value(0).toInt,
       ceremoniesPerBinding = value(1).toInt,
@@ -44,8 +48,48 @@ private[formal] object CapacityModel {
       pendingJobs = value(7).toInt,
       ceremonySeconds = value(8),
       deliverySeconds = value(9),
-      anonymousBindings = value(10).toInt
+      anonymousBindings = value(10).toInt,
+      retention = retention
     )
+
+  /** The eleven limits, comma-separated, in the order of the table's cells. */
+  private def showLimits(made: BrowserPersistenceLimits): String =
+    Vector[Long](
+      made.retainedCeremonies,
+      made.ceremoniesPerBinding,
+      made.retainedBindings,
+      made.retainedViews,
+      made.activeViewsPerBinding,
+      made.deliveryMaterials,
+      made.maxDeliveries,
+      made.pendingJobs,
+      made.ceremonySeconds,
+      made.deliverySeconds,
+      made.anonymousBindings
+    ).mkString(",")
+
+  private def showRetention(made: BrowserRetentionPolicy): String =
+    Vector(
+      made.idleBindingSeconds,
+      made.idleViewSeconds,
+      made.historySeconds,
+      made.maxSessionSeconds,
+      made.workIntervalSeconds
+    ).mkString(",")
+
+  /** Five windows, comma-separated. The constructor may refuse them. */
+  private def retention(text: String): BrowserRetentionPolicy = {
+    val value = cells(text, ',', 5).map(long)
+    BrowserRetentionPolicy(value(0), value(1), value(2), value(3), value(4))
+  }
+
+  private def showChallenge(made: BrowserChallenge): String =
+    Vector(
+      showText(made.subject),
+      made.credentialVersion.toString,
+      made.policyVersion.toString,
+      showText(made.reference)
+    ).mkString(":")
 
   val table: ModelTable = ModelTable(
     "capacity",
@@ -77,42 +121,39 @@ private[formal] object CapacityModel {
         val counted = usage(value.take(7), limits(value.slice(7, 18)))
         built(counted.warnings(value(18).toInt))(show)
       },
+      // Eleven limits and a retention policy, which may be missing. Limits that exist keep both.
       "limits" -> { row =>
-        val value = row.map(long)
-        if (value.size != 11) sys.error(s"Expected eleven limits: $row")
-        built(limits(value))(made =>
-          Vector[Long](
-            made.retainedCeremonies,
-            made.ceremoniesPerBinding,
+        if (row.size != 12) sys.error(s"Expected eleven limits and a retention policy: $row")
+        val value  = row.take(11).map(long)
+        val policy = nullable(row(11))(retention)
+        built(limits(value, policy))(made => s"${showLimits(made)}/${showRetention(made.retention)}")
+      },
+      // Seven counts and the limits, which may be missing. Usage that exists keeps both.
+      "usage" -> { row =>
+        if (row.size != 8) sys.error(s"Expected seven counts and the limits: $row")
+        val counts = row.take(7).map(long)
+        val stated = nullable(row(7))(text => limits(cells(text, ',', 11).map(long)))
+        built(usage(counts, stated))(made =>
+          Vector(
             made.retainedBindings,
             made.retainedViews,
-            made.activeViewsPerBinding,
+            made.retainedCeremonies,
             made.deliveryMaterials,
-            made.maxDeliveries,
-            made.pendingJobs,
-            made.ceremonySeconds,
-            made.deliverySeconds,
+            made.maxActiveViewsPerBinding,
+            made.maxCeremoniesPerBinding,
             made.anonymousBindings
-          ).mkString(",")
+          ).mkString(",") + "/" + showLimits(made.limits)
         )
       },
       "retention" -> { row =>
         val value = row.map(long)
         if (value.size != 5) sys.error(s"Expected five windows: $row")
-        built(BrowserRetentionPolicy(value(0), value(1), value(2), value(3), value(4)))(made =>
-          Vector(
-            made.idleBindingSeconds,
-            made.idleViewSeconds,
-            made.historySeconds,
-            made.maxSessionSeconds,
-            made.workIntervalSeconds
-          ).mkString(",")
-        )
+        built(BrowserRetentionPolicy(value(0), value(1), value(2), value(3), value(4)))(showRetention)
       },
       // The two records of `BrowserModels.scala` that check a subject, a reference and versions.
-      // A principal that exists gives its stamp; its expiry is not checked and may be missing.
+      // A principal that exists gives its stamp. A text and the expiry may be missing.
       "hostPrincipal" -> { row =>
-        val (subject, securityVersion, policyVersion) = (text(row(0)), long(row(1)), long(row(2)))
+        val (subject, securityVersion, policyVersion) = (nullable(row(0))(text), long(row(1)), long(row(2)))
         val expiresAt                                 = nullable(row(3))(instant)
         built(HostPrincipal((), subject, securityVersion, policyVersion, expiresAt).stamp)(stamp =>
           Vector(
@@ -125,15 +166,14 @@ private[formal] object CapacityModel {
       },
       "browserChallenge" -> { row =>
         val (subject, credentialVersion, policyVersion, reference) =
-          (text(row(0)), long(row(1)), long(row(2)), text(row(3)))
-        built(BrowserChallenge(subject, credentialVersion, policyVersion, reference))(made =>
-          Vector(
-            showText(made.subject),
-            made.credentialVersion.toString,
-            made.policyVersion.toString,
-            showText(made.reference)
-          ).mkString(":")
-        )
+          (nullable(row(0))(text), long(row(1)), long(row(2)), nullable(row(3))(text))
+        built(BrowserChallenge(subject, credentialVersion, policyVersion, reference))(showChallenge)
+      },
+      // A stored challenge: `None` where the constructor throws.
+      "reconstituteChallenge" -> { row =>
+        val (subject, credentialVersion, policyVersion, reference) =
+          (nullable(row(0))(text), long(row(1)), long(row(2)), nullable(row(3))(text))
+        showFound(BrowserChallenge.reconstitute(subject, credentialVersion, policyVersion, reference))(showChallenge)
       }
     )
   )

@@ -17,6 +17,8 @@ final case class BrowserPersistenceUsage(
   limits: BrowserPersistenceLimits,
   anonymousBindings: Long = 0L
 ) {
+  // Every warning reads a limit, so usage without limits could warn about nothing.
+  require(limits != null, "Missing persistence limits")
 
   /**
    * Poll from an administrative monitoring task, not a public request. Active
@@ -55,5 +57,7 @@ final case class BrowserOwnedView(
 
 /** A bounded page; concurrent ownership changes can alter subsequent pages. */
 final case class BrowserOwnedViewPage(views: Vector[BrowserOwnedView], nextAfter: Option[String]) {
-  override def toString: String = s"BrowserOwnedViewPage(${views.size},<redacted>)"
+  // A fixed text, as for the views themselves: it reads no field, so it also
+  // holds for a page whose views are missing.
+  override def toString: String = "BrowserOwnedViewPage(<redacted>)"
 }

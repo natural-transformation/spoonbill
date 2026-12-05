@@ -3,7 +3,7 @@ package spoonbill.security.jdbc
 import java.sql.{Connection, PreparedStatement, ResultSet, SQLException, Timestamp}
 import java.time.Instant
 import java.util.UUID
-import scala.util.{Try, Using}
+import scala.util.Using
 import spoonbill.core.auth.{BrowserAuthorityStamp, BrowserCeremonyPhase, BrowserCeremonyRecord, BrowserChallenge, BrowserReplacementAttempt, BrowserReplacementPredecessor, BrowserReplacementReservation, BrowserReplacementSuccessor, BrowserSlot, CeremonyId, HostPrincipalStamp}
 import spoonbill.auth.*
 import spoonbill.effect.Effect
@@ -72,7 +72,8 @@ private[jdbc] final class JdbcCeremonyStore[F[_], P](context: JdbcBrowserContext
       case (None, None, None, None) | (None, Some(0L), Some(0L), None) => None
       case (Some(name), Some(credentialVersion), Some(policyVersion), Some(proof)) =>
         Some(
-          Try(BrowserChallenge(name, credentialVersion, policyVersion, proof))
+          BrowserChallenge
+            .reconstitute(name, credentialVersion, policyVersion, proof)
             .getOrElse(reject(OperationError.StorageFailure))
         )
       case _ => reject(OperationError.StorageFailure)

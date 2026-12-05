@@ -6,8 +6,9 @@ import SpoonbillCore.Prelude
 Model of `BrowserPersistenceLimits` (`BrowserModels.scala`),
 `BrowserRetentionPolicy.scala` and the warnings of `BrowserPersistenceUsage`
 (`BrowserPersistenceUsage.scala`). Each of the first two is a record of
-numbers that its constructor checks. The warnings compare a count with a
-percentage of its limit, in `Long` arithmetic.
+numbers that its constructor checks. The limits refuse a missing retention
+policy, and the usage refuses missing limits. The warnings compare a count
+with a percentage of its limit, in `Long` arithmetic.
 -/
 
 namespace SpoonbillCore.Capacity
@@ -44,7 +45,7 @@ def Retention.make (idleBindingSeconds idleViewSeconds historySeconds maxSession
     { idleBindingSeconds, idleViewSeconds, historySeconds, maxSessionSeconds, workIntervalSeconds }
   if policy.Valid then some policy else none
 
-/-- `BrowserPersistenceLimits`, without its retention policy, which checks itself. -/
+/-- `BrowserPersistenceLimits`, without its retention policy, which checks itself (L1). -/
 structure Limits where
   retainedCeremonies : Int
   ceremoniesPerBinding : Int
@@ -68,8 +69,15 @@ def Limits.Valid (limits : Limits) : Prop :=
 
 instance (limits : Limits) : Decidable limits.Valid := by unfold Limits.Valid; infer_instance
 
-/-- The `BrowserPersistenceLimits` constructor: `none` when it throws `IllegalArgumentException`. -/
-def Limits.make (limits : Limits) : Option Limits := if limits.Valid then some limits else none
+/--
+The `BrowserPersistenceLimits` constructor: `none` when it throws
+`IllegalArgumentException`, which it does for a missing retention policy too.
+Limits that exist keep the policy they were given.
+-/
+def Limits.make (limits : Limits) (retention : Option Retention) : Option (Limits × Retention) :=
+  match retention with
+  | some policy => if limits.Valid then some (limits, policy) else none
+  | none => none
 
 /-- The count at which a resource warns: `(limit * atPercent + 99L) / 100L`, as the JVM computes it. -/
 def threshold (limit atPercent : Int) : Int := ldiv (ladd (lmul limit atPercent) 99) 100
@@ -91,6 +99,21 @@ structure Usage where
   anonymousBindings : Int
   limits : Limits
   deriving DecidableEq, Repr
+
+/--
+The `BrowserPersistenceUsage` constructor, for its seven counts that have a
+limit: `none` when it throws `IllegalArgumentException` for missing limits.
+-/
+def Usage.make (retainedBindings retainedViews retainedCeremonies deliveryMaterials maxActiveViewsPerBinding
+    maxCeremoniesPerBinding anonymousBindings : Int) (limits : Option Limits) : Option Usage :=
+  match limits with
+  | some limits =>
+    some { retainedBindings := retainedBindings, retainedViews := retainedViews,
+           retainedCeremonies := retainedCeremonies, deliveryMaterials := deliveryMaterials,
+           maxActiveViewsPerBinding := maxActiveViewsPerBinding,
+           maxCeremoniesPerBinding := maxCeremoniesPerBinding, anonymousBindings := anonymousBindings,
+           limits := limits }
+  | none => none
 
 /-- Each resource of `warnings`, in its order: the name, the count and the limit. -/
 def Usage.resources (usage : Usage) : List (String × Int × Int) :=
@@ -225,18 +248,58 @@ theorem Retention.make_some_iff {idleBinding idleView history maxSession workInt
     · intro h; cases h
     · rintro ⟨rfl, valid⟩; exact absurd valid invalid
 
-theorem Limits.make_some_iff {limits result : Limits} :
-    limits.make = some result ↔ result = limits ∧ limits.Valid := by
-  unfold Limits.make
-  split
-  · rename_i valid
+theorem Limits.make_some_iff {limits : Limits} {retention : Option Retention} {result : Limits × Retention} :
+    limits.make retention = some result ↔ result.1 = limits ∧ retention = some result.2 ∧ limits.Valid := by
+  cases retention with
+  | none => simp [Limits.make]
+  | some policy =>
+    unfold Limits.make
+    simp only
+    split
+    · rename_i valid
+      constructor
+      · intro h; cases h; exact ⟨rfl, rfl, valid⟩
+      · rintro ⟨same, samePolicy, _⟩
+        obtain ⟨first, second⟩ := result
+        simp only [Option.some.injEq] at same samePolicy
+        subst same samePolicy
+        rfl
+    · rename_i invalid
+      constructor
+      · intro h; cases h
+      · rintro ⟨_, _, valid⟩; exact absurd valid invalid
+
+/-- L2: limits without a retention policy are refused, whatever the limits are. -/
+theorem Limits.make_missing (limits : Limits) : limits.make none = none := rfl
+
+/--
+L2: usage exists exactly when its limits are present, and it holds the counts
+and the limits it was given. So every warning reads a limit that exists.
+-/
+theorem Usage.make_some_iff {retainedBindings retainedViews retainedCeremonies deliveryMaterials
+    maxActiveViewsPerBinding maxCeremoniesPerBinding anonymousBindings : Int} {limits : Option Limits}
+    {usage : Usage} :
+    Usage.make retainedBindings retainedViews retainedCeremonies deliveryMaterials maxActiveViewsPerBinding
+        maxCeremoniesPerBinding anonymousBindings limits = some usage ↔
+      limits = some usage.limits ∧
+        usage = { retainedBindings := retainedBindings, retainedViews := retainedViews,
+                  retainedCeremonies := retainedCeremonies, deliveryMaterials := deliveryMaterials,
+                  maxActiveViewsPerBinding := maxActiveViewsPerBinding,
+                  maxCeremoniesPerBinding := maxCeremoniesPerBinding, anonymousBindings := anonymousBindings,
+                  limits := usage.limits } := by
+  cases limits with
+  | none => simp [Usage.make]
+  | some present =>
+    simp only [Usage.make, Option.some.injEq]
     constructor
-    · intro h; cases h; exact ⟨rfl, valid⟩
-    · rintro ⟨rfl, _⟩; rfl
-  · rename_i invalid
-    constructor
-    · intro h; cases h
-    · rintro ⟨_, valid⟩; exact absurd valid invalid
+    · rintro rfl; exact ⟨rfl, rfl⟩
+    · rintro ⟨rfl, same⟩; exact same.symm
+
+/-- L2: usage without limits is refused, whatever its counts are. -/
+theorem Usage.make_missing {retainedBindings retainedViews retainedCeremonies deliveryMaterials
+    maxActiveViewsPerBinding maxCeremoniesPerBinding anonymousBindings : Int} :
+    Usage.make retainedBindings retainedViews retainedCeremonies deliveryMaterials maxActiveViewsPerBinding
+      maxCeremoniesPerBinding anonymousBindings none = none := rfl
 
 /--
 L1 in numbers: a retention policy that exists holds the five windows it was
@@ -252,9 +315,13 @@ theorem Retention.windows_of_made {idleBinding idleView history maxSession workI
   obtain ⟨rfl, valid⟩ := Retention.make_some_iff.mp made
   exact ⟨rfl, valid⟩
 
-/-- L2 in the limits' own terms: limits that exist are the ones that were given, and each of the eleven is positive. -/
-theorem Limits.positive_of_made {limits result : Limits} (made : limits.make = some result) :
-    result = limits ∧ 0 < limits.retainedCeremonies ∧ 0 < limits.ceremoniesPerBinding ∧
+/--
+L2 in the limits' own terms: limits that exist are the ones that were given,
+with the retention policy that was given, and each of the eleven is positive.
+-/
+theorem Limits.positive_of_made {limits : Limits} {retention : Option Retention} {result : Limits × Retention}
+    (made : limits.make retention = some result) :
+    result.1 = limits ∧ retention = some result.2 ∧ 0 < limits.retainedCeremonies ∧ 0 < limits.ceremoniesPerBinding ∧
       0 < limits.retainedBindings ∧ 0 < limits.retainedViews ∧ 0 < limits.activeViewsPerBinding ∧
       0 < limits.deliveryMaterials ∧ 0 < limits.maxDeliveries ∧ 0 < limits.pendingJobs ∧
       0 < limits.anonymousBindings ∧ 0 < limits.ceremonySeconds ∧ 0 < limits.deliverySeconds :=

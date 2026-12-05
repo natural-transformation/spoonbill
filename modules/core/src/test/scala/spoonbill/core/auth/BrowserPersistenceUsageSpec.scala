@@ -28,4 +28,10 @@ class BrowserPersistenceUsageSpec extends AnyFlatSpec with Matchers {
     usage.warnings().map(_.resource) shouldBe Vector("retainedBindings")
     usage.copy(retainedViews = 3).warnings().map(_.resource) should contain("retainedViews")
   }
+
+  "Browser persistence usage" should "refuse missing limits, whose warnings it could not compute" in {
+    // Without the check the record is built, and its first call of `warnings`
+    // throws `NullPointerException`.
+    intercept[IllegalArgumentException](BrowserPersistenceUsage(0L, 0L, 0L, 0L, 0L, 0L, 0L, null))
+  }
 }

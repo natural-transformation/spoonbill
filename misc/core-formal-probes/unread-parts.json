@@ -232,6 +232,13 @@
   },
   {
     "table": "sha256-digest",
+    "operation": "ofUtf8",
+    "parts": ["1"],
+    "state": "never decides",
+    "why": "`ofUtf8` refuses a missing text and hashes any other. The model does not compute SHA-256, so the rows show that each present text, also an empty one, gives a digest of 32 bytes."
+  },
+  {
+    "table": "sha256-digest",
     "operation": "toString",
     "parts": ["1"],
     "state": "never decides",

@@ -316,8 +316,8 @@
   },
   {
     "file": "auth/BrowserModels.scala",
-    "from": "require(reference.nonEmpty && reference.length <= 256)",
-    "to": "require(reference.nonEmpty && reference.length <= 257)"
+    "from": "reference != null && reference.nonEmpty && reference.length <= 256 &&",
+    "to": "reference != null && reference.nonEmpty && reference.length <= 257 &&"
   },
   {
     "file": "auth/BrowserModels.scala",

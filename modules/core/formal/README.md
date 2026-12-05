@@ -74,7 +74,7 @@ in the same file, or in the directory of the same name.
 | [BrowserCeremony](SpoonbillCore/BrowserCeremony.lean) | `BrowserCeremonyRecord` in [BrowserModels.scala](../src/main/scala/spoonbill/core/auth/BrowserModels.scala) | `browser-ceremony` |
 | [BrowserReplacement](SpoonbillCore/BrowserReplacement.lean) | [BrowserReplacementModels.scala](../src/main/scala/spoonbill/core/auth/BrowserReplacementModels.scala) | `browser-replacement` |
 | [Capacity](SpoonbillCore/Capacity.lean) | [BrowserPersistenceUsage.scala](../src/main/scala/spoonbill/core/auth/BrowserPersistenceUsage.scala), [BrowserRetentionPolicy.scala](../src/main/scala/spoonbill/core/auth/BrowserRetentionPolicy.scala), `BrowserPersistenceLimits` | `capacity` |
-| [Records](SpoonbillCore/Records.lean) | `HostPrincipal`, its stamp, and `BrowserChallenge` in [BrowserModels.scala](../src/main/scala/spoonbill/core/auth/BrowserModels.scala) | `capacity` |
+| [Records](SpoonbillCore/Records.lean) | `HostPrincipal`, its stamp, and `BrowserChallenge` with its `reconstitute` in [BrowserModels.scala](../src/main/scala/spoonbill/core/auth/BrowserModels.scala) | `capacity` |
 | [BrowserPolicy](SpoonbillCore/BrowserPolicy.lean) | [BrowserPolicyValidation.scala](../src/main/scala/spoonbill/core/auth/BrowserPolicyValidation.scala), [BrowserConfiguration.scala](../src/main/scala/spoonbill/core/auth/BrowserConfiguration.scala), the names of [SensitivePresentation.scala](../src/main/scala/spoonbill/core/sensitive/SensitivePresentation.scala) | `browser-policy` |
 | [SensitivePresentation](SpoonbillCore/SensitivePresentation.lean) | [SensitivePresentation.scala](../src/main/scala/spoonbill/core/sensitive/SensitivePresentation.scala) | `sensitive-presentation` |
 
@@ -211,7 +211,9 @@ transitions, of any length.
 
 In this section a limit is from 1 to `Int.MaxValue` and a percentage is from
 1 to 100. `warnings` gives no answer for another percentage
-(`Capacity.warnings_some_iff`). L2 says where the bound of a limit comes from.
+(`Capacity.warnings_some_iff`). L2 says where the bound of a limit comes from,
+and that usage always has its limits, so every warning reads a limit that
+exists.
 
 | Id | Invariant | Theorems |
 | --- | --- | --- |
@@ -225,8 +227,8 @@ In this section a limit is from 1 to `Int.MaxValue` and a percentage is from
 | Id | Invariant | Theorems |
 | --- | --- | --- |
 | L1 | A retention policy that exists holds the five windows it was given, each from 1 second to 31536000 seconds, which is one year. | `Capacity.Retention.make_some_iff`, `Capacity.Retention.windows_of_made` |
-| L2 | Persistence limits that exist are the ones that were given, and each of the eleven is positive. A limit that a warning reads is a Scala `Int`, so it is at most `Int.MaxValue`, which is 2^31 - 1; the model takes that bound as a hypothesis. For such limits and a percentage from 1 to 100, every warning threshold is in range. | `Capacity.Limits.make_some_iff`, `Capacity.Limits.positive_of_made`, `Capacity.Limits.resources_in_range`, `Capacity.maxInt_eq` |
-| L3 | A host principal or a challenge that exists has a subject (and a reference) of 1 to 256 characters and versions that are not negative, and it holds the values it was given. The stamp of a principal carries its subject, its two versions and its expiry, each in its own place. The expiry is not checked: a missing one is kept. | `Records.HostPrincipal.make_some_iff`, `Records.HostPrincipal.stamp_of_made`, `Records.Challenge.make_some_iff`, `Records.Challenge.fields_of_made` |
+| L2 | Persistence limits that exist are the ones that were given, with the retention policy that was given, and each of the eleven is positive. Limits without a retention policy are refused. Usage exists exactly when its limits are present, and it holds the counts and the limits that it was given. A limit that a warning reads is a Scala `Int`, so it is at most `Int.MaxValue`, which is 2^31 - 1; the model takes that bound as a hypothesis. For such limits and a percentage from 1 to 100, every warning threshold is in range. | `Capacity.Limits.make_some_iff`, `Capacity.Limits.make_missing`, `Capacity.Limits.positive_of_made`, `Capacity.Usage.make_some_iff`, `Capacity.Usage.make_missing`, `Capacity.Limits.resources_in_range`, `Capacity.maxInt_eq` |
+| L3 | A host principal exists exactly when its subject and its expiry are present, its subject has 1 to 256 characters and its versions are not negative; a challenge exists exactly when its subject and its reference are present and have 1 to 256 characters and its versions are not negative. Each holds the values it was given, and a missing subject, reference or expiry is refused whatever the other values are. The stamp of a principal carries its subject, its two versions and its expiry, each in its own place. A stored challenge is read back exactly where the constructor builds one. | `Records.HostPrincipal.make_some_iff`, `Records.HostPrincipal.make_missing`, `Records.HostPrincipal.stamp_of_made`, `Records.Challenge.make_some_iff`, `Records.Challenge.make_missing`, `Records.Challenge.fields_of_made`, `Records.Challenge.reconstitute_eq_make` |
 
 ### M. Browser policy and configuration
 
@@ -247,6 +249,7 @@ In this section a limit is from 1 to `Int.MaxValue` and a percentage is from
 | N3 | No caller can change a digest. Whatever a caller writes, allocates or asks for, in any order, the digest keeps its bytes; `bytes` returns another array. A write does change the array it is aimed at, so the claim is about writes that take effect. | `Sha256Digest.Act.keeps`, `Sha256Digest.bytes_never_change`, `Sha256Digest.bytes_is_a_copy`, `Sha256Digest.write_elsewhere`, `Sha256Digest.write_target`, `Sha256Digest.sealed_iff` |
 | N4 | Two digests are equal exactly when their bytes are, whichever arrays they came from. A digest equals nothing that is no digest, which includes a missing reference. | `Sha256Digest.equals_iff`, `Sha256Digest.equal_of_same_bytes`, `Sha256Digest.equalsAny_iff` |
 | N5 | The text of a digest is the same for every digest: it shows none of the bytes. | `Sha256Digest.render_constant` |
+| N6 | `ofUtf8` refuses a missing text, whatever `MessageDigest` would return. For a text that is present it builds a digest exactly when the bytes that `MessageDigest` returned are 32, and the digest holds those bytes. | `Sha256Digest.ofUtf8_missing`, `Sha256Digest.ofUtf8_present`, `Sha256Digest.ofUtf8_content` |
 
 ## What is not verified
 
@@ -319,15 +322,6 @@ In this section a limit is from 1 to `Int.MaxValue` and a percentage is from
   a host with a last full stop. The tables hold a row for each. How a provider
   compares an allowed origin with the origin of a request is not part of the
   core.
-- **A missing text.** The models of `HostPrincipal` and `BrowserChallenge`
-  take the subject and the reference as present, and the model of the digest
-  takes the text of `ofUtf8` as present. For a missing one the Scala code
-  throws `NullPointerException`, where the other records of the core throw
-  `IllegalArgumentException`.
-- **A missing reference in the capacity records.** The model of
-  `BrowserPersistenceUsage` takes its limits as present, and the model of the
-  limits takes their retention policy as present. The Scala records check
-  neither reference.
 - **The epoch floor of a new view.** A new view takes its first owner at the
   floor that the provider passes in. That the floor is above every epoch the
   provider has reaped is the provider's rule. F3 and F5 speak of the history

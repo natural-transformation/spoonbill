@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+Development of 14.0.0. The [14.0 migration guide](docs/migration-v14.md) lists
+what an application changes.
+
+### Fixes
+
+- **Missing values in core records.** The records of `spoonbill-core` refuse a
+  missing value with `IllegalArgumentException`, as their other checks do:
+  - `HostPrincipal` refuses a missing subject, where it threw
+    `NullPointerException`, and a missing expiry, which it kept until then.
+  - `BrowserChallenge` refuses a missing subject or reference, where it threw
+    `NullPointerException`. The new `BrowserChallenge.reconstitute` reads a
+    stored challenge back as an `Option`: `None` where the constructor throws.
+    `JdbcBrowserPersistence` uses it for the challenge columns of a ceremony
+    row; a refused row is a storage failure, as before.
+  - `BrowserPersistenceLimits` refuses a missing retention policy, and
+    `BrowserPersistenceUsage` refuses missing limits. Both were built before,
+    and the usage then threw `NullPointerException` from `warnings`.
+  - `Sha256Digest.ofUtf8` refuses a missing text, where it threw
+    `NullPointerException`.
+- `BrowserOwnedViewPage.toString` prints the fixed text
+  `BrowserOwnedViewPage(<redacted>)`, as `BrowserOwnedView` does. It printed
+  the number of views, and threw `NullPointerException` for a page without
+  them.
+
+The Lean models of `modules/core` hold these checks, with a theorem for each
+and rows in the decision tables.
+
 ## 13.0.0 — 2026-12-03
 
 Spoonbill 13.0.0 moves `spoonbill-pekko` to Pekko 2 and Pekko HTTP 2.0.1. Move
