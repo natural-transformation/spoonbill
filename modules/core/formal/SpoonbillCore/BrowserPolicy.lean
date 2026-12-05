@@ -75,7 +75,9 @@ def IsScopePart (value : Option Str) : Prop :=
 
 /-- `Names.checked`: a lower-case letter, then up to 63 characters of `[a-z0-9_.-]`. -/
 def IsName (value : Option Str) : Prop :=
-  ∃ first rest, value = some (first :: rest) ∧ Lower first ∧ rest.length ≤ 63 ∧ ∀ unit ∈ rest, NameChar unit
+  match value with
+  | some (first :: rest) => Lower first ∧ rest.length ≤ 63 ∧ ∀ unit ∈ rest, NameChar unit
+  | _ => False
 
 instance (value : Option Str) : Decidable (IsToken value) := by unfold IsToken; infer_instance
 
@@ -85,14 +87,7 @@ instance (value : Option Str) : Decidable (IsScopePart value) := by unfold IsSco
 
 instance (value : Option Str) : Decidable (IsName value) := by
   unfold IsName
-  cases value with
-  | none => exact isFalse (fun ⟨_, _, h, _⟩ => by cases h)
-  | some text =>
-    cases text with
-    | nil => exact isFalse (fun ⟨_, _, h, _⟩ => by cases h)
-    | cons first rest =>
-      exact decidable_of_iff (Lower first ∧ rest.length ≤ 63 ∧ ∀ unit ∈ rest, NameChar unit)
-        ⟨fun h => ⟨first, rest, rfl, h⟩, fun ⟨_, _, same, h⟩ => by cases same; exact h⟩
+  split <;> infer_instance
 
 /--
 `RegionId.parse` and `Purpose.parse`: the name itself, or the refusal
@@ -171,7 +166,11 @@ structure Redirect where
   parsesRelative : Bool
   deriving DecidableEq, Repr
 
-/-- `originRelativePath`: one leading slash, no backslash, no space or control character. -/
+/--
+`originRelativePath`: one leading slash and no second one after it, no
+backslash, no character at or below the space, and no scheme or authority for
+`java.net.URI`.
+-/
 def IsRelativePath (value : Option Redirect) : Prop :=
   Present
     (fun redirect =>
@@ -268,15 +267,32 @@ inductive ConfigurationError where
   | policy (rule : PolicyError)
   deriving DecidableEq, Repr
 
-/-- The fields of a `BrowserConfiguration`. Its logout redirect is a plain reference, so `Some(...)` of it. -/
+/--
+The fields of a `BrowserConfiguration`. Its logout redirect is a plain
+reference: it may be missing, but it is never an empty option.
+-/
 structure Configuration where
   scope : Option ScopeText
-  policy : Policy
+  allowedOrigins : Option (List (Option Uri))
+  bindingCookieName : Option Str
+  sessionCookieName : Option Str
+  secureCookies : Bool
+  cookieMaxAgeSeconds : Int
   maxPendingOperations : Int
+  logoutRedirect : Option Redirect
   capacityWarningPercent : Int
   deriving DecidableEq, Repr
 
 namespace Configuration
+
+/--
+What `BrowserConfiguration.errors` gives to `BrowserPolicyValidation.errors`:
+its own settings, and `Some(logoutRedirect)`.
+-/
+def policy (configuration : Configuration) : Policy :=
+  { bindingCookieName := configuration.bindingCookieName, sessionCookieName := configuration.sessionCookieName,
+    allowedOrigins := configuration.allowedOrigins, secureCookies := configuration.secureCookies,
+    cookieMaxAgeSeconds := configuration.cookieMaxAgeSeconds, logoutRedirect := .some configuration.logoutRedirect }
 
 /-- What a configuration without errors satisfies. -/
 def Valid (configuration : Configuration) : Prop :=

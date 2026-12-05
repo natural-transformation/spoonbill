@@ -45,6 +45,48 @@ theorem sessionId_some_iff {value : Option Str} {id : Str} :
       · intro h; cases h
       · rintro ⟨same, valid⟩; cases same; exact absurd valid invalid
 
+/-- An allowed character is an ASCII letter, a digit, or one of `.`, `_`, `~` and `-`, and nothing else. -/
+theorem allowed_iff (unit : Nat) :
+    Allowed unit ↔
+      (97 ≤ unit ∧ unit ≤ 122) ∨ (65 ≤ unit ∧ unit ≤ 90) ∨ (48 ≤ unit ∧ unit ≤ 57) ∨
+        unit = 46 ∨ unit = 95 ∨ unit = 126 ∨ unit = 45 :=
+  Iff.rfl
+
+/-- The character that ends the length of a key is the comma. -/
+theorem comma_eq : comma = 44 := rfl
+
+/--
+An allowed character is printable ASCII that needs no escaping in a cookie, a
+URL path or a file name: it is above the space and below DELETE, and it is
+none of `"`, `%`, `,`, `/`, `:`, `;`, `=`, `?` and the backslash.
+-/
+theorem allowed_is_plain {unit : Nat} (allowed : Allowed unit) :
+    32 < unit ∧ unit < 127 ∧ unit ≠ 34 ∧ unit ≠ 37 ∧ unit ≠ 44 ∧ unit ≠ 47 ∧ unit ≠ 58 ∧ unit ≠ 59 ∧
+      unit ≠ 61 ∧ unit ≠ 63 ∧ unit ≠ 92 := by
+  unfold Allowed at allowed
+  omega
+
+/-- A device id has 1 to 128 characters, and each of them is allowed. -/
+theorem deviceId_shape {text : Str} (valid : IsDeviceId text) :
+    0 < text.length ∧ text.length ≤ 128 ∧ ∀ unit ∈ text, Allowed unit := by
+  obtain ⟨nonEmpty, short, allowed⟩ := valid
+  refine ⟨?_, short, allowed⟩
+  cases text with
+  | nil => exact absurd rfl nonEmpty
+  | cons _ _ => simp
+
+/--
+A session id has 1 to 60 allowed characters, and it is neither `.` nor `..`,
+which a URL path and a file system read as a directory.
+-/
+theorem sessionId_shape {text : Str} (valid : IsSessionId text) :
+    0 < text.length ∧ text.length ≤ 60 ∧ (∀ unit ∈ text, Allowed unit) ∧ text ≠ [46] ∧ text ≠ [46, 46] := by
+  obtain ⟨⟨nonEmpty, short, allowed⟩, notDot, notDots⟩ := valid
+  refine ⟨?_, short, allowed, notDot, notDots⟩
+  cases text with
+  | nil => exact absurd rfl nonEmpty
+  | cons _ _ => simp
+
 /-- No id holds a comma: none of the allowed characters is one. -/
 theorem allowed_ne_comma {unit : Nat} (allowed : Allowed unit) : unit ≠ comma := by
   unfold Allowed at allowed
@@ -120,6 +162,9 @@ theorem append_comma_inj {front other rest tail : Str} (noComma : ∀ unit ∈ f
       exact ⟨rfl, rfl⟩
 
 /-! ## E2: a key fits the stored column -/
+
+/-- The bound of a key is 192 characters: three digits, a comma, 128 for the device id and 60 for the session id. -/
+theorem maxLength_eq : maxLength = 192 := by decide
 
 /-- A key has at most 192 characters. -/
 theorem key_length_le {device session : Str} (validDevice : IsDeviceId device)

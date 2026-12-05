@@ -78,6 +78,7 @@ jobs:
           misc/browser-auth-completion-loss-tests.mjs \
           misc/core-purity-tests.mjs \
           misc/core-formal-probes-tests.mjs \
+          misc/core-formal-probes-runner-tests.mjs \
           misc/split-packages-tests.mjs \
           misc/package-layout-tests.mjs \
           misc/performance-regression-tests.mjs

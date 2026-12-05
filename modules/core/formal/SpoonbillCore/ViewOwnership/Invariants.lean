@@ -129,6 +129,11 @@ theorem fence_valid {record : Ownership} {result : Fence} (valid : record.Valid)
   unfold Fence.Valid
   omega
 
+/-- The fence of a valid record has an epoch from 1 to the last one. -/
+theorem fence_epoch {record : Ownership} {result : Fence} (valid : record.Valid)
+    (ok : record.fence = .ok result) : 1 ≤ result.epoch ∧ result.epoch ≤ maxLong :=
+  fence_valid valid ok
+
 /-! ## F2: a record keeps its view and its binding -/
 
 theorem history_identity {record result : Ownership} (valid : record.Valid)

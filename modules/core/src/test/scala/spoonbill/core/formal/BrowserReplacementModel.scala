@@ -87,7 +87,8 @@ private[formal] object BrowserReplacementModel {
       showNullable(value.scope)(showScope),
       showNullable(value.authority)(showAuthority),
       showNullable(value.credentialHash)(Codec.show),
-      (value.viewFence != null).toString
+      // `true` only for the fence that `predecessor` reads from `true`.
+      if (value.viewFence == null) "false" else if (value.viewFence == fence) "true" else "another fence"
     ).mkString("!")
 
   private def successor(text: String): BrowserReplacementSuccessor = {

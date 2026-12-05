@@ -32,16 +32,18 @@ code with the same inputs and compares every answer.
 
 Run both in the CI job `core-formal`, from a Nix shell of its own, with one
 script. The script also fails for a proof that rests on `sorry` or on the
-compiler, and for a catalogue row that names no theorem or one that does not
-exist.
+compiler, for a model that runs other code than its definition, for a source
+file that Lean has not read, and for a catalogue row that names no theorem or
+one that does not exist.
 [Verification script](../../scripts/verify-core-formal.sh)
 
-Probe the table check itself, because it is a test and can have holes. The
-probes move every bound of the Scala sources by one step, drop every
-condition, plant listed defects in the sources and in the models, and plant
-faults that the script must refuse. Each change is made in a copy of the
-repository, never in the checkout. They run in a workflow of their own, when
-the core, its check or the probes change.
+Probe both halves, because each can have holes: the table check is a test,
+and the theorems are a list. The probes move every bound and drop every
+condition, of the Scala sources and of the models, plant listed defects in
+both, and plant faults that the script must refuse. A change of the Scala
+sources must fail the table check, and a change of a model must break a
+proof. Each change is made in a copy, never in the checkout. They run in a
+workflow of their own, when the core, its check or the probes change.
 [Probes](../../misc/core-formal-probes/README.md)
 
 ### Why Lean
@@ -74,8 +76,13 @@ tested by trying to build a counterexample against the model.
 The probes show what the checks catch. A bound of a Scala source that is
 moved, a condition that is dropped and a listed defect must each fail the
 table check, unless a record names the other condition that decides the same
-thing first. A defect in a model must break a proof, which shows that the
-theorems pin the model down. [Evidence](#evidence)
+thing first. The same changes of a model must each break a proof: then every
+rule of a model stands in some theorem, and the theorems pin the model down.
+[Evidence](#evidence)
+
+A table is printed by a Lean function that calls its model. That each one
+does, and writes the answer as it is, is read in review: no probe changes
+those functions.
 
 ## Consequences
 
@@ -90,9 +97,10 @@ under a minute. The job is separate, so the other jobs do not carry the
 download. It is not a required check until the branch protection of `main`
 lists it.
 
-The probes take about twenty minutes on a laptop, so their workflow runs only
+The probes take about half an hour on a laptop, so their workflow runs only
 when its paths change. A new bound or a new condition in the core then needs a
-row in a table, or a record with its reason, before that workflow passes.
+row in a table, and one in a model needs a theorem, or either needs a record
+with its reason, before that workflow passes.
 
 A defect that the table check does not see is a hole in the tables. The first
 run of planted defects found three. A subject of 257 characters was accepted in
@@ -187,6 +195,54 @@ it did not see that the unchanged sources passed. It takes the colour codes
 out now, a test gives it coloured lines, and a failed first check says why.
 The runner had only run on a laptop until then.
 
+A third review went past the tables: to the script, to the models and to the
+runner. What it found, by kind, and what changed:
+
+- A model that ran other code than its definition. The build and the audit
+  accepted `implemented_by` on a model, and its table then said what no
+  theorem says. The audit refuses that now, with `extern`, `unsafe`,
+  `partial`, an axiom of the library and a source file that no module
+  imports. The script read a catalogue row only when it was spaced in one
+  way; it reads every row now. Seventeen faults are planted against the
+  script where five were, and each must be refused in the step that is meant
+  to refuse it. Before, a `sorry` that only the audit refused passed as one
+  that the build refuses.
+- Rows that held one value, a third time. Thirteen changes of the review to
+  the Scala sources passed, and four more of the same kind: a table had one
+  binding, one owner and one view, a challenge never older than the host's
+  policy, a slot never two generations on, and a few characters for a rule
+  that is a set of characters. Each has rows now. Such a rule is asked about
+  every ASCII character, in the first and in the last place of a text.
+- An answer written down with less than it holds, again: a name without its
+  prefix, and a record of which only the word `valid` was written. Each is
+  exact now.
+- Rules of a model that no theorem needed. The review dropped four
+  conditions of one model and weakened a fifth, and no proof broke. The
+  planted defects of the models came from one view, as those of the Scala
+  sources had. A sweep now drops every condition of the models and moves
+  every bound, and each change must break a proof. Run over the conditions
+  alone, it found 66 of 405 that no theorem needed. With the bounds, and
+  after the first new theorems, 41 of 701 changes still broke no proof, and
+  10 did not build. They were of three kinds. A theorem named a definition without saying what it holds, so the
+  same record with other bounds passed. A rule had no invariant: the
+  constructor of a fence, the scheme of an origin without secure cookies, a
+  challenge of another policy version. And a claim held of nothing: if a
+  write changed no array, every digest would keep its bytes, and if no name
+  could have the host prefix, no insecure cookie would have it. Theorems
+  state all of these now, and `prepare` has its other direction: it accepts
+  every attempt that its conditions describe. Seven changes have a record,
+  four that decide nothing alone and three that cannot be made alone.
+- A runner that counted an error of the machine as a catch, such as memory
+  that has run out. It also did not wait for a lost sbt to end, and did not
+  end what that sbt had started. The check says itself now when it stops,
+  and nothing else is a catch. sbt runs in a process group of its own, which
+  ends as a whole before a new one starts.
+
+Two findings are about the core and not about its check. The origin rule
+accepts texts that no browser sends, and a presentation takes a region id and
+a purpose as they are. The catalogue names both under what is not verified,
+and nothing was changed for them.
+
 ### When to revisit
 
 - A verifier accepts the core's Scala sources as they are. Then it can prove
@@ -208,11 +264,12 @@ the fourth on.
 
 | Check | Result |
 | --- | --- |
-| Theorems | 275 written in the sources. With the ones Lean derives, 1,305 theorems rest on the standard axioms at most. |
-| Invariants in the catalogue | 88, which cite 230 of the theorems. |
-| Rows on which the Scala code answers as the models do | 259,683 of 259,683, in 13 tables. |
-| Planted defects in the Scala sources, one at a time | 80. All fail the check, and none by stopping it. The first run, of 63, caught 60. Two reviews then made six changes to the sources that passed: a defect for each is in this list now. |
-| Planted defects in the Lean models, one at a time | 32. Each breaks at least one proof. A review planted three that broke none. Two of them are in this list now. The third changes rows of a table, so the comparison fails. |
-| Bounds of the Scala sources, each moved by one step | 207 moves. 193 change a row. 8 stop the check before it compares a row. 6 cannot be told apart by any input. |
-| Conditions of the Scala sources, each dropped | 440 drops. 417 change a row. 7 stop the check before it compares a row. 16 cannot be told apart by any input. |
-| Faults planted in the gate itself | 5: a `sorry`, a `sorry` with warnings allowed, a `native_decide`, a catalogue row that names a theorem that does not exist, and a row that names none. Each is refused. |
+| Theorems | 310 written in the sources. With the ones Lean derives, 1,372 theorems rest on the standard axioms at most. None of the library's 3,541 constants runs other code than its definition. |
+| Invariants in the catalogue | 88, which cite 265 of the theorems. |
+| Rows on which the Scala code answers as the models do | 283,572 of 283,572, in 13 tables. |
+| Planted defects in the Scala sources, one at a time | 97. All fail the check, and none by stopping it. The first run, of 63, caught 60. Three reviews then made 19 changes to the sources that passed: a defect for each is in this list now. |
+| Planted defects in the Lean models, one at a time | 36. Each breaks at least one proof. The first review planted three that broke none. Two of them are in this list now. The third changes rows of a table, so the comparison fails. The third review weakened one relation, which is in this list too. |
+| Bounds of the Scala sources, each moved by one step | 207 moves. 193 change a row. 8 stop the check before it compares every row. 6 cannot be told apart by any input. |
+| Conditions of the Scala sources, each dropped | 448 drops. 425 change a row. 7 stop the check before it compares every row. 16 cannot be told apart by any input. |
+| Conditions of the Lean models, each dropped, and their bounds, each moved by one step | 700 changes. 693 break a proof. 4 decide nothing alone, and 3 cannot be made alone: each of the 7 has a record with its reason. |
+| Faults planted in the gate itself | 17. In the proofs: a `sorry`, a `sorry` with warnings allowed, a `native_decide`, `implemented_by`, `extern`, an unsafe and a partial definition, an axiom, and a source file that no module imports. In the catalogue: a row that names a theorem that does not exist, one that names none, the same row with other spacing, a name without backticks, a row that does not close its last cell, an id that is marked up, an id that is there twice, and a row below every other table. Each is refused in the step that is meant to refuse it. |

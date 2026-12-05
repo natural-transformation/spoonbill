@@ -154,5 +154,54 @@
     "source": "length  <- text.substring(0, math.max(comma, 0)).toIntOption.filter(_ >= 0)",
     "change": "_ >= 0 -> _ => true",
     "why": "A negative length takes no character for the device id, and an empty device id is refused next."
+  },
+  {
+    "probe": "model-sweep",
+    "file": "BrowserPolicy.lean",
+    "source": "∃ present, value = some present ∧ property present",
+    "change": "value = some present -> True",
+    "why": "Does not build. This part says which value the next part speaks of, and the decision procedure of `Present` is written for exactly these two parts. `BrowserPolicy.token_iff`, `cookieName_iff` and `scope_iff` state both parts for each rule that is built on it."
+  },
+  {
+    "probe": "model-sweep",
+    "file": "BrowserPolicy.lean",
+    "source": "∃ present, value = some present ∧ property present",
+    "change": "property present -> True",
+    "why": "Does not build: the decision procedure of `Present` is written for exactly these two parts. `BrowserPolicy.token_iff`, `cookieName_iff` and `scope_iff` state both parts for each rule that is built on it."
+  },
+  {
+    "probe": "model-sweep",
+    "file": "BrowserPolicy.lean",
+    "source": "(secureCookies = false ∧ parsed.host = some .loopback ∧ parsed.scheme = .http)) ∧",
+    "change": "parsed.host = some .loopback -> True",
+    "why": "The rule ends with: the cookies are secure, or the host is a loopback host. So without secure cookies the loopback host is asked for there again, and no origin tells this part from `True`. The Scala rule has the same two parts, and its record says the same."
+  },
+  {
+    "probe": "model-sweep",
+    "file": "BrowserReplacement.lean",
+    "source": "if (∃ ceremony, attempt.ceremony = some ceremony ∧ ceremony.phase ≠ .admitted) then .error .used",
+    "change": "attempt.ceremony = some ceremony -> True",
+    "why": "Does not build. This part says which ceremony the next part speaks of: without it Lean cannot tell what `ceremony` is. `BrowserReplacement.prepare_used_first` and `prepare_ok` read both parts."
+  },
+  {
+    "probe": "model-sweep",
+    "file": "BrowserReplacement.lean",
+    "source": "else if before now (some facts.ceremony.expiresAt) = false ∨",
+    "change": "before now (some facts.ceremony.expiresAt) = false -> False",
+    "why": "The same chain refuses a deadline that has passed and one that is later than the ceremony's. A deadline that is ahead and no later than the ceremony's shows that the ceremony's is ahead too (`Deadlines.before_of_later_deadline`). So this part decides nothing alone, as the record of the Scala condition says."
+  },
+  {
+    "probe": "model-sweep",
+    "file": "BrowserReplacement.lean",
+    "source": "before now (some facts.successorExpiresAt) = false ∨ before now (some deadline) = false ∨",
+    "change": "before now (some facts.successorExpiresAt) = false -> False",
+    "why": "The same chain refuses a deadline that has passed and one that is later than the end of the successor's session. A deadline that is ahead and no later than that end shows that the end is ahead too (`Deadlines.before_of_later_deadline`). So this part decides nothing alone, as the record of the Scala condition says."
+  },
+  {
+    "probe": "model-sweep",
+    "file": "ViewKey.lean",
+    "source": "if ¬text.length ≤ maxLength then none",
+    "change": "¬text.length ≤ maxLength -> False",
+    "why": "`parse` returns only a key that `apply` builds (`ViewKey.parse_closed`), and such a key has at most 192 characters (`ViewKey.key_length_le`). So a longer text is refused without this check too, as the records of the Scala bound say."
   }
 ]

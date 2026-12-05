@@ -17,8 +17,8 @@ private[formal] object CapacityModel {
     BrowserPersistenceUsage(
       retainedBindings = counts(0),
       retainedViews = counts(1),
-      // The active views have no limit, so no warning reads them.
-      activeViews = 0L,
+      // The active views have no limit, so no warning reads them: one that did would always fire.
+      activeViews = Long.MaxValue,
       retainedCeremonies = counts(2),
       deliveryMaterials = counts(3),
       maxActiveViewsPerBinding = counts(4),
@@ -80,22 +80,60 @@ private[formal] object CapacityModel {
       "limits" -> { row =>
         val value = row.map(long)
         if (value.size != 11) sys.error(s"Expected eleven limits: $row")
-        built(limits(value))(_ => "valid")
+        built(limits(value))(made =>
+          Vector[Long](
+            made.retainedCeremonies,
+            made.ceremoniesPerBinding,
+            made.retainedBindings,
+            made.retainedViews,
+            made.activeViewsPerBinding,
+            made.deliveryMaterials,
+            made.maxDeliveries,
+            made.pendingJobs,
+            made.ceremonySeconds,
+            made.deliverySeconds,
+            made.anonymousBindings
+          ).mkString(",")
+        )
       },
       "retention" -> { row =>
         val value = row.map(long)
         if (value.size != 5) sys.error(s"Expected five windows: $row")
-        built(BrowserRetentionPolicy(value(0), value(1), value(2), value(3), value(4)))(_ => "valid")
+        built(BrowserRetentionPolicy(value(0), value(1), value(2), value(3), value(4)))(made =>
+          Vector(
+            made.idleBindingSeconds,
+            made.idleViewSeconds,
+            made.historySeconds,
+            made.maxSessionSeconds,
+            made.workIntervalSeconds
+          ).mkString(",")
+        )
       },
       // The two records of `BrowserModels.scala` that check a subject, a reference and versions.
+      // A principal that exists gives its stamp; its expiry is not checked and may be missing.
       "hostPrincipal" -> { row =>
         val (subject, securityVersion, policyVersion) = (text(row(0)), long(row(1)), long(row(2)))
-        built(HostPrincipal((), subject, securityVersion, policyVersion, java.time.Instant.EPOCH))(_ => "valid")
+        val expiresAt                                 = nullable(row(3))(instant)
+        built(HostPrincipal((), subject, securityVersion, policyVersion, expiresAt).stamp)(stamp =>
+          Vector(
+            showText(stamp.subject),
+            stamp.securityVersion.toString,
+            stamp.policyVersion.toString,
+            showNullable(stamp.expiresAt)(Codec.show)
+          ).mkString(":")
+        )
       },
       "browserChallenge" -> { row =>
         val (subject, credentialVersion, policyVersion, reference) =
           (text(row(0)), long(row(1)), long(row(2)), text(row(3)))
-        built(BrowserChallenge(subject, credentialVersion, policyVersion, reference))(_ => "valid")
+        built(BrowserChallenge(subject, credentialVersion, policyVersion, reference))(made =>
+          Vector(
+            showText(made.subject),
+            made.credentialVersion.toString,
+            made.policyVersion.toString,
+            showText(made.reference)
+          ).mkString(":")
+        )
       }
     )
   )

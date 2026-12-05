@@ -44,6 +44,13 @@ private[formal] object Sha256DigestModel {
         source(row(0).toInt) = row(1).toInt.toByte
         s"${hex(built.bytes)}/${hex(source)}"
       },
+      // The same for a digest that the constructor built, as Java code can call it.
+      "constructWriteSource" -> { row =>
+        val source = bytes(1, 32)
+        val built  = constructor.newInstance(source)
+        source(row(0).toInt) = row(1).toInt.toByte
+        s"${hex(built.bytes)}/${hex(source)}"
+      },
       // The caller writes into the array that `bytes` returned, then asks again.
       "writeCopy" -> { row =>
         val built = digest(bytes(1, 32))
@@ -53,6 +60,16 @@ private[formal] object Sha256DigestModel {
       },
       "toString" -> (row => digest(bytes(row(0).toInt, 32)).toString),
       "equals"   -> (row => same(digest(bytes(row(0).toInt, 32)), digest(bytes(row(1).toInt, 32)))),
+      // A digest and something that is no digest: a missing reference, its own text, its own bytes.
+      "equalsOther" -> { row =>
+        val built = digest(bytes(1, 32))
+        val other: Any = row(0) match {
+          case "null"  => null
+          case "text"  => built.toString
+          case "bytes" => built.bytes
+        }
+        built.equals(other).toString
+      },
       // Two digests that differ in one byte only, at the place of the row.
       "differsAt" -> { row =>
         val changed = bytes(1, 32)

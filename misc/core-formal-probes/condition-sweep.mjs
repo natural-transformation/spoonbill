@@ -8,7 +8,9 @@
 //   a || b                      ->  each of a and b becomes `false`
 //   if (c), a guard `if c`,
 //   Option.when(c), Either.cond(c, …),
-//   def f: Boolean = c          ->  c becomes `true`, and `false`
+//   def f: Boolean = c,
+//   def f: Boolean = x match {
+//     case p => c }             ->  c becomes `true`, and `false`
 //   require(c, …)               ->  c becomes `true`
 //   .exists(f), .forall(f),
 //   .filter(f)                  ->  f answers `true` for everything, and `false`
@@ -176,6 +178,20 @@ export function drops(text, path = 'Source.scala') {
       (code[end] === '\n' && lineEnds(code, end)));
     const body = code.slice(from, to).trim();
     if (!body.startsWith('{') && !/(?<![\w.])(if|match)\b/.test(body)) whole(from, to, ['true', 'false']);
+    // A result that is one `match`: each arm that is one condition, and not a plain answer.
+    const matched = /^[\w.]+\s+match\s*\{/.exec(body);
+    if (!matched) return;
+    const open = code.indexOf('{', from);
+    const close = partner.get(open) ?? open;
+    let cursor = open + 1;
+    while (cursor < close) {
+      const arrow = forward(code, partner, cursor, end => code.startsWith('=>', end));
+      if (arrow >= close) break;
+      const armEnd = forward(code, partner, arrow + 2, end =>
+        code.startsWith('case', end) && !/[\w.]/.test(code[end - 1] ?? ' ') && !/\w/.test(code[end + 4] ?? ' '));
+      if (!/^(true|false)$/.test(code.slice(arrow + 2, armEnd).trim())) whole(arrow + 2, armEnd, ['true', 'false']);
+      cursor = armEnd;
+    }
   });
 
   // The test of `exists`, `forall` and `filter`: it answers the same for everything.

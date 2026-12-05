@@ -109,6 +109,26 @@ theorem origin_is_exact {uri : Option Uri} {secureCookies : Bool} (allowed : IsO
   obtain ⟨parsed, same, _, host, userInfo, path, query, fragment, port, _⟩ := allowed
   exact ⟨parsed, same, host, userInfo, path, query, fragment, port⟩
 
+/--
+An allowed origin has the scheme `https`, or with insecure cookies the scheme
+`http`. No other scheme is allowed, also not on a loopback host.
+-/
+theorem origin_scheme {uri : Option Uri} {secureCookies : Bool} (allowed : IsOrigin uri secureCookies) :
+    ∃ parsed, uri = some parsed ∧
+      (parsed.scheme = .https ∨ (secureCookies = false ∧ parsed.scheme = .http)) := by
+  obtain ⟨parsed, same, scheme, _⟩ := allowed
+  exact ⟨parsed, same, scheme.imp id fun ⟨insecure, _, http⟩ => ⟨insecure, http⟩⟩
+
+/-- A name has the host prefix exactly when it is present and starts with `__Host-`. -/
+theorem hasHostPrefix_iff (name : Option Str) :
+    HasHostPrefix name ↔ ∃ rest, name = some (hostPrefix ++ rest) := by
+  unfold HasHostPrefix Present
+  constructor
+  · rintro ⟨text, rfl, starts⟩
+    exact ⟨text.drop 7, by rw [← starts, List.take_append_drop]⟩
+  · rintro ⟨rest, rfl⟩
+    exact ⟨hostPrefix ++ rest, rfl, by simp [hostPrefix]⟩
+
 /-- A valid policy has at least one origin, two different cookie names, and a lifetime of at most a year. -/
 theorem valid_policy_basics {policy : Policy} (valid : policy.Valid) :
     policy.origins ≠ [] ∧ policy.bindingCookieName ≠ policy.sessionCookieName ∧
@@ -116,9 +136,9 @@ theorem valid_policy_basics {policy : Policy} (valid : policy.Valid) :
   ⟨valid.2.2.2.2.2.1, valid.2.1, valid.2.2.2.2.1.1, valid.2.2.2.2.1.2⟩
 
 /--
-A logout redirect of a valid configuration is a path as the rule reads one:
-one leading slash and no second one after it, no backslash, no space or
-control character, and no scheme or authority for `java.net.URI`. What a
+What the rule on a logout redirect accepts is a path as the rule reads one:
+one leading slash and no second one after it, no backslash, no character at
+or below the space, and no scheme or authority for `java.net.URI`. What a
 browser does with such a text is not modelled.
 -/
 theorem redirect_is_relative_path {redirect : Option Redirect} (relative : IsRelativePath redirect) :
@@ -141,7 +161,82 @@ theorem redirect_is_relative_path {redirect : Option Redirect} (relative : IsRel
       subst second
       exact noDouble rfl
 
+/--
+A valid policy has a logout redirect option, which may be empty: the
+completion transport has no redirect. One that it holds is accepted by the
+rule on a redirect.
+-/
+theorem valid_policy_redirect {policy : Policy} (valid : policy.Valid) :
+    policy.logoutRedirect = .none ∨ ∃ value, policy.logoutRedirect = .some value ∧ IsRelativePath value := by
+  have accepted : policy.RedirectOk := valid.2.2.2.2.2.2.2
+  unfold Policy.RedirectOk at accepted
+  cases given : policy.logoutRedirect with
+  | null => rw [given] at accepted; exact accepted.elim
+  | none => exact .inl rfl
+  | some value => rw [given] at accepted; exact .inr ⟨value, rfl, accepted⟩
+
+/--
+A valid configuration has a logout redirect, and it is a path as the rule
+reads one: one leading slash and no second one after it, no backslash, no
+character at or below the space, and no scheme or authority for
+`java.net.URI`.
+-/
+theorem Configuration.redirect_is_relative_path {configuration : Configuration} (valid : configuration.Valid) :
+    ∃ value rest, configuration.logoutRedirect = some value ∧ value.text = 47 :: rest ∧
+      rest.head? ≠ some 47 ∧ (∀ unit ∈ value.text, unit ≠ 92 ∧ 32 < unit) ∧ value.parsesRelative = true := by
+  have accepted : configuration.policy.RedirectOk := valid.2.2.2.2.2.2.2.2.2.2
+  exact BrowserPolicy.redirect_is_relative_path accepted
+
 /-! ## M5: names and tokens -/
+
+/-- A token character is an ASCII letter, a digit, `_` or `-`, and nothing else. -/
+theorem tokenChar_iff (unit : Nat) :
+    TokenChar unit ↔
+      (97 ≤ unit ∧ unit ≤ 122) ∨ (65 ≤ unit ∧ unit ≤ 90) ∨ (48 ≤ unit ∧ unit ≤ 57) ∨ unit = 95 ∨ unit = 45 :=
+  Iff.rfl
+
+/-- A token is exactly 43 token characters. -/
+theorem token_iff (value : Option Str) :
+    IsToken value ↔ ∃ text, value = some text ∧ text.length = 43 ∧ ∀ unit ∈ text, TokenChar unit :=
+  Iff.rfl
+
+/-- A cookie name is 1 to 80 token characters. -/
+theorem cookieName_iff (value : Option Str) :
+    IsCookieName value ↔
+      ∃ text, value = some text ∧ 0 < text.length ∧ text.length ≤ 80 ∧ ∀ unit ∈ text, TokenChar unit :=
+  Iff.rfl
+
+/--
+A scope is present, and each of its two parts is 1 to 96 characters that are
+token characters or the full stop.
+-/
+theorem scope_iff (scope : Option ScopeText) :
+    IsScope scope ↔
+      ∃ present, scope = some present ∧
+        (∃ realm, present.realm = some realm ∧ 0 < realm.length ∧ realm.length ≤ 96 ∧
+          ∀ unit ∈ realm, TokenChar unit ∨ unit = 46) ∧
+        (∃ name, present.cookieNamespace = some name ∧ 0 < name.length ∧ name.length ≤ 96 ∧
+          ∀ unit ∈ name, TokenChar unit ∨ unit = 46) :=
+  Iff.rfl
+
+/--
+A region id or a purpose starts with a lower-case letter. Up to 63 characters
+follow, each a lower-case letter, a digit, `_`, `.` or `-`. So a name holds no
+upper-case letter, no space and no control character.
+-/
+theorem name_iff (value : Option Str) :
+    IsName value ↔
+      ∃ first rest, value = some (first :: rest) ∧ (97 ≤ first ∧ first ≤ 122) ∧ rest.length ≤ 63 ∧
+        ∀ unit ∈ rest, (97 ≤ unit ∧ unit ≤ 122) ∨ (48 ≤ unit ∧ unit ≤ 57) ∨ unit = 95 ∨ unit = 46 ∨ unit = 45 := by
+  unfold IsName
+  constructor
+  · intro name
+    split at name
+    · rename_i first rest
+      exact ⟨first, rest, rfl, name⟩
+    · exact name.elim
+  · rintro ⟨first, rest, rfl, name⟩
+    exact name
 
 /-- A token has exactly 43 characters, so it is never empty and never missing. -/
 theorem token_length {value : Option Str} (token : IsToken value) : ∃ text, value = some text ∧ text.length = 43 := by
@@ -160,7 +255,7 @@ theorem cookieName_has_no_separator {value : Option Str} (name : IsCookieName va
 /-- A region id or purpose has 1 to 64 characters. -/
 theorem name_length {value : Option Str} (name : IsName value) :
     ∃ text, value = some text ∧ 0 < text.length ∧ text.length ≤ 64 := by
-  obtain ⟨first, rest, same, _, short, _⟩ := name
+  obtain ⟨first, rest, same, _, short, _⟩ := (name_iff value).mp name
   exact ⟨first :: rest, same, by simp, by simp; omega⟩
 
 /-- `parse` returns the text itself, and only for a name. -/
@@ -191,7 +286,7 @@ theorem parseName_error_iff {value : Option Str} {refusal : SensitivePresentatio
   cases value with
   | none =>
     constructor
-    · intro h; cases h; exact ⟨rfl, fun ⟨_, _, h, _⟩ => by cases h⟩
+    · intro h; cases h; exact ⟨rfl, fun name => name.elim⟩
     · rintro ⟨rfl, _⟩; rfl
   | some text =>
     simp only

@@ -253,4 +253,81 @@ theorem ceremony_matches {reservation : Reservation} (valid : reservation.Valid)
       reservation.ceremony.phase = .committed :=
   ⟨valid.2.1.1, valid.2.1.2.1, valid.2.2.1⟩
 
+/--
+A challenge of the ceremony names the captured predecessor: its subject and
+its policy version. A challenge for another subject, or one that was issued
+under another policy version, belongs to no reservation.
+-/
+theorem challenge_names_predecessor {reservation : Reservation} (valid : reservation.Valid)
+    {challenge : Challenge} (bound : reservation.ceremony.challenge = some challenge) :
+    challenge.subject = reservation.predecessorHost.subject ∧
+      challenge.policyVersion = reservation.predecessorHost.policyVersion := by
+  have agrees := valid.2.1.2.2.1
+  unfold challengeAgrees at agrees
+  rw [bound] at agrees
+  exact agrees
+
+/--
+The captured predecessor is complete: a generation that is not negative, a
+subject of 1 to 256 characters, and versions that are not negative.
+-/
+theorem predecessor_complete {reservation : Reservation} (valid : reservation.Valid) :
+    0 ≤ reservation.generation ∧ 0 < reservation.predecessorHost.subject.length ∧
+      reservation.predecessorHost.subject.length ≤ 256 ∧
+      0 ≤ reservation.predecessorHost.securityVersion ∧ 0 ≤ reservation.predecessorHost.policyVersion :=
+  valid.1
+
+/--
+So is the successor's principal, though no check reads its subject or its
+versions alone: the subject is the predecessor's, and no version is weaker.
+-/
+theorem successor_principal_complete {reservation : Reservation} (valid : reservation.Valid) :
+    0 < reservation.successorPrincipal.subject.length ∧ reservation.successorPrincipal.subject.length ≤ 256 ∧
+      0 ≤ reservation.successorPrincipal.securityVersion ∧ 0 ≤ reservation.successorPrincipal.policyVersion := by
+  obtain ⟨_, nonEmpty, short, security, policy⟩ := valid.1
+  obtain ⟨_, _, _, subject, _, _, stronger, newer, _⟩ := valid.2.1
+  rw [subject]
+  exact ⟨nonEmpty, short, by omega, by omega⟩
+
+/-- The successor's session never outlives its principal. It may end at the same instant. -/
+theorem successor_session_within_principal {reservation : Reservation} (valid : reservation.Valid) :
+    reservation.successorExpiresAt ≤ reservation.successorPrincipal.expiresAt :=
+  valid.2.1.2.2.2.2.2.2.2.2
+
+/--
+I2, the other direction: `prepare` accepts every attempt that leads to a valid
+reservation, at every time at which the predecessor's principal is live and
+the reservation's deadline is ahead. So a deadline at the ceremony's own, or
+at the end of the successor's session, is accepted.
+-/
+theorem prepare_of_valid {reservation : Reservation} (valid : reservation.Valid) {now : Option Time}
+    (hostLive : before now (some reservation.predecessorHost.expiresAt) = true)
+    (ahead : before now (some reservation.expiresAt) = true) :
+    prepare ⟨some { reservation.ceremony with phase := .admitted }, some reservation.rawPredecessor⟩
+      (some reservation.rawSuccessor) false (some reservation.expiresAt) now = .ok reservation := by
+  obtain ⟨complete, agrees, committed, ceremonyBound, successorBound⟩ := valid
+  have facts :
+      consistent (some { reservation.ceremony with phase := .admitted }) (some reservation.rawPredecessor)
+        (some reservation.rawSuccessor) reservation.expiresAt =
+        some { reservation with ceremony := { reservation.ceremony with phase := .admitted } } :=
+    consistent_of_facts { reservation with ceremony := { reservation.ceremony with phase := .admitted } }
+      complete agrees
+  have ceremonyLive : before now (some reservation.ceremony.expiresAt) = true :=
+    before_of_later_deadline ahead ceremonyBound
+  have successorLive : before now (some reservation.successorExpiresAt) = true :=
+    before_of_later_deadline ahead successorBound
+  have restored :
+      ({ reservation with ceremony := { reservation.ceremony with phase := .committed } } : Reservation) =
+        reservation := by
+    obtain ⟨ceremony, _⟩ := reservation
+    obtain ⟨_, _, _, _, _, _, _, phase⟩ := ceremony
+    simp only at committed
+    subst committed
+    rfl
+  unfold prepare
+  rw [if_neg (by rintro ⟨ceremony, same, other⟩; cases same; exact other rfl)]
+  simp only [facts]
+  rw [if_neg (by simp [hostLive]), if_neg (by simp [ceremonyLive, successorLive, ahead]; omega)]
+  simp [Record.committed, restored]
+
 end SpoonbillCore.BrowserReplacement

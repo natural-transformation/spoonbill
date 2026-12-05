@@ -91,6 +91,8 @@ def authorityChoices : List (Option Authority) :=
     some { baseAuthority with host := .some none },
     some { baseAuthority with host := .some (some { baseHost with subject := none }) },
     some { baseAuthority with host := .some (some { baseHost with subject := some ⟨0, 0⟩ }) },
+    -- The shortest subject. It is accepted with the same subject for the successor and no challenge.
+    some { baseAuthority with host := .some (some { baseHost with subject := some ⟨1, 1⟩ }) },
     some { baseAuthority with host := .some (some { baseHost with subject := some ⟨1, 256⟩ }) },
     some { baseAuthority with host := .some (some { baseHost with subject := some ⟨1, 257⟩ }) },
     some { baseAuthority with host := .some (some { baseHost with subject := some ⟨9, 7⟩ }) },
@@ -100,6 +102,9 @@ def authorityChoices : List (Option Authority) :=
     -- is accepted together with the ceremony that has no challenge.
     some { baseAuthority with host := .some (some { baseHost with securityVersion := 0 }) },
     some { baseAuthority with host := .some (some { baseHost with policyVersion := 0 }) },
+    -- A policy version above the challenge's: the challenge was issued under an older policy.
+    -- The successor's version is no weaker, so only the challenge refuses this one.
+    some { baseAuthority with host := .some (some { baseHost with policyVersion := 3 }) },
     some { baseAuthority with host := .some (some { baseHost with expiresAt := none }) },
     some { baseAuthority with host := .some (some { baseHost with expiresAt := some 0 }) }]
 
@@ -121,6 +126,7 @@ def successorChoices : List (Option Successor) :=
     -- The subjects at the length bound: the same text as the predecessor's host of that length.
     some { baseSuccessor with principal := some { basePrincipal with subject := some ⟨1, 256⟩ } },
     some { baseSuccessor with principal := some { basePrincipal with subject := some ⟨1, 257⟩ } },
+    some { baseSuccessor with principal := some { basePrincipal with subject := some ⟨1, 1⟩ } },
     some { baseSuccessor with principal := some { basePrincipal with securityVersion := 6 } },
     some { baseSuccessor with principal := some { basePrincipal with securityVersion := 7 } },
     some { baseSuccessor with principal := some { basePrincipal with policyVersion := 1 } },
@@ -156,6 +162,24 @@ def browserReplacement : Array String := Id.run do
                   nullable time expiresAt, nullable time now,
                   except ceremonyError reservation
                     (prepare { ceremony, predecessor := captured } next authorized expiresAt now)])
+  -- The subject stands in three places: the challenge, the captured host and the successor.
+  -- Another subject is accepted only when all three name it, which no row above does. Each
+  -- subject comes with no challenge, and with a challenge of its own where a challenge can
+  -- hold it.
+  for subject in ([⟨1, 1⟩, ⟨1, 256⟩, ⟨1, 257⟩, ⟨9, 7⟩, ⟨0, 0⟩] : List Text) do
+    let own : List (Option Challenge) :=
+      if 0 < subject.length ∧ subject.length ≤ 256 then [some { baseChallenge with subject }] else []
+    for bound in none :: own do
+      let ceremony : Option Record := some { baseCeremony with challenge := bound }
+      let captured : Option Predecessor :=
+        some { basePredecessor with
+          authority := some { baseAuthority with host := .some (some { baseHost with subject := some subject }) } }
+      let next : Option Successor :=
+        some { baseSuccessor with principal := some { basePrincipal with subject := some subject } }
+      out := out.push (row ["prepare", nullable ceremonyRecord ceremony, nullable predecessor captured,
+        nullable successor next, bool false, nullable time (some 60), nullable time (some 0),
+        except ceremonyError reservation
+          (prepare { ceremony, predecessor := captured } next false (some 60) (some 0))])
   -- `reconstitute`: every stored ceremony, predecessor, successor and deadline.
   out := out.push (row ["reconstituteMissingAttempt", nullable successor (some baseSuccessor),
     nullable time (some 60), found reservation (reconstitute none (some baseSuccessor) (some 60))])
@@ -242,8 +266,11 @@ def browserReplacement : Array String := Id.run do
       for supplied in credentials do
         out := out.push (recovered sameScope sameBinding value.generation
           (.some (some value.predecessorSession)) pending (.some (some current)) supplied true 1 (some 0))
-    -- What is available: the slot as observed, the credential, the material and the time.
-    for generation in ([value.generation, value.generation - 1, ladd value.generation 1, 0] : List Int) do
+    -- What is available: the slot as observed, the credential, the material and the time. The
+    -- slot is at the captured generation, one below, one above, where the successor is active,
+    -- two above, where another session has followed it, and at zero.
+    for generation in ([value.generation, value.generation - 1, ladd value.generation 1,
+        ladd value.generation 2, 0] : List Int) do
       for session in ([.none, .some (some value.predecessorSession), .some (some value.successorSession),
           .some (some ⟨99⟩)] : List (RawOption Uuid)) do
         for attempt in ([.none, pending, .some (some ⟨some ⟨99⟩⟩), .some (some ⟨none⟩)] :

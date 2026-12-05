@@ -158,5 +158,25 @@
     "file": "OperationAuthorization.lean",
     "from": "decide (definition.id = some grant.id ∧",
     "to": "decide (definition.id.map (fun _ => grant.id) = some grant.id ∧"
+  },
+  {
+    "file": "BrowserReplacement.lean",
+    "from": "challenge.subject = host.subject ∧ challenge.policyVersion = host.policyVersion",
+    "to": "challenge.subject = host.subject ∧ challenge.policyVersion ≤ host.policyVersion"
+  },
+  {
+    "file": "Sha256Digest.lean",
+    "from": "  | .other => false",
+    "to": "  | .other => true"
+  },
+  {
+    "file": "Records.lean",
+    "from": "{ subject := principal.subject, securityVersion := principal.securityVersion,\n    policyVersion := principal.policyVersion, expiresAt := principal.expiresAt }",
+    "to": "{ subject := principal.subject, securityVersion := principal.policyVersion,\n    policyVersion := principal.securityVersion, expiresAt := principal.expiresAt }"
+  },
+  {
+    "file": "BrowserPolicy.lean",
+    "from": "cookieMaxAgeSeconds := configuration.cookieMaxAgeSeconds, logoutRedirect := .some configuration.logoutRedirect }",
+    "to": "cookieMaxAgeSeconds := configuration.cookieMaxAgeSeconds, logoutRedirect := .none }"
   }
 ]

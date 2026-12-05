@@ -29,11 +29,21 @@ private[formal] object SensitivePresentationModel {
     )
   }
 
+  /**
+   * `u7` only for the name that `region` or `purpose` reads from `u7`. Any
+   * other name is written in full, so it equals no name of a model.
+   */
+  private def showName(kind: String)(name: String): String = {
+    val number = name.stripPrefix(kind)
+    if (name.startsWith(kind) && number.nonEmpty && number.forall(_.isDigit)) s"u$number"
+    else s"name:${showString(name)}"
+  }
+
   // The connection id and the audience offer no accessor: both erase to a UUID.
   private def show(value: PresentationBinding): String =
     Vector(
       showNullable(value.connectionId.asInstanceOf[UUID])(Codec.show),
-      showNullable(value.regionId.asInstanceOf[String])(name => s"u${name.stripPrefix("region")}"),
+      showNullable(value.regionId.asInstanceOf[String])(showName("region")),
       showNullable(value.presentationId.asInstanceOf[UUID])(Codec.show),
       showNullable(value.audience.asInstanceOf[UUID])(Codec.show)
     ).mkString(",")
@@ -46,7 +56,7 @@ private[formal] object SensitivePresentationModel {
   private def show(value: SensitivePresentation): String =
     Vector(
       show(value.binding),
-      s"u${value.purpose.value.stripPrefix("purpose")}",
+      showName("purpose")(value.purpose.value),
       Codec.show(value.issuedAt),
       Codec.show(value.expiresAt),
       show(value.phase)

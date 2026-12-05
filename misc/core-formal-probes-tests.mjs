@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {spawn, spawnSync} from 'node:child_process';
-import {chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
-import {tmpdir} from 'node:os';
-import {delimiter, dirname, join} from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {readFileSync} from 'node:fs';
 import {named, nameOf, scalaFiles, sources, stretches, structure} from './core-formal-probes/scala-source.mjs';
+import {library, modelFiles} from './core-formal-probes/lean-source.mjs';
 import {moves} from './core-formal-probes/boundary-sweep.mjs';
 import {drops} from './core-formal-probes/condition-sweep.mjs';
+import {brokenTheorems, declarations, structure as leanStructure} from './core-formal-probes/lean-source.mjs';
+import {drops as modelDrops, moves as modelMoves} from './core-formal-probes/model-sweep.mjs';
 
+// How the probes read the sources and what changes they make of them. The
+// runner of the probes has tests of its own: core-formal-probes-runner-tests.mjs.
 const notes = changes => changes.map(change => change.note);
 
 test('comments are no code, and a literal keeps its place', () => {
@@ -74,6 +75,17 @@ test('a condition that stands alone becomes true and false', () => {
   assert.deepEqual(notes(drops('def exhausted: Boolean = used >= limit')), ['used >= limit -> false', 'used >= limit -> true']);
 });
 
+test('each arm of a match that is a Boolean result becomes true and false, unless it is a plain answer', () => {
+  const text = 'private def known(phase: Phase): Boolean = phase match {\n' +
+    '  case null => false\n  case Closed(a, b) => a != null && b != null\n  case Open(owner) => owner.id != null\n' +
+    '  case other => other != null\n}\nval next = 1';
+  assert.deepEqual(notes(drops(text)), ['a != null -> true', 'b != null -> true',
+    'owner.id != null -> false', 'owner.id != null -> true', 'other != null -> false', 'other != null -> true']);
+  assert.deepEqual(notes(drops('override def equals(other: Any): Boolean = other match {\n' +
+    '  case that: Digest => isEqual(value, that.value)\n  case _ => false\n}')),
+    ['isEqual(value, that.value) -> false', 'isEqual(value, that.value) -> true']);
+});
+
 test('a requirement is dropped, never forced', () => {
   assert.deepEqual(notes(drops('require(errors.isEmpty, errors.mkString("; "))')), ['errors.isEmpty -> true']);
   assert.deepEqual(notes(drops('require(subject.nonEmpty && subject.length <= 256)')), ['subject.nonEmpty -> true', 'subject.length <= 256 -> true']);
@@ -109,9 +121,14 @@ test('a change is known by its line of source and its place among equal changes'
 
 test('every record of unreachable.json names a change of the sources as they are', () => {
   const records = JSON.parse(readFileSync(new URL('./core-formal-probes/unreachable.json', import.meta.url), 'utf8'));
-  const generate = {'boundary-sweep': moves, 'condition-sweep': drops};
-  for (const [probe, changesOf] of Object.entries(generate)) {
-    const names = new Set(named(scalaFiles().flatMap(path => changesOf(readFileSync(path, 'utf8'), path))).map(one => one.name));
+  const both = (path, text) => [...modelDrops(text, path), ...modelMoves(text, path)];
+  const generate = {
+    'boundary-sweep': () => named(scalaFiles().flatMap(path => moves(readFileSync(path, 'utf8'), path))),
+    'condition-sweep': () => named(scalaFiles().flatMap(path => drops(readFileSync(path, 'utf8'), path))),
+    'model-sweep': () => named(modelFiles().flatMap(path => both(path, readFileSync(path, 'utf8'))), library),
+  };
+  for (const [probe, changes] of Object.entries(generate)) {
+    const names = new Set(changes().map(one => one.name));
     for (const record of records.filter(one => one.probe === probe)) {
       assert.ok(names.has(nameOf(record)), `${probe}: ${record.file}: ${record.change}`);
       assert.ok(record.why.length > 20, `${record.file}: ${record.change} needs its reason`);
@@ -120,240 +137,83 @@ test('every record of unreachable.json names a change of the sources as they are
   assert.ok(records.every(record => record.probe in generate));
 });
 
-// The runner, with a stand-in for sbt. The stand-in answers as sbt does for
-// the commands of the probes. The unchanged source passes, unless
-// SBT_BASELINE says otherwise. For the changed source it does what SBT_DOUBLE
-// says. With SBT_COLOUR it colours its log lines as sbt does when CI is set.
-const standIn = `#!${process.execPath}
-const {existsSync, readFileSync, writeFileSync} = require('node:fs');
-writeFileSync('sbt.pid', String(process.pid));
-const colours = {info: '', success: '\\u001b[32m', error: '\\u001b[31m'};
-const coloured = line => line.replace(/^\\[(info|success|error)\\] (.*)$/, (whole, level, rest) =>
-  '\\u001b[0m[\\u001b[0m' + colours[level] + level + '\\u001b[0m] \\u001b[0m\\u001b[0m' + rest + '\\u001b[0m');
-const say = text => console.log(process.env.SBT_COLOUR ? text.split('\\n').map(coloured).join('\\n') : text);
-const pass = () => say('fixture: 1 rows, 0 problems\\nThe Scala code agrees with the Lean models on 1 rows.\\n[success] elapsed time: 0 s');
-let silent = false;
-require('node:readline').createInterface({input: process.stdin}).on('line', line => {
-  if (silent) return;
-  if (line.startsWith('core/Test/runMain')) {
-    const changed = readFileSync('modules/core/src/main/scala/spoonbill/core/Fixture.scala', 'utf8').includes('val one = 2');
-    const mode = changed ? process.env.SBT_DOUBLE : (process.env.SBT_BASELINE ?? 'pass');
-    if (mode === 'exit' || (mode === 'exit-once' && !existsSync('exited'))) {
-      writeFileSync('exited', '');
-      process.exit(42);
-    } else if (mode === 'hang') silent = true;
-    else if (mode === 'mismatch' || mode === 'exit-once') say('fixture: 1 rows, 1 problems\\n[error] 1 differences');
-    else if (mode === 'throw') say('[error] java.lang.ExceptionInInitializerError');
-    else if (mode === 'no-evidence') say('[error] (core / Test / runMain) failed');
-    else if (mode === 'compile') say('[error] (core / Compile / compileIncremental) Compilation failed');
-    else pass();
-  } else if (line === 'core/testFull') say('[info] Tests: succeeded 1, failed 0, canceled 0\\n[info] All tests passed.');
-  else if (line === 'exit') process.exit(0);
-  else say('[error] Not a valid command: ' + line);
-});
-`;
+// The probe of the Lean models reads which declaration an error of the build is in.
+const leanSource = [
+  'theorem write_elsewhere (heap : Heap) :',     // 1
+  '    heap = heap := by',                        // 2
+  '  rfl',                                        // 3
+  '',                                             // 4
+  '/-- What a caller holds. -/',                  // 5
+  'structure World where',                        // 6
+  '  heap : Heap',                                // 7
+  '  known : List Ref',                           // 8
+  '',                                             // 9
+  '@[simp] theorem before_some (time : Time) :',  // 10
+  '    before time = true := rfl',                // 11
+  '',                                             // 12
+  'private theorem helper\'2 : True := trivial', // 13
+  'def decide_it (value : Nat) : Bool :=',        // 14
+  '  value = 0',                                  // 15
+  'instance (value : Nat) : Decidable (value = 0) := by', // 16
+  '  infer_instance',                             // 17
+  '@[simp]',                                      // 18
+  'protected lemma Deadlines.later : True :=',    // 19
+  '  trivial',                                    // 20
+].join('\n');
+const leanError = line => `error: SpoonbillCore/Sample.lean:${line}:4: unsolved goals`;
 
-/** A repository with one source and one change of it, and the stand-in as its sbt. `settings` are more variables for the stand-in. */
-function fixture(records = [], settings = {}) {
-  const home = mkdtempSync(join(tmpdir(), 'spoonbill-probes-'));
-  const kit = join(home, 'misc/core-formal-probes');
-  const source = join(home, 'modules/core/src/main/scala/spoonbill/core/Fixture.scala');
-  const original = 'object Fixture { val one = 1 }\n';
-  for (const directory of [kit, dirname(source), join(home, 'target/core-formal/tables'), join(home, 'bin')]) {
-    mkdirSync(directory, {recursive: true});
-  }
-  const probes = fileURLToPath(new URL('./core-formal-probes/', import.meta.url));
-  for (const file of ['probe-kit.mjs', 'scala-source.mjs']) cpSync(join(probes, file), join(kit, file));
-  writeFileSync(join(kit, 'unreachable.json'), JSON.stringify(records));
-  writeFileSync(source, original);
-  writeFileSync(join(kit, 'one-change.mjs'), `
-    import {readFileSync} from 'node:fs';
-    import {run} from './probe-kit.mjs';
-    import {change, scalaFiles} from './scala-source.mjs';
-    const [path] = scalaFiles();
-    const text = readFileSync(path, 'utf8');
-    await run([change(path, text, text.indexOf('1'), text.indexOf('1') + 1, '2')], 'change', 'fixture');
-  `);
-  writeFileSync(join(home, 'bin/sbt'), standIn);
-  chmodSync(join(home, 'bin/sbt'), 0o755);
-  const command = [join(kit, 'one-change.mjs')];
-  // The stand-in answers at once, but a busy machine can take seconds to start it. So an answer has a
-  // minute, and only the case that waits for silence sets a short limit of its own.
-  const environment = mode => ({
-    ...process.env, PATH: `${join(home, 'bin')}${delimiter}${process.env.PATH}`, SBT_DOUBLE: mode, PROBE_ANSWER_SECONDS: '60',
-    ...settings,
-  });
-  return {
-    copy: join(home, 'target/core-formal/copy-for-fixture'),
-    /** Runs the probe to its end. */
-    run: (mode, ...options) => spawnSync(process.execPath, [...command, ...options], {env: environment(mode), encoding: 'utf8'}),
-    /** Starts the probe and returns the running process. */
-    start: mode => spawn(process.execPath, command, {env: environment(mode), stdio: 'ignore'}),
-    /** Whether the checkout has its source as it was. */
-    untouched: () => readFileSync(source, 'utf8') === original,
-    remove: () => rmSync(home, {recursive: true, force: true}),
-  };
-}
-
-/** Runs one case in a fixture of its own and removes it afterwards. */
-function withFixture(records, use, settings) {
-  const made = fixture(records, settings);
-  return Promise.resolve(use(made)).finally(made.remove);
-}
-
-const record = {probe: 'fixture', file: 'Fixture.scala', source: 'object Fixture { val one = 1 }', change: '1 -> 2', why: 'A reason of more than twenty characters.'};
-
-test('the runner works in a copy: a table that differs is a catch, and the checkout keeps its source', () =>
-  withFixture([], made => {
-    const result = made.run('mismatch');
-    assert.match(result.stdout, /1\/1 Fixture\.scala:1: 1 -> 2: caught \[fixture\]/);
-    assert.equal(result.status, 0);
-    assert.ok(made.untouched());
-    assert.ok(existsSync(join(made.copy, 'modules/core/src/main/scala/spoonbill/core/Fixture.scala')));
-  }));
-
-test('a change that the tables miss fails the run, unless a record explains it', async () => {
-  await withFixture([], made => {
-    const result = made.run('pass');
-    assert.match(result.stdout, /: SURVIVED \[the unit tests pass too\]/);
-    assert.equal(result.status, 1);
-  });
-  await withFixture([record], made => {
-    const result = made.run('pass');
-    assert.match(result.stdout, /: passes, as recorded \[A reason/);
-    assert.equal(result.status, 0);
-  });
+test('an error of the build belongs to the declaration above it, whatever its kind', () => {
+  const broken = lines => brokenTheorems(lines.map(leanError).join('\n'), () => leanSource);
+  assert.deepEqual(broken([3]), ['write_elsewhere']);
+  // A structure below a theorem: its error is no broken proof.
+  assert.deepEqual(broken([7]), []);
+  assert.deepEqual(broken([8]), []);
+  // A theorem with an attribute in front, on its line or on the line above.
+  assert.deepEqual(broken([11]), ['before_some']);
+  assert.deepEqual(broken([20]), ['Deadlines.later']);
+  assert.deepEqual(broken([13]), ["helper'2"]);
+  // A definition and an instance, each below a theorem.
+  assert.deepEqual(broken([15]), []);
+  assert.deepEqual(broken([17]), []);
+  assert.deepEqual(broken([3, 7, 11, 11, 15]), ['write_elsewhere', 'before_some']);
 });
 
-test('a record whose change is caught, and a record that names no change, fail the run', async () => {
-  await withFixture([record], made => {
-    const result = made.run('mismatch');
-    assert.match(result.stdout, /: caught, though recorded as unreachable/);
-    assert.equal(result.status, 1);
-  });
-  await withFixture([{...record, source: 'no such line'}], made => {
-    const result = made.run('mismatch');
-    assert.match(result.stdout, /A record of unreachable\.json names no change: Fixture\.scala: 1 -> 2/);
-    assert.equal(result.status, 1);
-  });
+test('a Lean source is read without its comments, and by its declarations', () => {
+  const text = '/- a ∧ b /- nested -/ -/\ndef one : Nat := 1 -- x ∧ y\n\n@[simp] theorem two : True := trivial\n' +
+    'private def three (text : String) : Prop :=\n  text = "a ∧ b"\nnamespace Next\n';
+  const code = leanStructure(text);
+  assert.ok(!code.includes('∧'));
+  assert.equal(code.length, text.length);
+  assert.deepEqual(declarations(code).map(one => [one.kind, one.name, text.slice(one.from, one.to).trim().split('\n').length]),
+    [['def', 'one', 1], ['theorem', 'two', 1], ['def', 'three', 2]]);
 });
 
-test('an sbt that ends is no catch', () =>
-  withFixture([], made => {
-    const result = made.run('exit');
-    assert.match(result.stdout, /: no answer \[sbt ended\]/);
-    assert.doesNotMatch(result.stdout, /: caught/);
-    assert.equal(result.status, 1);
-  }));
-
-test('an sbt that stays silent is no catch', () =>
-  withFixture([], made => {
-    const result = made.run('hang');
-    assert.match(result.stdout, /: no answer \[no answer within 5 s\]/);
-    assert.equal(result.status, 1);
-  }, {PROBE_ANSWER_SECONDS: '5'}));
-
-test('a session that is lost once is asked again, and its answer counts', () =>
-  withFixture([], made => {
-    const result = made.run('exit-once');
-    assert.match(result.stdout, /: caught \[fixture\]/);
-    assert.equal(result.status, 0);
-  }));
-
-test('an exception from the changed code is a catch, a failure without evidence is none', async () => {
-  await withFixture([], made => {
-    const result = made.run('throw');
-    assert.match(result.stdout, /: caught, stopped \[java\.lang\.ExceptionInInitializerError\]/);
-    assert.equal(result.status, 0);
-  });
-  await withFixture([], made => {
-    const result = made.run('no-evidence');
-    assert.match(result.stdout, /: no evidence/);
-    assert.equal(result.status, 1);
-  });
-  await withFixture([], made => {
-    const result = made.run('compile');
-    assert.match(result.stdout, /: does not compile/);
-    assert.equal(result.status, 1);
-  });
+test('each part of a chain in a definition of a model is dropped, and a theorem is left as it is', () => {
+  const text = 'def Valid (r : R) : Prop :=\n  0 ≤ r.n ∧ r.n ≤ 9 ∧\n    (r.a = none ∨ r.b)\n\n' +
+    'theorem keeps (r : R) : r.Valid ∧ True := sorry\n';
+  assert.deepEqual(notes(modelDrops(text)),
+    ['0 ≤ r.n -> True', 'r.n ≤ 9 -> True', '(r.a = none ∨ r.b) -> True', 'r.a = none -> False', 'r.b -> False']);
 });
 
-test('the runner reads the coloured log lines that sbt prints when CI is set', async () => {
-  const colour = {SBT_COLOUR: '1'};
-  await withFixture([], made => {
-    const result = made.run('mismatch');
-    assert.match(result.stdout, /baseline: passes/);
-    assert.match(result.stdout, /: caught \[fixture\]/);
-    assert.equal(result.status, 0);
-  }, colour);
-  await withFixture([], made => {
-    const result = made.run('throw');
-    assert.match(result.stdout, /: caught, stopped \[java\.lang\.ExceptionInInitializerError\]/);
-    assert.equal(result.status, 0);
-  }, colour);
-  await withFixture([], made => {
-    const result = made.run('pass');
-    assert.match(result.stdout, /: SURVIVED \[the unit tests pass too\]/);
-    assert.equal(result.status, 1);
-  }, colour);
-  await withFixture([], made => {
-    const result = made.run('compile');
-    assert.match(result.stdout, /: does not compile/);
-    assert.equal(result.status, 1);
-  }, colour);
+test('a quantifier keeps its comma and its body, and a condition that stands alone becomes both', () => {
+  assert.deepEqual(notes(modelDrops('def IsToken (text : Str) : Prop :=\n  text.length = 43 ∧ ∀ unit ∈ text, TokenChar unit\n')),
+    ['text.length = 43 -> True', '∀ unit ∈ text, TokenChar unit -> True']);
+  assert.deepEqual(notes(modelDrops('def used (a : A) : Bool :=\n  if (∃ c, a.c = some c ∧ c.p ≠ .x) then true else false\n')),
+    ['(∃ c, a.c = some c ∧ c.p ≠ .x) -> False', '(∃ c, a.c = some c ∧ c.p ≠ .x) -> True', 'a.c = some c -> True', 'c.p ≠ .x -> True']);
+  assert.deepEqual(notes(modelDrops('def make (n : Int) : Option Int :=\n  if 1 ≤ n then some n else none\n' +
+    'def before (a b : Int) : Bool := decide (a < b)\ndef pick (h : Nat) : Nat :=\n  if h : 0 < h then h else 0\n')),
+    ['1 ≤ n -> False', '1 ≤ n -> True', 'a < b -> False', 'a < b -> True']);
 });
 
-test('unchanged sources that do not pass are refused with the reason and the end of what sbt printed', async () => {
-  await withFixture([], made => {
-    const result = made.run('mismatch');
-    assert.match(result.stderr, /must pass before any change is made: sbt gave no reason\.\n.*\(core \/ Test \/ runMain\) failed/s);
-    assert.equal(result.status, 2);
-  }, {SBT_BASELINE: 'no-evidence'});
-  await withFixture([], made => {
-    const result = made.run('mismatch');
-    assert.match(result.stderr, /must pass before any change is made: tables differ: fixture\./);
-    assert.equal(result.status, 2);
-  }, {SBT_BASELINE: 'mismatch'});
+test('a bound of a model moves by one step: a comparison, a number beside one, and a named bound', () => {
+  assert.deepEqual(notes(modelMoves('def Valid (t : Str) : Prop :=\n  0 < t.length ∧ t.length ≤ 80 ∧ t.head = 47\n')),
+    ['0 -> 1', '< -> ≤', '≤ -> <', '80 -> 79', '80 -> 81', '47 -> 46', '47 -> 48']);
+  assert.deepEqual(notes(modelMoves('def maxLength : Nat := 3 + 1 + 60\n')), ['3 -> 2', '3 -> 4', '1 -> 0', '1 -> 2', '60 -> 59', '60 -> 61']);
+  assert.deepEqual(notes(modelMoves('theorem bound : 1 ≤ 2 := by decide\ndef text : Str := [47, 48]\n')), []);
 });
 
-test('a choice of nothing is refused before sbt starts', () =>
-  withFixture([], made => {
-    for (const [options, message] of [
-      [['999'], /There is no change 999: they are numbered 1 to 1\./],
-      [['0'], /There is no change 0/],
-      [['--shard', '1/2'], /This selects no change of 1\./],
-      [['--shard', '2/2'], /--shard needs a part/],
-      [['--shard'], /--shard needs a part/],
-      [['--shard', '0/1', '1'], /Give numbers or a shard, not both\./],
-      [['--everything'], /Unknown option: --everything/],
-    ]) {
-      const result = made.run('mismatch', ...options);
-      assert.match(result.stderr, message);
-      assert.equal(result.status, 2);
-      assert.ok(!existsSync(made.copy), 'no copy and no sbt before the choice is known');
-    }
-    assert.equal(made.run('mismatch', '1').status, 0);
-    assert.equal(made.run('mismatch', '--shard', '0/1').status, 0);
-  }));
-
-test('an interrupt ends sbt and leaves the checkout as it was', () =>
-  withFixture([], async made => {
-    const probe = made.start('hang');
-    const ended = new Promise(resolve => probe.on('exit', (status, signal) => resolve(status ?? signal)));
-    const changed = join(made.copy, 'modules/core/src/main/scala/spoonbill/core/Fixture.scala');
-    // Up to a minute: the bound only ends a test that is broken.
-    for (let waited = 0; waited < 2400 && !(existsSync(changed) && readFileSync(changed, 'utf8').includes('val one = 2')); waited++) {
-      await new Promise(resolve => setTimeout(resolve, 25));
-    }
-    assert.ok(readFileSync(changed, 'utf8').includes('val one = 2'), 'the change is in place, in the copy');
-    assert.ok(made.untouched(), 'and not in the checkout');
-    probe.kill('SIGINT');
-    assert.equal(await ended, 130);
-    assert.ok(made.untouched());
-    const sbt = Number(readFileSync(join(made.copy, 'sbt.pid'), 'utf8'));
-    for (let waited = 0; waited < 1200; waited++) {
-      try { process.kill(sbt, 0); } catch { return; }
-      await new Promise(resolve => setTimeout(resolve, 25));
-    }
-    assert.fail('the stand-in for sbt still runs');
-  }));
+test('the errors of a build are read through the colours of a terminal', () => {
+  const coloured = `\u001b[31merror\u001b[0m: SpoonbillCore/Sample.lean:3:4: unsolved goals`;
+  assert.deepEqual(brokenTheorems(coloured, () => leanSource), ['write_elsewhere']);
+  assert.deepEqual(brokenTheorems(`\u001b[1m${leanError(11)}\u001b[0m`, () => leanSource), ['before_some']);
+});

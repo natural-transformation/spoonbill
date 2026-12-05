@@ -20,6 +20,23 @@ def limitsText (limits : Limits) : List String :=
     long limits.maxDeliveries, long limits.pendingJobs, long limits.ceremonySeconds,
     long limits.deliverySeconds, long limits.anonymousBindings]
 
+/-- The five windows of a retention policy, comma-separated. -/
+def retentionText (retention : Retention) : String :=
+  ",".intercalate [long retention.idleBindingSeconds, long retention.idleViewSeconds,
+    long retention.historySeconds, long retention.maxSessionSeconds, long retention.workIntervalSeconds]
+
+/-- A text: `s`, its number, `x`, its length. -/
+def subjectText (value : Text) : String := s!"s{value.n}x{value.length}"
+
+/-- A stamp: its subject, its two versions and its expiry, separated by `:`. -/
+def stampText (stamp : Records.Stamp) : String :=
+  ":".intercalate [subjectText stamp.subject, long stamp.securityVersion, long stamp.policyVersion,
+    nullable time stamp.expiresAt]
+
+def challengeText (challenge : Records.Challenge) : String :=
+  ":".intercalate [subjectText challenge.subject, long challenge.credentialVersion,
+    long challenge.policyVersion, subjectText challenge.reference]
+
 /-- The warnings: `name:used:limit:exhausted` for each, comma-separated. -/
 def warningsText (warnings : List (String × Int × Int)) : String :=
   ",".intercalate (warnings.map fun warning =>
@@ -84,14 +101,16 @@ def capacity : Array String := Id.run do
         { defaultLimits with maxDeliveries := value }, { defaultLimits with pendingJobs := value },
         { defaultLimits with ceremonySeconds := value }, { defaultLimits with deliverySeconds := value },
         { defaultLimits with anonymousBindings := value }] : List Limits) do
-      out := out.push (row (["limits"] ++ limitsText limits ++ [orThrows (fun _ => "valid") limits.make]))
+      -- The limits that exist are the ones that were given, each in its own place.
+      out := out.push (row (["limits"] ++ limitsText limits ++
+        [orThrows (fun made => ",".intercalate (limitsText made)) limits.make]))
   -- Each retention window at its bounds, the others at their default.
   for value in ([0, 1, oneYear, oneYear + 1, -1] : List Int) do
     for index in ([0, 1, 2, 3, 4] : List Nat) do
       let pick (position : Nat) (standard : Int) : Int := if position = index then value else standard
       let windows : List Int := [pick 0 600, pick 1 3600, pick 2 120, pick 3 86400, pick 4 30]
       out := out.push (row (["retention"] ++ windows.map long ++
-        [orThrows (fun _ => "valid")
+        [orThrows retentionText
           (Retention.make (pick 0 600) (pick 1 3600) (pick 2 120) (pick 3 86400) (pick 4 30))]))
   -- The two records of `BrowserModels.scala` that check a subject, a reference and versions.
   let texts : List Text := [⟨1, 7⟩, ⟨0, 0⟩, ⟨1, 1⟩, ⟨1, 256⟩, ⟨1, 257⟩]
@@ -99,12 +118,16 @@ def capacity : Array String := Id.run do
   for subject in texts do
     for first in versions do
       for second in versions do
-        out := out.push (row ["hostPrincipal", s!"s{subject.n}x{subject.length}", long first, long second,
-          orThrows (fun _ => "valid") (Records.HostPrincipal.make subject first second)])
+        -- A principal that exists gives its stamp: the two versions differ in most rows, so a
+        -- stamp that exchanged them would show. The expiry is not checked, so a missing one stays.
+        for expiresAt in ([some 600, none] : List (Option Int)) do
+          out := out.push (row ["hostPrincipal", subjectText subject, long first, long second,
+            nullable time expiresAt,
+            orThrows stampText ((Records.HostPrincipal.make subject first second expiresAt).map (·.stamp))])
         for reference in texts do
-          out := out.push (row ["browserChallenge", s!"s{subject.n}x{subject.length}", long first,
-            long second, s!"s{reference.n}x{reference.length}",
-            orThrows (fun _ => "valid") (Records.Challenge.make subject first second reference)])
+          out := out.push (row ["browserChallenge", subjectText subject, long first,
+            long second, subjectText reference,
+            orThrows challengeText (Records.Challenge.make subject first second reference)])
   return out
 
 end SpoonbillCore.Tables

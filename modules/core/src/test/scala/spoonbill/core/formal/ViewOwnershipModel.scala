@@ -7,19 +7,26 @@ import spoonbill.core.security.Versions.ViewOwnershipEpoch
 
 /** `ViewOwnership` and `ViewFence` against `ViewOwnership.lean`. */
 private[formal] object ViewOwnershipModel {
-  private val keyPrefix = "6,deviceview"
 
   /**
-   * `v7` is a canonical key, `bad` a text that is no key, `null` a missing one.
-   * The type erases.
+   * `v7` is a canonical key, `bad` and a string is that string, which is no
+   * key, and `null` is a missing one. The type erases, so any text can arrive.
    */
   private def view(text: String): ViewKey = text match {
-    case "null"      => null.asInstanceOf[ViewKey]
-    case "bad"       => "6:deviceview".asInstanceOf[ViewKey]
-    case s"v$number" => ViewKey(DeviceId.fromString("device").get, SessionId.fromString(s"view$number").get)
+    case "null"        => null.asInstanceOf[ViewKey]
+    case s"bad$sample" => string(sample).asInstanceOf[ViewKey]
+    case s"v$number"   => ViewKey(DeviceId.fromString("device").get, SessionId.fromString(s"view$number").get)
   }
 
-  private def show(key: ViewKey): String = s"v${key.value.stripPrefix(keyPrefix)}"
+  /**
+   * `v7` only for the key that `view` reads from `v7`. Any other key is written
+   * in full, so it equals no key of a model.
+   */
+  private def show(key: ViewKey): String = key.value match {
+    case s"6,deviceview$number" if number.nonEmpty && number.forall(_.isDigit) && view(s"v$number") == key =>
+      s"v$number"
+    case other => s"key:${showString(other)}"
+  }
 
   // The epoch type erases to a long, so any long reaches the checks.
   private def epoch(text: String): ViewOwnershipEpoch = long(text).asInstanceOf[ViewOwnershipEpoch]

@@ -17,14 +17,37 @@ def hex4 (unit : Nat) : String :=
 
 /--
 A JVM string: `'` and then its code units. A printable ASCII character other
-than `%` stands for itself; any other unit is `%` and four hexadecimal digits.
+than `%`, `|` and `~` stands for itself; any other unit is `%` and four
+hexadecimal digits. A set of origins separates its strings with `|` and a
+scope its two parts with `~`, so no string holds either.
 -/
 def str (units : Str) : String :=
   "'" ++ String.join (units.map fun unit =>
-    if 33 ≤ unit ∧ unit ≤ 126 ∧ unit ≠ 37 then String.singleton (Char.ofNat unit) else "%" ++ hex4 unit)
+    if 33 ≤ unit ∧ unit ≤ 126 ∧ unit ≠ 37 ∧ unit ≠ 124 ∧ unit ≠ 126 then String.singleton (Char.ofNat unit)
+    else "%" ++ hex4 unit)
+
+/--
+Every ASCII character, and some beyond: the next unit, a no-break space, a
+letter with an accent, two letters that fold to `s` and `k` where case is
+ignored, a full-width `A`, and half a surrogate pair. A rule that is a set of
+characters is asked about each of them, since a sample shows nothing of the
+others.
+-/
+def everyCharacter : List Nat := List.range 128 ++ [128, 160, 233, 0x017F, 0x212A, 0xFF21, 0xD800]
 
 /-- The code units of an ASCII literal. -/
 def units (literal : String) : Str := literal.toList.map Char.toNat
+
+/--
+Texts that are no key, for the tables of the records that hold a key. One has
+no comma. The others have one and break a later rule: a length with a leading
+zero, a session id of two full stops, a second comma, and no text at all. Only
+a text that the model refuses is kept, and the table below asks the Scala code
+about each of them.
+-/
+def malformedKeys : List Str :=
+  ([units "6:deviceview", units "06,deviceview1", units "6,device..", units "6,device,view", []] :
+    List Str).filter fun text => (parse asciiToInt (some text)).isNone
 
 def viewKey : Array String := Id.run do
   let mut out := #[]
@@ -69,7 +92,7 @@ def viewKey : Array String := Id.run do
       some longest, some (longest ++ [121]),
       some (units "129," ++ List.replicate 129 120 ++ [121]),
       some (units "128," ++ List.replicate 128 120), some (units "0128," ++ List.replicate 128 120 ++ [121])]
-  for value in texts do
+  for value in texts ++ malformedKeys.map some do
     out := out.push (row ["parse", nullable str value, found str (parse asciiToInt value)])
   -- The longest key. No decision depends on this number alone: `parse` compares the rebuilt key
   -- with the text. A provider reads it as the width of a stored view id.

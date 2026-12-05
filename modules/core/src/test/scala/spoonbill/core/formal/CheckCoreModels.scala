@@ -2,6 +2,8 @@ package spoonbill.core.formal
 
 import java.nio.file.{Files, Path}
 import scala.jdk.CollectionConverters.*
+import scala.util.Using
+import scala.util.control.NonFatal
 
 /**
  * Compares the Scala code of the core with the Lean models of
@@ -16,7 +18,18 @@ import scala.jdk.CollectionConverters.*
  * apart: the theorems then say nothing about the Scala code.
  */
 object CheckCoreModels {
-  private val tables: Vector[ModelTable] = Vector(
+
+  /**
+   * How the check says that it stopped before it had compared every row,
+   * because the Scala code refused a fixed value that a table is built from.
+   * The probes of the check read this line: it is the only failure without a
+   * differing row that they count as a catch.
+   */
+  val Stopped = "The check stopped before it compared every row"
+
+  // Read when the check runs, not when this object is loaded: a model whose fixed
+  // values the Scala code refuses then fails inside `main`, which can say so.
+  private def tables: Vector[ModelTable] = Vector(
     BasicsModel.versions,
     BasicsModel.deadlines,
     BrowserSlotModel.table,
@@ -37,11 +50,20 @@ object CheckCoreModels {
       case Array(path) => Path.of(path)
       case _           => throw new IllegalArgumentException("usage: CheckCoreModels <directory of tables>")
     }
-    val reports = tables.map(_.check(directory))
+    // Reading the tables builds the fixed values of every model, and checking them runs the core.
+    val reports =
+      try tables.map(_.check(directory))
+      catch {
+        // An object of the models or of the core could not be built: its initializer threw.
+        // A failure of the machine, such as memory that has run out, is an error and not this.
+        case error: ExceptionInInitializerError if error.getCause != null && NonFatal(error.getCause) =>
+          println(s"$Stopped: ${error.getCause.toString.linesIterator.next()}")
+          throw error
+      }
     reports.foreach(report => println(s"${report.name}: ${report.rows} rows, ${report.problems.size} problems"))
     // A table that no Scala check reads would pass without being compared.
-    val printed = Files.list(directory).iterator.asScala.map(_.getFileName.toString).toSet
-    val unread = (printed -- tables.map(table => s"${table.name}.tsv")).toVector.sorted
+    val printed = Using.resource(Files.list(directory))(_.iterator.asScala.map(_.getFileName.toString).toSet)
+    val unread = (printed -- reports.map(report => s"${report.name}.tsv")).toVector.sorted
       .map(file => s"$file: no Scala check reads this table")
     val problems = reports.flatMap(_.problems) ++ unread
     problems.take(30).foreach(println)

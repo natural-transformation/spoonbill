@@ -50,6 +50,10 @@ def sha256Digest : Array String := Id.run do
         let written := heap.write 0 index value
         out := out.push (row ["writeSource", toString index, toString value,
           s!"{hex (written.contents built.internal)}/{hex (written.contents 0)}"])
+        -- The same for a digest that Java code built with the constructor: the copy is the
+        -- constructor's own, not the factory's.
+        out := out.push (row ["constructWriteSource", toString index, toString value,
+          s!"{hex (written.contents built.internal)}/{hex (written.contents 0)}"])
         -- The caller writes into the array that `bytes` returned, then asks again.
         let copy := built.bytes heap
         let changed := copy.1.write copy.2 index value
@@ -71,6 +75,11 @@ def sha256Digest : Array String := Id.run do
         | none => pure ()
         | some (both, two) =>
           out := out.push (row ["equals", toString first, toString second, bool (Digest.equals both one two)])
+  -- A digest equals nothing that is no digest: a missing reference, its own text, its own bytes.
+  for other in ["null", "text", "bytes"] do
+    match digestFrom 1 with
+    | none => pure ()
+    | some (heap, one) => out := out.push (row ["equalsOther", other, bool (one.equalsAny heap .other)])
   -- Two digests that differ in one byte only, at each of the 32 places: the last byte counts
   -- like the first.
   for place in List.range 32 do

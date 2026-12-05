@@ -13,6 +13,19 @@ open Deadlines
 open BrowserSlot (CeremonyId RawCeremonyId usable)
 open Record
 
+/-! ## H1: what a record holds -/
+
+/--
+A ceremony record that exists has a generation from 0 to the last one and a
+purpose of 1 to 96 characters. While it is begun it has no challenge, and
+while it is challenged it has one.
+-/
+theorem valid_fields {record : Record} (valid : record.Valid) :
+    0 ≤ record.generation ∧ record.generation ≤ maxLong ∧ 0 < record.purpose.length ∧
+      record.purpose.length ≤ 96 ∧ (record.phase = .begun → record.challenge = none) ∧
+      (record.phase = .challenged → record.challenge ≠ none) :=
+  valid
+
 /-! ## What each transition does -/
 
 /-- H7: a ceremony validates only for its binding, generation and purpose, strictly before its deadline. -/

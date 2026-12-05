@@ -16,6 +16,23 @@ open Ownership
 private theorem isLong_of_valid {record : Ownership} (valid : record.Valid) : IsLong record.epoch :=
   ⟨by have := minLong_neg; have := valid.1; omega, valid.2.1⟩
 
+/--
+F1: a fence exists only for a canonical view, a present owner and an epoch of
+at least 1, and it holds exactly these.
+-/
+theorem Fence.make_some_iff {view : RawView} {owner : Option Uuid} {epoch : Int} {fence : Fence} :
+    Fence.make view owner epoch = some fence ↔
+      view = .canonical fence.view ∧ owner = some fence.owner ∧ epoch = fence.epoch ∧ 1 ≤ epoch := by
+  obtain ⟨fenceView, fenceOwner, fenceEpoch⟩ := fence
+  unfold Fence.make
+  cases view <;> cases owner <;> simp [RawView.clean]
+  rename_i canonical present
+  constructor
+  · rintro ⟨atLeastOne, rfl, rfl, rfl⟩
+    exact ⟨rfl, rfl, rfl, atLeastOne⟩
+  · rintro ⟨rfl, rfl, rfl, atLeastOne⟩
+    exact ⟨atLeastOne, rfl, rfl, rfl⟩
+
 /-- F6: only the view's binding acquires, only at the epoch it read, and the epoch rises by one. -/
 theorem acquire_ok_iff {record result : Ownership} {binding : Option Digest} {expectedEpoch : Int}
     {newOwner : Option Uuid} (valid : record.Valid) :

@@ -18,6 +18,18 @@ open Presentation
 theorem valid_of_phase {presentation : Presentation} (phase : Phase) :
     ({ presentation with phase } : Presentation).Valid ↔ presentation.Valid := Iff.rfl
 
+/--
+A valid presentation has a complete binding: its connection, region,
+presentation id and audience are present. Its deadline is after its issue
+time, and at most five minutes after it.
+-/
+theorem valid_fields {presentation : Presentation} (valid : presentation.Valid) :
+    presentation.binding.connectionId ≠ none ∧ presentation.binding.regionId ≠ none ∧
+      presentation.binding.presentationId ≠ none ∧ presentation.binding.audience ≠ none ∧
+      presentation.issuedAt < presentation.expiresAt ∧
+      presentation.expiresAt - presentation.issuedAt ≤ maximumLifetime :=
+  ⟨valid.1.1, valid.1.2.1, valid.1.2.2.1, valid.1.2.2.2, valid.2.1, valid.2.2⟩
+
 /-- A presentation is prepared only for a complete binding, a purpose and a lifetime of at most five minutes. -/
 theorem prepare_ok_iff {binding : Option Binding} {purpose : Option Uuid} {issuedAt expiresAt : Option Time}
     {result : Presentation} :

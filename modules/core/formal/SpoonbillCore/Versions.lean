@@ -35,6 +35,9 @@ def next (value : Int) : Except VersionError Int :=
 
 /-! ## A1: a counter is never negative -/
 
+/-- The first value of a counter is 0. -/
+theorem initial_eq : initial = 0 := rfl
+
 theorem initial_isCounter : IsCounter initial := by
   have := maxLong_pos
   unfold IsCounter initial

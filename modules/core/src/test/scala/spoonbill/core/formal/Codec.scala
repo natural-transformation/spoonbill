@@ -54,8 +54,10 @@ private[formal] object Codec {
 
   /**
    * A string is `'` and its UTF-16 code units: a printable ASCII character
-   * other than `%` stands for itself, any other unit is `%` and four
-   * hexadecimal digits. So a table can hold an unpaired surrogate.
+   * other than `%`, `|` and `~` stands for itself, any other unit is `%` and
+   * four hexadecimal digits. So a table can hold an unpaired surrogate, and a
+   * string never holds the `|` between two origins or the `~` between the two
+   * parts of a scope.
    */
   def string(text: String): String = {
     if (!text.startsWith("'")) sys.error(s"Not a string: $text")
@@ -76,7 +78,7 @@ private[formal] object Codec {
 
   def showString(value: String): String =
     "'" + value
-      .map(unit => if (unit >= 33 && unit <= 126 && unit != '%') unit.toString else f"%%${unit.toInt}%04x")
+      .map(unit => if (unit >= 33 && unit <= 126 && !"%|~".contains(unit)) unit.toString else f"%%${unit.toInt}%04x")
       .mkString
 
   /** A Scala `Option` as the JVM passes it: `null`, `-`, `+null` or `+x`. */
@@ -125,19 +127,24 @@ private[formal] object Codec {
    * What a factory with a checking constructor built: `ok:` and the value, or
    * `throws` when the constructor refused its values with
    * `IllegalArgumentException`. Decode the arguments before this call: the
-   * block must hold the Scala code under test and nothing else.
+   * block must hold the Scala code under test and nothing else. The value is
+   * written down after the block has ended, so an exception of `show` is not
+   * read as a refusal of the constructor.
    *
    * A constructor that is called by reflection, as Java code can call a
    * constructor that Scala marks private, wraps its exception once.
    */
-  def built[A](construct: => A)(show: A => String): String =
-    try s"ok:${show(construct)}"
-    catch {
-      case _: IllegalArgumentException => "throws"
-      case wrapped: java.lang.reflect.InvocationTargetException
-          if wrapped.getCause.isInstanceOf[IllegalArgumentException] =>
-        "throws"
-    }
+  def built[A](construct: => A)(show: A => String): String = {
+    val made =
+      try Some(construct)
+      catch {
+        case _: IllegalArgumentException => None
+        case wrapped: java.lang.reflect.InvocationTargetException
+            if wrapped.getCause.isInstanceOf[IllegalArgumentException] =>
+          None
+      }
+    made.fold("throws")(value => s"ok:${show(value)}")
+  }
 
   /**
    * What a factory with an `Option` result returned: `none`, or `some:` and the

@@ -4,18 +4,30 @@ import SpoonbillCore.Prelude
 # Records that check their fields
 
 Model of the constructors of `HostPrincipal` and `BrowserChallenge` in
-`BrowserModels.scala`. Each refuses a value out of range with
-`IllegalArgumentException`. The texts are present here: what the constructors
-do with a missing text is not part of the model.
+`BrowserModels.scala`, and of `HostPrincipal.stamp`. Each constructor refuses
+a value out of range with `IllegalArgumentException`. The texts are present
+here: what the constructors do with a missing text is not part of the model.
 -/
 
 namespace SpoonbillCore.Records
 
-/-- The checked fields of a `HostPrincipal`. Its value and its expiry are not checked. -/
+/--
+A `HostPrincipal` without its value, which no rule reads. The expiry is not
+checked, so it may be missing.
+-/
 structure HostPrincipal where
   subject : Text
   securityVersion : Int
   policyVersion : Int
+  expiresAt : Option Time
+  deriving DecidableEq, Repr
+
+/-- `HostPrincipalStamp`, as a principal that exists gives it: the subject is present. -/
+structure Stamp where
+  subject : Text
+  securityVersion : Int
+  policyVersion : Int
+  expiresAt : Option Time
   deriving DecidableEq, Repr
 
 /-- What the constructor of `HostPrincipal` requires. -/
@@ -27,9 +39,15 @@ instance (principal : HostPrincipal) : Decidable principal.Valid := by
   unfold HostPrincipal.Valid; infer_instance
 
 /-- The `HostPrincipal` constructor: `none` when it throws `IllegalArgumentException`. -/
-def HostPrincipal.make (subject : Text) (securityVersion policyVersion : Int) : Option HostPrincipal :=
-  let principal : HostPrincipal := { subject, securityVersion, policyVersion }
+def HostPrincipal.make (subject : Text) (securityVersion policyVersion : Int) (expiresAt : Option Time) :
+    Option HostPrincipal :=
+  let principal : HostPrincipal := { subject, securityVersion, policyVersion, expiresAt }
   if principal.Valid then some principal else none
+
+/-- `HostPrincipal.stamp`: the subject, both versions and the expiry, each in its own place. -/
+def HostPrincipal.stamp (principal : HostPrincipal) : Stamp :=
+  { subject := principal.subject, securityVersion := principal.securityVersion,
+    policyVersion := principal.policyVersion, expiresAt := principal.expiresAt }
 
 /-- The fields of a `BrowserChallenge`. -/
 structure Challenge where
@@ -54,9 +72,9 @@ def Challenge.make (subject : Text) (credentialVersion policyVersion : Int) (ref
 
 /-- L3: a host principal that exists has a subject of 1 to 256 characters and versions that are not negative. -/
 theorem HostPrincipal.make_some_iff {subject : Text} {securityVersion policyVersion : Int}
-    {principal : HostPrincipal} :
-    HostPrincipal.make subject securityVersion policyVersion = some principal ↔
-      principal = { subject, securityVersion, policyVersion } ∧ principal.Valid := by
+    {expiresAt : Option Time} {principal : HostPrincipal} :
+    HostPrincipal.make subject securityVersion policyVersion expiresAt = some principal ↔
+      principal = { subject, securityVersion, policyVersion, expiresAt } ∧ principal.Valid := by
   unfold HostPrincipal.make
   simp only
   split
@@ -68,6 +86,20 @@ theorem HostPrincipal.make_some_iff {subject : Text} {securityVersion policyVers
     constructor
     · intro h; cases h
     · rintro ⟨rfl, valid⟩; exact absurd valid invalid
+
+/--
+L3: the stamp of a principal that exists carries its subject, its two
+versions and its expiry unchanged, so its subject has 1 to 256 characters and
+its versions are not negative.
+-/
+theorem HostPrincipal.stamp_of_made {subject : Text} {securityVersion policyVersion : Int}
+    {expiresAt : Option Time} {principal : HostPrincipal}
+    (made : HostPrincipal.make subject securityVersion policyVersion expiresAt = some principal) :
+    principal.stamp = { subject, securityVersion, policyVersion, expiresAt } ∧
+      0 < principal.stamp.subject.length ∧ principal.stamp.subject.length ≤ 256 ∧
+      0 ≤ principal.stamp.securityVersion ∧ 0 ≤ principal.stamp.policyVersion := by
+  obtain ⟨rfl, valid⟩ := HostPrincipal.make_some_iff.mp made
+  exact ⟨rfl, valid⟩
 
 /-- L3: a challenge that exists has a subject and a reference of 1 to 256 characters and versions that are not negative. -/
 theorem Challenge.make_some_iff {subject reference : Text} {credentialVersion policyVersion : Int}
@@ -85,5 +117,19 @@ theorem Challenge.make_some_iff {subject reference : Text} {credentialVersion po
     constructor
     · intro h; cases h
     · rintro ⟨rfl, valid⟩; exact absurd valid invalid
+
+/--
+L3 in the challenge's own terms: one that exists holds the values it was
+given, with a subject and a reference of 1 to 256 characters and versions that
+are not negative.
+-/
+theorem Challenge.fields_of_made {subject reference : Text} {credentialVersion policyVersion : Int}
+    {challenge : Challenge}
+    (made : Challenge.make subject credentialVersion policyVersion reference = some challenge) :
+    challenge = { subject, credentialVersion, policyVersion, reference } ∧
+      0 < subject.length ∧ subject.length ≤ 256 ∧ 0 < reference.length ∧ reference.length ≤ 256 ∧
+      0 ≤ credentialVersion ∧ 0 ≤ policyVersion := by
+  obtain ⟨rfl, valid⟩ := Challenge.make_some_iff.mp made
+  exact ⟨rfl, valid⟩
 
 end SpoonbillCore.Records

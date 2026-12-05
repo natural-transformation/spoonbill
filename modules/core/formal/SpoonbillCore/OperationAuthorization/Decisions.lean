@@ -13,6 +13,18 @@ open Deadlines
 open InvocationDecision (ReservationPolicy)
 open Grant
 
+/-! ## D1: what a grant holds -/
+
+/--
+A valid grant has a complete binding: its subject, realm, session, purpose
+and resource scope are present, and its security generation is not negative.
+-/
+theorem valid_binding {grant : Grant} (valid : grant.Valid) :
+    grant.binding.subjectId ≠ none ∧ grant.binding.realmId ≠ none ∧ grant.binding.sessionId ≠ none ∧
+      0 ≤ grant.binding.securityGeneration ∧ grant.binding.purpose ≠ none ∧
+      grant.binding.resourceScope ≠ none :=
+  valid
+
 /-! ## What each decision does -/
 
 /-- D12: every decision that takes an invocation id refuses a missing one first, whatever the state. -/

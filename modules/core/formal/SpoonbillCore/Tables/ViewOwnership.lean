@@ -1,5 +1,5 @@
 import SpoonbillCore.ViewOwnership
-import SpoonbillCore.Tables.Codec
+import SpoonbillCore.Tables.ViewKey
 
 /-! # Table of `ViewOwnership` and `ViewFence` -/
 
@@ -18,11 +18,14 @@ def ownershipError : OwnershipError → String
 
 def view (value : View) : String := s!"v{value.n}"
 
-/-- A view key as the JVM passes it: `null`, `bad` for a text that is no key, or the key. -/
-def rawView : RawView → String
-  | .missing => "null"
-  | .malformed => "bad"
-  | .canonical value => view value
+/--
+A view key as the JVM passes it, with its text: `null`, `bad` and a text that
+is no key, or the key. The model of the ownership knows one value that is no
+key, and the table gives it each text of `malformedKeys` in turn.
+-/
+def rawViews : List (RawView × String) :=
+  [(.missing, "null")] ++ malformedKeys.map (fun text => (.malformed, "bad" ++ str text)) ++
+    [(.canonical ⟨1⟩, view ⟨1⟩), (.canonical ⟨2⟩, view ⟨2⟩)]
 
 def fence (value : Fence) : String := s!"{view value.view}/{uuid value.owner}/{long value.epoch}"
 
@@ -31,39 +34,43 @@ def ownership (value : Ownership) : String :=
 
 def viewOwnership : Array String := Id.run do
   let mut out := #[]
-  let rawViews : List RawView := [.missing, .malformed, .canonical ⟨1⟩, .canonical ⟨2⟩]
   let bindings : List (Option Digest) := [none, some ⟨1⟩, some ⟨2⟩]
   let epochs : List Int := [minLong, -1, 0, 1, 2, maxLong - 1, maxLong]
   let owners : List (Option Uuid) := [none, some ⟨1⟩, some ⟨2⟩, some ⟨3⟩]
   let rawOwners : List (RawOption Uuid) := [.null, .none, .some none, .some (some ⟨1⟩)]
-  -- Every valid record of one view and one binding.
+  -- Every valid record of one view and one binding, and some of another view and another
+  -- binding: a decision that read the binding or the view of the first would answer wrongly there.
   let records : List Ownership :=
-    (([0, 1, 2, maxLong - 1, maxLong] : List Int).flatMap fun epoch =>
+    ((([0, 1, 2, maxLong - 1, maxLong] : List Int).flatMap fun epoch =>
       ([none, some ⟨1⟩, some ⟨2⟩] : List (Option Uuid)).map fun owner =>
-        ({ view := ⟨1⟩, binding := ⟨1⟩, epoch, owner } : Ownership)).filter fun record => decide record.Valid
+        ({ view := ⟨1⟩, binding := ⟨1⟩, epoch, owner } : Ownership)) ++
+      (([0, 2, maxLong] : List Int).flatMap fun epoch =>
+        ([none, some ⟨2⟩] : List (Option Uuid)).map fun owner =>
+          ({ view := ⟨2⟩, binding := ⟨2⟩, epoch, owner } : Ownership))).filter fun record => decide record.Valid
   -- Fences of both views, three owners and every epoch a fence can have.
   let fences : List (Option Fence) :=
     none :: (([⟨1⟩, ⟨2⟩] : List View).flatMap fun fenceView =>
       ([⟨1⟩, ⟨2⟩, ⟨3⟩] : List Uuid).flatMap fun owner =>
         ([1, 2, 3, maxLong - 1, maxLong] : List Int).map fun epoch =>
           some ({ view := fenceView, owner, epoch } : Fence))
-  for value in rawViews do
-    for owner in owners.take 2 do
+  -- The factories, each with two bindings and two owners: a record must hold the ones it was given.
+  for (value, shown) in rawViews do
+    for owner in owners.take 3 do
       for epoch in epochs do
-        out := out.push (row ["newFence", rawView value, nullable uuid owner, long epoch,
+        out := out.push (row ["newFence", shown, nullable uuid owner, long epoch,
           orThrows fence (Fence.make value owner epoch)])
-    for binding in bindings.take 2 do
+    for binding in bindings do
       for floor in epochs do
-        out := out.push (row ["create", rawView value, nullable digest binding, long floor,
+        out := out.push (row ["create", shown, nullable digest binding, long floor,
           orThrows ownership (create value binding floor)])
-        for owner in owners.take 2 do
-          out := out.push (row ["firstClaim", rawView value, nullable digest binding, long floor,
+        for owner in owners.take 3 do
+          out := out.push (row ["firstClaim", shown, nullable digest binding, long floor,
             nullable uuid owner, except ownershipError ownership (firstClaim value binding floor owner)])
         for owner in rawOwners do
-          out := out.push (row ["reconstitute", rawView value, nullable digest binding, long floor,
+          out := out.push (row ["reconstitute", shown, nullable digest binding, long floor,
             rawOption uuid owner, found ownership (reconstitute value binding floor owner)])
           -- The constructor, as the case-class mirror calls it: it refuses what `reconstitute` refuses.
-          out := out.push (row ["construct", rawView value, nullable digest binding, long floor,
+          out := out.push (row ["construct", shown, nullable digest binding, long floor,
             rawOption uuid owner, orThrows ownership (reconstitute value binding floor owner)])
   for record in records do
     out := out.push (row ["fence", ownership record, except ownershipError fence record.fence])

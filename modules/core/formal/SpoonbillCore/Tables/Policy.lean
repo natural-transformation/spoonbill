@@ -91,7 +91,15 @@ def originSamples : List OriginSample :=
     originSample "http://LOCALHOST" (some (plainUri .http (some .other) (-1))),
     originSample "https://ex_ample.test" (some (plainUri .https none (-1))),
     originSample "" (some (plainUri .other none (-1))),
-    originSample "mailto:a@b.example" (some (plainUri .other none (-1)))]
+    originSample "mailto:a@b.example" (some (plainUri .other none (-1))),
+    -- Texts that are not the form a browser sends, and that the rule accepts all the same: an
+    -- empty port, a port with a leading zero, a host in capitals, a host with a last full stop.
+    -- `java.net.URI` reads no port, the port 443, and the host as it is written.
+    originSample "https://app.example:" (some (plainUri .https (some .other) (-1))),
+    originSample "https://app.example:0443" (some (plainUri .https (some .other) 443)),
+    originSample "https://APP.EXAMPLE" (some (plainUri .https (some .other) (-1))),
+    originSample "https://app.example." (some (plainUri .https (some .other) (-1))),
+    originSample "http://localhost:" (some (plainUri .http (some .loopback) (-1)))]
 
 def redirectSample (literal : String) (parsesRelative : Bool) : Redirect := { text := units literal, parsesRelative }
 
@@ -123,11 +131,9 @@ def configurationRows (scope : Option ScopeText) (bindingName sessionName : Opti
     (origins : Option (List OriginSample)) (secure : Bool) (maxAge : Int) (redirect : Option Redirect)
     (pending percent : Int) : Array String :=
   let configuration : Configuration :=
-    { scope, maxPendingOperations := pending, capacityWarningPercent := percent,
-      policy :=
-        { bindingCookieName := bindingName, sessionCookieName := sessionName,
-          allowedOrigins := origins.map fun samples => samples.map (·.uri), secureCookies := secure,
-          cookieMaxAgeSeconds := maxAge, logoutRedirect := .some redirect } }
+    { scope, allowedOrigins := origins.map fun samples => samples.map (·.uri), bindingCookieName := bindingName,
+      sessionCookieName := sessionName, secureCookies := secure, cookieMaxAgeSeconds := maxAge,
+      maxPendingOperations := pending, logoutRedirect := redirect, capacityWarningPercent := percent }
   let cells : List String :=
     [nullable scopeText scope, nullable str bindingName, nullable str sessionName, originSet origins,
       bool secure, long maxAge, nullable (fun value => str value.text) redirect, long pending, long percent]
@@ -148,11 +154,19 @@ def browserPolicy : Array String := Id.run do
       some (List.replicate 42 97 ++ [46]), some (List.replicate 44 97), some (List.replicate 42 97 ++ [32]),
       some (List.replicate 42 97 ++ [233]), some (List.replicate 42 97 ++ [10])] : List (Option Str)) do
     out := out.push (row ["token", nullable str value, bool (decide (IsToken value))])
+  -- Every character in the first and in the last place of a token.
+  for unit in everyCharacter do
+    for value in ([unit :: List.replicate 42 97, List.replicate 42 97 ++ [unit]] : List Str) do
+      out := out.push (row ["token", str value, bool (decide (IsToken (some value)))])
   for value in ([none, some [], some (units "a"), some (units "A"), some (units "1a"), some (units "a1"),
       some (97 :: List.replicate 63 122), some (97 :: List.replicate 64 122), some (units "a b"),
       some (units "a.b-c_d9"), some (units "aB"), some [233], some [97, 10], some (units "region")] :
       List (Option Str)) do
     out := out.push (row ["name", nullable str value, except sensitiveError str (parseName value)])
+  -- Every character as the first of a name, after the first, and as the last of the longest name.
+  for unit in everyCharacter do
+    for value in ([[unit], [97, unit], 97 :: List.replicate 62 122 ++ [unit]] : List Str) do
+      out := out.push (row ["name", str value, except sensitiveError str (parseName (some value))])
   for sample in originSamples do
     out := out.push (row ["uri", nullable str sample.text, found uriText sample.uri])
   for redirect in redirectSamples do
@@ -223,6 +237,12 @@ def browserPolicy : Array String := Id.run do
       List (Option Str)) do
     out := out.push (alone name standardSession 3600)
     out := out.push (alone standardBinding name 3600)
+  -- Every character in the first and in the last place of each cookie name. A cookie header
+  -- separates on `;`, `=`, `,` and the space, and no name may hold one of them.
+  for unit in everyCharacter do
+    for name in ([[unit, 120], [120, unit]] : List Str) do
+      out := out.push (alone (some name) standardSession 3600)
+      out := out.push (alone standardBinding (some name) 3600)
   let scopes : List (Option ScopeText) :=
     [some ⟨some (units "realm"), some (units "browser")⟩, none, some ⟨none, some (units "browser")⟩,
       some ⟨some (units "realm"), some []⟩, some ⟨some (units "realm"), some (List.replicate 96 97)⟩,
@@ -232,7 +252,12 @@ def browserPolicy : Array String := Id.run do
       -- Each part at its shortest, and the realm at its longest and one past it.
       some ⟨some (units "r"), some (units "browser")⟩, some ⟨some (units "realm"), some (units "b")⟩,
       some ⟨some (List.replicate 96 97), some (units "browser")⟩,
-      some ⟨some (List.replicate 97 97), some (units "browser")⟩]
+      some ⟨some (List.replicate 97 97), some (units "browser")⟩,
+      -- What the rows above have for one part only: an empty realm, a missing namespace, a
+      -- namespace with a space, and the full stop, the last letters and the zero in each part.
+      some ⟨some [], some (units "browser")⟩, some ⟨some (units "realm"), none⟩,
+      some ⟨some (units "realm"), some (units "bad scope")⟩,
+      some ⟨some (units "Zz.0"), some (units "browser")⟩, some ⟨some (units "realm"), some (units "Zz.0")⟩]
   let settings : List (Option Str × Option (List OriginSample) × Option Redirect) :=
     [(some (units "spoonbill_binding"), some [exactOrigin], some (redirectSample "/" true)),
       (some (units "deviceId"), some [exactOrigin], some (redirectSample "/" true)),
@@ -243,6 +268,12 @@ def browserPolicy : Array String := Id.run do
       for percent in ([80, 0, 1, 99, 100, -1] : List Int) do
         for (bindingName, origins, redirect) in settings do
           out := out ++ configurationRows scope bindingName standardSession origins true 3600 redirect pending percent
+  -- Every character in the first and in the last place of each part of a scope.
+  for unit in everyCharacter do
+    for part in ([[unit, 120], [120, unit]] : List Str) do
+      for scope in ([⟨some part, some (units "browser")⟩, ⟨some (units "realm"), some part⟩] : List ScopeText) do
+        out := out ++ configurationRows (some scope) standardBinding standardSession (some [exactOrigin]) true
+          3600 (some (redirectSample "/" true)) 256 80
   -- Valid settings in which every value differs from its default and from the other values. A
   -- factory that replaced one of them, or took one for another, would return other settings than
   -- it was given. The cookies are secure, then not secure on a loopback origin.

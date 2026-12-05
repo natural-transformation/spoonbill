@@ -204,6 +204,9 @@ theorem warnings_some_iff {usage : Usage} {atPercent : Int} {result : List (Stri
     · intro h; cases h
     · rintro ⟨inRange, _⟩; exact absurd inRange outside
 
+/-- The largest limit is the largest `Int` of Scala. -/
+theorem maxInt_eq : maxInt = 2 ^ 31 - 1 := by decide
+
 /-! ## L: limits and retention windows are valid by construction -/
 
 theorem Retention.make_some_iff {idleBinding idleView history maxSession workInterval : Int}
@@ -234,6 +237,28 @@ theorem Limits.make_some_iff {limits result : Limits} :
     constructor
     · intro h; cases h
     · rintro ⟨_, valid⟩; exact absurd valid invalid
+
+/--
+L1 in numbers: a retention policy that exists holds the five windows it was
+given, each from 1 second to 31536000 seconds, which is one year.
+-/
+theorem Retention.windows_of_made {idleBinding idleView history maxSession workInterval : Int}
+    {policy : Retention}
+    (made : Retention.make idleBinding idleView history maxSession workInterval = some policy) :
+    policy = ⟨idleBinding, idleView, history, maxSession, workInterval⟩ ∧
+      (0 < idleBinding ∧ idleBinding ≤ 31536000) ∧ (0 < idleView ∧ idleView ≤ 31536000) ∧
+      (0 < history ∧ history ≤ 31536000) ∧ (0 < maxSession ∧ maxSession ≤ 31536000) ∧
+      (0 < workInterval ∧ workInterval ≤ 31536000) := by
+  obtain ⟨rfl, valid⟩ := Retention.make_some_iff.mp made
+  exact ⟨rfl, valid⟩
+
+/-- L2 in the limits' own terms: limits that exist are the ones that were given, and each of the eleven is positive. -/
+theorem Limits.positive_of_made {limits result : Limits} (made : limits.make = some result) :
+    result = limits ∧ 0 < limits.retainedCeremonies ∧ 0 < limits.ceremoniesPerBinding ∧
+      0 < limits.retainedBindings ∧ 0 < limits.retainedViews ∧ 0 < limits.activeViewsPerBinding ∧
+      0 < limits.deliveryMaterials ∧ 0 < limits.maxDeliveries ∧ 0 < limits.pendingJobs ∧
+      0 < limits.anonymousBindings ∧ 0 < limits.ceremonySeconds ∧ 0 < limits.deliverySeconds :=
+  Limits.make_some_iff.mp made
 
 /-- Every limit that the warnings read is positive, so each threshold is in range. -/
 theorem Limits.resources_in_range {usage : Usage} {atPercent : Int} (valid : usage.limits.Valid)

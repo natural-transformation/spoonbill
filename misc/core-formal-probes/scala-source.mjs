@@ -92,12 +92,14 @@ export function change(path, text, from, to, replacement, note) {
 /**
  * Gives each change the name that unreachable.json knows it by: its file, its
  * line of source, what it changes, and its place among equal changes of equal
- * lines. A line number would change with every edit above it.
+ * lines. A line number would change with every edit above it. The file is
+ * named from `directory`: the Scala sources of the core, unless the changes
+ * are of other sources.
  */
-export function named(changes) {
+export function named(changes, directory = sources) {
   const seen = new Map();
   return changes.map((one, index) => {
-    const base = `${relative(sources, one.path)}\n${one.source}\n${one.note}`;
+    const base = `${relative(directory, one.path)}\n${one.source}\n${one.note}`;
     const occurrence = (seen.get(base) ?? 0) + 1;
     seen.set(base, occurrence);
     return {...one, number: index + 1, name: `${base}\n${occurrence}`};

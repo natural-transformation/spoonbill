@@ -105,6 +105,9 @@ theorem history_identity {presentation result : Presentation} (history : Star St
     obtain ⟨binding, purpose, issuedAt, expiresAt, _⟩ := last.kinds
     exact ⟨binding.trans ih.1, purpose.trans ih.2.1, issuedAt.trans ih.2.2.1, expiresAt.trans ih.2.2.2⟩
 
+/-- The longest lifetime is five minutes, counted in nanoseconds as the instants are. -/
+theorem maximumLifetime_eq : maximumLifetime = 5 * 60 * 1000000000 := by decide
+
 /-- A presentation lives for at most five minutes. -/
 theorem lifetime_bounded {presentation : Presentation} (valid : presentation.Valid) :
     presentation.expiresAt - presentation.issuedAt ≤ maximumLifetime :=

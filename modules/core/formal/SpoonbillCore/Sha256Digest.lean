@@ -81,6 +81,17 @@ def Digest.bytes (digest : Digest) (heap : Heap) : Heap × Ref := heap.allocate 
 def Digest.equals (heap : Heap) (first second : Digest) : Bool :=
   decide (heap.contents first.internal = heap.contents second.internal)
 
+/-- What `equals` may be given: a digest, or anything else, which includes a missing reference. -/
+inductive Argument where
+  | digest (value : Digest)
+  | other
+  deriving DecidableEq, Repr
+
+/-- `equals` for any argument: a digest equals nothing that is no digest. -/
+def Digest.equalsAny (digest : Digest) (heap : Heap) : Argument → Bool
+  | .digest value => Digest.equals heap digest value
+  | .other => false
+
 /-- `toString` -/
 def Digest.render (_ : Digest) : String := "Sha256Digest(<redacted>)"
 
@@ -151,6 +162,14 @@ theorem write_elsewhere (heap : Heap) (digest : Digest) {target : Ref} (other : 
     (heap.write target index value).contents digest.internal = heap.contents digest.internal := by
   simp [Heap.write, Ne.symm other]
 
+/--
+A write does change the array it is aimed at: the byte at its index. So the
+claims below are about writes that take effect.
+-/
+theorem write_target (heap : Heap) (target : Ref) (index value : Nat) :
+    (heap.write target index value).contents target = (heap.contents target).set index value := by
+  simp [Heap.write]
+
 /-- What a caller holds: a heap, and the references it knows. -/
 structure World where
   heap : Heap
@@ -174,6 +193,16 @@ inductive Act (digest : Digest) : World → World → Prop where
 def Sealed (digest : Digest) (world : World) : Prop :=
   digest.internal < world.heap.next ∧ digest.internal ∉ world.known ∧
     ∀ ref ∈ world.known, ref < world.heap.next
+
+/--
+What sealed means, in full: the digest's array exists, no reference of the
+caller names it, and every reference of the caller names an array that exists.
+-/
+theorem sealed_iff (digest : Digest) (world : World) :
+    Sealed digest world ↔
+      digest.internal < world.heap.next ∧ digest.internal ∉ world.known ∧
+        ∀ ref ∈ world.known, ref < world.heap.next :=
+  Iff.rfl
 
 /-- Right after construction the digest is sealed: its array is new, so no caller reference names it. -/
 theorem make_sealed {heap result : Heap} {source : Ref} {digest : Digest} {known : List Ref}
@@ -264,6 +293,14 @@ theorem equal_of_same_bytes {heap middle result : Heap} {source other : Ref} {fi
   intro differs
   rw [if_neg differs] at same
   exact same
+
+/-- A digest equals an argument only when that is a digest with the same bytes. -/
+theorem equalsAny_iff (digest : Digest) (heap : Heap) (argument : Argument) :
+    digest.equalsAny heap argument = true ↔
+      ∃ value, argument = .digest value ∧ heap.contents digest.internal = heap.contents value.internal := by
+  cases argument with
+  | digest value => simp [Digest.equalsAny, equals_iff]
+  | other => simp [Digest.equalsAny]
 
 /-- The text of a digest is the same for every digest: it shows nothing of the bytes. -/
 theorem render_constant (first second : Digest) : first.render = second.render := rfl
