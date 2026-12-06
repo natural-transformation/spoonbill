@@ -12,7 +12,6 @@ import scala.util.Try
  * authority.
  */
 object BrowserPolicyValidation {
-  private val loopbackHosts = Set("localhost", "127.0.0.1", "[::1]")
 
   /**
    * A binding or session token: 32 random bytes in URL-safe Base64 without
@@ -47,7 +46,7 @@ object BrowserPolicyValidation {
       Option.when(cookieMaxAgeSeconds <= 0 || cookieMaxAgeSeconds > 31536000L)("Invalid cookie lifetime"),
       Option.when(origins.isEmpty)("Browser authentication requires explicit origins"),
       Option.when(!origins.forall(origin(_, secureCookies)))(
-        "Origins must be exact HTTPS origins; insecure mode is loopback only"
+        "Origins must be exact HTTPS origins, written as a browser sends them; insecure mode is loopback only"
       ),
       Option.when(logoutRedirect == null || !logoutRedirect.forall(originRelativePath))(
         "Logout redirect must be an origin-relative path"
@@ -57,14 +56,9 @@ object BrowserPolicyValidation {
 
   private def cookieName(value: String): Boolean = value != null && value.matches("[A-Za-z0-9_-]{1,80}")
 
+  // An origin as a browser writes it (`BrowserOrigin`), and one that the cookie setting allows.
   private def origin(value: String, secureCookies: Boolean): Boolean =
-    Try(new URI(value)).toOption.exists { uri =>
-      val loopback = loopbackHosts.contains(uri.getHost)
-      val scheme   = uri.getScheme == "https" || (!secureCookies && loopback && uri.getScheme == "http")
-      scheme && uri.getHost != null && uri.getRawUserInfo == null &&
-      Option(uri.getRawPath).forall(_.isEmpty) && uri.getRawQuery == null && uri.getRawFragment == null &&
-      (uri.getPort == -1 || (uri.getPort > 0 && uri.getPort <= 65535)) && (secureCookies || loopback)
-    }
+    BrowserOrigin.parse(value).exists(_.allowedWith(secureCookies))
 
   private def originRelativePath(value: String): Boolean =
     value != null && value.startsWith("/") && !value.startsWith("//") && !value.exists(c => c == '\\' || c <= ' ') &&

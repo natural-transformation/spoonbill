@@ -15,10 +15,10 @@
   },
   {
     "table": "browser-policy",
-    "operation": "uri",
+    "operation": "allowedWith",
     "parts": ["1#characters"],
     "state": "some characters never decide",
-    "why": "The rule on an origin is no set of characters. `java.net.URI` reads the text, and the model decides from the parts that it reads. These rows hold what it reads for each origin of the tables."
+    "why": "`allowedWith` is asked about origins that `parse` accepted, and reads their scheme and their host. The rows of `origin` and `constructOrigin` ask about every character in the first and the last place of each part of an origin."
   },
   {
     "table": "browser-policy",

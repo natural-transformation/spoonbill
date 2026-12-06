@@ -47,4 +47,45 @@ class BrowserPolicyValidationSpec extends AnyFlatSpec with Matchers {
     errors(redirect = null) should have size 1
     errors(origins = null) shouldBe Vector("Browser authentication requires explicit origins")
   }
+
+  it should "allow an origin only as a browser writes it" in {
+    def allowed(origin: String, secure: Boolean = true) = errors(origins = Set(origin), secure = secure).isEmpty
+    Vector(
+      "https://app.example",
+      "https://app.example:8443",
+      "https://xn--bcher-kva.example",
+      "https://a-b.example",
+      "https://127.0.0.1",
+      "https://[2001:db8::1]",
+      // A last label that starts with a digit and is no number: a browser sends it as written.
+      "https://host.3com"
+    ).foreach(origin => withClue(origin)(allowed(origin) shouldBe true))
+    Vector("http://localhost:3000", "http://[::1]:8080", "http://127.0.0.1", "https://localhost")
+      .foreach(origin => withClue(origin)(allowed(origin, secure = false) shouldBe true))
+    // A browser writes none of these: no empty, padded or default port, no capital, no last full
+    // stop, no IPv4 address in another form, no IPv6 address that is not in its shortest form.
+    Vector(
+      "https://app.example:",
+      "https://app.example:0443",
+      "https://app.example:443",
+      "https://APP.EXAMPLE",
+      "https://app.example.",
+      "https://app.example.0x10",
+      "https://app.0x",
+      "https://1.2.3.0x4",
+      "https://0127.0.0.1",
+      "https://2130706433",
+      "https://127.1",
+      "https://[0:0:0:0:0:0:0:1]",
+      "https://[::01]",
+      "https://[2001:DB8::1]",
+      "https://[::ffff:1.2.3.4]",
+      "https://[fe80::1%25eth0]",
+      "https://my_app.example",
+      "https://-app.example",
+      "https://" + ("a" * 64) + ".example"
+    ).foreach(origin => withClue(origin)(allowed(origin) shouldBe false))
+    Vector("http://localhost:", "http://localhost:80", "http://app.example")
+      .foreach(origin => withClue(origin)(allowed(origin, secure = false) shouldBe false))
+  }
 }

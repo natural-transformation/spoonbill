@@ -7,8 +7,9 @@ by row. [Models, proofs and tables](../../modules/core/formal/README.md)
 Each half can have holes. The tables are a test, so a change of the Scala code
 may pass them. The theorems are a list, so a rule of a model may stand in no
 theorem. These probes look for both. Each one makes a change that the check
-ought to notice, runs the check, and says whether it did. One of them makes
-no change: it reads the tables and says what they never ask.
+ought to notice, runs the check, and says whether it did. Two of them make no
+change: one reads the tables and says what they never ask, and one asks a URL
+engine whether a browser sends each origin that the tables accept.
 
 | Probe | What it changes | What must happen |
 | --- | --- | --- |
@@ -16,6 +17,7 @@ no change: it reads the tables and says what they never ask.
 | [condition-sweep.mjs](condition-sweep.mjs) | Every condition in those sources, dropped. | A table differs: a row depends on that condition alone. |
 | [scala-mutants.mjs](scala-mutants.mjs) | One planted defect of [scala-mutants.json](scala-mutants.json) at a time. | A table differs. |
 | [table-parts.mjs](table-parts.mjs) | Nothing. It reads the printed tables. | Every part of an input decides a row: two rows differ in it alone, and the model answers them differently. And every ASCII character decides a row in the first and in the last place of a text. |
+| [origin-soundness.mjs](origin-soundness.mjs) | Nothing. It reads the printed policy table and asks the `URL` class of Node. | Every origin that the model accepts is the origin that the engine sends for it, except one with a label of [origin-exceptions.json](origin-exceptions.json), each with its reason. |
 | [model-sweep.mjs](model-sweep.mjs) | Every condition in the Lean models, dropped, and every bound in them, moved by one step, in a copy of the models. | A proof breaks: a theorem depends on that condition or that bound alone. |
 | [lean-mutants.mjs](lean-mutants.mjs) | One planted defect of [lean-mutants.json](lean-mutants.json) at a time, in a copy of the models. | A proof breaks: the theorems pin the model. |
 | [check-the-checks.sh](check-the-checks.sh) | One fault at a time in a copy of the proofs or the catalogue. | The verification script refuses it, in the step that is meant to. |
@@ -38,6 +40,7 @@ nix develop .#formal --no-write-lock-file --command bash scripts/verify-core-for
 
 ```sh
 nix develop --no-write-lock-file --command node misc/core-formal-probes/table-parts.mjs
+nix develop --no-write-lock-file --command node misc/core-formal-probes/origin-soundness.mjs
 nix develop --no-write-lock-file --command node misc/core-formal-probes/scala-mutants.mjs
 nix develop --no-write-lock-file --command node misc/core-formal-probes/boundary-sweep.mjs
 nix develop --no-write-lock-file --command node misc/core-formal-probes/condition-sweep.mjs

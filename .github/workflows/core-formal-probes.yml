@@ -68,6 +68,10 @@ jobs:
       # It reads the tables alone: no sbt, and a few seconds.
       run: nix develop --no-write-lock-file --command node misc/core-formal-probes/table-parts.mjs
 
+    - name: Check that a browser sends every accepted origin as written
+      # It asks the URL engine of Node about each origin that the printed table accepts.
+      run: nix develop --no-write-lock-file --command node misc/core-formal-probes/origin-soundness.mjs
+
     - name: Plant each listed defect in the Scala sources
       run: nix develop --no-write-lock-file --command node misc/core-formal-probes/scala-mutants.mjs
 

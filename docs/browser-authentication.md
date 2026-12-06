@@ -62,8 +62,16 @@ authentication does not enable them automatically. Since 6.0.0, custom
 [application-state initialization contract](clustered-browser-authentication.md#custom-session-guard-initialization).
 The coordinator supplies that contract for its own guards.
 
-Use exact HTTPS origins and secure cookies for deployments. The configuration
-permits insecure HTTP only for explicit loopback origins. Scope must match the
+Use exact HTTPS origins and secure cookies for deployments. Write each origin
+as a browser sends it in the `Origin` header, since a request's header is
+compared with it as a text: `https://app.example`, not
+`https://app.example:443`, `https://APP.example` or `https://app.example/`.
+The configuration refuses every other spelling (`BrowserOrigin` states the
+rule). It also refuses three that browsers do send: a host with an underscore
+or a last full stop, and a label of more than 63 characters. A label that
+starts with `xn--` is checked as ASCII only, so write an internationalized
+name in its Punycode form. The configuration permits insecure HTTP only for
+loopback origins (`localhost`, `127.0.0.1` or `[::1]`). Scope must match the
 provider's realm and cookie namespace. Cookie names, origins, WebSocket settings
 and provider capabilities are checked before serving requests.
 

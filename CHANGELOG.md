@@ -44,6 +44,18 @@ what an application changes.
   a row is public and takes no deadline; `recover` takes the slot.
   `JdbcBrowserPersistence` reads the successor and the deadline from its
   replacement row: no schema change.
+- **Allowed origins are written as a browser sends them.** The new
+  `BrowserOrigin.parse`, a parser of the core's own, reads each allowed origin
+  in place of `java.net.URI`, and accepts it only in the form a browser sends:
+  a lower-case scheme and host, a port only when it is not the default and
+  without a leading zero, an IPv4 address as four decimal octets, an IPv6
+  address in its shortest form. Configurations with `https://app.example:443`,
+  `https://APP.example`, `https://app.example.` or a non-canonical IP address
+  started and then refused every browser; they are refused at start now, as is
+  a label of more than 63 characters. `https://host.3com`, which
+  `java.net.URI` refused, is accepted. A check in the probes asks a URL
+  Standard engine whether a browser sends each accepted origin of the tables
+  as written.
 
 The Lean models of `modules/core` hold these checks, with a theorem for each
 and rows in the decision tables.

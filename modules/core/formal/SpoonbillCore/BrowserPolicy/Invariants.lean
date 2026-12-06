@@ -1,4 +1,5 @@
 import SpoonbillCore.BrowserPolicy
+import SpoonbillCore.BrowserOrigin.Invariants
 
 /-!
 # Browser policy and configuration: invariants
@@ -79,45 +80,62 @@ theorem Configuration.create_error_iff {configuration : Configuration} {found : 
 
 /-! ## M2 to M4: what a valid configuration guarantees -/
 
-/-- With secure cookies every allowed origin is an exact HTTPS origin. -/
+/--
+An allowed origin is one that `BrowserOrigin.parse` accepts: with secure
+cookies an HTTPS origin, without them one on a loopback host.
+-/
+theorem origin_iff {text : Option Str} {secureCookies : Bool} :
+    IsOrigin text secureCookies ↔
+      ∃ origin, BrowserOrigin.parse text = .ok origin ∧
+        ((secureCookies = true ∧ origin.scheme = .https) ∨
+          (secureCookies = false ∧ origin.host ∈ BrowserOrigin.loopbackHosts)) := by
+  unfold IsOrigin
+  split
+  · rename_i origin found
+    rw [BrowserOrigin.allowedWith_iff]
+    exact ⟨fun allowed => ⟨origin, found, allowed⟩, fun ⟨other, same, allowed⟩ => by
+      rw [found] at same; cases same; exact allowed⟩
+  · rename_i refusal found
+    exact ⟨fun f => f.elim, fun ⟨_, same, _⟩ => by rw [found] at same; cases same⟩
+
+/-- With secure cookies every allowed origin is an HTTPS origin as a browser writes it. -/
 theorem secure_origins_are_https {policy : Policy} (valid : policy.Valid) (secure : policy.secureCookies = true)
-    {origin : Option Uri} (allowed : origin ∈ policy.origins) :
-    ∃ parsed, origin = some parsed ∧ parsed.scheme = .https := by
-  obtain ⟨parsed, same, scheme, _⟩ := valid.2.2.2.2.2.2.1 origin allowed
-  refine ⟨parsed, same, ?_⟩
-  rcases scheme with https | ⟨insecure, _⟩
+    {text : Option Str} (allowed : text ∈ policy.origins) :
+    ∃ origin, BrowserOrigin.parse text = .ok origin ∧ origin.scheme = .https := by
+  obtain ⟨origin, found, rule⟩ := origin_iff.mp (valid.2.2.2.2.2.2.1 text allowed)
+  refine ⟨origin, found, ?_⟩
+  rcases rule with ⟨_, https⟩ | ⟨insecure, _⟩
   · exact https
   · rw [secure] at insecure; cases insecure
 
 /-- Insecure cookies are allowed only when every origin is a loopback host, and never with a `__Host-` cookie. -/
 theorem insecure_only_on_loopback {policy : Policy} (valid : policy.Valid)
     (insecure : policy.secureCookies = false) :
-    (∀ origin ∈ policy.origins, ∃ parsed, origin = some parsed ∧ parsed.host = some .loopback) ∧
+    (∀ text ∈ policy.origins, ∃ origin, BrowserOrigin.parse text = .ok origin ∧
+      origin.host ∈ BrowserOrigin.loopbackHosts) ∧
       ¬HasHostPrefix policy.bindingCookieName ∧ ¬HasHostPrefix policy.sessionCookieName := by
   refine ⟨?_, valid.2.2.2.1 insecure⟩
-  intro origin allowed
-  obtain ⟨parsed, same, _, _, _, _, _, _, _, local_⟩ := valid.2.2.2.2.2.2.1 origin allowed
-  refine ⟨parsed, same, ?_⟩
-  rcases local_ with secure | loopback
+  intro text allowed
+  obtain ⟨origin, found, rule⟩ := origin_iff.mp (valid.2.2.2.2.2.2.1 text allowed)
+  refine ⟨origin, found, ?_⟩
+  rcases rule with ⟨secure, _⟩ | ⟨_, loopback⟩
   · rw [insecure] at secure; cases secure
   · exact loopback
 
-/-- An allowed origin has a host, no user information, no path, no query, no fragment and a real port. -/
-theorem origin_is_exact {uri : Option Uri} {secureCookies : Bool} (allowed : IsOrigin uri secureCookies) :
-    ∃ parsed, uri = some parsed ∧ parsed.host ≠ none ∧ parsed.userInfo = false ∧ parsed.pathEmpty = true ∧
-      parsed.query = false ∧ parsed.fragment = false ∧ (parsed.port = -1 ∨ (0 < parsed.port ∧ parsed.port ≤ 65535)) := by
-  obtain ⟨parsed, same, _, host, userInfo, path, query, fragment, port, _⟩ := allowed
-  exact ⟨parsed, same, host, userInfo, path, query, fragment, port⟩
-
 /--
-An allowed origin has the scheme `https`, or with insecure cookies the scheme
-`http`. No other scheme is allowed, also not on a loopback host.
+An allowed origin is exactly the text of its scheme, its host and its port: a
+valid host and a port that the rule accepts, nothing else.
 -/
-theorem origin_scheme {uri : Option Uri} {secureCookies : Bool} (allowed : IsOrigin uri secureCookies) :
-    ∃ parsed, uri = some parsed ∧
-      (parsed.scheme = .https ∨ (secureCookies = false ∧ parsed.scheme = .http)) := by
-  obtain ⟨parsed, same, scheme, _⟩ := allowed
-  exact ⟨parsed, same, scheme.imp id fun ⟨insecure, _, http⟩ => ⟨insecure, http⟩⟩
+theorem origin_is_exact {text : Option Str} {secureCookies : Bool} (allowed : IsOrigin text secureCookies) :
+    ∃ value origin, text = some value ∧ BrowserOrigin.parse text = .ok origin ∧ value = origin.text ∧
+      BrowserOrigin.ValidHost origin.host ∧
+      BrowserOrigin.portOf origin.scheme origin.port = .ok origin.port := by
+  obtain ⟨origin, found, _⟩ := origin_iff.mp allowed
+  cases text with
+  | none => cases found
+  | some value =>
+    obtain ⟨same, host, port⟩ := BrowserOrigin.parse_ok found
+    exact ⟨value, origin, rfl, found, same, host, port⟩
 
 /-- A name has the host prefix exactly when it is present and starts with `__Host-`. -/
 theorem hasHostPrefix_iff (name : Option Str) :
