@@ -31,7 +31,7 @@
 // each outcome means. Shards can run side by side: each has a copy of its own.
 import {readFileSync} from 'node:fs';
 import {run} from './probe-kit.mjs';
-import {change, isProgram, scalaFiles, stretches} from './scala-source.mjs';
+import {change, scalaFiles, stretches} from './scala-source.mjs';
 
 /** The index of the bracket that closes the one at `open`. */
 function closing(text, open) {
@@ -116,6 +116,8 @@ export function moves(text, path = 'Source.scala') {
   return found.sort((left, right) => left.from - right.from || left.note.localeCompare(right.note));
 }
 
-if (isProgram(import.meta.url)) {
+// import.meta.main holds when node was started with this file, also through a link (such as /tmp on macOS),
+// where process.argv[1] and the URL of this module name different paths.
+if (import.meta.main) {
   await run(scalaFiles().flatMap(path => moves(readFileSync(path, 'utf8'), path)), 'move', 'boundary-sweep');
 }

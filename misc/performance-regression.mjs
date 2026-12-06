@@ -1,5 +1,4 @@
 import {readFile, writeFile} from 'node:fs/promises';
-import {pathToFileURL} from 'node:url';
 
 // No tolerated slowdown: uncertain measurements block, rather than becoming a
 // silently accepted percentage regression. Resample paired BLOCKS, not requests.
@@ -336,5 +335,7 @@ async function main(args) {
     ({scenario, concurrency, dbDelayMicros, status})), metadataIssues: result.metadataIssues}));
   if (result.status !== 'pass') process.exitCode = 1;
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
+// import.meta.main holds when node was started with this file, also through a link (such as /tmp on macOS),
+// where process.argv[1] and the URL of this module name different paths.
+if (import.meta.main)
   main(process.argv.slice(2)).catch(error => { console.error(error.message); process.exitCode = 2; });

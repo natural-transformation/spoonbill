@@ -30,6 +30,72 @@ for tool in lake lean sbt; do
   }
 done
 
+# The first line of a mark, without spaces; nothing for a mark that is gone.
+first_line() {
+  head -n 1 "$1" 2>/dev/null | tr -d '[:space:]' || true
+}
+
+# Whether a process id names a process that still runs. A process id of 0
+# would ask after the whole process group, which always runs.
+alive() {
+  [[ "$1" =~ ^[1-9][0-9]*$ ]] && kill -0 "$1" 2>/dev/null
+}
+
+# This script marks target/core-formal while it runs, with a file beside it,
+# target/core-formal.lock, that holds its process id. The probes refuse to
+# start while that process runs, since they would read tables that are not
+# printed yet. Another run of this script is refused too: it would clear the
+# tables under this one. That look comes before the mark is written, so two
+# runs that start at the same moment can both pass it.
+mine="$out.lock"
+other="$(first_line "$mine")"
+if alive "$other" && [ "$other" != "$$" ]; then
+  echo "This script runs already, as process $other, which holds target/core-formal.lock. Nothing was deleted." >&2
+  exit 1
+fi
+mkdir -p "$(dirname "$out")"
+echo "$$" >"$mine"
+trap 'if [ "$(first_line "$mine")" = "$$" ]; then rm -f "$mine"; fi' EXIT
+
+# A probe of misc/core-formal-probes works in a directory of target/core-formal,
+# and marks it with a file of the same name in target/core-formal-locks, with
+# `.lock`, that holds the probe's process id. The marks are kept outside
+# target/core-formal, so clearing it never meets a mark that a probe writes at
+# that moment. Clearing target/core-formal under a running probe would break
+# that probe, so the script refuses to start while one runs, and deletes
+# nothing. A mark whose process has ended is stale: it is reported, and
+# removed.
+#
+# This script wrote its own mark before it reads the probes' marks, and a
+# probe writes its own mark before it reads this script's. So of a probe and
+# this script that start at the same moment, at least one sees the other.
+locks="$root/target/core-formal-locks"
+busy=0
+stale=()
+for lock in "$locks"/*.lock; do
+  [ -e "$lock" ] || continue
+  name="${lock##*/}"
+  held="target/core-formal/${name%.lock}"
+  # The mark is read once. A probe that ends now removes its mark: a mark that
+  # is gone after the read is passed over, as is one that was gone before it.
+  pid="$(first_line "$lock")"
+  [ -e "$lock" ] || continue
+  if alive "$pid"; then
+    echo "A probe uses $held: process $pid holds target/core-formal-locks/$name." >&2
+    busy=1
+  else
+    echo "A stale mark: target/core-formal-locks/$name names no running process (${pid:-nothing}). It is removed."
+    stale+=("$lock")
+  fi
+done
+if [ "$busy" -ne 0 ]; then
+  echo "Nothing was deleted. Wait for the probe to end, or stop it, and start again." >&2
+  echo "If no probe runs, the process id is used by another program now: remove the .lock file." >&2
+  exit 1
+fi
+# An empty list is not expanded: the bash of macOS refuses that under `set -u`.
+if [ "${#stale[@]}" -gt 0 ]; then rm -f "${stale[@]}"; fi
+
 rm -rf "$out"
 mkdir -p "$tables"
 

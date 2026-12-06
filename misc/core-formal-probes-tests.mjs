@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {readFileSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
+import {mkdtempSync, readFileSync, rmSync, symlinkSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {named, nameOf, scalaFiles, sources, stretches, structure} from './core-formal-probes/scala-source.mjs';
 import {library, modelFiles} from './core-formal-probes/lean-source.mjs';
 import {moves} from './core-formal-probes/boundary-sweep.mjs';
@@ -268,4 +272,33 @@ test('a record of a model change says whether the change builds, and the other o
   assert.equal(outcomeOf(fails, [], undefined), 'fails without a broken proof');
   assert.equal(outcomeOf({answered: false, passed: false}, [], passes), 'no answer');
   assert.deepEqual([...soundOutcomes].sort(), ['breaks a proof', 'does not build, as recorded', 'passes, as recorded']);
+});
+
+/**
+ * Runs a program of the checkout with node, through a link to the checkout: as a run does from a checkout
+ * under /tmp on macOS, where /tmp is a link. A program that compared its path with process.argv[1] took
+ * itself for an import there, ran nothing and passed.
+ */
+function throughLink(program, ...options) {
+  const folder = mkdtempSync(join(tmpdir(), 'spoonbill-link-'));
+  try {
+    const link = join(folder, 'checkout');
+    symlinkSync(fileURLToPath(new URL('..', import.meta.url)), link);
+    return spawnSync(process.execPath, [join(link, program), ...options], {encoding: 'utf8'});
+  } finally {
+    rmSync(folder, {recursive: true, force: true});
+  }
+}
+
+test('a probe started through a link runs, and refuses what it refuses when it is started directly', () => {
+  for (const [program, options, refusal] of [
+    ['boundary-sweep.mjs', ['99999'], /There is no move 99999/],
+    ['condition-sweep.mjs', ['99999'], /There is no drop 99999/],
+    ['model-sweep.mjs', ['99999'], /There is no change 99999/],
+    ['table-parts.mjs', ['--tables', '/no/such/directory'], /No tables in \/no\/such\/directory\./],
+  ]) {
+    const result = throughLink(`misc/core-formal-probes/${program}`, ...options);
+    assert.match(result.stderr, refusal, program);
+    assert.equal(result.status, 2, program);
+  }
 });

@@ -1,6 +1,6 @@
 import {existsSync, readFileSync, readdirSync} from 'node:fs';
 import {dirname, join, relative, resolve} from 'node:path';
-import {fileURLToPath, pathToFileURL} from 'node:url';
+import {fileURLToPath} from 'node:url';
 
 // A focused forbidden-API guard, complemented by CoreBoundarySpec's compiler
 // classpath checks and source review. This does not claim to prove purity of
@@ -92,7 +92,9 @@ export function checkMachines(root) {
   return {files, failures};
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+// import.meta.main holds when node was started with this file, also through a link (such as /tmp on macOS),
+// where process.argv[1] and the URL of this module name different paths.
+if (import.meta.main) {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
   const core = checkCore(root);
   const machines = checkMachines(root);
