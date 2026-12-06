@@ -1,6 +1,4 @@
 import {readFileSync} from 'node:fs';
-import {resolve} from 'node:path';
-import {pathToFileURL} from 'node:url';
 
 // A package is split when two published modules that an application can
 // install together both ship classes in it. The Java module system refuses
@@ -73,7 +71,9 @@ export function checkSplitPackages(manifestText, pairs = alternatives) {
   return {modules: entries.length, packages: modules.reduce((sum, module) => sum + module.packages.size, 0), failures};
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+// import.meta.main holds when node was started with this file, also through a link (such as /tmp on macOS),
+// where process.argv[1] and the URL of this module name different paths.
+if (import.meta.main) {
   const manifest = process.argv[2];
   if (!manifest) {
     console.error('Usage: node scripts/check-split-packages.mjs target/published-jar-entries.json');

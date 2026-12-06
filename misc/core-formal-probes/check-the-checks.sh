@@ -18,7 +18,32 @@ formal="$probes/modules/core/formal"
 failures=0
 count=0
 
-trap 'rm -rf "$probes"' EXIT
+# The copy is marked as in use while this program runs, as the other probes
+# mark theirs, so scripts/verify-core-formal.sh does not clear it. The mark is
+# target/core-formal-locks/probes.lock, outside the directory that the script
+# clears. The copied script runs in the copy, so the marks that it reads are
+# the copy's own, and there are none.
+lock="$root/target/core-formal-locks/probes.lock"
+mkdir -p "$root/target/core-formal-locks"
+echo "$$" >"$lock"
+# Whether the mark is still this run's: another run may have taken it since.
+owned() {
+  [ "$(head -n 1 "$lock" 2>/dev/null)" = "$$" ]
+}
+# Until this run may use the copy, its end removes only its own mark.
+trap 'if owned; then rm -f "$lock"; fi' EXIT
+# While the script runs in the checkout, it holds target/core-formal.lock and
+# may clear target/core-formal: this program then refuses to start. Its own
+# mark is written first and the script's read second, as the other probes do.
+script="$(head -n 1 "$root/target/core-formal.lock" 2>/dev/null | tr -d '[:space:]' || true)"
+if [[ "$script" =~ ^[1-9][0-9]*$ ]] && kill -0 "$script" 2>/dev/null; then
+  echo "scripts/verify-core-formal.sh runs, as process $script, and clears target/core-formal." \
+    "Start this probe again when it has ended." >&2
+  exit 2
+fi
+# From here on the copy is this run's. Its end removes the copy with the mark,
+# unless another run has taken the mark, and with it the copy, since.
+trap 'if owned; then rm -rf "$probes"; rm -f "$lock"; fi' EXIT
 rm -rf "$probes"
 
 # Puts the script and the Lean project into the copy as the checkout has them.

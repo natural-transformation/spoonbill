@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {mkdtempSync, mkdirSync, rmSync, writeFileSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
+import {mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {violations, checkCore, checkMachines} from '../scripts/check-core-purity.mjs';
 
 test('pure immutable decisions accept explicit time and typed results', () => {
@@ -107,4 +109,26 @@ test('machines may import pure core types, while machines and core refuse the pl
       assert.ok(checkCore(root).failures.some(failure => failure.rule === 'runtime dependency'), source);
     }
   } finally { rmSync(root, {recursive: true, force: true}); }
+});
+
+/**
+ * Runs a program of the checkout with node, through a link to the checkout: as a run does from a checkout
+ * under /tmp on macOS, where /tmp is a link. A program that compared its path with process.argv[1] took
+ * itself for an import there, ran nothing and passed.
+ */
+function throughLink(program, ...options) {
+  const folder = mkdtempSync(join(tmpdir(), 'spoonbill-link-'));
+  try {
+    const link = join(folder, 'checkout');
+    symlinkSync(fileURLToPath(new URL('..', import.meta.url)), link);
+    return spawnSync(process.execPath, [join(link, program), ...options], {encoding: 'utf8'});
+  } finally {
+    rmSync(folder, {recursive: true, force: true});
+  }
+}
+
+test('the check started through a link reads the sources and prints its result', () => {
+  const result = throughLink('scripts/check-core-purity.mjs');
+  assert.ok(JSON.parse(result.stdout).coreFiles > 0, result.stderr);
+  assert.equal(result.status, 0);
 });

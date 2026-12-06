@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {spawnSync} from 'node:child_process';
+import {mkdtempSync, rmSync, symlinkSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {alternatives, checkSplitPackages, packagesOf, parseManifest, splitPackages} from '../scripts/check-split-packages.mjs';
 
 /** A manifest as sbt's `publishedJarEntries` writes it, from `{module: [entries]}`. */
@@ -65,4 +70,26 @@ test('every repository alternative is a pair of two distinct modules', () => {
     assert.notEqual(pair[0], pair[1]);
   }
   assert.equal(new Set(alternatives.flat()).size, alternatives.length * 2);
+});
+
+/**
+ * Runs a program of the checkout with node, through a link to the checkout: as a run does from a checkout
+ * under /tmp on macOS, where /tmp is a link. A program that compared its path with process.argv[1] took
+ * itself for an import there, ran nothing and passed.
+ */
+function throughLink(program, ...options) {
+  const folder = mkdtempSync(join(tmpdir(), 'spoonbill-link-'));
+  try {
+    const link = join(folder, 'checkout');
+    symlinkSync(fileURLToPath(new URL('..', import.meta.url)), link);
+    return spawnSync(process.execPath, [join(link, program), ...options], {encoding: 'utf8'});
+  } finally {
+    rmSync(folder, {recursive: true, force: true});
+  }
+}
+
+test('the check started through a link runs, and refuses a call without a manifest', () => {
+  const result = throughLink('scripts/check-split-packages.mjs');
+  assert.match(result.stderr, /Usage: node scripts\/check-split-packages\.mjs/);
+  assert.equal(result.status, 2);
 });

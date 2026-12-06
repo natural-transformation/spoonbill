@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {spawn, spawnSync} from 'node:child_process';
-import {chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {delimiter, dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -76,7 +76,12 @@ function fixture(records = [], settings = {}) {
     mkdirSync(directory, {recursive: true});
   }
   const probes = fileURLToPath(new URL('./core-formal-probes/', import.meta.url));
-  for (const file of ['probe-kit.mjs', 'sbt-session.mjs', 'scala-source.mjs']) cpSync(join(probes, file), join(kit, file));
+  for (const file of ['probe-kit.mjs', 'sbt-session.mjs', 'scala-source.mjs', 'table-parts.mjs', 'table-survey.mjs', 'check-the-checks.sh']) {
+    cpSync(join(probes, file), join(kit, file));
+  }
+  // The probe of the tables, with one table that it can judge and no records.
+  writeFileSync(join(kit, 'unread-parts.json'), '[]');
+  writeFileSync(join(home, 'target/core-formal/tables/sample.tsv'), 'check\tu1\tok\ncheck\tu2\trefused\n');
   // A folder of another tool, which can hold whole checkouts: no probe copies it.
   mkdirSync(join(home, '.claude/worktrees/other'), {recursive: true});
   writeFileSync(join(home, '.claude/worktrees/other/build.sbt'), '');
@@ -92,6 +97,16 @@ function fixture(records = [], settings = {}) {
   `);
   writeFileSync(join(home, 'bin/sbt'), standIn);
   chmodSync(join(home, 'bin/sbt'), 0o755);
+  // The verification script, which clears target/core-formal. Lean is not needed: the stand-in for lake
+  // fails, so the script stops in its first step. With LAKE_WAIT it first says that it runs and waits for
+  // that file, which holds the script in its first step. A stand-in for lean passes the look for it.
+  mkdirSync(join(home, 'scripts'));
+  mkdirSync(join(home, 'modules/core/formal'), {recursive: true});
+  cpSync(fileURLToPath(new URL('../scripts/verify-core-formal.sh', import.meta.url)), join(home, 'scripts/verify-core-formal.sh'));
+  writeFileSync(join(home, 'bin/lake'),
+    '#!/bin/sh\nif [ -n "$LAKE_WAIT" ]; then touch "$LAKE_WAIT.started"; while [ ! -e "$LAKE_WAIT" ]; do sleep 0.05; done; fi\nexit 1\n');
+  writeFileSync(join(home, 'bin/lean'), '#!/bin/sh\nexit 1\n');
+  for (const tool of ['lake', 'lean']) chmodSync(join(home, 'bin', tool), 0o755);
   const command = [join(kit, 'one-change.mjs')];
   // The stand-in answers at once, but a busy machine can take seconds to start it. So an answer has a
   // minute, and only the case that waits for silence sets a short limit of its own.
@@ -105,6 +120,27 @@ function fixture(records = [], settings = {}) {
   };
   return {
     copy: join(home, 'target/core-formal/copy-for-fixture'),
+    lock: join(home, 'target/core-formal-locks/copy-for-fixture.lock'),
+    locks: join(home, 'target/core-formal-locks'),
+    kit,
+    target: join(home, 'target/core-formal'),
+    /** Runs the verification script of the fixture, which stops in its first step. */
+    gate: () => spawnSync('bash', [join(home, 'scripts/verify-core-formal.sh')], {env: environment('pass'), encoding: 'utf8'}),
+    /**
+     * Starts the verification script and waits until it is in its first step, for up to a minute.
+     * It stays there until `release` is called; `ended` gives its exit status.
+     */
+    startGate: async () => {
+      const wait = join(home, 'lake-release');
+      const gate = spawn('bash', [join(home, 'scripts/verify-core-formal.sh')], {env: {...environment('pass'), LAKE_WAIT: wait}, stdio: 'ignore'});
+      const ended = new Promise(resolve => gate.on('exit', (status, signal) => resolve(status ?? signal)));
+      for (let waited = 0; waited < 2400 && !existsSync(`${wait}.started`); waited++) await new Promise(resolve => setTimeout(resolve, 25));
+      assert.ok(existsSync(`${wait}.started`), 'the script is in its first step');
+      return {pid: gate.pid, ended, release: () => writeFileSync(wait, '')};
+    },
+    /** Runs a program of the probes' folder with node, or with bash for a shell script. */
+    probe: (file, ...options) => spawnSync(file.endsWith('.sh') ? 'bash' : process.execPath, [join(kit, file), ...options],
+      {env: environment('mismatch'), encoding: 'utf8'}),
     /** Waits until every process that a stand-in started has ended, for up to half a minute. */
     childrenEnded: async () => {
       const file = join(home, 'target/core-formal/copy-for-fixture/children.pids');
@@ -353,3 +389,235 @@ test('an interrupt ends sbt, with what it started, and leaves the checkout as it
     assert.ok(!running, 'the stand-in for sbt still runs');
     assert.ok(await made.childrenEnded(), 'a process that sbt started still runs');
   }, {SBT_CHILD: '1'}));
+
+/** Waits until the probe has made its change in the copy, for up to a minute: the bound only ends a test that is broken. */
+async function changeInPlace(made) {
+  const changed = join(made.copy, 'modules/core/src/main/scala/spoonbill/core/Fixture.scala');
+  for (let waited = 0; waited < 2400 && !(existsSync(changed) && readFileSync(changed, 'utf8').includes('val one = 2')); waited++) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.ok(readFileSync(changed, 'utf8').includes('val one = 2'), 'the change is in place, in the copy');
+}
+
+test('the verification script refuses to clear target/core-formal while a probe runs, and deletes nothing', () =>
+  withFixture([], async made => {
+    writeFileSync(join(made.target, 'tables/kept'), '');
+    const probe = made.start('hang');
+    const ended = new Promise(resolve => probe.on('exit', (status, signal) => resolve(status ?? signal)));
+    await changeInPlace(made);
+    assert.equal(readFileSync(made.lock, 'utf8').trim(), String(probe.pid), 'the copy is marked with the probe\'s process');
+
+    const refused = made.gate();
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr,
+      new RegExp(`A probe uses target/core-formal/copy-for-fixture: process ${probe.pid} holds target/core-formal-locks/copy-for-fixture\\.lock\\.`));
+    assert.match(refused.stderr, /Nothing was deleted\./);
+    assert.doesNotMatch(refused.stdout, /== 1\/4/);
+    assert.ok(existsSync(join(made.copy, 'modules/core/src/main/scala/spoonbill/core/Fixture.scala')), 'the copy is kept');
+    assert.ok(existsSync(join(made.target, 'tables/kept')), 'the tables are kept');
+    assert.ok(existsSync(made.lock), 'and so is the mark');
+    // The marks are kept outside the directory that the script clears, so clearing it never meets one.
+    assert.deepEqual(readdirSync(made.target).filter(name => name.endsWith('.lock')), []);
+
+    probe.kill('SIGINT');
+    assert.equal(await ended, 130);
+    assert.ok(!existsSync(made.lock), 'an interrupt removes the mark');
+    // With the probe gone, the script clears the directory and goes on to its first step.
+    const cleared = made.gate();
+    assert.match(cleared.stdout, /== 1\/4/);
+    assert.doesNotMatch(cleared.stdout, /stale/);
+    assert.ok(!existsSync(made.copy));
+    assert.ok(!existsSync(join(made.target, 'tables/kept')));
+  }));
+
+test('a run removes the mark of its copy at its end, whatever its outcome', async () => {
+  await withFixture([], made => {
+    assert.equal(made.run('mismatch').status, 0);
+    assert.ok(!existsSync(made.lock), 'a sound run');
+  });
+  await withFixture([], made => {
+    assert.equal(made.run('pass').status, 1);
+    assert.ok(existsSync(made.copy) && !existsSync(made.lock), 'a run that fails keeps its copy, not its mark');
+  });
+  await withFixture([], made => {
+    assert.equal(made.run('mismatch').status, 2);
+    assert.ok(!existsSync(made.lock), 'a run that is refused after its copy is made');
+  }, {SBT_BASELINE: 'mismatch'});
+});
+
+test('a mark goes when its process crashes, and a mark that another process has taken stays', () =>
+  withFixture([], made => {
+    const kit = join(made.kit, 'probe-kit.mjs');
+    const hold = (after, name = 'copy-for-fixture') => spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import {existsSync, readFileSync, writeFileSync} from 'node:fs';
+      import {join} from 'node:path';
+      import {holdDirectory} from ${JSON.stringify(kit)};
+      const directory = holdDirectory(${JSON.stringify(name)});
+      const lock = join(directory, '../../core-formal-locks', ${JSON.stringify(`${name}.lock`)});
+      console.log(readFileSync(lock, 'utf8').trim() === String(process.pid) ? 'held' : 'not held');
+      ${after}
+    `], {encoding: 'utf8'});
+
+    const crashed = hold("throw new Error('a crash');");
+    assert.equal(crashed.stdout.trim(), 'held');
+    assert.match(crashed.stderr, /a crash/);
+    assert.notEqual(crashed.status, 0);
+    assert.ok(!existsSync(made.lock), 'a crash removes the mark');
+
+    const refused = hold('process.exit(2);');
+    assert.equal(refused.stdout.trim(), 'held');
+    assert.ok(!existsSync(made.lock), 'an exit removes the mark');
+
+    // The folder of the marks is made if it is missing.
+    rmSync(made.locks, {recursive: true, force: true});
+    assert.equal(hold('', 'copy-for-other').stdout.trim(), 'held');
+    assert.ok(!existsSync(join(made.locks, 'copy-for-other.lock')));
+    // The script reads the name of a mark as a directory of target/core-formal: a name has no folders.
+    for (const name of ['nested/copy', '../other', '']) {
+      const refused = hold('', name);
+      assert.match(refused.stderr, /A mark names a directory of target\/core-formal/);
+      assert.notEqual(refused.status, 0);
+    }
+
+    const taken = hold('writeFileSync(lock, "1\\n");');
+    assert.equal(taken.stdout.trim(), 'held');
+    assert.equal(readFileSync(made.lock, 'utf8'), '1\n', 'the mark of another process stays');
+  }));
+
+test('a stale mark is reported and cleared, and the verification script goes on', async () => {
+  // The id of a process that has ended, a process id of 0 and a mark without one: none of them runs.
+  const ended = spawnSync(process.execPath, ['-e', '']).pid;
+  for (const held of [`${ended}\n`, '0\n', 'not a number\n', '']) {
+    await withFixture([], made => {
+      mkdirSync(made.copy, {recursive: true});
+      mkdirSync(made.locks, {recursive: true});
+      writeFileSync(made.lock, held);
+      const result = made.gate();
+      assert.match(result.stdout,
+        /A stale mark: target\/core-formal-locks\/copy-for-fixture\.lock names no running process \(.+\)\. It is removed\./);
+      assert.match(result.stdout, /== 1\/4/);
+      assert.ok(!existsSync(made.lock) && !existsSync(made.copy));
+      assert.ok(existsSync(made.locks), 'the folder of the marks stays');
+    });
+  }
+});
+
+test('no probe starts while the verification script runs, nor a second run of the script', () =>
+  withFixture([], async made => {
+    const gate = await made.startGate();
+    // A failed assertion must not leave the script waiting in its first step: the test run would never end.
+    try {
+      const mark = join(made.target, '../core-formal.lock');
+      assert.equal(readFileSync(mark, 'utf8').trim(), String(gate.pid), 'the script marks target/core-formal');
+      const refusal = new RegExp(`scripts/verify-core-formal\\.sh runs, as process ${gate.pid}, and clears target/core-formal\\.`);
+
+      const probe = made.run('mismatch');
+      assert.equal(probe.status, 2);
+      assert.match(probe.stderr, refusal);
+      assert.ok(!existsSync(made.copy) && !existsSync(made.lock), 'the probe made no copy and left no mark');
+
+      writeFileSync(join(made.target, 'tables/sample.tsv'), 'check\tu1\tok\ncheck\tu2\trefused\n');
+      const tables = made.probe('table-parts.mjs');
+      assert.equal(tables.status, 2);
+      assert.match(tables.stderr, refusal);
+      assert.ok(!existsSync(join(made.locks, 'tables.lock')));
+
+      const checks = made.probe('check-the-checks.sh');
+      assert.equal(checks.status, 2);
+      assert.match(checks.stderr, refusal);
+      assert.ok(!existsSync(join(made.target, 'probes')) && !existsSync(join(made.locks, 'probes.lock')));
+
+      const second = made.gate();
+      assert.equal(second.status, 1);
+      assert.match(second.stderr, new RegExp(`This script runs already, as process ${gate.pid}, which holds target/core-formal\\.lock\\.`));
+      assert.equal(readFileSync(mark, 'utf8').trim(), String(gate.pid), 'the first run keeps its mark');
+      assert.ok(existsSync(join(made.target, 'tables/sample.tsv')), 'the second run deleted nothing');
+
+      gate.release();
+      assert.equal(await gate.ended, 1, 'the stand-in for lake fails');
+      assert.ok(!existsSync(mark), 'the script removes its mark when it ends');
+      assert.equal(made.run('mismatch').status, 0, 'with the script gone, a probe runs');
+      writeFileSync(join(made.target, 'tables/sample.tsv'), 'check\tu1\tok\ncheck\tu2\trefused\n');
+      const read = made.probe('table-parts.mjs');
+      assert.equal(read.status, 0, read.stderr);
+      assert.ok(!existsSync(join(made.locks, 'tables.lock')), 'the probe of the tables removes its mark');
+    } finally {
+      gate.release();
+      await gate.ended;
+    }
+  }));
+
+test('a mark of the verification script whose process has ended holds up nothing', () =>
+  withFixture([], made => {
+    const mark = join(made.target, '../core-formal.lock');
+    const ended = spawnSync(process.execPath, ['-e', '']).pid;
+    writeFileSync(mark, `${ended}\n`);
+    assert.equal(made.run('mismatch').status, 0);
+    assert.equal(made.probe('table-parts.mjs').status, 0);
+    const gate = made.gate();
+    assert.match(gate.stdout, /== 1\/4/);
+    assert.ok(!existsSync(mark), 'the script takes the mark over, and removes it when it ends');
+  }));
+
+test('the probe of the tables marks no directory that it is given', () =>
+  withFixture([], made => {
+    writeFileSync(join(made.target, '../core-formal.lock'), `${process.pid}\n`);
+    const elsewhere = join(made.target, 'tables');
+    const result = made.probe('table-parts.mjs', '--tables', elsewhere);
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(!existsSync(join(made.locks, 'tables.lock')));
+  }));
+
+test('a mark that goes while the verification script reads it is passed over', () =>
+  withFixture([], made => {
+    // A stand-in for head that removes the mark right after it read it: the probe of the mark ends then.
+    writeFileSync(join(made.target, '../../bin/head'), `#!${process.execPath}
+const fs = require('node:fs');
+const file = process.argv[process.argv.length - 1];
+let text;
+try { text = fs.readFileSync(file, 'utf8'); } catch { console.error('head: ' + file + ': No such file or directory'); process.exit(1); }
+process.stdout.write(text.split('\\n')[0] + '\\n');
+if (file.endsWith('copy-for-fixture.lock')) fs.unlinkSync(file);
+`);
+    chmodSync(join(made.target, '../../bin/head'), 0o755);
+    mkdirSync(made.locks, {recursive: true});
+    writeFileSync(made.lock, `${spawnSync(process.execPath, ['-e', '']).pid}\n`);
+    const result = made.gate();
+    assert.match(result.stdout, /== 1\/4/, result.stderr);
+    assert.doesNotMatch(`${result.stdout}${result.stderr}`, /copy-for-fixture/);
+  }));
+
+test('a refused check-the-checks.sh leaves an existing copy alone, and a mark that another run has taken', () =>
+  withFixture([], made => {
+    const probes = join(made.target, 'probes');
+    const mark = join(made.locks, 'probes.lock');
+    mkdirSync(probes);
+    writeFileSync(join(probes, 'kept'), '');
+    writeFileSync(join(made.target, '../core-formal.lock'), `${process.pid}\n`);
+    const refused = made.probe('check-the-checks.sh');
+    assert.equal(refused.status, 2);
+    assert.match(refused.stderr, /scripts\/verify-core-formal\.sh runs/);
+    assert.ok(existsSync(join(probes, 'kept')), 'the copy is kept');
+    assert.ok(!existsSync(mark), 'the refused run removes its own mark');
+
+    // A run whose mark another run takes before it ends: here a planted line in a copy of the program.
+    rmSync(join(made.target, '../core-formal.lock'));
+    const script = readFileSync(join(made.kit, 'check-the-checks.sh'), 'utf8');
+    const planted = script.replace('rm -rf "$probes"\n\n# Puts', 'echo 1 >"$lock"; exit 3\n\n# Puts');
+    assert.notEqual(planted, script, 'the line to plant in is there');
+    writeFileSync(join(made.kit, 'taken.sh'), planted);
+    const taken = made.probe('taken.sh');
+    assert.equal(taken.status, 3, taken.stderr);
+    assert.equal(readFileSync(mark, 'utf8'), '1\n', 'the mark of the other run stays');
+    assert.ok(existsSync(join(probes, 'kept')), 'and so does the copy, which is that run\'s now');
+  }));
+
+test('a probe of the Scala sources says that the verification script runs, also when it finds no tables', () =>
+  withFixture([], made => {
+    rmSync(join(made.target, 'tables'), {recursive: true});
+    writeFileSync(join(made.target, '../core-formal.lock'), `${process.pid}\n`);
+    const result = made.run('mismatch');
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /scripts\/verify-core-formal\.sh runs, as process/);
+    assert.doesNotMatch(result.stderr, /No tables/);
+  }));
