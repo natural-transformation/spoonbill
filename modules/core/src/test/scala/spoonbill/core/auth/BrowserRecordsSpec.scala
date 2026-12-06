@@ -27,6 +27,55 @@ class BrowserRecordsSpec extends AnyFlatSpec with Matchers {
     HostPrincipal((), "subject", 1L, 2L, expiresAt).stamp shouldBe HostPrincipalStamp("subject", 1L, 2L, expiresAt)
   }
 
+  it should "hold its stamp, and refuse a missing one" in {
+    val stamp = HostPrincipalStamp("subject", 1L, 2L, expiresAt)
+    HostPrincipal((), stamp) shouldBe HostPrincipal((), "subject", 1L, 2L, expiresAt)
+    HostPrincipal((), stamp).subject shouldBe "subject"
+    intercept[IllegalArgumentException](HostPrincipal((), null: HostPrincipalStamp))
+  }
+
+  "A host principal stamp" should "refuse what no principal has" in {
+    // Each value of the stamp that a principal refuses, one at a time.
+    intercept[IllegalArgumentException](HostPrincipalStamp(null, 0L, 0L, expiresAt))
+    intercept[IllegalArgumentException](HostPrincipalStamp("", 0L, 0L, expiresAt))
+    intercept[IllegalArgumentException](HostPrincipalStamp("s" * 257, 0L, 0L, expiresAt))
+    intercept[IllegalArgumentException](HostPrincipalStamp("subject", -1L, 0L, expiresAt))
+    intercept[IllegalArgumentException](HostPrincipalStamp("subject", 0L, -1L, expiresAt))
+    intercept[IllegalArgumentException](HostPrincipalStamp("subject", 0L, 0L, null))
+    // The bounds themselves are kept.
+    HostPrincipalStamp("s" * 256, 0L, 0L, expiresAt).subject.length shouldBe 256
+    HostPrincipalStamp("s", 0L, 0L, expiresAt).subject shouldBe "s"
+  }
+
+  it should "be read back from storage only when the constructor would accept it" in {
+    HostPrincipalStamp.reconstitute("subject", 1L, 2L, expiresAt) shouldBe
+      Some(HostPrincipalStamp("subject", 1L, 2L, expiresAt))
+    HostPrincipalStamp.reconstitute(null, 1L, 2L, expiresAt) shouldBe None
+    HostPrincipalStamp.reconstitute("", 1L, 2L, expiresAt) shouldBe None
+    HostPrincipalStamp.reconstitute("s" * 257, 1L, 2L, expiresAt) shouldBe None
+    HostPrincipalStamp.reconstitute("subject", -1L, 2L, expiresAt) shouldBe None
+    HostPrincipalStamp.reconstitute("subject", 1L, -1L, expiresAt) shouldBe None
+    HostPrincipalStamp.reconstitute("subject", 1L, 2L, null) shouldBe None
+  }
+
+  it should "check its fields when it is copied or the case-class mirror builds it" in {
+    val stamp = HostPrincipalStamp("subject", 1L, 2L, expiresAt)
+    intercept[IllegalArgumentException](stamp.copy(subject = ""))
+    intercept[IllegalArgumentException](stamp.copy(policyVersion = -1L))
+    intercept[IllegalArgumentException](HostPrincipalStamp.fromProduct(("subject", 1L, 2L, null: Instant)))
+  }
+
+  "A ceremony id" should "refuse a missing id, also when the case-class mirror builds it" in {
+    intercept[IllegalArgumentException](CeremonyId(null))
+    intercept[IllegalArgumentException](CeremonyId.fromProduct(Tuple1(null: UUID)))
+  }
+
+  it should "be read back from storage only when it is present" in {
+    val id = new UUID(1L, 2L)
+    CeremonyId.reconstitute(id) shouldBe Some(CeremonyId(id))
+    CeremonyId.reconstitute(null) shouldBe None
+  }
+
   "A browser challenge" should "refuse a missing subject" in {
     intercept[IllegalArgumentException](BrowserChallenge(null, 0L, 0L, "reference"))
   }

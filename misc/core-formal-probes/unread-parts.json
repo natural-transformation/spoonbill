@@ -156,7 +156,7 @@
   {
     "table": "capacity",
     "operation": "warningsDistinct",
-    "parts": ["14", "15", "16", "17"],
+    "parts": ["15", "16", "17", "18"],
     "state": "never decides",
     "why": "A warning compares a count with its limit. These four limits have no count: the deliveries of one material, the pending jobs, and the two lifetimes."
   },

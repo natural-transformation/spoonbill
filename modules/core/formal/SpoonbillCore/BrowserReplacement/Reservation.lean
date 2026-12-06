@@ -11,7 +11,7 @@ every valid reservation guarantees.
 namespace SpoonbillCore.BrowserReplacement
 
 open Deadlines
-open BrowserSlot (CeremonyId RawCeremonyId Handoff Slot)
+open BrowserSlot (CeremonyId Handoff Slot)
 open BrowserCeremony (Record Phase Challenge CeremonyError)
 
 /-! ## I1: whatever the checks accept is a valid reservation -/
@@ -30,43 +30,32 @@ theorem consistent_some {ceremony : Option Record} {predecessor : Option Predece
       split at ok
       · rename_i scope bindingKey predecessorSession host cleanEq bindingEq sessionEq hostEq
         split at ok
-        · rename_i predecessorHost successorSession successorCredential principal successorExpiresAt
-            hostPresent successorSessionEq successorCredentialEq principalEq successorExpiresEq
+        · rename_i successorSession successorCredential successorPrincipal successorExpiresAt
+            successorSessionEq successorCredentialEq principalEq successorExpiresEq
+          simp only at ok
           split at ok
-          · rename_i successorPrincipal principalPresent
-            simp only at ok
-            split at ok
-            · rename_i checked
-              cases ok
-              refine ⟨rfl, rfl, checked.2.1, checked.2.2, ?_, ?_⟩
-              · obtain ⟨capturedScope, capturedAuthority, capturedCredential, fence⟩ := captured
-                simp only at scopeEq authorityEq credentialEq checked
-                subst scopeEq authorityEq credentialEq
-                obtain ⟨authorityBinding, authorityGeneration, authoritySession, authorityHost⟩ := authority
-                simp only at bindingEq sessionEq hostEq
-                subst bindingEq sessionEq hostEq
-                obtain ⟨realm, cookieNamespace⟩ := rawScope
-                obtain ⟨hostSubject, hostSecurity, hostPolicy, hostExpires⟩ := host
-                simp only [RawScope.clean] at cleanEq
-                simp only [Host.present] at hostPresent
-                cases realm <;> cases cookieNamespace <;> simp at cleanEq
-                cases hostSubject <;> cases hostExpires <;> simp at hostPresent
-                rename_i realmPart namespacePart subject expires
-                obtain ⟨realmN, realmOk⟩ := realmPart
-                obtain ⟨namespaceN, namespaceOk⟩ := namespacePart
-                simp only at cleanEq
-                obtain ⟨⟨rfl, rfl⟩, rfl⟩ := cleanEq
-                subst hostPresent
-                simp [Reservation.rawPredecessor, Scope.raw, Principal.raw, checked.1]
-              · obtain ⟨nextSession, nextCredential, nextPrincipal, nextExpires⟩ := next
-                simp only at successorSessionEq successorCredentialEq principalEq successorExpiresEq
-                subst successorSessionEq successorCredentialEq principalEq successorExpiresEq
-                obtain ⟨subject, security, policy, expires⟩ := principal
-                simp only [Host.present] at principalPresent
-                cases subject <;> cases expires <;> simp at principalPresent
-                subst principalPresent
-                simp [Reservation.rawSuccessor, Principal.raw]
-            · cases ok
+          · rename_i checked
+            cases ok
+            refine ⟨rfl, rfl, checked.2.1, checked.2.2, ?_, ?_⟩
+            · obtain ⟨capturedScope, capturedAuthority, capturedCredential, fence⟩ := captured
+              simp only at scopeEq authorityEq credentialEq checked
+              subst scopeEq authorityEq credentialEq
+              obtain ⟨authorityBinding, authorityGeneration, authoritySession, authorityHost⟩ := authority
+              simp only at bindingEq sessionEq hostEq
+              subst bindingEq sessionEq hostEq
+              obtain ⟨realm, cookieNamespace⟩ := rawScope
+              simp only [RawScope.clean] at cleanEq
+              cases realm <;> cases cookieNamespace <;> simp at cleanEq
+              rename_i realmPart namespacePart
+              obtain ⟨realmN, realmOk⟩ := realmPart
+              obtain ⟨namespaceN, namespaceOk⟩ := namespacePart
+              simp only at cleanEq
+              obtain ⟨⟨rfl, rfl⟩, rfl⟩ := cleanEq
+              simp [Reservation.rawPredecessor, Scope.raw, checked.1]
+            · obtain ⟨nextSession, nextCredential, nextPrincipal, nextExpires⟩ := next
+              simp only at successorSessionEq successorCredentialEq principalEq successorExpiresEq
+              subst successorSessionEq successorCredentialEq principalEq successorExpiresEq
+              simp [Reservation.rawSuccessor]
           · cases ok
         · cases ok
       · cases ok
@@ -78,8 +67,8 @@ theorem consistent_of_facts (facts : Reservation) (complete : facts.Complete)
     (agrees : facts.Consistent) :
     consistent (some facts.ceremony) (some facts.rawPredecessor) (some facts.rawSuccessor) facts.expiresAt =
       some facts := by
-  simp [consistent, Reservation.rawPredecessor, Reservation.rawSuccessor, Scope.raw, Principal.raw,
-    RawScope.clean, Host.present, complete, agrees]
+  simp [consistent, Reservation.rawPredecessor, Reservation.rawSuccessor, Scope.raw, RawScope.clean, complete,
+    agrees]
 
 /-- `reconstitute` returns valid reservations only. -/
 theorem reconstitute_some {attempt : Option Attempt} {successor : Option Successor}
@@ -269,13 +258,14 @@ theorem challenge_names_predecessor {reservation : Reservation} (valid : reserva
 
 /--
 The captured predecessor is complete: a generation that is not negative, a
-subject of 1 to 256 characters, and versions that are not negative.
+subject of 1 to 256 characters, and versions that are not negative. The
+reservation checks the generation; the host stamp checks the rest itself.
 -/
 theorem predecessor_complete {reservation : Reservation} (valid : reservation.Valid) :
     0 ≤ reservation.generation ∧ 0 < reservation.predecessorHost.subject.length ∧
       reservation.predecessorHost.subject.length ≤ 256 ∧
       0 ≤ reservation.predecessorHost.securityVersion ∧ 0 ≤ reservation.predecessorHost.policyVersion :=
-  valid.1
+  ⟨valid.1, reservation.predecessorHost.valid⟩
 
 /--
 So is the successor's principal, though no check reads its subject or its
@@ -284,7 +274,7 @@ versions alone: the subject is the predecessor's, and no version is weaker.
 theorem successor_principal_complete {reservation : Reservation} (valid : reservation.Valid) :
     0 < reservation.successorPrincipal.subject.length ∧ reservation.successorPrincipal.subject.length ≤ 256 ∧
       0 ≤ reservation.successorPrincipal.securityVersion ∧ 0 ≤ reservation.successorPrincipal.policyVersion := by
-  obtain ⟨_, nonEmpty, short, security, policy⟩ := valid.1
+  obtain ⟨nonEmpty, short, security, policy⟩ := reservation.predecessorHost.valid
   obtain ⟨_, _, _, subject, _, _, stronger, newer, _⟩ := valid.2.1
   rw [subject]
   exact ⟨nonEmpty, short, by omega, by omega⟩

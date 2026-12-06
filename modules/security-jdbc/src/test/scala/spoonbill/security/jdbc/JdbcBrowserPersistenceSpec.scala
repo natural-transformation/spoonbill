@@ -22,6 +22,7 @@ import scala.concurrent.duration.*
 import scala.util.{Success, Try, Using}
 import scala.jdk.CollectionConverters.*
 import spoonbill.core.auth.{
+  BrowserCapacityResource,
   BrowserChallenge,
   BrowserConfiguration,
   BrowserOwnership,
@@ -1458,7 +1459,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
           val usage = accepted(await(restarted.usage()))
           usage.retainedBindings shouldBe 1
           usage.retainedCeremonies shouldBe 1
-          usage.warnings().find(_.resource == "retainedBindings").get.exhausted shouldBe true
+          usage.warnings().find(_.resource == BrowserCapacityResource.RetainedBindings).get.exhausted shouldBe true
         } finally await(restarted.close())
       }
     }
@@ -2558,7 +2559,81 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       ceremonyPhase(db, ceremony.id) shouldBe "Begun"
   }
 
+  it should "report a stored predecessor stamp that no principal has as a storage failure, and leave the ceremony" in {
+    // Each value of the stamp that the core refuses, and an expiry text that is no instant.
+    for (assignment <- Vector("security_version=-1", "policy_version=-1", "subject_key=''", "predecessor_expires_at='never'"))
+      Using.resource(new Fixture) { db =>
+        val provider  = db.persistence
+        val (view, _) = signedIn(db, provider)
+        val ceremony  = accepted(await(provider.beginReplacement(view, "replace-factor")))
+        storeReplacementColumn(db, ceremony.id, assignment)
+        withClue(assignment) {
+          await(provider.resumeReplacement(view, ceremony.id, "replace-factor")) shouldBe storageFailure
+          ceremonyPhase(db, ceremony.id) shouldBe "Begun"
+        }
+      }
+  }
+
+  it should "report a stored successor stamp that no principal has as a storage failure at its admission" in {
+    for (assignment <- Vector("successor_security_version=-1", "successor_policy_version=-1", "successor_expires_at='never'"))
+      Using.resource(new Fixture) { db =>
+        val provider   = db.persistence
+        val (view, _)  = signedIn(db, provider)
+        val ceremony   = accepted(await(provider.beginReplacement(view, "replace-factor")))
+        val invocation = replacementInvocation(view)
+        val handoff =
+          accepted(await(db.replaceWith(provider, ceremony, invocation, view.identity.sessionId.get, version = 2L)))
+        storeReplacementColumn(db, ceremony.id, assignment)
+        withClue(assignment) {
+          await(provider.admitReplacementCompletion(handoff, invocation)) shouldBe storageFailure
+        }
+      }
+  }
+
+  it should "report it at the successor's activation, and at its successor completion" in Using.resource(new Fixture) { db =>
+    val provider         = db.persistence
+    val (view, oldToken) = signedIn(db, provider)
+    val ceremony         = accepted(await(provider.beginReplacement(view, "replace-factor")))
+    val invocation       = replacementInvocation(view)
+    val handoff =
+      accepted(await(db.replaceWith(provider, ceremony, invocation, view.identity.sessionId.get, version = 2L)))
+    accepted(await(provider.admitReplacementCompletion(handoff, invocation)))
+    val request = new BrowserReplacementRequest(binding, Some(oldToken), Some(ceremony.id))
+    val delivery = accepted(await(provider.recoverReplacement(request))) match {
+      case BrowserReplacementRecovery.Deliver(value) => value
+      case other                                     => fail(s"Expected delivery, got $other")
+    }
+    val successorToken = accepted(await(provider.deliverReplacement(request, delivery)))
+    // `-1 - x` is negative for every version, and undoes itself.
+    val flipped = "successor_security_version=-1-successor_security_version"
+    storeReplacementColumn(db, ceremony.id, flipped)
+    await(provider.capture(binding, Some(successorToken), activate = true)) shouldBe storageFailure
+    storeReplacementColumn(db, ceremony.id, flipped)
+    val successor = accepted(await(provider.capture(binding, Some(successorToken), activate = true)))
+    val successorView =
+      accepted(await(provider.claim(successor, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true)))
+    storeReplacementColumn(db, ceremony.id, flipped)
+    await(provider.withSuccessorCompletion(successorView)((_, value) => value)) shouldBe
+      Left(TransactionFailure.Rejected(OperationError.StorageFailure))
+    storeReplacementColumn(db, ceremony.id, flipped)
+    accepted(await(provider.withSuccessorCompletion(successorView)((_, value) => value))).successorSessionId shouldBe
+      successor.sessionId.get
+  }
+
   private val storageFailure = Left(BrowserFailure.Settlement(TransactionFailure.Rejected(OperationError.StorageFailure)))
+
+  /** Writes one column of a stored replacement, as a fault of the store, or another writer, could leave it. */
+  private def storeReplacementColumn(db: Fixture, id: CeremonyId, assignment: String): Unit =
+    Using.resource(db.source.getConnection) { connection =>
+      Using.resource(
+        connection.prepareStatement(
+          s"UPDATE spoonbill_browser_replacement SET $assignment WHERE realm=? AND namespace='session' AND ceremony_id=?"
+        )
+      ) { query =>
+        query.setString(1, db.realm); query.setObject(2, id.value)
+        query.executeUpdate() shouldBe 1
+      }
+    }
 
   /** Rewrites a replacement's stored view id to the colon form that releases before 12.0 stored. */
   private def oldViewForm(db: Fixture, id: CeremonyId): Unit =

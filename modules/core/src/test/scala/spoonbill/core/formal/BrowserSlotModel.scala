@@ -6,9 +6,11 @@ import spoonbill.core.auth.*
 /** `BrowserSlot` against `BrowserSlot.lean`. */
 private[formal] object BrowserSlotModel {
 
-  /** `cu7` is the ceremony id of `u7`; `cnull` has a missing value. */
+  /**
+   * `cu7` is the ceremony id of `u7`. A present ceremony id always has its id:
+   * the rows of `ceremonyId` show that its constructor refuses a missing one.
+   */
   def ceremony(text: String): CeremonyId = text match {
-    case "cnull"    => CeremonyId(null)
     case s"c$value" => CeremonyId(uuid(value))
   }
 
@@ -55,6 +57,9 @@ private[formal] object BrowserSlotModel {
         val floor = long(cells(0))
         built(BrowserSlot.initial(floor))(show)
       },
+      // A ceremony id from an id that may be missing: by its constructor, and read back from storage.
+      "ceremonyId"             -> (cells => built(CeremonyId(nullable(cells(0))(uuid)))(show)),
+      "reconstituteCeremonyId" -> (cells => showFound(CeremonyId.reconstitute(nullable(cells(0))(uuid)))(show)),
       "reconstitute" -> (cells =>
         showFound(
           BrowserSlot.reconstitute(long(cells(0)), rawOption(cells(1))(uuid), rawOption(cells(2))(reservation))

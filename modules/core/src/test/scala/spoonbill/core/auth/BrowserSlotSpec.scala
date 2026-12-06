@@ -121,13 +121,14 @@ class BrowserSlotSpec extends AnyFlatSpec with Matchers {
 
   "A slot reservation" should "hold no missing value" in {
     an[IllegalArgumentException] should be thrownBy SlotReservation(null, sessionB, expires)
-    an[IllegalArgumentException] should be thrownBy SlotReservation(CeremonyId(null), sessionB, expires)
+    // A ceremony id without its id is no ceremony id: its own constructor refuses it.
+    an[IllegalArgumentException] should be thrownBy CeremonyId(null)
     an[IllegalArgumentException] should be thrownBy SlotReservation(ceremony, null, expires)
     an[IllegalArgumentException] should be thrownBy SlotReservation(ceremony, sessionB, null)
     // A stored row is read back as an Option, so that a provider reports it as its own failure.
     SlotReservation.reconstitute(ceremony, sessionB, expires) shouldBe Some(held)
     SlotReservation.reconstitute(null, sessionB, expires) shouldBe None
-    SlotReservation.reconstitute(CeremonyId(null), sessionB, expires) shouldBe None
+    CeremonyId.reconstitute(null) shouldBe None
     SlotReservation.reconstitute(ceremony, null, expires) shouldBe None
     SlotReservation.reconstitute(ceremony, sessionB, null) shouldBe None
   }

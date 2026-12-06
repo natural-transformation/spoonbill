@@ -3,56 +3,78 @@ import SpoonbillCore.Prelude
 /-!
 # Records that check their fields
 
-Model of the constructors of `HostPrincipal` and `BrowserChallenge` in
-`BrowserModels.scala`, of `HostPrincipal.stamp`, and of
-`BrowserChallenge.reconstitute`. Each constructor refuses a value out of range
-with `IllegalArgumentException`, and so a missing text or a missing expiry.
+Model of the constructors of `HostPrincipalStamp`, `HostPrincipal` and
+`BrowserChallenge` in `BrowserModels.scala`, and of the `reconstitute` of the
+stamp and of the challenge. Each constructor refuses a value out of range with
+`IllegalArgumentException`, and so a missing text or a missing expiry.
 `reconstitute` answers `None` where the constructor throws: both read one rule.
+A principal is its stamp, which checks itself; the principal checks only that
+its stamp is present.
 -/
 
 namespace SpoonbillCore.Records
 
-/-- A `HostPrincipal` without its value, which no rule reads. Its subject and its expiry are present. -/
-structure HostPrincipal where
-  subject : Text
-  securityVersion : Int
-  policyVersion : Int
-  expiresAt : Time
-  deriving DecidableEq, Repr
+/--
+`HostPrincipalStamp.valid`, for the values that are present: a subject of 1 to
+256 characters and versions that are not negative.
+-/
+def StampValid (subject : Text) (securityVersion policyVersion : Int) : Prop :=
+  0 < subject.length ∧ subject.length ≤ 256 ∧ 0 ≤ securityVersion ∧ 0 ≤ policyVersion
 
-/-- `HostPrincipalStamp`, as a principal that exists gives it: the subject and the expiry are present. -/
+instance (subject : Text) (securityVersion policyVersion : Int) :
+    Decidable (StampValid subject securityVersion policyVersion) := by
+  unfold StampValid; infer_instance
+
+/--
+`HostPrincipalStamp`, which checks itself: its subject and its expiry are
+present, and `valid` is the rule that its constructor checks.
+-/
 structure Stamp where
   subject : Text
   securityVersion : Int
   policyVersion : Int
   expiresAt : Time
+  valid : StampValid subject securityVersion policyVersion
   deriving DecidableEq, Repr
 
-/-- What the constructor of `HostPrincipal` requires of the values that are present. -/
-def HostPrincipal.Valid (principal : HostPrincipal) : Prop :=
-  0 < principal.subject.length ∧ principal.subject.length ≤ 256 ∧ 0 ≤ principal.securityVersion ∧
-    0 ≤ principal.policyVersion
-
-instance (principal : HostPrincipal) : Decidable principal.Valid := by
-  unfold HostPrincipal.Valid; infer_instance
-
 /--
-The `HostPrincipal` constructor: `none` when it throws
+The `HostPrincipalStamp` constructor: `none` when it throws
 `IllegalArgumentException`, which it does for a missing subject and a missing
 expiry too.
 -/
-def HostPrincipal.make (subject : Option Text) (securityVersion policyVersion : Int) (expiresAt : Option Time) :
-    Option HostPrincipal :=
+def Stamp.make (subject : Option Text) (securityVersion policyVersion : Int) (expiresAt : Option Time) :
+    Option Stamp :=
   match subject, expiresAt with
   | some subject, some expiresAt =>
-    let principal : HostPrincipal := { subject, securityVersion, policyVersion, expiresAt }
-    if principal.Valid then some principal else none
+    if valid : StampValid subject securityVersion policyVersion then
+      some { subject, securityVersion, policyVersion, expiresAt, valid }
+    else none
   | _, _ => none
 
-/-- `HostPrincipal.stamp`: the subject, both versions and the expiry, each in its own place. -/
-def HostPrincipal.stamp (principal : HostPrincipal) : Stamp :=
-  { subject := principal.subject, securityVersion := principal.securityVersion,
-    policyVersion := principal.policyVersion, expiresAt := principal.expiresAt }
+/--
+`HostPrincipalStamp.reconstitute`: the stamp where the constructor builds one,
+`none` where it throws. Both call the one private rule `valid`.
+-/
+def Stamp.reconstitute (subject : Option Text) (securityVersion policyVersion : Int)
+    (expiresAt : Option Time) : Option Stamp :=
+  Stamp.make subject securityVersion policyVersion expiresAt
+
+/-- A `HostPrincipal` without its value, which no rule reads: its stamp. -/
+structure HostPrincipal where
+  stamp : Stamp
+  deriving DecidableEq, Repr
+
+/-- The `HostPrincipal` constructor: `none` for a missing stamp, which it refuses. -/
+def HostPrincipal.ofStamp (stamp : Option Stamp) : Option HostPrincipal :=
+  stamp.map fun stamp => { stamp }
+
+/--
+`HostPrincipal.apply` of a subject, both versions and an expiry: the stamp's
+constructor, then the principal's. `none` where either throws.
+-/
+def HostPrincipal.make (subject : Option Text) (securityVersion policyVersion : Int) (expiresAt : Option Time) :
+    Option HostPrincipal :=
+  HostPrincipal.ofStamp (Stamp.make subject securityVersion policyVersion expiresAt)
 
 /-- The fields of a `BrowserChallenge`. Its subject and its reference are present. -/
 structure Challenge where
@@ -91,66 +113,90 @@ def Challenge.reconstitute (subject : Option Text) (credentialVersion policyVers
   Challenge.make subject credentialVersion policyVersion reference
 
 /--
-L3: a host principal exists exactly when its subject and its expiry are
-present and its values are valid, and it holds the values it was given.
+L3: a stamp exists exactly when its subject and its expiry are present and its
+values are valid, and it holds the values it was given.
 -/
-theorem HostPrincipal.make_some_iff {subject : Option Text} {securityVersion policyVersion : Int}
-    {expiresAt : Option Time} {principal : HostPrincipal} :
-    HostPrincipal.make subject securityVersion policyVersion expiresAt = some principal ↔
-      subject = some principal.subject ∧ expiresAt = some principal.expiresAt ∧
-        principal.securityVersion = securityVersion ∧ principal.policyVersion = policyVersion ∧
-        principal.Valid := by
+theorem Stamp.make_some_iff {subject : Option Text} {securityVersion policyVersion : Int}
+    {expiresAt : Option Time} {stamp : Stamp} :
+    Stamp.make subject securityVersion policyVersion expiresAt = some stamp ↔
+      subject = some stamp.subject ∧ expiresAt = some stamp.expiresAt ∧
+        stamp.securityVersion = securityVersion ∧ stamp.policyVersion = policyVersion := by
   cases subject with
-  | none => simp [HostPrincipal.make]
+  | none => simp [Stamp.make]
   | some subject =>
     cases expiresAt with
-    | none => simp [HostPrincipal.make]
+    | none => simp [Stamp.make]
     | some expiresAt =>
-      unfold HostPrincipal.make
+      unfold Stamp.make
       simp only
       split
-      · rename_i valid
-        constructor
-        · intro h; cases h; exact ⟨rfl, rfl, rfl, rfl, valid⟩
-        · rintro ⟨same, sameTime, sameSecurity, samePolicy, _⟩
-          cases principal
+      · constructor
+        · intro h; cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+        · rintro ⟨same, sameTime, sameSecurity, samePolicy⟩
+          cases stamp
           simp only [Option.some.injEq] at same sameTime sameSecurity samePolicy
           subst same sameTime sameSecurity samePolicy
           rfl
       · rename_i invalid
         constructor
         · intro h; cases h
-        · rintro ⟨same, sameTime, sameSecurity, samePolicy, valid⟩
-          cases principal
+        · rintro ⟨same, sameTime, sameSecurity, samePolicy⟩
+          cases stamp
           simp only [Option.some.injEq] at same sameTime sameSecurity samePolicy
           subst same sameTime sameSecurity samePolicy
+          rename_i valid
           exact absurd valid invalid
 
+/-- L3: a stamp of a present subject and expiry is refused exactly when its values are not valid. -/
+theorem Stamp.make_none_iff {subject : Text} {securityVersion policyVersion : Int} {expiresAt : Time} :
+    Stamp.make (some subject) securityVersion policyVersion (some expiresAt) = none ↔
+      ¬StampValid subject securityVersion policyVersion := by
+  unfold Stamp.make
+  simp only
+  split
+  · rename_i valid; simp [valid]
+  · rename_i invalid; simp [invalid]
+
 /-- L3: a missing subject or a missing expiry is refused, whatever the other values are. -/
-theorem HostPrincipal.make_missing {subject : Option Text} {securityVersion policyVersion : Int}
+theorem Stamp.make_missing {subject : Option Text} {securityVersion policyVersion : Int}
     {expiresAt : Option Time} :
-    HostPrincipal.make none securityVersion policyVersion expiresAt = none ∧
-      HostPrincipal.make subject securityVersion policyVersion none = none := by
+    Stamp.make none securityVersion policyVersion expiresAt = none ∧
+      Stamp.make subject securityVersion policyVersion none = none := by
   constructor
   · rfl
   · cases subject <;> rfl
 
 /--
-L3: the stamp of a principal that exists carries its subject, its two
-versions and its expiry unchanged, so its subject has 1 to 256 characters and
-its versions are not negative.
+L3 in the stamp's own terms: every stamp that exists, however it was built,
+has a subject of 1 to 256 characters and versions that are not negative.
 -/
-theorem HostPrincipal.stamp_of_made {subject : Text} {securityVersion policyVersion : Int}
-    {expiresAt : Time} {principal : HostPrincipal}
-    (made : HostPrincipal.make (some subject) securityVersion policyVersion (some expiresAt) = some principal) :
-    principal.stamp = { subject, securityVersion, policyVersion, expiresAt } ∧
-      0 < principal.stamp.subject.length ∧ principal.stamp.subject.length ≤ 256 ∧
-      0 ≤ principal.stamp.securityVersion ∧ 0 ≤ principal.stamp.policyVersion := by
-  obtain ⟨same, sameTime, sameSecurity, samePolicy, valid⟩ := HostPrincipal.make_some_iff.mp made
-  cases principal
-  simp only [Option.some.injEq] at same sameTime sameSecurity samePolicy
-  subst same sameTime sameSecurity samePolicy
-  exact ⟨rfl, valid⟩
+theorem Stamp.bounds (stamp : Stamp) :
+    0 < stamp.subject.length ∧ stamp.subject.length ≤ 256 ∧ 0 ≤ stamp.securityVersion ∧
+      0 ≤ stamp.policyVersion :=
+  stamp.valid
+
+/-- L3: a stored stamp is read back exactly where the constructor would build it. -/
+theorem Stamp.reconstitute_eq_make {subject : Option Text} {securityVersion policyVersion : Int}
+    {expiresAt : Option Time} :
+    Stamp.reconstitute subject securityVersion policyVersion expiresAt =
+      Stamp.make subject securityVersion policyVersion expiresAt := rfl
+
+/-- L3: a principal exists exactly when its stamp does, and it is that stamp; a missing stamp is refused. -/
+theorem HostPrincipal.make_some_iff {subject : Option Text} {securityVersion policyVersion : Int}
+    {expiresAt : Option Time} {principal : HostPrincipal} :
+    HostPrincipal.make subject securityVersion policyVersion expiresAt = some principal ↔
+      Stamp.make subject securityVersion policyVersion expiresAt = some principal.stamp := by
+  unfold HostPrincipal.make HostPrincipal.ofStamp
+  cases Stamp.make subject securityVersion policyVersion expiresAt with
+  | none => simp
+  | some stamp =>
+    cases principal
+    simp
+
+/-- L3: the principal's constructor refuses a missing stamp and keeps a present one. -/
+theorem HostPrincipal.ofStamp_eq (stamp : Stamp) :
+    HostPrincipal.ofStamp none = none ∧ HostPrincipal.ofStamp (some stamp) = some { stamp } :=
+  ⟨rfl, rfl⟩
 
 /--
 L3: a challenge exists exactly when its subject and its reference are present

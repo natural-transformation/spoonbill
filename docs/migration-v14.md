@@ -97,3 +97,21 @@ configuration may allow it.
 A label that starts with `xn--` is checked as ASCII only: its Punycode is not
 decoded. Write an internationalized domain name in Punycode
 (`https://xn--bcher-kva.example`); a text with other characters is refused.
+
+## Host stamps, ceremony ids and capacity records check themselves
+
+`HostPrincipalStamp` and `CeremonyId` check their own values now, as the other
+records of the core do, and each has `reconstitute` for values read back from
+storage: it returns `None` where the constructor throws. `HostPrincipal` holds
+its stamp. `BrowserPersistenceUsage` refuses a negative count, and
+`BrowserCapacityWarning` names its capacity with `BrowserCapacityResource`.
+
+| 13.x | 14.0 | What to change |
+| --- | --- | --- |
+| `HostPrincipalStamp` with a missing or empty subject, one of more than 256 characters, a negative version or a missing expiry was built | `IllegalArgumentException` | Read a stored stamp with `HostPrincipalStamp.reconstitute`, and treat `None` as a storage error. |
+| `CeremonyId(null)` was built | `IllegalArgumentException` | Read a stored id with `CeremonyId.reconstitute`. |
+| `HostPrincipal` held `subject`, `securityVersion`, `policyVersion` and `expiresAt` as fields | It holds `stamp: HostPrincipalStamp`; the four are accessors, and `HostPrincipal(value, subject, securityVersion, policyVersion, expiresAt)` still builds one | A pattern `HostPrincipal(value, subject, ...)` becomes `HostPrincipal(value, stamp)`; `principal.copy(subject = s)` becomes `principal.copy(stamp = principal.stamp.copy(subject = s))`. |
+| `BrowserPersistenceUsage` with a negative count was built | `IllegalArgumentException`, for `activeViews` too | Report counts of zero or more. |
+| `BrowserCapacityWarning.resource` was a `String` such as `"retainedBindings"` | It is a `BrowserCapacityResource`, whose `toString` is that text, so log lines and metric names keep it | Compare with `BrowserCapacityResource.RetainedBindings`. A comparison with the text still compiles where strict equality is off, and is always `false`. `BrowserCapacityResource.valueOf` reads the case name, `"RetainedBindings"`, not the printed one. |
+| `BrowserCapacityWarning` with a negative use, or a limit of zero or less, was built | `IllegalArgumentException` | Nothing: `warnings` builds valid warnings only. |
+| `JdbcBrowserPersistence` answered a stored replacement stamp that no principal has, or an expiry text that is no instant, as `Denied` | A storage failure, as for the other stored values that the core refuses | Nothing. |

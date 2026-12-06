@@ -45,9 +45,9 @@ object SlotReservation {
       new SlotReservation(ceremonyId, successorSessionId, expiresAt)
     )
 
-  // The constructor and reconstitute share this rule.
+  // The constructor and reconstitute share this rule. A ceremony id checks its own id.
   private def valid(ceremonyId: CeremonyId, successorSessionId: UUID, expiresAt: Instant): Boolean =
-    ceremonyId != null && ceremonyId.value != null && successorSessionId != null && expiresAt != null
+    ceremonyId != null && successorSessionId != null && expiresAt != null
 }
 
 /**

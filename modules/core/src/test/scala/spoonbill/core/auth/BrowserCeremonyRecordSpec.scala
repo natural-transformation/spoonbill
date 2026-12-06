@@ -96,7 +96,6 @@ class BrowserCeremonyRecordSpec extends AnyFlatSpec with Matchers {
     rebuilt(purpose = "p" * 96).map(_.purpose.length) shouldBe Some(96)
     Vector(
       rebuilt(id = null),
-      rebuilt(id = CeremonyId(null)),
       rebuilt(completion = null),
       rebuilt(key = null),
       rebuilt(generation = -1L),

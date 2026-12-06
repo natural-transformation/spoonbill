@@ -23,25 +23,19 @@ namespace SpoonbillCore.BrowserSlot
 
 open Deadlines
 
-/-- `CeremonyId`, with its id present. -/
+/--
+`CeremonyId`, with its id present: its constructor refuses a missing one, so a
+ceremony id that the JVM passes is either missing or present with its id.
+-/
 structure CeremonyId where
   value : Uuid
   deriving DecidableEq, Repr
 
-/-- A `CeremonyId` as the JVM passes it: its `value` may be `null`. -/
-structure RawCeremonyId where
-  value : Option Uuid
-  deriving DecidableEq, Repr
+/-- The `CeremonyId` constructor: `none` where it throws, for a missing id. -/
+def CeremonyId.make (value : Option Uuid) : Option CeremonyId := value.map fun value => { value }
 
-/-- The id when neither it nor its value is missing. -/
-def usable : Option RawCeremonyId → Option CeremonyId
-  | some ⟨some value⟩ => some ⟨value⟩
-  | _ => none
-
-/-- The raw form of a present ceremony id. -/
-def CeremonyId.raw (id : CeremonyId) : Option RawCeremonyId := some ⟨some id.value⟩
-
-@[simp] theorem usable_raw (id : CeremonyId) : usable id.raw = some id := rfl
+/-- `CeremonyId.reconstitute`: the id where the constructor builds one, `none` where it throws. -/
+def CeremonyId.reconstitute (value : Option Uuid) : Option CeremonyId := CeremonyId.make value
 
 /-- `BrowserSlotError` -/
 inductive SlotError where
@@ -90,9 +84,9 @@ def Handoff.held (handoff : Handoff) : SlotReservation :=
 `SlotReservation`'s constructor and `SlotReservation.reconstitute`: the
 reservation when no value is missing. `none` is where the constructor throws.
 -/
-def makeReservation (ceremony : Option RawCeremonyId) (successor : Option Uuid) (expiresAt : Option Time) :
+def makeReservation (ceremony : Option CeremonyId) (successor : Option Uuid) (expiresAt : Option Time) :
     Option SlotReservation :=
-  match usable ceremony, successor, expiresAt with
+  match ceremony, successor, expiresAt with
   | some ceremony, some successor, some expiresAt => some { ceremony, successor, expiresAt }
   | _, _, _ => none
 
@@ -155,11 +149,11 @@ reference may be missing. A slot that no reservation holds, or that holds
 another ceremony, generation, predecessor or successor, is denied before the
 deadline is read.
 -/
-def activateReplacementFields (slot : Slot) (ceremony : Option RawCeremonyId) (expected : Int)
+def activateReplacementFields (slot : Slot) (ceremony : Option CeremonyId) (expected : Int)
     (predecessor successor : Option Uuid) (now : Option Time) : Except SlotError Slot :=
   match slot.current, slot.reservation with
   | some current, some held =>
-    if slot.generation = expected ∧ predecessor = some current ∧ usable ceremony = some held.ceremony ∧
+    if slot.generation = expected ∧ predecessor = some current ∧ ceremony = some held.ceremony ∧
         successor = some held.successor then slot.handOff held now
     else .error .denied
   | _, _ => .error .denied

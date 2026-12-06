@@ -8,7 +8,13 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
-import spoonbill.core.auth.{BrowserCapacityWarning, BrowserPersistenceLimits, BrowserRetentionPolicy, HostPrincipal}
+import spoonbill.core.auth.{
+  BrowserCapacityResource,
+  BrowserCapacityWarning,
+  BrowserPersistenceLimits,
+  BrowserRetentionPolicy,
+  HostPrincipal
+}
 import spoonbill.Qsid
 import spoonbill.action.InvocationBinding
 import spoonbill.effect.Effect
@@ -114,9 +120,9 @@ class InMemoryBrowserRetentionSpec extends AnyFlatSpec with Matchers {
       await(db.provider.capture(bindingSecret("b" * 43), None, activate = false)) shouldBe Left(BrowserFailure.Capacity)
       val usage = accepted(await(db.provider.usage()))
       usage.anonymousBindings shouldBe 1L
-      usage.warnings().filter(_.resource == "anonymousBindings") shouldBe
-        Vector(BrowserCapacityWarning("anonymousBindings", 1L, 1L))
-      usage.warnings().exists(_.resource == "retainedBindings") shouldBe false
+      usage.warnings().filter(_.resource == BrowserCapacityResource.AnonymousBindings) shouldBe
+        Vector(BrowserCapacityWarning(BrowserCapacityResource.AnonymousBindings, 1L, 1L))
+      usage.warnings().exists(_.resource == BrowserCapacityResource.RetainedBindings) shouldBe false
       db.advance(policy.idleBindingSeconds)
       db.maintain()
       accepted(await(db.provider.usage())).anonymousBindings shouldBe 0L

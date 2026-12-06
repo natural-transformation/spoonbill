@@ -61,10 +61,10 @@ only the reserved ceremony, generation, predecessor and successor, before the
 reserved deadline.
 -/
 theorem reserved_fields_activate_iff {slot reserved result : Slot} {first : Handoff}
-    {ceremony : Option RawCeremonyId} {expected : Int} {predecessor successor : Option Uuid}
+    {ceremony : Option CeremonyId} {expected : Int} {predecessor successor : Option Uuid}
     {now : Option Time} (valid : slot.Valid) (ok : slot.reserve (some first) = .ok reserved) :
     reserved.activateReplacementFields ceremony expected predecessor successor now = .ok result ↔
-      usable ceremony = some first.ceremony ∧ expected = first.generation ∧
+      ceremony = some first.ceremony ∧ expected = first.generation ∧
         predecessor = some first.predecessor ∧ successor = some first.successor ∧
         before now (some first.expiresAt) = true ∧
         result =
@@ -110,7 +110,7 @@ handoff, or its fields, is `Expired`, whatever another reservation carries.
 theorem reserved_uses_own_deadline {slot reserved : Slot} {first : Handoff} {now : Option Time}
     (ok : slot.reserve (some first) = .ok reserved) (late : before now (some first.expiresAt) = false) :
     reserved.activateReplacement (some first) now = .error .expired ∧
-      reserved.activateReplacementFields first.ceremony.raw first.generation (some first.predecessor)
+      reserved.activateReplacementFields (some first.ceremony) first.generation (some first.predecessor)
         (some first.successor) now = .error .expired := by
   obtain ⟨_, same, _, generation, current, _, rfl⟩ := reserve_ok_iff.mp ok
   cases same

@@ -149,11 +149,11 @@ A replacement activates only for the slot's reservation: its ceremony, the
 captured generation, the current predecessor and the reserved successor, before
 the reserved deadline.
 -/
-theorem activateReplacementFields_ok_iff {slot result : Slot} {ceremony : Option RawCeremonyId}
+theorem activateReplacementFields_ok_iff {slot result : Slot} {ceremony : Option CeremonyId}
     {expected : Int} {predecessor successor : Option Uuid} {now : Option Time} (valid : slot.Valid) :
     slot.activateReplacementFields ceremony expected predecessor successor now = .ok result ↔
       ∃ current held, slot.current = some current ∧ slot.reservation = some held ∧
-        slot.generation = expected ∧ predecessor = some current ∧ usable ceremony = some held.ceremony ∧
+        slot.generation = expected ∧ predecessor = some current ∧ ceremony = some held.ceremony ∧
         successor = some held.successor ∧ before now (some held.expiresAt) = true ∧
         slot.generation < maxLong ∧
         result = { generation := slot.generation + 1, current := some held.successor, reservation := none } := by
@@ -192,10 +192,10 @@ theorem activateReplacementFields_ok_iff {slot result : Slot} {ceremony : Option
 The deadline is read last: a presentation that does not name the slot's
 reservation exactly is denied whatever the time, also after the deadline.
 -/
-theorem activateReplacementFields_denied_first {slot : Slot} {ceremony : Option RawCeremonyId}
+theorem activateReplacementFields_denied_first {slot : Slot} {ceremony : Option CeremonyId}
     {expected : Int} {predecessor successor : Option Uuid} (now : Option Time)
     (other : ¬∃ current held, slot.current = some current ∧ slot.reservation = some held ∧
-      slot.generation = expected ∧ predecessor = some current ∧ usable ceremony = some held.ceremony ∧
+      slot.generation = expected ∧ predecessor = some current ∧ ceremony = some held.ceremony ∧
       successor = some held.successor) :
     slot.activateReplacementFields ceremony expected predecessor successor now = .error .denied := by
   unfold activateReplacementFields
@@ -277,14 +277,27 @@ theorem activateReplacement_ok_iff {slot result : Slot} {value : Option Handoff}
         cases other
         exact absurd sameHeld (by intro h; exact notReserved _ _ sameCurrent h)
 
+/-- A ceremony id is built exactly when its id is present, and it holds that id. -/
+theorem CeremonyId.make_some_iff {value : Option Uuid} {id : CeremonyId} :
+    CeremonyId.make value = some id ↔ value = some id.value := by
+  cases value with
+  | none => simp [CeremonyId.make]
+  | some present =>
+    cases id
+    simp [CeremonyId.make]
+
+/-- A stored ceremony id is read back exactly where the constructor would build it. -/
+theorem CeremonyId.reconstitute_eq_make {value : Option Uuid} :
+    CeremonyId.reconstitute value = CeremonyId.make value := rfl
+
 /-- A slot reservation is built exactly when its ceremony, successor and deadline are present. -/
-theorem makeReservation_some_iff {ceremony : Option RawCeremonyId} {successor : Option Uuid}
+theorem makeReservation_some_iff {ceremony : Option CeremonyId} {successor : Option Uuid}
     {expiresAt : Option Time} {held : SlotReservation} :
     makeReservation ceremony successor expiresAt = some held ↔
-      usable ceremony = some held.ceremony ∧ successor = some held.successor ∧
+      ceremony = some held.ceremony ∧ successor = some held.successor ∧
         expiresAt = some held.expiresAt := by
   unfold makeReservation
-  cases named : usable ceremony with
+  cases named : ceremony with
   | none => simp
   | some id =>
     cases successor with

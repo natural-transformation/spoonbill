@@ -43,16 +43,18 @@ private[formal] object BrowserReplacementModel {
   private def showScope(value: BrowserProviderScope): String =
     s"${showPart(value.realm)}~${showPart(value.cookieNamespace)}"
 
-  /** `h:subject:securityVersion:policyVersion:expiresAt` */
+  /**
+   * `h:subject:securityVersion:policyVersion:expiresAt`. A stamp checks
+   * itself, so the table holds only stamps that its constructor builds.
+   */
   private def host(value: String): HostPrincipalStamp = {
     val parts = cells(value, ':', 5)
     if (parts(0) != "h") sys.error(s"Not a host stamp: $value")
-    HostPrincipalStamp(nullable(parts(1))(text), long(parts(2)), long(parts(3)), nullable(parts(4))(instant))
+    HostPrincipalStamp(text(parts(1)), long(parts(2)), long(parts(3)), instant(parts(4)))
   }
 
   private def showHost(value: HostPrincipalStamp): String =
-    s"h:${showNullable(value.subject)(showText)}:${value.securityVersion}:${value.policyVersion}:" +
-      showNullable(value.expiresAt)(Codec.show)
+    s"h:${showText(value.subject)}:${value.securityVersion}:${value.policyVersion}:${Codec.show(value.expiresAt)}"
 
   private def authority(text: String): BrowserAuthorityStamp = {
     val parts = cells(text, ';', 4)
