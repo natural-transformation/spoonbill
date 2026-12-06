@@ -58,16 +58,17 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
   private def accepted[E, A](result: Either[E, A]): A =
     result.fold(error => fail(s"Unexpected rejection: $error"), identity)
 
-  private def slot(generation: Long, current: Option[UUID], replacement: Option[CeremonyId] = None): BrowserSlot =
-    BrowserSlot.reconstitute(generation, current, replacement).getOrElse(fail("Not a slot"))
+  private def slot(generation: Long, current: Option[UUID], reservation: Option[SlotReservation] = None): BrowserSlot =
+    BrowserSlot.reconstitute(generation, current, reservation).getOrElse(fail("Not a slot"))
 
-  private def recover(
-    reservation: BrowserReplacementReservation,
+  // The slot that a reservation holds: its predecessor's, at the captured generation.
+  private def pendingSlot(reservation: BrowserReplacementReservation): BrowserSlot =
+    slot(3L, Some(uuid(3)), Some(reservation.slotReservation))
+
+  private def recover(reservation: BrowserReplacementReservation)(
+    observed: BrowserSlot = pendingSlot(reservation),
     observedScope: BrowserProviderScope = scope,
     observedBinding: Sha256Digest = binding,
-    generation: Long = 3L,
-    currentSession: Option[UUID] = Some(uuid(3)),
-    pending: Option[CeremonyId] = Some(ceremony.id),
     host: Option[HostPrincipalStamp] = Some(successor.principal),
     credential: Option[Sha256Digest] = None,
     material: Boolean = true,
@@ -77,9 +78,7 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
     reservation.recover(
       observedScope,
       observedBinding,
-      generation,
-      currentSession,
-      pending,
+      observed,
       host,
       credential,
       material,
@@ -163,9 +162,9 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
     val reservation = accepted(prepare())
     val delivered =
       Right(BrowserReplacementAvailability.DeliveryAvailable)
-    recover(reservation) shouldBe delivered
-    recover(reservation, credential = Some(oldCredential)) shouldBe delivered
-    (1 to 5).foreach(_ => recover(reservation) shouldBe delivered)
+    recover(reservation)() shouldBe delivered
+    recover(reservation)(credential = Some(oldCredential)) shouldBe delivered
+    (1 to 5).foreach(_ => recover(reservation)() shouldBe delivered)
     reservation.attempt.ceremony.expiresAt shouldBe ceremony.expiresAt
     reservation.expiresAt shouldBe deliveryDeadline
   }
@@ -173,17 +172,12 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
   it should "recognize the held active successor past the handoff deadline only while its authority is live" in {
     val reservation = accepted(prepare())
     def active(
-      generation: Long = 4L,
-      session: Option[UUID] = Some(successor.sessionId),
-      pending: Option[CeremonyId] = None,
+      observed: BrowserSlot = slot(4L, Some(successor.sessionId)),
       host: Option[HostPrincipalStamp] = Some(successor.principal),
       credential: Option[Sha256Digest] = Some(newCredential),
       time: Instant = ceremony.expiresAt
-    ) = recover(
-      reservation,
-      generation = generation,
-      currentSession = session,
-      pending = pending,
+    ) = recover(reservation)(
+      observed = observed,
       host = host,
       credential = credential,
       material = false,
@@ -193,10 +187,11 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
 
     active() shouldBe Right(BrowserReplacementAvailability.AlreadyActive)
     Vector(
-      active(generation = 3L),
-      active(generation = 5L),
-      active(session = Some(uuid(3))),
-      active(pending = Some(CeremonyId(uuid(9)))),
+      active(observed = slot(3L, Some(successor.sessionId))),
+      active(observed = slot(5L, Some(successor.sessionId))),
+      active(observed = slot(4L, Some(uuid(3)))),
+      // The successor is current, but another replacement holds its slot.
+      active(observed = slot(4L, Some(successor.sessionId), Some(SlotReservation(CeremonyId(uuid(9)), uuid(10), now)))),
       active(host = None),
       active(host = Some(successor.principal.copy(policyVersion = 4L))),
       active(credential = Some(oldCredential)),
@@ -211,12 +206,12 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
     val reservation = accepted(prepare())
     val original    = slot(3L, Some(uuid(3)))
     val pending     = accepted(original.reserve(reservation))
-    pending shouldBe slot(3L, Some(uuid(3)), Some(ceremony.id))
+    pending shouldBe slot(3L, Some(uuid(3)), Some(reservation.slotReservation))
     pending.reserve(reservation) shouldBe Left(BrowserSlotError.Denied)
     original.activateReplacement(reservation, now) shouldBe Left(BrowserSlotError.Denied)
-    slot(3L, Some(uuid(9)), Some(ceremony.id)).activateReplacement(reservation, now) shouldBe
+    slot(3L, Some(uuid(9)), Some(reservation.slotReservation)).activateReplacement(reservation, now) shouldBe
       Left(BrowserSlotError.Denied)
-    slot(4L, Some(uuid(3)), Some(ceremony.id)).activateReplacement(reservation, now) shouldBe
+    slot(4L, Some(uuid(3)), Some(reservation.slotReservation)).activateReplacement(reservation, now) shouldBe
       Left(BrowserSlotError.Denied)
     pending.activateReplacement(reservation, deliveryDeadline) shouldBe Left(BrowserSlotError.Expired)
     val activated = accepted(pending.activateReplacement(reservation, now))
@@ -226,6 +221,19 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
     loggedOut shouldBe slot(4L, None)
     loggedOut.reserve(reservation) shouldBe Left(BrowserSlotError.Denied)
     slot(Long.MaxValue, None).retire shouldBe Left(BrowserSlotError.Exhausted)
+  }
+
+  it should "activate only the reserved successor, at the reserved deadline" in {
+    // Two reservations prepared from one admitted ceremony, for other successors and deadlines.
+    // A provider stores the committed ceremony, so it never prepares the second; the slot does not
+    // rely on that.
+    val first    = accepted(prepare(next = successor.copy(sessionId = uuid(6)), deadline = now.plusSeconds(60)))
+    val second   = accepted(prepare(next = successor.copy(sessionId = uuid(8)), deadline = now.plusSeconds(90)))
+    val reserved = accepted(slot(3L, Some(uuid(3))).reserve(first))
+    reserved.activateReplacement(second, now.plusSeconds(30)) shouldBe Left(BrowserSlotError.Denied)
+    reserved.activateReplacement(second, now.plusSeconds(70)) shouldBe Left(BrowserSlotError.Denied)
+    reserved.activateReplacement(first, now.plusSeconds(70)) shouldBe Left(BrowserSlotError.Expired)
+    accepted(reserved.activateReplacement(first, now.plusSeconds(30))).current shouldBe Some(uuid(6))
   }
 
   it should "keep a pending reservation against ordinary activation and a second reservation" in {
@@ -261,17 +269,16 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
     val reservation = accepted(prepare())
     val activation =
       Right(BrowserReplacementAvailability.ActivationAvailable)
-    recover(reservation, credential = Some(newCredential), material = false, remaining = 0) shouldBe activation
-    recover(
-      reservation,
+    recover(reservation)(credential = Some(newCredential), material = false, remaining = 0) shouldBe activation
+    recover(reservation)(
       credential = Some(newCredential),
       material = false,
       remaining = 0,
       time = deliveryDeadline.minusNanos(1)
     ) shouldBe activation
-    recover(reservation, credential = Some(newCredential), time = deliveryDeadline) shouldBe
+    recover(reservation)(credential = Some(newCredential), time = deliveryDeadline) shouldBe
       Right(BrowserReplacementAvailability.Unavailable)
-    recover(reservation, credential = Some(newCredential), time = ceremony.expiresAt) shouldBe
+    recover(reservation)(credential = Some(newCredential), time = ceremony.expiresAt) shouldBe
       Right(BrowserReplacementAvailability.Unavailable)
   }
 
@@ -279,33 +286,36 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
     val reservation = accepted(prepare())
     val unavailable = Right(BrowserReplacementAvailability.Unavailable)
     Vector(
-      recover(reservation, material = false),
-      recover(reservation, remaining = 0),
-      recover(reservation, time = deliveryDeadline),
-      recover(reservation, time = ceremony.expiresAt),
-      recover(reservation, host = None),
-      recover(reservation, host = Some(successor.principal.copy(securityVersion = 9L))),
-      recover(reservation, generation = 4L),
-      recover(reservation, currentSession = None),
-      recover(reservation, pending = None),
-      recover(reservation, pending = Some(CeremonyId(uuid(9))))
+      recover(reservation)(material = false),
+      recover(reservation)(remaining = 0),
+      recover(reservation)(time = deliveryDeadline),
+      recover(reservation)(time = ceremony.expiresAt),
+      recover(reservation)(host = None),
+      recover(reservation)(host = Some(successor.principal.copy(securityVersion = 9L))),
+      recover(reservation)(observed = slot(4L, Some(uuid(3)), Some(reservation.slotReservation))),
+      recover(reservation)(observed = slot(3L, None)),
+      recover(reservation)(observed = slot(3L, Some(uuid(3)))),
+      recover(reservation)(observed = slot(3L, Some(uuid(3)), Some(reservation.slotReservation.copy(ceremonyId = CeremonyId(uuid(9)))))),
+      // The slot holds another successor or another deadline: it is not this reservation's.
+      recover(reservation)(observed = slot(3L, Some(uuid(3)), Some(reservation.slotReservation.copy(successorSessionId = uuid(8))))),
+      recover(reservation)(observed = slot(3L, Some(uuid(3)), Some(reservation.slotReservation.copy(expiresAt = deliveryDeadline.plusSeconds(1)))))
     ).foreach(_ shouldBe unavailable)
     reservation.attempt.ceremony.phase shouldBe BrowserCeremonyPhase.Committed
   }
 
   it should "deny foreign recovery and supplied unrelated or missing credentials without a missing-cookie fallback" in {
     val reservation = accepted(prepare())
-    recover(reservation, observedScope = scope.copy(cookieNamespace = "other")) shouldBe Left(
+    recover(reservation)(observedScope = scope.copy(cookieNamespace = "other")) shouldBe Left(
       BrowserCeremonyError.Denied
     )
-    recover(reservation, observedBinding = Sha256Digest.ofUtf8("other binding")) shouldBe Left(
+    recover(reservation)(observedBinding = Sha256Digest.ofUtf8("other binding")) shouldBe Left(
       BrowserCeremonyError.Denied
     )
     // A credential hash of the wrong length cannot reach this decision: a digest holds exactly 32 bytes.
     // A supplied but missing one is refused like an unrelated one, never treated as no credential.
     Vector(Sha256Digest.ofUtf8("unrelated credential"), null).foreach { hash =>
-      recover(reservation, credential = Some(hash)) shouldBe Left(BrowserCeremonyError.Denied)
-      recover(reservation, credential = Some(hash), material = false, remaining = 0) shouldBe Left(
+      recover(reservation)(credential = Some(hash)) shouldBe Left(BrowserCeremonyError.Denied)
+      recover(reservation)(credential = Some(hash), material = false, remaining = 0) shouldBe Left(
         BrowserCeremonyError.Denied
       )
     }
@@ -397,13 +407,12 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
     val reservation = accepted(prepare())
     // A missing observation or credential option is denied.
     Vector(
-      recover(reservation, currentSession = null),
-      recover(reservation, pending = null),
-      recover(reservation, host = null),
-      recover(reservation, credential = null)
+      recover(reservation)(observed = null),
+      recover(reservation)(host = null),
+      recover(reservation)(credential = null)
     ).foreach(_ shouldBe denied)
     // A missing time is past every deadline.
-    recover(reservation, time = null) shouldBe Right(BrowserReplacementAvailability.Unavailable)
+    recover(reservation)(time = null) shouldBe Right(BrowserReplacementAvailability.Unavailable)
     val original = slot(3L, Some(uuid(3)))
     val pending  = accepted(original.reserve(reservation))
     original.reserve(null) shouldBe Left(BrowserSlotError.Denied)

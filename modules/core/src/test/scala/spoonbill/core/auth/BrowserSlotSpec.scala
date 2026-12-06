@@ -11,12 +11,15 @@ class BrowserSlotSpec extends AnyFlatSpec with Matchers {
   private val sessionB            = uuid(6)
   private val ceremony            = CeremonyId(uuid(7))
   private val fresh               = BrowserSlot.initial(0L)
+  private val now                 = Instant.EPOCH
+  private val expires             = now.plusSeconds(1)
+  private val held                = SlotReservation(ceremony, sessionB, expires)
 
   private def accepted[A](result: Either[BrowserSlotError, A]): A =
     result.fold(error => fail(s"Unexpected slot rejection: $error"), identity)
 
-  private def slot(generation: Long, current: Option[UUID], replacement: Option[CeremonyId] = None): BrowserSlot =
-    BrowserSlot.reconstitute(generation, current, replacement).getOrElse(fail("Not a slot"))
+  private def slot(generation: Long, current: Option[UUID], reservation: Option[SlotReservation] = None): BrowserSlot =
+    BrowserSlot.reconstitute(generation, current, reservation).getOrElse(fail("Not a slot"))
 
   "A browser slot" should "choose the first activation regardless of preparation or cookie response order" in {
     // Both sessions were prepared at generation 0; B's atomic decision commits first.
@@ -56,27 +59,46 @@ class BrowserSlotSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "retire a pending replacement without restoring its predecessor" in {
-    val pending = slot(3L, Some(sessionA), Some(ceremony))
+    val pending = slot(3L, Some(sessionA), Some(held))
     pending.activate(sessionB, 3L) shouldBe Left(BrowserSlotError.Denied)
     // The predecessor's ordinary authority ended when the replacement
     // committed; the slot keeps its id and generation only for the handoff.
     pending.holds(3L, Some(sessionA)) shouldBe true
+    pending.current shouldBe Some(sessionA)
+    pending.reservation shouldBe Some(held)
+    pending.replacement shouldBe Some(ceremony)
     accepted(pending.retire) shouldBe slot(4L, None)
   }
 
   it should "activate only the committed handoff for the locked slot and its predecessor" in {
-    val now     = Instant.EPOCH
-    val expires = now.plusSeconds(1)
-    val pending = slot(3L, Some(sessionA), Some(ceremony))
-    pending.activateReplacement(ceremony, 3L, sessionA, sessionB, expires, now) shouldBe Right(slot(4L, Some(sessionB)))
-    pending.activateReplacement(CeremonyId(uuid(8)), 3L, sessionA, sessionB, expires, now) shouldBe
+    val pending = slot(3L, Some(sessionA), Some(held))
+    pending.activateReplacement(ceremony, 3L, sessionA, sessionB, now) shouldBe Right(slot(4L, Some(sessionB)))
+    pending.activateReplacement(CeremonyId(uuid(8)), 3L, sessionA, sessionB, now) shouldBe
       Left(BrowserSlotError.Denied)
-    pending.activateReplacement(ceremony, 2L, sessionA, sessionB, expires, now) shouldBe Left(BrowserSlotError.Denied)
-    pending.activateReplacement(ceremony, 3L, uuid(9), sessionB, expires, now) shouldBe Left(BrowserSlotError.Denied)
-    pending.activateReplacement(ceremony, 3L, sessionA, sessionA, expires, now) shouldBe Left(BrowserSlotError.Denied)
-    pending.activateReplacement(ceremony, 3L, sessionA, null, expires, now) shouldBe Left(BrowserSlotError.Denied)
-    pending.activateReplacement(ceremony, 3L, sessionA, sessionB, expires, expires) shouldBe
-      Left(BrowserSlotError.Expired)
+    pending.activateReplacement(ceremony, 2L, sessionA, sessionB, now) shouldBe Left(BrowserSlotError.Denied)
+    pending.activateReplacement(ceremony, 3L, uuid(9), sessionB, now) shouldBe Left(BrowserSlotError.Denied)
+    // The slot holds its successor: another one is denied, also the predecessor itself.
+    pending.activateReplacement(ceremony, 3L, sessionA, uuid(9), now) shouldBe Left(BrowserSlotError.Denied)
+    pending.activateReplacement(ceremony, 3L, sessionA, sessionA, now) shouldBe Left(BrowserSlotError.Denied)
+    pending.activateReplacement(ceremony, 3L, sessionA, null, now) shouldBe Left(BrowserSlotError.Denied)
+    pending.activateReplacement(null, 3L, sessionA, sessionB, now) shouldBe Left(BrowserSlotError.Denied)
+    pending.activateReplacement(ceremony, 3L, null, sessionB, now) shouldBe Left(BrowserSlotError.Denied)
+    // The slot's own deadline decides; a missing time is past it.
+    pending.activateReplacement(ceremony, 3L, sessionA, sessionB, expires) shouldBe Left(BrowserSlotError.Expired)
+    pending.activateReplacement(ceremony, 3L, sessionA, sessionB, null) shouldBe Left(BrowserSlotError.Expired)
+  }
+
+  it should "deny a late presentation that names another handoff before it reads the deadline" in {
+    val pending = slot(3L, Some(sessionA), Some(held))
+    // The deadline is the slot's, so it is read only once the slot is known to hold this handoff.
+    pending.activateReplacement(CeremonyId(uuid(8)), 3L, sessionA, sessionB, expires) shouldBe
+      Left(BrowserSlotError.Denied)
+    pending.activateReplacement(ceremony, 2L, sessionA, sessionB, expires) shouldBe Left(BrowserSlotError.Denied)
+    pending.activateReplacement(ceremony, 3L, uuid(9), sessionB, expires) shouldBe Left(BrowserSlotError.Denied)
+    pending.activateReplacement(ceremony, 3L, sessionA, uuid(9), expires) shouldBe Left(BrowserSlotError.Denied)
+    // A slot that no replacement holds has no deadline to read.
+    slot(3L, Some(sessionA)).activateReplacement(ceremony, 3L, sessionA, sessionB, expires) shouldBe
+      Left(BrowserSlotError.Denied)
   }
 
   it should "start a new binding at the provider's floor" in {
@@ -97,17 +119,31 @@ class BrowserSlotSpec extends AnyFlatSpec with Matchers {
     fresh.activate(null, 0L) shouldBe Left(BrowserSlotError.Denied)
   }
 
+  "A slot reservation" should "hold no missing value" in {
+    an[IllegalArgumentException] should be thrownBy SlotReservation(null, sessionB, expires)
+    an[IllegalArgumentException] should be thrownBy SlotReservation(CeremonyId(null), sessionB, expires)
+    an[IllegalArgumentException] should be thrownBy SlotReservation(ceremony, null, expires)
+    an[IllegalArgumentException] should be thrownBy SlotReservation(ceremony, sessionB, null)
+    // A stored row is read back as an Option, so that a provider reports it as its own failure.
+    SlotReservation.reconstitute(ceremony, sessionB, expires) shouldBe Some(held)
+    SlotReservation.reconstitute(null, sessionB, expires) shouldBe None
+    SlotReservation.reconstitute(CeremonyId(null), sessionB, expires) shouldBe None
+    SlotReservation.reconstitute(ceremony, null, expires) shouldBe None
+    SlotReservation.reconstitute(ceremony, sessionB, null) shouldBe None
+  }
+
   "Reconstituting a slot" should "accept only values that a slot can reach" in {
     BrowserSlot.reconstitute(0L, None, None) shouldBe Some(fresh)
-    BrowserSlot.reconstitute(3L, Some(sessionA), Some(ceremony)).map(_.replacement) shouldBe Some(Some(ceremony))
+    BrowserSlot.reconstitute(3L, Some(sessionA), Some(held)).map(_.state) shouldBe
+      Some(BrowserSlotState.Reserved(sessionA, held))
     BrowserSlot.reconstitute(-1L, None, None) shouldBe None
-    // A replacement is reserved only for a current predecessor.
-    BrowserSlot.reconstitute(3L, None, Some(ceremony)) shouldBe None
+    // A replacement is reserved only for a current predecessor, and never for the predecessor itself.
+    BrowserSlot.reconstitute(3L, None, Some(held)) shouldBe None
+    BrowserSlot.reconstitute(3L, Some(sessionB), Some(held)) shouldBe None
     BrowserSlot.reconstitute(3L, null, None) shouldBe None
     BrowserSlot.reconstitute(3L, None, null) shouldBe None
     BrowserSlot.reconstitute(3L, Some(null), None) shouldBe None
     BrowserSlot.reconstitute(3L, Some(sessionA), Some(null)) shouldBe None
-    BrowserSlot.reconstitute(3L, Some(sessionA), Some(CeremonyId(null))) shouldBe None
   }
 
   it should "refuse generations that no transition reaches" in {
@@ -115,8 +151,8 @@ class BrowserSlotSpec extends AnyFlatSpec with Matchers {
     BrowserSlot.reconstitute(0L, Some(sessionA), None) shouldBe None
     BrowserSlot.reconstitute(1L, Some(sessionA), None).map(_.generation) shouldBe Some(1L)
     // No replacement is reserved at the last generation; such a slot could neither activate nor retire.
-    BrowserSlot.reconstitute(Long.MaxValue, Some(sessionA), Some(ceremony)) shouldBe None
-    BrowserSlot.reconstitute(Long.MaxValue - 1L, Some(sessionA), Some(ceremony)).map(_.generation) shouldBe
+    BrowserSlot.reconstitute(Long.MaxValue, Some(sessionA), Some(held)) shouldBe None
+    BrowserSlot.reconstitute(Long.MaxValue - 1L, Some(sessionA), Some(held)).map(_.generation) shouldBe
       Some(Long.MaxValue - 1L)
     BrowserSlot.reconstitute(Long.MaxValue, Some(sessionA), None).map(_.generation) shouldBe Some(Long.MaxValue)
     BrowserSlot.reconstitute(Long.MaxValue, None, None).map(_.generation) shouldBe Some(Long.MaxValue)
@@ -126,19 +162,28 @@ class BrowserSlotSpec extends AnyFlatSpec with Matchers {
     // Scala code cannot call apply or copy; each refused snippet has a control
     // that differs only in the private member.
     import scala.compiletime.testing.typeChecks
-    typeChecks("""BrowserSlot(-1L, None, None)""") shouldBe false
+    typeChecks("""BrowserSlot(-1L, BrowserSlotState.Anonymous)""") shouldBe false
     typeChecks("""BrowserSlot.reconstitute(-1L, None, None)""") shouldBe true
     typeChecks("""BrowserSlot.initial(0L).copy(generation = -1L)""") shouldBe false
     typeChecks("""BrowserSlot.initial(0L).generation""") shouldBe true
     // The case-class mirror's fromProduct is public, even to Scala code.
-    BrowserSlot.fromProduct((3L, Some(sessionA), Some(ceremony))) shouldBe slot(3L, Some(sessionA), Some(ceremony))
-    an[IllegalArgumentException] should be thrownBy BrowserSlot.fromProduct((3L, None, Some(ceremony)))
+    val reserved = BrowserSlotState.Reserved(sessionA, held)
+    BrowserSlot.fromProduct((3L, reserved)) shouldBe slot(3L, Some(sessionA), Some(held))
+    Vector[BrowserSlotState](
+      null,
+      BrowserSlotState.Active(null),
+      BrowserSlotState.Reserved(null, held),
+      BrowserSlotState.Reserved(sessionA, null),
+      BrowserSlotState.Reserved(sessionB, held)
+    ).foreach { state =>
+      an[IllegalArgumentException] should be thrownBy BrowserSlot.fromProduct((3L, state))
+    }
     // Scala's private constructor is public in bytecode, so Java code can call it.
     val constructor = classOf[BrowserSlot].getDeclaredConstructors.head
     constructor.setAccessible(true)
-    constructor.newInstance(Long.box(2L), Some(sessionA), None) shouldBe slot(2L, Some(sessionA))
+    constructor.newInstance(Long.box(2L), BrowserSlotState.Active(sessionA)) shouldBe slot(2L, Some(sessionA))
     val refused = intercept[java.lang.reflect.InvocationTargetException](
-      constructor.newInstance(Long.box(-1L), None, None)
+      constructor.newInstance(Long.box(-1L), BrowserSlotState.Anonymous)
     )
     refused.getCause shouldBe an[IllegalArgumentException]
   }

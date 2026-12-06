@@ -258,9 +258,7 @@ private[auth] final class InMemoryBrowserContext[F[_], H, P](
       reservation.recover(
         scope,
         binding,
-        slot.generation,
-        slot.current,
-        slot.replacement,
+        slot,
         successor.map(_.stamp),
         credential,
         completion.exists(_.hasMaterial),

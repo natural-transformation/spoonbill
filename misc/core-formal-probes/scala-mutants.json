@@ -26,33 +26,33 @@
   },
   {
     "file": "auth/BrowserSlot.scala",
-    "from": "if (session == null || replacement.nonEmpty || generation != expected)",
+    "from": "if (session == null || reservation.nonEmpty || generation != expected)",
     "to": "if (session == null || generation != expected)"
   },
   {
     "file": "auth/BrowserSlot.scala",
-    "from": "successor == null || successor == predecessor ||",
-    "to": "successor == null ||"
+    "from": "held => held.ceremonyId == ceremony && held.successorSessionId == successor",
+    "to": "held => held.ceremonyId == ceremony"
   },
   {
     "file": "auth/BrowserSlot.scala",
-    "from": "if (!Deadlines.before(now, expiresAt)) Left(BrowserSlotError.Expired)",
-    "to": "if (!Deadlines.before(now, expiresAt)) Left(BrowserSlotError.Denied)"
+    "from": "if (!Deadlines.before(now, reserved.expiresAt)) Left(BrowserSlotError.Expired)",
+    "to": "if (!Deadlines.before(now, reserved.expiresAt)) Left(BrowserSlotError.Denied)"
   },
   {
     "file": "auth/BrowserSlot.scala",
-    "from": "new BrowserSlot(generation + 1L, session, None)",
-    "to": "new BrowserSlot(generation + 2L, session, None)"
+    "from": "else Right(new BrowserSlot(generation + 1L, next))",
+    "to": "else Right(new BrowserSlot(generation + 2L, next))"
   },
   {
     "file": "auth/BrowserSlot.scala",
-    "from": "(current.isEmpty || generation > 0)",
-    "to": "(current.isEmpty || generation >= 0)"
+    "from": "case BrowserSlotState.Active(session) => session != null && generation > 0",
+    "to": "case BrowserSlotState.Active(session) => session != null && generation >= 0"
   },
   {
     "file": "auth/BrowserSlot.scala",
-    "from": "else if (generation == Long.MaxValue) Left(BrowserSlotError.Exhausted)\n      else Right(new BrowserSlot(generation, current, Some(value.attempt.ceremony.id)))",
-    "to": "else Right(new BrowserSlot(generation, current, Some(value.attempt.ceremony.id)))"
+    "from": "else if (generation == Long.MaxValue) Left(BrowserSlotError.Exhausted)\n      else Right(new BrowserSlot(generation, BrowserSlotState.Reserved(original.sessionId.get, value.slotReservation)))",
+    "to": "else Right(new BrowserSlot(generation, BrowserSlotState.Reserved(original.sessionId.get, value.slotReservation)))"
   },
   {
     "file": "auth/BrowserSlot.scala",
@@ -153,11 +153,6 @@
     "file": "auth/BrowserReplacementModels.scala",
     "from": "successor.principal.securityVersion >= host.securityVersion",
     "to": "successor.principal.securityVersion > host.securityVersion"
-  },
-  {
-    "file": "auth/BrowserReplacementModels.scala",
-    "from": "val active = captured.generation < Long.MaxValue && generation == captured.generation + 1 &&",
-    "to": "val active = generation == captured.generation + 1 &&"
   },
   {
     "file": "auth/BrowserReplacementModels.scala",
@@ -386,8 +381,8 @@
   },
   {
     "file": "auth/BrowserSlot.scala",
-    "from": "    require(BrowserSlot.valid(generation, current, replacement), \"Not a browser slot\")",
-    "to": "    if (generation == 0L && current != null && current.nonEmpty) throw new IllegalStateException(\"planted\")\n    require(BrowserSlot.valid(generation, current, replacement), \"Not a browser slot\")"
+    "from": "    require(BrowserSlot.valid(generation, state), \"Not a browser slot\")",
+    "to": "    if (generation == 0L && state != null && state != BrowserSlotState.Anonymous) throw new IllegalStateException(\"planted\")\n    require(BrowserSlot.valid(generation, state), \"Not a browser slot\")"
   },
   {
     "file": "sensitive/SensitivePresentation.scala",
@@ -436,8 +431,8 @@
   },
   {
     "file": "auth/BrowserReplacementModels.scala",
-    "from": "val active = captured.generation < Long.MaxValue && generation == captured.generation + 1 &&",
-    "to": "val active = generation > captured.generation &&"
+    "from": "val active = slot.generation == captured.generation + 1 &&",
+    "to": "val active = slot.generation > captured.generation &&"
   },
   {
     "file": "auth/BrowserPolicyValidation.scala",
@@ -566,13 +561,13 @@
   },
   {
     "file": "auth/BrowserReplacementModels.scala",
-    "from": "pendingAttempt.contains(attempt.ceremony.id) && Deadlines.before(now, expiresAt)",
-    "to": "pendingAttempt.contains(attempt.ceremony.id) && Deadlines.before(now, Instant.ofEpochSecond(0L, 60L))"
+    "from": "slot.state == BrowserSlotState.Reserved(captured.sessionId.get, slotReservation) &&\n        Deadlines.before(now, expiresAt)",
+    "to": "slot.state == BrowserSlotState.Reserved(captured.sessionId.get, slotReservation) &&\n        Deadlines.before(now, Instant.ofEpochSecond(0L, 60L))"
   },
   {
     "file": "auth/BrowserReplacementModels.scala",
-    "from": "currentSessionId.contains(successor.sessionId)",
-    "to": "currentSessionId.contains(new UUID(~6L, 6L))"
+    "from": "slot.state == BrowserSlotState.Active(successor.sessionId)",
+    "to": "slot.state == BrowserSlotState.Active(new UUID(~6L, 6L))"
   },
   {
     "file": "auth/BrowserReplacementModels.scala",
@@ -581,7 +576,7 @@
   },
   {
     "file": "auth/BrowserSlot.scala",
-    "from": "if (!Deadlines.before(now, expiresAt)) Left(BrowserSlotError.Expired)",
+    "from": "if (!Deadlines.before(now, reserved.expiresAt)) Left(BrowserSlotError.Expired)",
     "to": "if (!Deadlines.before(now, Instant.ofEpochSecond(0L, 10L))) Left(BrowserSlotError.Expired)"
   },
   {
@@ -593,5 +588,15 @@
     "file": "sensitive/SensitivePresentation.scala",
     "from": "now.isBefore(issuedAt)",
     "to": "now.isBefore(Instant.ofEpochSecond(0L, 100L))"
+  },
+  {
+    "file": "auth/BrowserSlot.scala",
+    "from": "handOff(original.generation, original.sessionId.get, _ == value.slotReservation, now)",
+    "to": "handOff(original.generation, original.sessionId.get, held => held.ceremonyId == value.slotReservation.ceremonyId && held.successorSessionId == value.slotReservation.successorSessionId, now)"
+  },
+  {
+    "file": "auth/BrowserSlot.scala",
+    "from": "case (None, Some(_))                 => None",
+    "to": "case (None, Some(_))                 => Some(BrowserSlotState.Anonymous)"
   }
 ]

@@ -128,28 +128,28 @@
   {
     "table": "browser-slot",
     "operation": "activate",
-    "parts": ["1/2", "1/3"],
+    "parts": ["1/2", "1/3/1", "1/3/2", "1/3/3"],
     "state": "never decides",
-    "why": "`activate` puts the new session in the place of the current one, whoever that is, and refuses a slot with a pending replacement, whichever ceremony that is."
+    "why": "`activate` puts the new session in the place of the current one, whoever that is, and refuses a slot with a pending replacement, whatever ceremony, successor and deadline that holds."
   },
   {
     "table": "browser-slot",
     "operation": "holds",
-    "parts": ["1/3"],
+    "parts": ["1/3/1", "1/3/2", "1/3/3"],
     "state": "never decides",
-    "why": "`holds` compares the generation and the current session. A pending replacement does not change who holds the slot."
+    "why": "`holds` compares the generation and the current session. A pending replacement, whatever it holds, does not change who holds the slot."
   },
   {
     "table": "browser-slot",
     "operation": "reserve",
-    "parts": ["1/3", "2/4", "2/5"],
+    "parts": ["1/3/1", "1/3/2", "1/3/3"],
     "state": "never decides",
-    "why": "`reserve` refuses a slot with a pending replacement, whichever ceremony that is. It stores the ceremony of the reservation. The successor and the deadline are for `activateReplacement`."
+    "why": "`reserve` refuses a slot with a pending replacement, whatever ceremony, successor and deadline that holds."
   },
   {
     "table": "browser-slot",
     "operation": "retire",
-    "parts": ["1/2", "1/3"],
+    "parts": ["1/2", "1/3/1", "1/3/2", "1/3/3"],
     "state": "never decides",
     "why": "`retire` moves to the next generation with no session and nothing pending, whatever the slot held."
   },

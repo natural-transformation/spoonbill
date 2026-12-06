@@ -19,7 +19,7 @@ reference may be missing.
 namespace SpoonbillCore.BrowserReplacement
 
 open Deadlines
-open BrowserSlot (CeremonyId RawCeremonyId Handoff Slot)
+open BrowserSlot (CeremonyId RawCeremonyId Handoff Slot SlotReservation)
 open BrowserCeremony (Record Phase Challenge CeremonyError)
 
 /-! ## The values as the JVM passes them -/
@@ -184,10 +184,9 @@ instance (reservation : Reservation) : Decidable reservation.Consistent := by
 
 instance (reservation : Reservation) : Decidable reservation.Valid := by unfold Valid; infer_instance
 
-/-- The five values that a slot reads of a reservation. -/
-def handoff (reservation : Reservation) : Handoff :=
-  { ceremony := reservation.ceremony.id, generation := reservation.generation,
-    predecessor := reservation.predecessorSession, successor := reservation.successorSession,
+/-- `BrowserReplacementReservation.slotReservation`: what a slot keeps of a reservation. -/
+def held (reservation : Reservation) : SlotReservation :=
+  { ceremony := reservation.ceremony.id, successor := reservation.successorSession,
     expiresAt := reservation.expiresAt }
 
 /-- The predecessor of a reservation, as Scala holds it. -/
@@ -283,19 +282,18 @@ def reconstitute (attempt : Option Attempt) (successor : Option Successor) (expi
 
 /--
 `BrowserReplacementReservation.recover`. The observations are the caller's:
-each `Option` may be missing or hold a missing value.
+the slot may be missing, and each `Option` may be missing or hold a missing
+value. A slot is checked by construction, so a present one is valid.
 -/
 def Reservation.recover (reservation : Reservation) (scope : Option RawScope) (bindingKey : Option Digest)
-    (generation : Int) (currentSessionId : RawOption Uuid) (pendingAttempt : RawOption RawCeremonyId)
-    (currentSuccessor : RawOption Host) (suppliedCredentialHash : RawOption Digest)
+    (slot : Option Slot) (currentSuccessor : RawOption Host) (suppliedCredentialHash : RawOption Digest)
     (materialAvailable : Bool) (deliveriesRemaining : Int) (now : Option Time) :
     Except CeremonyError Availability :=
   let knownCredential : Prop :=
     suppliedCredentialHash = .none ∨
       suppliedCredentialHash = .some (some reservation.predecessorCredential) ∨
       suppliedCredentialHash = .some (some reservation.successorCredential)
-  let observed : Prop :=
-    currentSessionId ≠ .null ∧ pendingAttempt ≠ .null ∧ currentSuccessor ≠ .null
+  let observed : Prop := slot ≠ none ∧ currentSuccessor ≠ .null
   if scope ≠ some reservation.scope.raw ∨ bindingKey ≠ some reservation.bindingKey ∨ ¬knownCredential ∨
       ¬observed then .error .denied
   else
@@ -304,14 +302,15 @@ def Reservation.recover (reservation : Reservation) (scope : Option RawScope) (b
         before now (some reservation.successorExpiresAt) = true ∧
         before now (some reservation.successorPrincipal.expiresAt) = true
     let holdsCookie : Prop := suppliedCredentialHash = .some (some reservation.successorCredential)
-    let active : Prop :=
-      reservation.generation < maxLong ∧ generation = ladd reservation.generation 1 ∧
-        currentSessionId = .some (some reservation.successorSession) ∧ pendingAttempt = .none
-    let pending : Prop :=
-      generation = reservation.generation ∧
-        currentSessionId = .some (some reservation.predecessorSession) ∧
-        pendingAttempt = .some reservation.ceremony.id.raw ∧
-        before now (some reservation.expiresAt) = true
+    -- The successor is current one generation on, and nothing is pending.
+    let activeSlot : Slot :=
+      ⟨ladd reservation.generation 1, some reservation.successorSession, none⟩
+    -- At the last generation `ladd` wraps to a generation that no valid slot holds.
+    let active : Prop := slot = some activeSlot
+    -- This reservation holds its predecessor's slot, before its deadline.
+    let pendingSlot : Slot :=
+      ⟨reservation.generation, some reservation.predecessorSession, some reservation.held⟩
+    let pending : Prop := slot = some pendingSlot ∧ before now (some reservation.expiresAt) = true
     .ok
       (if ¬liveSuccessor then .unavailable
       else if active ∧ holdsCookie then .alreadyActive

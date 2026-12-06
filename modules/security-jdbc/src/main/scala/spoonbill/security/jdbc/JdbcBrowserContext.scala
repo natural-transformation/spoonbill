@@ -8,7 +8,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import javax.sql.DataSource
 import scala.concurrent.{ExecutionContext, Promise}
 import scala.util.Using
-import spoonbill.core.auth.{BrowserCeremonyError, BrowserOwnership, BrowserPersistenceLimits, BrowserProviderCapabilities, BrowserProviderScope, BrowserSlot, BrowserSlotError, CeremonyId, HostPrincipal, HostPrincipalStamp}
+import spoonbill.core.auth.{BrowserCeremonyError, BrowserOwnership, BrowserPersistenceLimits, BrowserProviderCapabilities, BrowserProviderScope, BrowserSlot, BrowserSlotError, CeremonyId, HostPrincipal, HostPrincipalStamp, SlotReservation}
 import spoonbill.auth.*
 import spoonbill.effect.{DrainGateMachine, Effect}
 import spoonbill.security.CredentialVault
@@ -251,12 +251,13 @@ private[jdbc] object JdbcBrowserContext {
     // Read-only position for checks which do not inspect a pending replacement.
     // A transition always reconstructs the complete BrowserSlot instead.
     case class SlotPosition(generation: Long, current: Option[UUID])
-    case class PendingReplacement(id: CeremonyId, predecessor: UUID, successor: UUID)
+    case class PendingReplacement(id: CeremonyId, predecessor: UUID, successor: UUID, expiresAt: Instant)
+    // The slot holds the replacement's completion deadline and decides with it, so the session
+    // row's linkage carries none.
     case class ReplacementActivation(
       id: CeremonyId,
       predecessor: UUID,
-      principal: HostPrincipalStamp,
-      expiresAt: Instant
+      principal: HostPrincipalStamp
     )
     case class Row(
       prepared: PreparedBrowserSession,
@@ -339,14 +340,16 @@ private[jdbc] object JdbcBrowserContext {
     ): Option[PendingReplacement] =
       statement(
         connection,
-        """SELECT ceremony_id, predecessor_session_id, successor_session_id FROM spoonbill_browser_replacement
+        """SELECT ceremony_id, predecessor_session_id, successor_session_id, completion_expires_at
+      FROM spoonbill_browser_replacement
       WHERE realm=? AND namespace=? AND binding_hash=? AND generation=? AND successor_session_id IS NOT NULL"""
       ) { query =>
         scope(query); query.setBytes(3, binding.bytes); query.setLong(4, generation)
         Using.resource(query.executeQuery()) { rows =>
           if (rows.next())
             Some(PendingReplacement(CeremonyId(rows.getObject(1, classOf[UUID])),
-              rows.getObject(2, classOf[UUID]), rows.getObject(3, classOf[UUID])))
+              rows.getObject(2, classOf[UUID]), rows.getObject(3, classOf[UUID]),
+              Option(rows.getTimestamp(4)).map(_.toInstant).orNull))
           else None
         }
       }
@@ -391,9 +394,16 @@ private[jdbc] object JdbcBrowserContext {
       }
 
     def completeSlot(current: SlotPosition, replacement: Option[PendingReplacement]): BrowserSlot = {
+      // The slot row names the current session, the replacement row the predecessor: they must agree.
       if (replacement.exists(row => !current.current.contains(row.predecessor)))
         throw new JdbcAuthException(OperationError.StorageFailure)
-      BrowserSlot.reconstitute(current.generation, current.current, replacement.map(_.id))
+      // The slot holds the replacement's ceremony, successor and completion deadline. A row with a
+      // missing value is a storage failure.
+      val held = replacement.map(row =>
+        SlotReservation.reconstitute(row.id, row.successor, row.expiresAt)
+          .getOrElse(throw new JdbcAuthException(OperationError.StorageFailure))
+      )
+      BrowserSlot.reconstitute(current.generation, current.current, held)
         .getOrElse(throw new JdbcAuthException(OperationError.StorageFailure))
     }
 
@@ -405,7 +415,7 @@ private[jdbc] object JdbcBrowserContext {
       c.expires_at AS completion_expiry, s.active_generation, s.revoked, c.acknowledged_at,
       r.subject_key AS replacement_subject,r.successor_security_version,r.successor_policy_version,
       r.successor_expires_at,
-      r.ceremony_id AS replacement_id,r.predecessor_session_id,r.completion_expires_at AS replacement_expiry
+      r.ceremony_id AS replacement_id,r.predecessor_session_id
       FROM spoonbill_browser_completion c JOIN spoonbill_browser_session s
       ON s.realm = c.realm AND s.namespace = c.namespace AND s.token_hash = c.token_hash
       LEFT JOIN spoonbill_browser_replacement r ON r.realm=s.realm AND r.namespace=s.namespace
@@ -447,8 +457,7 @@ private[jdbc] object JdbcBrowserContext {
                       result.getLong("successor_security_version"),
                       result.getLong("successor_policy_version"),
                       Instant.parse(result.getString("successor_expires_at"))
-                    ),
-                    result.getTimestamp("replacement_expiry").toInstant
+                    )
                   )
                 )
               )

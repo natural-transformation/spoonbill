@@ -11,23 +11,23 @@
   },
   {
     "file": "BrowserSlot.lean",
-    "from": "{ generation := ladd slot.generation 1, current := session, replacement := none }",
-    "to": "{ generation := slot.generation, current := session, replacement := none }"
+    "from": "{ generation := ladd slot.generation 1, current := session, reservation := none }",
+    "to": "{ generation := slot.generation, current := session, reservation := none }"
   },
   {
     "file": "BrowserSlot.lean",
-    "from": "    else if slot.generation = maxLong then .error .exhausted\n    else .ok { slot with replacement := some handoff.ceremony }",
-    "to": "    else .ok { slot with replacement := some handoff.ceremony }"
+    "from": "    else if slot.generation = maxLong then .error .exhausted\n    else .ok { slot with reservation := some handoff.held }",
+    "to": "    else .ok { slot with reservation := some handoff.held }"
   },
   {
     "file": "BrowserSlot.lean",
-    "from": "if session = none ∨ slot.replacement ≠ none ∨ slot.generation ≠ expected then .error .denied",
+    "from": "if session = none ∨ slot.reservation ≠ none ∨ slot.generation ≠ expected then .error .denied",
     "to": "if session = none ∨ slot.generation ≠ expected then .error .denied"
   },
   {
     "file": "BrowserSlot.lean",
-    "from": "successor = none ∨ successor = predecessor ∨\n      ¬(slot.replacement ≠ none ∧ slot.replacement = usable ceremony) ∨",
-    "to": "successor = none ∨ successor = predecessor ∨"
+    "from": "if slot.generation = expected ∧ predecessor = some current ∧ usable ceremony = some held.ceremony ∧\n        successor = some held.successor then slot.handOff held now",
+    "to": "if slot.generation = expected ∧ predecessor = some current ∧\n        successor = some held.successor then slot.handOff held now"
   },
   {
     "file": "ViewOwnership.lean",
@@ -103,11 +103,6 @@
     "file": "ViewKey.lean",
     "from": "  else [48 + n / 100, 48 + n / 10 % 10, 48 + n % 10]",
     "to": "  else [48 + n / 100, 48 + n % 10]"
-  },
-  {
-    "file": "BrowserReplacement.lean",
-    "from": "      reservation.generation < maxLong ∧ generation = ladd reservation.generation 1 ∧\n        currentSessionId = .some (some reservation.successorSession) ∧ pendingAttempt = .none\n    let pending",
-    "to": "      generation = ladd reservation.generation 1 ∧\n        currentSessionId = .some (some reservation.successorSession) ∧ pendingAttempt = .none\n    let pending"
   },
   {
     "file": "BrowserReplacement.lean",
@@ -233,5 +228,30 @@
     "file": "BrowserPolicy.lean",
     "from": "  | .other => false",
     "to": "  | .other => true"
+  },
+  {
+    "file": "BrowserSlot.lean",
+    "from": "if slot.generation = handoff.generation ∧ handoff.predecessor = current ∧ handoff.held = held then",
+    "to": "if slot.generation = handoff.generation ∧ handoff.predecessor = current ∧ handoff.ceremony = held.ceremony then"
+  },
+  {
+    "file": "BrowserSlot.lean",
+    "from": "    else .ok { slot with reservation := some handoff.held }",
+    "to": "    else .ok { slot with reservation := some { handoff.held with expiresAt := 0 } }"
+  },
+  {
+    "file": "BrowserSlot.lean",
+    "from": "  else slot.advance (some held.successor)",
+    "to": "  else slot.advance slot.current"
+  },
+  {
+    "file": "BrowserReplacement.lean",
+    "from": "      ⟨reservation.generation, some reservation.predecessorSession, some reservation.held⟩",
+    "to": "      ⟨reservation.generation, some reservation.predecessorSession, some { reservation.held with successor := reservation.predecessorSession }⟩"
+  },
+  {
+    "file": "BrowserSlot.lean",
+    "from": "        slot.handOff held now\n      else .error .denied",
+    "to": "        slot.handOff held now\n      else .error .expired"
   }
 ]

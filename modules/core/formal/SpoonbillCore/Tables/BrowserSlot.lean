@@ -20,11 +20,22 @@ def rawCeremonyId : Option RawCeremonyId → String
   | some ⟨none⟩ => "cnull"
   | some ⟨some value⟩ => "c" ++ uuid value
 
+/-- A `SlotReservation`: `ceremony:successor:deadline`. -/
+def slotReservation (value : SlotReservation) : String :=
+  s!"{ceremonyId value.ceremony}:{uuid value.successor}:{time value.expiresAt}"
+
 def slot (value : Slot) : String :=
-  s!"{long value.generation}/{option uuid value.current}/{option ceremonyId value.replacement}"
+  s!"{long value.generation}/{option uuid value.current}/{option slotReservation value.reservation}"
 
 def handoff (value : Handoff) : String :=
   s!"{ceremonyId value.ceremony}/{long value.generation}/{uuid value.predecessor}/{uuid value.successor}/{time value.expiresAt}"
+
+/-- A `BrowserSlotState` as the constructor receives it: its kind, a session and a reservation. -/
+def rawStateCells : RawState → List String
+  | .null => ["null", "null", "null"]
+  | .anonymous => ["Anonymous", "null", "null"]
+  | .active session => ["Active", nullable uuid session, "null"]
+  | .reserved predecessor held => ["Reserved", nullable uuid predecessor, nullable slotReservation held]
 
 def slotGenerations : List Int := [0, 1, 2, maxLong - 1, maxLong]
 
@@ -32,12 +43,21 @@ def slotSessions : List Uuid := [⟨1⟩, ⟨2⟩]
 
 def slotCeremonies : List CeremonyId := [⟨⟨11⟩⟩, ⟨⟨12⟩⟩]
 
-/-- Every valid slot over the generations, sessions and ceremonies above. -/
+/--
+What a slot may hold of a reservation: each ceremony, for the sessions 2 and 3,
+with two deadlines. At 10 the first has passed and the second has not.
+-/
+def slotReservations : List SlotReservation :=
+  slotCeremonies.flatMap fun ceremony =>
+    ([⟨2⟩, ⟨3⟩] : List Uuid).flatMap fun successor =>
+      ([10, 11] : List Int).map fun expiresAt => { ceremony, successor, expiresAt }
+
+/-- Every valid slot over the generations, sessions and reservations above. -/
 def slots : List Slot :=
   (slotGenerations.flatMap fun generation =>
     (none :: slotSessions.map some).flatMap fun current =>
-      (none :: slotCeremonies.map some).map fun replacement =>
-        ({ generation, current, replacement } : Slot)).filter fun value => decide value.Valid
+      (none :: slotReservations.map some).map fun reservation =>
+        ({ generation, current, reservation } : Slot)).filter fun value => decide value.Valid
 
 /--
 Reservations over every ceremony, generation and pair of distinct sessions,
@@ -49,8 +69,9 @@ def handoffs : List Handoff :=
     slotGenerations.flatMap fun generation =>
       slotSessions.flatMap fun predecessor =>
         ([⟨1⟩, ⟨2⟩, ⟨3⟩] : List Uuid).flatMap fun successor =>
-          if successor = predecessor then []
-          else ([10, 11] : List Int).map fun expiresAt => { ceremony, generation, predecessor, successor, expiresAt }
+          if differs : successor = predecessor then []
+          else ([10, 11] : List Int).map fun expiresAt =>
+            { ceremony, generation, predecessor, successor, expiresAt, differs }
 
 def browserSlot : Array String := Id.run do
   let mut out := #[]
@@ -60,25 +81,39 @@ def browserSlot : Array String := Id.run do
     [.null, .none, .some none, .some (some ⟨1⟩), .some (some ⟨2⟩), .some (some ⟨3⟩)]
   let rawCeremonies : List (Option RawCeremonyId) :=
     [none, some ⟨none⟩, some ⟨some ⟨11⟩⟩, some ⟨some ⟨12⟩⟩]
-  -- A deadline and a decision time: before it, at it, after it, and each one missing.
-  let clocks : List (Option Int × Option Int) :=
-    [(some 10, some 9), (some 10, some 10), (some 10, some 11), (none, some 9), (some 10, none), (none, none),
-      -- A second deadline at the same decision time: it is still ahead.
-      (some 11, some 10)]
+  -- The reservation of session 2 for session 1; one whose successor is session 1; and one that
+  -- differs from the first in its ceremony, its successor or its deadline alone.
+  let held : SlotReservation := { ceremony := ⟨⟨11⟩⟩, successor := ⟨2⟩, expiresAt := 10 }
+  let heldForOne : SlotReservation := { held with successor := ⟨1⟩ }
+  let others : List SlotReservation :=
+    [{ held with ceremony := ⟨⟨12⟩⟩ }, { held with successor := ⟨3⟩ }, { held with expiresAt := 11 }]
   for floor in [minLong, -1, 0, 1, maxLong - 1, maxLong] do
     out := out.push (row ["initial", long floor, orThrows slot (initial floor)])
+  -- A slot reservation from each ceremony, successor and deadline, each of them also missing: by
+  -- `reconstitute`, and by the constructor, as a provider or Java code calls it.
+  for ceremony in rawCeremonies do
+    for successor in ([none, some ⟨2⟩, some ⟨3⟩] : List (Option Uuid)) do
+      for expiresAt in ([none, some 10, some 11] : List (Option Int)) do
+        let cells := [rawCeremonyId ceremony, nullable uuid successor, nullable time expiresAt]
+        out := out.push (row (["reconstituteReservation"] ++ cells ++
+          [found slotReservation (makeReservation ceremony successor expiresAt)]))
+        out := out.push (row (["constructReservation"] ++ cells ++
+          [orThrows slotReservation (makeReservation ceremony successor expiresAt)]))
   for generation in [minLong, -1, 0, 1, 2, maxLong - 1, maxLong] do
     for current in rawSessions.take 5 do
-      for replacement in
-          ([.null, .none, .some none, .some (some ⟨none⟩), .some (some ⟨some ⟨11⟩⟩)] :
-            List (RawOption RawCeremonyId)) do
+      for reservation in
+          ([.null, .none, .some none, .some (some held), .some (some heldForOne)] ++
+            others.map (fun other => .some (some other)) : List (RawOption SlotReservation)) do
         out := out.push (row ["reconstitute", long generation, rawOption uuid current,
-          rawOption (fun id => rawCeremonyId (some id)) replacement,
-          found slot (reconstitute generation current replacement)])
-        -- The constructor, as the case-class mirror calls it: it refuses what `reconstitute` refuses.
-        out := out.push (row ["construct", long generation, rawOption uuid current,
-          rawOption (fun id => rawCeremonyId (some id)) replacement,
-          orThrows slot (reconstitute generation current replacement)])
+          rawOption slotReservation reservation, found slot (reconstitute generation current reservation)])
+    -- The constructor, as the case-class mirror or Java code calls it, with a state that may hold
+    -- `null` anywhere.
+    for state in
+        ([.null, .anonymous, .active none, .active (some ⟨1⟩), .reserved none (some held),
+          .reserved (some ⟨1⟩) none, .reserved (some ⟨1⟩) (some held), .reserved (some ⟨2⟩) (some held)] ++
+          others.map (fun other => .reserved (some ⟨1⟩) (some other)) : List RawState) do
+      out := out.push (row (["construct", long generation] ++ rawStateCells state ++
+        [orThrows slot (construct generation state)]))
   for value in slots do
     out := out.push (row ["retire", slot value, except slotError slot value.retire])
     for generation in expectations do
@@ -99,12 +134,11 @@ def browserSlot : Array String := Id.run do
       for expected in slotGenerations do
         for predecessor in sessions.take 3 do
           for successor in sessions do
-            for (expiresAt, now) in clocks do
+            -- Before, at and after the first deadline, and a missing time.
+            for now in [some 9, some 10, some 11, none] do
               out := out.push (row ["activateReplacementFields", slot value, rawCeremonyId ceremony,
-                long expected, nullable uuid predecessor, nullable uuid successor,
-                nullable time expiresAt, nullable time now,
-                except slotError slot
-                  (value.activateReplacementFields ceremony expected predecessor successor expiresAt now)])
+                long expected, nullable uuid predecessor, nullable uuid successor, nullable time now,
+                except slotError slot (value.activateReplacementFields ceremony expected predecessor successor now)])
   return out
 
 end SpoonbillCore.Tables

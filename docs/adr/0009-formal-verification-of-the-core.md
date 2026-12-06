@@ -67,8 +67,9 @@ answers as the models do on every row of the tables.
 The JDK and the Scala library are taken as given, and the tables test each
 assumption on samples. No model has two writers: a provider still has to read,
 decide and write atomically. Every time is the caller's, and no model assumes
-that it moves forward. A slot keeps the ceremony id of its reservation alone,
-so which reservation is presented at activation is the provider's part.
+that it moves forward. Since 14.0.0 a slot keeps the ceremony, the successor
+and the deadline of its reservation, so it activates only the reserved
+successor, whatever reservation a provider presents.
 [What is not verified](../../modules/core/formal/README.md#what-is-not-verified)
 
 A row of the catalogue is prose, and only review shows that it says what its
@@ -121,7 +122,8 @@ found, by kind, and what changed:
 
 - A row of the catalogue said more than its theorems. Six rows are narrower
   now. One of them marks a limit of the slot, which keeps the ceremony id of a
-  reservation and nothing else of it.
+  reservation and nothing else of it. 14.0.0 removed that limit: the slot
+  keeps the successor and the deadline too.
 - A reachability theorem did not start from the factory, so a wrong factory in
   the model broke no proof. It starts there now.
 - The check wrote two different answers alike: a success and an empty refusal,
