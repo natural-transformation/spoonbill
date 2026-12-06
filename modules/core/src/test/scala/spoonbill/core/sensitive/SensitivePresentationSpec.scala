@@ -5,18 +5,6 @@ import java.util.UUID
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import spoonbill.core.security.Identifiers.ConnectionId
-import spoonbill.core.sensitive.{
-  Audience,
-  ClearReason,
-  DisclosureOutcome,
-  PresentationBinding,
-  PresentationId,
-  PresentationPhase,
-  Purpose,
-  RegionId,
-  SensitiveError,
-  SensitivePresentation
-}
 
 class SensitivePresentationSpec extends AnyFlatSpec with Matchers {
   private def accepted[A](result: Either[SensitiveError, A]): A = result.fold(error => fail(error.toString), identity)
@@ -97,14 +85,14 @@ class SensitivePresentationSpec extends AnyFlatSpec with Matchers {
     Vector(
       null,
       whole.copy(connectionId = ConnectionId.fromUuid(null)),
-      whole.copy(regionId = null.asInstanceOf[RegionId]),
+      whole.copy(regionId = null),
       whole.copy(presentationId = PresentationId.fromUuid(null)),
       whole.copy(audience = Audience.fromUuid(null))
     ).foreach { missing =>
       SensitivePresentation.prepare(missing, purpose, now, deadline) shouldBe Left(SensitiveError.WrongBinding)
     }
     // As Purpose.parse(null) is.
-    SensitivePresentation.prepare(whole, null.asInstanceOf[Purpose], now, deadline) shouldBe
+    SensitivePresentation.prepare(whole, null, now, deadline) shouldBe
       Left(SensitiveError.InvalidName)
     SensitivePresentation.prepare(whole, purpose, null, deadline) shouldBe Left(SensitiveError.InvalidDeadline)
     SensitivePresentation.prepare(whole, purpose, now, null) shouldBe Left(SensitiveError.InvalidDeadline)
@@ -170,7 +158,14 @@ class SensitivePresentationSpec extends AnyFlatSpec with Matchers {
     accepted(Purpose.parse("recovery")) shouldBe accepted(Purpose.parse("recovery"))
     accepted(Purpose.parse("recovery")).hashCode shouldBe accepted(Purpose.parse("recovery")).hashCode
     accepted(Purpose.parse("recovery")) should not be accepted(Purpose.parse("recovery2"))
-    (region: Any) should not be accepted(Purpose.parse("recovery"))
+    // Each `equals` refuses what is not a name of its kind: the other kind, the text itself, and null.
+    val samePurpose = accepted(Purpose.parse("recovery"))
+    region.equals(samePurpose) shouldBe false
+    samePurpose.equals(region) shouldBe false
+    region.equals("recovery") shouldBe false
+    samePurpose.equals("recovery") shouldBe false
+    region.equals(null) shouldBe false
+    samePurpose.equals(null) shouldBe false
     region.value shouldBe "recovery"
     region.toString shouldBe "recovery"
     s"$purpose" shouldBe "mfa.recovery-codes"

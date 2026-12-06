@@ -411,6 +411,16 @@
   },
   {
     "file": "sensitive/SensitivePresentation.scala",
+    "from": "    case that: Purpose => value == that.value\n    case _             => false",
+    "to": "    case that: Purpose => value == that.value\n    case _             => true"
+  },
+  {
+    "file": "sensitive/SensitivePresentation.scala",
+    "from": "    case that: RegionId => value == that.value\n    case _              => false",
+    "to": "    case that: RegionId => value == that.value\n    case that: Purpose  => value == that.value\n    case _              => false"
+  },
+  {
+    "file": "sensitive/SensitivePresentation.scala",
     "from": "override def hashCode(): Int  = value.hashCode\n  override def toString: String = value\n}\n\nobject Purpose {",
     "to": "override def hashCode(): Int  = System.identityHashCode(this)\n  override def toString: String = value\n}\n\nobject Purpose {"
   },

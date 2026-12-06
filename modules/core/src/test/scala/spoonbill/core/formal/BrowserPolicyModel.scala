@@ -148,7 +148,21 @@ private[formal] object BrowserPolicyModel {
         val purpose = for (first <- Purpose.parse(left); second <- Purpose.parse(right)) yield same(first, second)
         if (region == purpose) showEither(region)(identity) else s"region $region, purpose $purpose"
       },
-      "uri" -> (row => parts(nullable(row(0))(string))),
+      // `equals` of the name `ab` of each kind, called directly so that `==` does not answer
+      // for it: a name of its kind, a missing reference, its own text, or `ab` of the other kind.
+      "equalsAny" -> { row =>
+        val (region, purpose) = (RegionId.parse("ab").toOption.get, Purpose.parse("ab").toOption.get)
+        def argument(own: String => Any, otherKind: Any): Any = row(0) match {
+          case s"name:$text" => own(string(text))
+          case "null"        => null
+          case "text"        => "ab"
+          case "otherKind"   => otherKind
+        }
+        val ofRegion  = region.equals(argument(text => RegionId.parse(text).toOption.get, purpose)).toString
+        val ofPurpose = purpose.equals(argument(text => Purpose.parse(text).toOption.get, region)).toString
+        if (ofRegion == ofPurpose) ofRegion else s"region $ofRegion, purpose $ofPurpose"
+      },
+      "uri" ->(row => parts(nullable(row(0))(string))),
       "redirect" -> (row =>
         Try(new URI(string(row(0)))).toOption
           .exists(uri => uri.getScheme == null && uri.getRawAuthority == null)

@@ -9,12 +9,12 @@ import spoonbill.core.sensitive.*
 private[formal] object SensitivePresentationModel {
   // A region and a purpose are names. The models know them by a number.
   private def region(text: String): RegionId = text match {
-    case "null"      => null.asInstanceOf[RegionId]
+    case "null"      => null
     case s"u$number" => RegionId.parse(s"region$number").toOption.get
   }
 
   private def purpose(text: String): Purpose = text match {
-    case "null"      => null.asInstanceOf[Purpose]
+    case "null"      => null
     case s"u$number" => Purpose.parse(s"purpose$number").toOption.get
   }
 

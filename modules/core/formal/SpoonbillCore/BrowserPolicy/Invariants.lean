@@ -335,4 +335,18 @@ theorem constructName_none_iff {value : Option Str} : constructName value = none
 theorem sameName_iff {left right : Str} : sameName left right = true ↔ left = right := by
   simp [sameName]
 
+/--
+A name equals an argument only when that is a name of its kind with the same
+text: never a name of the other kind, its own text or a missing reference.
+-/
+theorem nameEqualsAny_iff {name : Str} {argument : NameArgument} :
+    nameEqualsAny name argument = true ↔ argument = .name name := by
+  cases argument with
+  | name value =>
+    simp only [nameEqualsAny, sameName_iff]
+    constructor
+    · intro same; rw [same]
+    · intro same; cases same; rfl
+  | other => simp [nameEqualsAny]
+
 end SpoonbillCore.BrowserPolicy

@@ -228,5 +228,10 @@
     "file": "BrowserPolicy.lean",
     "from": "def sameName (left right : Str) : Bool := left == right",
     "to": "def sameName (left right : Str) : Bool := left.length == right.length"
+  },
+  {
+    "file": "BrowserPolicy.lean",
+    "from": "  | .other => false",
+    "to": "  | .other => true"
   }
 ]

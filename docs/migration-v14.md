@@ -48,3 +48,8 @@ with `parse` and reads `value` compiles unchanged.
 | `value` was an extension method | `value` is a member, `value()` from Java | Nothing in Scala. |
 | A name was a `String` at run time, so it equalled its text, and a region id equalled a purpose with the same text | A name equals only a name of its own kind with the same text | Compare `value` with a text. |
 | A name printed its text | Unchanged: `toString` is the name | Nothing. |
+
+The compiler does not point out the change of equality. Without
+`-language:strictEquality`, Scala 3 accepts `region == "recovery"` both
+before and after, and the answer changes from `true` to `false`. Search for
+such comparisons and write `region.value == "recovery"`.

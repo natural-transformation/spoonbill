@@ -189,6 +189,12 @@ def browserPolicy : Array String := Id.run do
     for (left, right) in ([([unit, 98], units "ab"), ([97, unit], units "ab"), (units "ab", [unit, 98]),
         (units "ab", [97, unit])] : List (Str × Str)) do
       out := out.push (sameRow (some left) (some right))
+  -- `equals` of the name `ab` for each kind of argument: a name of its kind (`name:` and its text),
+  -- a missing reference, its own text, and the name `ab` of the other kind.
+  for (cell, argument) in ([("name:" ++ str (units "ab"), .name (units "ab")),
+      ("name:" ++ str (units "ac"), .name (units "ac")), ("null", .other), ("text", .other),
+      ("otherKind", .other)] : List (String × NameArgument)) do
+    out := out.push (row ["equalsAny", cell, bool (nameEqualsAny (units "ab") argument)])
   for sample in originSamples do
     out := out.push (row ["uri", nullable str sample.text, found uriText sample.uri])
   for redirect in redirectSamples do

@@ -183,7 +183,8 @@ object SensitivePresentation {
     binding != null && present(binding.connectionId) && present(binding.regionId) &&
       present(binding.presentationId) && present(binding.audience)
 
-  // The ids are opaque types, which cannot be compared with null; as Any they can.
+  // The connection id, the presentation id and the audience are opaque types, which cannot be
+  // compared with null; as Any they can. The region id and the purpose are classes.
   private def present(value: Any): Boolean = value != null
 
   // A closed phase keeps why it closed and what the browser may have received.
