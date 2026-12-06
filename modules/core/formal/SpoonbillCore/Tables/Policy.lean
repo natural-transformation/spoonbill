@@ -146,6 +146,12 @@ def configurationRows (scope : Option ScopeText) (bindingName sessionName : Opti
         | .ok made => if made = configuration then "ok:same" else "ok:changed"
         | .error _ => "throws"])]
 
+/-- Two texts read as names by `parse`: the refusal of the first that fails, or whether the names are equal. -/
+def sameNames (left right : Option Str) : Except SensitivePresentation.SensitiveError Bool := do
+  let first ← parseName left
+  let second ← parseName right
+  pure (sameName first second)
+
 def browserPolicy : Array String := Id.run do
   let mut out := #[]
   let tokenChars := List.replicate 40 97 ++ units "Z9_"
@@ -163,11 +169,32 @@ def browserPolicy : Array String := Id.run do
       some (units "a.b-c_d9"), some (units "aB"), some [233], some [97, 10], some (units "region")] :
       List (Option Str)) do
     out := out.push (row ["name", nullable str value, except sensitiveError str (parseName value)])
+    out := out.push (row ["constructName", nullable str value, orThrows str (constructName value)])
   -- Every character as the whole name, as the first of two, after the first, and as the last of
   -- the longest name.
   for unit in everyCharacter do
     for value in ([[unit], [unit, 97], [97, unit], 97 :: List.replicate 62 122 ++ [unit]] : List Str) do
       out := out.push (row ["name", str value, except sensitiveError str (parseName (some value))])
+      out := out.push (row ["constructName", str value, orThrows str (constructName (some value))])
+  -- `equals` of two names that `parse` returned. Each name differs alone in its first and in its
+  -- last character, so every character of either text decides a row.
+  let sameRow (left right : Option Str) : String :=
+    row ["sameName", nullable str left, nullable str right, except sensitiveError bool (sameNames left right)]
+  for (left, right) in ([(units "ab", units "ab"), (units "ab", units "ac"), (units "ab", units "bb"),
+      (units "a", units "ab"), (units "ab", units "a"), (units "ab", units "AB")] : List (Str × Str)) do
+    out := out.push (sameRow (some left) (some right))
+  out := out.push (sameRow none (some (units "ab")))
+  out := out.push (sameRow (some (units "ab")) none)
+  for unit in everyCharacter do
+    for (left, right) in ([([unit, 98], units "ab"), ([97, unit], units "ab"), (units "ab", [unit, 98]),
+        (units "ab", [97, unit])] : List (Str × Str)) do
+      out := out.push (sameRow (some left) (some right))
+  -- `equals` of the name `ab` for each kind of argument: a name of its kind (`name:` and its text),
+  -- a missing reference, its own text, and the name `ab` of the other kind.
+  for (cell, argument) in ([("name:" ++ str (units "ab"), .name (units "ab")),
+      ("name:" ++ str (units "ac"), .name (units "ac")), ("null", .other), ("text", .other),
+      ("otherKind", .other)] : List (String × NameArgument)) do
+    out := out.push (row ["equalsAny", cell, bool (nameEqualsAny (units "ab") argument)])
   for sample in originSamples do
     out := out.push (row ["uri", nullable str sample.text, found uriText sample.uri])
   for redirect in redirectSamples do
