@@ -1,5 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
+import {mkdtempSync, rmSync, symlinkSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {evaluate, validate, percentile, parseReport, permutationCalibration, policy} from './performance-regression.mjs';
 
 function fixture({candidateScale = 1, sqlDelta = 0, blocks = 30, samples = 34} = {}) {
@@ -190,4 +195,26 @@ test('zero pooled scales remain finite and missing family evidence never reduces
   assert.ok(result.diagnostics.every(metric => Number.isFinite(metric.statistic)));
   const insufficient = calibration(); insufficient.samples = insufficient.samples.filter(row => row.iteration < 2);
   assert.equal(evaluate(fixture({candidateScale: .8}), insufficient).calibrationFamily.status, 'inconclusive');
+});
+
+/**
+ * Runs a program of the checkout with node, through a link to the checkout: as a run does from a checkout
+ * under /tmp on macOS, where /tmp is a link. A program that compared its path with process.argv[1] took
+ * itself for an import there, ran nothing and passed.
+ */
+function throughLink(program, ...options) {
+  const folder = mkdtempSync(join(tmpdir(), 'spoonbill-link-'));
+  try {
+    const link = join(folder, 'checkout');
+    symlinkSync(fileURLToPath(new URL('..', import.meta.url)), link);
+    return spawnSync(process.execPath, [join(link, program), ...options], {encoding: 'utf8'});
+  } finally {
+    rmSync(folder, {recursive: true, force: true});
+  }
+}
+
+test('the comparison started through a link runs, and refuses a call without its files', () => {
+  const result = throughLink('misc/performance-regression.mjs');
+  assert.match(result.stderr, /Input and report paths are required/);
+  assert.equal(result.status, 2);
 });

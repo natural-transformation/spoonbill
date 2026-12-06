@@ -184,4 +184,6 @@ function main() {
   process.exitCode = open.length === 0 && lost.length === 0 ? 0 : 1;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();
+// import.meta.main holds when node was started with this file, also through a link (such as /tmp on macOS),
+// where process.argv[1] and the URL of this module name different paths.
+if (import.meta.main) main();

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {spawn, spawnSync} from 'node:child_process';
-import {chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
+import {chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {delimiter, dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -68,9 +68,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
 
 /** A repository with one source and one change of it, and the stand-in as its sbt. `settings` are more variables for the stand-in. */
 function fixture(records = [], settings = {}) {
-  // The real path: the temporary folder can be a link, such as /tmp on macOS, and a program of the
-  // probes that is started through a link takes itself for an import and runs nothing.
-  const home = realpathSync(mkdtempSync(join(tmpdir(), 'spoonbill-probes-')));
+  const home = mkdtempSync(join(tmpdir(), 'spoonbill-probes-'));
   const kit = join(home, 'misc/core-formal-probes');
   const source = join(home, 'modules/core/src/main/scala/spoonbill/core/Fixture.scala');
   const original = 'object Fixture { val one = 1 }\n';
