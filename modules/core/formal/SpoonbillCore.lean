@@ -25,6 +25,8 @@ import SpoonbillCore.BrowserReplacement
 import SpoonbillCore.BrowserReplacement.Reservation
 import SpoonbillCore.BrowserReplacement.Recovery
 import SpoonbillCore.Capacity
+import SpoonbillCore.BrowserOrigin
+import SpoonbillCore.BrowserOrigin.Invariants
 import SpoonbillCore.BrowserPolicy
 import SpoonbillCore.BrowserPolicy.Invariants
 import SpoonbillCore.Sha256Digest

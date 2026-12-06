@@ -261,16 +261,6 @@
   },
   {
     "file": "auth/BrowserPolicyValidation.scala",
-    "from": "(uri.getPort == -1 || (uri.getPort > 0 && uri.getPort <= 65535)) && (secureCookies || loopback)",
-    "to": "(uri.getPort == -1 || (uri.getPort > 0 && uri.getPort <= 65535))"
-  },
-  {
-    "file": "auth/BrowserPolicyValidation.scala",
-    "from": "uri.getPort > 0 && uri.getPort <= 65535",
-    "to": "uri.getPort >= 0 && uri.getPort <= 65535"
-  },
-  {
-    "file": "auth/BrowserPolicyValidation.scala",
     "from": "value.startsWith(\"/\") && !value.startsWith(\"//\") &&",
     "to": "value.startsWith(\"/\") &&"
   },
@@ -598,5 +588,60 @@
     "file": "auth/BrowserSlot.scala",
     "from": "case (None, Some(_))                 => None",
     "to": "case (None, Some(_))                 => Some(BrowserSlotState.Anonymous)"
+  },
+  {
+    "file": "auth/BrowserOrigin.scala",
+    "from": "case OriginScheme.Https => 443",
+    "to": "case OriginScheme.Https => 8443"
+  },
+  {
+    "file": "auth/BrowserOrigin.scala",
+    "from": "Some(OriginScheme.Https -> value.drop(8))",
+    "to": "Some(OriginScheme.Https -> value.drop(7))"
+  },
+  {
+    "file": "auth/BrowserOrigin.scala",
+    "from": "if (after.isEmpty) Right(rest -> None)",
+    "to": "if (after.isEmpty) Right(rest.dropRight(1) -> None)"
+  },
+  {
+    "file": "auth/BrowserOrigin.scala",
+    "from": "Right(rest.take(colon) -> Some(rest.drop(colon + 1)))",
+    "to": "Right(rest.take(colon) -> Some(rest.drop(colon)))"
+  },
+  {
+    "file": "auth/BrowserOrigin.scala",
+    "from": "def written(part: Vector[Int]) = part.map(Integer.toHexString).mkString(\":\")",
+    "to": "def written(part: Vector[Int]) = part.map(group => Integer.toHexString(group).toUpperCase).mkString(\":\")"
+  },
+  {
+    "file": "auth/BrowserOrigin.scala",
+    "from": "val last = labels(host).last",
+    "to": "val last = labels(host).head"
+  },
+  {
+    "file": "auth/BrowserOrigin.scala",
+    "from": "private val loopbackHosts = Set(\"localhost\", \"127.0.0.1\", \"[::1]\")",
+    "to": "private val loopbackHosts = Set(\"localhost\", \"127.0.0.1\")"
+  },
+  {
+    "file": "auth/BrowserOrigin.scala",
+    "from": "if (secureCookies) scheme == OriginScheme.Https else isLoopback",
+    "to": "if (secureCookies) scheme == OriginScheme.Https else scheme == OriginScheme.Http"
+  },
+  {
+    "file": "auth/BrowserOrigin.scala",
+    "from": "} yield head ++ Vector.fill(8 - head.length - tail.length)(0) ++ tail",
+    "to": "} yield head ++ tail ++ Vector.fill(8 - head.length - tail.length)(0)"
+  },
+  {
+    "file": "auth/BrowserOrigin.scala",
+    "from": "case _                   => false",
+    "to": "case _                   => true"
+  },
+  {
+    "file": "auth/BrowserOrigin.scala",
+    "from": "override def hashCode(): Int  = value.hashCode",
+    "to": "override def hashCode(): Int  = System.identityHashCode(this)"
   }
 ]

@@ -75,6 +75,7 @@ in the same file, or in the directory of the same name.
 | [BrowserReplacement](SpoonbillCore/BrowserReplacement.lean) | [BrowserReplacementModels.scala](../src/main/scala/spoonbill/core/auth/BrowserReplacementModels.scala) | `browser-replacement` |
 | [Capacity](SpoonbillCore/Capacity.lean) | [BrowserPersistenceUsage.scala](../src/main/scala/spoonbill/core/auth/BrowserPersistenceUsage.scala), [BrowserRetentionPolicy.scala](../src/main/scala/spoonbill/core/auth/BrowserRetentionPolicy.scala), `BrowserPersistenceLimits` | `capacity` |
 | [Records](SpoonbillCore/Records.lean) | `HostPrincipal`, its stamp, and `BrowserChallenge` with its `reconstitute` in [BrowserModels.scala](../src/main/scala/spoonbill/core/auth/BrowserModels.scala) | `capacity` |
+| [BrowserOrigin](SpoonbillCore/BrowserOrigin.lean) | [BrowserOrigin.scala](../src/main/scala/spoonbill/core/auth/BrowserOrigin.scala) | `browser-policy` |
 | [BrowserPolicy](SpoonbillCore/BrowserPolicy.lean) | [BrowserPolicyValidation.scala](../src/main/scala/spoonbill/core/auth/BrowserPolicyValidation.scala), [BrowserConfiguration.scala](../src/main/scala/spoonbill/core/auth/BrowserConfiguration.scala), the names of [SensitivePresentation.scala](../src/main/scala/spoonbill/core/sensitive/SensitivePresentation.scala) | `browser-policy` |
 | [SensitivePresentation](SpoonbillCore/SensitivePresentation.lean) | [SensitivePresentation.scala](../src/main/scala/spoonbill/core/sensitive/SensitivePresentation.scala) | `sensitive-presentation` |
 
@@ -235,10 +236,11 @@ exists.
 | Id | Invariant | Theorems |
 | --- | --- | --- |
 | M1 | A configuration exists only when every rule holds: `create` and the constructor refuse every other one. `create` then returns `errors`, the list that the model builds with one entry for each broken rule. That list is empty exactly when every rule holds. | `BrowserPolicy.Policy.errors_nil_iff`, `BrowserPolicy.Configuration.errors_nil_iff`, `BrowserPolicy.Configuration.create_ok_iff`, `BrowserPolicy.Configuration.create_error_iff` |
-| M2 | With secure cookies every allowed origin is an exact HTTPS origin, as `java.net.URI` reads its parts: the scheme `https`, a host, no user information, no path, no query, no fragment, and no port or one from 1 to 65535. | `BrowserPolicy.secure_origins_are_https`, `BrowserPolicy.origin_is_exact`, `BrowserPolicy.origin_scheme` |
-| M3 | Insecure cookies are allowed only when every origin is a loopback host with the scheme `http` or `https`, and never with a cookie whose name starts with `__Host-`. | `BrowserPolicy.insecure_only_on_loopback`, `BrowserPolicy.origin_scheme`, `BrowserPolicy.hasHostPrefix_iff` |
+| M2 | With secure cookies every allowed origin is an HTTPS origin as a browser writes it. The text is exactly `https://`, a host and an optional port, nothing else. The host is a domain name: labels of 1 to 63 lower-case letters, digits and hyphens, not starting or ending with a hyphen, at most 253 characters in all, whose last label is neither digits nor `0x` and hex digits; or an IPv4 address of four octets from 0 to 255 without leading zeros; or in brackets an IPv6 address read from eight groups of 1 to 4 lower-case hex digits, at most one `::`, that is the shortest form of those groups. The port is 1 to 5 digits without a leading zero, at most 65535, and not the scheme's default (443 for `https`, 80 for `http`). | `BrowserPolicy.origin_iff`, `BrowserPolicy.secure_origins_are_https`, `BrowserPolicy.origin_is_exact`, `BrowserOrigin.parse_ok`, `BrowserOrigin.httpsPrefix_eq`, `BrowserOrigin.httpPrefix_eq`, `BrowserOrigin.validHost_iff`, `BrowserOrigin.label_iff`, `BrowserOrigin.domain_iff`, `BrowserOrigin.endsInNumber_iff`, `BrowserOrigin.octet_iff`, `BrowserOrigin.ipv4_iff`, `BrowserOrigin.decimal_some_iff`, `BrowserOrigin.hexGroup_some_iff`, `BrowserOrigin.ipv6_iff`, `BrowserOrigin.portOf_some_ok_iff`, `BrowserOrigin.defaultPort_eq` |
+| M3 | Insecure cookies are allowed only when every origin is on a loopback host (`localhost`, `127.0.0.1` or `[::1]`), with the scheme `http` or `https`, and never with a cookie whose name starts with `__Host-`. | `BrowserPolicy.insecure_only_on_loopback`, `BrowserPolicy.origin_iff`, `BrowserOrigin.allowedWith_iff`, `BrowserOrigin.loopbackHosts_eq`, `BrowserPolicy.hasHostPrefix_iff` |
 | M4 | A valid policy has at least one origin, two different cookie names and a lifetime of at most a year. It may hold no logout redirect, as the completion transport has none; a valid configuration always holds one. A redirect that a valid policy holds, and so the redirect of every valid configuration, is a path as the rule reads one: one leading slash and no second one after it, no backslash, no character at or below the space, and no scheme or authority for `java.net.URI`. So it holds no space and no control character below the space. DELETE and the control characters above it are left to `java.net.URI`. | `BrowserPolicy.valid_policy_basics`, `BrowserPolicy.valid_policy_redirect`, `BrowserPolicy.Configuration.redirect_is_relative_path`, `BrowserPolicy.redirect_is_relative_path` |
 | M5 | A token has exactly 43 characters, each an ASCII letter, a digit, `_` or `-`. A cookie name has 1 to 80 of these, so it holds no semicolon, no equals sign, no comma and no space. A scope is present, and each of its two parts has 1 to 96 of these characters or full stops. A region id or a purpose has 1 to 64 characters: a lower-case letter, then lower-case letters, digits, `_`, `.` and `-`. `parse` returns the text itself, and refuses every other text with `InvalidName`. The constructor of each, as Java code can call it, builds exactly the names that `parse` returns and throws for every other text, a missing one too. Two region ids, or two purposes, are equal exactly when their names are, and a name equals nothing that is no name of its kind: not a name of the other kind, its own text or a missing reference. | `BrowserPolicy.token_length`, `BrowserPolicy.token_iff`, `BrowserPolicy.tokenChar_iff`, `BrowserPolicy.cookieName_iff`, `BrowserPolicy.cookieName_has_no_separator`, `BrowserPolicy.scope_iff`, `BrowserPolicy.name_iff`, `BrowserPolicy.name_length`, `BrowserPolicy.parseName_ok_iff`, `BrowserPolicy.parseName_error_iff`, `BrowserPolicy.constructName_some_iff`, `BrowserPolicy.constructName_none_iff`, `BrowserPolicy.sameName_iff`, `BrowserPolicy.nameEqualsAny_iff` |
+| M6 | An origin's parts are computed as the rules say, shown on examples: an IPv6 host ends at its closing bracket and any other host at its first colon; a text splits into its parts between separators, empty ones included; a port and a group are read as decimal and hex numbers; `::` stands for the zero groups that are missing, and a text that reads as more or fewer than eight groups is none. The shortest form of an IPv6 address leaves a run of one zero group as it is and writes the first longest run of two or more as `::`. The constructor builds exactly what `parse` accepts, and an origin equals exactly the origins with its text. | `BrowserOrigin.splitOn_examples`, `BrowserOrigin.authority_examples`, `BrowserOrigin.indexOf_examples`, `BrowserOrigin.digitsValue_examples`, `BrowserOrigin.hexValue_examples`, `BrowserOrigin.ipv6Groups_examples`, `BrowserOrigin.canonical_examples`, `BrowserOrigin.construct_some_iff`, `BrowserOrigin.equalsAny_iff` |
 
 ### N. SHA-256 digest
 
@@ -291,7 +293,7 @@ exists.
 - **The JDK and the Scala library.** The models take these as given:
   `UUID` and `Sha256Digest` equality, the order of `Instant`, exact `Long`
   arithmetic where the theorems show it does not wrap, `String.matches` for the
-  character rules, `java.net.URI` for origins and redirects, and
+  character rules, `java.net.URI` for the logout redirect, and
   `String.toIntOption` for the decimal text of a length. The tables test each
   of them on samples. `ViewKey.parse_closed` holds whatever `toIntOption`
   answers.
@@ -305,12 +307,18 @@ exists.
   (M5). So a presentation asks only that both are present. The models hold
   these two names as ids, which is how the Scala code compares them. Nothing
   here covers code that reads a forged value without building a record.
-- **The form of an origin.** M2 states the parts that `java.net.URI` reads.
-  The rule accepts texts that are not the form a browser sends: an empty port
-  (`https://app.example:`), a port with a leading zero, a host in capitals and
-  a host with a last full stop. The tables hold a row for each. How a provider
-  compares an allowed origin with the origin of a request is not part of the
-  core.
+- **What a browser sends.** M2 states the rule in numbers and characters, and
+  M6 the computing parts on examples. No model here is a model of the URL
+  Standard: that a browser sends every accepted text as it is written is
+  tested, not proved. `misc/core-formal-probes/origin-soundness.mjs` asks the
+  URL engine of Node for every origin that the printed table accepts. A label
+  that starts with `xn--` is checked as ASCII only: its Punycode is not
+  decoded, so the rule accepts some such labels that no engine sends
+  ([origin-exceptions.json](../../../misc/core-formal-probes/origin-exceptions.json)).
+  The rule refuses on purpose some origins that a browser does send: a host
+  with an underscore or a last full stop, and a label of more than 63
+  characters. How a provider compares an allowed origin with the origin of a
+  request is not part of the core.
 - **The epoch floor of a new view.** A new view takes its first owner at the
   floor that the provider passes in. That the floor is above every epoch the
   provider has reaped is the provider's rule. F3 and F5 speak of the history

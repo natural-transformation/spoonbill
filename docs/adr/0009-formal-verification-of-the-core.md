@@ -248,7 +248,11 @@ accepts texts that no browser sends, and a presentation takes a region id and
 a purpose as they are. The catalogue names both under what is not verified,
 and nothing was changed for them. Since 14.0.0 a region id and a purpose are
 classes whose constructor checks the name, so a cast no longer makes one from
-a text; catalogue row M5 states it.
+a text; catalogue row M5 states it. Since 14.0.0 the origin rule is a parser of
+the core's own, `BrowserOrigin`, modelled in Lean (rows M2 and M6). Its model
+has no model of the URL Standard, so that a browser sends each accepted text
+as written is tested instead: a check of the probes asks the URL engine of
+Node about every origin that the printed table accepts.
 
 A fourth review planted four more changes in the Scala sources, and all four
 passed. Two were in the rule on the characters of a device id and of a

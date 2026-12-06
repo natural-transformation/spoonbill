@@ -27,79 +27,108 @@ def configurationError : ConfigurationError → String
 /-- The broken rules in order, comma-separated; `ok` when there is none. -/
 def rules (broken : List String) : String := if broken.isEmpty then "ok" else ",".intercalate broken
 
-def uriText (uri : Uri) : String :=
-  "/".intercalate
-    [match uri.scheme with
-      | .https => "https"
-      | .http => "http"
-      | .other => "other",
-      match uri.host with
-      | none => "none"
-      | some .loopback => "loopback"
-      | some .other => "other",
-      bool uri.userInfo, bool uri.pathEmpty, bool uri.query, bool uri.fragment, long uri.port]
+def originError : BrowserOrigin.OriginError → String
+  | .missing => "Missing"
+  | .scheme => "Scheme"
+  | .host => "Host"
+  | .port => "Port"
 
-/-- An origin text and the parts that `java.net.URI` reads of it; `none` when it refuses the text. -/
-structure OriginSample where
-  text : Option Str
-  uri : Option Uri
+def originScheme : BrowserOrigin.Scheme → String
+  | .https => "Https"
+  | .http => "Http"
 
-def plainUri (scheme : Scheme) (host : Option HostKind) (port : Int) : Uri :=
-  { scheme, host, userInfo := false, pathEmpty := true, query := false, fragment := false, port }
+/-- An accepted origin: its scheme, its host and its port's digits, separated by `~`. -/
+def originParts (origin : BrowserOrigin.Origin) : String :=
+  s!"{originScheme origin.scheme}~{str origin.host}~{nullable str origin.port}"
 
-def originSample (literal : String) (uri : Option Uri) : OriginSample := { text := some (units literal), uri }
+/-- An origin as the policy takes it: a text, or `none` when it is missing. -/
+abbrev OriginSample := Option Str
 
-def exactOrigin : OriginSample := originSample "https://app.example" (some (plainUri .https (some .other) (-1)))
+def originSample (literal : String) : OriginSample := some (units literal)
 
-def secondOrigin : OriginSample :=
-  originSample "https://app.example:443" (some (plainUri .https (some .other) 443))
+def exactOrigin : OriginSample := originSample "https://app.example"
 
-def plainHttp : OriginSample := originSample "http://app.example" (some (plainUri .http (some .other) (-1)))
+def secondOrigin : OriginSample := originSample "https://app.example:8443"
 
-def loopbackHttp : OriginSample := originSample "http://localhost" (some (plainUri .http (some .loopback) (-1)))
+def plainHttp : OriginSample := originSample "http://app.example"
 
-def loopbackHttps : OriginSample :=
-  originSample "https://localhost" (some (plainUri .https (some .loopback) (-1)))
+def loopbackHttp : OriginSample := originSample "http://localhost"
 
-def withPath : OriginSample :=
-  originSample "https://app.example/" (some { plainUri .https (some .other) (-1) with pathEmpty := false })
+def loopbackHttps : OriginSample := originSample "https://localhost"
 
-def upperScheme : OriginSample := originSample "HTTPS://app.example" (some (plainUri .other (some .other) (-1)))
+def withPath : OriginSample := originSample "https://app.example/"
 
-def unparsed : OriginSample := originSample "https://exa mple" none
+def upperScheme : OriginSample := originSample "HTTPS://app.example"
 
-def missingOrigin : OriginSample := { text := none, uri := none }
+def unparsed : OriginSample := originSample "https://exa mple"
 
+def missingOrigin : OriginSample := none
+
+/--
+Origins of each kind: accepted ones, and each way a text can differ from what a
+browser writes. The rows of `parse` ask about each one, and the rows of
+`errors` take each one alone.
+-/
 def originSamples : List OriginSample :=
   [exactOrigin, secondOrigin, plainHttp, loopbackHttp, loopbackHttps, withPath, upperScheme, unparsed,
-    missingOrigin,
-    originSample "https://app.example:65535" (some (plainUri .https (some .other) 65535)),
-    originSample "https://app.example:65536" (some (plainUri .https (some .other) 65536)),
-    originSample "https://app.example:0" (some (plainUri .https (some .other) 0)),
-    originSample "https://app.example:1" (some (plainUri .https (some .other) 1)),
-    originSample "http://127.0.0.1:8080" (some (plainUri .http (some .loopback) 8080)),
-    originSample "http://[::1]:3000" (some (plainUri .http (some .loopback) 3000)),
-    originSample "https://app.example/x" (some { plainUri .https (some .other) (-1) with pathEmpty := false }),
-    originSample "https://app.example?x=1" (some { plainUri .https (some .other) (-1) with query := true }),
-    originSample "https://app.example#f" (some { plainUri .https (some .other) (-1) with fragment := true }),
-    originSample "https://user@app.example" (some { plainUri .https (some .other) (-1) with userInfo := true }),
-    originSample "ftp://app.example" (some (plainUri .other (some .other) (-1))),
-    -- A loopback host with a scheme that is neither `http` nor `https`: refused also without secure cookies.
-    originSample "ftp://localhost" (some (plainUri .other (some .loopback) (-1))),
-    originSample "app.example" (some { plainUri .other none (-1) with pathEmpty := false }),
-    originSample "https:///x" (some { plainUri .https none (-1) with pathEmpty := false }),
-    originSample "http://LOCALHOST" (some (plainUri .http (some .other) (-1))),
-    originSample "https://ex_ample.test" (some (plainUri .https none (-1))),
-    originSample "" (some (plainUri .other none (-1))),
-    originSample "mailto:a@b.example" (some (plainUri .other none (-1))),
-    -- Texts that are not the form a browser sends, and that the rule accepts all the same: an
-    -- empty port, a port with a leading zero, a host in capitals, a host with a last full stop.
-    -- `java.net.URI` reads no port, the port 443, and the host as it is written.
-    originSample "https://app.example:" (some (plainUri .https (some .other) (-1))),
-    originSample "https://app.example:0443" (some (plainUri .https (some .other) 443)),
-    originSample "https://APP.EXAMPLE" (some (plainUri .https (some .other) (-1))),
-    originSample "https://app.example." (some (plainUri .https (some .other) (-1))),
-    originSample "http://localhost:" (some (plainUri .http (some .loopback) (-1)))]
+    missingOrigin] ++
+  ["https://app.example:65535", "https://app.example:65536", "https://app.example:0", "https://app.example:1",
+    "http://127.0.0.1:8080", "http://[::1]:3000", "https://app.example/x", "https://app.example?x=1",
+    "https://app.example#f", "https://user@app.example", "ftp://app.example", "ftp://localhost", "app.example",
+    "https:///x", "http://LOCALHOST", "https://ex_ample.test", "", "mailto:a@b.example",
+    -- What 13.0.0 accepted and a browser never writes: an empty, padded or default port, capitals,
+    -- a last full stop.
+    "https://app.example:", "https://app.example:0443", "https://app.example:443", "https://APP.EXAMPLE",
+    "https://app.example.", "http://localhost:", "http://localhost:80",
+    -- A last label that is a number, or `0x` and hex digits: an IPv4 address or nothing.
+    "https://app.example.0x10", "https://app.0x", "https://1.2.3.0x4", "https://0127.0.0.1", "https://2130706433",
+    "https://127.1", "https://256.1.1.1", "https://1.2.3", "https://app.123",
+    -- A last label that starts with a digit and is no number: a browser sends it as written.
+    "https://host.3com", "https://host.0a", "https://host.1a", "https://3com",
+    -- IPv6 addresses that are not in the shortest form, with a zone or an IPv4 part.
+    "https://[0:0:0:0:0:0:0:1]", "https://[::01]", "https://[2001:DB8::1]", "https://[::ffff:1.2.3.4]",
+    "https://[fe80::1%25eth0]", "https://[2001:db8::1]", "https://[::]", "https://[1::2::3]", "https://[]",
+    "https://[::1", "https://[::1]x", "https://[::1]:",
+    -- Labels: an underscore, a hyphen at an end, an empty one, the longest and one more, Punycode.
+    "https://my_app.example", "https://-app.example", "https://app-.example", "https://a..b",
+    "https://" ++ String.mk (List.replicate 63 'a') ++ ".example", "https://" ++ String.mk (List.replicate 64 'a') ++ ".example",
+    "https://xn--bcher-kva.example", "https://bücher.example", "https://app%2eexample"].map originSample
+
+/-- The labels of the hosts of the generated origins. -/
+def originLabels : List String :=
+  ["a", "app", "example", "localhost", "a-b", "a--b", "1a", "3com", "0a", "0", "1", "01", "255", "256", "0x",
+    "0x10", "0xg", "xn--a", "xn--bcher-kva", String.mk (List.replicate 63 'a'), String.mk (List.replicate 64 'a'),
+    "A", "a_b", "-a", ""]
+
+/-- IPv6 hosts: shortest forms, other spellings of the same groups, and texts that read as no groups. -/
+def ipv6Hosts : List String :=
+  ["[::]", "[::1]", "[1::]", "[1::2]", "[1:0:0:2::3]", "[1::2:0:0:3]", "[1:2:3:4:5:6:7:8]", "[1:0:2:0:3:0:4:0]",
+    "[ffff::]", "[2001:db8::1]", "[1:0:2:3:4:5:6:7]", "[1::2:3:4:5:6:7]", "[1:0:0:2:0:0:0:3]", "[0:0:0:0:0:0:0:1]",
+    "[::01]", "[::0001]", "[2001:DB8::1]", "[1:2:3:4:5:6:7]", "[1:2:3:4:5:6:7:8:9]", "[1::2::3]", "[:::]", "[1:::2]",
+    "[::fffff]", "[::ffff:1.2.3.4]", "[fe80::1%25eth0]", "[:1::]", "[1::2:]", "[]", "[:]", "[0::]", "[::0]",
+    "[a:b:c:d:e:f:a:b]", "[1:2:3:4:5:6::]", "[::1:2:3:4:5:6]", "[1:2:3:4:5:6:7::]",
+    -- Two runs of two zero groups: the first is the one that is written as `::`.
+    "[1::2:0:0:3:4]", "[1:0:0:2::3:4]"]
+
+/-- IPv4 hosts and near ones. -/
+def ipv4Hosts : List String :=
+  ["1.2.3.4", "0.0.0.0", "255.255.255.255", "127.0.0.1", "256.1.1.1", "1.2.3", "1.2.3.4.5", "01.2.3.4", "1.2.3.04",
+    "1.2.3.0x4", "0x7f.0.0.1", "127.1", "2130706433", "0127.0.0.1", "1.2.3.4.example", "example.1.2.3.4",
+    "1.2.3.255", "1.2.3.256", "00.1.2.3", "1.2.3.0", "1.2.3.00"]
+
+def originPorts : List String :=
+  ["", ":1", ":80", ":443", ":8080", ":65535", ":65536", ":0", ":08", ":", ":1:2", ":100000", ":12345678901"]
+
+/-- Generated origins: each scheme, each host and each port. -/
+def generatedOrigins : List Str :=
+  -- A host of 253 characters, the most, and one of 254.
+  let longest := ".".intercalate [String.mk (List.replicate 63 'a'), String.mk (List.replicate 63 'a'),
+    String.mk (List.replicate 63 'a'), String.mk (List.replicate 61 'a')]
+  let hosts := [longest, longest ++ "a"] ++ originLabels ++
+    (originLabels.flatMap fun first => originLabels.map fun second => first ++ "." ++ second) ++
+    (originLabels.map fun first => first ++ ".example") ++ ipv4Hosts ++ ipv6Hosts
+  (["https://", "http://"].flatMap fun scheme => hosts.flatMap fun host => originPorts.map fun port =>
+    units (scheme ++ host ++ port))
 
 def redirectSample (literal : String) (parsesRelative : Bool) : Redirect := { text := units literal, parsesRelative }
 
@@ -118,7 +147,7 @@ def redirectSamples : List Redirect :=
 def originSet (set : Option (List OriginSample)) : String :=
   match set with
   | none => "null"
-  | some samples => "[" ++ "|".intercalate (samples.map fun sample => nullable str sample.text)
+  | some samples => "[" ++ "|".intercalate (samples.map fun sample => nullable str sample)
 
 def scopeText (scope : ScopeText) : String := s!"{nullable str scope.realm}~{nullable str scope.cookieNamespace}"
 
@@ -131,7 +160,7 @@ def configurationRows (scope : Option ScopeText) (bindingName sessionName : Opti
     (origins : Option (List OriginSample)) (secure : Bool) (maxAge : Int) (redirect : Option Redirect)
     (pending percent : Int) : Array String :=
   let configuration : Configuration :=
-    { scope, allowedOrigins := origins.map fun samples => samples.map (·.uri), bindingCookieName := bindingName,
+    { scope, allowedOrigins := origins, bindingCookieName := bindingName,
       sessionCookieName := sessionName, secureCookies := secure, cookieMaxAgeSeconds := maxAge,
       maxPendingOperations := pending, logoutRedirect := redirect, capacityWarningPercent := percent }
   let cells : List String :=
@@ -195,8 +224,39 @@ def browserPolicy : Array String := Id.run do
       ("name:" ++ str (units "ac"), .name (units "ac")), ("null", .other), ("text", .other),
       ("otherKind", .other)] : List (String × NameArgument)) do
     out := out.push (row ["equalsAny", cell, bool (nameEqualsAny (units "ab") argument)])
+  -- `BrowserOrigin.parse`, and the constructor as Java code calls it: each sample, each generated
+  -- origin, and every character in the first and in the last place of each part of an origin.
+  let originRow (text : Option Str) : Array String :=
+    #[row ["origin", nullable str text, except originError originParts (BrowserOrigin.parse text)],
+      row ["constructOrigin", nullable str text, orThrows originParts (BrowserOrigin.construct text)]]
   for sample in originSamples do
-    out := out.push (row ["uri", nullable str sample.text, found uriText sample.uri])
+    out := out ++ originRow sample
+  for text in generatedOrigins do
+    out := out ++ originRow (some text)
+  for unit in everyCharacter do
+    for (front, back) in ([("", "ttps://a.example"), ("https://a.exampl", ""), ("https://", "pp.example"),
+        ("https://ap", ".example"), ("https://a.", "xample"), ("https://1", ".2.3.4"), ("https://1.2.3.", ""),
+        ("https://[", "::1]"), ("https://[1::", "]"), ("https://a.example:", "1"), ("https://a.example:1", "")] :
+        List (String × String)) do
+      out := out ++ originRow (some (units front ++ [unit] ++ units back))
+  -- `allowedWith`: each accepted sample with and without secure cookies.
+  for text in ([exactOrigin, secondOrigin, plainHttp, loopbackHttp, loopbackHttps,
+      originSample "http://127.0.0.1:8080", originSample "http://[::1]:3000", originSample "https://[::1]",
+      originSample "http://127.0.0.2", originSample "http://localhost.example", originSample "https://127.0.0.1"] :
+      List OriginSample) do
+    for secure in [true, false] do
+      match BrowserOrigin.parse text with
+      | .ok origin =>
+        out := out.push (row ["allowedWith", nullable str text, bool secure, bool (decide (origin.AllowedWith secure))])
+      | .error _ => pure ()
+  -- `equals` of `https://app.example`: an origin (`origin:` and its text), a missing reference, its text.
+  match BrowserOrigin.parse exactOrigin, BrowserOrigin.parse secondOrigin with
+  | .ok first, .ok second =>
+    for (cell, argument) in ([("origin:" ++ str (units "https://app.example"), .origin first),
+        ("origin:" ++ str (units "https://app.example:8443"), .origin second), ("null", .other), ("text", .other)] :
+        List (String × BrowserOrigin.Argument)) do
+      out := out.push (row ["originEqualsAny", cell, bool (first.equalsAny argument)])
+  | _, _ => pure ()
   for redirect in redirectSamples do
     out := out.push (row ["redirect", str redirect.text, bool redirect.parsesRelative])
   let bindingNames : List (Option Str) :=
@@ -223,7 +283,7 @@ def browserPolicy : Array String := Id.run do
             for redirect in redirects do
               let policy : Policy :=
                 { bindingCookieName := bindingName, sessionCookieName := sessionName,
-                  allowedOrigins := origins.map fun samples => samples.map (·.uri),
+                  allowedOrigins := origins,
                   secureCookies := secure, cookieMaxAgeSeconds := maxAge, logoutRedirect := redirect }
               out := out.push (row ["errors", nullable str bindingName, nullable str sessionName,
                 originSet origins, bool secure, long maxAge, rawOption (fun value => str value.text) redirect,
@@ -234,7 +294,7 @@ def browserPolicy : Array String := Id.run do
     for secure in [true, false] do
       let policy : Policy :=
         { bindingCookieName := some (units "spoonbill_binding"),
-          sessionCookieName := some (units "spoonbill_session"), allowedOrigins := some [sample.uri],
+          sessionCookieName := some (units "spoonbill_session"), allowedOrigins := some [sample],
           secureCookies := secure, cookieMaxAgeSeconds := 3600,
           logoutRedirect := .some (some (redirectSample "/" true)) }
       out := out.push (row ["errors", str (units "spoonbill_binding"), str (units "spoonbill_session"),
@@ -243,7 +303,7 @@ def browserPolicy : Array String := Id.run do
   for redirect in redirectSamples do
     let policy : Policy :=
       { bindingCookieName := some (units "spoonbill_binding"),
-        sessionCookieName := some (units "spoonbill_session"), allowedOrigins := some [exactOrigin.uri],
+        sessionCookieName := some (units "spoonbill_session"), allowedOrigins := some [exactOrigin],
         secureCookies := true, cookieMaxAgeSeconds := 3600, logoutRedirect := .some (some redirect) }
     out := out.push (row ["errors", str (units "spoonbill_binding"), str (units "spoonbill_session"),
       originSet (some [exactOrigin]), bool true, long 3600,
@@ -252,7 +312,7 @@ def browserPolicy : Array String := Id.run do
   for origins in ([[exactOrigin, secondOrigin], [plainHttp, secondOrigin]] : List (List OriginSample)) do
     let policy : Policy :=
       { bindingCookieName := some (units "spoonbill_binding"),
-        sessionCookieName := some (units "spoonbill_session"), allowedOrigins := some (origins.map (·.uri)),
+        sessionCookieName := some (units "spoonbill_session"), allowedOrigins := some origins,
         secureCookies := true, cookieMaxAgeSeconds := 3600,
         logoutRedirect := .some (some (redirectSample "/" true)) }
     out := out.push (row ["errors", str (units "spoonbill_binding"), str (units "spoonbill_session"),
@@ -264,7 +324,7 @@ def browserPolicy : Array String := Id.run do
   let alone (bindingName sessionName : Option Str) (maxAge : Int) : String :=
     let policy : Policy :=
       { bindingCookieName := bindingName, sessionCookieName := sessionName,
-        allowedOrigins := some [exactOrigin.uri], secureCookies := true, cookieMaxAgeSeconds := maxAge,
+        allowedOrigins := some [exactOrigin], secureCookies := true, cookieMaxAgeSeconds := maxAge,
         logoutRedirect := .some (some (redirectSample "/" true)) }
     row ["errors", nullable str bindingName, nullable str sessionName, originSet (some [exactOrigin]),
       bool true, long maxAge, rawOption (fun value => str value.text) (.some (some (redirectSample "/" true))),

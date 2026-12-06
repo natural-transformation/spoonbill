@@ -71,3 +71,29 @@ reserved successor activates, before the reserved deadline.
 | `BrowserReplacementReservation.recover(scope, bindingKey, generation, currentSessionId, pendingAttempt, …)` | `recover(scope, bindingKey, slot, …)` | Pass the binding's slot. |
 | A late presentation that named another ceremony, generation, predecessor or successor, or reached a slot without a reservation, was `Expired` | `Denied`: the slot checks what it holds before it reads its deadline | Nothing, unless code tells the two apart. |
 | The deadline was read from the presented reservation | The reservation that `activateReplacement` receives must equal the held one, deadline included | Store the deadline at the precision that `prepare` received it, or truncate it before `prepare`. `JdbcBrowserPersistence` truncates it to microseconds, the precision of its column. |
+
+## Allowed origins are written as a browser sends them
+
+`BrowserConfiguration.create`, `AuthenticationCompletionConfig` and
+`BrowserPolicyValidation.errors` read each allowed origin with the new
+`BrowserOrigin.parse`, a parser of the core's own, in place of
+`java.net.URI`. A request is allowed when its `Origin` header equals an
+allowed origin as a text, so an origin is accepted only in the one form a
+browser sends: `https://` or `http://`, the host, and a port only when it is
+not the default. `BrowserOrigin` states the rule; its parts are `scheme`,
+`host` and `port`, and `allowedWith(secureCookies)` says whether a
+configuration may allow it.
+
+| 13.x | 14.0 | What to change |
+| --- | --- | --- |
+| `https://app.example:`, `https://app.example:0443`, `https://app.example:443`, `http://localhost:80` were accepted | refused: a browser never sends an empty, padded or default port | Write `https://app.example`, `http://localhost`. |
+| `https://APP.EXAMPLE` was accepted | refused: a browser sends the host in lower case | Write the host in lower case. |
+| `https://app.example.` was accepted | refused on purpose, though a browser sends it: it would be another origin than `https://app.example` and lock that site out | Write the host without the last full stop. |
+| An IPv4 address in another form (`https://0127.0.0.1`, `https://2130706433`) or an IPv6 address not in its shortest form (`https://[0:0:0:0:0:0:0:1]`, `https://[::01]`, `https://[2001:DB8::1]`) was accepted | refused: a browser sends the dotted-quad form and the shortest IPv6 form | Write the address as a browser sends it: four decimal octets without leading zeros (`https://127.0.0.1`) and the shortest IPv6 form (`https://[::1]`). |
+| A label of 64 or more characters was accepted | refused | Use labels of at most 63 characters. |
+| A host whose last label starts with a digit and is no number (`https://host.3com`) was refused by `java.net.URI` | accepted, as a browser sends it | Nothing. |
+| The configuration error said "Origins must be exact HTTPS origins; insecure mode is loopback only" | "Origins must be exact HTTPS origins, written as a browser sends them; insecure mode is loopback only" | Update code that matches the message. |
+
+A label that starts with `xn--` is checked as ASCII only: its Punycode is not
+decoded. Write an internationalized domain name in Punycode
+(`https://xn--bcher-kva.example`); a text with other characters is refused.
