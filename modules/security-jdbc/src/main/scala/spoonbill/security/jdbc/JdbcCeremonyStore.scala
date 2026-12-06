@@ -359,9 +359,7 @@ private[jdbc] final class JdbcCeremonyStore[F[_], P](context: JdbcBrowserContext
       val available = pureRequired(reservation.recover(
         scope,
         digest(request.binding),
-        current.generation,
-        current.current,
-        current.replacement,
+        current,
         currentSuccessor,
         supplied,
         row.material.exists { case (_, expiry) => time.isBefore(expiry) },

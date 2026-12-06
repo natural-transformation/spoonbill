@@ -970,9 +970,7 @@ final class ExternalBrowserPersistence[H, P](
       reservation.recover(
         scope,
         bindingKey,
-        slot.generation,
-        slot.current,
-        slot.replacement,
+        slot,
         successor.map(_.stamp),
         credentialHash,
         completion.exists(_.sealedMaterial.nonEmpty),

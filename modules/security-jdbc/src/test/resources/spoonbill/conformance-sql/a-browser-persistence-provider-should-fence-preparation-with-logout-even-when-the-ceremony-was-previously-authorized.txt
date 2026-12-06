@@ -38,7 +38,7 @@ sql	36	SELECT count(*) FROM spoonbill_auth_ceremony WHERE realm=? AND namespace=
 sql	37	SELECT count(*) FROM spoonbill_auth_ceremony WHERE realm=? AND namespace=? AND binding_hash=?
 sql	38	UPDATE spoonbill_browser_retention SET id_counter=id_counter+1 WHERE realm=? AND namespace=? AND id_counter<4611686018427387903 RETURNING id_prefix,id_counter
 sql	39	INSERT INTO spoonbill_auth_ceremony(realm,namespace,id,completion_id,binding_hash,generation,purpose,expires_at,phase) VALUES (?,?,?,?,?,?,?,?,'Begun')
-sql	40	SELECT ceremony_id, predecessor_session_id, successor_session_id FROM spoonbill_browser_replacement WHERE realm=? AND namespace=? AND binding_hash=? AND generation=? AND successor_session_id IS NOT NULL
+sql	40	SELECT ceremony_id, predecessor_session_id, successor_session_id, completion_expires_at FROM spoonbill_browser_replacement WHERE realm=? AND namespace=? AND binding_hash=? AND generation=? AND successor_session_id IS NOT NULL
 sql	41	UPDATE spoonbill_browser_slot SET generation = ?, current_session_id = NULL WHERE realm = ? AND namespace = ? AND binding_hash = ? AND generation = ?
 sql	42	UPDATE spoonbill_browser_view v SET owner_id=NULL, epoch=CASE WHEN epoch<9223372036854775807 THEN epoch+1 ELSE epoch END WHERE v.realm=? AND v.namespace=? AND v.binding_hash=? AND v.owner_id IS NOT NULL AND EXISTS (SELECT 1 FROM spoonbill_browser_replacement r WHERE r.realm=v.realm AND r.namespace=v.namespace AND r.binding_hash=v.binding_hash AND (r.generation=? OR r.successor_session_id=?) AND r.successor_session_id IS NOT NULL)
 sql	43	DELETE FROM spoonbill_auth_material m USING spoonbill_auth_ceremony c WHERE m.realm=? AND m.namespace=? AND c.realm=m.realm AND c.namespace=m.namespace AND c.completion_id=m.completion_id AND c.binding_hash=?

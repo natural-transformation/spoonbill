@@ -151,15 +151,32 @@ def successorChoices : List (Option Successor) :=
     some { baseSuccessor with principal := some { basePrincipal with subject := some ⟨0, 0⟩ } }]
 
 /-- One row of `recover`: a stored reservation, what was observed, and the model's answer. -/
-def recoverRow (value : Reservation) (scope : Option RawScope) (bindingKey : Option Digest) (generation : Int)
-    (session : RawOption Uuid) (attempt : RawOption RawCeremonyId) (current : RawOption Host)
+def recoverRow (value : Reservation) (scope : Option RawScope) (bindingKey : Option Digest)
+    (observed : Option BrowserSlot.Slot) (current : RawOption Host)
     (supplied : RawOption Digest) (material : Bool) (deliveries : Int) (now : Option Int) : String :=
   row (["recover", ceremonyRecord value.ceremony, predecessor value.rawPredecessor, successor value.rawSuccessor,
-    time value.expiresAt, nullable rawScope scope, nullable digest bindingKey, long generation,
-    rawOption uuid session, rawOption (fun id => rawCeremonyId (some id)) attempt, rawOption host current,
-    rawOption digest supplied, bool material, long deliveries, nullable time now,
+    time value.expiresAt, nullable rawScope scope, nullable digest bindingKey, nullable slot observed,
+    rawOption host current, rawOption digest supplied, bool material, long deliveries, nullable time now,
     except ceremonyError availability
-      (value.recover scope bindingKey generation session attempt current supplied material deliveries now)])
+      (value.recover scope bindingKey observed current supplied material deliveries now)])
+
+/--
+The slots that recovery may observe for a reservation: at the captured
+generation, one below, one and two above, and at zero; with nobody current,
+the predecessor, the successor or another session; and with no reservation,
+this one, or one that differs from it in its ceremony, its successor or its
+deadline. Only valid slots: Scala reads them back with `reconstitute`.
+-/
+def observedSlots (value : Reservation) : List BrowserSlot.Slot :=
+  let held := value.held
+  let reservations : List (Option BrowserSlot.SlotReservation) :=
+    [none, some held, some { held with ceremony := ⟨⟨99⟩⟩ }, some { held with successor := ⟨99⟩ },
+      some { held with expiresAt := held.expiresAt + 1 }]
+  (([value.generation, value.generation - 1, ladd value.generation 1, ladd value.generation 2, 0] : List Int).flatMap
+    fun generation =>
+      ([none, some value.predecessorSession, some value.successorSession, some ⟨99⟩] : List (Option Uuid)).flatMap
+        fun current => reservations.map fun reservation =>
+          ({ generation, current, reservation } : BrowserSlot.Slot)).filter fun observed => decide observed.Valid
 
 /--
 Each stored reservation that differs from the first one in one value alone.
@@ -280,35 +297,42 @@ def browserReplacement : Array String := Id.run do
   for expiresAt in deadlines do
     out := out.push (constructed committed (some basePredecessor) (some baseSuccessor) expiresAt)
   -- `recover`: one reservation in the middle of the generations, one at the last generation, and
-  -- one just before it, whose successor is active at the last generation.
+  -- one just before it, whose successor is active at the last generation. And the first with a
+  -- deadline of 30, so that the times between 30 and 60 tell the stored deadline from another.
   let middle : Attempt :=
     ⟨some { baseCeremony with phase := .committed }, some basePredecessor⟩
   let stored : List (Option Reservation) :=
     reconstitute (some middle) (some baseSuccessor) (some 60) ::
+      reconstitute (some middle) (some baseSuccessor) (some 30) ::
       ([maxLong - 1, maxLong] : List Int).map fun generation =>
         reconstitute
           (some ⟨some { baseCeremony with phase := .committed, generation },
             some { basePredecessor with authority := some { baseAuthority with generation } }⟩)
           (some baseSuccessor) (some 60)
   -- One value alone. Each reservation that differs from the first in one value is asked with
-  -- what was observed for the first: the slot at its generation and one above, each of the two
-  -- sessions, with and without the pending attempt, each credential, and the times around the
-  -- two deadlines. A decision that read the first reservation's value in place of the stored
+  -- what was observed for the first: the slot that the first reserved and the one its activation
+  -- left, the predecessor current without a reservation, each credential, and the times around
+  -- the two deadlines. A decision that read the first reservation's value in place of the stored
   -- one would answer as for the first.
   for first in (stored.take 1).filterMap id do
+    let firstSlots : List BrowserSlot.Slot :=
+      [⟨first.generation, some first.predecessorSession, some first.held⟩,
+        ⟨ladd first.generation 1, some first.successorSession, none⟩,
+        ⟨first.generation, some first.predecessorSession, none⟩]
     for value in nearReservations do
-      for generation in ([first.generation, ladd first.generation 1] : List Int) do
-        for session in ([.some (some first.predecessorSession), .some (some first.successorSession)] :
-            List (RawOption Uuid)) do
-          for attempt in ([.some first.ceremony.id.raw, .none] : List (RawOption RawCeremonyId)) do
-            for current in ([.none, .some (some first.successorPrincipal.raw)] : List (RawOption Host)) do
-              for supplied in ([.none, .some (some first.predecessorCredential),
-                  .some (some first.successorCredential)] : List (RawOption Digest)) do
-                for now in ([some 0, some 59, some 60, some 299, some 300] : List (Option Int)) do
-                  out := out.push (recoverRow value (some first.scope.raw) (some first.bindingKey) generation
-                    session attempt current supplied true 1 now)
+      for observed in firstSlots do
+        for current in ([.none, .some (some first.successorPrincipal.raw)] : List (RawOption Host)) do
+          for supplied in ([.none, .some (some first.predecessorCredential),
+              .some (some first.successorCredential)] : List (RawOption Digest)) do
+            for now in ([some 0, some 59, some 60, some 299, some 300] : List (Option Int)) do
+              out := out.push (recoverRow value (some first.scope.raw) (some first.bindingKey) (some observed)
+                current supplied true 1 now)
   for value in stored.filterMap id do
-    let pending : RawOption RawCeremonyId := .some value.ceremony.id.raw
+    -- The slot that this reservation holds. A reservation at the last generation holds none, as no
+    -- slot is reserved there; its rows observe the anonymous slot at that generation instead. The
+    -- refusals that these rows ask about come before the slot is read.
+    let reserved : BrowserSlot.Slot := ⟨value.generation, some value.predecessorSession, some value.held⟩
+    let pending : BrowserSlot.Slot := if decide reserved.Valid then reserved else ⟨value.generation, none, none⟩
     let sameScope := some value.scope.raw
     let sameBinding := some value.bindingKey
     let recovered := recoverRow value
@@ -322,19 +346,15 @@ def browserReplacement : Array String := Id.run do
         List (Option RawScope)) do
       for bindingKey in ([sameBinding, none, some ⟨9⟩] : List (Option Digest)) do
         for supplied in credentials ++ ([.null, .some none, .some (some ⟨9⟩)] : List (RawOption Digest)) do
-          out := out.push (recovered scope bindingKey value.generation
-            (.some (some value.predecessorSession)) pending (.some (some value.successorPrincipal.raw))
+          out := out.push (recovered scope bindingKey (some pending) (.some (some value.successorPrincipal.raw))
             supplied true 1 (some 0))
     -- Observations that are missing or hold a missing value.
-    for session in ([.null, .none, .some none, .some (some value.predecessorSession)] : List (RawOption Uuid)) do
-      for attempt in ([.null, .none, .some none, .some (some ⟨none⟩), pending] :
-          List (RawOption RawCeremonyId)) do
-        for current in ([.null, .none, .some none, .some (some value.successorPrincipal.raw),
-            .some (some { value.successorPrincipal.raw with subject := none })] : List (RawOption Host)) do
-          for supplied in credentials do
-            for deliveries in ([1, 0, -1, 2147483647] : List Int) do
-              out := out.push (recovered sameScope sameBinding value.generation session attempt current
-                supplied true deliveries (some 0))
+    for observed in ([none, some pending] : List (Option BrowserSlot.Slot)) do
+      for current in ([.null, .none, .some none, .some (some value.successorPrincipal.raw),
+          .some (some { value.successorPrincipal.raw with subject := none })] : List (RawOption Host)) do
+        for supplied in credentials do
+          for deliveries in ([1, 0, -1, 2147483647] : List Int) do
+            out := out.push (recovered sameScope sameBinding observed current supplied true deliveries (some 0))
     -- The current principal, with each of its values changed alone: it is then not the successor's.
     let principal := value.successorPrincipal.raw
     for current in ([{ principal with subject := some ⟨9, 7⟩ },
@@ -342,26 +362,19 @@ def browserReplacement : Array String := Id.run do
         { principal with policyVersion := principal.policyVersion + 1 },
         { principal with expiresAt := some (value.successorPrincipal.expiresAt + 1) }] : List Host) do
       for supplied in credentials do
-        out := out.push (recovered sameScope sameBinding value.generation
-          (.some (some value.predecessorSession)) pending (.some (some current)) supplied true 1 (some 0))
-    -- What is available: the slot as observed, the credential, the material and the time. The
-    -- slot is at the captured generation, one below, one above, where the successor is active,
-    -- two above, where another session has followed it, and at zero.
-    for generation in ([value.generation, value.generation - 1, ladd value.generation 1,
-        ladd value.generation 2, 0] : List Int) do
-      for session in ([.none, .some (some value.predecessorSession), .some (some value.successorSession),
-          .some (some ⟨99⟩)] : List (RawOption Uuid)) do
-        for attempt in ([.none, pending, .some (some ⟨some ⟨99⟩⟩), .some (some ⟨none⟩)] :
-            List (RawOption RawCeremonyId)) do
-          for current in ([.none, .some (some value.successorPrincipal.raw),
-              .some (some { value.successorPrincipal.raw with policyVersion := 4 })] :
-              List (RawOption Host)) do
-            for supplied in credentials do
-              for material in [true, false] do
-                for deliveries in ([1, 0] : List Int) do
-                  for now in ([some 0, some 59, some 60, some 299, some 300, none] : List (Option Int)) do
-                    out := out.push (recovered sameScope sameBinding generation session attempt current
-                      supplied material deliveries now)
+        out := out.push (recovered sameScope sameBinding (some pending) (.some (some current)) supplied true 1
+          (some 0))
+    -- What is available: the slot as observed, the credential, the material and the time.
+    for observed in observedSlots value do
+      for current in ([.none, .some (some value.successorPrincipal.raw),
+          .some (some { value.successorPrincipal.raw with policyVersion := 4 })] :
+          List (RawOption Host)) do
+        for supplied in credentials do
+          for material in [true, false] do
+            for deliveries in ([1, 0] : List Int) do
+              for now in ([some 0, some 59, some 60, some 299, some 300, none] : List (Option Int)) do
+                out := out.push (recovered sameScope sameBinding (some observed) current
+                  supplied material deliveries now)
   return out
 
 end SpoonbillCore.Tables
