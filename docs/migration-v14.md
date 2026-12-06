@@ -90,7 +90,7 @@ configuration may allow it.
 | `https://APP.EXAMPLE` was accepted | refused: a browser sends the host in lower case | Write the host in lower case. |
 | `https://app.example.` was accepted | refused on purpose, though a browser sends it: it would be another origin than `https://app.example` and lock that site out | Write the host without the last full stop. |
 | An IPv4 address in another form (`https://0127.0.0.1`, `https://2130706433`) or an IPv6 address not in its shortest form (`https://[0:0:0:0:0:0:0:1]`, `https://[::01]`, `https://[2001:DB8::1]`) was accepted | refused: a browser sends the dotted-quad form and the shortest IPv6 form | Write the address as a browser sends it: four decimal octets without leading zeros (`https://127.0.0.1`) and the shortest IPv6 form (`https://[::1]`). |
-| A label of 64 or more characters was accepted | refused | Use labels of at most 63 characters. |
+| A label of 64 or more characters, or a host of 254 or more, was accepted | refused on purpose, though a browser sends it: no DNS name is that long | Use labels of at most 63 characters and hosts of at most 253. |
 | A host whose last label starts with a digit and is no number (`https://host.3com`) was refused by `java.net.URI` | accepted, as a browser sends it | Nothing. |
 | The configuration error said "Origins must be exact HTTPS origins; insecure mode is loopback only" | "Origins must be exact HTTPS origins, written as a browser sends them; insecure mode is loopback only" | Update code that matches the message. |
 

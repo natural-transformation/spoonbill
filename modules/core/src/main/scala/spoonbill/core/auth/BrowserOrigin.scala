@@ -39,7 +39,8 @@ enum OriginError {
  *    default (443 for `https`, 80 for `http`).
  *
  * A browser sends some origins that this refuses on purpose: a host with an
- * underscore or a last full stop, or a label of more than 63 characters.
+ * underscore or a last full stop, a label that starts or ends with a hyphen,
+ * a label of more than 63 characters or a host of more than 253.
  */
 final class BrowserOrigin private (val value: String) {
   // Scala's `private` does not reach the JVM: Java code can call this

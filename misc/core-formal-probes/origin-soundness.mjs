@@ -11,8 +11,9 @@
 // A label that starts with `xn--` is checked as ASCII only; the rule does not
 // decode Punycode. The engine refuses a label that is no valid Punycode, so
 // such labels are recorded in origin-exceptions.json, each with a reason. The
-// check fails for an accepted text that is not its own origin and has no
-// recorded label, and for a record that excuses no text.
+// check fails for an accepted text that is not its own origin, unless the
+// engine refuses it and one of its labels is recorded, and for a record that
+// excuses no text.
 //
 //   nix develop --no-write-lock-file --command \
 //     node misc/core-formal-probes/origin-soundness.mjs
@@ -61,22 +62,31 @@ export function labelsOf(text) {
 }
 
 /**
- * Each accepted text that the engine does not send as written, with the
- * recorded label that excuses it, if any; and each record that excuses none.
+ * Each accepted text that the engine does not send as written and no record
+ * excuses, with what the engine sends; each record that excuses none; and how
+ * many texts are sent as written and how many a record excuses.
+ *
+ * A record excuses only a text that the engine refuses, as an engine refuses
+ * a label of no valid Punycode. A text with a recorded label that the engine
+ * writes otherwise, such as with another port, is unsound like any other.
  */
 export function judgeOrigins(texts, exceptions) {
-  const recorded = new Map(exceptions.map(record => [record.label, record]));
+  const recorded = new Set(exceptions.map(record => record.label));
   const used = new Set();
   const unsound = [];
+  let sent = 0;
+  let excused = 0;
   for (const text of texts) {
     const engine = engineOrigin(text);
-    if (engine === text) continue;
     const label = labelsOf(text).find(one => recorded.has(one));
-    if (label === undefined) unsound.push({text, engine});
-    else used.add(label);
+    if (engine === text) sent += 1;
+    else if (engine === 'refused' && label !== undefined) {
+      excused += 1;
+      used.add(label);
+    } else unsound.push({text, engine});
   }
   const stale = exceptions.filter(record => !used.has(record.label)).map(record => record.label);
-  return {unsound, stale, excused: used.size};
+  return {unsound, stale, sent, excused};
 }
 
 function refuse(message) {
@@ -98,13 +108,12 @@ function main() {
   // Without an accepted origin every check would pass, and the run would prove nothing.
   if (texts.length === 0) refuse(`The policy table in ${directory} holds no accepted origin.`);
   const exceptions = JSON.parse(readFileSync(join(here, 'origin-exceptions.json'), 'utf8'));
-  const {unsound, stale} = judgeOrigins(texts, exceptions);
+  const {unsound, stale, sent, excused} = judgeOrigins(texts, exceptions);
   for (const one of unsound) console.log(`NOT SENT AS WRITTEN: ${one.text} (engine: ${one.engine})`);
   for (const label of stale) console.log(`A record of origin-exceptions.json excuses no origin: ${label}`);
-  const sent = texts.filter(text => engineOrigin(text) === text).length;
   console.log(`${texts.length} origins that the model accepts; ${sent} are sent as written by Node ` +
-    `${process.versions.node} (ada ${process.versions.ada}); ${texts.length - sent - unsound.length} hold a ` +
-    `recorded label; ${unsound.length} are not sent as written; ${stale.length} records excuse no origin`);
+    `${process.versions.node} (ada ${process.versions.ada}); ${excused} are refused for a recorded label; ` +
+    `${unsound.length} are not sent as written; ${stale.length} records excuse no origin`);
   if (unsound.length > 0 || stale.length > 0) process.exit(1);
 }
 

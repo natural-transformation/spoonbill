@@ -67,11 +67,13 @@ as a browser sends it in the `Origin` header, since a request's header is
 compared with it as a text: `https://app.example`, not
 `https://app.example:443`, `https://APP.example` or `https://app.example/`.
 The configuration refuses every other spelling (`BrowserOrigin` states the
-rule). It also refuses three that browsers do send: a host with an underscore
-or a last full stop, and a label of more than 63 characters. A label that
-starts with `xn--` is checked as ASCII only, so write an internationalized
-name in its Punycode form. The configuration permits insecure HTTP only for
-loopback origins (`localhost`, `127.0.0.1` or `[::1]`). Scope must match the
+rule). It also refuses some that browsers do send: a host with an underscore
+or a last full stop, a label that starts or ends with a hyphen, and a label of
+more than 63 characters or a host of more than 253, lengths that no DNS name
+has. A label that starts with `xn--` is checked as ASCII only, so write an
+internationalized name in its Punycode form. The configuration permits
+insecure HTTP only for loopback origins (`localhost`, `127.0.0.1` or `[::1]`).
+Scope must match the
 provider's realm and cookie namespace. Cookie names, origins, WebSocket settings
 and provider capabilities are checked before serving requests.
 

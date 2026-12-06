@@ -288,5 +288,45 @@
     "file": "BrowserOrigin.lean",
     "from": "    if head = separator then [] :: splitOn separator tail",
     "to": "    if head = separator then splitOn separator tail"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "  | none => .error .missing",
+    "to": "  | none => .error .scheme"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "    | none => .error .scheme",
+    "to": "    | none => .error .host"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "        if ValidHost host then (portOf scheme portText).map fun port => { scheme, host, port }\n        else .error .host",
+    "to": "        if ValidHost host then (portOf scheme portText).map fun port => { scheme, host, port }\n        else .error .port"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "    | none => .error .host",
+    "to": "    | none => .error .port"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "      | unit :: digits => if unit = colon then .ok (rest.take (close + 1), some digits) else .error .host",
+    "to": "      | unit :: digits => if unit = colon then .ok (rest.take (close + 1), some digits) else .error .port"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "then .ok (some digits) else .error .port",
+    "to": "then .ok (some digits) else .error .host"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "    | none => .error .port",
+    "to": "    | none => .error .host"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "  | none => .ok none",
+    "to": "  | none => .error .port"
   }
 ]

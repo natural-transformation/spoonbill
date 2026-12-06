@@ -643,5 +643,30 @@
     "file": "auth/BrowserOrigin.scala",
     "from": "override def hashCode(): Int  = value.hashCode",
     "to": "override def hashCode(): Int  = System.identityHashCode(this)"
+  },
+  {
+    "file": "auth/BrowserOrigin.scala",
+    "from": "if (value == null) Left(OriginError.Missing)",
+    "to": "if (value == null) Left(OriginError.Scheme)"
+  },
+  {
+    "file": "auth/BrowserOrigin.scala",
+    "from": "schemeOf(value).toRight(OriginError.Scheme)",
+    "to": "schemeOf(value).toRight(OriginError.Host)"
+  },
+  {
+    "file": "auth/BrowserOrigin.scala",
+    "from": "if (!validHost(host)) Left(OriginError.Host)",
+    "to": "if (!validHost(host)) Left(OriginError.Port)"
+  },
+  {
+    "file": "auth/BrowserOrigin.scala",
+    "from": "      else Left(OriginError.Host)",
+    "to": "      else Left(OriginError.Port)"
+  },
+  {
+    "file": "auth/BrowserOrigin.scala",
+    "from": ".toRight(OriginError.Port)",
+    "to": ".toRight(OriginError.Host)"
   }
 ]
