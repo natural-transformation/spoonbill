@@ -2575,7 +2575,17 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
   }
 
   it should "report a stored successor stamp that no principal has as a storage failure at its admission" in {
-    for (assignment <- Vector("successor_security_version=-1", "successor_policy_version=-1", "successor_expires_at='never'"))
+    // The successor columns are NULL until a reservation writes them all, so a NULL
+    // beside a successor is a fault too. A NULL version is not version zero.
+    val assignments = Vector(
+      "successor_security_version=-1",
+      "successor_policy_version=-1",
+      "successor_expires_at='never'",
+      "successor_security_version=NULL",
+      "successor_policy_version=NULL",
+      "successor_expires_at=NULL"
+    )
+    for (assignment <- assignments)
       Using.resource(new Fixture) { db =>
         val provider   = db.persistence
         val (view, _)  = signedIn(db, provider)
@@ -2590,34 +2600,48 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       }
   }
 
-  it should "report it at the successor's activation, and at its successor completion" in Using.resource(new Fixture) { db =>
-    val provider         = db.persistence
-    val (view, oldToken) = signedIn(db, provider)
-    val ceremony         = accepted(await(provider.beginReplacement(view, "replace-factor")))
-    val invocation       = replacementInvocation(view)
-    val handoff =
-      accepted(await(db.replaceWith(provider, ceremony, invocation, view.identity.sessionId.get, version = 2L)))
-    accepted(await(provider.admitReplacementCompletion(handoff, invocation)))
-    val request = new BrowserReplacementRequest(binding, Some(oldToken), Some(ceremony.id))
-    val delivery = accepted(await(provider.recoverReplacement(request))) match {
-      case BrowserReplacementRecovery.Deliver(value) => value
-      case other                                     => fail(s"Expected delivery, got $other")
-    }
-    val successorToken = accepted(await(provider.deliverReplacement(request, delivery)))
+  it should "report it at the successor's activation, and at its successor completion" in {
+    // Each fault breaks the stored stamp, and its repair writes the stamp back.
     // `-1 - x` is negative for every version, and undoes itself.
+    // A NULL version is not version zero: read as 0, it would not match the
+    // successor's version 2 and would be answered as `Denied`.
     val flipped = "successor_security_version=-1-successor_security_version"
-    storeReplacementColumn(db, ceremony.id, flipped)
-    await(provider.capture(binding, Some(successorToken), activate = true)) shouldBe storageFailure
-    storeReplacementColumn(db, ceremony.id, flipped)
-    val successor = accepted(await(provider.capture(binding, Some(successorToken), activate = true)))
-    val successorView =
-      accepted(await(provider.claim(successor, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true)))
-    storeReplacementColumn(db, ceremony.id, flipped)
-    await(provider.withSuccessorCompletion(successorView)((_, value) => value)) shouldBe
-      Left(TransactionFailure.Rejected(OperationError.StorageFailure))
-    storeReplacementColumn(db, ceremony.id, flipped)
-    accepted(await(provider.withSuccessorCompletion(successorView)((_, value) => value))).successorSessionId shouldBe
-      successor.sessionId.get
+    val faults = Vector(
+      flipped                           -> flipped,
+      "successor_security_version=NULL" -> "successor_security_version=2",
+      "successor_policy_version=NULL"   -> "successor_policy_version=2"
+    )
+    for ((fault, repair) <- faults)
+      Using.resource(new Fixture) { db =>
+        val provider         = db.persistence
+        val (view, oldToken) = signedIn(db, provider)
+        val ceremony         = accepted(await(provider.beginReplacement(view, "replace-factor")))
+        val invocation       = replacementInvocation(view)
+        val handoff =
+          accepted(await(db.replaceWith(provider, ceremony, invocation, view.identity.sessionId.get, version = 2L)))
+        accepted(await(provider.admitReplacementCompletion(handoff, invocation)))
+        val request = new BrowserReplacementRequest(binding, Some(oldToken), Some(ceremony.id))
+        val delivery = accepted(await(provider.recoverReplacement(request))) match {
+          case BrowserReplacementRecovery.Deliver(value) => value
+          case other                                     => fail(s"Expected delivery, got $other")
+        }
+        val successorToken = accepted(await(provider.deliverReplacement(request, delivery)))
+        withClue(fault) {
+          storeReplacementColumn(db, ceremony.id, fault)
+          await(provider.capture(binding, Some(successorToken), activate = true)) shouldBe storageFailure
+          storeReplacementColumn(db, ceremony.id, repair)
+          val successor = accepted(await(provider.capture(binding, Some(successorToken), activate = true)))
+          val successorView = accepted(
+            await(provider.claim(successor, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true))
+          )
+          storeReplacementColumn(db, ceremony.id, fault)
+          await(provider.withSuccessorCompletion(successorView)((_, value) => value)) shouldBe
+            Left(TransactionFailure.Rejected(OperationError.StorageFailure))
+          storeReplacementColumn(db, ceremony.id, repair)
+          val completed = accepted(await(provider.withSuccessorCompletion(successorView)((_, value) => value)))
+          completed.successorSessionId shouldBe successor.sessionId.get
+        }
+      }
   }
 
   private val storageFailure = Left(BrowserFailure.Settlement(TransactionFailure.Rejected(OperationError.StorageFailure)))

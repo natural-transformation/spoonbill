@@ -3,10 +3,10 @@ import SpoonbillCore.Capacity
 /-!
 # Limits, retention, usage and warnings: valid by construction (L1, L2)
 
-The records of `BrowserPersistenceLimits.scala`, `BrowserRetentionPolicy.scala`
-and `BrowserPersistenceUsage.scala` exist exactly when their values are
-valid, and hold the values they were given. `Capacity.lean` holds the model
-and the theorems of the warning thresholds.
+The records `BrowserPersistenceLimits` (`BrowserModels.scala`),
+`BrowserRetentionPolicy.scala` and `BrowserPersistenceUsage.scala` exist
+exactly when their values are valid, and hold the values they were given.
+`Capacity.lean` holds the model and the theorems of the warning thresholds.
 -/
 
 namespace SpoonbillCore.Capacity

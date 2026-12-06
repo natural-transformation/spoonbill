@@ -249,16 +249,24 @@ private[jdbc] object JdbcBrowserContext {
    * A stamp read back from its four columns, or `None` when the core refuses it: a value missing or
    * out of range, or an expiry text that is no instant. That is a storage fault, as a stored hash of
    * another length is, and each path reports it as its other storage failures.
+   *
+   * The versions come boxed, as `getObject(column, classOf[java.lang.Long])` reads them, because the
+   * successor's columns may hold NULL, and a NULL version is missing, not version zero: `getLong`
+   * would read it as 0.
    */
   def storedStamp(
     subject: String,
-    securityVersion: Long,
-    policyVersion: Long,
+    securityVersion: java.lang.Long,
+    policyVersion: java.lang.Long,
     expiresAt: String
   ): Option[HostPrincipalStamp] =
-    Option(expiresAt)
-      .flatMap(text => scala.util.Try(Instant.parse(text)).toOption)
-      .flatMap(expiry => HostPrincipalStamp.reconstitute(subject, securityVersion, policyVersion, expiry))
+    for {
+      security <- Option(securityVersion)
+      policy   <- Option(policyVersion)
+      text     <- Option(expiresAt)
+      expiry   <- scala.util.Try(Instant.parse(text)).toOption
+      stamp    <- HostPrincipalStamp.reconstitute(subject, security.longValue, policy.longValue, expiry)
+    } yield stamp
   enum Lane { case Ordinary, Cleanup, Check }
   /** Shared session rows; callers establish the realm admission and lock order. */
   final class SessionRows(
@@ -475,8 +483,8 @@ private[jdbc] object JdbcBrowserContext {
                     result.getObject("predecessor_session_id", classOf[UUID]),
                     storedStamp(
                       result.getString("replacement_subject"),
-                      result.getLong("successor_security_version"),
-                      result.getLong("successor_policy_version"),
+                      result.getObject("successor_security_version", classOf[java.lang.Long]),
+                      result.getObject("successor_policy_version", classOf[java.lang.Long]),
                       result.getString("successor_expires_at")
                     ).getOrElse(throw new JdbcAuthException(OperationError.StorageFailure))
                   )

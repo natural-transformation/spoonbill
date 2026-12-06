@@ -288,8 +288,12 @@ private[jdbc] final class JdbcReplacementOperations[F[_], P, Tx](context: JdbcBr
           scope(query); query.setObject(3, successor)
           Using.resource(query.executeQuery()) { rows =>
             if (!rows.next()) reject()
-            val expected = JdbcBrowserContext.storedStamp(rows.getString(2), rows.getLong(3), rows.getLong(4), rows.getString(5))
-              .getOrElse(reject(OperationError.StorageFailure))
+            val expected = JdbcBrowserContext.storedStamp(
+              rows.getString(2),
+              rows.getObject(3, classOf[java.lang.Long]),
+              rows.getObject(4, classOf[java.lang.Long]),
+              rows.getString(5)
+            ).getOrElse(reject(OperationError.StorageFailure))
             if (!identity.host.exists(_.stamp == expected)) reject()
             rows.getObject(1, classOf[UUID])
           }
