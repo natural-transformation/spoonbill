@@ -252,11 +252,12 @@ private[jdbc] object JdbcBrowserContext {
     // A transition always reconstructs the complete BrowserSlot instead.
     case class SlotPosition(generation: Long, current: Option[UUID])
     case class PendingReplacement(id: CeremonyId, predecessor: UUID, successor: UUID, expiresAt: Instant)
+    // The slot holds the replacement's completion deadline and decides with it, so the session
+    // row's linkage carries none.
     case class ReplacementActivation(
       id: CeremonyId,
       predecessor: UUID,
-      principal: HostPrincipalStamp,
-      expiresAt: Instant
+      principal: HostPrincipalStamp
     )
     case class Row(
       prepared: PreparedBrowserSession,
@@ -414,7 +415,7 @@ private[jdbc] object JdbcBrowserContext {
       c.expires_at AS completion_expiry, s.active_generation, s.revoked, c.acknowledged_at,
       r.subject_key AS replacement_subject,r.successor_security_version,r.successor_policy_version,
       r.successor_expires_at,
-      r.ceremony_id AS replacement_id,r.predecessor_session_id,r.completion_expires_at AS replacement_expiry
+      r.ceremony_id AS replacement_id,r.predecessor_session_id
       FROM spoonbill_browser_completion c JOIN spoonbill_browser_session s
       ON s.realm = c.realm AND s.namespace = c.namespace AND s.token_hash = c.token_hash
       LEFT JOIN spoonbill_browser_replacement r ON r.realm=s.realm AND r.namespace=s.namespace
@@ -456,8 +457,7 @@ private[jdbc] object JdbcBrowserContext {
                       result.getLong("successor_security_version"),
                       result.getLong("successor_policy_version"),
                       Instant.parse(result.getString("successor_expires_at"))
-                    ),
-                    result.getTimestamp("replacement_expiry").toInstant
+                    )
                   )
                 )
               )

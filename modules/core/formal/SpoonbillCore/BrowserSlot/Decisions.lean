@@ -207,6 +207,27 @@ theorem activateReplacementFields_denied_first {slot : Slot} {ceremony : Option 
   · rfl
 
 /--
+The form on a reservation reads the deadline last too: a reservation that is
+not the one the slot holds, for the current predecessor at the captured
+generation, is denied whatever the time, also after the deadline.
+-/
+theorem activateReplacement_denied_first {slot : Slot} {value : Option Handoff} (now : Option Time)
+    (other : ¬∃ handoff, value = some handoff ∧ slot.current = some handoff.predecessor ∧
+      slot.reservation = some handoff.held ∧ slot.generation = handoff.generation) :
+    slot.activateReplacement value now = .error .denied := by
+  unfold activateReplacement
+  cases value with
+  | none => rfl
+  | some handoff =>
+    simp only
+    split
+    · rename_i current held sameCurrent sameHeld
+      rw [if_neg]
+      rintro ⟨generation, predecessor, same⟩
+      exact other ⟨handoff, rfl, by rw [sameCurrent, predecessor], by rw [sameHeld, same], generation⟩
+    · rfl
+
+/--
 The form on a reservation: it activates only the handoff that the slot holds,
 with the same ceremony, generation, predecessor, successor and deadline,
 before that deadline.

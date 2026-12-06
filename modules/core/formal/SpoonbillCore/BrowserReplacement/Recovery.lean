@@ -139,6 +139,25 @@ theorem active_generation {reservation : Reservation} (valid : reservation.Valid
     ladd reservation.generation 1 = reservation.generation + 1 :=
   ladd_one ⟨by have := minLong_neg; have := valid.1.1; omega, by omega⟩ (by omega)
 
+/--
+The generation that `AlreadyActive` compares with never wraps for a valid slot:
+at the last captured generation the sum wraps to `Long.MinValue`, which no
+valid slot holds. So a slot that `AlreadyActive` reads is one generation above
+the captured one, below the last.
+-/
+theorem alreadyActive_generation {reservation : Reservation} {observed : Slot}
+    (valid : reservation.Valid) (long : reservation.generation ≤ maxLong) (slotValid : observed.Valid)
+    (same : observed.generation = ladd reservation.generation 1) :
+    reservation.generation < maxLong ∧ observed.generation = reservation.generation + 1 := by
+  by_cases last : reservation.generation = maxLong
+  · have wrapped : ladd reservation.generation 1 = minLong := by rw [last]; decide
+    have nonNegative := slotValid.1
+    rw [same, wrapped] at nonNegative
+    have := minLong_neg
+    omega
+  · have below : reservation.generation < maxLong := by omega
+    exact ⟨below, by rw [same, active_generation valid below]⟩
+
 /-- After the fixed deadline a pending handoff is never available, whatever is supplied. -/
 theorem pending_ends_at_deadline {reservation : Reservation} {scope : Option RawScope}
     {bindingKey : Option Digest} {slot : Option Slot} {currentSuccessor : RawOption Host}

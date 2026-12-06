@@ -248,5 +248,10 @@
     "file": "BrowserReplacement.lean",
     "from": "      ⟨reservation.generation, some reservation.predecessorSession, some reservation.held⟩",
     "to": "      ⟨reservation.generation, some reservation.predecessorSession, some { reservation.held with successor := reservation.predecessorSession }⟩"
+  },
+  {
+    "file": "BrowserSlot.lean",
+    "from": "        slot.handOff held now\n      else .error .denied",
+    "to": "        slot.handOff held now\n      else .error .expired"
   }
 ]
