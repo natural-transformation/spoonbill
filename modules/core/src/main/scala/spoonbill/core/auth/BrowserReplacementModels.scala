@@ -132,6 +132,9 @@ final case class BrowserReplacementReservation private[auth] (
     require(BrowserReplacementReservation.valid(attempt, successor, expiresAt), "Not a replacement reservation")
   }
 
+  /** What a slot keeps of this reservation: its ceremony, its successor's session and its deadline. */
+  def slotReservation: SlotReservation = SlotReservation(attempt.ceremony.id, successor.sessionId, expiresAt)
+
   /**
    * No ordinary authority is returned. A provider must check these observations
    * against authoritative storage atomically. Supply the current host stamp
@@ -148,9 +151,7 @@ final case class BrowserReplacementReservation private[auth] (
   def recover(
     scope: BrowserProviderScope,
     bindingKey: Sha256Digest,
-    generation: Long,
-    currentSessionId: Option[UUID],
-    pendingAttempt: Option[CeremonyId],
+    slot: BrowserSlot,
     currentSuccessor: Option[HostPrincipalStamp],
     suppliedCredentialHash: Option[Sha256Digest],
     materialAvailable: Boolean,
@@ -162,17 +163,22 @@ final case class BrowserReplacementReservation private[auth] (
     val knownCredential = suppliedCredentialHash != null && suppliedCredentialHash.forall(hash =>
       hash != null && (hash == predecessor.credentialHash || hash == successor.credentialHash)
     )
-    val observed = currentSessionId != null && pendingAttempt != null && currentSuccessor != null
+    val observed = slot != null && currentSuccessor != null
     if (scope != predecessor.scope || bindingKey != captured.bindingKey || !knownCredential || !observed)
       Left(BrowserCeremonyError.Denied)
     else {
       val liveSuccessor = currentSuccessor.contains(successor.principal) &&
         Deadlines.before(now, successor.expiresAt) && Deadlines.before(now, successor.principal.expiresAt)
       val holdsCookie = suppliedCredentialHash.contains(successor.credentialHash)
-      val active = captured.generation < Long.MaxValue && generation == captured.generation + 1 &&
-        currentSessionId.contains(successor.sessionId) && pendingAttempt.isEmpty
-      val pending = generation == captured.generation && currentSessionId == captured.sessionId &&
-        pendingAttempt.contains(attempt.ceremony.id) && Deadlines.before(now, expiresAt)
+      // The successor is current one generation on, and nothing is pending. A slot's generation
+      // is never negative, so at the last captured generation the sum wraps to a value that no
+      // slot holds: no reservation there is active.
+      val active = slot.generation == captured.generation + 1 &&
+        slot.state == BrowserSlotState.Active(successor.sessionId)
+      // This reservation holds its predecessor's slot, before its deadline.
+      val pending = slot.generation == captured.generation &&
+        slot.state == BrowserSlotState.Reserved(captured.sessionId.get, slotReservation) &&
+        Deadlines.before(now, expiresAt)
       val availability =
         if (!liveSuccessor) BrowserReplacementAvailability.Unavailable
         else if (active && holdsCookie) BrowserReplacementAvailability.AlreadyActive

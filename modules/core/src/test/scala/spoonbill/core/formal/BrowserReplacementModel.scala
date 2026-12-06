@@ -170,14 +170,12 @@ private[formal] object BrowserReplacementModel {
           reservation(row).recover(
             nullable(row(4))(scope),
             nullable(row(5))(digest),
-            long(row(6)),
-            rawOption(row(7))(uuid),
-            rawOption(row(8))(BrowserSlotModel.ceremony),
-            rawOption(row(9))(host),
-            rawOption(row(10))(digest),
-            boolean(row(11)),
-            long(row(12)).toInt,
-            nullable(row(13))(instant)
+            nullable(row(6))(BrowserSlotModel.slot),
+            rawOption(row(7))(host),
+            rawOption(row(8))(digest),
+            boolean(row(9)),
+            long(row(10)).toInt,
+            nullable(row(11))(instant)
           )
         )(_.toString)
       )

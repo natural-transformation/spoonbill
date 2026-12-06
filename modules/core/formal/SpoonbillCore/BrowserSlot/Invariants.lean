@@ -20,42 +20,44 @@ inductive Step : Slot → Slot → Prop where
   | reserve {slot result : Slot} (value : Option Handoff) :
       slot.reserve value = .ok result → Step slot result
   | activateReplacement {slot result : Slot} (ceremony : Option RawCeremonyId) (expected : Int)
-      (predecessor successor : Option Uuid) (expiresAt now : Option Time) :
-      slot.activateReplacementFields ceremony expected predecessor successor expiresAt now = .ok result →
+      (predecessor successor : Option Uuid) (now : Option Time) :
+      slot.activateReplacementFields ceremony expected predecessor successor now = .ok result →
         Step slot result
+  /-- The public `activateReplacement` on a reservation is a step too. -/
+  | activateReservation {slot result : Slot} (value : Option Handoff) (now : Option Time) :
+      slot.activateReplacement value now = .ok result → Step slot result
   | retire {slot result : Slot} : slot.retire = .ok result → Step slot result
-
-/-- The public `activateReplacement` is a step too. -/
-theorem Step.ofReservation {slot result : Slot} {value : Option Handoff} {now : Option Time}
-    (ok : slot.activateReplacement value now = .ok result) : Step slot result := by
-  unfold Slot.activateReplacement at ok
-  cases value with
-  | none => cases ok
-  | some handoff => exact .activateReplacement _ _ _ _ _ _ ok
 
 /--
 The two kinds of step. Either the generation advances by exactly one and
 nothing is pending afterwards, or a reservation is recorded: generation and
 current session stay, and a replacement becomes pending for a current session
-below the last generation.
+below the last generation, for a successor that is not that session.
 -/
 theorem Step.kinds {slot result : Slot} (valid : slot.Valid) (step : Step slot result) :
-    (result.generation = slot.generation + 1 ∧ result.replacement = none ∧
+    (result.generation = slot.generation + 1 ∧ result.reservation = none ∧
         slot.generation < maxLong) ∨
       (result.generation = slot.generation ∧ result.current = slot.current ∧
-        slot.replacement = none ∧ result.replacement ≠ none ∧ slot.current ≠ none ∧
-        slot.generation < maxLong) := by
+        slot.reservation = none ∧ result.reservation ≠ none ∧ slot.current ≠ none ∧
+        slot.generation < maxLong ∧ Distinct result.current result.reservation) := by
   cases step with
   | activate session expected ok =>
     obtain ⟨_, _, _, below, rfl⟩ := (activate_ok_iff valid).mp ok
     exact .inl ⟨rfl, rfl, below⟩
   | reserve value ok =>
     obtain ⟨handoff, _, free, _, current, below, rfl⟩ := reserve_ok_iff.mp ok
-    refine .inr ⟨rfl, rfl, free, by simp, by simp [current], ?_⟩
-    have := valid.2.1
-    omega
-  | activateReplacement ceremony expected predecessor successor expiresAt now ok =>
-    obtain ⟨_, _, _, _, _, _, _, _, below, rfl⟩ := (activateReplacementFields_ok_iff valid).mp ok
+    refine .inr ⟨rfl, rfl, free, by simp, by simp [current], ?_, ?_⟩
+    · have := valid.2.1
+      omega
+    · show slot.current ≠ some handoff.successor
+      rw [current]
+      intro same
+      exact handoff.differs (Option.some.inj same).symm
+  | activateReplacement ceremony expected predecessor successor now ok =>
+    obtain ⟨_, _, _, _, _, _, _, _, _, below, rfl⟩ := (activateReplacementFields_ok_iff valid).mp ok
+    exact .inl ⟨rfl, rfl, below⟩
+  | activateReservation value now ok =>
+    obtain ⟨_, _, _, _, _, _, below, rfl⟩ := (activateReplacement_ok_iff valid).mp ok
     exact .inl ⟨rfl, rfl, below⟩
   | retire ok =>
     obtain ⟨below, rfl⟩ := (retire_ok_iff valid).mp ok
@@ -65,9 +67,14 @@ theorem Step.kinds {slot result : Slot} (valid : slot.Valid) (step : Step slot r
 
 theorem Step.valid {slot result : Slot} (valid : slot.Valid) (step : Step slot result) : result.Valid := by
   have nonNegative := valid.1
-  rcases step.kinds valid with ⟨generation, free, below⟩ | ⟨generation, current, _, _, held, below⟩
-  · refine ⟨by omega, by omega, fun _ => by omega, fun pending => absurd free pending⟩
-  · refine ⟨by omega, by omega, fun present => ?_, fun _ => ⟨by rw [current]; exact held, by omega⟩⟩
+  rcases step.kinds valid with ⟨generation, free, below⟩ |
+      ⟨generation, current, _, _, held, below, distinct⟩
+  · refine ⟨by omega, by omega, fun _ => by omega, fun pending => absurd free pending, ?_⟩
+    show Distinct result.current result.reservation
+    rw [free]
+    trivial
+  · refine ⟨by omega, by omega, fun present => ?_, fun _ => ⟨by rw [current]; exact held, by omega⟩,
+      distinct⟩
     rw [current] at present
     have := valid.2.2.1 present
     omega
@@ -83,7 +90,7 @@ theorem initial_valid {floor : Int} {slot : Slot} (long : floor ≤ maxLong) (ok
   unfold initial at ok
   split at ok
   · cases ok
-    exact ⟨by assumption, long, fun present => absurd rfl present, fun pending => absurd rfl pending⟩
+    exact ⟨by assumption, long, fun present => absurd rfl present, fun pending => absurd rfl pending, trivial⟩
   · cases ok
 
 /-! ## G2: the generation never falls -/
@@ -172,13 +179,13 @@ theorem holds_never_regained {first middle last : Slot} {generation : Int} {sess
 
 /-- While a replacement is pending, no ordinary activation succeeds. -/
 theorem pending_refuses_activate {slot : Slot} {session : Option Uuid} {expected : Int}
-    (pending : slot.replacement ≠ none) : slot.activate session expected = .error .denied := by
+    (pending : slot.reservation ≠ none) : slot.activate session expected = .error .denied := by
   unfold activate
   rw [if_pos (.inr (.inl pending))]
 
 /-- While a replacement is pending, no second reservation succeeds. -/
 theorem pending_refuses_reserve {slot : Slot} {value : Option Handoff}
-    (pending : slot.replacement ≠ none) : slot.reserve value = .error .denied := by
+    (pending : slot.reservation ≠ none) : slot.reserve value = .error .denied := by
   unfold reserve
   cases value with
   | none => rfl
@@ -188,52 +195,52 @@ theorem pending_refuses_reserve {slot : Slot} {value : Option Handoff}
 Every step out of a pending reservation advances the generation and leaves
 nothing pending. No step clears a reservation and keeps the generation.
 -/
-theorem pending_step {slot result : Slot} (valid : slot.Valid) (pending : slot.replacement ≠ none)
+theorem pending_step {slot result : Slot} (valid : slot.Valid) (pending : slot.reservation ≠ none)
     (step : Step slot result) :
-    result.generation = slot.generation + 1 ∧ result.replacement = none := by
+    result.generation = slot.generation + 1 ∧ result.reservation = none := by
   rcases step.kinds valid with ⟨generation, free, _⟩ | ⟨_, _, free, _⟩
   · exact ⟨generation, free⟩
   · exact absurd free pending
 
 /--
-The only steps out of a pending reservation are a retirement and an activation
-that names the pending ceremony, the captured generation and the current
-predecessor, for another successor and before the deadline it presents. The
-successor is the one that is presented: `Reserved.lean` says when it is the
-reserved one.
+The only steps out of a pending reservation are a retirement and the activation
+of the reserved successor, before the reserved deadline. Whatever a caller
+presents, no other successor becomes current.
 -/
 theorem pending_step_is_handoff_or_retire {slot result : Slot} (valid : slot.Valid)
-    (pending : slot.replacement ≠ none) (step : Step slot result) :
+    {held : SlotReservation} (pending : slot.reservation = some held) (step : Step slot result) :
     result.current = none ∨
-      ∃ ceremony expected predecessor successor expiresAt now,
-        slot.activateReplacementFields ceremony expected predecessor successor expiresAt now = .ok result ∧
-          slot.replacement = usable ceremony ∧ slot.generation = expected ∧
-          slot.current = predecessor ∧ successor ≠ predecessor ∧ result.current = successor ∧
-          before now expiresAt = true := by
+      (result.current = some held.successor ∧ ∃ now, before now (some held.expiresAt) = true) := by
   cases step with
-  | activate session expected ok => rw [pending_refuses_activate pending] at ok; cases ok
-  | reserve value ok => rw [pending_refuses_reserve pending] at ok; cases ok
-  | activateReplacement ceremony expected predecessor successor expiresAt now ok =>
-    obtain ⟨live, _, other, _, same, generation, _, current, _, rfl⟩ :=
-      (activateReplacementFields_ok_iff valid).mp ok
-    exact .inr ⟨ceremony, expected, predecessor, successor, expiresAt, now, ok, same, generation,
-      current, other, rfl, live⟩
+  | activate session expected ok =>
+    rw [pending_refuses_activate (by rw [pending]; simp)] at ok; cases ok
+  | reserve value ok => rw [pending_refuses_reserve (by rw [pending]; simp)] at ok; cases ok
+  | activateReplacement ceremony expected predecessor successor now ok =>
+    obtain ⟨_, reserved, _, same, _, _, _, _, live, _, rfl⟩ := (activateReplacementFields_ok_iff valid).mp ok
+    rw [pending] at same
+    cases same
+    exact .inr ⟨rfl, now, live⟩
+  | activateReservation value now ok =>
+    obtain ⟨handoff, _, _, same, _, live, _, rfl⟩ := (activateReplacement_ok_iff valid).mp ok
+    rw [pending] at same
+    cases same
+    exact .inr ⟨rfl, now, live⟩
   | retire ok =>
     obtain ⟨_, rfl⟩ := (retire_ok_iff valid).mp ok
     exact .inl rfl
 
 /-- A pending reservation can always be retired: it never blocks the slot. -/
-theorem pending_can_retire {slot : Slot} (valid : slot.Valid) (pending : slot.replacement ≠ none) :
-    ∃ result, slot.retire = .ok result ∧ result.current = none ∧ result.replacement = none ∧
+theorem pending_can_retire {slot : Slot} (valid : slot.Valid) (pending : slot.reservation ≠ none) :
+    ∃ result, slot.retire = .ok result ∧ result.current = none ∧ result.reservation = none ∧
       result.generation = slot.generation + 1 :=
-  ⟨_, (retire_ok_iff valid).mpr ⟨(valid.2.2.2 pending).2, rfl⟩, rfl, rfl, rfl⟩
+  ⟨_, (retire_ok_iff valid).mpr ⟨(valid.2.2.2.1 pending).2, rfl⟩, rfl, rfl, rfl⟩
 
 /--
 Once a reservation has ended, by activation or by retirement, the predecessor
 never holds the slot again at its captured generation.
 -/
 theorem ended_reservation_never_restores {slot next later : Slot} (valid : slot.Valid)
-    (pending : slot.replacement ≠ none) (step : Step slot next) (history : Star Step next later)
+    (pending : slot.reservation ≠ none) (step : Step slot next) (history : Star Step next later)
     (session : RawOption Uuid) : later.holds slot.generation session = false := by
   have advanced := (pending_step valid pending step).1
   have grown := history_generation_le (step.valid valid) history
@@ -249,7 +256,7 @@ theorem ended_reservation_never_restores {slot next later : Slot} (valid : slot.
 theorem last_generation_is_final {slot result : Slot} (valid : slot.Valid)
     (last : slot.generation = maxLong) : ¬Step slot result := by
   intro step
-  rcases step.kinds valid with ⟨_, _, below⟩ | ⟨_, _, _, _, _, below⟩ <;> omega
+  rcases step.kinds valid with ⟨_, _, below⟩ | ⟨_, _, _, _, _, below, _⟩ <;> omega
 
 /-- Every generation a history reaches is a `Long` that is not negative: the counter never wraps. -/
 theorem history_generation_in_range {slot result : Slot} (valid : slot.Valid)
@@ -260,52 +267,87 @@ theorem history_generation_in_range {slot result : Slot} (valid : slot.Valid)
 /-! ## G9: `reconstitute` accepts exactly the slots that a history reaches -/
 
 theorem reconstitute_some_iff {generation : Int} {current : RawOption Uuid}
-    {replacement : RawOption RawCeremonyId} {slot : Slot} :
-    reconstitute generation current replacement = some slot ↔
-      current.clean = some slot.current ∧ cleanReplacement replacement = some slot.replacement ∧
+    {reservation : RawOption SlotReservation} {slot : Slot} :
+    reconstitute generation current reservation = some slot ↔
+      current.clean = some slot.current ∧ reservation.clean = some slot.reservation ∧
         slot.generation = generation ∧ slot.Valid := by
   unfold reconstitute
   split
-  · rename_i cleanCurrent cleanPending currentEq replacementEq
+  · rename_i cleanCurrent cleanPending currentEq reservationEq
     simp only
     split
     · rename_i valid
       constructor
       · intro h
         cases h
-        exact ⟨currentEq, replacementEq, rfl, valid⟩
-      · rintro ⟨sameCurrent, sameReplacement, rfl, _⟩
+        exact ⟨currentEq, reservationEq, rfl, valid⟩
+      · rintro ⟨sameCurrent, sameReservation, rfl, _⟩
         rw [currentEq] at sameCurrent
-        rw [replacementEq] at sameReplacement
+        rw [reservationEq] at sameReservation
         cases sameCurrent
-        cases sameReplacement
+        cases sameReservation
         rfl
     · rename_i invalid
       constructor
       · intro h; cases h
-      · rintro ⟨sameCurrent, sameReplacement, rfl, valid⟩
+      · rintro ⟨sameCurrent, sameReservation, rfl, valid⟩
         rw [currentEq] at sameCurrent
-        rw [replacementEq] at sameReplacement
+        rw [reservationEq] at sameReservation
         cases sameCurrent
-        cases sameReplacement
+        cases sameReservation
         exact absurd valid invalid
   · rename_i missing
     constructor
     · intro h; cases h
-    · rintro ⟨sameCurrent, sameReplacement, _, _⟩
-      exact absurd sameReplacement (missing _ _ sameCurrent)
+    · rintro ⟨sameCurrent, sameReservation, _, _⟩
+      exact absurd sameReservation (missing _ _ sameCurrent)
 
 /-- Whatever `reconstitute` returns is valid. -/
 theorem reconstitute_valid {generation : Int} {current : RawOption Uuid}
-    {replacement : RawOption RawCeremonyId} {slot : Slot}
-    (ok : reconstitute generation current replacement = some slot) : slot.Valid :=
+    {reservation : RawOption SlotReservation} {slot : Slot}
+    (ok : reconstitute generation current reservation = some slot) : slot.Valid :=
   (reconstitute_some_iff.mp ok).2.2.2
 
 /-- Every valid slot reads back as itself. -/
 theorem reconstitute_of_valid {slot : Slot} (valid : slot.Valid) :
-    reconstitute slot.generation (RawOption.ofOption slot.current) (rawReplacement slot.replacement) =
+    reconstitute slot.generation (RawOption.ofOption slot.current) (rawReservation slot.reservation) =
       some slot :=
-  reconstitute_some_iff.mpr ⟨by simp, by simp, rfl, valid⟩
+  reconstitute_some_iff.mpr ⟨by simp, by simp [rawReservation], rfl, valid⟩
+
+/--
+The constructor builds exactly the valid slots: from a state without a missing
+part, whose current session and reservation are the slot's.
+-/
+theorem construct_some_iff {generation : Int} {state : RawState} {slot : Slot} :
+    construct generation state = some slot ↔
+      state.fields = some (slot.current, slot.reservation) ∧ slot.generation = generation ∧ slot.Valid := by
+  unfold construct
+  split
+  · rename_i current reservation fieldsEq
+    simp only
+    split
+    · rename_i valid
+      constructor
+      · intro h
+        cases h
+        exact ⟨fieldsEq, rfl, valid⟩
+      · rintro ⟨same, rfl, _⟩
+        rw [fieldsEq] at same
+        cases same
+        rfl
+    · rename_i invalid
+      constructor
+      · intro h; cases h
+      · rintro ⟨same, rfl, valid⟩
+        rw [fieldsEq] at same
+        cases same
+        exact absurd valid invalid
+  · rename_i missing
+    constructor
+    · intro h; cases h
+    · rintro ⟨same, _, _⟩
+      rw [missing] at same
+      cases same
 
 /-- A slot that some history reaches from a new binding's slot. -/
 def Reachable (slot : Slot) : Prop :=
@@ -321,42 +363,45 @@ Every valid slot is reachable: `reconstitute` refuses exactly the values that
 no sequence of transitions reaches.
 -/
 theorem reachable_of_valid {slot : Slot} (valid : slot.Valid) : Reachable slot := by
-  obtain ⟨generation, current, replacement⟩ := slot
-  obtain ⟨nonNegative, long, positive, pendingRule⟩ := valid
-  simp only at nonNegative long positive pendingRule
+  obtain ⟨generation, current, reservation⟩ := slot
+  obtain ⟨nonNegative, long, positive, pendingRule, distinct⟩ := valid
+  simp only at nonNegative long positive pendingRule distinct
   cases current with
   | none =>
     -- Nobody is current, so nothing is pending: the slot of a new binding.
-    have free : replacement = none := Classical.byContradiction fun pending =>
+    have free : reservation = none := Classical.byContradiction fun pending =>
       absurd rfl (pendingRule pending).1
     subst free
     exact ⟨generation, _, long, by unfold initial; rw [if_pos nonNegative], .refl _⟩
   | some session =>
     have above : 0 < generation := positive (by simp)
     -- The anonymous slot one generation below, then an ordinary activation.
-    let anonymous : Slot := { generation := generation - 1, current := none, replacement := none }
-    let active : Slot := { generation := generation, current := some session, replacement := none }
+    let anonymous : Slot := { generation := generation - 1, current := none, reservation := none }
+    let active : Slot := { generation := generation, current := some session, reservation := none }
     have anonymousValid : anonymous.Valid :=
       ⟨by show 0 ≤ generation - 1; omega, by show generation - 1 ≤ maxLong; omega,
-        fun present => absurd rfl present, fun pending => absurd rfl pending⟩
+        fun present => absurd rfl present, fun pending => absurd rfl pending, trivial⟩
     have activated : anonymous.activate (some session) (generation - 1) = .ok active := by
       rw [activate_ok_iff anonymousValid]
       refine ⟨by simp, rfl, rfl, by show generation - 1 < maxLong; omega, ?_⟩
-      show active = { generation := generation - 1 + 1, current := some session, replacement := none }
+      show active = { generation := generation - 1 + 1, current := some session, reservation := none }
       have : generation - 1 + 1 = generation := by omega
       rw [this]
     have start : initial (generation - 1) = some anonymous := by
       unfold initial
       rw [if_pos (by omega)]
     have toActive : Star Step anonymous active := .single (.activate _ _ activated)
-    cases replacement with
+    cases reservation with
     | none => exact ⟨generation - 1, anonymous, by omega, start, toActive⟩
-    | some ceremony =>
+    | some held =>
       have below : generation < maxLong := (pendingRule (by simp)).2
+      -- The reservation that left `held`: its successor is not the current session.
+      have differs : held.successor ≠ session := fun same => distinct (by rw [same])
       let handoff : Handoff :=
-        { ceremony, generation, predecessor := session, successor := ⟨session.n + 1⟩, expiresAt := 0 }
+        { ceremony := held.ceremony, generation, predecessor := session, successor := held.successor,
+          expiresAt := held.expiresAt, differs }
       have reserved : active.reserve (some handoff) =
-          .ok { generation := generation, current := some session, replacement := some ceremony } := by
+          .ok { generation := generation, current := some session, reservation := some held } := by
         rw [reserve_ok_iff]
         exact ⟨handoff, rfl, rfl, rfl, rfl, by show generation ≠ maxLong; omega, rfl⟩
       exact ⟨generation - 1, anonymous, by omega, start, .tail toActive (.reserve _ reserved)⟩

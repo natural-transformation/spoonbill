@@ -481,7 +481,6 @@ private[jdbc] object JdbcBrowserViewAuthority {
                         latest.prepared.expectedSlotGeneration,
                         replacement.predecessor,
                         latest.prepared.hostSessionId,
-                        replacement.expiresAt,
                         decisionTime
                       )
                       case None => slot.activate(latest.prepared.hostSessionId, latest.prepared.expectedSlotGeneration)

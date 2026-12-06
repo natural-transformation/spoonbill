@@ -53,3 +53,21 @@ The compiler does not point out the change of equality. Without
 `-language:strictEquality`, Scala 3 accepts `region == "recovery"` both
 before and after, and the answer changes from `true` to `false`. Search for
 such comparisons and write `region.value == "recovery"`.
+
+## The browser slot holds its reservation
+
+A `BrowserSlot` now keeps the ceremony, the successor session and the fixed
+completion deadline of the replacement that reserved it. Before, it kept the
+ceremony ID alone and read the successor and the deadline from the reservation
+that a provider presented at activation. So a second reservation prepared from
+the same admitted ceremony could activate its own successor. Now only the
+reserved successor activates, before the reserved deadline.
+
+| 13.x | 14.0 | What to change |
+| --- | --- | --- |
+| `BrowserSlot(generation, current, replacement: Option[CeremonyId])` | `BrowserSlot(generation, state: BrowserSlotState)`: `Anonymous`, `Active(sessionId)` or `Reserved(predecessor, SlotReservation(ceremonyId, successorSessionId, expiresAt))`. `current`, `replacement` and the new `reservation` read it back. | Code that reads `current` and `replacement` keeps working. |
+| `BrowserSlot.reconstitute(generation, current, replacement: Option[CeremonyId])` | `BrowserSlot.reconstitute(generation, current, reservation: Option[SlotReservation])`. `SlotReservation.reconstitute` returns `None` for a stored row with a missing value. | A provider that stores a slot as a generation, a session and a ceremony ID also reads the successor and the deadline of the pending replacement when it rebuilds the slot. |
+| `activateReplacement` with the fields of a row took the deadline and was `private[spoonbill]` | `activateReplacement(ceremonyId, expectedGeneration, predecessor, successor, now)` is public and reads the deadline from the slot | Drop the deadline argument. |
+| `BrowserReplacementReservation.recover(scope, bindingKey, generation, currentSessionId, pendingAttempt, …)` | `recover(scope, bindingKey, slot, …)` | Pass the binding's slot. |
+| A late presentation that named another ceremony, generation, predecessor or successor, or reached a slot without a reservation, was `Expired` | `Denied`: the slot checks what it holds before it reads its deadline | Nothing, unless code tells the two apart. |
+| The deadline was read from the presented reservation | The reservation that `activateReplacement` receives must equal the held one, deadline included | Store the deadline at the precision that `prepare` received it, or truncate it before `prepare`. `JdbcBrowserPersistence` truncates it to microseconds, the precision of its column. |

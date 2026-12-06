@@ -32,6 +32,18 @@ what an application changes.
   `parse` refuses, such as an empty one or one with a line break. A name
   equals only a name of its kind with the same text and prints its text. A
   cast from a `String` now throws `ClassCastException`.
+- **The browser slot holds its reservation.** `BrowserSlot` keeps the
+  ceremony, the successor and the completion deadline of the replacement that
+  reserved it, as `BrowserSlotState.Reserved(predecessor, SlotReservation)`.
+  It activated the successor and checked the deadline of whatever reservation
+  was presented for the ceremony; a second reservation from the same admitted
+  ceremony could activate its own successor. Now only the reserved successor
+  activates, before the reserved deadline. A presentation that names another
+  handoff, or a slot without a reservation, is `Denied` before the deadline is
+  read, where a late one was `Expired`. `activateReplacement` on the fields of
+  a row is public and takes no deadline; `recover` takes the slot.
+  `JdbcBrowserPersistence` reads the successor and the deadline from its
+  replacement row: no schema change.
 
 The Lean models of `modules/core` hold these checks, with a theorem for each
 and rows in the decision tables.

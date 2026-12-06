@@ -6,11 +6,17 @@ import SpoonbillCore.Deadlines
 
 Model of `BrowserSlot.scala`: the generation of one browser binding, the
 session that is current at that generation, and the replacement that holds
-the slot, if any.
+the slot, if any. The slot keeps the ceremony, the successor and the deadline
+of that replacement (`SlotReservation`).
 
 The slot reads five values of a `BrowserReplacementReservation`. `Handoff`
 holds those five; `BrowserReplacement.lean` shows that every reservation
 gives one.
+
+Scala holds who holds the slot as `BrowserSlotState`: `Anonymous`,
+`Active(session)` or `Reserved(predecessor, reservation)`. The model holds
+the same as the current session and the reservation, which is how Scala reads
+them back (`current`, `reservation`) and how a provider stores them.
 -/
 
 namespace SpoonbillCore.BrowserSlot
@@ -27,7 +33,7 @@ structure RawCeremonyId where
   value : Option Uuid
   deriving DecidableEq, Repr
 
-/-- `BrowserSlot.usable`: the id when neither it nor its value is missing. -/
+/-- The id when neither it nor its value is missing. -/
 def usable : Option RawCeremonyId → Option CeremonyId
   | some ⟨some value⟩ => some ⟨value⟩
   | _ => none
@@ -44,17 +50,28 @@ inductive SlotError where
   | exhausted
   deriving DecidableEq, Repr
 
+/--
+`SlotReservation`: the ceremony, the successor's session and the fixed
+deadline of the handoff. Its constructor refuses a missing value, so none is.
+-/
+structure SlotReservation where
+  ceremony : CeremonyId
+  successor : Uuid
+  expiresAt : Time
+  deriving DecidableEq, Repr
+
 /-- `BrowserSlot`. A checked record: no value in it is missing. -/
 structure Slot where
   generation : Int
   current : Option Uuid
-  replacement : Option CeremonyId
+  reservation : Option SlotReservation
   deriving DecidableEq, Repr
 
 /--
 What a slot reads of a `BrowserReplacementReservation`: the ceremony, the
 predecessor's captured generation and session, the successor's session and the
-fixed deadline. A reservation is valid by construction, so none is missing.
+fixed deadline. A reservation is valid by construction, so none is missing,
+and its successor is not its predecessor.
 -/
 structure Handoff where
   ceremony : CeremonyId
@@ -62,7 +79,31 @@ structure Handoff where
   predecessor : Uuid
   successor : Uuid
   expiresAt : Time
+  differs : successor ≠ predecessor
   deriving DecidableEq, Repr
+
+/-- `BrowserReplacementReservation.slotReservation`: what a slot keeps of a reservation. -/
+def Handoff.held (handoff : Handoff) : SlotReservation :=
+  { ceremony := handoff.ceremony, successor := handoff.successor, expiresAt := handoff.expiresAt }
+
+/--
+`SlotReservation`'s constructor and `SlotReservation.reconstitute`: the
+reservation when no value is missing. `none` is where the constructor throws.
+-/
+def makeReservation (ceremony : Option RawCeremonyId) (successor : Option Uuid) (expiresAt : Option Time) :
+    Option SlotReservation :=
+  match usable ceremony, successor, expiresAt with
+  | some ceremony, some successor, some expiresAt => some { ceremony, successor, expiresAt }
+  | _, _, _ => none
+
+/-- A reservation's successor is never the current session. -/
+def Distinct (current : Option Uuid) : Option SlotReservation → Prop
+  | none => True
+  | some held => current ≠ some held.successor
+
+instance (current : Option Uuid) (reservation : Option SlotReservation) :
+    Decidable (Distinct current reservation) := by
+  cases reservation <;> unfold Distinct <;> infer_instance
 
 namespace Slot
 
@@ -70,7 +111,8 @@ namespace Slot
 def Valid (slot : Slot) : Prop :=
   0 ≤ slot.generation ∧ slot.generation ≤ maxLong ∧
     (slot.current ≠ none → 0 < slot.generation) ∧
-    (slot.replacement ≠ none → slot.current ≠ none ∧ slot.generation < maxLong)
+    (slot.reservation ≠ none → slot.current ≠ none ∧ slot.generation < maxLong) ∧
+    Distinct slot.current slot.reservation
 
 instance (slot : Slot) : Decidable slot.Valid := by unfold Valid; infer_instance
 
@@ -81,11 +123,11 @@ def holds (slot : Slot) (generation : Int) (session : RawOption Uuid) : Bool :=
 /-- `advance`: the next generation, with nothing pending. -/
 def advance (slot : Slot) (session : Option Uuid) : Except SlotError Slot :=
   if slot.generation = maxLong then .error .exhausted
-  else .ok { generation := ladd slot.generation 1, current := session, replacement := none }
+  else .ok { generation := ladd slot.generation 1, current := session, reservation := none }
 
 /-- `activate`. A missing session is `none`. -/
 def activate (slot : Slot) (session : Option Uuid) (expected : Int) : Except SlotError Slot :=
-  if session = none ∨ slot.replacement ≠ none ∨ slot.generation ≠ expected then .error .denied
+  if session = none ∨ slot.reservation ≠ none ∨ slot.generation ≠ expected then .error .denied
   else slot.advance session
 
 /-- `reserve`. A missing reservation is `none`. -/
@@ -93,69 +135,106 @@ def reserve (slot : Slot) (value : Option Handoff) : Except SlotError Slot :=
   match value with
   | none => .error .denied
   | some handoff =>
-    if slot.replacement ≠ none ∨
+    if slot.reservation ≠ none ∨
         ¬(slot.generation = handoff.generation ∧ slot.current = some handoff.predecessor) then
       .error .denied
     else if slot.generation = maxLong then .error .exhausted
-    else .ok { slot with replacement := some handoff.ceremony }
+    else .ok { slot with reservation := some handoff.held }
+
+/--
+`handOff`, once the slot is known to hold the handoff that is presented: the
+slot's own deadline decides, then the reserved successor becomes current.
+-/
+def handOff (slot : Slot) (held : SlotReservation) (now : Option Time) : Except SlotError Slot :=
+  if before now (some held.expiresAt) = false then .error .expired
+  else slot.advance (some held.successor)
 
 /--
 `activateReplacement` on the fields of a committed replacement row. Every
-reference may be missing. `replacement.contains(ceremony)` matches only a
-usable id, and `holds(expected, Some(predecessor))` only a present session.
+reference may be missing. A slot that no reservation holds, or that holds
+another ceremony, generation, predecessor or successor, is denied before the
+deadline is read.
 -/
 def activateReplacementFields (slot : Slot) (ceremony : Option RawCeremonyId) (expected : Int)
-    (predecessor successor : Option Uuid) (expiresAt now : Option Time) : Except SlotError Slot :=
-  if before now expiresAt = false then .error .expired
-  else if successor = none ∨ successor = predecessor ∨
-      ¬(slot.replacement ≠ none ∧ slot.replacement = usable ceremony) ∨
-      ¬(slot.generation = expected ∧ predecessor ≠ none ∧ slot.current = predecessor) then
-    .error .denied
-  else slot.advance successor
+    (predecessor successor : Option Uuid) (now : Option Time) : Except SlotError Slot :=
+  match slot.current, slot.reservation with
+  | some current, some held =>
+    if slot.generation = expected ∧ predecessor = some current ∧ usable ceremony = some held.ceremony ∧
+        successor = some held.successor then slot.handOff held now
+    else .error .denied
+  | _, _ => .error .denied
 
-/-- `activateReplacement` on a reservation. A missing reservation is `none`. -/
+/--
+`activateReplacement` on a reservation. A missing reservation is `none`. The
+slot activates only the reservation that it holds: the same ceremony,
+generation, predecessor, successor and deadline.
+-/
 def activateReplacement (slot : Slot) (value : Option Handoff) (now : Option Time) :
     Except SlotError Slot :=
   match value with
   | none => .error .denied
   | some handoff =>
-    slot.activateReplacementFields handoff.ceremony.raw handoff.generation (some handoff.predecessor)
-      (some handoff.successor) (some handoff.expiresAt) now
+    match slot.current, slot.reservation with
+    | some current, some held =>
+      if slot.generation = handoff.generation ∧ handoff.predecessor = current ∧ handoff.held = held then
+        slot.handOff held now
+      else .error .denied
+    | _, _ => .error .denied
 
 /-- `retire` -/
 def retire (slot : Slot) : Except SlotError Slot := slot.advance none
 
 end Slot
 
-/-- The replacement of a stored slot when no part of it is missing. -/
-def cleanReplacement : RawOption RawCeremonyId → Option (Option CeremonyId)
-  | .null => none
-  | .none => some none
-  | .some id => (usable id).map some
-
-/-- The raw form of a slot's replacement. -/
-def rawReplacement : Option CeremonyId → RawOption RawCeremonyId
-  | none => .none
-  | some id => .some id.raw
-
-@[simp] theorem cleanReplacement_raw (replacement : Option CeremonyId) :
-    cleanReplacement (rawReplacement replacement) = some replacement := by
-  cases replacement <;> rfl
+/-- The raw form of a slot's reservation. -/
+def rawReservation (reservation : Option SlotReservation) : RawOption SlotReservation :=
+  RawOption.ofOption reservation
 
 /--
 `BrowserSlot.initial`. The constructor checks the floor, so a negative one
 throws `IllegalArgumentException`: `none`.
 -/
 def initial (floor : Int) : Option Slot :=
-  if 0 ≤ floor then some { generation := floor, current := none, replacement := none } else none
+  if 0 ≤ floor then some { generation := floor, current := none, reservation := none } else none
 
 /-- `BrowserSlot.reconstitute` -/
 def reconstitute (generation : Int) (current : RawOption Uuid)
-    (replacement : RawOption RawCeremonyId) : Option Slot :=
-  match current.clean, cleanReplacement replacement with
-  | some current, some replacement =>
-    let slot : Slot := { generation, current, replacement }
+    (reservation : RawOption SlotReservation) : Option Slot :=
+  match current.clean, reservation.clean with
+  | some current, some reservation =>
+    let slot : Slot := { generation, current, reservation }
     if slot.Valid then some slot else none
   | _, _ => none
+
+/--
+A `BrowserSlotState` as the JVM passes it to the constructor: `null`, or a
+state whose session or reservation may be `null`.
+-/
+inductive RawState where
+  | null
+  | anonymous
+  | active (session : Option Uuid)
+  | reserved (predecessor : Option Uuid) (reservation : Option SlotReservation)
+  deriving DecidableEq, Repr
+
+/-- The current session and the reservation that a state holds, when nothing in it is missing. -/
+def RawState.fields : RawState → Option (Option Uuid × Option SlotReservation)
+  | .null => none
+  | .anonymous => some (none, none)
+  | .active (some session) => some (some session, none)
+  | .active none => none
+  | .reserved (some predecessor) (some held) => some (some predecessor, some held)
+  | .reserved _ _ => none
+
+/--
+The constructor, as the case-class mirror or Java code calls it: the slot, or
+`none` where it throws `IllegalArgumentException`.
+-/
+def construct (generation : Int) (state : RawState) : Option Slot :=
+  match state.fields with
+  | some (current, reservation) =>
+    let slot : Slot := { generation, current, reservation }
+    if slot.Valid then some slot else none
+  | none => none
 
 end SpoonbillCore.BrowserSlot

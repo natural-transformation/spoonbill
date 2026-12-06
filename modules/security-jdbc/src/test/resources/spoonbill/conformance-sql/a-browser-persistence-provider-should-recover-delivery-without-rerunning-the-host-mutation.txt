@@ -53,7 +53,7 @@ sql	51	SELECT s.host_session_id,s.expires_at,c.expires_at,m.expires_at,m.deliver
 sql	52	SELECT r.ceremony_id FROM spoonbill_browser_replacement r JOIN spoonbill_auth_ceremony c ON c.realm=r.realm AND c.namespace=r.namespace AND c.id=r.ceremony_id WHERE c.realm=? AND c.namespace=? AND c.completion_id=?
 sql	53	SELECT id FROM spoonbill_auth_ceremony WHERE realm=? AND namespace=? AND completion_id=?
 sql	54	SELECT s.host_session_id,s.token_hash,s.expires_at,c.expires_at,c.acknowledged_at,s.revoked FROM spoonbill_browser_session s JOIN spoonbill_browser_completion c ON s.realm=c.realm AND s.namespace=c.namespace AND s.token_hash=c.token_hash WHERE c.realm=? AND c.namespace=? AND c.completion_id=?
-sql	55	SELECT ceremony_id, predecessor_session_id, successor_session_id FROM spoonbill_browser_replacement WHERE realm=? AND namespace=? AND binding_hash=? AND generation=? AND successor_session_id IS NOT NULL
+sql	55	SELECT ceremony_id, predecessor_session_id, successor_session_id, completion_expires_at FROM spoonbill_browser_replacement WHERE realm=? AND namespace=? AND binding_hash=? AND generation=? AND successor_session_id IS NOT NULL
 sql	56	SELECT payload,deliveries,expires_at FROM spoonbill_auth_material WHERE realm=? AND namespace=? AND completion_id=? FOR UPDATE
 sql	57	UPDATE spoonbill_auth_material SET deliveries=? WHERE realm=? AND namespace=? AND completion_id=?
 sql	58	SELECT count(*) FROM spoonbill_auth_test_host WHERE realm=?
