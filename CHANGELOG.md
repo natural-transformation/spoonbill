@@ -74,6 +74,19 @@ what an application changes.
   a `BrowserCapacityResource`, which prints the name it had as a text, and a
   warning refuses a negative use and a limit that is not above zero.
 
+- **One browser policy.** The cookie names, the allowed origins, the cookie
+  setting and lifetime, and the logout redirect are a `BrowserPolicy`, which
+  `BrowserConfiguration` and `AuthenticationCompletionConfig` each hold, so
+  both check the same rules once. `CookieName` and `OriginRelativePath` check
+  their texts, and `BrowserProviderScope` checks its parts in its
+  constructor. `BrowserConfiguration.parse` reads the settings as texts and
+  `create` takes a scope and a policy; both report typed errors
+  (`BrowserConfigurationError`, `BrowserPolicyError`) whose `message` is the
+  text of 13.x. `BrowserPolicyValidation` is gone: its token rule is
+  `BrowserPolicy.validToken`. The rule on a logout redirect reads characters
+  instead of `java.net.URI`, and refuses characters beyond ASCII and brackets
+  in a query or a fragment, which it accepted.
+
 The Lean models of `modules/core` hold these checks, with a theorem for each
 and rows in the decision tables.
 

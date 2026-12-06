@@ -1,6 +1,7 @@
 package spoonbill.standalone
 
 import avocet.dsl.*
+import spoonbill.core.auth.BrowserPolicy
 import avocet.dsl.html.*
 import java.net.InetSocketAddress
 import java.nio.channels.AsynchronousChannelGroup
@@ -203,11 +204,10 @@ object SensitiveAcknowledgementBrowserFixture {
           // this synthetic guard needs no account or authentication ceremony.
           sessionMode = SessionMode.CustomGuard(control, Some(
             AuthenticationCompletionConfig[Future](
-              bindingCookieName = "fixture-binding",
-              sessionCookieName = "fixture-session",
-              allowedOrigins = Set(origin.get()),
-              secureCookies = false,
-              cookieMaxAgeSeconds = 60L,
+              policy = BrowserPolicy
+                .parse("fixture-binding", "fixture-session", Set(origin.get()), false, 60L, None)
+                .toOption
+                .get,
               deliver = (_, _) => Future.successful(None),
               logout = (_, _) => Future.unit
             )

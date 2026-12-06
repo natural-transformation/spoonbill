@@ -64,11 +64,10 @@ class BrowserAuthenticationFailureSpec extends AnyFlatSpec with Matchers {
     val recoveryOverride = new AtomicReference(Option.empty[BrowserReplacementRecovery])
     val releaseError   = new IllegalStateException("Synthetic release failure")
     val authorizeError = new IllegalStateException("Synthetic authority storage failure")
-    val config = BrowserConfiguration.create(
-      BrowserProviderScope("test", "failure"),
+    val config = BrowserConfiguration.parse("test", "failure",
       Set("https://example.test"),
       maxPendingOperations = 1
-    ).fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity)
+    ).fold(errors => throw new IllegalArgumentException(errors.map(_.message).mkString("; ")), identity)
     val underlying = new InMemoryBrowserPersistence[Future, Unit, String](
       (),
       new InMemoryBrowserPersistence.Host[Unit, String] {

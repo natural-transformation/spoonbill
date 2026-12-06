@@ -74,10 +74,10 @@ reserved successor activates, before the reserved deadline.
 
 ## Allowed origins are written as a browser sends them
 
-`BrowserConfiguration.create`, `AuthenticationCompletionConfig` and
-`BrowserPolicyValidation.errors` read each allowed origin with the new
-`BrowserOrigin.parse`, a parser of the core's own, in place of
-`java.net.URI`. A request is allowed when its `Origin` header equals an
+`BrowserPolicy` (so `BrowserConfiguration` and `AuthenticationCompletionConfig`,
+see [the browser policy](#one-browser-policy-for-the-configuration-and-the-completion-transport))
+reads each allowed origin with the new `BrowserOrigin.parse`, a parser of the
+core's own, in place of `java.net.URI`. A request is allowed when its `Origin` header equals an
 allowed origin as a text, so an origin is accepted only in the one form a
 browser sends: `https://` or `http://`, the host, and a port only when it is
 not the default. `BrowserOrigin` states the rule; its parts are `scheme`,
@@ -115,3 +115,29 @@ its stamp. `BrowserPersistenceUsage` refuses a negative count, and
 | `BrowserCapacityWarning.resource` was a `String` such as `"retainedBindings"` | It is a `BrowserCapacityResource`, whose `toString` is that text, so log lines and metric names keep it | Compare with `BrowserCapacityResource.RetainedBindings`. A comparison with the text still compiles where strict equality is off, and is always `false`. `BrowserCapacityResource.valueOf` reads the case name, `"RetainedBindings"`, not the printed one. |
 | `BrowserCapacityWarning` with a negative use, or a limit of zero or less, was built | `IllegalArgumentException` | Nothing: `warnings` builds valid warnings only. |
 | `JdbcBrowserPersistence` answered a stored replacement stamp with a value that the core refuses as `Denied`, read a NULL successor version as version 0, and rolled the transaction back for an expiry text that is missing or no instant | A storage failure, as for the other stored values that the core refuses | Nothing. |
+
+## One browser policy for the configuration and the completion transport
+
+The cookie names, the allowed origins, the cookie setting and lifetime, and
+the logout redirect make up a `BrowserPolicy`. `BrowserConfiguration` holds
+one, with its scope and its two limits, and so does
+`AuthenticationCompletionConfig`: both check the same rules, once, where the
+policy is built. A cookie name is a `CookieName`, a logout redirect an
+`OriginRelativePath`, and `BrowserProviderScope` checks its realm and cookie
+namespace itself. Each factory reports typed errors: `BrowserPolicyError` and
+`BrowserConfigurationError`, whose `message` is the text that 13.x reported.
+`BrowserPolicyValidation` is gone.
+
+The rule on a logout redirect reads characters, no longer what
+`java.net.URI` parsed. It accepts what 13.x accepted, except for characters
+beyond ASCII and for brackets in a query or a fragment.
+
+| 13.x | 14.0 | What to change |
+| --- | --- | --- |
+| `BrowserConfiguration.create(scope, origins, bindingCookieName = …, …)` returned `Either[Vector[String], BrowserConfiguration]` | `BrowserConfiguration.parse(realm, cookieNamespace, origins, bindingCookieName = …, …)` takes the same settings, with the scope as its two texts, and returns `Either[Vector[BrowserConfigurationError], BrowserConfiguration]`. `BrowserConfiguration.create(scope, policy, maxPendingOperations, capacityWarningPercent)` takes a scope and a policy that are built already | Call `parse` with `scope.realm` and `scope.cookieNamespace`; read an error's text with `message`. |
+| `configuration.bindingCookieName`, `sessionCookieName`, `allowedOrigins`, `secureCookies`, `cookieMaxAgeSeconds` and `logoutRedirect` were fields of the configuration, as texts | They are fields of `configuration.policy`: two `CookieName`s, a `Set[BrowserOrigin]`, and an `Option[OriginRelativePath]` that a configuration always fills | Read `configuration.policy.bindingCookieName.value`, and so on. |
+| `AuthenticationCompletionConfig(bindingCookieName, sessionCookieName, allowedOrigins, secureCookies, cookieMaxAgeSeconds, deliver, logout, logoutRedirect = None, replacement = None)` checked the settings in its constructor | `AuthenticationCompletionConfig(policy, deliver, logout, replacement = None)` | Build the policy with `BrowserPolicy.parse(bindingCookieName, sessionCookieName, allowedOrigins, secureCookies, cookieMaxAgeSeconds, logoutRedirect)`, and handle its errors. |
+| `BrowserPolicyValidation.token(value)` | `BrowserPolicy.validToken(value)` | Rename the call. |
+| `BrowserProviderScope` with a missing part, or one that is not 1 to 96 characters of `[A-Za-z0-9_.-]`, was built, and `create` reported it | `IllegalArgumentException`; `BrowserProviderScope.parse(realm, cookieNamespace)` returns `InvalidScope` instead | Build a scope from untrusted texts with `parse`. |
+| A logout redirect such as `/café` or `/search?q=[1]` was accepted | `InvalidLogoutRedirect` | Escape the characters: `/caf%C3%A9`, `/search?q=%5B1%5D`. |
+| An `Origin` header was compared with the allowed origins as texts by the transports | `BrowserPolicy.allowsOrigin(header)` compares it with the texts of the policy's origins, the same rule | Nothing. |

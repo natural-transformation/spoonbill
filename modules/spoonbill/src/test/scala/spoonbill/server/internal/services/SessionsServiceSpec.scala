@@ -33,8 +33,8 @@ class SessionsServiceSpec extends AnyFlatSpec with Matchers {
     val time          = new AtomicReference(Instant.parse("2026-10-17T00:00:00Z"))
     val loaded        = new AtomicInteger()
     val failLoad      = new java.util.concurrent.atomic.AtomicBoolean()
-    val configuration = BrowserConfiguration.create(BrowserProviderScope("route-test", "browser"), Set("https://app.example"))
-      .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity)
+    val configuration = BrowserConfiguration.parse("route-test", "browser", Set("https://app.example"))
+      .fold(errors => throw new IllegalArgumentException(errors.map(_.message).mkString("; ")), identity)
     val provider = new InMemoryBrowserPersistence[Future, Unit, String](
       (),
       new InMemoryBrowserPersistence.Host[Unit, String] {
@@ -78,7 +78,7 @@ class SessionsServiceSpec extends AnyFlatSpec with Matchers {
         None,
         ()
       )
-        .withCookie(configuration.bindingCookieName, "b" * 43)
+        .withCookie(configuration.policy.bindingCookieName.value, "b" * 43)
     def handshake(location: String) =
       request(s"/bridge/web-socket/${qsid.sessionId}").withParam("__spoonbill_location", location)
     def seed(path: String): Unit =

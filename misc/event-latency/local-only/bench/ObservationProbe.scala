@@ -80,14 +80,14 @@ final class ObservationProbe(
   private def deliver(provisioned: BenchLogin.Provisioned): String = {
     val request = HttpRequest
       .newBuilder(URI.create(s"$origin/auth/complete"))
-      .header("Cookie", s"${configuration.bindingCookieName}=${provisioned.binding}")
+      .header("Cookie", s"${configuration.bindingCookie}=${provisioned.binding}")
       .header("Origin", origin)
       .header("Content-Type", "text/plain")
       .POST(HttpRequest.BodyPublishers.ofString(provisioned.completionId.toString))
       .build()
     val response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.discarding())
     require(response.statusCode == 204, s"auth/complete answered ${response.statusCode}")
-    val prefix = configuration.sessionCookieName + "="
+    val prefix = configuration.sessionCookie + "="
     response.headers
       .allValues("set-cookie")
       .asScala

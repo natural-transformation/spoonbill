@@ -230,8 +230,8 @@ For a part of a table that does not decide there are three cases.
    both, and name the parts in one record with the state `decides together`.
 
 A record is a claim, so check it. For a rule that leans on a library, ask the
-library: the records of the logout redirect rest on what `java.net.URI`
-answers for every short text that starts with one slash.
+library: `origin-soundness.mjs` asks the URL engine of Node about every origin
+that the rule on origins accepts.
 
 A check inside a constructor that Scala marks private is a third case for the
 Scala sources. A factory checks first, so no factory row reaches it. The

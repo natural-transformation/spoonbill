@@ -90,11 +90,10 @@ final class StandaloneHeaderSafetySpec extends AnyFlatSpec with Matchers {
   Seq(false, true).foreach { guarded =>
     "standalone response headers" should s"replace unsafe device cookies through ${if (guarded) "guarded"
     else "unguarded"} bootstrap" in {
-      val configuration = BrowserConfiguration.create(
-        BrowserProviderScope("headers-test", "browser"),
+      val configuration = BrowserConfiguration.parse("headers-test", "browser",
         Set("http://localhost"),
         secureCookies = false
-      ).fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity)
+      ).fold(errors => throw new IllegalArgumentException(errors.map(_.message).mkString("; ")), identity)
       val provider = new InMemoryBrowserPersistence[Future, Unit, String](
         (),
         new InMemoryBrowserPersistence.Host[Unit, String] {
@@ -144,7 +143,8 @@ final class StandaloneHeaderSafetySpec extends AnyFlatSpec with Matchers {
             .stripPrefix("Set-Cookie: deviceId=")
             .takeWhile(_ != ';')
           id should fullyMatch regex "[A-Za-z0-9]{16}"
-          if (guarded) fields.count(_.startsWith(s"Set-Cookie: ${configuration.bindingCookieName}=")) shouldBe 1
+          val binding = configuration.policy.bindingCookieName.value
+          if (guarded) fields.count(_.startsWith(s"Set-Cookie: $binding=")) shouldBe 1
         }
         val valid = rawHeaders(handler.localAddress, Seq("deviceId=custom_0123-UUID.id"))
         valid should startWith("HTTP/1.1 200 ")

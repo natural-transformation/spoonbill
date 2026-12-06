@@ -26,9 +26,9 @@ theorem consistent_some {ceremony : Option Record} {predecessor : Option Predece
   split at ok
   · rename_i record captured next
     split at ok
-    · rename_i rawScope authority predecessorCredential scopeEq authorityEq credentialEq
+    · rename_i scope authority predecessorCredential scopeEq authorityEq credentialEq
       split at ok
-      · rename_i scope bindingKey predecessorSession host cleanEq bindingEq sessionEq hostEq
+      · rename_i bindingKey predecessorSession host bindingEq sessionEq hostEq
         split at ok
         · rename_i successorSession successorCredential successorPrincipal successorExpiresAt
             successorSessionEq successorCredentialEq principalEq successorExpiresEq
@@ -43,15 +43,7 @@ theorem consistent_some {ceremony : Option Record} {predecessor : Option Predece
               obtain ⟨authorityBinding, authorityGeneration, authoritySession, authorityHost⟩ := authority
               simp only at bindingEq sessionEq hostEq
               subst bindingEq sessionEq hostEq
-              obtain ⟨realm, cookieNamespace⟩ := rawScope
-              simp only [RawScope.clean] at cleanEq
-              cases realm <;> cases cookieNamespace <;> simp at cleanEq
-              rename_i realmPart namespacePart
-              obtain ⟨realmN, realmOk⟩ := realmPart
-              obtain ⟨namespaceN, namespaceOk⟩ := namespacePart
-              simp only at cleanEq
-              obtain ⟨⟨rfl, rfl⟩, rfl⟩ := cleanEq
-              simp [Reservation.rawPredecessor, Scope.raw, checked.1]
+              simp [Reservation.rawPredecessor, checked.1]
             · obtain ⟨nextSession, nextCredential, nextPrincipal, nextExpires⟩ := next
               simp only at successorSessionEq successorCredentialEq principalEq successorExpiresEq
               subst successorSessionEq successorCredentialEq principalEq successorExpiresEq
@@ -67,8 +59,7 @@ theorem consistent_of_facts (facts : Reservation) (complete : facts.Complete)
     (agrees : facts.Consistent) :
     consistent (some facts.ceremony) (some facts.rawPredecessor) (some facts.rawSuccessor) facts.expiresAt =
       some facts := by
-  simp [consistent, Reservation.rawPredecessor, Reservation.rawSuccessor, Scope.raw, RawScope.clean, complete,
-    agrees]
+  simp [consistent, Reservation.rawPredecessor, Reservation.rawSuccessor, complete, agrees]
 
 /-- `reconstitute` returns valid reservations only. -/
 theorem reconstitute_some {attempt : Option Attempt} {successor : Option Successor}

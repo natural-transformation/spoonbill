@@ -43,7 +43,8 @@ private[jdbc] final class JdbcBrowserContext[F[_], P](
   // With concurrent checks the reserved clock source is mandatory: a check that
   // commits a checkpoint must not need a second main-pool connection.
   val reservedClockSource = concurrentChecks.map(_.clockSource).orElse(clockSource)
-  def scope: BrowserProviderScope = BrowserProviderScope(realm, namespace)
+  // Built once: a scope checks its parts when it is built.
+  val scope: BrowserProviderScope = BrowserProviderScope(realm, namespace)
   def capabilities: BrowserProviderCapabilities =
     BrowserProviderCapabilities(
       atomicHostPreparation = true,

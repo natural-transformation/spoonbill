@@ -1,6 +1,7 @@
 package spoonbill.akka
 
 import java.util.concurrent.atomic.AtomicInteger
+import spoonbill.core.auth.BrowserPolicy
 import akka.actor.ActorSystem
 import akka.http.scaladsl.Http
 import akka.http.scaladsl.model.StatusCodes
@@ -64,11 +65,10 @@ final class AkkaMissingLocalViewReloadSpec extends AnyFreeSpec with Matchers wit
     val storage = StateStorage.ephemeral[Future, String](16)
     val rebuilds = new AtomicInteger(0)
     val completion = AuthenticationCompletionConfig[Future](
-      bindingCookieName = "test-binding",
-      sessionCookieName = "test-session",
-      allowedOrigins = Set("http://localhost"),
-      secureCookies = false,
-      cookieMaxAgeSeconds = 60L,
+      policy = BrowserPolicy
+        .parse("test-binding", "test-session", Set("http://localhost"), false, 60L, None)
+        .toOption
+        .get,
       deliver = (_, _) => Future.successful(None),
       logout = (_, _) => Future.unit
     )

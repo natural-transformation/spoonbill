@@ -1,6 +1,7 @@
 package spoonbill.pekko
 
 import org.apache.pekko.actor.ActorSystem
+import spoonbill.core.auth.BrowserPolicy
 import org.apache.pekko.http.scaladsl.Http
 import org.apache.pekko.stream.Materializer
 import java.net.{InetSocketAddress, Socket}
@@ -38,7 +39,7 @@ final class PekkoCookieFieldsSpec extends AnyFlatSpec with Matchers with BeforeA
         Future.failed(new IllegalStateException("Unused WebSocket"))
     }
     val completion = AuthenticationCompletionConfig[Future](
-      "binding", "session", Set("http://localhost"), false, 60,
+      BrowserPolicy.parse("binding", "session", Set("http://localhost"), false, 60, None).toOption.get,
       (_, binding) => Future.successful {
         deliveries.incrementAndGet()
         if (BrowserBindingSecret.fromString(expected).contains(binding))

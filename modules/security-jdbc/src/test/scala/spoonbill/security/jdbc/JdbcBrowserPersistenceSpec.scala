@@ -1387,8 +1387,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         val browser = new BrowserAuthentication[Future, Int, String](
           provider,
           BrowserPresentation(() => 0, (_, _) => false, (state, _, _) => state),
-          BrowserConfiguration.create(provider.scope, Set("https://app.example"))
-            .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity)
+          BrowserConfiguration.parse(provider.scope.realm, provider.scope.cookieNamespace, Set("https://app.example"))
+            .fold(errors => throw new IllegalArgumentException(errors.map(_.message).mkString("; ")), identity)
         )
         try {
           val service = spoonbillService(
@@ -1499,8 +1499,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
             (page, principal) => page != "recovery codes" || principal.nonEmpty,
             (page, principal, _) => if (principal.nonEmpty) "recovery codes" else page
           ),
-          BrowserConfiguration.create(provider.scope, Set(origin))
-            .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity),
+          BrowserConfiguration.parse(provider.scope.realm, provider.scope.cookieNamespace, Set(origin))
+            .fold(errors => throw new IllegalArgumentException(errors.map(_.message).mkString("; ")), identity),
           clock = () => db.clock.get()
         )
       val browser = coordinator(db.persistence)
@@ -1508,8 +1508,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       val access = bundle.access
       def owner(): ConnectionId = ConnectionId.fromUuid(UUID.randomUUID())
       def request(token: Option[String] = None): HttpRequest[Future] = {
-        val cookies = Seq(browser.configuration.bindingCookieName + "=" + binding.reveal) ++
-          token.toSeq.map(browser.configuration.sessionCookieName + "=" + _)
+        val cookies = Seq(browser.configuration.policy.bindingCookieName.value + "=" + binding.reveal) ++
+          token.toSeq.map(browser.configuration.policy.sessionCookieName.value + "=" + _)
         Request(
           Request.Method.Get,
           PathAndQuery.Root,
@@ -4252,8 +4252,8 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
     val second = db.withLimits(limits)
     def coordinator(provider: JdbcBrowserPersistence[Future, String]) = new BrowserAuthentication[Future, Int, String](
       provider, BrowserPresentation(() => 0, (_, _) => true, (state, _, _) => state),
-      BrowserConfiguration.create(provider.scope, Set("https://app.example"))
-        .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity),
+      BrowserConfiguration.parse(provider.scope.realm, provider.scope.cookieNamespace, Set("https://app.example"))
+        .fold(errors => throw new IllegalArgumentException(errors.map(_.message).mkString("; ")), identity),
       clock = () => db.clock.get())
     val browsers = Vector(coordinator(first), coordinator(second))
     val services = browsers.map { browser =>
@@ -5061,13 +5061,17 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
       val browser = new BrowserAuthentication[Future, String, String](
         provider,
         BrowserPresentation(() => "fresh", (page, _) => page != "secret", (page, _, _) => page),
-        BrowserConfiguration.create(provider.scope, Set(origin))
-          .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity),
+        BrowserConfiguration.parse(provider.scope.realm, provider.scope.cookieNamespace, Set(origin))
+          .fold(errors => throw new IllegalArgumentException(errors.map(_.message).mkString("; ")), identity),
         clock = () => db.clock.get(),
         snapshots = snapshots
       )
       val access = browser.bundle().access
-      val cookies = Seq(browser.configuration.bindingCookieName + "=" + binding.reveal, browser.configuration.sessionCookieName + "=" + token.reveal)
+      val policy  = browser.configuration.policy
+      val cookies = Seq(
+        policy.bindingCookieName.value + "=" + binding.reveal,
+        policy.sessionCookieName.value + "=" + token.reveal
+      )
       val request = Request(
         Request.Method.Get, PathAndQuery.Root, Seq("Origin" -> origin), None,
         Stream.empty[Future, Bytes], Some(cookies.mkString("; "))
@@ -5882,15 +5886,19 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         val browser = new BrowserAuthentication[Future, String, String](
           decorated,
           BrowserPresentation(() => "fresh", (_, _) => true, (page, _, _) => page),
-          BrowserConfiguration.create(decorated.scope, Set(origin))
-            .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity),
+          BrowserConfiguration.parse(decorated.scope.realm, decorated.scope.cookieNamespace, Set(origin))
+            .fold(errors => throw new IllegalArgumentException(errors.map(_.message).mkString("; ")), identity),
           clock = () => db.clock.get()
         )
         try {
           val access = browser.bundle().access
           def guard(rawBinding: BrowserBindingSecret, id: Qsid): SessionGuard[Future, String] = {
             val (_, token, _) = retentionLogin(db, provider, rawBinding, id, 600)
-            val cookies = Seq(browser.configuration.bindingCookieName + "=" + rawBinding.reveal, browser.configuration.sessionCookieName + "=" + token.reveal)
+            val policy  = browser.configuration.policy
+            val cookies = Seq(
+              policy.bindingCookieName.value + "=" + rawBinding.reveal,
+              policy.sessionCookieName.value + "=" + token.reveal
+            )
             val request = Request(
               Request.Method.Get, PathAndQuery.Root, Seq("Origin" -> origin), None,
               Stream.empty[Future, Bytes], Some(cookies.mkString("; "))

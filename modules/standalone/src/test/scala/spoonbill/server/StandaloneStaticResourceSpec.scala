@@ -110,8 +110,8 @@ final class StandaloneStaticResourceSpec extends AnyFlatSpec with Matchers {
   "Static routes over standalone HTTP" should "survive misses with installed browser authentication and an unguarded configuration" in {
     Seq(false, true).foreach { guarded =>
       val configuration = BrowserConfiguration
-        .create(BrowserProviderScope("static-adapter", "browser"), Set("http://localhost"), secureCookies = false)
-        .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity)
+        .parse("static-adapter", "browser", Set("http://localhost"), secureCookies = false)
+        .fold(errors => throw new IllegalArgumentException(errors.map(_.message).mkString("; ")), identity)
       val provider = new InMemoryBrowserPersistence[Future, Unit, String](
         (), new InMemoryBrowserPersistence.Host[Unit, String] {
           def resolve(state: Unit, sessionId: UUID, now: Instant): Option[HostPrincipal[String]] = None

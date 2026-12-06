@@ -112,8 +112,7 @@ object GuardedMain {
     val browser = new BrowserAuthentication[Future, Counter, String](
       persistence,
       presentation,
-      BrowserConfiguration.create(scope, Set(origin), secureCookies = false)
-        .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity)
+      loopbackConfiguration(scope, origin)
     )
     val config = configureBrowser(
       browser,

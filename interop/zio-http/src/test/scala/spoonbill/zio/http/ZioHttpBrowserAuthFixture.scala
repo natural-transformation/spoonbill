@@ -81,8 +81,9 @@ object ZioHttpBrowserAuthFixture {
           else continuation.fold(connected)(value => connected.copy(ceremony = Some(value.id)))
         }
       ),
-      BrowserConfiguration.create(provider.scope, Set(origin), secureCookies = false)
-        .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity),
+      BrowserConfiguration
+        .parse(provider.scope.realm, provider.scope.cookieNamespace, Set(origin), secureCookies = false)
+        .fold(errors => throw new IllegalArgumentException(errors.map(_.message).mkString("; ")), identity),
       sensitiveAccess = view => Option.when(view.principal.nonEmpty)(sensitive),
       reporter = ZioHttpKeepAliveFixture.silentReporter
     )

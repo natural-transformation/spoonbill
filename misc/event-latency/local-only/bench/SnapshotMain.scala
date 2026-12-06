@@ -111,8 +111,7 @@ object SnapshotMain {
     val browser = new BrowserAuthentication[Future, Counter, String](
       persistence,
       presentation,
-      BrowserConfiguration.create(GuardedMain.scope, Set(origin), secureCookies = false)
-        .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity),
+      loopbackConfiguration(GuardedMain.scope, origin),
       snapshots = counters.wrap(projected)
     )
     val config = configureBrowser(
@@ -141,12 +140,12 @@ object SnapshotMain {
     val configuration = browser.configuration
     // The same attributes the framework gives its binding cookie, for the loopback origin.
     def cookie(name: String, value: String): RawHeader =
-      RawHeader("Set-Cookie", s"$name=$value; Path=/; HttpOnly; SameSite=Lax; Max-Age=${configuration.cookieMaxAgeSeconds}")
+      RawHeader("Set-Cookie", s"$name=$value; Path=/; HttpOnly; SameSite=Lax; Max-Age=${configuration.cookieMaxAge}")
     val route = concat(
       path("bench-stats")(get(complete(HttpEntity(ContentTypes.`application/json`, stats())))),
       path("bench-login")(post(onSuccess(BenchLogin.provision(persistence)) { provisioned =>
         logins.incrementAndGet()
-        respondWithHeader(cookie(configuration.bindingCookieName, provisioned.binding)) {
+        respondWithHeader(cookie(configuration.bindingCookie, provisioned.binding)) {
           complete(HttpEntity(ContentTypes.`text/plain(UTF-8)`, provisioned.completionId.toString))
         }
       })),

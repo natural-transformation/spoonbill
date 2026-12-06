@@ -25,16 +25,14 @@ open BrowserCeremony (Record Phase Challenge CeremonyError)
 
 /-! ## The values as the JVM passes them -/
 
-/-- One part of a `BrowserProviderScope`, up to equality, and whether it has the scope syntax. -/
-structure ScopePart where
-  n : Nat
-  wellFormed : Bool
-  deriving DecidableEq, Repr
-
-/-- `BrowserProviderScope` as the JVM passes it. -/
-structure RawScope where
-  realm : Option ScopePart
-  cookieNamespace : Option ScopePart
+/--
+A `BrowserProviderScope`, its two parts up to equality. It checks itself, as
+`BrowserPolicy.Scope` models: a scope the JVM passes is either missing or one
+that its constructor built, with both parts well formed.
+-/
+structure Scope where
+  realm : Nat
+  cookieNamespace : Nat
   deriving DecidableEq, Repr
 
 /--
@@ -53,7 +51,7 @@ structure Authority where
 
 /-- `BrowserReplacementPredecessor` as the JVM passes it. A fence checks itself, so only its presence counts. -/
 structure Predecessor where
-  scope : Option RawScope
+  scope : Option Scope
   authority : Option Authority
   credentialHash : Option Digest
   viewFence : Bool
@@ -74,24 +72,6 @@ structure Attempt where
   deriving DecidableEq, Repr
 
 /-! ## The checked values -/
-
-/-- A provider scope with both parts present and well formed. -/
-structure Scope where
-  realm : Nat
-  cookieNamespace : Nat
-  deriving DecidableEq, Repr
-
-/-- `BrowserProviderScope.valid`: the scope when both parts are present and well formed. -/
-def RawScope.clean (scope : RawScope) : Option Scope :=
-  match scope.realm, scope.cookieNamespace with
-  | some realm, some cookieNamespace =>
-    if realm.wellFormed = true ∧ cookieNamespace.wellFormed = true then
-      some { realm := realm.n, cookieNamespace := cookieNamespace.n }
-    else none
-  | _, _ => none
-
-def Scope.raw (scope : Scope) : RawScope :=
-  { realm := some ⟨scope.realm, true⟩, cookieNamespace := some ⟨scope.cookieNamespace, true⟩ }
 
 /-- `BrowserReplacementAvailability` -/
 inductive Availability where
@@ -172,7 +152,7 @@ def held (reservation : Reservation) : SlotReservation :=
 
 /-- The predecessor of a reservation, as Scala holds it. -/
 def rawPredecessor (reservation : Reservation) : Predecessor :=
-  { scope := some reservation.scope.raw,
+  { scope := some reservation.scope,
     authority := some
       { bindingKey := some reservation.bindingKey, generation := reservation.generation,
         sessionId := .some (some reservation.predecessorSession),
@@ -200,8 +180,8 @@ def consistent (ceremony : Option Record) (predecessor : Option Predecessor)
   | some ceremony, some predecessor, some successor =>
     match predecessor.scope, predecessor.authority, predecessor.credentialHash with
     | some scope, some authority, some predecessorCredential =>
-      match scope.clean, authority.bindingKey, authority.sessionId, authority.host with
-      | some scope, some bindingKey, .some (some predecessorSession), .some (some host) =>
+      match authority.bindingKey, authority.sessionId, authority.host with
+      | some bindingKey, .some (some predecessorSession), .some (some host) =>
         match successor.sessionId, successor.credentialHash, successor.principal, successor.expiresAt with
         | some successorSession, some successorCredential, some successorPrincipal, some successorExpiresAt =>
           let reservation : Reservation :=
@@ -212,7 +192,7 @@ def consistent (ceremony : Option Record) (predecessor : Option Predecessor)
             some reservation
           else none
         | _, _, _, _ => none
-      | _, _, _, _ => none
+      | _, _, _ => none
     | _, _, _ => none
   | _, _, _ => none
 
@@ -261,7 +241,7 @@ def reconstitute (attempt : Option Attempt) (successor : Option Successor) (expi
 the slot may be missing, and each `Option` may be missing or hold a missing
 value. A slot is checked by construction, so a present one is valid.
 -/
-def Reservation.recover (reservation : Reservation) (scope : Option RawScope) (bindingKey : Option Digest)
+def Reservation.recover (reservation : Reservation) (scope : Option Scope) (bindingKey : Option Digest)
     (slot : Option Slot) (currentSuccessor : RawOption Principal) (suppliedCredentialHash : RawOption Digest)
     (materialAvailable : Bool) (deliveriesRemaining : Int) (now : Option Time) :
     Except CeremonyError Availability :=
@@ -270,7 +250,7 @@ def Reservation.recover (reservation : Reservation) (scope : Option RawScope) (b
       suppliedCredentialHash = .some (some reservation.predecessorCredential) ∨
       suppliedCredentialHash = .some (some reservation.successorCredential)
   let observed : Prop := slot ≠ none ∧ currentSuccessor ≠ .null
-  if scope ≠ some reservation.scope.raw ∨ bindingKey ≠ some reservation.bindingKey ∨ ¬knownCredential ∨
+  if scope ≠ some reservation.scope ∨ bindingKey ≠ some reservation.bindingKey ∨ ¬knownCredential ∨
       ¬observed then .error .denied
   else
     let liveSuccessor : Prop :=

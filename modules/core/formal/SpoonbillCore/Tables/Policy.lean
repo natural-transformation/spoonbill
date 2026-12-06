@@ -2,30 +2,15 @@ import SpoonbillCore.BrowserPolicy
 import SpoonbillCore.Tables.Presentation
 import SpoonbillCore.Tables.ViewKey
 
-/-! # Tables of the browser policy, the configuration, and the name and token rules -/
+/-!
+# Tables of the name, token, origin, path and scope rules
+
+`Tables/Configuration.lean` holds the rows of the policy and the configuration.
+-/
 
 namespace SpoonbillCore.Tables
 
 open BrowserPolicy
-
-def policyError : PolicyError → String
-  | .cookieName => "CookieName"
-  | .sameNames => "SameNames"
-  | .deviceCookie => "DeviceCookie"
-  | .hostPrefix => "HostPrefix"
-  | .lifetime => "Lifetime"
-  | .noOrigins => "NoOrigins"
-  | .origin => "Origin"
-  | .logoutRedirect => "LogoutRedirect"
-
-def configurationError : ConfigurationError → String
-  | .scope => "Scope"
-  | .pendingOperations => "PendingOperations"
-  | .warningPercent => "WarningPercent"
-  | .policy rule => policyError rule
-
-/-- The broken rules in order, comma-separated; `ok` when there is none. -/
-def rules (broken : List String) : String := if broken.isEmpty then "ok" else ",".intercalate broken
 
 def originError : BrowserOrigin.OriginError → String
   | .missing => "Missing"
@@ -130,50 +115,36 @@ def generatedOrigins : List Str :=
   (["https://", "http://"].flatMap fun scheme => hosts.flatMap fun host => originPorts.map fun port =>
     units (scheme ++ host ++ port))
 
-def redirectSample (literal : String) (parsesRelative : Bool) : Redirect := { text := units literal, parsesRelative }
-
-def redirectSamples : List Redirect :=
-  [redirectSample "/" true, redirectSample "/home" true, redirectSample "/a/b?x=1#f" true,
-    redirectSample "//evil.example" false,
-    -- Three slashes: the JDK reads no authority here, yet a browser would leave the origin.
-    redirectSample "///evil.example" true, redirectSample "/\\evil" false, redirectSample "/a b" false,
-    redirectSample "" true, redirectSample "home" true, redirectSample "https://x.example/y" false,
-    redirectSample "/%zz" false, { text := [47, 233], parsesRelative := true },
-    -- The first character above a space.
-    redirectSample "/a!b" true,
-    { text := [47, 97, 9, 98], parsesRelative := false }]
-
-/-- A set of origins: `null` when it is missing, else `[` and its texts separated by `|`. -/
-def originSet (set : Option (List OriginSample)) : String :=
-  match set with
-  | none => "null"
-  | some samples => "[" ++ "|".intercalate (samples.map fun sample => nullable str sample)
-
-def scopeText (scope : ScopeText) : String := s!"{nullable str scope.realm}~{nullable str scope.cookieNamespace}"
+/-- A path sample: its text. -/
+def pathSample (literal : String) : Str := units literal
 
 /--
-The `create` row and the `construct` row of one configuration. A success says
-whether the settings came back as they were given. The constructor, as the
-case-class mirror calls it, refuses what `create` refuses.
+Paths of each kind: accepted ones, and each way a text can leave the origin or
+hold a character that the rule does not allow.
 -/
-def configurationRows (scope : Option ScopeText) (bindingName sessionName : Option Str)
-    (origins : Option (List OriginSample)) (secure : Bool) (maxAge : Int) (redirect : Option Redirect)
-    (pending percent : Int) : Array String :=
-  let configuration : Configuration :=
-    { scope, allowedOrigins := origins, bindingCookieName := bindingName,
-      sessionCookieName := sessionName, secureCookies := secure, cookieMaxAgeSeconds := maxAge,
-      maxPendingOperations := pending, logoutRedirect := redirect, capacityWarningPercent := percent }
-  let cells : List String :=
-    [nullable scopeText scope, nullable str bindingName, nullable str sessionName, originSet origins,
-      bool secure, long maxAge, nullable (fun value => str value.text) redirect, long pending, long percent]
-  #[row (["create"] ++ cells ++
-      [match configuration.create with
-        | .ok made => if made = configuration then "ok" else "changed"
-        | .error broken => "err:" ++ ",".intercalate (broken.map configurationError)]),
-    row (["construct"] ++ cells ++
-      [match configuration.create with
-        | .ok made => if made = configuration then "ok:same" else "ok:changed"
-        | .error _ => "throws"])]
+def pathSamples : List Str :=
+  ["/", "/home", "/a/b?x=1#f", "/signed-out?source=account", "/a//b", "/a?b?c", "/~a", "/a!$&'()*+,;=:@",
+    "/caf%C3%A9", "/a?x=%5B1%5D", "/%41%6a", "/#", "/?", "//evil.example",
+    -- Three slashes: a browser would leave the origin, and the rule refuses the second slash.
+    "///evil.example", "/\\evil", "/a b", "", "home", "https://x.example/y", "/%zz", "/%4", "/%", "/a#b#c",
+    "/a[b]", "/a?x=[1]", "/a#x=[1]", "/a{b}", "/a|b", "/a^b", "/a`b", "/a\"b", "/a<b>",
+    -- The first character above a space.
+    "/a!b"].map pathSample ++
+  [[47, 233], [47, 97, 9, 98], [47, 97, 127], [47, 97, 63, 0x85], [47, 97, 63, 0xA0]]
+
+/-- Scopes of each kind: valid ones, each part at its bounds, and each way a part can break the rule. -/
+def scopeSamples : List ScopeText :=
+  [⟨some (units "realm"), some (units "browser")⟩, ⟨none, some (units "browser")⟩,
+    ⟨some (units "realm"), some []⟩, ⟨some (units "realm"), some (List.replicate 96 97)⟩,
+    ⟨some (units "realm"), some (List.replicate 97 97)⟩, ⟨some (units "bad scope"), some (units "browser")⟩,
+    ⟨some (units "a.b-c_D9"), some (units "browser")⟩,
+    -- Each part at its shortest, and the realm at its longest and one past it.
+    ⟨some (units "r"), some (units "browser")⟩, ⟨some (units "realm"), some (units "b")⟩,
+    ⟨some (List.replicate 96 97), some (units "browser")⟩, ⟨some (List.replicate 97 97), some (units "browser")⟩,
+    -- What the rows above have for one part only: an empty realm, a missing namespace, a
+    -- namespace with a space, and the full stop, the last letters and the zero in each part.
+    ⟨some [], some (units "browser")⟩, ⟨some (units "realm"), none⟩, ⟨some (units "realm"), some (units "bad scope")⟩,
+    ⟨some (units "Zz.0"), some (units "browser")⟩, ⟨some (units "realm"), some (units "Zz.0")⟩]
 
 /-- Two texts read as names by `parse`: the refusal of the first that fails, or whether the names are equal. -/
 def sameNames (left right : Option Str) : Except SensitivePresentation.SensitiveError Bool := do
@@ -257,157 +228,80 @@ def browserPolicy : Array String := Id.run do
         List (String × BrowserOrigin.Argument)) do
       out := out.push (row ["originEqualsAny", cell, bool (first.equalsAny argument)])
   | _, _ => pure ()
-  for redirect in redirectSamples do
-    out := out.push (row ["redirect", str redirect.text, bool redirect.parsesRelative])
-  let bindingNames : List (Option Str) :=
-    [some (units "spoonbill_binding"), none, some [], some (List.replicate 80 97), some (List.replicate 81 97),
-      some (units "bad name"), some (units "deviceId"), some (units "__Host-binding"),
-      some (units "spoonbill_session")]
-  let sessionNames : List (Option Str) :=
-    [some (units "spoonbill_session"), none, some (units "deviceId"), some (units "__Host-session"),
-      some (units "a;b")]
-  let originSets : List (Option (List OriginSample)) :=
-    [some [exactOrigin], none, some [], some [exactOrigin, secondOrigin], some [exactOrigin, plainHttp],
-      some [loopbackHttp], some [loopbackHttp, loopbackHttps], some [plainHttp, loopbackHttp],
-      some [exactOrigin, missingOrigin], some [unparsed], some [withPath], some [upperScheme]]
-  let redirects : List (RawOption Redirect) :=
-    [.some (some (redirectSample "/" true)), .null, .none, .some none,
-      .some (some (redirectSample "//evil.example" false)), .some (some (redirectSample "/home" true)),
-      .some (some (redirectSample "home" true)), .some (some (redirectSample "/a b" false)),
-      .some (some (redirectSample "/\\evil" false))]
-  for bindingName in bindingNames do
-    for sessionName in sessionNames do
-      for origins in originSets do
-        for secure in [true, false] do
-          for maxAge in ([3600, 0, 31536000, 31536001] : List Int) do
-            for redirect in redirects do
-              let policy : Policy :=
-                { bindingCookieName := bindingName, sessionCookieName := sessionName,
-                  allowedOrigins := origins,
-                  secureCookies := secure, cookieMaxAgeSeconds := maxAge, logoutRedirect := redirect }
-              out := out.push (row ["errors", nullable str bindingName, nullable str sessionName,
-                originSet origins, bool secure, long maxAge, rawOption (fun value => str value.text) redirect,
-                rules (policy.errors.map policyError)])
-  -- Each origin on its own, and each redirect on its own, with every other setting valid:
-  -- a rule that reads one part of the parsed text decides these rows alone.
-  for sample in originSamples do
-    for secure in [true, false] do
-      let policy : Policy :=
-        { bindingCookieName := some (units "spoonbill_binding"),
-          sessionCookieName := some (units "spoonbill_session"), allowedOrigins := some [sample],
-          secureCookies := secure, cookieMaxAgeSeconds := 3600,
-          logoutRedirect := .some (some (redirectSample "/" true)) }
-      out := out.push (row ["errors", str (units "spoonbill_binding"), str (units "spoonbill_session"),
-        originSet (some [sample]), bool secure, long 3600, rawOption (fun value => str value.text)
-          (.some (some (redirectSample "/" true))), rules (policy.errors.map policyError)])
-  for redirect in redirectSamples do
-    let policy : Policy :=
-      { bindingCookieName := some (units "spoonbill_binding"),
-        sessionCookieName := some (units "spoonbill_session"), allowedOrigins := some [exactOrigin],
-        secureCookies := true, cookieMaxAgeSeconds := 3600, logoutRedirect := .some (some redirect) }
-    out := out.push (row ["errors", str (units "spoonbill_binding"), str (units "spoonbill_session"),
-      originSet (some [exactOrigin]), bool true, long 3600,
-      rawOption (fun value => str value.text) (.some (some redirect)), rules (policy.errors.map policyError)])
-  -- The first of two origins alone: beside the same second origin, one that the rule refuses.
-  for origins in ([[exactOrigin, secondOrigin], [plainHttp, secondOrigin]] : List (List OriginSample)) do
-    let policy : Policy :=
-      { bindingCookieName := some (units "spoonbill_binding"),
-        sessionCookieName := some (units "spoonbill_session"), allowedOrigins := some origins,
-        secureCookies := true, cookieMaxAgeSeconds := 3600,
-        logoutRedirect := .some (some (redirectSample "/" true)) }
-    out := out.push (row ["errors", str (units "spoonbill_binding"), str (units "spoonbill_session"),
-      originSet (some origins), bool true, long 3600, rawOption (fun value => str value.text)
-        (.some (some (redirectSample "/" true))), rules (policy.errors.map policyError)])
-  -- Each lifetime and each cookie name at its bounds, with every other setting valid.
-  let standardBinding : Option Str := some (units "spoonbill_binding")
-  let standardSession : Option Str := some (units "spoonbill_session")
-  let alone (bindingName sessionName : Option Str) (maxAge : Int) : String :=
-    let policy : Policy :=
-      { bindingCookieName := bindingName, sessionCookieName := sessionName,
-        allowedOrigins := some [exactOrigin], secureCookies := true, cookieMaxAgeSeconds := maxAge,
-        logoutRedirect := .some (some (redirectSample "/" true)) }
-    row ["errors", nullable str bindingName, nullable str sessionName, originSet (some [exactOrigin]),
-      bool true, long maxAge, rawOption (fun value => str value.text) (.some (some (redirectSample "/" true))),
-      rules (policy.errors.map policyError)]
-  for maxAge in ([1, 0, -1, 31536000, 31536001] : List Int) do
-    out := out.push (alone standardBinding standardSession maxAge)
-  for name in ([some (units "b"), some (List.replicate 80 97), some (List.replicate 81 97)] :
+  -- `CookieName.parse` and its constructor: each sample, each length at its bounds, and every
+  -- character in the first and in the last place.
+  let cookieRow (value : Option Str) : Array String :=
+    #[row ["cookieName", nullable str value,
+        match CookieName.parse value with
+        | some name => "ok:" ++ str name.text
+        | none => "err:InvalidCookieName"],
+      row ["constructCookieName", nullable str value, orThrows (fun name => str name.text) (CookieName.parse value)]]
+  for value in ([none, some [], some (units "spoonbill_binding"), some (units "__Host-binding"),
+      some (units "deviceId"), some (List.replicate 80 97), some (List.replicate 81 97), some (units "bad name"),
+      some (units "a;b"), some (units "a=b"), some (units "a,b"), some (units "a.b"), some [233]] :
       List (Option Str)) do
-    out := out.push (alone name standardSession 3600)
-    out := out.push (alone standardBinding name 3600)
-  -- Every character in the first and in the last place of each cookie name. A cookie header
-  -- separates on `;`, `=`, `,` and the space, and no name may hold one of them.
+    out := out ++ cookieRow value
   for unit in everyCharacter do
-    for name in ([[unit, 120], [120, unit]] : List Str) do
-      out := out.push (alone (some name) standardSession 3600)
-      out := out.push (alone standardBinding (some name) 3600)
-  let scopes : List (Option ScopeText) :=
-    [some ⟨some (units "realm"), some (units "browser")⟩, none, some ⟨none, some (units "browser")⟩,
-      some ⟨some (units "realm"), some []⟩, some ⟨some (units "realm"), some (List.replicate 96 97)⟩,
-      some ⟨some (units "realm"), some (List.replicate 97 97)⟩,
-      some ⟨some (units "bad scope"), some (units "browser")⟩,
-      some ⟨some (units "a.b-c_D9"), some (units "browser")⟩,
-      -- Each part at its shortest, and the realm at its longest and one past it.
-      some ⟨some (units "r"), some (units "browser")⟩, some ⟨some (units "realm"), some (units "b")⟩,
-      some ⟨some (List.replicate 96 97), some (units "browser")⟩,
-      some ⟨some (List.replicate 97 97), some (units "browser")⟩,
-      -- What the rows above have for one part only: an empty realm, a missing namespace, a
-      -- namespace with a space, and the full stop, the last letters and the zero in each part.
-      some ⟨some [], some (units "browser")⟩, some ⟨some (units "realm"), none⟩,
-      some ⟨some (units "realm"), some (units "bad scope")⟩,
-      some ⟨some (units "Zz.0"), some (units "browser")⟩, some ⟨some (units "realm"), some (units "Zz.0")⟩]
-  let settings : List (Option Str × Option (List OriginSample) × Option Redirect) :=
-    [(some (units "spoonbill_binding"), some [exactOrigin], some (redirectSample "/" true)),
-      (some (units "deviceId"), some [exactOrigin], some (redirectSample "/" true)),
-      (some (units "spoonbill_binding"), none, some (redirectSample "/" true)),
-      (some (units "spoonbill_binding"), some [exactOrigin], none)]
-  for scope in scopes do
-    for pending in ([256, 0, -1, 1] : List Int) do
-      for percent in ([80, 0, 1, 99, 100, -1] : List Int) do
-        for (bindingName, origins, redirect) in settings do
-          out := out ++ configurationRows scope bindingName standardSession origins true 3600 redirect pending percent
-  -- Every character in the first and in the last place of each part of a scope, and of each
-  -- cookie name as the factory and the constructor take it.
-  let standardScope : Option ScopeText := some ⟨some (units "realm"), some (units "browser")⟩
+    for value in ([[unit], [unit, 120], [120, unit]] : List Str) do
+      out := out ++ cookieRow (some value)
+  -- `OriginRelativePath.parse` and its constructor: each sample, and every character in the first place,
+  -- after the slash, in a query, in a fragment, and in each place of an escape.
+  let pathRow (value : Option Str) : Array String :=
+    #[row ["path", nullable str value,
+        match RelativePath.parse value with
+        | some path => "ok:" ++ str path.text
+        | none => "err:InvalidLogoutRedirect"],
+      row ["constructPath", nullable str value, orThrows (fun path => str path.text) (RelativePath.parse value)]]
+  out := out ++ pathRow none
+  for value in pathSamples do
+    out := out ++ pathRow (some value)
+  for unit in everyCharacter do
+    for value in ([[unit], [unit, 97], [47, unit], [47, unit, 97], [47, 97, 63, unit], [47, 97, 35, unit],
+        [47, 37, unit, 48], [47, 37, 48, unit], [47, 37, 52, 49, unit]] : List Str) do
+      out := out ++ pathRow (some value)
+  -- `equals` of two cookie names, and of two paths, that `parse` built: the refusal of a text that is
+  -- none, or whether the two are equal. Each differs alone in its first and in its last character,
+  -- so every character of either text decides a row.
+  let sameRow (operation refusal : String) (parse : Option Str → Option Str) (left right : Str) : String :=
+    row [operation, str left, str right,
+      match parse (some left), parse (some right) with
+      | some first, some second => "ok:" ++ bool (sameName first second)
+      | _, _ => "err:" ++ refusal]
+  let cookieText (value : Option Str) : Option Str := (CookieName.parse value).map (·.text)
+  let pathText (value : Option Str) : Option Str := (RelativePath.parse value).map (·.text)
+  for (left, right) in ([(units "ab", units "ab"), (units "ab", units "ac"), (units "a", units "ab"),
+      (units "ab", units "AB")] : List (Str × Str)) do
+    out := out.push (sameRow "cookieNameEquals" "InvalidCookieName" cookieText left right)
+    out := out.push (sameRow "pathEquals" "InvalidLogoutRedirect" pathText (47 :: left) (47 :: right))
+  for unit in everyCharacter do
+    for (left, right) in ([([unit, 98], units "ab"), ([97, unit], units "ab"), (units "ab", [unit, 98]),
+        (units "ab", [97, unit])] : List (Str × Str)) do
+      out := out.push (sameRow "cookieNameEquals" "InvalidCookieName" cookieText left right)
+    for (left, right) in ([([unit, 97, 98], units "/ab"), ([47, 97, unit], units "/ab"), (units "/ab", [unit, 97, 98]),
+        (units "/ab", [47, 97, unit])] : List (Str × Str)) do
+      out := out.push (sameRow "pathEquals" "InvalidLogoutRedirect" pathText left right)
+  -- `equals` of the name `ab` and of the path `/ab` for each kind of argument: a value of its kind
+  -- (`value:` and its text), a missing reference, and its own text.
+  for (operation, own, other) in ([("cookieNameEqualsAny", units "ab", units "ac"),
+      ("pathEqualsAny", units "/ab", units "/ac")] : List (String × Str × Str)) do
+    for (cell, argument) in ([("value:" ++ str own, .name own), ("value:" ++ str other, .name other),
+        ("null", .other), ("text", .other)] : List (String × NameArgument)) do
+      out := out.push (row [operation, cell, bool (nameEqualsAny own argument)])
+  -- `BrowserProviderScope.parse` and its constructor: each sample, and every character in the first
+  -- and in the last place of each part.
+  let scopeRow (scope : ScopeText) : Array String :=
+    #[row ["scope", nullable str scope.realm, nullable str scope.cookieNamespace,
+        match Scope.parse scope with
+        | some made => "ok:" ++ str made.realm ++ "~" ++ str made.cookieNamespace
+        | none => "err:InvalidScope"],
+      row ["constructScope", nullable str scope.realm, nullable str scope.cookieNamespace,
+        orThrows (fun made => str made.realm ++ "~" ++ str made.cookieNamespace) (Scope.parse scope)]]
+  for scope in scopeSamples do
+    out := out ++ scopeRow scope
   for unit in everyCharacter do
     for part in ([[unit, 120], [120, unit]] : List Str) do
-      for scope in ([⟨some part, some (units "browser")⟩, ⟨some (units "realm"), some part⟩] : List ScopeText) do
-        out := out ++ configurationRows (some scope) standardBinding standardSession (some [exactOrigin]) true
-          3600 (some (redirectSample "/" true)) 256 80
-      out := out ++ configurationRows standardScope (some part) standardSession (some [exactOrigin]) true
-        3600 (some (redirectSample "/" true)) 256 80
-      out := out ++ configurationRows standardScope standardBinding (some part) (some [exactOrigin]) true
-        3600 (some (redirectSample "/" true)) 256 80
-  -- One setting alone. Each row differs from the standard configuration in one setting of the
-  -- policy, and that one breaks a rule: a factory that took the standard value in its place
-  -- would accept the row. The origins differ as one set, and as each of two origins.
-  let standardRedirect : Option Redirect := some (redirectSample "/" true)
-  for origins in ([[plainHttp], [exactOrigin, secondOrigin], [plainHttp, secondOrigin],
-      [exactOrigin, plainHttp]] : List (List OriginSample)) do
-    out := out ++ configurationRows standardScope standardBinding standardSession (some origins) true 3600
-      standardRedirect 256 80
-  out := out ++ configurationRows standardScope standardBinding standardSession (some [exactOrigin]) false 3600
-    standardRedirect 256 80
-  out := out ++ configurationRows standardScope standardBinding standardSession (some [exactOrigin]) true 0
-    standardRedirect 256 80
-  out := out ++ configurationRows standardScope standardBinding standardSession (some [exactOrigin]) true 3600
-    (some (redirectSample "//evil.example" false)) 256 80
-  -- Valid settings in which every value differs from its default and from the other values. A
-  -- factory that replaced one of them, or took one for another, would return other settings than
-  -- it was given. The cookies are secure, then not secure on a loopback origin.
-  let ownScope : Option ScopeText := some ⟨some (units "tenant"), some (units "portal")⟩
-  for (secure, origins, maxAge) in ([(true, some [exactOrigin, secondOrigin], 60),
-      (false, some [loopbackHttp], 31536000), (true, some [secondOrigin], 1)] :
-      List (Bool × Option (List OriginSample) × Int)) do
-    out := out ++ configurationRows ownScope (some (units "bind_cookie")) (some (units "sess_cookie")) origins
-      secure maxAge (some (redirectSample "/home" true)) 7 42
-  -- And one broken rule of the policy at a time, seen through the factory.
-  out := out ++ configurationRows ownScope standardBinding standardSession (some [exactOrigin]) true 0
-    (some (redirectSample "/" true)) 256 80
-  out := out ++ configurationRows ownScope standardBinding standardBinding (some [exactOrigin]) true 3600
-    (some (redirectSample "/" true)) 256 80
-  out := out ++ configurationRows ownScope standardBinding standardSession (some [plainHttp]) false 3600
-    (some (redirectSample "/" true)) 256 80
+      out := out ++ scopeRow ⟨some part, some (units "browser")⟩
+      out := out ++ scopeRow ⟨some (units "realm"), some part⟩
   return out
 
 end SpoonbillCore.Tables

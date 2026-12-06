@@ -1,6 +1,7 @@
 package spoonbill.standalone
 
 import java.io.ByteArrayOutputStream
+import spoonbill.core.auth.BrowserPolicy
 import java.net.{InetSocketAddress, Socket, SocketException}
 import java.nio.charset.StandardCharsets.US_ASCII
 import java.util.UUID
@@ -52,7 +53,7 @@ final class StandaloneChunkedAuthenticationSpec extends AnyFlatSpec with Matcher
         Future.failed(new IllegalStateException("Unused WebSocket"))
     }
     private val completion = AuthenticationCompletionConfig[Future](
-      "binding", "session", Set("http://localhost"), false, 60,
+      BrowserPolicy.parse("binding", "session", Set("http://localhost"), false, 60, None).toOption.get,
       (handle, supplied) => Future.successful {
         delivered.incrementAndGet()
         deliveredHandle.set(handle)

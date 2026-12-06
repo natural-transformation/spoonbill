@@ -15,6 +15,9 @@ val sessionSupport = file("../performance-support").getAbsoluteFile
 val localSessionLayout =
   if (file("../../modules/spoonbill/src/main/scala/spoonbill/server/SessionMode.scala").isFile) "session-mode"
   else "separate-session-fields"
+val localPolicyLayout =
+  if (file("../../modules/core/src/main/scala/spoonbill/core/auth/BrowserPolicy.scala").isFile) "browser-policy"
+  else "configuration-fields"
 val localVaultLayout =
   if (file("../../modules/spoonbill/src/main/scala/spoonbill/security/CredentialVault.scala").isFile) "credential-vault"
   else "jdbc-credential-vault"
@@ -43,7 +46,8 @@ lazy val v8 = project
       before12Aliases,
       beforeOwnershipMode / "SerialJdbc.scala",
       sessionSupport / "separate-session-fields" / "configureBrowser.scala",
-      sessionSupport / "jdbc-credential-vault" / "vault.scala"
+      sessionSupport / "jdbc-credential-vault" / "vault.scala",
+      sessionSupport / "configuration-fields" / "configuration.scala"
     ),
     libraryDependencies ++= Seq(
       "com.natural-transformation" %% "spoonbill-pekko"         % "8.0.1",
@@ -60,7 +64,8 @@ lazy val local = project
       localOwnershipLayout / "SerialJdbc.scala",
       localOwnershipLayout / "ConcurrentJdbc.scala",
       sessionSupport / localSessionLayout / "configureBrowser.scala",
-      sessionSupport / localVaultLayout / "vault.scala"
+      sessionSupport / localVaultLayout / "vault.scala",
+      sessionSupport / localPolicyLayout / "configuration.scala"
     ),
     // Uncached: the listing is rewritten by prepare.sh, and sbt 2 would otherwise restore
     // an earlier classpath from its cache.

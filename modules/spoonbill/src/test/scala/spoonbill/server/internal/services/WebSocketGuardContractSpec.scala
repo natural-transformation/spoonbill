@@ -1,6 +1,7 @@
 package spoonbill.server.internal.services
 
 import java.util.concurrent.atomic.AtomicInteger
+import spoonbill.core.auth.BrowserPolicy
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, Future}
@@ -131,11 +132,10 @@ final class WebSocketGuardContractSpec extends AnyFlatSpec with Matchers {
     val config = SpoonbillServiceConfig[Future, String, Any](
       stateLoader = StateLoader.default[Future, String]("initial"),
       sessionMode = SessionMode.CustomGuard(control, completion = Some(AuthenticationCompletionConfig[Future](
-        bindingCookieName = "test-binding",
-        sessionCookieName = "test-session",
-        allowedOrigins = Set("http://localhost"),
-        secureCookies = false,
-        cookieMaxAgeSeconds = 60L,
+        policy = BrowserPolicy
+          .parse("test-binding", "test-session", Set("http://localhost"), false, 60L, None)
+          .toOption
+          .get,
         deliver = (_, _) => Future.successful(None),
         logout = (_, _) => Future.unit
       )))

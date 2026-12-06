@@ -1,6 +1,7 @@
 package spoonbill.zio.http
 
 import java.nio.charset.StandardCharsets
+import spoonbill.core.auth.BrowserPolicy
 import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -200,11 +201,10 @@ final class ZioHttpLifecycleSpec extends AnyFlatSpec with Matchers {
       }
     }
     val completion = AuthenticationCompletionConfig[AppTask](
-      bindingCookieName = "test-binding",
-      sessionCookieName = "test-session",
-      allowedOrigins = Set("http://localhost"),
-      secureCookies = false,
-      cookieMaxAgeSeconds = 60L,
+      policy = BrowserPolicy
+        .parse("test-binding", "test-session", Set("http://localhost"), false, 60L, None)
+        .toOption
+        .get,
       deliver = (_, _) => ZIO.succeed(None),
       logout = (_, _) => ZIO.unit
     )

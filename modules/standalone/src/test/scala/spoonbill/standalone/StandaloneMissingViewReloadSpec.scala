@@ -1,6 +1,7 @@
 package spoonbill.standalone
 
 import java.net.InetSocketAddress
+import spoonbill.core.auth.BrowserPolicy
 import java.net.URI
 import java.net.http.{HttpClient, WebSocket}
 import java.nio.ByteBuffer
@@ -56,11 +57,10 @@ final class StandaloneMissingViewReloadSpec extends AnyFlatSpec with Matchers {
     val storage = StateStorage.ephemeral[Future, String](16)
     val rebuilds = new AtomicInteger(0)
     val completion = AuthenticationCompletionConfig[Future](
-      bindingCookieName = "test-binding",
-      sessionCookieName = "test-session",
-      allowedOrigins = Set("http://localhost"),
-      secureCookies = false,
-      cookieMaxAgeSeconds = 60L,
+      policy = BrowserPolicy
+        .parse("test-binding", "test-session", Set("http://localhost"), false, 60L, None)
+        .toOption
+        .get,
       deliver = (_, _) => Future.successful(None),
       logout = (_, _) => Future.unit
     )

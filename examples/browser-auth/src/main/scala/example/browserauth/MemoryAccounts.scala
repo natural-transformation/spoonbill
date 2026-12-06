@@ -89,8 +89,14 @@ final class MemoryAccounts[F[_]](
   val browser = new BrowserAuthentication[F, Page, Principal](
     provider,
     Presentation.policy,
-    BrowserConfiguration.create(provider.scope, Set(origin), secureCookies = origin.startsWith("https://"))
-      .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity),
+    BrowserConfiguration
+      .parse(
+        provider.scope.realm,
+        provider.scope.cookieNamespace,
+        Set(origin),
+        secureCookies = origin.startsWith("https://")
+      )
+      .fold(errors => throw new IllegalArgumentException(errors.map(_.message).mkString("; ")), identity),
     clock = clock,
     sensitiveAccess = view =>
       view.identity.sessionId.map { session =>

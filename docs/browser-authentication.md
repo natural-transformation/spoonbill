@@ -22,11 +22,12 @@ integrations when upgrading.
 ## Install the coordinator
 
 `F` is the application effect, `S` is ordinary immutable presentation, and `P` is
-the application's principal. This helper returns configuration errors to the caller.
+the application's principal. This helper returns configuration errors to the caller:
+each is a `BrowserConfigurationError`, and its `message` says which rule the settings break.
 
 ```scala
 import spoonbill.auth.*
-import spoonbill.core.auth.BrowserConfiguration
+import spoonbill.core.auth.{BrowserConfiguration, BrowserConfigurationError}
 import spoonbill.effect.Effect
 import spoonbill.server.{SessionMode, SpoonbillServiceConfig}
 
@@ -35,13 +36,14 @@ def install[F[_]: Effect, S, P, M](
   presentation: BrowserPresentation[S, P],
   base: SpoonbillServiceConfig[F, S, M],
   httpsOrigin: String
-): Either[Vector[String], (BrowserAuthentication[F, S, P], SpoonbillServiceConfig[F, S, M])] =
-  BrowserConfiguration.create(provider.scope, Set(httpsOrigin)).map { configuration =>
-    val browser = new BrowserAuthentication[F, S, P](
-      provider, presentation, configuration, reporter = base.reporter
-    )
-    val service = base.copy(sessionMode = SessionMode.BrowserAuth(browser.bundle()))(base.executionContext)
-    browser -> service
+): Either[Vector[BrowserConfigurationError], (BrowserAuthentication[F, S, P], SpoonbillServiceConfig[F, S, M])] =
+  BrowserConfiguration.parse(provider.scope.realm, provider.scope.cookieNamespace, Set(httpsOrigin)).map {
+    configuration =>
+      val browser = new BrowserAuthentication[F, S, P](
+        provider, presentation, configuration, reporter = base.reporter
+      )
+      val service = base.copy(sessionMode = SessionMode.BrowserAuth(browser.bundle()))(base.executionContext)
+      browser -> service
   }
 ```
 
@@ -76,6 +78,19 @@ insecure HTTP only for loopback origins (`localhost`, `127.0.0.1` or `[::1]`).
 Scope must match the
 provider's realm and cookie namespace. Cookie names, origins, WebSocket settings
 and provider capabilities are checked before serving requests.
+
+The logout redirect is a path on the page's own origin: one leading `/`, no
+second one right after it, and only the ASCII characters of a path, a query
+and a fragment as RFC 3986 writes them, with at most one `#`. Escape every
+other character: `/caf%C3%A9` for `/café`, and `%5B` and `%5D` for brackets.
+
+`BrowserConfiguration.parse` reads these settings as texts. The cookie names,
+the origins, the cookie lifetime and the logout redirect make up a
+`BrowserPolicy`, which a configuration holds as `configuration.policy`. A
+custom guard gives its `AuthenticationCompletionConfig` a policy too, built
+with `BrowserPolicy.parse` or `BrowserPolicy.create`, so the completion
+transport checks the same rules as browser authentication. Its policy may hold
+no logout redirect; logout then answers `204 No Content`.
 
 Ordinary HTTP forms opt into native browser submission through
 `ActionForms.nativeSubmit`. For example, the shared `Application[F]` signs out

@@ -3,17 +3,19 @@ import SpoonbillCore.SensitivePresentation
 import SpoonbillCore.BrowserOrigin
 
 /-!
-# Browser policy and configuration
+# Browser policy: names, paths and scopes
 
-Model of `BrowserPolicyValidation.scala` and of `BrowserConfiguration` and
+Model of the rules that `BrowserPolicy.scala` builds on: `CookieName`,
+`OriginRelativePath`, the token rule of `BrowserPolicy.validToken`, and
 `BrowserProviderScope` in `BrowserConfiguration.scala`, together with the
 name rule of `RegionId` and `Purpose` (`SensitivePresentation.scala`).
+`BrowserPolicy/Configuration.lean` models the policy and the configuration
+that hold them.
 
-The rules on names, tokens and origins read characters, so their models read
-code units; the origin is the model of `BrowserOrigin.lean`. The rule on the
-logout redirect reads what `java.net.URI` parsed: its model holds whether the
-JDK parses the text without a scheme and an authority, and the tables check
-that for each sample text.
+The rules on names, tokens, origins and paths read characters, so their
+models read code units; the origin is the model of `BrowserOrigin.lean`. The
+rule on the logout redirect reads characters only, as the Scala code does: no
+URI parser of the JDK takes part.
 -/
 
 namespace SpoonbillCore.BrowserPolicy
@@ -62,11 +64,11 @@ instance {α : Type} (property : α → Prop) [DecidablePred property] (value : 
     decidable_of_iff (property present)
       ⟨fun holds => ⟨present, rfl, holds⟩, fun ⟨_, same, holds⟩ => by cases same; exact holds⟩
 
-/-- `BrowserPolicyValidation.token`: exactly 43 characters of `[A-Za-z0-9_-]`. -/
+/-- `BrowserPolicy.validToken`: exactly 43 characters of `[A-Za-z0-9_-]`. -/
 def IsToken (value : Option Str) : Prop :=
   Present (fun text => text.length = 43 ∧ ∀ unit ∈ text, TokenChar unit) value
 
-/-- `cookieName`: 1 to 80 characters of `[A-Za-z0-9_-]`. -/
+/-- `CookieName.valid`: 1 to 80 characters of `[A-Za-z0-9_-]`. -/
 def IsCookieName (value : Option Str) : Prop :=
   Present (fun text => 0 < text.length ∧ text.length ≤ 80 ∧ ∀ unit ∈ text, TokenChar unit) value
 
@@ -128,7 +130,7 @@ def nameEqualsAny (name : Str) : NameArgument → Bool
   | .name value => sameName name value
   | .other => false
 
-/-- `BrowserProviderScope` as the JVM passes it, with its two parts as texts. -/
+/-- The two parts of a `BrowserProviderScope` as texts, as `parse` and the constructor take them. -/
 structure ScopeText where
   realm : Option Str
   cookieNamespace : Option Str
@@ -139,6 +141,40 @@ def IsScope (scope : Option ScopeText) : Prop :=
   Present (fun present => IsScopePart present.realm ∧ IsScopePart present.cookieNamespace) scope
 
 instance (scope : Option ScopeText) : Decidable (IsScope scope) := by unfold IsScope; infer_instance
+
+/-- A `BrowserProviderScope`: two parts that the rule accepts, as its constructor builds one. -/
+structure Scope where
+  realm : Str
+  cookieNamespace : Str
+  valid : IsScopePart (some realm) ∧ IsScopePart (some cookieNamespace)
+  deriving DecidableEq, Repr
+
+/--
+`BrowserProviderScope.parse` and the constructor: the scope, or `none` where
+`parse` reports `InvalidScope` and the constructor throws.
+-/
+def Scope.parse (text : ScopeText) : Option Scope :=
+  match text with
+  | { realm := some realm, cookieNamespace := some cookieNamespace } =>
+    if valid : IsScopePart (some realm) ∧ IsScopePart (some cookieNamespace) then
+      some { realm, cookieNamespace, valid }
+    else none
+  | _ => none
+
+/-- A cookie name, as the constructor of `CookieName` builds one. -/
+structure CookieName where
+  text : Str
+  valid : IsCookieName (some text)
+  deriving DecidableEq, Repr
+
+/--
+`CookieName.parse` and the constructor: the name, or `none` where `parse`
+reports `InvalidCookieName` and the constructor throws.
+-/
+def CookieName.parse (value : Option Str) : Option CookieName :=
+  match value with
+  | some text => if valid : IsCookieName (some text) then some { text, valid } else none
+  | none => none
 
 /-! ## Origins and the logout redirect -/
 
@@ -156,30 +192,64 @@ instance (text : Option Str) (secureCookies : Bool) : Decidable (IsOrigin text s
   unfold IsOrigin
   split <;> infer_instance
 
-/-- A logout redirect: its text, and whether `java.net.URI` parses it without scheme and authority. -/
-structure Redirect where
+/--
+`OriginRelativePath.allowed`: an unreserved character (a letter, a digit,
+`-`, `.`, `_` or `~`), a sub-delimiter (`!$&'()*+,;=`), or one of `:@/?#`.
+-/
+def PathChar (unit : Nat) : Prop :=
+  Lower unit ∨ Upper unit ∨ Digit unit ∨
+    unit ∈ [45, 46, 95, 126, 33, 36, 38, 39, 40, 41, 42, 43, 44, 59, 61, 58, 64, 47, 63, 35]
+
+/-- `OriginRelativePath.hex`: a hex digit in either case. -/
+def HexChar (unit : Nat) : Prop := Digit unit ∨ (97 ≤ unit ∧ unit ≤ 102) ∨ (65 ≤ unit ∧ unit ≤ 70)
+
+instance (unit : Nat) : Decidable (PathChar unit) := by unfold PathChar; infer_instance
+
+instance (unit : Nat) : Decidable (HexChar unit) := by unfold HexChar; infer_instance
+
+/--
+`OriginRelativePath.characters`: every character is one that the rule
+allows, and every `%` starts an escape of two hex digits.
+-/
+def pathCharacters : Str → Bool
+  | [] => true
+  | 37 :: high :: low :: rest => decide (HexChar high) && decide (HexChar low) && pathCharacters rest
+  | 37 :: _ => false
+  | unit :: rest => decide (PathChar unit) && pathCharacters rest
+
+/--
+`OriginRelativePath.valid`: one leading slash and no second one after it, at
+most one `#`, and the characters of a path, a query and a fragment.
+-/
+def IsRelativePath (value : Option Str) : Prop :=
+  Present
+    (fun text => text.head? = some 47 ∧ text.take 2 ≠ [47, 47] ∧ text.count 35 ≤ 1 ∧ pathCharacters text = true)
+    value
+
+instance (value : Option Str) : Decidable (IsRelativePath value) := by
+  unfold IsRelativePath; infer_instance
+
+/-- An origin-relative path, as the constructor of `OriginRelativePath` builds one. -/
+structure RelativePath where
   text : Str
-  parsesRelative : Bool
+  valid : IsRelativePath (some text)
   deriving DecidableEq, Repr
 
 /--
-`originRelativePath`: one leading slash and no second one after it, no
-backslash, no character at or below the space, and no scheme or authority for
-`java.net.URI`.
+`OriginRelativePath.parse` and the constructor: the path, or `none` where
+`parse` reports `InvalidLogoutRedirect` and the constructor throws.
 -/
-def IsRelativePath (value : Option Redirect) : Prop :=
-  Present
-    (fun redirect =>
-      redirect.text.head? = some 47 ∧ redirect.text.take 2 ≠ [47, 47] ∧
-      (∀ unit ∈ redirect.text, unit ≠ 92 ∧ 32 < unit) ∧ redirect.parsesRelative = true)
-    value
+def RelativePath.parse (value : Option Str) : Option RelativePath :=
+  match value with
+  | some text => if valid : IsRelativePath (some text) then some { text, valid } else none
+  | none => none
 
-instance (value : Option Redirect) : Decidable (IsRelativePath value) := by
-  unfold IsRelativePath; infer_instance
+/-- `OriginRelativePath.Root`: the path `/`. -/
+def RelativePath.root : RelativePath := { text := [47], valid := by decide }
 
-/-! ## The rules of `BrowserPolicyValidation.errors` -/
+/-! ## The rules of a policy -/
 
-/-- One rule of `errors`, in the order of its messages. -/
+/-- One rule of a policy, in the order of `BrowserPolicyError`. -/
 inductive PolicyError where
   | cookieName
   | sameNames
@@ -201,113 +271,5 @@ def hostPrefix : Str := [95, 95, 72, 111, 115, 116, 45]
 def HasHostPrefix (name : Option Str) : Prop := Present (fun text => text.take 7 = hostPrefix) name
 
 instance (name : Option Str) : Decidable (HasHostPrefix name) := by unfold HasHostPrefix; infer_instance
-
-/-- The inputs of `errors`. A missing origin set is `none`; a missing origin is `none`. -/
-structure Policy where
-  bindingCookieName : Option Str
-  sessionCookieName : Option Str
-  allowedOrigins : Option (List (Option Str))
-  secureCookies : Bool
-  cookieMaxAgeSeconds : Int
-  logoutRedirect : RawOption Redirect
-  deriving DecidableEq, Repr
-
-namespace Policy
-
-/-- `Option(allowedOrigins).getOrElse(Set.empty)` -/
-def origins (policy : Policy) : List (Option Str) := policy.allowedOrigins.getD []
-
-/-- `logoutRedirect == null || !logoutRedirect.forall(originRelativePath)`, negated. -/
-def RedirectOk (policy : Policy) : Prop :=
-  match policy.logoutRedirect with
-  | .null => False
-  | .none => True
-  | .some value => IsRelativePath value
-
-instance (policy : Policy) : Decidable policy.RedirectOk := by
-  unfold RedirectOk
-  cases policy.logoutRedirect <;> infer_instance
-
-/-- What a policy without errors satisfies: the negation of each rule. -/
-def Valid (policy : Policy) : Prop :=
-  (IsCookieName policy.bindingCookieName ∧ IsCookieName policy.sessionCookieName) ∧
-    policy.bindingCookieName ≠ policy.sessionCookieName ∧
-    (policy.bindingCookieName ≠ some deviceCookie ∧ policy.sessionCookieName ≠ some deviceCookie) ∧
-    (policy.secureCookies = false →
-      ¬HasHostPrefix policy.bindingCookieName ∧ ¬HasHostPrefix policy.sessionCookieName) ∧
-    (0 < policy.cookieMaxAgeSeconds ∧ policy.cookieMaxAgeSeconds ≤ 31536000) ∧
-    policy.origins ≠ [] ∧ (∀ origin ∈ policy.origins, IsOrigin origin policy.secureCookies) ∧
-    policy.RedirectOk
-
-/-- `BrowserPolicyValidation.errors`: one entry for each rule that the settings break, in order. -/
-def errors (policy : Policy) : List PolicyError :=
-  (if IsCookieName policy.bindingCookieName ∧ IsCookieName policy.sessionCookieName then [] else [.cookieName]) ++
-    (if policy.bindingCookieName = policy.sessionCookieName then [.sameNames] else []) ++
-    (if policy.bindingCookieName = some deviceCookie ∨ policy.sessionCookieName = some deviceCookie then
-      [.deviceCookie] else []) ++
-    (if policy.secureCookies = false ∧
-        (HasHostPrefix policy.bindingCookieName ∨ HasHostPrefix policy.sessionCookieName) then
-      [.hostPrefix] else []) ++
-    (if policy.cookieMaxAgeSeconds ≤ 0 ∨ 31536000 < policy.cookieMaxAgeSeconds then [.lifetime] else []) ++
-    (if policy.origins = [] then [.noOrigins] else []) ++
-    (if ∀ origin ∈ policy.origins, IsOrigin origin policy.secureCookies then [] else [.origin]) ++
-    (if policy.RedirectOk then [] else [.logoutRedirect])
-
-end Policy
-
-/-- One rule of `BrowserConfiguration.errors`: its own three, then the policy's. -/
-inductive ConfigurationError where
-  | scope
-  | pendingOperations
-  | warningPercent
-  | policy (rule : PolicyError)
-  deriving DecidableEq, Repr
-
-/--
-The fields of a `BrowserConfiguration`. Its logout redirect is a plain
-reference: it may be missing, but it is never an empty option.
--/
-structure Configuration where
-  scope : Option ScopeText
-  allowedOrigins : Option (List (Option Str))
-  bindingCookieName : Option Str
-  sessionCookieName : Option Str
-  secureCookies : Bool
-  cookieMaxAgeSeconds : Int
-  maxPendingOperations : Int
-  logoutRedirect : Option Redirect
-  capacityWarningPercent : Int
-  deriving DecidableEq, Repr
-
-namespace Configuration
-
-/--
-What `BrowserConfiguration.errors` gives to `BrowserPolicyValidation.errors`:
-its own settings, and `Some(logoutRedirect)`.
--/
-def policy (configuration : Configuration) : Policy :=
-  { bindingCookieName := configuration.bindingCookieName, sessionCookieName := configuration.sessionCookieName,
-    allowedOrigins := configuration.allowedOrigins, secureCookies := configuration.secureCookies,
-    cookieMaxAgeSeconds := configuration.cookieMaxAgeSeconds, logoutRedirect := .some configuration.logoutRedirect }
-
-/-- What a configuration without errors satisfies. -/
-def Valid (configuration : Configuration) : Prop :=
-  IsScope configuration.scope ∧ 0 < configuration.maxPendingOperations ∧
-    (0 < configuration.capacityWarningPercent ∧ configuration.capacityWarningPercent < 100) ∧
-    configuration.policy.Valid
-
-/-- `BrowserConfiguration.errors` -/
-def errors (configuration : Configuration) : List ConfigurationError :=
-  (if IsScope configuration.scope then [] else [.scope]) ++
-    (if configuration.maxPendingOperations ≤ 0 then [.pendingOperations] else []) ++
-    (if configuration.capacityWarningPercent ≤ 0 ∨ 100 ≤ configuration.capacityWarningPercent then
-      [.warningPercent] else []) ++
-    configuration.policy.errors.map .policy
-
-/-- `BrowserConfiguration.create`: the configuration, or its errors. The constructor checks the same rules. -/
-def create (configuration : Configuration) : Except (List ConfigurationError) Configuration :=
-  if configuration.errors = [] then .ok configuration else .error configuration.errors
-
-end Configuration
 
 end SpoonbillCore.BrowserPolicy
