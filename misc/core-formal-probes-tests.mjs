@@ -296,6 +296,7 @@ test('a probe started through a link runs, and refuses what it refuses when it i
     ['condition-sweep.mjs', ['99999'], /There is no drop 99999/],
     ['model-sweep.mjs', ['99999'], /There is no change 99999/],
     ['table-parts.mjs', ['--tables', '/no/such/directory'], /No tables in \/no\/such\/directory\./],
+    ['origin-soundness.mjs', ['--tables', '/no/such/directory'], /No policy table in \/no\/such\/directory\./],
   ]) {
     const result = throughLink(`misc/core-formal-probes/${program}`, ...options);
     assert.match(result.stderr, refusal, program);

@@ -23,6 +23,7 @@
 import {existsSync, readFileSync} from 'node:fs';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {holdDirectory} from './probe-kit.mjs';
 import {operationsOf, unitsOf} from './table-survey.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -102,6 +103,9 @@ function main() {
     refuse(`Unknown option: ${options[0] ?? '--tables without a directory'}. This check takes --tables <directory>.`);
   }
   const directory = given.length > 0 ? resolve(given[1]) : join(root, 'target/core-formal/tables');
+  // The tables of the checkout are marked while they are read, as table-parts.mjs marks them, so that
+  // the verification script does not clear them, and they are not read while the script prints them.
+  if (given.length === 0) holdDirectory('tables');
   const file = join(directory, 'browser-policy.tsv');
   if (!existsSync(file)) refuse(`No policy table in ${directory}. Run scripts/verify-core-formal.sh in the formal shell first.`);
   const texts = acceptedOrigins(readFileSync(file, 'utf8'));

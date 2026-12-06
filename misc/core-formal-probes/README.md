@@ -40,8 +40,9 @@ Each probe marks the directory that it uses with a file of the same name in
 `target/core-formal-locks/copy-for-scala-mutants.lock`, which holds the
 probe's process id. The marks are kept outside `target/core-formal`, so the
 script, as it clears that directory, never meets a mark that a probe writes
-at that moment. The probe of the tables marks `tables`, unless it is given
-tables elsewhere. The script marks `target/core-formal` with a file beside
+at that moment. The probe of the tables and the check of what a browser
+sends mark `tables`, unless they are given tables elsewhere. The script
+marks `target/core-formal` with a file beside
 it, `target/core-formal.lock`. A mark goes when its process ends.
 
 - While the process of a probe's mark runs, the script names the probe's
