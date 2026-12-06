@@ -21,7 +21,12 @@ class BrowserConfigurationSpec extends AnyFlatSpec with Matchers {
       "https://app.example#fragment",
       "http://app.example",
       "https://app.example:0",
-      "null"
+      "null",
+      // Not the form a browser sends: the default port, capitals, a last full stop, a long IPv6 form.
+      "https://app.example:443",
+      "https://APP.example",
+      "https://app.example.",
+      "https://[0:0:0:0:0:0:0:1]"
     ).foreach { origin =>
       BrowserConfiguration.create(scope, Set(origin)).isLeft shouldBe true
     }

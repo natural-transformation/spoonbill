@@ -53,13 +53,6 @@
   {
     "probe": "condition-sweep",
     "file": "auth/BrowserPolicyValidation.scala",
-    "source": "val scheme   = uri.getScheme == \"https\" || (!secureCookies && loopback && uri.getScheme == \"http\")",
-    "change": "loopback -> true",
-    "why": "The last condition of the rule asks for a loopback host again when the cookies are not secure."
-  },
-  {
-    "probe": "condition-sweep",
-    "file": "auth/BrowserPolicyValidation.scala",
     "source": "value != null && value.startsWith(\"/\") && !value.startsWith(\"//\") && !value.exists(c => c == '\\\\' || c <= ' ') &&",
     "change": "!value.exists(c => c == '\\\\' || c <= ' ') -> true",
     "why": "java.net.URI refuses a backslash, a space and a control character, and the rule asks it next."
@@ -173,14 +166,6 @@
   },
   {
     "probe": "model-sweep",
-    "file": "BrowserPolicy.lean",
-    "source": "(secureCookies = false ∧ parsed.host = some .loopback ∧ parsed.scheme = .http)) ∧",
-    "change": "parsed.host = some .loopback -> True",
-    "outcome": "passes",
-    "why": "The rule ends with: the cookies are secure, or the host is a loopback host. So without secure cookies the loopback host is asked for there again, and no origin tells this part from `True`. The Scala rule has the same two parts, and its record says the same."
-  },
-  {
-    "probe": "model-sweep",
     "file": "BrowserReplacement.lean",
     "source": "if (∃ ceremony, attempt.ceremony = some ceremony ∧ ceremony.phase ≠ .admitted) then .error .used",
     "change": "attempt.ceremony = some ceremony -> True",
@@ -210,5 +195,90 @@
     "change": "¬text.length ≤ maxLength -> False",
     "outcome": "passes",
     "why": "`parse` returns only a key that `apply` builds (`ViewKey.parse_closed`), and such a key has at most 192 characters (`ViewKey.key_length_le`). So a longer text is refused without this check too, as the records of the Scala bound say."
+  },
+  {
+    "probe": "model-sweep",
+    "file": "BrowserOrigin.lean",
+    "source": "def hexDigitValue (unit : Nat) : Nat := if unit ≤ 57 then unit - 48 else unit - 87",
+    "change": "57 -> 58",
+    "outcome": "passes",
+    "why": "`hexDigitValue` is applied only to the hex digits of a group (`hexGroup` checks them first). 58 is the colon, which is no hex digit, so no digit lies between the two bounds. `BrowserOrigin.hexValue_examples` reads 9 and 10, the two digits at the edge."
+  },
+  {
+    "probe": "boundary-sweep",
+    "file": "auth/BrowserOrigin.scala",
+    "source": "if (colon < 0) Right(rest -> None) else Right(rest.take(colon) -> Some(rest.drop(colon + 1)))",
+    "change": "< -> <=",
+    "why": "A colon at the first place leaves an empty host, and a host that starts with a colon is no domain name, IPv4 or IPv6 address either: both are refused as `Host`."
+  },
+  {
+    "probe": "boundary-sweep",
+    "file": "auth/BrowserOrigin.scala",
+    "source": "if (colon < 0) Right(rest -> None) else Right(rest.take(colon) -> Some(rest.drop(colon + 1)))",
+    "change": "0 -> 1",
+    "why": "A colon at the first place leaves an empty host, and a host that starts with a colon is no domain name, IPv4 or IPv6 address either: both are refused as `Host`."
+  },
+  {
+    "probe": "boundary-sweep",
+    "file": "auth/BrowserOrigin.scala",
+    "source": "Option.when(digits.nonEmpty && digits.length <= 5 && digits.head != '0' && digits.forall(isDigit))(digits.toInt)",
+    "change": "5 -> 6",
+    "why": "Six digits without a leading zero are at least 100000: above every port (65535) and every octet (255). The bound keeps `toInt` from reading more digits than an `Int` holds, and the row with eleven digits shows that."
+  },
+  {
+    "probe": "boundary-sweep",
+    "file": "auth/BrowserOrigin.scala",
+    "source": "private def labels(text: String): Vector[String] = text.split(\"\\\\.\", -1).toVector",
+    "change": "1 -> 2",
+    "why": "A negative limit of `split` keeps every empty part, as -1 does."
+  },
+  {
+    "probe": "boundary-sweep",
+    "file": "auth/BrowserOrigin.scala",
+    "source": "if head.length + tail.length <= 7",
+    "change": "<= -> <",
+    "why": "An accepted text is the shortest form of its groups, which writes `::` only for two or more zero groups. A `::` that stands for one group or for none reads as groups whose shortest form has no `::` there, so the comparison with the shortest form refuses the text whatever this bound says."
+  },
+  {
+    "probe": "boundary-sweep",
+    "file": "auth/BrowserOrigin.scala",
+    "source": "if head.length + tail.length <= 7",
+    "change": "7 -> 6",
+    "why": "An accepted text is the shortest form of its groups, which writes `::` only for two or more zero groups. A `::` that stands for one group or for none reads as groups whose shortest form has no `::` there, so the comparison with the shortest form refuses the text whatever this bound says."
+  },
+  {
+    "probe": "boundary-sweep",
+    "file": "auth/BrowserOrigin.scala",
+    "source": "if head.length + tail.length <= 7",
+    "change": "7 -> 8",
+    "why": "An accepted text is the shortest form of its groups, which writes `::` only for two or more zero groups. A `::` that stands for one group or for none reads as groups whose shortest form has no `::` there, so the comparison with the shortest form refuses the text whatever this bound says."
+  },
+  {
+    "probe": "condition-sweep",
+    "file": "auth/BrowserOrigin.scala",
+    "source": "if head.length + tail.length <= 7",
+    "change": "head.length + tail.length <= 7 -> true",
+    "why": "An accepted text is the shortest form of its groups, which writes `::` only for two or more zero groups. A `::` that stands for one group or for none reads as groups whose shortest form has no `::` there, so the comparison with the shortest form refuses the text whatever this bound says. More than eight groups are no shortest form of eight."
+  },
+  {
+    "probe": "boundary-sweep",
+    "file": "auth/BrowserOrigin.scala",
+    "source": "text.split(\":\", -1).toVector.foldLeft(Option(Vector.empty[Int])) { (read, group) =>",
+    "change": "1 -> 0",
+    "why": "A negative limit keeps every empty part, as -1 does; a limit of 0 drops empty parts at the end. A text with an empty group at its end, or after `::`, reads as groups whose shortest form is another text, so the comparison with the shortest form refuses it either way."
+  },
+  {
+    "probe": "boundary-sweep",
+    "file": "auth/BrowserOrigin.scala",
+    "source": "text.split(\":\", -1).toVector.foldLeft(Option(Vector.empty[Int])) { (read, group) =>",
+    "change": "1 -> 2",
+    "why": "A negative limit keeps every empty part, as -1 does; a limit of 0 drops empty parts at the end. A text with an empty group at its end, or after `::`, reads as groups whose shortest form is another text, so the comparison with the shortest form refuses it either way."
+  },
+  {
+    "probe": "condition-sweep",
+    "file": "auth/BrowserOrigin.scala",
+    "source": "(last.nonEmpty && last.forall(isDigit)) || (last.startsWith(\"0x\") && last.drop(2).forall(isHexDigit))",
+    "change": "last.nonEmpty -> true",
+    "why": "An empty last label is a host with a last full stop. Read as an IPv4 address it has an empty octet, and read as a domain name an empty label: it is refused as `Host` either way."
   }
 ]

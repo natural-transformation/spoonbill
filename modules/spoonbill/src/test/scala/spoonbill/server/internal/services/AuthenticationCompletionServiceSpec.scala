@@ -238,6 +238,12 @@ class AuthenticationCompletionServiceSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "reject an origin that no browser sends, which no request header could equal" in {
+    Vector("https://app.example:443", "https://APP.example", "https://app.example:").foreach { written =>
+      intercept[IllegalArgumentException](config(allowedOrigins = Set(written)))
+    }
+  }
+
   "logout" should "invoke the browser-bound callback before clearing the session cookie" in {
     val callback  = new AtomicReference[Option[(String, Option[BrowserSessionToken])]](None)
     val completed = new AtomicBoolean(false)

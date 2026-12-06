@@ -76,11 +76,14 @@ function fixture(records = [], settings = {}) {
     mkdirSync(directory, {recursive: true});
   }
   const probes = fileURLToPath(new URL('./core-formal-probes/', import.meta.url));
-  for (const file of ['probe-kit.mjs', 'sbt-session.mjs', 'scala-source.mjs', 'table-parts.mjs', 'table-survey.mjs', 'check-the-checks.sh']) {
+  for (const file of ['probe-kit.mjs', 'sbt-session.mjs', 'scala-source.mjs', 'table-parts.mjs', 'table-survey.mjs', 'check-the-checks.sh',
+    'origin-soundness.mjs']) {
     cpSync(join(probes, file), join(kit, file));
   }
   // The probe of the tables, with one table that it can judge and no records.
   writeFileSync(join(kit, 'unread-parts.json'), '[]');
+  // The check of what a browser sends, with no excused label.
+  writeFileSync(join(kit, 'origin-exceptions.json'), '[]');
   writeFileSync(join(home, 'target/core-formal/tables/sample.tsv'), 'check\tu1\tok\ncheck\tu2\trefused\n');
   // A folder of another tool, which can hold whole checkouts: no probe copies it.
   mkdirSync(join(home, '.claude/worktrees/other'), {recursive: true});
@@ -522,6 +525,14 @@ test('no probe starts while the verification script runs, nor a second run of th
       assert.match(tables.stderr, refusal);
       assert.ok(!existsSync(join(made.locks, 'tables.lock')));
 
+      writeFileSync(join(made.target, 'tables/browser-policy.tsv'), "origin\t'https://app.example\tok:Https~'app.example~null\n");
+      const origins = made.probe('origin-soundness.mjs');
+      assert.equal(origins.status, 2);
+      assert.match(origins.stderr, refusal);
+      assert.ok(!existsSync(join(made.locks, 'tables.lock')));
+      // The probe of the tables below judges every table it finds: this one has a row of one value.
+      rmSync(join(made.target, 'tables/browser-policy.tsv'));
+
       const checks = made.probe('check-the-checks.sh');
       assert.equal(checks.status, 2);
       assert.match(checks.stderr, refusal);
@@ -541,6 +552,11 @@ test('no probe starts while the verification script runs, nor a second run of th
       const read = made.probe('table-parts.mjs');
       assert.equal(read.status, 0, read.stderr);
       assert.ok(!existsSync(join(made.locks, 'tables.lock')), 'the probe of the tables removes its mark');
+      writeFileSync(join(made.target, 'tables/browser-policy.tsv'), "origin\t'https://app.example\tok:Https~'app.example~null\n");
+      const sent = made.probe('origin-soundness.mjs');
+      assert.equal(sent.status, 0, sent.stdout + sent.stderr);
+      assert.match(sent.stdout, /1 origins that the model accepts; 1 are sent as written/);
+      assert.ok(!existsSync(join(made.locks, 'tables.lock')), 'the check of what a browser sends removes its mark');
     } finally {
       gate.release();
       await gate.ended;

@@ -19,7 +19,7 @@ private[formal] object BrowserPolicyModel {
     "__Host- cookies require Secure"                                      -> "HostPrefix",
     "Invalid cookie lifetime"                                             -> "Lifetime",
     "Browser authentication requires explicit origins"                    -> "NoOrigins",
-    "Origins must be exact HTTPS origins; insecure mode is loopback only" -> "Origin",
+    "Origins must be exact HTTPS origins, written as a browser sends them; insecure mode is loopback only" -> "Origin",
     "Logout redirect must be an origin-relative path"                     -> "LogoutRedirect"
   )
 
@@ -36,30 +36,17 @@ private[formal] object BrowserPolicyModel {
   private def rules(messages: Vector[String], names: Map[String, String]): String =
     if (messages.isEmpty) "ok" else broken(messages, names)
 
-  private val loopbackHosts = Set("localhost", "127.0.0.1", "[::1]")
-
-  /**
-   * What the origin rule reads of a text once `java.net.URI` has parsed it. The
-   * model starts from these parts, so this row checks that the JDK gives them.
-   */
-  private def parts(text: String): String =
-    Try(new URI(text)).toOption.fold("none") { uri =>
-      val scheme = uri.getScheme match {
-        case "https" => "https"
-        case "http"  => "http"
-        case _       => "other"
-      }
-      val host = Option(uri.getHost).fold("none")(name => if (loopbackHosts(name)) "loopback" else "other")
-      Vector(
-        scheme,
-        host,
-        uri.getRawUserInfo != null,
-        Option(uri.getRawPath).forall(_.isEmpty),
-        uri.getRawQuery != null,
-        uri.getRawFragment != null,
-        uri.getPort
-      ).mkString("some:", "/", "")
+  /** An accepted origin: its scheme, its host and its port, separated by `~`, as `originParts` writes them. */
+  private def showOrigin(origin: BrowserOrigin): String = {
+    val scheme = origin.scheme match {
+      case OriginScheme.Https => "Https"
+      case OriginScheme.Http  => "Http"
     }
+    s"$scheme~${showString(origin.host)}~${origin.port.fold("null")(port => showString(port.toString))}"
+  }
+
+  // Scala's `private` does not reach the JVM: this is how Java code calls the constructor.
+  private val originConstructor = classOf[BrowserOrigin].getDeclaredConstructor(classOf[String])
 
   /**
    * A set of origins: `null` when it is missing, else `[` and its texts
@@ -162,7 +149,28 @@ private[formal] object BrowserPolicyModel {
         val ofPurpose = purpose.equals(argument(text => Purpose.parse(text).toOption.get, region)).toString
         if (ofRegion == ofPurpose) ofRegion else s"region $ofRegion, purpose $ofPurpose"
       },
-      "uri" ->(row => parts(nullable(row(0))(string))),
+      "origin" -> (row => showEither(BrowserOrigin.parse(nullable(row(0))(string)))(showOrigin)),
+      "constructOrigin" -> { row =>
+        val text = nullable(row(0))(string)
+        built(originConstructor.newInstance(Array[AnyRef](text)*).asInstanceOf[BrowserOrigin])(showOrigin)
+      },
+      "allowedWith" -> { row =>
+        val (text, secure) = (string(row(0)), boolean(row(1)))
+        BrowserOrigin.parse(text).fold(error => s"not an origin: $error", _.allowedWith(secure).toString)
+      },
+      // `equals` of `https://app.example`, called directly: an origin, a missing reference, or its
+      // text. Equal origins must also have equal hashes, or a map keyed by them loses its entries.
+      "originEqualsAny" -> { row =>
+        val origin = BrowserOrigin.parse("https://app.example").toOption.get
+        val argument: Any = row(0) match {
+          case s"origin:$text" => BrowserOrigin.parse(string(text)).toOption.get
+          case "null"          => null
+          case "text"          => "https://app.example"
+        }
+        if (!origin.equals(argument)) "false"
+        else if (origin.hashCode == argument.hashCode) "true"
+        else "equal, with another hash"
+      },
       "redirect" -> (row =>
         Try(new URI(string(row(0)))).toOption
           .exists(uri => uri.getScheme == null && uri.getRawAuthority == null)

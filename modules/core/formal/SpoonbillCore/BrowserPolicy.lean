@@ -1,5 +1,6 @@
 import SpoonbillCore.Prelude
 import SpoonbillCore.SensitivePresentation
+import SpoonbillCore.BrowserOrigin
 
 /-!
 # Browser policy and configuration
@@ -8,11 +9,11 @@ Model of `BrowserPolicyValidation.scala` and of `BrowserConfiguration` and
 `BrowserProviderScope` in `BrowserConfiguration.scala`, together with the
 name rule of `RegionId` and `Purpose` (`SensitivePresentation.scala`).
 
-The rules on names and tokens read characters, so their models read code
-units. The rules on origins and on the logout redirect read what
-`java.net.URI` parsed. The model starts there: a `Uri` holds the parts that
-the rule reads, and the tables check, for each sample text, that the JDK
-parses it into those parts.
+The rules on names, tokens and origins read characters, so their models read
+code units; the origin is the model of `BrowserOrigin.lean`. The rule on the
+logout redirect reads what `java.net.URI` parsed: its model holds whether the
+JDK parses the text without a scheme and an authority, and the tables check
+that for each sample text.
 -/
 
 namespace SpoonbillCore.BrowserPolicy
@@ -141,53 +142,19 @@ instance (scope : Option ScopeText) : Decidable (IsScope scope) := by unfold IsS
 
 /-! ## Origins and the logout redirect -/
 
-/-- `uri.getScheme`: exactly `https`, exactly `http`, or anything else (also none). -/
-inductive Scheme where
-  | https
-  | http
-  | other
-  deriving DecidableEq, Repr
-
-/-- `uri.getHost`: one of `localhost`, `127.0.0.1`, `[::1]`, or another host. -/
-inductive HostKind where
-  | loopback
-  | other
-  deriving DecidableEq, Repr
-
-/-- What the origin rule reads of a parsed `java.net.URI`. -/
-structure Uri where
-  scheme : Scheme
-  /-- `none` when `getHost` is `null`. -/
-  host : Option HostKind
-  /-- `getRawUserInfo != null` -/
-  userInfo : Bool
-  /-- `getRawPath` is `null` or empty. -/
-  pathEmpty : Bool
-  /-- `getRawQuery != null` -/
-  query : Bool
-  /-- `getRawFragment != null` -/
-  fragment : Bool
-  /-- `getPort`: `-1` when the text has none. -/
-  port : Int
-  deriving DecidableEq, Repr
-
 /--
-`origin`: an exact HTTPS origin, or with insecure cookies an HTTP or HTTPS
-origin on a loopback host. `none` is a text that `java.net.URI` refuses, or a
-missing one.
+`origin`: an origin as a browser writes it (`BrowserOrigin.parse`, modelled in
+`BrowserOrigin.lean`) that the cookie setting allows (`allowedWith`). A
+missing text is refused like any other.
 -/
-def IsOrigin (uri : Option Uri) (secureCookies : Bool) : Prop :=
-  Present
-    (fun parsed =>
-      (parsed.scheme = .https ∨
-        (secureCookies = false ∧ parsed.host = some .loopback ∧ parsed.scheme = .http)) ∧
-      parsed.host ≠ none ∧ parsed.userInfo = false ∧ parsed.pathEmpty = true ∧ parsed.query = false ∧
-      parsed.fragment = false ∧ (parsed.port = -1 ∨ (0 < parsed.port ∧ parsed.port ≤ 65535)) ∧
-      (secureCookies = true ∨ parsed.host = some .loopback))
-    uri
+def IsOrigin (text : Option Str) (secureCookies : Bool) : Prop :=
+  match BrowserOrigin.parse text with
+  | .ok origin => origin.AllowedWith secureCookies
+  | .error _ => False
 
-instance (uri : Option Uri) (secureCookies : Bool) : Decidable (IsOrigin uri secureCookies) := by
-  unfold IsOrigin; infer_instance
+instance (text : Option Str) (secureCookies : Bool) : Decidable (IsOrigin text secureCookies) := by
+  unfold IsOrigin
+  split <;> infer_instance
 
 /-- A logout redirect: its text, and whether `java.net.URI` parses it without scheme and authority. -/
 structure Redirect where
@@ -235,11 +202,11 @@ def HasHostPrefix (name : Option Str) : Prop := Present (fun text => text.take 7
 
 instance (name : Option Str) : Decidable (HasHostPrefix name) := by unfold HasHostPrefix; infer_instance
 
-/-- The inputs of `errors`. A missing origin set is `none`; an origin that is missing or does not parse is `none`. -/
+/-- The inputs of `errors`. A missing origin set is `none`; a missing origin is `none`. -/
 structure Policy where
   bindingCookieName : Option Str
   sessionCookieName : Option Str
-  allowedOrigins : Option (List (Option Uri))
+  allowedOrigins : Option (List (Option Str))
   secureCookies : Bool
   cookieMaxAgeSeconds : Int
   logoutRedirect : RawOption Redirect
@@ -248,7 +215,7 @@ structure Policy where
 namespace Policy
 
 /-- `Option(allowedOrigins).getOrElse(Set.empty)` -/
-def origins (policy : Policy) : List (Option Uri) := policy.allowedOrigins.getD []
+def origins (policy : Policy) : List (Option Str) := policy.allowedOrigins.getD []
 
 /-- `logoutRedirect == null || !logoutRedirect.forall(originRelativePath)`, negated. -/
 def RedirectOk (policy : Policy) : Prop :=
@@ -302,7 +269,7 @@ reference: it may be missing, but it is never an empty option.
 -/
 structure Configuration where
   scope : Option ScopeText
-  allowedOrigins : Option (List (Option Uri))
+  allowedOrigins : Option (List (Option Str))
   bindingCookieName : Option Str
   sessionCookieName : Option Str
   secureCookies : Bool

@@ -1,0 +1,6 @@
+[
+  {
+    "label": "xn--a",
+    "why": "The rule checks a label that starts with `xn--` as ASCII only, as `BrowserOrigin` says: it does not decode Punycode. `xn--a` is no valid Punycode, so a URL engine refuses an origin with it, and a browser sends none."
+  }
+]

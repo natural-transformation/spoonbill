@@ -125,11 +125,6 @@
     "to": "def threshold (limit atPercent : Int) : Int := ldiv (lmul limit atPercent) 100"
   },
   {
-    "file": "BrowserPolicy.lean",
-    "from": " ∧\n      (secureCookies = true ∨ parsed.host = some .loopback))",
-    "to": ")"
-  },
-  {
     "file": "Sha256Digest.lean",
     "from": "      some ((heap.allocate (heap.contents source)).1, { internal := (heap.allocate (heap.contents source)).2 })",
     "to": "      some (heap, { internal := source })"
@@ -253,5 +248,85 @@
     "file": "BrowserSlot.lean",
     "from": "        slot.handOff held now\n      else .error .denied",
     "to": "        slot.handOff held now\n      else .error .expired"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "  | .https => 443",
+    "to": "  | .https => 8443"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "      | unit :: digits => if unit = colon then .ok (rest.take (close + 1), some digits) else .error .host",
+    "to": "      | unit :: digits => if unit = colon then .ok (rest.take close, some digits) else .error .host"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "  | some (start, length) => written (groups.take start) ++ [colon, colon] ++ written (groups.drop (start + length))",
+    "to": "  | some (start, length) => written (groups.take start) ++ [colon] ++ written (groups.drop (start + length))"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "def hexText (value : Nat) : Str := (Nat.toDigits 16 value).map Char.toNat",
+    "to": "def hexText (value : Nat) : Str := (Nat.toDigits 10 value).map Char.toNat"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "def loopbackHosts : List Str := [localhost, [49, 50, 55, 46, 48, 46, 48, 46, 49], [91, 58, 58, 49, 93]]",
+    "to": "def loopbackHosts : List Str := [localhost, [49, 50, 55, 46, 48, 46, 48, 46, 49]]"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "  | .origin other => origin.text == other.text\n  | .other => false",
+    "to": "  | .origin other => origin.text == other.text\n  | .other => true"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "        some (head ++ List.replicate (8 - head.length - tail.length) 0 ++ tail)",
+    "to": "        some (head ++ tail ++ List.replicate (8 - head.length - tail.length) 0)"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "    if head = separator then [] :: splitOn separator tail",
+    "to": "    if head = separator then splitOn separator tail"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "  | none => .error .missing",
+    "to": "  | none => .error .scheme"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "    | none => .error .scheme",
+    "to": "    | none => .error .host"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "        if ValidHost host then (portOf scheme portText).map fun port => { scheme, host, port }\n        else .error .host",
+    "to": "        if ValidHost host then (portOf scheme portText).map fun port => { scheme, host, port }\n        else .error .port"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "    | none => .error .host",
+    "to": "    | none => .error .port"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "      | unit :: digits => if unit = colon then .ok (rest.take (close + 1), some digits) else .error .host",
+    "to": "      | unit :: digits => if unit = colon then .ok (rest.take (close + 1), some digits) else .error .port"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "then .ok (some digits) else .error .port",
+    "to": "then .ok (some digits) else .error .host"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "    | none => .error .port",
+    "to": "    | none => .error .host"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "  | none => .ok none",
+    "to": "  | none => .error .port"
   }
 ]
