@@ -51,7 +51,7 @@ private[jdbc] final class JdbcBrowserDelivery[F[_], P](context: JdbcBrowserConte
     ) { query =>
       scope(query); query.setObject(3, completionId)
       Using.resource(query.executeQuery()) { rows =>
-        if (rows.next()) Some(CeremonyId(rows.getObject(1, classOf[UUID]))) else None
+        if (rows.next()) Some(storedCeremonyId(rows.getObject(1, classOf[UUID]))) else None
       }
     }
     replacementId.foreach { id =>
@@ -74,7 +74,7 @@ private[jdbc] final class JdbcBrowserDelivery[F[_], P](context: JdbcBrowserConte
       sql(connection, "SELECT id FROM spoonbill_auth_ceremony WHERE realm=? AND namespace=? AND completion_id=?") { query =>
         scope(query); query.setObject(3, completionId)
         Using.resource(query.executeQuery()) { rows =>
-          if (!rows.next()) reject(OperationError.NotPrepared); CeremonyId(rows.getObject(1, classOf[UUID]))
+          if (!rows.next()) reject(OperationError.NotPrepared); storedCeremonyId(rows.getObject(1, classOf[UUID]))
         }
       }
     val record            = readCeremony(connection, recordId)

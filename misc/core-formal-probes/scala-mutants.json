@@ -165,9 +165,9 @@
     "to": "!expiresAt.isAfter(attempt.ceremony.expiresAt)"
   },
   {
-    "file": "auth/BrowserReplacementModels.scala",
-    "from": "host.subject.length <= 256",
-    "to": "host.subject.length <= 257"
+    "file": "auth/BrowserModels.scala",
+    "from": "subject.length <= 256 &&\n      securityVersion >= 0 && policyVersion >= 0 && expiresAt != null",
+    "to": "subject.length <= 257 &&\n      securityVersion >= 0 && policyVersion >= 0 && expiresAt != null"
   },
   {
     "file": "auth/BrowserReplacementModels.scala",
@@ -241,8 +241,8 @@
   },
   {
     "file": "auth/BrowserPersistenceUsage.scala",
-    "from": "BrowserCapacityWarning(\"activeViewsPerBinding\", maxActiveViewsPerBinding, limits.activeViewsPerBinding)",
-    "to": "BrowserCapacityWarning(\"activeViewsPerBinding\", activeViews, limits.activeViewsPerBinding)"
+    "from": "BrowserCapacityResource.ActiveViewsPerBinding,\n        maxActiveViewsPerBinding,",
+    "to": "BrowserCapacityResource.ActiveViewsPerBinding,\n        activeViews,"
   },
   {
     "file": "auth/BrowserRetentionPolicy.scala",
@@ -306,8 +306,8 @@
   },
   {
     "file": "auth/BrowserModels.scala",
-    "from": "  require(securityVersion >= 0 && policyVersion >= 0)\n  def stamp",
-    "to": "  require(securityVersion >= 0)\n  def stamp"
+    "from": "securityVersion >= 0 && policyVersion >= 0 && expiresAt != null",
+    "to": "securityVersion >= 0 && expiresAt != null"
   },
   {
     "file": "auth/BrowserConfiguration.scala",
@@ -326,8 +326,8 @@
   },
   {
     "file": "auth/BrowserPersistenceUsage.scala",
-    "from": "BrowserCapacityWarning(\"retainedBindings\", retainedBindings, limits.retainedBindings)",
-    "to": "BrowserCapacityWarning(\"retainedBindings\", retainedBindings, limits.retainedCeremonies)"
+    "from": "BrowserCapacityWarning(BrowserCapacityResource.RetainedBindings, retainedBindings, limits.retainedBindings)",
+    "to": "BrowserCapacityWarning(BrowserCapacityResource.RetainedBindings, retainedBindings, limits.retainedCeremonies)"
   },
   {
     "file": "auth/BrowserReplacementModels.scala",
@@ -465,19 +465,19 @@
     "to": ".toLeft(new SensitivePresentation(binding, Purpose.parse(purpose.value.stripPrefix(\"pur\")).toOption.get, issuedAt, expiresAt, PresentationPhase.Prepared))"
   },
   {
-    "file": "auth/BrowserReplacementModels.scala",
-    "from": "host.subject != null && host.subject.nonEmpty && host.subject.length <= 256",
-    "to": "host.subject != null && host.subject.length >= 7 && host.subject.length <= 256"
+    "file": "auth/BrowserModels.scala",
+    "from": "subject != null && subject.nonEmpty && subject.length <= 256 &&\n      securityVersion",
+    "to": "subject != null && subject.length >= 7 && subject.length <= 256 &&\n      securityVersion"
   },
   {
     "file": "auth/BrowserPersistenceUsage.scala",
-    "from": "BrowserCapacityWarning(\"ceremoniesPerBinding\", maxCeremoniesPerBinding, limits.ceremoniesPerBinding)\n    )",
-    "to": "BrowserCapacityWarning(\"ceremoniesPerBinding\", maxCeremoniesPerBinding, limits.ceremoniesPerBinding),\n      BrowserCapacityWarning(\"activeViews\", activeViews, limits.retainedViews)\n    )"
+    "from": "        limits.ceremoniesPerBinding\n      )\n    )",
+    "to": "        limits.ceremoniesPerBinding\n      ),\n      BrowserCapacityWarning(BrowserCapacityResource.RetainedViews, activeViews, limits.retainedViews)\n    )"
   },
   {
     "file": "auth/BrowserModels.scala",
-    "from": "def stamp: HostPrincipalStamp = HostPrincipalStamp(subject, securityVersion, policyVersion, expiresAt)",
-    "to": "def stamp: HostPrincipalStamp = HostPrincipalStamp(subject, policyVersion, securityVersion, expiresAt)"
+    "from": "HostPrincipal(value, HostPrincipalStamp(subject, securityVersion, policyVersion, expiresAt))",
+    "to": "HostPrincipal(value, HostPrincipalStamp(subject, policyVersion, securityVersion, expiresAt))"
   },
   {
     "file": "auth/BrowserPolicyValidation.scala",
@@ -668,5 +668,40 @@
     "file": "auth/BrowserOrigin.scala",
     "from": ".toRight(OriginError.Port)",
     "to": ".toRight(OriginError.Host)"
+  },
+  {
+    "file": "auth/BrowserModels.scala",
+    "from": "def reconstitute(value: UUID): Option[CeremonyId] = Option(value).map(new CeremonyId(_))",
+    "to": "def reconstitute(value: UUID): Option[CeremonyId] = Some(new CeremonyId(value))"
+  },
+  {
+    "file": "auth/BrowserModels.scala",
+    "from": "      new HostPrincipalStamp(subject, securityVersion, policyVersion, expiresAt)\n    )",
+    "to": "      new HostPrincipalStamp(subject, policyVersion, securityVersion, expiresAt)\n    )"
+  },
+  {
+    "file": "auth/BrowserModels.scala",
+    "from": "  def securityVersion: Long = stamp.securityVersion",
+    "to": "  def securityVersion: Long = stamp.policyVersion"
+  },
+  {
+    "file": "auth/BrowserModels.scala",
+    "from": "  def expiresAt: Instant    = stamp.expiresAt",
+    "to": "  def expiresAt: Instant    = null"
+  },
+  {
+    "file": "auth/BrowserPersistenceUsage.scala",
+    "from": "  case RetainedBindings      extends BrowserCapacityResource(\"retainedBindings\")",
+    "to": "  case RetainedBindings      extends BrowserCapacityResource(\"retainedBinding\")"
+  },
+  {
+    "file": "auth/BrowserPersistenceUsage.scala",
+    "from": "  override def toString: String = name\n",
+    "to": "\n"
+  },
+  {
+    "file": "auth/BrowserPersistenceUsage.scala",
+    "from": "      retainedViews,\n      activeViews,\n      retainedCeremonies,",
+    "to": "      retainedViews,\n      retainedCeremonies,"
   }
 ]

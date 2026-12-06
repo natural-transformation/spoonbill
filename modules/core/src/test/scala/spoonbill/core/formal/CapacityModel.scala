@@ -9,23 +9,45 @@ import spoonbill.core.auth.*
  */
 private[formal] object CapacityModel {
   private def show(warnings: Vector[BrowserCapacityWarning]): String =
-    warnings.map(warning => s"${warning.resource}:${warning.used}:${warning.limit}:${warning.exhausted}").mkString(",")
+    warnings.map(showWarning).mkString(",")
 
-  /** The seven counts that have a limit, in the order of the table's cells. */
+  /**
+   * The eight counts, in the order of the constructor and of the table's
+   * cells. The constructor may refuse them. The active views have no limit,
+   * so no warning reads them; the rows give them values of their own.
+   */
   private def usage(counts: Vector[Long], limits: BrowserPersistenceLimits): BrowserPersistenceUsage = {
-    if (counts.size != 7) sys.error(s"Expected seven counts: $counts")
+    if (counts.size != 8) sys.error(s"Expected eight counts: $counts")
     BrowserPersistenceUsage(
       retainedBindings = counts(0),
       retainedViews = counts(1),
-      // The active views have no limit, so no warning reads them: one that did would always fire.
-      activeViews = Long.MaxValue,
-      retainedCeremonies = counts(2),
-      deliveryMaterials = counts(3),
-      maxActiveViewsPerBinding = counts(4),
-      maxCeremoniesPerBinding = counts(5),
+      activeViews = counts(2),
+      retainedCeremonies = counts(3),
+      deliveryMaterials = counts(4),
+      maxActiveViewsPerBinding = counts(5),
+      maxCeremoniesPerBinding = counts(6),
       limits = limits,
-      anonymousBindings = counts(6)
+      anonymousBindings = counts(7)
     )
+  }
+
+  /** A warning: `name:used:limit:exhausted`. */
+  private def showWarning(warning: BrowserCapacityWarning): String =
+    s"${warning.resource}:${warning.used}:${warning.limit}:${warning.exhausted}"
+
+  /** A stamp: `subject:securityVersion:policyVersion:expiresAt`, as the table writes it. */
+  private def showStamp(stamp: HostPrincipalStamp): String =
+    Vector(
+      showText(stamp.subject),
+      stamp.securityVersion.toString,
+      stamp.policyVersion.toString,
+      showNullable(stamp.expiresAt)(Codec.show)
+    ).mkString(":")
+
+  /** A stamp that the table writes, which its constructor builds. */
+  private def stamp(text: String): HostPrincipalStamp = {
+    val part = cells(text, ':', 4)
+    HostPrincipalStamp(Codec.text(part(0)), long(part(1)), long(part(2)), instant(part(3)))
   }
 
   /**
@@ -94,7 +116,7 @@ private[formal] object CapacityModel {
   val table: ModelTable = ModelTable(
     "capacity",
     Map(
-      // One count and one limit for all seven resources.
+      // One count for all eight counts and one limit for all seven resources.
       "warnings" -> { row =>
         val limit = long(row(1)).toInt
         val limits = BrowserPersistenceLimits(
@@ -106,21 +128,24 @@ private[formal] object CapacityModel {
           deliveryMaterials = limit,
           anonymousBindings = limit
         )
-        val counted   = usage(Vector.fill(7)(long(row(0))), limits)
         val atPercent = long(row(2)).toInt
-        built(counted.warnings(atPercent))(show)
+        built(usage(Vector.fill(8)(long(row(0))), limits).warnings(atPercent))(show)
       },
       "warningsEach" -> { row =>
-        val counted = usage(row.map(long), BrowserPersistenceLimits())
-        built(counted.warnings(80))(show)
+        built(usage(row.map(long), BrowserPersistenceLimits()).warnings(80))(show)
       },
-      // Seven counts, then a limit of its own for each resource, then the percentage.
+      // Eight counts, then a limit of its own for each resource, then the percentage.
       "warningsDistinct" -> { row =>
         val value = row.map(long)
-        if (value.size != 19) sys.error(s"Expected seven counts, eleven limits and a percentage: $row")
-        val counted = usage(value.take(7), limits(value.slice(7, 18)))
-        built(counted.warnings(value(18).toInt))(show)
+        if (value.size != 20) sys.error(s"Expected eight counts, eleven limits and a percentage: $row")
+        built(usage(value.take(8), limits(value.slice(8, 19))).warnings(value(19).toInt))(show)
       },
+      // A warning by its constructor: a resource, which may be missing, a use and a limit.
+      "capacityWarning" -> { row =>
+        val resource = nullable(row(0))(BrowserCapacityResource.valueOf)
+        built(BrowserCapacityWarning(resource, long(row(1)), long(row(2))))(showWarning)
+      },
+      "resourceName" -> (row => BrowserCapacityResource.valueOf(row(0)).toString),
       // Eleven limits and a retention policy, which may be missing. Limits that exist keep both.
       "limits" -> { row =>
         if (row.size != 12) sys.error(s"Expected eleven limits and a retention policy: $row")
@@ -128,15 +153,16 @@ private[formal] object CapacityModel {
         val policy = nullable(row(11))(retention)
         built(limits(value, policy))(made => s"${showLimits(made)}/${showRetention(made.retention)}")
       },
-      // Seven counts and the limits, which may be missing. Usage that exists keeps both.
+      // Eight counts and the limits, which may be missing. Usage that exists keeps both.
       "usage" -> { row =>
-        if (row.size != 8) sys.error(s"Expected seven counts and the limits: $row")
-        val counts = row.take(7).map(long)
-        val stated = nullable(row(7))(text => limits(cells(text, ',', 11).map(long)))
+        if (row.size != 9) sys.error(s"Expected eight counts and the limits: $row")
+        val counts = row.take(8).map(long)
+        val stated = nullable(row(8))(text => limits(cells(text, ',', 11).map(long)))
         built(usage(counts, stated))(made =>
           Vector(
             made.retainedBindings,
             made.retainedViews,
+            made.activeViews,
             made.retainedCeremonies,
             made.deliveryMaterials,
             made.maxActiveViewsPerBinding,
@@ -155,15 +181,29 @@ private[formal] object CapacityModel {
       "hostPrincipal" -> { row =>
         val (subject, securityVersion, policyVersion) = (nullable(row(0))(text), long(row(1)), long(row(2)))
         val expiresAt                                 = nullable(row(3))(instant)
-        built(HostPrincipal((), subject, securityVersion, policyVersion, expiresAt).stamp)(stamp =>
+        // Shown through the principal's own accessors, which read its stamp.
+        built(HostPrincipal((), subject, securityVersion, policyVersion, expiresAt))(made =>
           Vector(
-            showText(stamp.subject),
-            stamp.securityVersion.toString,
-            stamp.policyVersion.toString,
-            showNullable(stamp.expiresAt)(Codec.show)
+            showText(made.subject),
+            made.securityVersion.toString,
+            made.policyVersion.toString,
+            showNullable(made.expiresAt)(Codec.show)
           ).mkString(":")
         )
       },
+      // The stamp checks itself: its constructor, and a stored stamp, `None` where the constructor throws.
+      "hostPrincipalStamp" -> { row =>
+        val (subject, securityVersion, policyVersion) = (nullable(row(0))(text), long(row(1)), long(row(2)))
+        built(HostPrincipalStamp(subject, securityVersion, policyVersion, nullable(row(3))(instant)))(showStamp)
+      },
+      "reconstituteStamp" -> { row =>
+        val (subject, securityVersion, policyVersion) = (nullable(row(0))(text), long(row(1)), long(row(2)))
+        showFound(HostPrincipalStamp.reconstitute(subject, securityVersion, policyVersion, nullable(row(3))(instant)))(
+          showStamp
+        )
+      },
+      // A principal of a stamp, which may be missing.
+      "principalOfStamp" -> (row => built(HostPrincipal((), nullable(row(0))(stamp)))(made => showStamp(made.stamp))),
       "browserChallenge" -> { row =>
         val (subject, credentialVersion, policyVersion, reference) =
           (nullable(row(0))(text), long(row(1)), long(row(2)), nullable(row(3))(text))

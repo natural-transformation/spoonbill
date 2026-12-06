@@ -12,7 +12,7 @@ replacement ceremony, from its beginning to a committed or not-committed end.
 namespace SpoonbillCore.BrowserCeremony
 
 open Deadlines
-open BrowserSlot (CeremonyId RawCeremonyId usable)
+open BrowserSlot (CeremonyId)
 
 /-- `BrowserChallenge`. Its own constructor checks it, so a present challenge is complete. -/
 structure Challenge where
@@ -94,10 +94,10 @@ def reconciled (record : Record) : Record :=
 end Record
 
 /-- `BrowserCeremonyRecord.reconstitute`. Every reference may be missing. -/
-def reconstitute (id : Option RawCeremonyId) (completionId : Option Uuid) (bindingKey : Option Digest)
+def reconstitute (id : Option CeremonyId) (completionId : Option Uuid) (bindingKey : Option Digest)
     (generation : Int) (purpose : Option Text) (expiresAt : Option Time)
     (challenge : RawOption Challenge) (phase : Option Phase) : Option Record :=
-  match usable id, completionId, bindingKey, purpose, expiresAt, challenge.clean, phase with
+  match id, completionId, bindingKey, purpose, expiresAt, challenge.clean, phase with
   | some id, some completionId, some bindingKey, some purpose, some expiresAt, some challenge, some phase =>
     let record : Record :=
       { id, completionId, bindingKey, generation, purpose, expiresAt, challenge, phase }
@@ -108,7 +108,7 @@ def reconstitute (id : Option RawCeremonyId) (completionId : Option Uuid) (bindi
 `BrowserCeremonyRecord.begin`: `none` when the constructor throws
 `IllegalArgumentException` for a value that is missing or out of range.
 -/
-def begin (id : Option RawCeremonyId) (completionId : Option Uuid) (bindingKey : Option Digest)
+def begin (id : Option CeremonyId) (completionId : Option Uuid) (bindingKey : Option Digest)
     (generation : Int) (purpose : Option Text) (expiresAt : Option Time) : Option Record :=
   reconstitute id completionId bindingKey generation purpose expiresAt .none (some .begun)
 

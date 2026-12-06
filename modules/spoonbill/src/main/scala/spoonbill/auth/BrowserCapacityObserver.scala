@@ -1,6 +1,6 @@
 package spoonbill.auth
 
-import spoonbill.core.auth.{BrowserCapacityWarning, BrowserConfiguration}
+import spoonbill.core.auth.{BrowserCapacityResource, BrowserCapacityWarning, BrowserConfiguration}
 import spoonbill.effect.{Effect, Reporter}
 import spoonbill.effect.syntax.*
 
@@ -11,7 +11,7 @@ private[auth] final class BrowserCapacityObserver[F[_], P](
   onCapacityWarning: BrowserCapacityWarning => Unit,
   reporter: Reporter
 )(using F: Effect[F]) {
-  private var warned = Map.empty[String, Boolean]
+  private var warned = Map.empty[BrowserCapacityResource, Boolean]
 
   def observe(): F[Unit] = persistence.capacity.flatMap {
     case Right(Some(usage)) => F.delay {

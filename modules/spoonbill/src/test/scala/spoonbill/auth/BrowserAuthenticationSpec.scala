@@ -11,6 +11,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.core.auth.{
+  BrowserCapacityResource,
   BrowserCapacityWarning,
   BrowserChallenge,
   BrowserConfiguration,
@@ -653,11 +654,11 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       acknowledge(guard)
       guard
     }
-    def bindings = observed.get().filter(_.resource == "retainedBindings")
+    def bindings = observed.get().filter(_.resource == BrowserCapacityResource.RetainedBindings)
     try {
       val guards = (1 to 4).map(open)
-      bindings shouldBe Vector(BrowserCapacityWarning("retainedBindings", 2, 4),
-        BrowserCapacityWarning("retainedBindings", 4, 4))
+      bindings shouldBe Vector(BrowserCapacityWarning(BrowserCapacityResource.RetainedBindings, 2, 4),
+        BrowserCapacityWarning(BrowserCapacityResource.RetainedBindings, 4, 4))
       intercept[SessionAccessDenied](open(5))
       await(f.browser.maintenance())
       await(f.browser.maintenance())
@@ -669,8 +670,8 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       await(f.browser.localHistoryUsage) shouldBe ((0, 0))
       bindings.size shouldBe 2
       val recovered = (6 to 7).map(open)
-      bindings shouldBe Vector(BrowserCapacityWarning("retainedBindings", 2, 4),
-        BrowserCapacityWarning("retainedBindings", 4, 4), BrowserCapacityWarning("retainedBindings", 2, 4))
+      bindings shouldBe Vector(BrowserCapacityWarning(BrowserCapacityResource.RetainedBindings, 2, 4),
+        BrowserCapacityWarning(BrowserCapacityResource.RetainedBindings, 4, 4), BrowserCapacityWarning(BrowserCapacityResource.RetainedBindings, 2, 4))
       await(f.browser.maintenance())
       bindings.size shouldBe 3
       recovered.foreach(guard => await(guard.close()))
@@ -685,7 +686,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       warningPercent = 50,
       warning = value => { observed.updateAndGet(_ :+ value); () }
     )
-    def ceremonies = observed.get().filter(_.resource == "retainedCeremonies")
+    def ceremonies = observed.get().filter(_.resource == BrowserCapacityResource.RetainedCeremonies)
     try {
       val owner = f.connection()
       val guard = f.open(owner)
@@ -693,12 +694,12 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       right(await(f.browser.begin(context)))
       right(await(f.browser.begin(context)))
       await(f.browser.begin(context)).isLeft shouldBe true
-      ceremonies shouldBe Vector(BrowserCapacityWarning("retainedCeremonies", 1, 2),
-        BrowserCapacityWarning("retainedCeremonies", 2, 2))
+      ceremonies shouldBe Vector(BrowserCapacityWarning(BrowserCapacityResource.RetainedCeremonies, 1, 2),
+        BrowserCapacityWarning(BrowserCapacityResource.RetainedCeremonies, 2, 2))
       f.time.set(start.plusSeconds(3))
       await(f.browser.maintenance())
       right(await(f.browser.begin(context)))
-      ceremonies.last shouldBe BrowserCapacityWarning("retainedCeremonies", 1, 2)
+      ceremonies.last shouldBe BrowserCapacityWarning(BrowserCapacityResource.RetainedCeremonies, 1, 2)
       ceremonies.size shouldBe 3
       await(guard.close())
     } finally f.close()

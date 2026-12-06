@@ -14,11 +14,13 @@ def slotError : SlotError → String
 
 def ceremonyId (id : CeremonyId) : String := "c" ++ uuid id.value
 
-/-- A ceremony id that may be missing, or have a missing value: `null`, `cnull` or `cu1`. -/
-def rawCeremonyId : Option RawCeremonyId → String
+/--
+A ceremony id that may be missing: `null` or `cu1`. A present one always has its
+id, which its constructor checks: the rows of `ceremonyId` show that.
+-/
+def nullableCeremonyId : Option CeremonyId → String
   | none => "null"
-  | some ⟨none⟩ => "cnull"
-  | some ⟨some value⟩ => "c" ++ uuid value
+  | some id => ceremonyId id
 
 /-- A `SlotReservation`: `ceremony:successor:deadline`. -/
 def slotReservation (value : SlotReservation) : String :=
@@ -79,8 +81,7 @@ def browserSlot : Array String := Id.run do
   let sessions : List (Option Uuid) := [none, some ⟨1⟩, some ⟨2⟩, some ⟨3⟩]
   let rawSessions : List (RawOption Uuid) :=
     [.null, .none, .some none, .some (some ⟨1⟩), .some (some ⟨2⟩), .some (some ⟨3⟩)]
-  let rawCeremonies : List (Option RawCeremonyId) :=
-    [none, some ⟨none⟩, some ⟨some ⟨11⟩⟩, some ⟨some ⟨12⟩⟩]
+  let ceremonies : List (Option CeremonyId) := [none, some ⟨⟨11⟩⟩, some ⟨⟨12⟩⟩]
   -- The reservation of session 2 for session 1; one whose successor is session 1; and one that
   -- differs from the first in its ceremony, its successor or its deadline alone.
   let held : SlotReservation := { ceremony := ⟨⟨11⟩⟩, successor := ⟨2⟩, expiresAt := 10 }
@@ -89,12 +90,17 @@ def browserSlot : Array String := Id.run do
     [{ held with ceremony := ⟨⟨12⟩⟩ }, { held with successor := ⟨3⟩ }, { held with expiresAt := 11 }]
   for floor in [minLong, -1, 0, 1, maxLong - 1, maxLong] do
     out := out.push (row ["initial", long floor, orThrows slot (initial floor)])
+  -- A ceremony id from an id that may be missing: by its constructor, and read back from storage.
+  for value in ([none, some ⟨11⟩, some ⟨12⟩] : List (Option Uuid)) do
+    out := out.push (row ["ceremonyId", nullable uuid value, orThrows ceremonyId (CeremonyId.make value)])
+    out := out.push (row ["reconstituteCeremonyId", nullable uuid value,
+      found ceremonyId (CeremonyId.reconstitute value)])
   -- A slot reservation from each ceremony, successor and deadline, each of them also missing: by
   -- `reconstitute`, and by the constructor, as a provider or Java code calls it.
-  for ceremony in rawCeremonies do
+  for ceremony in ceremonies do
     for successor in ([none, some ⟨2⟩, some ⟨3⟩] : List (Option Uuid)) do
       for expiresAt in ([none, some 10, some 11] : List (Option Int)) do
-        let cells := [rawCeremonyId ceremony, nullable uuid successor, nullable time expiresAt]
+        let cells := [nullableCeremonyId ceremony, nullable uuid successor, nullable time expiresAt]
         out := out.push (row (["reconstituteReservation"] ++ cells ++
           [found slotReservation (makeReservation ceremony successor expiresAt)]))
         out := out.push (row (["constructReservation"] ++ cells ++
@@ -130,13 +136,13 @@ def browserSlot : Array String := Id.run do
       for now in [some 9, some 10, some 11, none] do
         out := out.push (row ["activateReplacement", slot value, nullable handoff reservation,
           nullable time now, except slotError slot (value.activateReplacement reservation now)])
-    for ceremony in rawCeremonies do
+    for ceremony in ceremonies do
       for expected in slotGenerations do
         for predecessor in sessions.take 3 do
           for successor in sessions do
             -- Before, at and after the first deadline, and a missing time.
             for now in [some 9, some 10, some 11, none] do
-              out := out.push (row ["activateReplacementFields", slot value, rawCeremonyId ceremony,
+              out := out.push (row ["activateReplacementFields", slot value, nullableCeremonyId ceremony,
                 long expected, nullable uuid predecessor, nullable uuid successor, nullable time now,
                 except slotError slot (value.activateReplacementFields ceremony expected predecessor successor now)])
   return out

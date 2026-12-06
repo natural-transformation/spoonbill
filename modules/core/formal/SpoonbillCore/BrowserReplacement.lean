@@ -2,6 +2,7 @@ import SpoonbillCore.Prelude
 import SpoonbillCore.Deadlines
 import SpoonbillCore.BrowserSlot
 import SpoonbillCore.BrowserCeremony
+import SpoonbillCore.Records
 
 /-!
 # Session replacement
@@ -19,7 +20,7 @@ reference may be missing.
 namespace SpoonbillCore.BrowserReplacement
 
 open Deadlines
-open BrowserSlot (CeremonyId RawCeremonyId Handoff Slot SlotReservation)
+open BrowserSlot (CeremonyId Handoff Slot SlotReservation)
 open BrowserCeremony (Record Phase Challenge CeremonyError)
 
 /-! ## The values as the JVM passes them -/
@@ -36,20 +37,18 @@ structure RawScope where
   cookieNamespace : Option ScopePart
   deriving DecidableEq, Repr
 
-/-- `HostPrincipalStamp` as the JVM passes it. -/
-structure Host where
-  subject : Option Text
-  securityVersion : Int
-  policyVersion : Int
-  expiresAt : Option Time
-  deriving DecidableEq, Repr
+/--
+`HostPrincipalStamp`. It checks itself, as `Records.Stamp` models: a stamp the
+JVM passes is either missing or one that its constructor built.
+-/
+abbrev Principal := Records.Stamp
 
 /-- `BrowserAuthorityStamp` as the JVM passes it. -/
 structure Authority where
   bindingKey : Option Digest
   generation : Int
   sessionId : RawOption Uuid
-  host : RawOption Host
+  host : RawOption Principal
   deriving DecidableEq, Repr
 
 /-- `BrowserReplacementPredecessor` as the JVM passes it. A fence checks itself, so only its presence counts. -/
@@ -64,7 +63,7 @@ structure Predecessor where
 structure Successor where
   sessionId : Option Uuid
   credentialHash : Option Digest
-  principal : Option Host
+  principal : Option Principal
   expiresAt : Option Time
   deriving DecidableEq, Repr
 
@@ -93,25 +92,6 @@ def RawScope.clean (scope : RawScope) : Option Scope :=
 
 def Scope.raw (scope : Scope) : RawScope :=
   { realm := some ⟨scope.realm, true⟩, cookieNamespace := some ⟨scope.cookieNamespace, true⟩ }
-
-/-- A host principal stamp with every value present. -/
-structure Principal where
-  subject : Text
-  securityVersion : Int
-  policyVersion : Int
-  expiresAt : Time
-  deriving DecidableEq, Repr
-
-def Principal.raw (principal : Principal) : Host :=
-  { subject := some principal.subject, securityVersion := principal.securityVersion,
-    policyVersion := principal.policyVersion, expiresAt := some principal.expiresAt }
-
-/-- The stamp when its subject and expiry are present. -/
-def Host.present (host : Host) : Option Principal :=
-  match host.subject, host.expiresAt with
-  | some subject, some expiresAt =>
-    some { subject, securityVersion := host.securityVersion, policyVersion := host.policyVersion, expiresAt }
-  | _, _ => none
 
 /-- `BrowserReplacementAvailability` -/
 inductive Availability where
@@ -153,11 +133,12 @@ instance (challenge : Option Challenge) (host : Principal) : Decidable (challeng
 
 namespace Reservation
 
-/-- What `BrowserReplacementPredecessor.complete` checks beyond presence. -/
+/--
+What `BrowserReplacementPredecessor.complete` checks beyond presence. The host
+stamp checks its own subject and versions.
+-/
 def Complete (reservation : Reservation) : Prop :=
-  0 ≤ reservation.generation ∧
-    0 < reservation.predecessorHost.subject.length ∧ reservation.predecessorHost.subject.length ≤ 256 ∧
-    0 ≤ reservation.predecessorHost.securityVersion ∧ 0 ≤ reservation.predecessorHost.policyVersion
+  0 ≤ reservation.generation
 
 /-- What `BrowserReplacementAttempt.consistent` checks beyond presence and completeness. -/
 def Consistent (reservation : Reservation) : Prop :=
@@ -195,14 +176,14 @@ def rawPredecessor (reservation : Reservation) : Predecessor :=
     authority := some
       { bindingKey := some reservation.bindingKey, generation := reservation.generation,
         sessionId := .some (some reservation.predecessorSession),
-        host := .some (some reservation.predecessorHost.raw) },
+        host := .some (some reservation.predecessorHost) },
     credentialHash := some reservation.predecessorCredential, viewFence := true }
 
 /-- The successor of a reservation, as Scala holds it. -/
 def rawSuccessor (reservation : Reservation) : Successor :=
   { sessionId := some reservation.successorSession,
     credentialHash := some reservation.successorCredential,
-    principal := some reservation.successorPrincipal.raw,
+    principal := some reservation.successorPrincipal,
     expiresAt := some reservation.successorExpiresAt }
 
 end Reservation
@@ -221,21 +202,16 @@ def consistent (ceremony : Option Record) (predecessor : Option Predecessor)
     | some scope, some authority, some predecessorCredential =>
       match scope.clean, authority.bindingKey, authority.sessionId, authority.host with
       | some scope, some bindingKey, .some (some predecessorSession), .some (some host) =>
-        match host.present, successor.sessionId, successor.credentialHash, successor.principal,
-          successor.expiresAt with
-        | some predecessorHost, some successorSession, some successorCredential, some principal,
-          some successorExpiresAt =>
-          match principal.present with
-          | some successorPrincipal =>
-            let reservation : Reservation :=
-              { ceremony, scope, bindingKey, generation := authority.generation, predecessorSession,
-                predecessorHost, predecessorCredential, successorSession, successorCredential,
-                successorPrincipal, successorExpiresAt, expiresAt }
-            if predecessor.viewFence = true ∧ reservation.Complete ∧ reservation.Consistent then
-              some reservation
-            else none
-          | none => none
-        | _, _, _, _, _ => none
+        match successor.sessionId, successor.credentialHash, successor.principal, successor.expiresAt with
+        | some successorSession, some successorCredential, some successorPrincipal, some successorExpiresAt =>
+          let reservation : Reservation :=
+            { ceremony, scope, bindingKey, generation := authority.generation, predecessorSession,
+              predecessorHost := host, predecessorCredential, successorSession, successorCredential,
+              successorPrincipal, successorExpiresAt, expiresAt }
+          if predecessor.viewFence = true ∧ reservation.Complete ∧ reservation.Consistent then
+            some reservation
+          else none
+        | _, _, _, _ => none
       | _, _, _, _ => none
     | _, _, _ => none
   | _, _, _ => none
@@ -286,7 +262,7 @@ the slot may be missing, and each `Option` may be missing or hold a missing
 value. A slot is checked by construction, so a present one is valid.
 -/
 def Reservation.recover (reservation : Reservation) (scope : Option RawScope) (bindingKey : Option Digest)
-    (slot : Option Slot) (currentSuccessor : RawOption Host) (suppliedCredentialHash : RawOption Digest)
+    (slot : Option Slot) (currentSuccessor : RawOption Principal) (suppliedCredentialHash : RawOption Digest)
     (materialAvailable : Bool) (deliveriesRemaining : Int) (now : Option Time) :
     Except CeremonyError Availability :=
   let knownCredential : Prop :=
@@ -298,7 +274,7 @@ def Reservation.recover (reservation : Reservation) (scope : Option RawScope) (b
       ¬observed then .error .denied
   else
     let liveSuccessor : Prop :=
-      currentSuccessor = .some (some reservation.successorPrincipal.raw) ∧
+      currentSuccessor = .some (some reservation.successorPrincipal) ∧
         before now (some reservation.successorExpiresAt) = true ∧
         before now (some reservation.successorPrincipal.expiresAt) = true
     let holdsCookie : Prop := suppliedCredentialHash = .some (some reservation.successorCredential)

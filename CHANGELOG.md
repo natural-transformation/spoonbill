@@ -58,6 +58,22 @@ what an application changes.
   Standard engine whether a browser sends each accepted origin of the tables
   as written.
 
+### Changes
+
+- **Host stamps, ceremony ids and capacity records check themselves.**
+  `HostPrincipalStamp` refuses a missing or empty subject, one of more than
+  256 characters, a negative version and a missing expiry; `CeremonyId`
+  refuses a missing id. Each has `reconstitute` for values read back from
+  storage, and `JdbcBrowserPersistence` reads its stored stamps and ceremony
+  ids through it: a stored stamp that no principal has is a storage failure
+  now. A value that the core refuses was answered as `Denied`, a NULL
+  successor version was read as version 0, and an expiry text that is missing
+  or no instant rolled the transaction back. `HostPrincipal` holds its stamp
+  and keeps its five-argument factory. `BrowserPersistenceUsage` refuses a
+  negative count, `activeViews` included. `BrowserCapacityWarning.resource` is
+  a `BrowserCapacityResource`, which prints the name it had as a text, and a
+  warning refuses a negative use and a limit that is not above zero.
+
 The Lean models of `modules/core` hold these checks, with a theorem for each
 and rows in the decision tables.
 

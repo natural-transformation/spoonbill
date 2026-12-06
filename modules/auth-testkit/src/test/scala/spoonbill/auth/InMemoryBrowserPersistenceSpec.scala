@@ -7,7 +7,13 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.util.Using
-import spoonbill.core.auth.{BrowserChallenge, BrowserPersistenceLimits, BrowserReplacementPredecessor, HostPrincipal}
+import spoonbill.core.auth.{
+  BrowserCapacityResource,
+  BrowserChallenge,
+  BrowserPersistenceLimits,
+  BrowserReplacementPredecessor,
+  HostPrincipal
+}
 import spoonbill.Qsid
 import spoonbill.action.InvocationBinding
 import spoonbill.auth.testkit.{BrowserPersistenceConformance, BrowserReplacementConformance, BrowserTestSecrets}
@@ -248,7 +254,7 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
       usage.retainedBindings shouldBe 1
       usage.retainedViews shouldBe 1
       usage.retainedCeremonies shouldBe 1
-      usage.warnings().find(_.resource == "retainedBindings").get.exhausted shouldBe true
+      usage.warnings().find(_.resource == BrowserCapacityResource.RetainedBindings).get.exhausted shouldBe true
       await(db.persistence.release(signedIn))
       val released = accepted(await(db.persistence.usage()))
       released.activeViews shouldBe 0
@@ -393,9 +399,9 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
           tx.modify { s =>
             val current = s.sessions(prepared.sessionId)
             val changed = invalid match {
-              case "subject"  => current.copy(subject = "other")
-              case "security" => current.copy(securityVersion = 0L)
-              case "policy"   => current.copy(policyVersion = 0L)
+              case "subject"  => current.copy(stamp = current.stamp.copy(subject = "other"))
+              case "security" => current.copy(stamp = current.stamp.copy(securityVersion = 0L))
+              case "policy"   => current.copy(stamp = current.stamp.copy(policyVersion = 0L))
               case _          => current
             }
             s.copy(sessions = s.sessions.updated(prepared.sessionId, changed))
@@ -431,10 +437,10 @@ class InMemoryBrowserPersistenceSpec extends BrowserReplacementConformance {
 
   it should "reject a changed but still-authorized predecessor stamp before replacement host work" in {
     val changes: Vector[(String, HostPrincipal[String] => HostPrincipal[String])] = Vector(
-      "security" -> (principal => principal.copy(securityVersion = principal.securityVersion + 1L)),
-      "policy"   -> (principal => principal.copy(policyVersion = principal.policyVersion + 1L)),
-      "subject"  -> (principal => principal.copy(subject = "changed-subject")),
-      "expiry"   -> (principal => principal.copy(expiresAt = principal.expiresAt.plusSeconds(60)))
+      "security" -> (principal => principal.copy(stamp = principal.stamp.copy(securityVersion = principal.securityVersion + 1L))),
+      "policy"   -> (principal => principal.copy(stamp = principal.stamp.copy(policyVersion = principal.policyVersion + 1L))),
+      "subject"  -> (principal => principal.copy(stamp = principal.stamp.copy(subject = "changed-subject"))),
+      "expiry"   -> (principal => principal.copy(stamp = principal.stamp.copy(expiresAt = principal.expiresAt.plusSeconds(60))))
     )
     changes.foreach { case (change, update) =>
       Using.resource(new MemoryFixture) { db =>

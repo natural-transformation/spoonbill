@@ -25,6 +25,7 @@ import SpoonbillCore.BrowserReplacement
 import SpoonbillCore.BrowserReplacement.Reservation
 import SpoonbillCore.BrowserReplacement.Recovery
 import SpoonbillCore.Capacity
+import SpoonbillCore.Capacity.Construction
 import SpoonbillCore.BrowserOrigin
 import SpoonbillCore.BrowserOrigin.Invariants
 import SpoonbillCore.BrowserOrigin.Reading

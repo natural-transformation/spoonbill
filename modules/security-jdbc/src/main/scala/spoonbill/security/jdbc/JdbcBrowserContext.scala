@@ -101,6 +101,10 @@ private[jdbc] final class JdbcBrowserContext[F[_], P](
     JdbcBindingDigest.read(bytes).fold(_ => reject(OperationError.StorageFailure), identity)
   def storedToken(bytes: Array[Byte]): JdbcTokenDigest =
     JdbcTokenDigest.read(bytes).fold(_ => reject(OperationError.StorageFailure), identity)
+  // A stored ceremony id that the core refuses, a missing one, is a storage fault too. A stored stamp
+  // is read by `JdbcBrowserContext.storedStamp`.
+  def storedCeremonyId(value: UUID): CeremonyId =
+    CeremonyId.reconstitute(value).getOrElse(reject(OperationError.StorageFailure))
   def viewOwnership(
     key: ViewKey,
     binding: JdbcBindingDigest,
@@ -240,6 +244,29 @@ private[jdbc] final class JdbcBrowserContext[F[_], P](
 }
 
 private[jdbc] object JdbcBrowserContext {
+
+  /**
+   * A stamp read back from its four columns, or `None` when the core refuses it: a value missing or
+   * out of range, or an expiry text that is no instant. That is a storage fault, as a stored hash of
+   * another length is, and each path reports it as its other storage failures.
+   *
+   * The versions come boxed, as `getObject(column, classOf[java.lang.Long])` reads them, because the
+   * successor's columns may hold NULL, and a NULL version is missing, not version zero: `getLong`
+   * would read it as 0.
+   */
+  def storedStamp(
+    subject: String,
+    securityVersion: java.lang.Long,
+    policyVersion: java.lang.Long,
+    expiresAt: String
+  ): Option[HostPrincipalStamp] =
+    for {
+      security <- Option(securityVersion)
+      policy   <- Option(policyVersion)
+      text     <- Option(expiresAt)
+      expiry   <- scala.util.Try(Instant.parse(text)).toOption
+      stamp    <- HostPrincipalStamp.reconstitute(subject, security.longValue, policy.longValue, expiry)
+    } yield stamp
   enum Lane { case Ordinary, Cleanup, Check }
   /** Shared session rows; callers establish the realm admission and lock order. */
   final class SessionRows(
@@ -347,7 +374,9 @@ private[jdbc] object JdbcBrowserContext {
         scope(query); query.setBytes(3, binding.bytes); query.setLong(4, generation)
         Using.resource(query.executeQuery()) { rows =>
           if (rows.next())
-            Some(PendingReplacement(CeremonyId(rows.getObject(1, classOf[UUID])),
+            Some(PendingReplacement(
+              CeremonyId.reconstitute(rows.getObject(1, classOf[UUID]))
+                .getOrElse(throw new JdbcAuthException(OperationError.StorageFailure)),
               rows.getObject(2, classOf[UUID]), rows.getObject(3, classOf[UUID]),
               Option(rows.getTimestamp(4)).map(_.toInstant).orNull))
           else None
@@ -452,12 +481,12 @@ private[jdbc] object JdbcBrowserContext {
                   ReplacementActivation(
                     CeremonyId(id),
                     result.getObject("predecessor_session_id", classOf[UUID]),
-                    HostPrincipalStamp(
+                    storedStamp(
                       result.getString("replacement_subject"),
-                      result.getLong("successor_security_version"),
-                      result.getLong("successor_policy_version"),
-                      Instant.parse(result.getString("successor_expires_at"))
-                    )
+                      result.getObject("successor_security_version", classOf[java.lang.Long]),
+                      result.getObject("successor_policy_version", classOf[java.lang.Long]),
+                      result.getString("successor_expires_at")
+                    ).getOrElse(throw new JdbcAuthException(OperationError.StorageFailure))
                   )
                 )
               )

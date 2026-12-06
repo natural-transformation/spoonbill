@@ -96,7 +96,7 @@ private[jdbc] final class JdbcCeremonyOperations[F[_], P, Tx](context: JdbcBrows
         query.setTimestamp(5, Timestamp.from(time)); query.setTimestamp(6, Timestamp.from(time));
         query.setInt(7, limits.maxDeliveries)
         Using.resource(query.executeQuery()) { rows =>
-          if (rows.next()) Some(CeremonyId(rows.getObject(1, classOf[UUID]))) else None
+          if (rows.next()) Some(storedCeremonyId(rows.getObject(1, classOf[UUID]))) else None
         }
       }
       val record = candidate.map(readCeremony(connection, _))

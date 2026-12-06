@@ -6,7 +6,7 @@ import SpoonbillCore.Tables.BrowserSlot
 namespace SpoonbillCore.Tables
 
 open BrowserCeremony
-open BrowserSlot (RawCeremonyId)
+open BrowserSlot (CeremonyId)
 
 def ceremonyError : CeremonyError → String
   | .denied => "Denied"
@@ -72,7 +72,7 @@ def ceremonyRecordsAndNear : List Record :=
 
 def browserCeremony : Array String := Id.run do
   let mut out := #[]
-  let ids : List (Option RawCeremonyId) := [some ⟨some ⟨1⟩⟩, none, some ⟨none⟩]
+  let ids : List (Option CeremonyId) := [some ⟨⟨1⟩⟩, none]
   let completions : List (Option Uuid) := [some ⟨2⟩, none]
   let bindings : List (Option Digest) := [some ⟨1⟩, none]
   let generations : List Int := [3, minLong, -1, 0, 1, maxLong]
@@ -86,19 +86,19 @@ def browserCeremony : Array String := Id.run do
         for generation in generations do
           for purpose in purposes do
             for expiresAt in deadlines do
-              out := out.push (row ["begin", rawCeremonyId id, nullable uuid completion,
+              out := out.push (row ["begin", nullableCeremonyId id, nullable uuid completion,
                 nullable digest binding, long generation, nullable text purpose, nullable time expiresAt,
                 orThrows ceremonyRecord (begin id completion binding generation purpose expiresAt)])
               for bound in challenges do
                 for recordPhase in none :: allPhases.map some do
-                  out := out.push (row ["reconstitute", rawCeremonyId id, nullable uuid completion,
+                  out := out.push (row ["reconstitute", nullableCeremonyId id, nullable uuid completion,
                     nullable digest binding, long generation, nullable text purpose,
                     nullable time expiresAt, rawOption challenge bound, nullable phase recordPhase,
                     found ceremonyRecord
                       (reconstitute id completion binding generation purpose expiresAt bound recordPhase)])
                   -- The constructor, as the case-class mirror calls it: it refuses what
                   -- `reconstitute` refuses, also where `begin` never asks it.
-                  out := out.push (row ["construct", rawCeremonyId id, nullable uuid completion,
+                  out := out.push (row ["construct", nullableCeremonyId id, nullable uuid completion,
                     nullable digest binding, long generation, nullable text purpose,
                     nullable time expiresAt, rawOption challenge bound, nullable phase recordPhase,
                     orThrows ceremonyRecord
@@ -106,26 +106,32 @@ def browserCeremony : Array String := Id.run do
   -- One value alone. Each argument that the rows above give one present value takes a second
   -- one here, beside the first values of the others: a factory that kept the first value
   -- would return the first record. A stored record is challenged, so it holds a challenge.
-  let firstId : Option RawCeremonyId := some ⟨some ⟨1⟩⟩
+  let firstId : Option CeremonyId := some ⟨⟨1⟩⟩
   let firstPurpose : Option Text := some ⟨1, 5⟩
-  let storedRows (completion : Option Uuid) (binding : Option Digest) (expiresAt : Option Int)
-      (bound : Challenge) : Array String :=
+  let storedRows (id : Option CeremonyId) (completion : Option Uuid) (binding : Option Digest)
+      (expiresAt : Option Int) (bound : Challenge) : Array String :=
     let cells : List String :=
-      [rawCeremonyId firstId, nullable uuid completion, nullable digest binding, long 3,
+      [nullableCeremonyId id, nullable uuid completion, nullable digest binding, long 3,
         nullable text firstPurpose, nullable time expiresAt, rawOption challenge (.some (some bound)),
         nullable phase (some .challenged)]
     let made :=
-      reconstitute firstId completion binding 3 firstPurpose expiresAt (.some (some bound)) (some .challenged)
+      reconstitute id completion binding 3 firstPurpose expiresAt (.some (some bound)) (some .challenged)
     #[row (["reconstitute"] ++ cells ++ [found ceremonyRecord made]),
       row (["construct"] ++ cells ++ [orThrows ceremonyRecord made])]
   for (completion, binding, expiresAt) in ([(some ⟨52⟩, some ⟨1⟩, some 10), (some ⟨2⟩, some ⟨2⟩, some 10),
       (some ⟨2⟩, some ⟨1⟩, some 11)] : List (Option Uuid × Option Digest × Option Int)) do
-    out := out.push (row ["begin", rawCeremonyId firstId, nullable uuid completion, nullable digest binding,
+    out := out.push (row ["begin", nullableCeremonyId firstId, nullable uuid completion, nullable digest binding,
       long 3, nullable text firstPurpose, nullable time expiresAt,
       orThrows ceremonyRecord (begin firstId completion binding 3 firstPurpose expiresAt)])
-    out := out ++ storedRows completion binding expiresAt firstChallenge
+    out := out ++ storedRows firstId completion binding expiresAt firstChallenge
   for bound in otherChallenges do
-    out := out ++ storedRows (some ⟨2⟩) (some ⟨1⟩) (some 10) bound
+    out := out ++ storedRows firstId (some ⟨2⟩) (some ⟨1⟩) (some 10) bound
+  -- A second present id. A present id always has its id, so the id takes its second value here.
+  let otherId : Option CeremonyId := some ⟨⟨7⟩⟩
+  out := out.push (row ["begin", nullableCeremonyId otherId, nullable uuid (some ⟨2⟩), nullable digest (some ⟨1⟩),
+    long 3, nullable text firstPurpose, nullable time (some 10),
+    orThrows ceremonyRecord (begin otherId (some ⟨2⟩) (some ⟨1⟩) 3 firstPurpose (some 10))])
+  out := out ++ storedRows otherId (some ⟨2⟩) (some ⟨1⟩) (some 10) firstChallenge
   for record in ceremonyRecordsAndNear do
     out := out.push (row ["admit", ceremonyRecord record, except ceremonyError ceremonyRecord record.admit])
     out := out.push (row ["committed", ceremonyRecord record,

@@ -7,7 +7,6 @@ namespace SpoonbillCore.Tables
 
 open BrowserReplacement
 open BrowserCeremony (Record Challenge)
-open BrowserSlot (RawCeremonyId)
 
 def availability : Availability → String
   | .deliveryAvailable => "DeliveryAvailable"
@@ -21,8 +20,8 @@ def scopePart (part : ScopePart) : String := if part.wellFormed then s!"ok{part.
 def rawScope (scope : RawScope) : String :=
   s!"{nullable scopePart scope.realm}~{nullable scopePart scope.cookieNamespace}"
 
-def host (value : Host) : String :=
-  s!"h:{nullable text value.subject}:{long value.securityVersion}:{long value.policyVersion}:{nullable time value.expiresAt}"
+def host (value : Principal) : String :=
+  s!"h:{text value.subject}:{long value.securityVersion}:{long value.policyVersion}:{time value.expiresAt}"
 
 def authority (value : Authority) : String :=
   ";".intercalate [nullable digest value.bindingKey, long value.generation, rawOption uuid value.sessionId,
@@ -54,7 +53,8 @@ def baseCeremony : Record :=
   { id := ⟨⟨4⟩⟩, completionId := ⟨5⟩, bindingKey := ⟨1⟩, generation := 3, purpose := ⟨1, 7⟩,
     expiresAt := 120, challenge := some baseChallenge, phase := .admitted }
 
-def baseHost : Host := { subject := some ⟨1, 7⟩, securityVersion := 7, policyVersion := 2, expiresAt := some 600 }
+def baseHost : Principal :=
+  { subject := ⟨1, 7⟩, securityVersion := 7, policyVersion := 2, expiresAt := 600, valid := by decide }
 
 def baseAuthority : Authority :=
   { bindingKey := some ⟨1⟩, generation := 3, sessionId := .some (some ⟨3⟩), host := .some (some baseHost) }
@@ -64,7 +64,7 @@ def baseScope : RawScope := { realm := some ⟨1, true⟩, cookieNamespace := so
 def basePredecessor : Predecessor :=
   { scope := some baseScope, authority := some baseAuthority, credentialHash := some ⟨2⟩, viewFence := true }
 
-def basePrincipal : Host := { baseHost with securityVersion := 8, policyVersion := 3 }
+def basePrincipal : Principal := { baseHost with securityVersion := 8, policyVersion := 3, valid := by decide }
 
 def baseSuccessor : Successor :=
   { sessionId := some ⟨6⟩, credentialHash := some ⟨3⟩, principal := some basePrincipal, expiresAt := some 300 }
@@ -94,24 +94,18 @@ def authorityChoices : List (Option Authority) :=
     some { baseAuthority with sessionId := .some (some ⟨6⟩) },
     some { baseAuthority with host := .null }, some { baseAuthority with host := .none },
     some { baseAuthority with host := .some none },
-    some { baseAuthority with host := .some (some { baseHost with subject := none }) },
-    some { baseAuthority with host := .some (some { baseHost with subject := some ⟨0, 0⟩ }) },
     -- The shortest subject. It is accepted with the same subject for the successor and no challenge.
-    some { baseAuthority with host := .some (some { baseHost with subject := some ⟨1, 1⟩ }) },
-    some { baseAuthority with host := .some (some { baseHost with subject := some ⟨1, 256⟩ }) },
-    some { baseAuthority with host := .some (some { baseHost with subject := some ⟨1, 257⟩ }) },
-    some { baseAuthority with host := .some (some { baseHost with subject := some ⟨9, 7⟩ }) },
-    some { baseAuthority with host := .some (some { baseHost with securityVersion := -1 }) },
-    some { baseAuthority with host := .some (some { baseHost with policyVersion := -1 }) },
+    some { baseAuthority with host := .some (some { baseHost with subject := ⟨1, 1⟩, valid := by decide }) },
+    some { baseAuthority with host := .some (some { baseHost with subject := ⟨1, 256⟩, valid := by decide }) },
+    some { baseAuthority with host := .some (some { baseHost with subject := ⟨9, 7⟩, valid := by decide }) },
     -- The first version of each kind. A challenge names the policy version, so the second one
     -- is accepted together with the ceremony that has no challenge.
-    some { baseAuthority with host := .some (some { baseHost with securityVersion := 0 }) },
-    some { baseAuthority with host := .some (some { baseHost with policyVersion := 0 }) },
+    some { baseAuthority with host := .some (some { baseHost with securityVersion := 0, valid := by decide }) },
+    some { baseAuthority with host := .some (some { baseHost with policyVersion := 0, valid := by decide }) },
     -- A policy version above the challenge's: the challenge was issued under an older policy.
     -- The successor's version is no weaker, so only the challenge refuses this one.
-    some { baseAuthority with host := .some (some { baseHost with policyVersion := 3 }) },
-    some { baseAuthority with host := .some (some { baseHost with expiresAt := none }) },
-    some { baseAuthority with host := .some (some { baseHost with expiresAt := some 0 }) }]
+    some { baseAuthority with host := .some (some { baseHost with policyVersion := 3, valid := by decide }) },
+    some { baseAuthority with host := .some (some { baseHost with expiresAt := 0 }) }]
 
 def predecessorChoices : List (Option Predecessor) :=
   [some basePredecessor, none, some { basePredecessor with scope := none },
@@ -127,32 +121,26 @@ def successorChoices : List (Option Successor) :=
   [some baseSuccessor, none, some { baseSuccessor with sessionId := none },
     some { baseSuccessor with sessionId := some ⟨3⟩ }, some { baseSuccessor with credentialHash := none },
     some { baseSuccessor with credentialHash := some ⟨2⟩ }, some { baseSuccessor with principal := none },
-    some { baseSuccessor with principal := some { basePrincipal with subject := none } },
-    some { baseSuccessor with principal := some { basePrincipal with subject := some ⟨9, 7⟩ } },
+    some { baseSuccessor with principal := some { basePrincipal with subject := ⟨9, 7⟩, valid := by decide } },
     -- The subjects at the length bound: the same text as the predecessor's host of that length.
-    some { baseSuccessor with principal := some { basePrincipal with subject := some ⟨1, 256⟩ } },
-    some { baseSuccessor with principal := some { basePrincipal with subject := some ⟨1, 257⟩ } },
-    some { baseSuccessor with principal := some { basePrincipal with subject := some ⟨1, 1⟩ } },
-    some { baseSuccessor with principal := some { basePrincipal with securityVersion := 6 } },
-    some { baseSuccessor with principal := some { basePrincipal with securityVersion := 7 } },
-    some { baseSuccessor with principal := some { basePrincipal with policyVersion := 1 } },
-    some { baseSuccessor with principal := some { basePrincipal with expiresAt := none } },
-    some { baseSuccessor with principal := some { basePrincipal with expiresAt := some 200 } },
+    some { baseSuccessor with principal := some { basePrincipal with subject := ⟨1, 256⟩, valid := by decide } },
+    some { baseSuccessor with principal := some { basePrincipal with subject := ⟨1, 1⟩, valid := by decide } },
+    some { baseSuccessor with principal := some { basePrincipal with securityVersion := 6, valid := by decide } },
+    some { baseSuccessor with principal := some { basePrincipal with securityVersion := 7, valid := by decide } },
+    some { baseSuccessor with principal := some { basePrincipal with policyVersion := 1, valid := by decide } },
+    some { baseSuccessor with principal := some { basePrincipal with expiresAt := 200 } },
     some { baseSuccessor with expiresAt := none }, some { baseSuccessor with expiresAt := some 0 },
     some { baseSuccessor with expiresAt := some 30 },
     -- The two bounds that hold with equality: the predecessor's policy version, and a principal
     -- that expires together with the session.
-    some { baseSuccessor with principal := some { basePrincipal with policyVersion := 2 } },
-    some { baseSuccessor with principal := some { basePrincipal with expiresAt := some 300 } },
+    some { baseSuccessor with principal := some { basePrincipal with policyVersion := 2, valid := by decide } },
+    some { baseSuccessor with principal := some { basePrincipal with expiresAt := 300 } },
     -- A session that expires exactly at the base deadline of 60.
-    some { baseSuccessor with expiresAt := some 60 },
-    -- An empty subject. It equals the predecessor's when that one is empty too, and a ceremony
-    -- without a challenge names none: only the rule on the predecessor's subject refuses the three.
-    some { baseSuccessor with principal := some { basePrincipal with subject := some ⟨0, 0⟩ } }]
+    some { baseSuccessor with expiresAt := some 60 }]
 
 /-- One row of `recover`: a stored reservation, what was observed, and the model's answer. -/
 def recoverRow (value : Reservation) (scope : Option RawScope) (bindingKey : Option Digest)
-    (observed : Option BrowserSlot.Slot) (current : RawOption Host)
+    (observed : Option BrowserSlot.Slot) (current : RawOption Principal)
     (supplied : RawOption Digest) (material : Bool) (deliveries : Int) (now : Option Int) : String :=
   row (["recover", ceremonyRecord value.ceremony, predecessor value.rawPredecessor, successor value.rawSuccessor,
     time value.expiresAt, nullable rawScope scope, nullable digest bindingKey, nullable slot observed,
@@ -193,10 +181,10 @@ def nearReservations : List Reservation :=
       { committed with challenge := some { baseChallenge with credentialVersion := 12 } },
       { committed with challenge := some { baseChallenge with policyVersion := 3 } },
       { committed with challenge := some { baseChallenge with reference := ⟨4, 5⟩ } }]
-  let hosts : List Host :=
-    [{ baseHost with subject := some ⟨9, 7⟩ }, { baseHost with securityVersion := 6 },
-      { baseHost with policyVersion := 1 }, { baseHost with expiresAt := some 700 }]
-  let withHost (changed : Host) : Predecessor :=
+  let hosts : List Principal :=
+    [{ baseHost with subject := ⟨9, 7⟩, valid := by decide }, { baseHost with securityVersion := 6, valid := by decide },
+      { baseHost with policyVersion := 1, valid := by decide }, { baseHost with expiresAt := 700 }]
+  let withHost (changed : Principal) : Predecessor :=
     { basePredecessor with authority := some { baseAuthority with host := .some (some changed) } }
   let predecessors : List Predecessor :=
     [{ basePredecessor with scope := some { baseScope with realm := some ⟨9, true⟩ } },
@@ -206,9 +194,9 @@ def nearReservations : List Reservation :=
       { basePredecessor with authority := some { baseAuthority with generation := 4 } },
       { basePredecessor with authority := some { baseAuthority with sessionId := .some (some ⟨9⟩) } }] ++
       hosts.map withHost
-  let principals : List Host :=
-    [{ basePrincipal with subject := some ⟨9, 7⟩ }, { basePrincipal with securityVersion := 9 },
-      { basePrincipal with policyVersion := 4 }, { basePrincipal with expiresAt := some 700 }]
+  let principals : List Principal :=
+    [{ basePrincipal with subject := ⟨9, 7⟩, valid := by decide }, { basePrincipal with securityVersion := 9, valid := by decide },
+      { basePrincipal with policyVersion := 4, valid := by decide }, { basePrincipal with expiresAt := 700 }]
   let successors : List Successor :=
     [{ baseSuccessor with sessionId := some ⟨9⟩ }, { baseSuccessor with credentialHash := some ⟨9⟩ },
       { baseSuccessor with expiresAt := some 310 }] ++
@@ -223,10 +211,10 @@ def nearReservations : List Reservation :=
       stored { committed with generation := 4 }
         { basePredecessor with authority := some { baseAuthority with generation := 4 } } baseSuccessor 60,
       stored { committed with challenge := some { baseChallenge with subject := ⟨9, 7⟩ } }
-        (withHost { baseHost with subject := some ⟨9, 7⟩ })
-        { baseSuccessor with principal := some { basePrincipal with subject := some ⟨9, 7⟩ } } 60,
+        (withHost { baseHost with subject := ⟨9, 7⟩, valid := by decide })
+        { baseSuccessor with principal := some { basePrincipal with subject := ⟨9, 7⟩, valid := by decide } } 60,
       stored { committed with challenge := some { baseChallenge with policyVersion := 3 } }
-        (withHost { baseHost with policyVersion := 3 }) baseSuccessor 60]
+        (withHost { baseHost with policyVersion := 3, valid := by decide }) baseSuccessor 60]
   (ceremonies.map (stored · basePredecessor baseSuccessor 60) ++
     predecessors.map (stored committed · baseSuccessor 60) ++
     successors.map (stored committed basePredecessor · 60) ++
@@ -254,16 +242,19 @@ def browserReplacement : Array String := Id.run do
   -- Another subject is accepted only when all three name it, which no row above does. Each
   -- subject comes with no challenge, and with a challenge of its own where a challenge can
   -- hold it.
-  for subject in ([⟨1, 1⟩, ⟨1, 256⟩, ⟨1, 257⟩, ⟨9, 7⟩, ⟨0, 0⟩] : List Text) do
+  -- A subject that no stamp accepts stands in no host: the stamp refuses it itself, as the rows of
+  -- `hostPrincipalStamp` show.
+  for subject in ([⟨1, 1⟩, ⟨1, 256⟩, ⟨9, 7⟩] : List Text) do
     let own : List (Option Challenge) :=
       if 0 < subject.length ∧ subject.length ≤ 256 then [some { baseChallenge with subject }] else []
+    let host := Records.Stamp.make (some subject) baseHost.securityVersion baseHost.policyVersion (some baseHost.expiresAt)
+    let principal := Records.Stamp.make (some subject) basePrincipal.securityVersion basePrincipal.policyVersion
+      (some basePrincipal.expiresAt)
     for bound in none :: own do
       let ceremony : Option Record := some { baseCeremony with challenge := bound }
       let captured : Option Predecessor :=
-        some { basePredecessor with
-          authority := some { baseAuthority with host := .some (some { baseHost with subject := some subject }) } }
-      let next : Option Successor :=
-        some { baseSuccessor with principal := some { basePrincipal with subject := some subject } }
+        some { basePredecessor with authority := some { baseAuthority with host := .some host } }
+      let next : Option Successor := some { baseSuccessor with principal }
       out := out.push (row ["prepare", nullable ceremonyRecord ceremony, nullable predecessor captured,
         nullable successor next, bool false, nullable time (some 60), nullable time (some 0),
         except ceremonyError reservation
@@ -321,7 +312,7 @@ def browserReplacement : Array String := Id.run do
         ⟨first.generation, some first.predecessorSession, none⟩]
     for value in nearReservations do
       for observed in firstSlots do
-        for current in ([.none, .some (some first.successorPrincipal.raw)] : List (RawOption Host)) do
+        for current in ([.none, .some (some first.successorPrincipal)] : List (RawOption Principal)) do
           for supplied in ([.none, .some (some first.predecessorCredential),
               .some (some first.successorCredential)] : List (RawOption Digest)) do
             for now in ([some 0, some 59, some 60, some 299, some 300] : List (Option Int)) do
@@ -346,29 +337,33 @@ def browserReplacement : Array String := Id.run do
         List (Option RawScope)) do
       for bindingKey in ([sameBinding, none, some ⟨9⟩] : List (Option Digest)) do
         for supplied in credentials ++ ([.null, .some none, .some (some ⟨9⟩)] : List (RawOption Digest)) do
-          out := out.push (recovered scope bindingKey (some pending) (.some (some value.successorPrincipal.raw))
+          out := out.push (recovered scope bindingKey (some pending) (.some (some value.successorPrincipal))
             supplied true 1 (some 0))
     -- Observations that are missing or hold a missing value.
     for observed in ([none, some pending] : List (Option BrowserSlot.Slot)) do
-      for current in ([.null, .none, .some none, .some (some value.successorPrincipal.raw),
-          .some (some { value.successorPrincipal.raw with subject := none })] : List (RawOption Host)) do
+      for current in ([.null, .none, .some none, .some (some value.successorPrincipal)] :
+          List (RawOption Principal)) do
         for supplied in credentials do
           for deliveries in ([1, 0, -1, 2147483647] : List Int) do
             out := out.push (recovered sameScope sameBinding observed current supplied true deliveries (some 0))
     -- The current principal, with each of its values changed alone: it is then not the successor's.
-    let principal := value.successorPrincipal.raw
-    for current in ([{ principal with subject := some ⟨9, 7⟩ },
-        { principal with securityVersion := principal.securityVersion + 1 },
-        { principal with policyVersion := principal.policyVersion + 1 },
-        { principal with expiresAt := some (value.successorPrincipal.expiresAt + 1) }] : List Host) do
+    -- Each is a stamp that its constructor builds.
+    let principal := value.successorPrincipal
+    let changed (subject : Text) (securityVersion policyVersion : Int) : Option Principal :=
+      Records.Stamp.make (some subject) securityVersion policyVersion (some principal.expiresAt)
+    for current in ([changed ⟨9, 7⟩ principal.securityVersion principal.policyVersion,
+        changed principal.subject (principal.securityVersion + 1) principal.policyVersion,
+        changed principal.subject principal.securityVersion (principal.policyVersion + 1),
+        some { principal with expiresAt := value.successorPrincipal.expiresAt + 1 }] : List (Option Principal)) do
       for supplied in credentials do
-        out := out.push (recovered sameScope sameBinding (some pending) (.some (some current)) supplied true 1
+        out := out.push (recovered sameScope sameBinding (some pending) (.some current) supplied true 1
           (some 0))
     -- What is available: the slot as observed, the credential, the material and the time.
     for observed in observedSlots value do
-      for current in ([.none, .some (some value.successorPrincipal.raw),
-          .some (some { value.successorPrincipal.raw with policyVersion := 4 })] :
-          List (RawOption Host)) do
+      for current in ([.none, .some (some value.successorPrincipal),
+          .some (Records.Stamp.make (some value.successorPrincipal.subject) value.successorPrincipal.securityVersion 4
+            (some value.successorPrincipal.expiresAt))] :
+          List (RawOption Principal)) do
         for supplied in credentials do
           for material in [true, false] do
             for deliveries in ([1, 0] : List Int) do

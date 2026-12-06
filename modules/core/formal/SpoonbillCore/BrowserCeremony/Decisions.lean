@@ -10,7 +10,7 @@ it succeeds, and what it then returns.
 namespace SpoonbillCore.BrowserCeremony
 
 open Deadlines
-open BrowserSlot (CeremonyId RawCeremonyId usable)
+open BrowserSlot (CeremonyId)
 open Record
 
 /-! ## H1: what a record holds -/

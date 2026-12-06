@@ -19,7 +19,7 @@ inductive Step : Slot → Slot → Prop where
       slot.activate session expected = .ok result → Step slot result
   | reserve {slot result : Slot} (value : Option Handoff) :
       slot.reserve value = .ok result → Step slot result
-  | activateReplacement {slot result : Slot} (ceremony : Option RawCeremonyId) (expected : Int)
+  | activateReplacement {slot result : Slot} (ceremony : Option CeremonyId) (expected : Int)
       (predecessor successor : Option Uuid) (now : Option Time) :
       slot.activateReplacementFields ceremony expected predecessor successor now = .ok result →
         Step slot result

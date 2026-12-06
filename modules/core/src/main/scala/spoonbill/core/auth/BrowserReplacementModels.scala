@@ -18,15 +18,13 @@ final case class BrowserReplacementPredecessor(
     complete && authority.host.exists(host => Deadlines.before(now, host.expiresAt))
 
   // Everything that validAt checks except the clock. An opaque id cannot be
-  // compared with null; its UUID can. A fence checks its own fields.
+  // compared with null; its UUID can. A fence checks its own fields, and so
+  // does a host stamp: its subject, versions and expiry.
   private[auth] def complete: Boolean =
     scope != null && scope.valid && viewFence != null && credentialHash != null && authority != null &&
       authority.bindingKey != null &&
       authority.generation >= 0 && authority.sessionId != null && authority.sessionId.exists(_ != null) &&
-      authority.host != null && authority.host.exists(host =>
-        host != null && host.subject != null && host.subject.nonEmpty && host.subject.length <= 256 &&
-          host.securityVersion >= 0 && host.policyVersion >= 0 && host.expiresAt != null
-      )
+      authority.host != null && authority.host.exists(_ != null)
 }
 
 final case class BrowserReplacementSuccessor(
@@ -99,8 +97,9 @@ object BrowserReplacementAttempt {
         successor.principal.subject == host.subject && !captured.sessionId.contains(successor.sessionId) &&
         successor.credentialHash != null && successor.credentialHash != predecessor.credentialHash &&
         successor.principal.securityVersion >= host.securityVersion &&
+        // The successor's stamp checks its own expiry, as every stamp does.
         successor.principal.policyVersion >= host.policyVersion && successor.expiresAt != null &&
-        successor.principal.expiresAt != null && !successor.expiresAt.isAfter(successor.principal.expiresAt)
+        !successor.expiresAt.isAfter(successor.principal.expiresAt)
       }
     }
 }

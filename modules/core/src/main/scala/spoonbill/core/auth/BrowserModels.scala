@@ -5,9 +5,54 @@ import java.util.UUID
 import spoonbill.core.security.{Deadlines, Sha256Digest}
 
 /** Decoded lookup metadata, never evidence that a proof was verified. */
-final case class CeremonyId(value: UUID)
+final case class CeremonyId(value: UUID) {
+  // The JVM constructor and the case-class mirror are public, so the check is
+  // here, where every one of them passes.
+  require(value != null, "Missing ceremony id")
+}
 
-final case class HostPrincipalStamp(subject: String, securityVersion: Long, policyVersion: Long, expiresAt: Instant)
+object CeremonyId {
+
+  /**
+   * A ceremony id read back from storage. `None` for a missing id, where the
+   * constructor throws `IllegalArgumentException`.
+   */
+  def reconstitute(value: UUID): Option[CeremonyId] = Option(value).map(new CeremonyId(_))
+}
+
+/** What a stored authority keeps of a host principal: its subject, both versions and its expiry. */
+final case class HostPrincipalStamp(subject: String, securityVersion: Long, policyVersion: Long, expiresAt: Instant) {
+  // The JVM constructor and the case-class mirror are public, so they check
+  // the same rule as reconstitute.
+  locally {
+    require(HostPrincipalStamp.valid(subject, securityVersion, policyVersion, expiresAt), "Not a host principal stamp")
+  }
+}
+
+object HostPrincipalStamp {
+
+  /**
+   * A stamp read back from storage. `None` when a value is missing or out of
+   * range, where the constructor throws `IllegalArgumentException`.
+   */
+  def reconstitute(
+    subject: String,
+    securityVersion: Long,
+    policyVersion: Long,
+    expiresAt: Instant
+  ): Option[HostPrincipalStamp] =
+    Option.when(valid(subject, securityVersion, policyVersion, expiresAt))(
+      new HostPrincipalStamp(subject, securityVersion, policyVersion, expiresAt)
+    )
+
+  /**
+   * The one rule of the constructor and of `reconstitute`: a subject of 1 to
+   * 256 characters, versions that are not negative, and an expiry.
+   */
+  private def valid(subject: String, securityVersion: Long, policyVersion: Long, expiresAt: Instant): Boolean =
+    subject != null && subject.nonEmpty && subject.length <= 256 &&
+      securityVersion >= 0 && policyVersion >= 0 && expiresAt != null
+}
 
 final case class BrowserAuthorityStamp(
   bindingKey: Sha256Digest,
@@ -18,20 +63,35 @@ final case class BrowserAuthorityStamp(
   override def toString: String = "BrowserAuthorityStamp(<redacted>)"
 }
 
-/** Immutable host-owned principal and the policy identity captured with it. */
-final case class HostPrincipal[P](
-  value: P,
-  subject: String,
-  securityVersion: Long,
-  policyVersion: Long,
-  expiresAt: Instant
-) {
-  // A missing subject or expiry is refused like a value out of range, with
-  // `IllegalArgumentException`, as the other records of the core do.
-  require(subject != null && subject.nonEmpty && subject.length <= 256)
-  require(expiresAt != null, "Missing principal expiry")
-  require(securityVersion >= 0 && policyVersion >= 0)
-  def stamp: HostPrincipalStamp = HostPrincipalStamp(subject, securityVersion, policyVersion, expiresAt)
+/**
+ * Immutable host-owned principal and the policy identity captured with it: the
+ * host's value and the stamp of its subject, versions and expiry.
+ */
+final case class HostPrincipal[P](value: P, stamp: HostPrincipalStamp) {
+  // The stamp checks the subject, the versions and the expiry itself, so a
+  // missing stamp is the one thing left to refuse here.
+  require(stamp != null, "Missing principal stamp")
+  def subject: String       = stamp.subject
+  def securityVersion: Long = stamp.securityVersion
+  def policyVersion: Long   = stamp.policyVersion
+  def expiresAt: Instant    = stamp.expiresAt
+}
+
+object HostPrincipal {
+
+  /**
+   * A principal from the host's value, its subject, both versions and its
+   * expiry. A missing subject or expiry is refused like a value out of range,
+   * with `IllegalArgumentException`, as the other records of the core do.
+   */
+  def apply[P](
+    value: P,
+    subject: String,
+    securityVersion: Long,
+    policyVersion: Long,
+    expiresAt: Instant
+  ): HostPrincipal[P] =
+    HostPrincipal(value, HostPrincipalStamp(subject, securityVersion, policyVersion, expiresAt))
 }
 
 /** Host-defined metadata; never the proof or its verifier secret. */
@@ -197,7 +257,8 @@ object BrowserCeremonyRecord {
     challenge: Option[BrowserChallenge],
     phase: BrowserCeremonyPhase
   ): Boolean =
-    id != null && id.value != null && completionId != null && bindingKey != null && generation >= 0 &&
+    // A ceremony id checks its own id, so only its presence is left to check here.
+    id != null && completionId != null && bindingKey != null && generation >= 0 &&
       purpose != null && purpose.nonEmpty && purpose.length <= 96 && expiresAt != null && challenge != null &&
       !challenge.contains(null) && phase != null &&
       (phase != BrowserCeremonyPhase.Begun || challenge.isEmpty) &&

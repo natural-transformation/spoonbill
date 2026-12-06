@@ -9,7 +9,7 @@ What holds for a ceremony after every transition and along every history.
 namespace SpoonbillCore.BrowserCeremony
 
 open Deadlines
-open BrowserSlot (CeremonyId RawCeremonyId usable)
+open BrowserSlot (CeremonyId)
 open Record
 
 /-! ## Steps and histories -/
@@ -230,28 +230,26 @@ theorem Step.challenge_after_admission {record result : Record} (step : Step rec
 
 /-! ## H8: `reconstitute` accepts exactly the records that a ceremony reaches -/
 
-theorem reconstitute_some_iff {id : Option RawCeremonyId} {completionId : Option Uuid}
+theorem reconstitute_some_iff {id : Option CeremonyId} {completionId : Option Uuid}
     {bindingKey : Option Digest} {generation : Int} {purpose : Option Text} {expiresAt : Option Time}
     {challenge : RawOption Challenge} {phase : Option Phase} {record : Record} :
     reconstitute id completionId bindingKey generation purpose expiresAt challenge phase = some record ↔
-      usable id = some record.id ∧ completionId = some record.completionId ∧
+      id = some record.id ∧ completionId = some record.completionId ∧
         bindingKey = some record.bindingKey ∧ record.generation = generation ∧
         purpose = some record.purpose ∧ expiresAt = some record.expiresAt ∧
         challenge.clean = some record.challenge ∧ phase = some record.phase ∧ record.Valid := by
   unfold reconstitute
   split
-  · rename_i cleanId cleanCompletion cleanBinding cleanPurpose cleanExpiry cleanChallenge cleanPhase idEq
-      challengeEq
+  · rename_i cleanId cleanCompletion cleanBinding cleanPurpose cleanExpiry cleanChallenge cleanPhase challengeEq
     simp only
     split
     · rename_i valid
       constructor
       · intro h
         cases h
-        exact ⟨idEq, rfl, rfl, rfl, rfl, rfl, challengeEq, rfl, valid⟩
+        exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, challengeEq, rfl, valid⟩
       · rintro ⟨sameId, sameCompletion, sameBinding, rfl, samePurpose, sameExpiry, sameChallenge,
           samePhase, _⟩
-        rw [idEq] at sameId
         rw [challengeEq] at sameChallenge
         cases sameId
         cases sameCompletion
@@ -266,7 +264,6 @@ theorem reconstitute_some_iff {id : Option RawCeremonyId} {completionId : Option
       · intro h; cases h
       · rintro ⟨sameId, sameCompletion, sameBinding, rfl, samePurpose, sameExpiry, sameChallenge,
           samePhase, valid⟩
-        rw [idEq] at sameId
         rw [challengeEq] at sameChallenge
         cases sameId
         cases sameCompletion
@@ -285,13 +282,13 @@ theorem reconstitute_some_iff {id : Option RawCeremonyId} {completionId : Option
 
 /-- Every valid record reads back as itself. -/
 theorem reconstitute_of_valid {record : Record} (valid : record.Valid) :
-    reconstitute record.id.raw (some record.completionId) (some record.bindingKey) record.generation
+    reconstitute (some record.id) (some record.completionId) (some record.bindingKey) record.generation
       (some record.purpose) (some record.expiresAt) (RawOption.ofOption record.challenge)
       (some record.phase) = some record :=
   reconstitute_some_iff.mpr ⟨by simp, rfl, rfl, rfl, rfl, rfl, by simp, rfl, valid⟩
 
 /-- A new ceremony is begun, has no challenge, and is valid. -/
-theorem begin_some {id : Option RawCeremonyId} {completionId : Option Uuid} {bindingKey : Option Digest}
+theorem begin_some {id : Option CeremonyId} {completionId : Option Uuid} {bindingKey : Option Digest}
     {generation : Int} {purpose : Option Text} {expiresAt : Option Time} {record : Record}
     (ok : begin id completionId bindingKey generation purpose expiresAt = some record) :
     record.phase = .begun ∧ record.challenge = none ∧ record.Valid := by
@@ -317,7 +314,7 @@ theorem valid_iff_reachable (record : Record) : record.Valid ↔ Reachable recor
       { id, completionId, bindingKey, generation, purpose, expiresAt, challenge := none, phase := .begun }
     have firstValid : first.Valid :=
       ⟨nonNegative, long, nonEmpty, short, fun _ => rfl, fun challenged => by cases challenged⟩
-    have begun : begin id.raw (some completionId) (some bindingKey) generation (some purpose)
+    have begun : begin (some id) (some completionId) (some bindingKey) generation (some purpose)
         (some expiresAt) = some first := reconstitute_of_valid firstValid
     refine ⟨_, _, _, _, _, _, first, begun, ?_⟩
     cases challenge with

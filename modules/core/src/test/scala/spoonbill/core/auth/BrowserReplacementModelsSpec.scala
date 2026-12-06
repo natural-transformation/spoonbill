@@ -104,9 +104,6 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
       predecessor.copy(authority = predecessor.authority.copy(generation = -1L)),
       predecessor.copy(authority = predecessor.authority.copy(sessionId = None)),
       predecessor.copy(authority = predecessor.authority.copy(host = None)),
-      predecessor.copy(authority = predecessor.authority.copy(host = Some(principal.copy(subject = "")))),
-      predecessor.copy(authority = predecessor.authority.copy(host = Some(principal.copy(securityVersion = -1L)))),
-      predecessor.copy(authority = predecessor.authority.copy(host = Some(principal.copy(policyVersion = -1L)))),
       predecessor.copy(authority = predecessor.authority.copy(host = Some(principal.copy(expiresAt = now)))),
       predecessor.copy(credentialHash = null)
     )
@@ -118,6 +115,10 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
       prepare(value = value) shouldBe Left(BrowserCeremonyError.Denied)
     }
     prepare(predecessorAuthorized = true) shouldBe Left(BrowserCeremonyError.Denied)
+    // A captured host stamp that no principal has cannot be built at all: the stamp refuses it itself.
+    an[IllegalArgumentException] should be thrownBy principal.copy(subject = "")
+    an[IllegalArgumentException] should be thrownBy principal.copy(securityVersion = -1L)
+    an[IllegalArgumentException] should be thrownBy principal.copy(policyVersion = -1L)
   }
 
   it should "reject mismatched ceremony facts and attempts that were not admitted" in {

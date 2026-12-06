@@ -140,7 +140,12 @@ private[jdbc] final class JdbcCeremonyStore[F[_], P](context: JdbcBrowserContext
       rows.getLong(2),
       rows.getObject(3, classOf[UUID]),
       storedToken(rows.getBytes(4)),
-      HostPrincipalStamp(rows.getString(5), rows.getLong(6), rows.getLong(7), Instant.parse(rows.getString(8))),
+      JdbcBrowserContext.storedStamp(
+        rows.getString(5),
+        rows.getObject(6, classOf[java.lang.Long]),
+        rows.getObject(7, classOf[java.lang.Long]),
+        rows.getString(8)
+      ).getOrElse(reject(OperationError.StorageFailure)),
       // Every path reads the row here, so a view id that is no key, or an
       // owner epoch below 1, which no fence has, fails the same on all.
       ViewKey.parse(rows.getString(9)).getOrElse(reject(OperationError.StorageFailure)),
@@ -149,12 +154,12 @@ private[jdbc] final class JdbcCeremonyStore[F[_], P](context: JdbcBrowserContext
       rows.getObject(12, classOf[UUID]),
       successor,
       successor.map(_ =>
-        HostPrincipalStamp(
+        JdbcBrowserContext.storedStamp(
           rows.getString(5),
-          rows.getLong(14),
-          rows.getLong(15),
-          Instant.parse(rows.getString(16))
-        )
+          rows.getObject(14, classOf[java.lang.Long]),
+          rows.getObject(15, classOf[java.lang.Long]),
+          rows.getString(16)
+        ).getOrElse(reject(OperationError.StorageFailure))
       ),
       Option(rows.getTimestamp(17)).map(_.toInstant)
     )
@@ -241,7 +246,7 @@ private[jdbc] final class JdbcCeremonyStore[F[_], P](context: JdbcBrowserContext
         query.setBytes(4, request.token.map(token => digest(token).bytes).orNull)
         Using.resource(query.executeQuery()) { rows =>
           if (!rows.next()) reject(OperationError.NotPrepared)
-          val found = CeremonyId(rows.getObject(1, classOf[UUID]))
+          val found = storedCeremonyId(rows.getObject(1, classOf[UUID]))
           if (rows.next()) reject()
           found
         }

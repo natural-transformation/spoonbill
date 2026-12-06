@@ -4,11 +4,14 @@ import SpoonbillCore.Prelude
 # Limits, retention and capacity warnings
 
 Model of `BrowserPersistenceLimits` (`BrowserModels.scala`),
-`BrowserRetentionPolicy.scala` and the warnings of `BrowserPersistenceUsage`
-(`BrowserPersistenceUsage.scala`). Each of the first two is a record of
-numbers that its constructor checks. The limits refuse a missing retention
-policy, and the usage refuses missing limits. The warnings compare a count
-with a percentage of its limit, in `Long` arithmetic.
+`BrowserRetentionPolicy.scala`, and `BrowserPersistenceUsage`, its warnings and
+`BrowserCapacityResource` (`BrowserPersistenceUsage.scala`). Each of the first
+two is a record of numbers that its constructor checks. The limits refuse a
+missing retention policy; the usage refuses missing limits and a negative
+count; a warning refuses a missing resource, a negative use and a limit that
+is not above zero. The warnings compare a count with a percentage of its
+limit, in `Long` arithmetic. `Capacity/Construction.lean` holds the theorems of
+what the constructors build.
 -/
 
 namespace SpoonbillCore.Capacity
@@ -88,10 +91,55 @@ def warns (used limit atPercent : Int) : Bool := decide (threshold limit atPerce
 /-- `BrowserCapacityWarning.exhausted` -/
 def exhausted (used limit : Int) : Bool := decide (limit ≤ used)
 
-/-- `BrowserPersistenceUsage`: its seven counts that have a limit. `activeViews` has none. -/
+/-- `BrowserCapacityResource`: a capacity that a warning names. -/
+inductive Resource where
+  | retainedBindings
+  | anonymousBindings
+  | retainedViews
+  | retainedCeremonies
+  | deliveryMaterials
+  | activeViewsPerBinding
+  | ceremoniesPerBinding
+  deriving DecidableEq, Repr
+
+/-- `BrowserCapacityResource.toString`: the name of its count, as log lines and metric names print it. -/
+def Resource.name : Resource → String
+  | .retainedBindings => "retainedBindings"
+  | .anonymousBindings => "anonymousBindings"
+  | .retainedViews => "retainedViews"
+  | .retainedCeremonies => "retainedCeremonies"
+  | .deliveryMaterials => "deliveryMaterials"
+  | .activeViewsPerBinding => "activeViewsPerBinding"
+  | .ceremoniesPerBinding => "ceremoniesPerBinding"
+
+/-- `BrowserCapacityWarning`: the capacity it names, what that uses, and its limit. -/
+structure Warning where
+  resource : Resource
+  used : Int
+  limit : Int
+  deriving DecidableEq, Repr
+
+/-- What the `BrowserCapacityWarning` constructor checks beyond presence: a use and a limit. -/
+def Warning.Valid (warning : Warning) : Prop := 0 ≤ warning.used ∧ 0 < warning.limit
+
+instance (warning : Warning) : Decidable warning.Valid := by unfold Warning.Valid; infer_instance
+
+/-- The `BrowserCapacityWarning` constructor: `none` where it throws, for a missing resource too. -/
+def Warning.make (resource : Option Resource) (used limit : Int) : Option Warning :=
+  match resource with
+  | some resource =>
+    let warning : Warning := { resource, used, limit }
+    if warning.Valid then some warning else none
+  | none => none
+
+/--
+`BrowserPersistenceUsage`: its eight counts and its limits. `activeViews` has
+no limit, so no warning reads it, but the constructor checks it too.
+-/
 structure Usage where
   retainedBindings : Int
   retainedViews : Int
+  activeViews : Int
   retainedCeremonies : Int
   deliveryMaterials : Int
   maxActiveViewsPerBinding : Int
@@ -100,33 +148,41 @@ structure Usage where
   limits : Limits
   deriving DecidableEq, Repr
 
+/-- What the `BrowserPersistenceUsage` constructor checks of its counts: none is negative. -/
+def Usage.Valid (usage : Usage) : Prop :=
+  0 ≤ usage.retainedBindings ∧ 0 ≤ usage.retainedViews ∧ 0 ≤ usage.activeViews ∧
+    0 ≤ usage.retainedCeremonies ∧ 0 ≤ usage.deliveryMaterials ∧ 0 ≤ usage.maxActiveViewsPerBinding ∧
+    0 ≤ usage.maxCeremoniesPerBinding ∧ 0 ≤ usage.anonymousBindings
+
+instance (usage : Usage) : Decidable usage.Valid := by unfold Usage.Valid; infer_instance
+
 /--
-The `BrowserPersistenceUsage` constructor, for its seven counts that have a
-limit: `none` when it throws `IllegalArgumentException` for missing limits.
+The `BrowserPersistenceUsage` constructor: `none` when it throws
+`IllegalArgumentException`, for missing limits or a negative count.
 -/
-def Usage.make (retainedBindings retainedViews retainedCeremonies deliveryMaterials maxActiveViewsPerBinding
-    maxCeremoniesPerBinding anonymousBindings : Int) (limits : Option Limits) : Option Usage :=
+def Usage.make (retainedBindings retainedViews activeViews retainedCeremonies deliveryMaterials
+    maxActiveViewsPerBinding maxCeremoniesPerBinding anonymousBindings : Int) (limits : Option Limits) :
+    Option Usage :=
   match limits with
   | some limits =>
-    some { retainedBindings := retainedBindings, retainedViews := retainedViews,
-           retainedCeremonies := retainedCeremonies, deliveryMaterials := deliveryMaterials,
-           maxActiveViewsPerBinding := maxActiveViewsPerBinding,
-           maxCeremoniesPerBinding := maxCeremoniesPerBinding, anonymousBindings := anonymousBindings,
-           limits := limits }
+    let usage : Usage :=
+      { retainedBindings, retainedViews, activeViews, retainedCeremonies, deliveryMaterials,
+        maxActiveViewsPerBinding, maxCeremoniesPerBinding, anonymousBindings, limits }
+    if usage.Valid then some usage else none
   | none => none
 
-/-- Each resource of `warnings`, in its order: the name, the count and the limit. -/
-def Usage.resources (usage : Usage) : List (String × Int × Int) :=
-  [("retainedBindings", usage.retainedBindings, usage.limits.retainedBindings),
-    ("anonymousBindings", usage.anonymousBindings, usage.limits.anonymousBindings),
-    ("retainedViews", usage.retainedViews, usage.limits.retainedViews),
-    ("retainedCeremonies", usage.retainedCeremonies, usage.limits.retainedCeremonies),
-    ("deliveryMaterials", usage.deliveryMaterials, usage.limits.deliveryMaterials),
-    ("activeViewsPerBinding", usage.maxActiveViewsPerBinding, usage.limits.activeViewsPerBinding),
-    ("ceremoniesPerBinding", usage.maxCeremoniesPerBinding, usage.limits.ceremoniesPerBinding)]
+/-- Each resource of `warnings`, in its order: the resource, the count and the limit. -/
+def Usage.resources (usage : Usage) : List (Resource × Int × Int) :=
+  [(.retainedBindings, usage.retainedBindings, usage.limits.retainedBindings),
+    (.anonymousBindings, usage.anonymousBindings, usage.limits.anonymousBindings),
+    (.retainedViews, usage.retainedViews, usage.limits.retainedViews),
+    (.retainedCeremonies, usage.retainedCeremonies, usage.limits.retainedCeremonies),
+    (.deliveryMaterials, usage.deliveryMaterials, usage.limits.deliveryMaterials),
+    (.activeViewsPerBinding, usage.maxActiveViewsPerBinding, usage.limits.activeViewsPerBinding),
+    (.ceremoniesPerBinding, usage.maxCeremoniesPerBinding, usage.limits.ceremoniesPerBinding)]
 
 /-- `warnings`: `none` when it throws `IllegalArgumentException` for a percentage outside 1 to 100. -/
-def Usage.warnings (usage : Usage) (atPercent : Int) : Option (List (String × Int × Int)) :=
+def Usage.warnings (usage : Usage) (atPercent : Int) : Option (List (Resource × Int × Int)) :=
   if 0 < atPercent ∧ atPercent ≤ 100 then
     some (usage.resources.filter fun resource => warns resource.2.1 resource.2.2 atPercent)
   else none
@@ -212,7 +268,7 @@ theorem warns_of_lower_percent {used limit atPercent lower : Int} (range : InRan
   omega
 
 /-- The warnings are a selection of the seven resources, in their order. -/
-theorem warnings_some_iff {usage : Usage} {atPercent : Int} {result : List (String × Int × Int)} :
+theorem warnings_some_iff {usage : Usage} {atPercent : Int} {result : List (Resource × Int × Int)} :
     usage.warnings atPercent = some result ↔
       (0 < atPercent ∧ atPercent ≤ 100) ∧
         result = usage.resources.filter fun resource => warns resource.2.1 resource.2.2 atPercent := by
@@ -229,112 +285,5 @@ theorem warnings_some_iff {usage : Usage} {atPercent : Int} {result : List (Stri
 
 /-- The largest limit is the largest `Int` of Scala. -/
 theorem maxInt_eq : maxInt = 2 ^ 31 - 1 := by decide
-
-/-! ## L: limits and retention windows are valid by construction -/
-
-theorem Retention.make_some_iff {idleBinding idleView history maxSession workInterval : Int}
-    {policy : Retention} :
-    Retention.make idleBinding idleView history maxSession workInterval = some policy ↔
-      policy = ⟨idleBinding, idleView, history, maxSession, workInterval⟩ ∧ policy.Valid := by
-  unfold Retention.make
-  simp only
-  split
-  · rename_i valid
-    constructor
-    · intro h; cases h; exact ⟨rfl, valid⟩
-    · rintro ⟨rfl, _⟩; rfl
-  · rename_i invalid
-    constructor
-    · intro h; cases h
-    · rintro ⟨rfl, valid⟩; exact absurd valid invalid
-
-theorem Limits.make_some_iff {limits : Limits} {retention : Option Retention} {result : Limits × Retention} :
-    limits.make retention = some result ↔ result.1 = limits ∧ retention = some result.2 ∧ limits.Valid := by
-  cases retention with
-  | none => simp [Limits.make]
-  | some policy =>
-    unfold Limits.make
-    simp only
-    split
-    · rename_i valid
-      constructor
-      · intro h; cases h; exact ⟨rfl, rfl, valid⟩
-      · rintro ⟨same, samePolicy, _⟩
-        obtain ⟨first, second⟩ := result
-        simp only [Option.some.injEq] at same samePolicy
-        subst same samePolicy
-        rfl
-    · rename_i invalid
-      constructor
-      · intro h; cases h
-      · rintro ⟨_, _, valid⟩; exact absurd valid invalid
-
-/-- L2: limits without a retention policy are refused, whatever the limits are. -/
-theorem Limits.make_missing (limits : Limits) : limits.make none = none := rfl
-
-/--
-L2: usage exists exactly when its limits are present, and it holds the counts
-and the limits it was given. So every warning reads a limit that exists.
--/
-theorem Usage.make_some_iff {retainedBindings retainedViews retainedCeremonies deliveryMaterials
-    maxActiveViewsPerBinding maxCeremoniesPerBinding anonymousBindings : Int} {limits : Option Limits}
-    {usage : Usage} :
-    Usage.make retainedBindings retainedViews retainedCeremonies deliveryMaterials maxActiveViewsPerBinding
-        maxCeremoniesPerBinding anonymousBindings limits = some usage ↔
-      limits = some usage.limits ∧
-        usage = { retainedBindings := retainedBindings, retainedViews := retainedViews,
-                  retainedCeremonies := retainedCeremonies, deliveryMaterials := deliveryMaterials,
-                  maxActiveViewsPerBinding := maxActiveViewsPerBinding,
-                  maxCeremoniesPerBinding := maxCeremoniesPerBinding, anonymousBindings := anonymousBindings,
-                  limits := usage.limits } := by
-  cases limits with
-  | none => simp [Usage.make]
-  | some present =>
-    simp only [Usage.make, Option.some.injEq]
-    constructor
-    · rintro rfl; exact ⟨rfl, rfl⟩
-    · rintro ⟨rfl, same⟩; exact same.symm
-
-/-- L2: usage without limits is refused, whatever its counts are. -/
-theorem Usage.make_missing {retainedBindings retainedViews retainedCeremonies deliveryMaterials
-    maxActiveViewsPerBinding maxCeremoniesPerBinding anonymousBindings : Int} :
-    Usage.make retainedBindings retainedViews retainedCeremonies deliveryMaterials maxActiveViewsPerBinding
-      maxCeremoniesPerBinding anonymousBindings none = none := rfl
-
-/--
-L1 in numbers: a retention policy that exists holds the five windows it was
-given, each from 1 second to 31536000 seconds, which is one year.
--/
-theorem Retention.windows_of_made {idleBinding idleView history maxSession workInterval : Int}
-    {policy : Retention}
-    (made : Retention.make idleBinding idleView history maxSession workInterval = some policy) :
-    policy = ⟨idleBinding, idleView, history, maxSession, workInterval⟩ ∧
-      (0 < idleBinding ∧ idleBinding ≤ 31536000) ∧ (0 < idleView ∧ idleView ≤ 31536000) ∧
-      (0 < history ∧ history ≤ 31536000) ∧ (0 < maxSession ∧ maxSession ≤ 31536000) ∧
-      (0 < workInterval ∧ workInterval ≤ 31536000) := by
-  obtain ⟨rfl, valid⟩ := Retention.make_some_iff.mp made
-  exact ⟨rfl, valid⟩
-
-/--
-L2 in the limits' own terms: limits that exist are the ones that were given,
-with the retention policy that was given, and each of the eleven is positive.
--/
-theorem Limits.positive_of_made {limits : Limits} {retention : Option Retention} {result : Limits × Retention}
-    (made : limits.make retention = some result) :
-    result.1 = limits ∧ retention = some result.2 ∧ 0 < limits.retainedCeremonies ∧ 0 < limits.ceremoniesPerBinding ∧
-      0 < limits.retainedBindings ∧ 0 < limits.retainedViews ∧ 0 < limits.activeViewsPerBinding ∧
-      0 < limits.deliveryMaterials ∧ 0 < limits.maxDeliveries ∧ 0 < limits.pendingJobs ∧
-      0 < limits.anonymousBindings ∧ 0 < limits.ceremonySeconds ∧ 0 < limits.deliverySeconds :=
-  Limits.make_some_iff.mp made
-
-/-- Every limit that the warnings read is positive, so each threshold is in range. -/
-theorem Limits.resources_in_range {usage : Usage} {atPercent : Int} (valid : usage.limits.Valid)
-    (ints : ∀ resource ∈ usage.resources, resource.2.2 ≤ maxInt) (percent : 0 < atPercent ∧ atPercent ≤ 100) :
-    ∀ resource ∈ usage.resources, InRange resource.2.2 atPercent := by
-  intro resource inside
-  refine ⟨?_, ints resource inside, percent.1, percent.2⟩
-  obtain ⟨ceremonies, perBinding, bindings, views, activeViews, materials, _, _, anonymous, _, _⟩ := valid
-  simp only [Usage.resources, List.mem_cons, List.mem_nil_iff, or_false] at inside
-  rcases inside with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> assumption
 
 end SpoonbillCore.Capacity

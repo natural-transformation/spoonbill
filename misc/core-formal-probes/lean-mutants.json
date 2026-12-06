@@ -26,7 +26,7 @@
   },
   {
     "file": "BrowserSlot.lean",
-    "from": "if slot.generation = expected ∧ predecessor = some current ∧ usable ceremony = some held.ceremony ∧\n        successor = some held.successor then slot.handOff held now",
+    "from": "if slot.generation = expected ∧ predecessor = some current ∧ ceremony = some held.ceremony ∧\n        successor = some held.successor then slot.handOff held now",
     "to": "if slot.generation = expected ∧ predecessor = some current ∧\n        successor = some held.successor then slot.handOff held now"
   },
   {
@@ -161,8 +161,8 @@
   },
   {
     "file": "Records.lean",
-    "from": "{ subject := principal.subject, securityVersion := principal.securityVersion,\n    policyVersion := principal.policyVersion, expiresAt := principal.expiresAt }",
-    "to": "{ subject := principal.subject, securityVersion := principal.policyVersion,\n    policyVersion := principal.securityVersion, expiresAt := principal.expiresAt }"
+    "from": "HostPrincipal.ofStamp (Stamp.make subject securityVersion policyVersion expiresAt)",
+    "to": "HostPrincipal.ofStamp (Stamp.make subject policyVersion securityVersion expiresAt)"
   },
   {
     "file": "BrowserPolicy.lean",
@@ -171,8 +171,8 @@
   },
   {
     "file": "Records.lean",
-    "from": "    if principal.Valid then some principal else none\n  | _, _ => none",
-    "to": "    if principal.Valid then some principal else none\n  | some subject, none =>\n    let principal : HostPrincipal := { subject, securityVersion, policyVersion, expiresAt := 0 }\n    if principal.Valid then some principal else none\n  | _, _ => none"
+    "from": "      some { subject, securityVersion, policyVersion, expiresAt, valid }\n    else none\n  | _, _ => none",
+    "to": "      some { subject, securityVersion, policyVersion, expiresAt, valid }\n    else none\n  | some subject, none =>\n    if valid : StampValid subject securityVersion policyVersion then\n      some { subject, securityVersion, policyVersion, expiresAt := 0, valid }\n    else none\n  | _, _ => none"
   },
   {
     "file": "Records.lean",
@@ -196,13 +196,13 @@
   },
   {
     "file": "Capacity.lean",
-    "from": "           limits := limits }\n  | none => none",
-    "to": "           limits := limits }\n  | none =>\n    some ⟨retainedBindings, retainedViews, retainedCeremonies, deliveryMaterials, maxActiveViewsPerBinding,\n      maxCeremoniesPerBinding, anonymousBindings, ⟨1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1⟩⟩"
+    "from": "    if usage.Valid then some usage else none\n  | none => none",
+    "to": "    if usage.Valid then some usage else none\n  | none =>\n    some ⟨retainedBindings, retainedViews, activeViews, retainedCeremonies, deliveryMaterials,\n      maxActiveViewsPerBinding, maxCeremoniesPerBinding, anonymousBindings, ⟨1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1⟩⟩"
   },
   {
     "file": "Capacity.lean",
-    "from": "    some { retainedBindings := retainedBindings, retainedViews := retainedViews,\n           retainedCeremonies := retainedCeremonies,",
-    "to": "    some { retainedBindings := retainedBindings, retainedViews := retainedCeremonies,\n           retainedCeremonies := retainedViews,"
+    "from": "      { retainedBindings, retainedViews, activeViews, retainedCeremonies, deliveryMaterials,",
+    "to": "      { retainedBindings, retainedViews := retainedCeremonies, activeViews, retainedCeremonies := retainedViews,\n        deliveryMaterials,"
   },
   {
     "file": "Sha256Digest.lean",
@@ -328,5 +328,25 @@
     "file": "BrowserOrigin.lean",
     "from": "  | none => .ok none",
     "to": "  | none => .error .port"
+  },
+  {
+    "file": "BrowserSlot.lean",
+    "from": "def CeremonyId.make (value : Option Uuid) : Option CeremonyId := value.map fun value => { value }",
+    "to": "def CeremonyId.make (value : Option Uuid) : Option CeremonyId := none"
+  },
+  {
+    "file": "Records.lean",
+    "from": "  stamp.map fun stamp => { stamp }",
+    "to": "  none"
+  },
+  {
+    "file": "Capacity.lean",
+    "from": "  | .retainedBindings => \"retainedBindings\"",
+    "to": "  | .retainedBindings => \"retainedBinding\""
+  },
+  {
+    "file": "Capacity.lean",
+    "from": "    if warning.Valid then some warning else none\n  | none => none",
+    "to": "    if warning.Valid then some warning else none\n  | none => some { resource := .retainedBindings, used, limit }"
   }
 ]
