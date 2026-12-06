@@ -26,6 +26,7 @@ const leftOut = new Set(
  */
 function workingCopy(name) {
   const copy = join(root, 'target/core-formal', name);
+  holdDirectory(copy);
   rmSync(copy, {recursive: true, force: true});
   mkdirSync(copy, {recursive: true});
   const wanted = source => !leftOut.has(source.split(/[\\/]/).pop());
@@ -34,6 +35,31 @@ function workingCopy(name) {
     if (wanted(entry)) cpSync(join(root, entry), join(copy, entry), {recursive: true, filter: wanted});
   }
   return copy;
+}
+
+/**
+ * Marks a directory of target/core-formal as in use by this process, before
+ * the directory is made. The mark is a file beside the directory, its name
+ * with `.lock`, and it holds the process id. scripts/verify-core-formal.sh
+ * clears target/core-formal, so it refuses to start while the process of a
+ * mark still runs. The mark goes when the process ends: at the end of a run,
+ * by `refuse`, by an interrupt that a probe handles, or by a crash. A process
+ * that is killed outright leaves its mark behind, and the script reports that
+ * mark as stale and clears it with the rest.
+ */
+export function holdDirectory(directory) {
+  const lock = `${directory}.lock`;
+  mkdirSync(dirname(lock), {recursive: true});
+  writeFileSync(lock, `${process.pid}\n`);
+  process.on('exit', () => {
+    // Another run of the same probe may have taken the mark since: its mark stays.
+    try {
+      if (readFileSync(lock, 'utf8').trim() === String(process.pid)) rmSync(lock, {force: true});
+    } catch {
+      // The mark is gone already, with the directory around it.
+    }
+  });
+  return lock;
 }
 
 /** Why a check did not pass, in a line. */
@@ -122,6 +148,7 @@ export function choose(all, options, what) {
  * whose change is caught after all, and for a record that names no change.
  * Only a table that differs, or a stop that the check reports itself, is a
  * catch. A run that ends sound removes its copy; any other run leaves it.
+ * While the run lasts, its copy is marked as in use: see `holdDirectory`.
  */
 export async function run(changes, what, probe) {
   const options = process.argv.slice(2);

@@ -30,6 +30,32 @@ for tool in lake lean sbt; do
   }
 done
 
+# A probe of misc/core-formal-probes works in a directory of target/core-formal,
+# and marks it with a file beside it, its name with `.lock`, that holds the
+# probe's process id. Clearing target/core-formal under a running probe would
+# break that probe, so the script refuses to start while one runs, and deletes
+# nothing. A mark whose process has ended is stale: it is reported, and cleared
+# with the rest.
+busy=0
+for lock in "$out"/*.lock; do
+  [ -e "$lock" ] || continue
+  held="${lock%.lock}"
+  held="target/core-formal/${held##*/}"
+  pid="$(head -n 1 "$lock" | tr -d '[:space:]')"
+  # A process id of 0 would ask after the whole process group, which always runs.
+  if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null; then
+    echo "A probe runs in $held: process $pid holds $held.lock." >&2
+    busy=1
+  else
+    echo "A stale mark: $held.lock names no running process (${pid:-nothing}). It is cleared."
+  fi
+done
+if [ "$busy" -ne 0 ]; then
+  echo "Nothing was deleted. Wait for the probe to end, or stop it, and start again." >&2
+  echo "If no probe runs, the process id is used by another program now: remove the .lock file." >&2
+  exit 1
+fi
+
 rm -rf "$out"
 mkdir -p "$tables"
 

@@ -18,7 +18,13 @@ formal="$probes/modules/core/formal"
 failures=0
 count=0
 
-trap 'rm -rf "$probes"' EXIT
+# The copy is marked as in use while this program runs, as the other probes
+# mark theirs, so scripts/verify-core-formal.sh does not clear it. The copied
+# script runs in the copy, so its own target/core-formal holds no such mark.
+lock="$probes.lock"
+mkdir -p "$root/target/core-formal"
+echo "$$" >"$lock"
+trap 'rm -rf "$probes" "$lock"' EXIT
 rm -rf "$probes"
 
 # Puts the script and the Lean project into the copy as the checkout has them.

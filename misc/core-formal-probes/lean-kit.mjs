@@ -5,7 +5,7 @@ import {cpSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
 import {dirname, join, relative} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {choose, refuse} from './probe-kit.mjs';
+import {choose, holdDirectory, refuse} from './probe-kit.mjs';
 import {named, nameOf} from './scala-source.mjs';
 import {brokenTheorems, formal, library, root} from './lean-source.mjs';
 import {lastLines, plain} from './sbt-session.mjs';
@@ -81,7 +81,8 @@ export function outcomeOf(result, broken, record) {
  * The run fails for every outcome below the third, for a record whose change
  * breaks a proof after all, and for a record that names no change. A record
  * without its `outcome` is refused before anything starts. A run that ends
- * sound removes its copy; any other run leaves it.
+ * sound removes its copy; any other run leaves it. While the run lasts, its
+ * copy is marked as in use: see `holdDirectory` in probe-kit.mjs.
  */
 export function run(changes, what, probe) {
   const options = process.argv.slice(2);
@@ -106,6 +107,10 @@ export function run(changes, what, probe) {
 
   const path = formalPath();
   const work = join(root, 'target/core-formal', `${probe}${copyName}`);
+  // While the run lasts, the copy is marked as in use, so the verification script does not clear it.
+  // This program handles no interrupt, so an interrupt ends it without its exit handlers: its mark
+  // then stays behind, and the script reports it as stale.
+  holdDirectory(work);
   rmSync(work, {recursive: true, force: true});
   cpSync(formal, work, {recursive: true, filter: source => !source.includes('/.lake')});
   // A change may leave a variable unused. Only a failing proof counts here, so

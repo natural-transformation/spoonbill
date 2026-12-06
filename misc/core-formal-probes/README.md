@@ -30,7 +30,15 @@ parts from the tables, so a new field of a record is a new part.
 
 Print the tables first. The probe of the tables and the probes of the Scala
 sources read them from `target/core-formal/tables`. The verification script
-clears `target/core-formal`, so do not run it while a probe runs.
+clears `target/core-formal`, so it refuses to start while a probe runs there.
+Each probe that works in that directory marks its copy with a file beside
+it, such as `target/core-formal/copy-for-scala-mutants.lock`, which holds
+the probe's process id. The mark goes when the probe ends. While the process
+of a mark runs, the script names the probe's directory and its process,
+deletes nothing and fails. A mark whose process has ended, left by a probe
+that was killed or interrupted outright, is stale: the script reports it and
+clears it with the rest. The probe of the tables only reads, for a few
+seconds, and sets no mark.
 
 ```sh
 nix develop .#formal --no-write-lock-file --command bash scripts/verify-core-formal.sh
