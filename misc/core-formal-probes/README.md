@@ -30,15 +30,25 @@ parts from the tables, so a new field of a record is a new part.
 
 Print the tables first. The probe of the tables and the probes of the Scala
 sources read them from `target/core-formal/tables`. The verification script
-clears `target/core-formal`, so it refuses to start while a probe runs there.
-Each probe that works in that directory marks its copy with a file beside
-it, such as `target/core-formal/copy-for-scala-mutants.lock`, which holds
-the probe's process id. The mark goes when the probe ends. While the process
-of a mark runs, the script names the probe's directory and its process,
-deletes nothing and fails. A mark whose process has ended, left by a probe
-that was killed or interrupted outright, is stale: the script reports it and
-clears it with the rest. The probe of the tables only reads, for a few
-seconds, and sets no mark.
+clears `target/core-formal`, so it refuses to start while a probe uses that
+directory, and the probes refuse to start while the script runs.
+
+Each probe marks the directory that it uses with a file beside it, such as
+`target/core-formal/copy-for-scala-mutants.lock`, which holds the probe's
+process id. The probe of the tables marks `target/core-formal/tables`, unless
+it is given tables elsewhere. The script marks `target/core-formal` in the
+same way, with `target/core-formal.lock`. A mark goes when its process ends.
+
+- While the process of a probe's mark runs, the script names the probe's
+  directory and its process, deletes nothing and fails.
+- While the script's process runs, a probe says so and stops with exit status
+  2 before it makes anything. A second run of the script fails too.
+- A mark whose process has ended, left by a run that was killed or
+  interrupted outright, is stale. The script reports a stale mark of a probe
+  and clears it with the rest; a probe passes over a stale mark of the script.
+
+Each side writes its own mark before it reads the other's. So of a probe and
+the script that start at the same moment, at least one sees the other.
 
 ```sh
 nix develop .#formal --no-write-lock-file --command bash scripts/verify-core-formal.sh

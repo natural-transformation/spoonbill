@@ -30,23 +30,52 @@ for tool in lake lean sbt; do
   }
 done
 
+# Prints the process id that the first line of a mark holds, if that process
+# still runs. A process id of 0 would ask after the whole process group, which
+# always runs.
+running() {
+  local pid
+  pid="$(head -n 1 "$1" 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null; then echo "$pid"; fi
+}
+
+# This script marks target/core-formal while it runs, with a file beside it,
+# target/core-formal.lock, that holds its process id. The probes refuse to
+# start while that process runs, since they would read tables that are not
+# printed yet. Another run of this script is refused too: it would clear the
+# tables under this one. That look comes before the mark is written, so two
+# runs that start at the same moment can both pass it.
+mine="$out.lock"
+other="$(running "$mine")"
+if [ -n "$other" ] && [ "$other" != "$$" ]; then
+  echo "This script runs already, as process $other, which holds target/core-formal.lock. Nothing was deleted." >&2
+  exit 1
+fi
+mkdir -p "$(dirname "$out")"
+echo "$$" >"$mine"
+trap 'if [ "$(head -n 1 "$mine" 2>/dev/null)" = "$$" ]; then rm -f "$mine"; fi' EXIT
+
 # A probe of misc/core-formal-probes works in a directory of target/core-formal,
 # and marks it with a file beside it, its name with `.lock`, that holds the
 # probe's process id. Clearing target/core-formal under a running probe would
 # break that probe, so the script refuses to start while one runs, and deletes
 # nothing. A mark whose process has ended is stale: it is reported, and cleared
 # with the rest.
+#
+# This script wrote its own mark before it reads the probes' marks, and a
+# probe writes its own mark before it reads this script's. So of a probe and
+# this script that start at the same moment, at least one sees the other.
 busy=0
 for lock in "$out"/*.lock; do
   [ -e "$lock" ] || continue
   held="${lock%.lock}"
   held="target/core-formal/${held##*/}"
-  pid="$(head -n 1 "$lock" | tr -d '[:space:]')"
-  # A process id of 0 would ask after the whole process group, which always runs.
-  if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null; then
-    echo "A probe runs in $held: process $pid holds $held.lock." >&2
+  pid="$(running "$lock")"
+  if [ -n "$pid" ]; then
+    echo "A probe uses $held: process $pid holds $held.lock." >&2
     busy=1
   else
+    pid="$(head -n 1 "$lock" | tr -d '[:space:]')"
     echo "A stale mark: $held.lock names no running process (${pid:-nothing}). It is cleared."
   fi
 done

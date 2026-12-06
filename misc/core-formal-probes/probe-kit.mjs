@@ -37,15 +37,42 @@ function workingCopy(name) {
   return copy;
 }
 
+/** The mark of scripts/verify-core-formal.sh while it runs: a file beside target/core-formal, which it clears. */
+const verifying = join(root, 'target/core-formal.lock');
+
+/**
+ * The process id that the first line of a mark holds, if that process still
+ * runs; else undefined. A process id of 0 would ask after the whole process
+ * group, which always runs.
+ */
+export function runningHolder(lock) {
+  let pid;
+  try {
+    pid = readFileSync(lock, 'utf8').split('\n')[0].trim();
+  } catch {
+    return undefined;
+  }
+  if (!/^[1-9]\d*$/.test(pid)) return undefined;
+  try {
+    process.kill(Number(pid), 0);
+    return Number(pid);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Marks a directory of target/core-formal as in use by this process, before
- * the directory is made. The mark is a file beside the directory, its name
- * with `.lock`, and it holds the process id. scripts/verify-core-formal.sh
+ * the directory is made or read. The mark is a file beside the directory, its
+ * name with `.lock`, and it holds the process id. scripts/verify-core-formal.sh
  * clears target/core-formal, so it refuses to start while the process of a
  * mark still runs. The mark goes when the process ends: at the end of a run,
  * by `refuse`, by an interrupt that a probe handles, or by a crash. A process
  * that is killed outright leaves its mark behind, and the script reports that
  * mark as stale and clears it with the rest.
+ *
+ * While the script runs, it holds a mark of its own, and the probe is refused:
+ * it would read tables that are not printed yet, or lose its directory.
  */
 export function holdDirectory(directory) {
   const lock = `${directory}.lock`;
@@ -59,6 +86,14 @@ export function holdDirectory(directory) {
       // The mark is gone already, with the directory around it.
     }
   });
+  // The mark of this probe is written first and the script's mark read second. The script does the
+  // same the other way round. So of a probe and the script that start at the same moment, at least
+  // one sees the other and refuses.
+  const script = runningHolder(verifying);
+  if (script !== undefined) {
+    refuse(`scripts/verify-core-formal.sh runs, as process ${script}, and clears target/core-formal. ` +
+      'Start the probe again when it has ended.');
+  }
   return lock;
 }
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {spawn, spawnSync} from 'node:child_process';
-import {chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {delimiter, dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -68,7 +68,9 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
 
 /** A repository with one source and one change of it, and the stand-in as its sbt. `settings` are more variables for the stand-in. */
 function fixture(records = [], settings = {}) {
-  const home = mkdtempSync(join(tmpdir(), 'spoonbill-probes-'));
+  // The real path: the temporary folder can be a link, such as /tmp on macOS, and a program of the
+  // probes that is started through a link takes itself for an import and runs nothing.
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'spoonbill-probes-')));
   const kit = join(home, 'misc/core-formal-probes');
   const source = join(home, 'modules/core/src/main/scala/spoonbill/core/Fixture.scala');
   const original = 'object Fixture { val one = 1 }\n';
@@ -76,7 +78,12 @@ function fixture(records = [], settings = {}) {
     mkdirSync(directory, {recursive: true});
   }
   const probes = fileURLToPath(new URL('./core-formal-probes/', import.meta.url));
-  for (const file of ['probe-kit.mjs', 'sbt-session.mjs', 'scala-source.mjs']) cpSync(join(probes, file), join(kit, file));
+  for (const file of ['probe-kit.mjs', 'sbt-session.mjs', 'scala-source.mjs', 'table-parts.mjs', 'table-survey.mjs', 'check-the-checks.sh']) {
+    cpSync(join(probes, file), join(kit, file));
+  }
+  // The probe of the tables, with one table that it can judge and no records.
+  writeFileSync(join(kit, 'unread-parts.json'), '[]');
+  writeFileSync(join(home, 'target/core-formal/tables/sample.tsv'), 'check\tu1\tok\ncheck\tu2\trefused\n');
   // A folder of another tool, which can hold whole checkouts: no probe copies it.
   mkdirSync(join(home, '.claude/worktrees/other'), {recursive: true});
   writeFileSync(join(home, '.claude/worktrees/other/build.sbt'), '');
@@ -92,14 +99,16 @@ function fixture(records = [], settings = {}) {
   `);
   writeFileSync(join(home, 'bin/sbt'), standIn);
   chmodSync(join(home, 'bin/sbt'), 0o755);
-  // The verification script, which clears target/core-formal. Lean is not needed: the script stops in its
-  // first step, since the fixture has no models. Stand-ins for lake and lean pass its look for them.
+  // The verification script, which clears target/core-formal. Lean is not needed: the stand-in for lake
+  // fails, so the script stops in its first step. With LAKE_WAIT it first says that it runs and waits for
+  // that file, which holds the script in its first step. A stand-in for lean passes the look for it.
   mkdirSync(join(home, 'scripts'));
+  mkdirSync(join(home, 'modules/core/formal'), {recursive: true});
   cpSync(fileURLToPath(new URL('../scripts/verify-core-formal.sh', import.meta.url)), join(home, 'scripts/verify-core-formal.sh'));
-  for (const tool of ['lake', 'lean']) {
-    writeFileSync(join(home, 'bin', tool), '#!/bin/sh\nexit 1\n');
-    chmodSync(join(home, 'bin', tool), 0o755);
-  }
+  writeFileSync(join(home, 'bin/lake'),
+    '#!/bin/sh\nif [ -n "$LAKE_WAIT" ]; then touch "$LAKE_WAIT.started"; while [ ! -e "$LAKE_WAIT" ]; do sleep 0.05; done; fi\nexit 1\n');
+  writeFileSync(join(home, 'bin/lean'), '#!/bin/sh\nexit 1\n');
+  for (const tool of ['lake', 'lean']) chmodSync(join(home, 'bin', tool), 0o755);
   const command = [join(kit, 'one-change.mjs')];
   // The stand-in answers at once, but a busy machine can take seconds to start it. So an answer has a
   // minute, and only the case that waits for silence sets a short limit of its own.
@@ -118,6 +127,21 @@ function fixture(records = [], settings = {}) {
     target: join(home, 'target/core-formal'),
     /** Runs the verification script of the fixture, which stops in its first step. */
     gate: () => spawnSync('bash', [join(home, 'scripts/verify-core-formal.sh')], {env: environment('pass'), encoding: 'utf8'}),
+    /**
+     * Starts the verification script and waits until it is in its first step, for up to a minute.
+     * It stays there until `release` is called; `ended` gives its exit status.
+     */
+    startGate: async () => {
+      const wait = join(home, 'lake-release');
+      const gate = spawn('bash', [join(home, 'scripts/verify-core-formal.sh')], {env: {...environment('pass'), LAKE_WAIT: wait}, stdio: 'ignore'});
+      const ended = new Promise(resolve => gate.on('exit', (status, signal) => resolve(status ?? signal)));
+      for (let waited = 0; waited < 2400 && !existsSync(`${wait}.started`); waited++) await new Promise(resolve => setTimeout(resolve, 25));
+      assert.ok(existsSync(`${wait}.started`), 'the script is in its first step');
+      return {pid: gate.pid, ended, release: () => writeFileSync(wait, '')};
+    },
+    /** Runs a program of the probes' folder with node, or with bash for a shell script. */
+    probe: (file, ...options) => spawnSync(file.endsWith('.sh') ? 'bash' : process.execPath, [join(kit, file), ...options],
+      {env: environment('mismatch'), encoding: 'utf8'}),
     /** Waits until every process that a stand-in started has ended, for up to half a minute. */
     childrenEnded: async () => {
       const file = join(home, 'target/core-formal/copy-for-fixture/children.pids');
@@ -387,7 +411,7 @@ test('the verification script refuses to clear target/core-formal while a probe 
     const refused = made.gate();
     assert.equal(refused.status, 1);
     assert.match(refused.stderr,
-      new RegExp(`A probe runs in target/core-formal/copy-for-fixture: process ${probe.pid} holds target/core-formal/copy-for-fixture\\.lock\\.`));
+      new RegExp(`A probe uses target/core-formal/copy-for-fixture: process ${probe.pid} holds target/core-formal/copy-for-fixture\\.lock\\.`));
     assert.match(refused.stderr, /Nothing was deleted\./);
     assert.doesNotMatch(refused.stdout, /== 1\/4/);
     assert.ok(existsSync(join(made.copy, 'modules/core/src/main/scala/spoonbill/core/Fixture.scala')), 'the copy is kept');
@@ -466,3 +490,69 @@ test('a stale mark is reported and cleared, and the verification script goes on'
     });
   }
 });
+
+test('no probe starts while the verification script runs, nor a second run of the script', () =>
+  withFixture([], async made => {
+    const gate = await made.startGate();
+    // A failed assertion must not leave the script waiting in its first step: the test run would never end.
+    try {
+      const mark = join(made.target, '../core-formal.lock');
+      assert.equal(readFileSync(mark, 'utf8').trim(), String(gate.pid), 'the script marks target/core-formal');
+      const refusal = new RegExp(`scripts/verify-core-formal\\.sh runs, as process ${gate.pid}, and clears target/core-formal\\.`);
+
+      const probe = made.run('mismatch');
+      assert.equal(probe.status, 2);
+      assert.match(probe.stderr, refusal);
+      assert.ok(!existsSync(made.copy) && !existsSync(made.lock), 'the probe made no copy and left no mark');
+
+      writeFileSync(join(made.target, 'tables/sample.tsv'), 'check\tu1\tok\ncheck\tu2\trefused\n');
+      const tables = made.probe('table-parts.mjs');
+      assert.equal(tables.status, 2);
+      assert.match(tables.stderr, refusal);
+      assert.ok(!existsSync(join(made.target, 'tables.lock')));
+
+      const checks = made.probe('check-the-checks.sh');
+      assert.equal(checks.status, 2);
+      assert.match(checks.stderr, refusal);
+      assert.ok(!existsSync(join(made.target, 'probes')) && !existsSync(join(made.target, 'probes.lock')));
+
+      const second = made.gate();
+      assert.equal(second.status, 1);
+      assert.match(second.stderr, new RegExp(`This script runs already, as process ${gate.pid}, which holds target/core-formal\\.lock\\.`));
+      assert.equal(readFileSync(mark, 'utf8').trim(), String(gate.pid), 'the first run keeps its mark');
+      assert.ok(existsSync(join(made.target, 'tables/sample.tsv')), 'the second run deleted nothing');
+
+      gate.release();
+      assert.equal(await gate.ended, 1, 'the stand-in for lake fails');
+      assert.ok(!existsSync(mark), 'the script removes its mark when it ends');
+      assert.equal(made.run('mismatch').status, 0, 'with the script gone, a probe runs');
+      writeFileSync(join(made.target, 'tables/sample.tsv'), 'check\tu1\tok\ncheck\tu2\trefused\n');
+      const read = made.probe('table-parts.mjs');
+      assert.equal(read.status, 0, read.stderr);
+      assert.ok(!existsSync(join(made.target, 'tables.lock')), 'the probe of the tables removes its mark');
+    } finally {
+      gate.release();
+      await gate.ended;
+    }
+  }));
+
+test('a mark of the verification script whose process has ended holds up nothing', () =>
+  withFixture([], made => {
+    const mark = join(made.target, '../core-formal.lock');
+    const ended = spawnSync(process.execPath, ['-e', '']).pid;
+    writeFileSync(mark, `${ended}\n`);
+    assert.equal(made.run('mismatch').status, 0);
+    assert.equal(made.probe('table-parts.mjs').status, 0);
+    const gate = made.gate();
+    assert.match(gate.stdout, /== 1\/4/);
+    assert.ok(!existsSync(mark), 'the script takes the mark over, and removes it when it ends');
+  }));
+
+test('the probe of the tables marks no directory that it is given', () =>
+  withFixture([], made => {
+    writeFileSync(join(made.target, '../core-formal.lock'), `${process.pid}\n`);
+    const elsewhere = join(made.target, 'tables');
+    const result = made.probe('table-parts.mjs', '--tables', elsewhere);
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(!existsSync(`${elsewhere}.lock`));
+  }));
