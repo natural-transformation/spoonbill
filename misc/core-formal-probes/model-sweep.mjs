@@ -34,7 +34,7 @@
 import {readFileSync} from 'node:fs';
 import {run} from './lean-kit.mjs';
 import {declarations, modelFiles, structure} from './lean-source.mjs';
-import {change, isProgram} from './scala-source.mjs';
+import {change} from './scala-source.mjs';
 
 const opening = '([{⟨';
 const closing = ')]}⟩';
@@ -203,7 +203,9 @@ export function moves(text, path = 'Model.lean') {
   return listed(found, text, path);
 }
 
-if (isProgram(import.meta.url)) {
+// import.meta.main holds when node was started with this file, also through a link (such as /tmp on macOS),
+// where process.argv[1] and the URL of this module name different paths.
+if (import.meta.main) {
   run(modelFiles().flatMap(path => {
     const text = readFileSync(path, 'utf8');
     return [...drops(text, path), ...moves(text, path)];

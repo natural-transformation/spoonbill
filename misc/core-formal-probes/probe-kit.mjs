@@ -22,10 +22,10 @@ const leftOut = new Set(
  * A copy of the repository for one run of a probe, under target/core-formal.
  * Every change is made there. So the checkout keeps its sources whatever
  * happens to the run: an interrupt, a crash, a power cut. A change to an
- * authorization check must never stay behind in a working tree.
+ * authorization check must never stay behind in a working tree. The caller
+ * holds the copy's directory first: see `holdDirectory`.
  */
-function workingCopy(name) {
-  const copy = join(root, 'target/core-formal', name);
+function workingCopy(copy) {
   rmSync(copy, {recursive: true, force: true});
   mkdirSync(copy, {recursive: true});
   const wanted = source => !leftOut.has(source.split(/[\\/]/).pop());
@@ -34,6 +34,78 @@ function workingCopy(name) {
     if (wanted(entry)) cpSync(join(root, entry), join(copy, entry), {recursive: true, filter: wanted});
   }
   return copy;
+}
+
+/** What scripts/verify-core-formal.sh clears. */
+const cleared = join(root, 'target/core-formal');
+
+/** The mark of scripts/verify-core-formal.sh while it runs: a file beside target/core-formal. */
+const verifying = join(root, 'target/core-formal.lock');
+
+/**
+ * Where the probes keep their marks: outside target/core-formal, so that the
+ * script, as it clears that directory, never meets a mark that a probe writes
+ * at that moment.
+ */
+const marks = join(root, 'target/core-formal-locks');
+
+/**
+ * The process id that the first line of a mark holds, if that process still
+ * runs; else undefined. A process id of 0 would ask after the whole process
+ * group, which always runs.
+ */
+export function runningHolder(lock) {
+  let pid;
+  try {
+    pid = readFileSync(lock, 'utf8').split('\n')[0].trim();
+  } catch {
+    return undefined;
+  }
+  if (!/^[1-9]\d*$/.test(pid)) return undefined;
+  try {
+    process.kill(Number(pid), 0);
+    return Number(pid);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Marks the directory target/core-formal/<name> as in use by this process,
+ * before the directory is made or read, and returns the directory. The mark
+ * is target/core-formal-locks/<name>.lock, and it holds the process id.
+ * scripts/verify-core-formal.sh clears target/core-formal, so it refuses to
+ * start while the process of a mark still runs. The mark goes when the
+ * process ends: at the end of a run, by `refuse`, by an interrupt that a
+ * probe handles, or by a crash. A process that is killed outright leaves its
+ * mark behind, and the script reports that mark as stale and removes it.
+ *
+ * While the script runs, it holds a mark of its own, and the probe is refused:
+ * it would read tables that are not printed yet, or lose its directory.
+ */
+export function holdDirectory(name) {
+  // The script reads the name of a mark as a directory of target/core-formal, so a name has no folders.
+  if (name === '' || /[\\/]/.test(name)) throw new Error(`A mark names a directory of target/core-formal, not: ${name}`);
+  const lock = join(marks, `${name}.lock`);
+  mkdirSync(marks, {recursive: true});
+  writeFileSync(lock, `${process.pid}\n`);
+  process.on('exit', () => {
+    // Another run of the same probe may have taken the mark since: its mark stays.
+    try {
+      if (readFileSync(lock, 'utf8').trim() === String(process.pid)) rmSync(lock, {force: true});
+    } catch {
+      // The mark is gone already.
+    }
+  });
+  // The mark of this probe is written first and the script's mark read second. The script does the
+  // same the other way round. So of a probe and the script that start at the same moment, at least
+  // one sees the other and refuses.
+  const script = runningHolder(verifying);
+  if (script !== undefined) {
+    refuse(`scripts/verify-core-formal.sh runs, as process ${script}, and clears target/core-formal. ` +
+      'Start the probe again when it has ended.');
+  }
+  return join(cleared, name);
 }
 
 /** Why a check did not pass, in a line. */
@@ -122,6 +194,7 @@ export function choose(all, options, what) {
  * whose change is caught after all, and for a record that names no change.
  * Only a table that differs, or a stop that the check reports itself, is a
  * catch. A run that ends sound removes its copy; any other run leaves it.
+ * While the run lasts, its copy is marked as in use: see `holdDirectory`.
  */
 export async function run(changes, what, probe) {
   const options = process.argv.slice(2);
@@ -133,6 +206,8 @@ export async function run(changes, what, probe) {
     for (const one of chosen) console.log(`${label(one)}\n    ${one.source}`);
     return;
   }
+  // The copy is held before anything is read: while the script runs, that is what the probe says.
+  const copy = holdDirectory(`copy-for-${probe}${copyName}`);
   if (!existsSync(tables)) refuse(`No tables in ${tables}. Run scripts/verify-core-formal.sh in the formal shell first.`);
   const seconds = answerSeconds();
   const records = JSON.parse(readFileSync(join(here, 'unreachable.json'), 'utf8')).filter(record => record.probe === probe);
@@ -140,7 +215,7 @@ export async function run(changes, what, probe) {
   const names = new Set(all.map(one => one.name));
   const lost = records.filter(record => !names.has(nameOf(record)));
 
-  const copy = workingCopy(`copy-for-${probe}${copyName}`);
+  workingCopy(copy);
   const session = openSession(copy, relative(copy, tables), seconds * 1000);
   // An interrupt ends sbt too, with whatever it started. The checkout needs no repair: nothing was written to it.
   for (const [signal, status] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {

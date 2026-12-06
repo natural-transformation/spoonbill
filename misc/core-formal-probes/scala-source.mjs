@@ -108,6 +108,3 @@ export function named(changes, directory = sources) {
 
 /** The name of a record of unreachable.json, as `named` builds it. */
 export const nameOf = record => `${record.file}\n${record.source}\n${record.change}\n${record.occurrence ?? 1}`;
-
-/** Whether a module is the program that node was started with, and not one that another module reads. */
-export const isProgram = url => process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(url);

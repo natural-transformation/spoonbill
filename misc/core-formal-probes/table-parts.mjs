@@ -23,7 +23,7 @@
 //     node misc/core-formal-probes/table-parts.mjs
 //
 // It reads target/core-formal/tables, which scripts/verify-core-formal.sh
-// prints, and runs nothing else. `--list` prints every part with its state,
+// prints, and runs nothing else. It refuses to start while that script runs. `--list` prints every part with its state,
 // and `--tables <directory>` reads the tables of another directory.
 //
 // What a part can come to:
@@ -65,6 +65,7 @@ import {existsSync, readFileSync, readdirSync} from 'node:fs';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {charactersText, operationsOf, survey} from './table-survey.mjs';
+import {holdDirectory} from './probe-kit.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '../..');
@@ -137,6 +138,9 @@ function main() {
     refuse(`Unknown option: ${unknown ?? '--tables without a directory'}. This probe takes --list and --tables <directory>.`);
   }
   const directory = given.length > 0 ? resolve(given[1]) : join(root, 'target/core-formal/tables');
+  // The tables of the checkout are marked while they are read, so that the verification script does
+  // not clear them, and they are not read while the script prints them.
+  if (given.length === 0) holdDirectory('tables');
   const files = existsSync(directory) ? readdirSync(directory).filter(name => name.endsWith('.tsv')) : [];
   // Without a table every part would pass, and the run would prove nothing.
   if (files.length === 0) refuse(`No tables in ${directory}. Run scripts/verify-core-formal.sh in the formal shell first.`);
@@ -180,4 +184,6 @@ function main() {
   process.exitCode = open.length === 0 && lost.length === 0 ? 0 : 1;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();
+// import.meta.main holds when node was started with this file, also through a link (such as /tmp on macOS),
+// where process.argv[1] and the URL of this module name different paths.
+if (import.meta.main) main();
