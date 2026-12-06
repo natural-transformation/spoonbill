@@ -105,12 +105,12 @@ export function run(changes, what, probe) {
     }
   }
 
-  const path = formalPath();
-  const work = join(root, 'target/core-formal', `${probe}${copyName}`);
   // While the run lasts, the copy is marked as in use, so the verification script does not clear it.
+  // The mark comes before the formal shell starts: while the script runs, the probe stops at once.
   // This program handles no interrupt, so an interrupt ends it without its exit handlers: its mark
   // then stays behind, and the script reports it as stale.
-  holdDirectory(work);
+  const work = holdDirectory(`${probe}${copyName}`);
+  const path = formalPath();
   rmSync(work, {recursive: true, force: true});
   cpSync(formal, work, {recursive: true, filter: source => !source.includes('/.lake')});
   // A change may leave a variable unused. Only a failing proof counts here, so

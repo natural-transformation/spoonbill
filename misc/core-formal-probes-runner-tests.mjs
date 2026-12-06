@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {spawn, spawnSync} from 'node:child_process';
-import {chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {delimiter, dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -120,7 +120,8 @@ function fixture(records = [], settings = {}) {
   };
   return {
     copy: join(home, 'target/core-formal/copy-for-fixture'),
-    lock: join(home, 'target/core-formal/copy-for-fixture.lock'),
+    lock: join(home, 'target/core-formal-locks/copy-for-fixture.lock'),
+    locks: join(home, 'target/core-formal-locks'),
     kit,
     target: join(home, 'target/core-formal'),
     /** Runs the verification script of the fixture, which stops in its first step. */
@@ -409,12 +410,14 @@ test('the verification script refuses to clear target/core-formal while a probe 
     const refused = made.gate();
     assert.equal(refused.status, 1);
     assert.match(refused.stderr,
-      new RegExp(`A probe uses target/core-formal/copy-for-fixture: process ${probe.pid} holds target/core-formal/copy-for-fixture\\.lock\\.`));
+      new RegExp(`A probe uses target/core-formal/copy-for-fixture: process ${probe.pid} holds target/core-formal-locks/copy-for-fixture\\.lock\\.`));
     assert.match(refused.stderr, /Nothing was deleted\./);
     assert.doesNotMatch(refused.stdout, /== 1\/4/);
     assert.ok(existsSync(join(made.copy, 'modules/core/src/main/scala/spoonbill/core/Fixture.scala')), 'the copy is kept');
     assert.ok(existsSync(join(made.target, 'tables/kept')), 'the tables are kept');
     assert.ok(existsSync(made.lock), 'and so is the mark');
+    // The marks are kept outside the directory that the script clears, so clearing it never meets one.
+    assert.deepEqual(readdirSync(made.target).filter(name => name.endsWith('.lock')), []);
 
     probe.kill('SIGINT');
     assert.equal(await ended, 130);
@@ -445,10 +448,12 @@ test('a run removes the mark of its copy at its end, whatever its outcome', asyn
 test('a mark goes when its process crashes, and a mark that another process has taken stays', () =>
   withFixture([], made => {
     const kit = join(made.kit, 'probe-kit.mjs');
-    const hold = (after, directory = made.copy) => spawnSync(process.execPath, ['--input-type=module', '-e', `
+    const hold = (after, name = 'copy-for-fixture') => spawnSync(process.execPath, ['--input-type=module', '-e', `
       import {existsSync, readFileSync, writeFileSync} from 'node:fs';
+      import {join} from 'node:path';
       import {holdDirectory} from ${JSON.stringify(kit)};
-      const lock = holdDirectory(${JSON.stringify(directory)});
+      const directory = holdDirectory(${JSON.stringify(name)});
+      const lock = join(directory, '../../core-formal-locks', ${JSON.stringify(`${name}.lock`)});
       console.log(readFileSync(lock, 'utf8').trim() === String(process.pid) ? 'held' : 'not held');
       ${after}
     `], {encoding: 'utf8'});
@@ -463,10 +468,16 @@ test('a mark goes when its process crashes, and a mark that another process has 
     assert.equal(refused.stdout.trim(), 'held');
     assert.ok(!existsSync(made.lock), 'an exit removes the mark');
 
-    // The directory of target/core-formal is made if it is missing.
-    const fresh = join(made.target, 'nested/copy-for-other');
-    assert.equal(hold('', fresh).stdout.trim(), 'held');
-    assert.ok(!existsSync(`${fresh}.lock`));
+    // The folder of the marks is made if it is missing.
+    rmSync(made.locks, {recursive: true, force: true});
+    assert.equal(hold('', 'copy-for-other').stdout.trim(), 'held');
+    assert.ok(!existsSync(join(made.locks, 'copy-for-other.lock')));
+    // The script reads the name of a mark as a directory of target/core-formal: a name has no folders.
+    for (const name of ['nested/copy', '../other', '']) {
+      const refused = hold('', name);
+      assert.match(refused.stderr, /A mark names a directory of target\/core-formal/);
+      assert.notEqual(refused.status, 0);
+    }
 
     const taken = hold('writeFileSync(lock, "1\\n");');
     assert.equal(taken.stdout.trim(), 'held');
@@ -479,12 +490,14 @@ test('a stale mark is reported and cleared, and the verification script goes on'
   for (const held of [`${ended}\n`, '0\n', 'not a number\n', '']) {
     await withFixture([], made => {
       mkdirSync(made.copy, {recursive: true});
+      mkdirSync(made.locks, {recursive: true});
       writeFileSync(made.lock, held);
       const result = made.gate();
       assert.match(result.stdout,
-        /A stale mark: target\/core-formal\/copy-for-fixture\.lock names no running process \(.+\)\. It is cleared\./);
+        /A stale mark: target\/core-formal-locks\/copy-for-fixture\.lock names no running process \(.+\)\. It is removed\./);
       assert.match(result.stdout, /== 1\/4/);
       assert.ok(!existsSync(made.lock) && !existsSync(made.copy));
+      assert.ok(existsSync(made.locks), 'the folder of the marks stays');
     });
   }
 });
@@ -507,12 +520,12 @@ test('no probe starts while the verification script runs, nor a second run of th
       const tables = made.probe('table-parts.mjs');
       assert.equal(tables.status, 2);
       assert.match(tables.stderr, refusal);
-      assert.ok(!existsSync(join(made.target, 'tables.lock')));
+      assert.ok(!existsSync(join(made.locks, 'tables.lock')));
 
       const checks = made.probe('check-the-checks.sh');
       assert.equal(checks.status, 2);
       assert.match(checks.stderr, refusal);
-      assert.ok(!existsSync(join(made.target, 'probes')) && !existsSync(join(made.target, 'probes.lock')));
+      assert.ok(!existsSync(join(made.target, 'probes')) && !existsSync(join(made.locks, 'probes.lock')));
 
       const second = made.gate();
       assert.equal(second.status, 1);
@@ -527,7 +540,7 @@ test('no probe starts while the verification script runs, nor a second run of th
       writeFileSync(join(made.target, 'tables/sample.tsv'), 'check\tu1\tok\ncheck\tu2\trefused\n');
       const read = made.probe('table-parts.mjs');
       assert.equal(read.status, 0, read.stderr);
-      assert.ok(!existsSync(join(made.target, 'tables.lock')), 'the probe of the tables removes its mark');
+      assert.ok(!existsSync(join(made.locks, 'tables.lock')), 'the probe of the tables removes its mark');
     } finally {
       gate.release();
       await gate.ended;
@@ -552,5 +565,59 @@ test('the probe of the tables marks no directory that it is given', () =>
     const elsewhere = join(made.target, 'tables');
     const result = made.probe('table-parts.mjs', '--tables', elsewhere);
     assert.equal(result.status, 0, result.stderr);
-    assert.ok(!existsSync(`${elsewhere}.lock`));
+    assert.ok(!existsSync(join(made.locks, 'tables.lock')));
+  }));
+
+test('a mark that goes while the verification script reads it is passed over', () =>
+  withFixture([], made => {
+    // A stand-in for head that removes the mark right after it read it: the probe of the mark ends then.
+    writeFileSync(join(made.target, '../../bin/head'), `#!${process.execPath}
+const fs = require('node:fs');
+const file = process.argv[process.argv.length - 1];
+let text;
+try { text = fs.readFileSync(file, 'utf8'); } catch { console.error('head: ' + file + ': No such file or directory'); process.exit(1); }
+process.stdout.write(text.split('\\n')[0] + '\\n');
+if (file.endsWith('copy-for-fixture.lock')) fs.unlinkSync(file);
+`);
+    chmodSync(join(made.target, '../../bin/head'), 0o755);
+    mkdirSync(made.locks, {recursive: true});
+    writeFileSync(made.lock, `${spawnSync(process.execPath, ['-e', '']).pid}\n`);
+    const result = made.gate();
+    assert.match(result.stdout, /== 1\/4/, result.stderr);
+    assert.doesNotMatch(`${result.stdout}${result.stderr}`, /copy-for-fixture/);
+  }));
+
+test('a refused check-the-checks.sh leaves an existing copy alone, and a mark that another run has taken', () =>
+  withFixture([], made => {
+    const probes = join(made.target, 'probes');
+    const mark = join(made.locks, 'probes.lock');
+    mkdirSync(probes);
+    writeFileSync(join(probes, 'kept'), '');
+    writeFileSync(join(made.target, '../core-formal.lock'), `${process.pid}\n`);
+    const refused = made.probe('check-the-checks.sh');
+    assert.equal(refused.status, 2);
+    assert.match(refused.stderr, /scripts\/verify-core-formal\.sh runs/);
+    assert.ok(existsSync(join(probes, 'kept')), 'the copy is kept');
+    assert.ok(!existsSync(mark), 'the refused run removes its own mark');
+
+    // A run whose mark another run takes before it ends: here a planted line in a copy of the program.
+    rmSync(join(made.target, '../core-formal.lock'));
+    const script = readFileSync(join(made.kit, 'check-the-checks.sh'), 'utf8');
+    const planted = script.replace('rm -rf "$probes"\n\n# Puts', 'echo 1 >"$lock"; exit 3\n\n# Puts');
+    assert.notEqual(planted, script, 'the line to plant in is there');
+    writeFileSync(join(made.kit, 'taken.sh'), planted);
+    const taken = made.probe('taken.sh');
+    assert.equal(taken.status, 3, taken.stderr);
+    assert.equal(readFileSync(mark, 'utf8'), '1\n', 'the mark of the other run stays');
+    assert.ok(existsSync(join(probes, 'kept')), 'and so does the copy, which is that run\'s now');
+  }));
+
+test('a probe of the Scala sources says that the verification script runs, also when it finds no tables', () =>
+  withFixture([], made => {
+    rmSync(join(made.target, 'tables'), {recursive: true});
+    writeFileSync(join(made.target, '../core-formal.lock'), `${process.pid}\n`);
+    const result = made.run('mismatch');
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /scripts\/verify-core-formal\.sh runs, as process/);
+    assert.doesNotMatch(result.stderr, /No tables/);
   }));

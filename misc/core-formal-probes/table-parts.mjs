@@ -140,7 +140,7 @@ function main() {
   const directory = given.length > 0 ? resolve(given[1]) : join(root, 'target/core-formal/tables');
   // The tables of the checkout are marked while they are read, so that the verification script does
   // not clear them, and they are not read while the script prints them.
-  if (given.length === 0) holdDirectory(directory);
+  if (given.length === 0) holdDirectory('tables');
   const files = existsSync(directory) ? readdirSync(directory).filter(name => name.endsWith('.tsv')) : [];
   // Without a table every part would pass, and the run would prove nothing.
   if (files.length === 0) refuse(`No tables in ${directory}. Run scripts/verify-core-formal.sh in the formal shell first.`);
