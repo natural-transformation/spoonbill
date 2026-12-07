@@ -87,6 +87,17 @@ what an application changes.
   instead of `java.net.URI`, and refuses characters beyond ASCII and brackets
   in a query or a fragment, which it accepted.
 
+- **Device ids, session ids and view keys check themselves.** `DeviceId`,
+  `SessionId` and `ViewKey` are classes instead of opaque types over
+  `String`. The constructor of an id checks the rule of `fromString`, and a
+  key is built from two ids, so a cast or Java code can no longer make an id
+  or a key that `fromString` or `parse` refuses. `ViewKey.apply`, the `Qsid`
+  constructor, `ViewFence` and `ViewOwnership` refused such a value by reading
+  it again; they refuse only a missing one now. An id or a key equals only one
+  of its kind with the same text and prints its text, so the key text, the
+  page and the cookies stay the same. A cast from a `String` now throws
+  `ClassCastException`.
+
 The Lean models of `modules/core` hold these checks, with a theorem for each
 and rows in the decision tables.
 

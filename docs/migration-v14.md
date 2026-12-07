@@ -158,3 +158,31 @@ every such comparison: `policy.logoutRedirect == Some("/")` and
 `BrowserOrigin` equal only a value of their own type. Compare `value` with
 the text: `policy.bindingCookieName.value == "spoonbill_binding"`,
 `policy.logoutRedirect.map(_.value) == Some("/")`.
+
+## Device ids, session ids and view keys
+
+`DeviceId`, `SessionId` and `ViewKey` in `spoonbill.core.security` are now
+final classes instead of opaque types over `String`. The constructor of an id
+checks the rule of `fromString`, and a key is built from two ids, so neither a
+cast nor Java code can make an id or a key that `fromString` or `parse`
+refuses. Scala code that builds ids with `fromString` or `Qsid.of`, builds keys
+with `ViewKey(deviceId, sessionId)` or `ViewKey.parse`, and reads `value`,
+compiles unchanged. The text of a key, the session id in the page and the
+device cookie stay the same.
+
+| 13.x behaviour | 14.0 behaviour | What to change |
+| --- | --- | --- |
+| A cast such as `"text".asInstanceOf[DeviceId]` made an id or a key of any text | The cast throws `ClassCastException` | Build ids with `DeviceId.fromString`, `SessionId.fromString` or `Qsid.of`, and keys with `ViewKey(deviceId, sessionId)` or `ViewKey.parse`. |
+| Java code passed a `String` where an id or a key was expected, and `ViewKey.apply`, the `Qsid` constructor, `ViewFence` and `ViewOwnership` read it again | Java code passes a `DeviceId`, a `SessionId` or a `ViewKey`. The constructor of an id throws `IllegalArgumentException` for a text that `fromString` refuses, and the four refuse only a missing value | Build ids with `fromString`. |
+| Code compiled against 13.x passed and received the ids and keys as `String`s, in `Qsid`, `StateStorage`, `PresentationStore` and `IdGenerator` among others | It passes and receives the classes | Recompile. |
+| `value` was an extension method | `value` is a member, `value()` from Java | Nothing in Scala. |
+| An id was a `String` at run time, so it equalled its text, and a device id equalled a session id with the same text | An id or a key equals only one of its own kind with the same text | Compare `value` with a text. |
+| An id or a key printed its text | Unchanged: `toString` is the text | Nothing. |
+
+The compiler points out a comparison of an id with a text: Scala 3 refuses
+`deviceId == "device"`, as it refused it for the opaque types of 13.x. It does
+not point out every comparison whose answer changes. These compile:
+`deviceId == sessionId`, `Option(deviceId) == Some("device")`,
+`deviceId.equals("device")`, a comparison through `Any`, and one in Java. In
+13.x they answered `true` when the texts matched; in 14.0 they answer
+`false`. Compare `value` with the text: `deviceId.value == "device"`.

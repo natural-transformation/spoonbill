@@ -211,12 +211,12 @@
   },
   {
     "file": "security/ViewKey.scala",
-    "from": "Option.when(ViewIds.valid(value, MaxLength) && value != \".\" && value != \"..\")(value)",
-    "to": "Option.when(ViewIds.valid(value, MaxLength) && value != \".\")(value)"
+    "from": "ViewIds.valid(value, MaxLength) && value != \".\" && value != \"..\"",
+    "to": "ViewIds.valid(value, MaxLength) && value != \".\""
   },
   {
     "file": "security/ViewKey.scala",
-    "from": "        key      = ViewKey(device, session)\n        if key == text\n",
+    "from": "        key      = ViewKey(device, session)\n        if key.value == text\n",
     "to": "        key      = ViewKey(device, session)\n"
   },
   {
@@ -443,11 +443,6 @@
     "file": "security/ViewOwnership.scala",
     "from": "else Right(new ViewOwnership(view, binding, floor, Some(owner)))",
     "to": "else Right(new ViewOwnership(view, Sha256Digest.ofUtf8(\"digest 1\"), floor, Some(ViewOwnerId.fromUuid(new java.util.UUID(~1L, 1L)))))"
-  },
-  {
-    "file": "security/ViewOwnership.scala",
-    "from": "ViewKey.parse(view.value).isDefined && owner.toUuid != null && epoch.toLong >= 1",
-    "to": "view.value != null && view.value.contains(',') && owner.toUuid != null && epoch.toLong >= 1"
   },
   {
     "file": "security/Sha256Digest.scala",
@@ -783,5 +778,20 @@
     "file": "auth/OriginRelativePath.scala",
     "from": "override def hashCode(): Int  = value.hashCode",
     "to": "override def hashCode(): Int  = System.identityHashCode(this)"
+  },
+  {
+    "file": "security/ViewKey.scala",
+    "from": "    case that: DeviceId => value == that.value\n",
+    "to": "    case that: DeviceId => value == that.value\n    case that: SessionId => value == that.value\n"
+  },
+  {
+    "file": "security/ViewKey.scala",
+    "from": "val value: String = s\"${deviceId.value.length},${deviceId.value}${sessionId.value}\"",
+    "to": "val value: String = s\"${deviceId.value.length},${sessionId.value}${deviceId.value}\""
+  },
+  {
+    "file": "security/ViewKey.scala",
+    "from": "  require(SessionId.valid(value), \"Not a session id\")",
+    "to": "  require(ViewIds.valid(value, SessionId.MaxLength), \"Not a session id\")"
   }
 ]

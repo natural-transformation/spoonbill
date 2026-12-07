@@ -39,11 +39,11 @@ def everyCharacter : List Nat := List.range 128 ++ [128, 160, 233, 0x017F, 0x212
 def units (literal : String) : Str := literal.toList.map Char.toNat
 
 /--
-Texts that are no key, for the tables of the records that hold a key. One has
-no comma. The others have one and break a later rule: a length with a leading
-zero, a session id of two full stops, a second comma, and no text at all. Only
-a text that the model refuses is kept, and the table below asks the Scala code
-about each of them.
+Texts that are no key. One has no comma. The others have one and break a later
+rule: a length with a leading zero, a session id of two full stops, a second
+comma, and no text at all. Only a text that the model refuses is kept, and the
+table below asks the Scala code about each of them. The records that hold a
+key took them too while a key was a text; a key is a class now.
 -/
 def malformedKeys : List Str :=
   ([units "6:deviceview", units "06,deviceview1", units "6,device..", units "6,device,view", []] :
@@ -62,10 +62,14 @@ def viewKey : Array String := Id.run do
     [none, some [], some (units "s"), some (units "view"), some (units "."), some (units ".."),
       some (units "..."), some (List.replicate 60 121), some (List.replicate 61 121),
       some (units "a,b"), some (units "-~_."), some [0x0131]]
+  -- `fromString`, and the constructor of each id as Java code calls it: it throws where
+  -- `fromString` answers `None`.
   for device in devices do
     out := out.push (row ["deviceId", nullable str device, found str (deviceId device)])
+    out := out.push (row ["newDeviceId", nullable str device, orThrows str (deviceId device)])
   for session in sessions do
     out := out.push (row ["sessionId", nullable str session, found str (sessionId session)])
+    out := out.push (row ["newSessionId", nullable str session, orThrows str (sessionId session)])
   -- Every character in the first and in the last place of an id, beside an `x`: the full stop
   -- is allowed there, so the character alone decides. The same ids are then the two arguments
   -- of a key, and the two ids inside the text of a key.
@@ -73,6 +77,8 @@ def viewKey : Array String := Id.run do
     for id in ([[unit, 120], [120, unit]] : List Str) do
       out := out.push (row ["deviceId", str id, found str (deviceId (some id))])
       out := out.push (row ["sessionId", str id, found str (sessionId (some id))])
+      out := out.push (row ["newDeviceId", str id, orThrows str (deviceId (some id))])
+      out := out.push (row ["newSessionId", str id, orThrows str (sessionId (some id))])
       out := out.push (row ["apply", str id, str (units "view"),
         orThrows str (ViewKey.apply (some id) (some (units "view")))])
       out := out.push (row ["apply", str (units "device"), str id,
@@ -91,6 +97,21 @@ def viewKey : Array String := Id.run do
       match ViewKey.apply device session with
       | some built => out := out.push (row ["parse", str built, found str (parse asciiToInt (some built))])
       | none => pure ()
+  -- The key's constructor as Java code calls it, with two ids or a missing one: an id is a class
+  -- that checked itself, so a missing one is what it refuses.
+  for device in ([none, some (units "a"), some (units "device")] : List (Option Str)) do
+    for session in ([none, some (units "s"), some (units "view")] : List (Option Str)) do
+      out := out.push (row ["newViewKey", nullable str device, nullable str session,
+        orThrows str (ViewKey.apply device session)])
+  -- Equality: an id or a key equals exactly a value of its own kind with the same text. It never
+  -- equals its own text, nor a value of another kind. A value is a kind and a text.
+  let values : List (String × Str) :=
+    [("device", units "a"), ("device", units "b"), ("session", units "a"), ("session", units "b"),
+      ("key", units "1,ab"), ("key", units "1,ac"), ("text", units "a"), ("text", units "1,ab")]
+  for (leftKind, left) in values.filter (·.1 ≠ "text") do
+    for (rightKind, right) in values do
+      out := out.push (row ["equals", leftKind, str left, rightKind, str right,
+        toString (decide (leftKind = rightKind ∧ left = right))])
   let longest := units "128," ++ List.replicate 128 120 ++ List.replicate 60 121
   let texts : List (Option Str) :=
     [none, some [], some (units "devicesession"), some (units "6:deviceview"),

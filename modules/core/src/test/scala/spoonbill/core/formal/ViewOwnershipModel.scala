@@ -9,13 +9,12 @@ import spoonbill.core.security.Versions.ViewOwnershipEpoch
 private[formal] object ViewOwnershipModel {
 
   /**
-   * `v7` is a canonical key, `bad` and a string is that string, which is no
-   * key, and `null` is a missing one. The type erases, so any text can arrive.
+   * `v7` is a canonical key and `null` is a missing one. A key is a class that
+   * checked itself, so no other text can arrive.
    */
   private def view(text: String): ViewKey = text match {
-    case "null"        => null.asInstanceOf[ViewKey]
-    case s"bad$sample" => string(sample).asInstanceOf[ViewKey]
-    case s"v$number"   => ViewKey(DeviceId.fromString("device").get, SessionId.fromString(s"view$number").get)
+    case "null"      => null.asInstanceOf[ViewKey]
+    case s"v$number" => ViewKey(DeviceId.fromString("device").get, SessionId.fromString(s"view$number").get)
   }
 
   /**
