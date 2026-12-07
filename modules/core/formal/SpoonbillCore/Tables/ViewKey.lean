@@ -124,9 +124,11 @@ def viewKey : Array String := Id.run do
         (units "ab", [97, unit])] : List (Str × Str)) do
       out := out.push (sameRow "deviceIdEquals" deviceId left right)
       out := out.push (sameRow "sessionIdEquals" sessionId left right)
-    -- A character as the device id, and as the session id, of a key.
+    -- A character as the device id, and as the session id, of a key. The first character of a key
+    -- is the length of its device id, so each character stands there too: only `1` gives a key.
     for (left, right) in ([(units "1," ++ [unit, 98], units "1,ab"), (units "1,a" ++ [unit], units "1,ab"),
-        (units "1,ab", units "1," ++ [unit, 98]), (units "1,ab", units "1,a" ++ [unit])] : List (Str × Str)) do
+        ([unit] ++ units ",ab", units "1,ab"), (units "1,ab", units "1," ++ [unit, 98]),
+        (units "1,ab", units "1,a" ++ [unit]), (units "1,ab", [unit] ++ units ",ab")] : List (Str × Str)) do
       out := out.push (sameRow "viewKeyEquals" keyText left right)
   -- `equals` of the id `ab` and of the key `1,ab` for each kind of argument: a value of its kind
   -- (`value:` and its text), a missing reference, its own text, and a value of another kind.
