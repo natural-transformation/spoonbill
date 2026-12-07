@@ -103,15 +103,39 @@ def viewKey : Array String := Id.run do
     for session in ([none, some (units "s"), some (units "view")] : List (Option Str)) do
       out := out.push (row ["newViewKey", nullable str device, nullable str session,
         orThrows str (ViewKey.apply device session)])
-  -- Equality: an id or a key equals exactly a value of its own kind with the same text. It never
-  -- equals its own text, nor a value of another kind. A value is a kind and a text.
-  let values : List (String × Str) :=
-    [("device", units "a"), ("device", units "b"), ("session", units "a"), ("session", units "b"),
-      ("key", units "1,ab"), ("key", units "1,ac"), ("text", units "a"), ("text", units "1,ab")]
-  for (leftKind, left) in values.filter (·.1 ≠ "text") do
-    for (rightKind, right) in values do
-      out := out.push (row ["equals", leftKind, str left, rightKind, str right,
-        toString (decide (leftKind = rightKind ∧ left = right))])
+  -- `equals` of two device ids, two session ids and two keys that their own factories built: the
+  -- refusal of a text that is none, or whether the two are equal. Each differs alone in its first
+  -- and in its last character, and in case, so every character of either text decides a row.
+  let sameRow (operation : String) (read : Option Str → Option Str) (left right : Str) : String :=
+    row [operation, str left, str right,
+      match read (some left), read (some right) with
+      | some first, some second => "ok:" ++ bool (sameId first second)
+      | _, _ => "err:none"]
+  let keyText (value : Option Str) : Option Str := parse asciiToInt value
+  for (left, right) in ([(units "ab", units "ab"), (units "ab", units "ac"), (units "a", units "ab"),
+      (units "ab", units "AB")] : List (Str × Str)) do
+    out := out.push (sameRow "deviceIdEquals" deviceId left right)
+    out := out.push (sameRow "sessionIdEquals" sessionId left right)
+  for (left, right) in ([(units "1,ab", units "1,ab"), (units "1,ab", units "1,ac"), (units "1,ab", units "1,aB"),
+      (units "1,ab", units "1,Ab"), (units "1,ab", units "2,ab")] : List (Str × Str)) do
+    out := out.push (sameRow "viewKeyEquals" keyText left right)
+  for unit in everyCharacter do
+    for (left, right) in ([([unit, 98], units "ab"), ([97, unit], units "ab"), (units "ab", [unit, 98]),
+        (units "ab", [97, unit])] : List (Str × Str)) do
+      out := out.push (sameRow "deviceIdEquals" deviceId left right)
+      out := out.push (sameRow "sessionIdEquals" sessionId left right)
+    -- A character as the device id, and as the session id, of a key.
+    for (left, right) in ([(units "1," ++ [unit, 98], units "1,ab"), (units "1,a" ++ [unit], units "1,ab"),
+        (units "1,ab", units "1," ++ [unit, 98]), (units "1,ab", units "1,a" ++ [unit])] : List (Str × Str)) do
+      out := out.push (sameRow "viewKeyEquals" keyText left right)
+  -- `equals` of the id `ab` and of the key `1,ab` for each kind of argument: a value of its kind
+  -- (`value:` and its text), a missing reference, its own text, and a value of another kind.
+  for (operation, own, other) in ([("deviceIdEqualsAny", units "ab", units "ac"),
+      ("sessionIdEqualsAny", units "ab", units "ac"), ("viewKeyEqualsAny", units "1,ab", units "1,ac")] :
+      List (String × Str × Str)) do
+    for (cell, argument) in ([("value:" ++ str own, .value own), ("value:" ++ str other, .value other),
+        ("null", .other), ("text", .other), ("otherKind", .other)] : List (String × IdArgument)) do
+      out := out.push (row [operation, cell, bool (idEqualsAny own argument)])
   let longest := units "128," ++ List.replicate 128 120 ++ List.replicate 60 121
   let texts : List (Option Str) :=
     [none, some [], some (units "devicesession"), some (units "6:deviceview"),

@@ -178,11 +178,14 @@ device cookie stay the same.
 | `value` was an extension method | `value` is a member, `value()` from Java | Nothing in Scala. |
 | An id was a `String` at run time, so it equalled its text, and a device id equalled a session id with the same text | An id or a key equals only one of its own kind with the same text | Compare `value` with a text. |
 | An id or a key printed its text | Unchanged: `toString` is the text | Nothing. |
+| An id or a key in a state that Java serialization writes, in development mode or by `StateStorage.fromRepository`, was a `String` | It is serializable as its class, and is checked again when it is read back: a stream with a text that `fromString` or `parse` refuses throws `InvalidObjectException` | Nothing. |
+| A state that 13.x wrote with Java serialization could hold an id, a key or a `Qsid` | 14.0 cannot read such a state. With the default serial version, `javaSerialization` takes it for a state of another type and answers no state; with a fixed `@SerialVersionUID`, reading it throws `ClassCastException` | Remove such stored states when you upgrade, as after any change of a state's type. |
 
 The compiler points out a comparison of an id with a text: Scala 3 refuses
 `deviceId == "device"`, as it refused it for the opaque types of 13.x. It does
 not point out every comparison whose answer changes. These compile:
 `deviceId == sessionId`, `Option(deviceId) == Some("device")`,
-`deviceId.equals("device")`, a comparison through `Any`, and one in Java. In
+`List(deviceId).contains("device")`, `deviceId.equals("device")`, a
+comparison through `Any`, and one in Java. In
 13.x they answered `true` when the texts matched; in 14.0 they answer
 `false`. Compare `value` with the text: `deviceId.value == "device"`.

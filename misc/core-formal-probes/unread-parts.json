@@ -295,13 +295,6 @@
   },
   {
     "table": "view-key",
-    "operation": "equals",
-    "parts": ["2#characters", "4#characters"],
-    "state": "some characters never decide",
-    "why": "`equals` compares two values that their own factories built: it asks their kind and whether their texts are the same, not what characters they hold. The rows of `deviceId`, `sessionId`, `newDeviceId`, `newSessionId` and `parse` ask about every character in the first and the last place of an id and of a key."
-  },
-  {
-    "table": "view-key",
     "operation": "newViewKey",
     "parts": ["1#characters", "2#characters"],
     "state": "some characters never decide",

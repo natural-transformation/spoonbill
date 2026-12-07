@@ -96,7 +96,9 @@ what an application changes.
   it again; they refuse only a missing one now. An id or a key equals only one
   of its kind with the same text and prints its text, so the key text, the
   page and the cookies stay the same. A cast from a `String` now throws
-  `ClassCastException`.
+  `ClassCastException`. The three stay serializable for a state that Java
+  serialization writes, and one read back from a stream is checked again; a
+  state that 13.x wrote and that holds one cannot be read by 14.0.
 
 The Lean models of `modules/core` hold these checks, with a theorem for each
 and rows in the decision tables.

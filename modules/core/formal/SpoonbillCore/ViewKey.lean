@@ -112,4 +112,26 @@ def parse (toInt : Str → Option Int) (value : Option Str) : Option Str :=
           | some device, some session => if key device session = text then some (key device session) else none
           | _, _ => none
 
+/--
+`equals` of `DeviceId`, of `SessionId` and of `ViewKey`: two values of one kind
+are equal when their texts are. A device id never equals a session id or a key;
+the model keeps the kinds apart by where it holds them.
+-/
+def sameId (left right : Str) : Bool := left == right
+
+/--
+What `equals` of an id or a key may be given: a value of its own kind, or
+anything else, which includes a value of another kind, its own text and a
+missing reference.
+-/
+inductive IdArgument where
+  | value (text : Str)
+  | other
+  deriving DecidableEq, Repr
+
+/-- `equals` for any argument: an id or a key equals nothing that is no value of its kind. -/
+def idEqualsAny (text : Str) : IdArgument → Bool
+  | .value other => sameId text other
+  | .other => false
+
 end SpoonbillCore.ViewKey

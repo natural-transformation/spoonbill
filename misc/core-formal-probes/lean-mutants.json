@@ -428,5 +428,15 @@
     "file": "BrowserPolicy/Configuration.lean",
     "from": "  | .none => True\n  | .some value => value.isSome",
     "to": "  | .none => False\n  | .some value => value.isSome"
+  },
+  {
+    "file": "ViewKey.lean",
+    "from": "  | .other => false",
+    "to": "  | .other => true"
+  },
+  {
+    "file": "ViewKey.lean",
+    "from": "def sameId (left right : Str) : Bool := left == right",
+    "to": "def sameId (left right : Str) : Bool := left.length == right.length"
   }
 ]
