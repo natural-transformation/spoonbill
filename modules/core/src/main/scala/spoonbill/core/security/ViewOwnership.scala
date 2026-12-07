@@ -6,9 +6,11 @@ import Versions.*
 /**
  * One owner of a view at one epoch. A receiver compares it with the view's
  * current record, which fences an owner that has lost the view. An owner
- * holds a view only after an acquisition, so the epoch is at least 1. The id
- * types erase on the JVM, so the constructor checks every field; the case
- * class mirror reads a missing epoch as 0, which it so refuses too.
+ * holds a view only after an acquisition, so the epoch is at least 1. Java
+ * code and the case class mirror can pass any field, so the constructor
+ * checks every field: a view key checked itself when it was made, so only a
+ * missing one is left to refuse. The mirror reads a missing epoch as 0, which
+ * the constructor so refuses too.
  */
 final case class ViewFence(view: ViewKey, ownerId: ViewOwnerId, epoch: ViewOwnershipEpoch) {
   locally { require(ViewFence.valid(view, ownerId, epoch), "Not a view fence") }
@@ -16,7 +18,7 @@ final case class ViewFence(view: ViewKey, ownerId: ViewOwnerId, epoch: ViewOwner
 
 object ViewFence {
   private[security] def valid(view: ViewKey, owner: ViewOwnerId, epoch: ViewOwnershipEpoch): Boolean =
-    ViewKey.parse(view.value).isDefined && owner.toUuid != null && epoch.toLong >= 1
+    view != null && owner.toUuid != null && epoch.toLong >= 1
 }
 
 enum OwnershipError {
@@ -95,7 +97,7 @@ object ViewOwnership {
     floor: ViewOwnershipEpoch,
     owner: ViewOwnerId
   ): Either[OwnershipError, ViewOwnership] =
-    if (ViewKey.parse(view.value).isEmpty) Left(OwnershipError.WrongView)
+    if (view == null) Left(OwnershipError.WrongView)
     else if (binding == null) Left(OwnershipError.WrongBinding)
     else if (owner.toUuid == null) Left(OwnershipError.MissingOwner)
     else if (floor.toLong < 1L) Left(OwnershipError.StaleEpoch)
@@ -122,6 +124,6 @@ object ViewOwnership {
     epoch: ViewOwnershipEpoch,
     owner: Option[ViewOwnerId]
   ): Boolean =
-    ViewKey.parse(view.value).isDefined && binding != null && epoch.toLong >= 0 && owner != null &&
+    view != null && binding != null && epoch.toLong >= 0 && owner != null &&
       !owner.exists(_.toUuid == null) && (owner.isEmpty || epoch.toLong >= 1)
 }

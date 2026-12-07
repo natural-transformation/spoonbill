@@ -41,7 +41,7 @@ final class PageService[F[_]: Effect, S, M](config: SpoonbillServiceConfig[F, S,
     // poll this long and a margin before it counts it as failed.
     val pollWait = s",lpw:${PollAdmissionMachine.pollWaitMillis(config.longPollingWait.toMillis, config.sessionIdleTimeout.toMillis)}"
     val kfg =
-      s"window['kfg']={sid:'${qsid.sessionId}',r:'${(rp / "").mkString}',clw:'$clw',heartbeat:$heartbeat$presetIds$wsFlag$wsProtocolsFlag$wsCompressionFlag$authFlag$replacementFlag$pollWait}"
+      s"window['kfg']={sid:'${qsid.sessionId.value}',r:'${(rp / "").mkString}',clw:'$clw',heartbeat:$heartbeat$presetIds$wsFlag$wsProtocolsFlag$wsCompressionFlag$authFlag$replacementFlag$pollWait}"
 
     rc.openNode(XmlNs.html, "script")
     rc.addTextNode(kfg)
