@@ -55,19 +55,43 @@ class ViewKeySpec extends AnyFlatSpec with Matchers {
     keys.distinct.size shouldBe pairs.size
   }
 
-  it should "refuse ids that break their rules at its JVM entry" in {
-    // The id types erase to String, so Java code reaches the factory with any strings.
-    val factory = Class.forName("spoonbill.core.security.ViewKey$package$ViewKey$")
-    val module  = factory.getField("MODULE$").get(null)
-    val build   = factory.getMethod("apply", classOf[String], classOf[String])
-    build.invoke(module, "a", "null") shouldBe "1,anull"
-    val invalid: Seq[(String, String)] =
-      Seq(("a", null), (null, "b"), ("", "b"), ("a", ""), ("a", "."), ("a", ".."), ("x" * 129, "b"), ("a", "x" * 61),
-        ("a,b", "c"), ("a", "b:c"))
-    invalid.foreach { (device, session) =>
-      intercept[InvocationTargetException](build.invoke(module, device, session)).getCause shouldBe
-        an[IllegalArgumentException]
+  it should "refuse ids that break their rules at their JVM entry" in {
+    // Scala's `private` does not reach the JVM: Java code can call the three constructors.
+    val newDevice  = classOf[DeviceId].getDeclaredConstructor(classOf[String])
+    val newSession = classOf[SessionId].getDeclaredConstructor(classOf[String])
+    val newKey     = classOf[ViewKey].getDeclaredConstructor(classOf[DeviceId], classOf[SessionId])
+    newKey.newInstance(newDevice.newInstance("a"), newSession.newInstance("null")).value shouldBe "1,anull"
+    val refused: Seq[() => Any] =
+      Seq(null, "", "x" * 129, "a,b", "b:c").map(text => () => newDevice.newInstance(text)) ++
+        Seq(null, "", ".", "..", "x" * 61, "a,b", "b:c").map(text => () => newSession.newInstance(text)) ++
+        Seq(() => newKey.newInstance(null, session("b")), () => newKey.newInstance(device("a"), null))
+    refused.foreach { build =>
+      intercept[InvocationTargetException](build()).getCause shouldBe an[IllegalArgumentException]
     }
+  }
+
+  it should "never take a text for an id or a key" in {
+    // A cast fails at once: the ids and the key are classes, not opaque types over String.
+    a[ClassCastException] should be thrownBy "a".asInstanceOf[DeviceId]
+    a[ClassCastException] should be thrownBy "a".asInstanceOf[SessionId]
+    a[ClassCastException] should be thrownBy "1,ab".asInstanceOf[ViewKey]
+  }
+
+  "The ids and the key" should "equal exactly a value of their own kind with the same text, and print the text" in {
+    device("a") shouldBe device("a")
+    device("a").hashCode shouldBe device("a").hashCode
+    device("a") should not be device("b")
+    session("a") shouldBe session("a")
+    session("a").hashCode shouldBe session("a").hashCode
+    ViewKey(device("a"), session("b")) shouldBe ViewKey(device("a"), session("b"))
+    ViewKey(device("a"), session("b")).hashCode shouldBe ViewKey(device("a"), session("b")).hashCode
+    ViewKey(device("a"), session("b")) should not be ViewKey(device("a"), session("c"))
+    // Neither equals its own text, nor a value of another kind with the same text.
+    (device("a"): Any) should not be "a"
+    (device("a"): Any) should not be session("a")
+    (ViewKey(device("a"), session("b")): Any) should not be "1,ab"
+    Seq(device("a").toString, session("b").toString, ViewKey(device("a"), session("b")).toString) shouldBe
+      Seq("a", "b", "1,ab")
   }
 
   it should "be at most 192 characters, the width of the stored view id columns" in {

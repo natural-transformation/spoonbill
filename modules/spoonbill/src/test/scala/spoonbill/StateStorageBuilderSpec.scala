@@ -126,8 +126,8 @@ class StateStorageBuilderSpec extends AnyFlatSpec with Matchers {
     await(storage.exists(second.deviceId, second.sessionId)) shouldBe true
   }
 
-  "The state storages" should "refuse ids that break their rules from a caller that bypasses the id types" in {
-    // The casts stand for Java code, which calls these methods with any strings.
+  "The state storages" should "refuse a missing id from a caller that bypasses the id types" in {
+    // Java code can pass a missing id. A text is no id: its cast fails before any storage is asked.
     val storages = Seq(
       StateStorage[Future, String](),
       StateStorage.fromRepository[Future, String](
@@ -141,9 +141,10 @@ class StateStorageBuilderSpec extends AnyFlatSpec with Matchers {
     )
     val device = Qsid.of("device", "session").deviceId
     storages.foreach { storage =>
-      Seq(null, "", "..", "x" * 61).foreach { session =>
-        intercept[IllegalArgumentException](storage.exists(device, session.asInstanceOf[SessionId]))
-      }
+      intercept[IllegalArgumentException](storage.exists(device, null.asInstanceOf[SessionId]))
+    }
+    Seq("", "..", "x" * 61).foreach { text =>
+      a[ClassCastException] should be thrownBy text.asInstanceOf[SessionId]
     }
   }
 }

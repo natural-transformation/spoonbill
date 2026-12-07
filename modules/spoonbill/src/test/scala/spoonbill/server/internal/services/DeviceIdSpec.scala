@@ -18,10 +18,11 @@ final class DeviceIdSpec extends AnyFlatSpec with Matchers {
   private given Effect[Future]   = Effect.futureEffect
 
   private def init(rawCookie: Option[String], generated: String = "replacement-device"): String = {
-    // The cast stands for a generator that bypasses the id type, as Java code can.
+    // The cast stands for a generator that bypasses the id type, as Java code can: a missing
+    // id passes it, and a text fails at the cast, since an id is a class that checks its text.
     val generator = new IdGenerator[Future] {
       def generateDeviceId()(implicit F: Effect[Future]): Future[DeviceId] =
-        Future.successful(generated.asInstanceOf[DeviceId])
+        Future.successful(DeviceId.fromString(generated).getOrElse(generated.asInstanceOf[DeviceId]))
       def generateSessionId()(implicit F: Effect[Future]): Future[SessionId] =
         Future.successful(SessionId.fromString("session").get)
     }
@@ -59,9 +60,10 @@ final class DeviceIdSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "fail invalid custom generator output before initializing state" in {
-    Seq(null, "", "x\r\nX-Canary: yes", "x/y", "ü", "x" * 129).foreach { id =>
+    intercept[IllegalArgumentException](init(None, null))
+    Seq("", "x\r\nX-Canary: yes", "x/y", "ü", "x" * 129).foreach { id =>
       DeviceId.fromString(id) shouldBe None
-      intercept[IllegalArgumentException](init(None, id))
+      a[ClassCastException] should be thrownBy init(None, id)
     }
   }
 
