@@ -1,5 +1,6 @@
 package spoonbill.core.security
 
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, InvalidObjectException, ObjectInputStream, ObjectOutputStream}
 import java.lang.reflect.InvocationTargetException
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -77,7 +78,42 @@ class ViewKeySpec extends AnyFlatSpec with Matchers {
     a[ClassCastException] should be thrownBy "1,ab".asInstanceOf[ViewKey]
   }
 
-  "The ids and the key" should "equal exactly a value of their own kind with the same text, and print the text" in {
+  private def written(value: AnyRef): Array[Byte] = {
+    val bytes = new ByteArrayOutputStream()
+    val out   = new ObjectOutputStream(bytes)
+    try out.writeObject(value)
+    finally out.close()
+    bytes.toByteArray
+  }
+
+  private def read(data: Array[Byte]): AnyRef = {
+    val in = new ObjectInputStream(new ByteArrayInputStream(data))
+    try in.readObject()
+    finally in.close()
+  }
+
+  /** The stream with one text in it replaced by another of the same length. */
+  private def replaced(data: Array[Byte], from: String, to: String): Array[Byte] = {
+    val text = new String(data, "ISO-8859-1")
+    text.indexOf(from) shouldBe text.lastIndexOf(from)
+    text.replace(from, to).getBytes("ISO-8859-1")
+  }
+
+  "The ids and the key" should "survive Java serialization, as a state that holds them is written that way" in {
+    Seq(device("zzqq"), session("zzqq"), ViewKey(device("zzqq"), session("ab"))).foreach { value =>
+      read(written(value)) shouldBe value
+    }
+  }
+
+  it should "refuse a stream whose text breaks the rule, since reading one back runs no constructor" in {
+    Seq(device("zzqq"), session("zzqq"), ViewKey(device("zzqq"), session("ab"))).foreach { value =>
+      an[InvalidObjectException] should be thrownBy read(replaced(written(value), "zzqq", "zz/q"))
+    }
+    // A key whose length runs past its text: no id is left for the session, so `parse` refuses the key.
+    an[InvalidObjectException] should be thrownBy read(replaced(written(ViewKey(device("zzqq"), session("ab"))), "4,zz", "9,zz"))
+  }
+
+  it should "equal exactly a value of their own kind with the same text, and print the text" in {
     device("a") shouldBe device("a")
     device("a").hashCode shouldBe device("a").hashCode
     device("a") should not be device("b")

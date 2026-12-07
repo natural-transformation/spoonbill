@@ -10,7 +10,8 @@ package spoonbill.core.security
  * cannot pass a text that `fromString` refuses. Two device ids are equal when
  * their texts are, and the text of one is its `toString`.
  */
-final class DeviceId private (val value: String) {
+@SerialVersionUID(1L)
+final class DeviceId private (val value: String) extends Serializable {
   // Scala's `private` does not reach the JVM: Java code can call this
   // constructor. So it checks the rule that `fromString` answers.
   require(DeviceId.valid(value), "Not a device id")
@@ -21,6 +22,13 @@ final class DeviceId private (val value: String) {
   }
   override def hashCode(): Int  = value.hashCode
   override def toString: String = value
+
+  // A state may hold an id and be written with Java serialization, as it could
+  // when an id was a `String`. Reading one back does not run the constructor,
+  // so the id is built again by `fromString`: a stream with a text that breaks
+  // the rule is refused.
+  private def readResolve(): AnyRef =
+    DeviceId.fromString(value).getOrElse(throw new java.io.InvalidObjectException("Not a device id"))
 }
 
 object DeviceId {
@@ -38,7 +46,8 @@ object DeviceId {
  * A class for the same reason as `DeviceId`; a session id never equals a
  * device id.
  */
-final class SessionId private (val value: String) {
+@SerialVersionUID(1L)
+final class SessionId private (val value: String) extends Serializable {
   // As in `DeviceId`: Java code can call this constructor.
   require(SessionId.valid(value), "Not a session id")
 
@@ -48,6 +57,10 @@ final class SessionId private (val value: String) {
   }
   override def hashCode(): Int  = value.hashCode
   override def toString: String = value
+
+  // As in `DeviceId`: an id read back from a stream is built again.
+  private def readResolve(): AnyRef =
+    SessionId.fromString(value).getOrElse(throw new java.io.InvalidObjectException("Not a session id"))
 }
 
 object SessionId {
@@ -74,7 +87,8 @@ object SessionId {
  * A class, as the two ids are: a cast or Java code cannot make a key that
  * `parse` refuses. Two keys are equal when their texts are.
  */
-final class ViewKey private (deviceId: DeviceId, sessionId: SessionId) {
+@SerialVersionUID(1L)
+final class ViewKey private (deviceId: DeviceId, sessionId: SessionId) extends Serializable {
   // Java code can call this constructor too, so it refuses a missing id. The
   // ids are classes that checked their rule when they were made, so neither is
   // read again: every key stays within its bound.
@@ -89,6 +103,11 @@ final class ViewKey private (deviceId: DeviceId, sessionId: SessionId) {
   }
   override def hashCode(): Int  = value.hashCode
   override def toString: String = value
+
+  // As in `DeviceId`: a key read back from a stream holds only its text, and
+  // is read again by `parse`, which accepts exactly the keys that `apply` builds.
+  private def readResolve(): AnyRef =
+    ViewKey.parse(value).getOrElse(throw new java.io.InvalidObjectException("Not a view key"))
 }
 
 object ViewKey {

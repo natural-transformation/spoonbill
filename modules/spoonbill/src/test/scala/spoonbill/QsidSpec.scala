@@ -32,6 +32,13 @@ class QsidSpec extends AnyFlatSpec with Matchers {
   private val device  = DeviceId.fromString("device").get
   private val session = SessionId.fromString("session").get
 
+  "A Qsid" should "survive the Java serialization of a state, as development mode writes it" in {
+    import spoonbill.state.javaSerialization.*
+    val state = QsidSpec.State(Qsid.of("device", "session"), device)
+    val data  = summon[spoonbill.state.StateSerializer[QsidSpec.State]].serialize(state)
+    summon[spoonbill.state.StateDeserializer[QsidSpec.State]].deserialize(data) shouldBe Some(state)
+  }
+
   "The Qsid constructor" should "refuse a missing id from the case class mirror" in {
     val mirror = summon[deriving.Mirror.ProductOf[Qsid]]
     mirror.fromProduct((device, session)) shouldBe Qsid.of("device", "session")
@@ -54,4 +61,10 @@ class QsidSpec extends AnyFlatSpec with Matchers {
     // A text is no id: the JVM refuses it before the constructor runs.
     an[IllegalArgumentException] should be thrownBy constructor.newInstance("device", "session")
   }
+}
+
+object QsidSpec {
+
+  /** A state of an application that holds ids, outside the spec so that it holds nothing else. */
+  final case class State(qsid: Qsid, device: DeviceId)
 }

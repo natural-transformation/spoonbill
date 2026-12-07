@@ -18,8 +18,8 @@ final class DeviceIdSpec extends AnyFlatSpec with Matchers {
   private given Effect[Future]   = Effect.futureEffect
 
   private def init(rawCookie: Option[String], generated: String = "replacement-device"): String = {
-    // The cast stands for a generator that bypasses the id type, as Java code can: a missing
-    // id passes it, and a text fails at the cast, since an id is a class that checks its text.
+    // The cast stands for a generator that bypasses the id type, as Java code can: only a
+    // missing id passes it, since an id is a class, not a String.
     val generator = new IdGenerator[Future] {
       def generateDeviceId()(implicit F: Effect[Future]): Future[DeviceId] =
         Future.successful(DeviceId.fromString(generated).getOrElse(generated.asInstanceOf[DeviceId]))
