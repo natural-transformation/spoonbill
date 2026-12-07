@@ -8,10 +8,13 @@ import {fileURLToPath} from 'node:url';
 // Pure core types live in spoonbill.core.*, so machines may import them. The
 // runtime package spoonbill.sensitive holds plaintext payloads and stays
 // forbidden, as do the other runtime packages below.
+// One name of java.io may stand in core: InvalidObjectException, which a
+// serializable value's readResolve throws to refuse what a stream holds, as
+// a constructor refuses with require. It reads and writes nothing.
 const forbidden = [
   ['runtime dependency', /\bspoonbill\.(?:effect|server|standalone|state|sensitive|snapshot|http|pekko)\b/],
   ['runtime security implementation', /\bspoonbill\.security\.(?:jdbc|store|transaction)\b/],
-  ['I/O or concurrency infrastructure', /\b(?:java\.(?:io|nio\.file|sql|util\.concurrent)|javax\.(?:sql|crypto)|scala\.concurrent|org\.apache\.pekko)\b/],
+  ['I/O or concurrency infrastructure', /\b(?:java\.(?:io(?!\.InvalidObjectException\b)|nio\.file|sql|util\.concurrent)|javax\.(?:sql|crypto)|scala\.concurrent|org\.apache\.pekko)\b/],
   ['mutable collection', /\b(?:scala\.collection\.(?:mutable|concurrent)|TrieMap|ArrayBuffer|ListBuffer)\b/],
   ['ambient process state', /\b(?:System\s*\.|(?:scala\.)?sys\s*\.|Thread\s*\.)/],
   ['ambient clock or entropy', /\b(?:Instant|LocalDate|LocalDateTime|ZonedDateTime|OffsetDateTime)\s*\.\s*now\b|\bUUID\s*\.\s*randomUUID\b|\b(?:SecureRandom|Random)\b/],
