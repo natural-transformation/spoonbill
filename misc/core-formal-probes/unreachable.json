@@ -268,5 +268,13 @@
     "change": "IsScopePart (some cookieNamespace) -> True",
     "outcome": "does not build",
     "why": "Does not build: a scope holds the proof that both of its parts follow the rule (`Scope.valid`), and `parse` builds it from the condition that it asks. Without the cookie namespace's part that proof does not exist. `BrowserPolicy.Scope.parse_some_iff` and `Scope.parse_none_iff` state the rule for both parts."
+  },
+  {
+    "probe": "model-sweep",
+    "file": "BrowserPolicy/Configuration.lean",
+    "source": "| some origin => if origin.origin.AllowedWith secureCookies then some origin else none",
+    "change": "origin.origin.AllowedWith secureCookies -> True",
+    "outcome": "passes",
+    "why": "Another condition decides the same thing. `allowedOrigin` builds the values of `Policy.settings`, and only `parse` reads them, after `Policy.errors` is empty: then every origin text satisfies `IsOrigin`, which is `AllowedWith` of the parsed origin (`BrowserPolicy.origin_iff`). So the check here never decides. In Scala the one filter in `BrowserPolicy.parse` gives both the error and the value; the model states the error through `IsOrigin` (`Policy.mem_errors_iff`, `insecure_only_on_loopback`)."
   }
 ]

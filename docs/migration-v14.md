@@ -49,10 +49,16 @@ with `parse` and reads `value` compiles unchanged.
 | A name was a `String` at run time, so it equalled its text, and a region id equalled a purpose with the same text | A name equals only a name of its own kind with the same text | Compare `value` with a text. |
 | A name printed its text | Unchanged: `toString` is the name | Nothing. |
 
-The compiler does not point out the change of equality. Without
-`-language:strictEquality`, Scala 3 accepts `region == "recovery"` both
-before and after, and the answer changes from `true` to `false`. Search for
-such comparisons and write `region.value == "recovery"`.
+The compiler points out a comparison of a name with a text: Scala 3 refuses
+`region == "recovery"`, as it refused it for the opaque types of 13.x. It
+does not point out every comparison whose answer changes. These compile:
+`Option(region) == Some("recovery")`, `List(region).contains("recovery")`,
+`region.equals("recovery")`, a comparison through `Any`, and one in Java. In
+13.x they answered `true` for a region id with the text `recovery`; in 14.0
+they answer `false`. `region == purpose` compiles too: in 13.x it answered
+`true` when the two texts matched, and in 14.0 it answers `false`. Search
+for such comparisons and compare `value` with the text:
+`region.value == "recovery"`.
 
 ## The browser slot holds its reservation
 
@@ -112,7 +118,7 @@ its stamp. `BrowserPersistenceUsage` refuses a negative count, and
 | `CeremonyId(null)` was built | `IllegalArgumentException` | Read a stored id with `CeremonyId.reconstitute`. |
 | `HostPrincipal` held `subject`, `securityVersion`, `policyVersion` and `expiresAt` as fields | It holds `stamp: HostPrincipalStamp`; the four are accessors, and `HostPrincipal(value, subject, securityVersion, policyVersion, expiresAt)` still builds one | A pattern `HostPrincipal(value, subject, ...)` becomes `HostPrincipal(value, stamp)`; `principal.copy(subject = s)` becomes `principal.copy(stamp = principal.stamp.copy(subject = s))`. |
 | `BrowserPersistenceUsage` with a negative count was built | `IllegalArgumentException`, for `activeViews` too | Report counts of zero or more. |
-| `BrowserCapacityWarning.resource` was a `String` such as `"retainedBindings"` | It is a `BrowserCapacityResource`, whose `toString` is that text, so log lines and metric names keep it | Compare with `BrowserCapacityResource.RetainedBindings`. A comparison with the text still compiles where strict equality is off, and is always `false`. `BrowserCapacityResource.valueOf` reads the case name, `"RetainedBindings"`, not the printed one. |
+| `BrowserCapacityWarning.resource` was a `String` such as `"retainedBindings"` | It is a `BrowserCapacityResource`, whose `toString` is that text, so log lines and metric names keep it | Compare with `BrowserCapacityResource.RetainedBindings`. The compiler refuses a comparison with the text, such as `warning.resource == "retainedBindings"`, but not every such comparison: `Option(warning.resource) == Some("retainedBindings")` compiles and is always `false`. `BrowserCapacityResource.valueOf` reads the case name, `"RetainedBindings"`, not the printed one. |
 | `BrowserCapacityWarning` with a negative use, or a limit of zero or less, was built | `IllegalArgumentException` | Nothing: `warnings` builds valid warnings only. |
 | `JdbcBrowserPersistence` answered a stored replacement stamp with a value that the core refuses as `Denied`, read a NULL successor version as version 0, and rolled the transaction back for an expiry text that is missing or no instant | A storage failure, as for the other stored values that the core refuses | Nothing. |
 
@@ -142,10 +148,13 @@ beyond ASCII and for brackets in a query or a fragment.
 | A logout redirect such as `/café` or `/search?q=[1]` was accepted | `InvalidLogoutRedirect` | Escape the characters: `/caf%C3%A9`, `/search?q=%5B1%5D`. |
 | An `Origin` header was compared with the allowed origins as texts by the transports | `BrowserPolicy.allowsOrigin(header)` compares it with the texts of the policy's origins, the same rule | Nothing. |
 
-The compiler points out each field that moved to the policy, but not a
-comparison with a text. Without `-language:strictEquality`, Scala 3 accepts
-`policy.bindingCookieName == "spoonbill_binding"` and
-`policy.logoutRedirect == Some("/")`, and both are always `false`: a
-`CookieName`, an `OriginRelativePath` and a `BrowserOrigin` equal only a value
-of their own type. Compare `value` with the text:
-`policy.bindingCookieName.value == "spoonbill_binding"`.
+The compiler points out each field that moved to the policy, and it refuses
+a comparison of a value with a text, such as
+`policy.bindingCookieName == "spoonbill_binding"` or
+`policy.allowedOrigins == Set("https://app.example")`. It does not point out
+every such comparison: `policy.logoutRedirect == Some("/")` and
+`policy.bindingCookieName.equals("spoonbill_binding")` compile and are always
+`false`, because a `CookieName`, an `OriginRelativePath` and a
+`BrowserOrigin` equal only a value of their own type. Compare `value` with
+the text: `policy.bindingCookieName.value == "spoonbill_binding"`,
+`policy.logoutRedirect.map(_.value) == Some("/")`.

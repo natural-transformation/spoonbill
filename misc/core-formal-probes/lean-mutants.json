@@ -413,5 +413,20 @@
     "file": "BrowserPolicy/Configuration.lean",
     "from": "  (if pending ≤ 0 then [.pendingOperations] else []) ++",
     "to": "  (if pending ≤ 0 then [.warningPercent] else []) ++"
+  },
+  {
+    "file": "BrowserPolicy.lean",
+    "from": "def hostPrefix : Str := [95, 95, 72, 111, 115, 116, 45]",
+    "to": "def hostPrefix : Str := [95, 95, 72, 111, 115, 116, 46]"
+  },
+  {
+    "file": "BrowserPolicy/Configuration.lean",
+    "from": "  | .none => True\n  | .some value => IsRelativePath value",
+    "to": "  | .none => False\n  | .some value => IsRelativePath value"
+  },
+  {
+    "file": "BrowserPolicy/Configuration.lean",
+    "from": "  | .none => True\n  | .some value => value.isSome",
+    "to": "  | .none => False\n  | .some value => value.isSome"
   }
 ]

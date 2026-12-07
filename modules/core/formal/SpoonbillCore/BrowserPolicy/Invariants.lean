@@ -274,6 +274,8 @@ theorem hasHostPrefix_iff (name : Option Str) :
   · rintro ⟨rest, rfl⟩
     exact ⟨hostPrefix ++ rest, rfl, by simp [hostPrefix]⟩
 
+theorem hostPrefix_eq : hostPrefix = "__Host-".toList.map Char.toNat := by decide
+
 /-- A valid policy has at least one origin, two different cookie names, and a lifetime of at most a year. -/
 theorem valid_policy_basics {policy : Policy} (valid : policy.Valid) :
     policy.origins ≠ [] ∧ policy.bindingCookieName ≠ policy.sessionCookieName ∧
@@ -293,6 +295,25 @@ theorem valid_policy_redirect {policy : Policy} (valid : policy.Valid) :
   | null => rw [given] at accepted; exact accepted.elim
   | none => exact .inl rfl
   | some value => rw [given] at accepted; exact .inr ⟨value, rfl, accepted⟩
+
+/--
+The rule on a policy's redirect accepts an empty option, and an option that
+holds a path that the rule on paths accepts; nothing else.
+-/
+theorem Policy.redirectOk_iff (policy : Policy) :
+    policy.RedirectOk ↔
+      policy.logoutRedirect = .none ∨ ∃ value, policy.logoutRedirect = .some value ∧ IsRelativePath value := by
+  unfold Policy.RedirectOk
+  cases policy.logoutRedirect <;> simp
+
+/-- The rule on the redirect of the values accepts an empty option, and an option that holds a path; nothing else. -/
+theorem Settings.redirectOk_iff (settings : Settings) :
+    settings.RedirectOk ↔
+      settings.logoutRedirect = .none ∨ ∃ path, settings.logoutRedirect = .some (some path) := by
+  unfold Settings.RedirectOk
+  cases settings.logoutRedirect with
+  | some value => cases value <;> simp
+  | _ => simp
 
 /-- With secure cookies every origin of a policy is an HTTPS origin. -/
 theorem Settings.secure_origins_are_https {settings : Settings} (valid : settings.Valid)

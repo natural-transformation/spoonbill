@@ -3,10 +3,10 @@ import test from 'node:test';
 import {spawnSync} from 'node:child_process';
 import {mkdtempSync, readFileSync, rmSync, symlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {join, relative} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {named, nameOf, scalaFiles, sources, stretches, structure} from './core-formal-probes/scala-source.mjs';
-import {library, modelFiles} from './core-formal-probes/lean-source.mjs';
+import {library, mappedModels, modelFiles} from './core-formal-probes/lean-source.mjs';
 import {moves} from './core-formal-probes/boundary-sweep.mjs';
 import {drops} from './core-formal-probes/condition-sweep.mjs';
 import {brokenTheorems, declarations, structure as leanStructure} from './core-formal-probes/lean-source.mjs';
@@ -143,6 +143,27 @@ test('every record of unreachable.json names a change of the sources as they are
     }
   }
   assert.ok(records.every(record => record.probe in generate));
+});
+
+// A model may sit in the directory of another model. The model map of the README names it, so the sweep reads it.
+test('the model sweep reads the files directly in the library and every file that the model map links', () => {
+  const files = modelFiles().map(path => relative(library, path));
+  assert.ok(files.includes('Prelude.lean'));
+  assert.ok(files.includes('BrowserPolicy/Configuration.lean'));
+  assert.ok(!files.some(file => file.startsWith('Tables/') || file.endsWith('Invariants.lean')));
+  const readme = [
+    '# Formal', '', '| [Above](SpoonbillCore/Above.lean) | not | the map |', '', '## Models', '',
+    '| Model | Scala source | Decision table |', '| --- | --- | --- |',
+    '| [One](SpoonbillCore/One.lean) | `One` | `one` |', '| [Two/Part](SpoonbillCore/Two/Part.lean) | `Two` | `two` |', '',
+    '| [Below](SpoonbillCore/Below.lean) | not | the map |',
+  ].join('\n');
+  assert.deepEqual(mappedModels(readme), ['SpoonbillCore/One.lean', 'SpoonbillCore/Two/Part.lean']);
+  assert.throws(() => modelFiles(readme), /links a file that does not exist/);
+  assert.throws(() => mappedModels('# Formal\n'), /no heading/);
+  // A row written another way, or a table under a later heading, is refused, not passed over.
+  assert.throws(() => mappedModels(readme.replace('(SpoonbillCore/One.lean)', '(./SpoonbillCore/One.lean)')), /links no Lean file/);
+  assert.throws(() => mappedModels(['## Models', '', 'No table.', '', '## Invariants', '', '| Id | Invariant |', '| --- | --- |', '| A1 | x |'].join('\n')),
+    /no model map/);
 });
 
 // The probe of the Lean models reads which declaration an error of the build is in.
