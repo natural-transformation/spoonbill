@@ -276,6 +276,35 @@ test('an error in a command, or below a comment that names a theorem, belongs to
   assert.deepEqual(broken(99), []);
 });
 
+// Lean puts some errors at the documentation comment above a declaration's head, not inside the declaration.
+test('an error at a documentation comment, or at a blank line, belongs to the declaration below it', () => {
+  const source = [
+    'theorem first : 1 = 1 := rfl',                                        // 1
+    '',                                                                    // 2
+    '/-- A theorem by rfl that does not hold. -/',                         // 3
+    'theorem second : (fun (n : Nat) => n + 0) = (fun n => 0 + n) := rfl', // 4
+    'theorem third : 2 = 2 := rfl',                                        // 5
+    '/-- A partial definition whose type may be empty. -/',                // 6
+    'partial def empty (n : Nat) : Fin n := empty n',                      // 7
+    '',                                                                    // 8
+    '/-- A comment above attributes on a line of their own. -/',           // 9
+    '@[simp]',                                                             // 10
+    'theorem fourth : 3 = 3 := rfl',                                       // 11
+    '',                                                                    // 12
+    'theorem fifth : 4 = 4 := rfl',                                        // 13
+    '/-- A comment at the end of the file. -/',                            // 14
+  ].join('\n');
+  const broken = (...lines) => brokenTheorems(lines.map(leanError).join('\n'), () => source);
+  // The theorem by rfl is named once, and the theorem above its comment is not named.
+  assert.deepEqual(broken(3, 4), ['second']);
+  // The comment of a definition right below a theorem: the definition failed, no proof broke.
+  assert.deepEqual(broken(6), []);
+  assert.deepEqual(broken(9), ['fourth']);
+  assert.deepEqual(broken(12), ['fifth']);
+  assert.deepEqual(broken(14), []);
+  assert.deepEqual(broken(99), []);
+});
+
 test('a record of a model change says whether the change builds, and the other outcome fails the run', () => {
   const builds = {answered: true, passed: true};
   const fails = {answered: true, passed: false};
