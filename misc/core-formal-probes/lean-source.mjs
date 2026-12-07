@@ -154,8 +154,9 @@ export function brokenTheorems(output, sourceOf) {
     }
     const {starts, code, found} = read.get(file);
     // A comment is blank in `code`, so an error at a comment moves down to the declaration below it.
+    // Lean counts lines from 1: a line 0, like a line past the end, stays in no declaration.
     let index = Number(line) - 1;
-    while (index < starts.length && code.slice(starts[index], starts[index + 1] ?? code.length).trim() === '') index++;
+    while (index >= 0 && index < starts.length && code.slice(starts[index], starts[index + 1] ?? code.length).trim() === '') index++;
     const at = starts[index];
     const inside = found.find(one => one.from <= at && at < one.to);
     if (inside && (inside.kind === 'theorem' || inside.kind === 'lemma') && !names.includes(inside.name)) names.push(inside.name);
