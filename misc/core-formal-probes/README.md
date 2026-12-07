@@ -140,7 +140,9 @@ An error belongs to the declaration that its line is in, whatever its kind:
 an error inside a structure is no broken proof, also when a theorem stands
 above that structure. An error in a command between two declarations, such
 as `attribute` or `end`, belongs to neither, and a comment holds no
-declaration.
+declaration. Lean puts some errors at the documentation comment above a
+declaration's head; such an error, like one at a blank line, is read at the
+next line that holds code.
 
 ## What a part of an input can come to
 
