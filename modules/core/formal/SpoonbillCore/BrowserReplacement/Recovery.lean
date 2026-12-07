@@ -19,12 +19,12 @@ open BrowserCeremony (Record Phase Challenge CeremonyError)
 A foreign scope or binding, an unknown credential or a missing observation is
 denied, and nothing else is: the refusal is `Denied` exactly in these cases.
 -/
-theorem recover_denied_iff {reservation : Reservation} {scope : Option RawScope}
+theorem recover_denied_iff {reservation : Reservation} {scope : Option Scope}
     {bindingKey : Option Digest} {slot : Option Slot} {currentSuccessor : RawOption Principal}
     {supplied : RawOption Digest} {material : Bool} {deliveries : Int} {now : Option Time} :
     reservation.recover scope bindingKey slot currentSuccessor supplied material deliveries now =
         .error .denied ↔
-      scope ≠ some reservation.scope.raw ∨ bindingKey ≠ some reservation.bindingKey ∨
+      scope ≠ some reservation.scope ∨ bindingKey ≠ some reservation.bindingKey ∨
         ¬(supplied = .none ∨ supplied = .some (some reservation.predecessorCredential) ∨
           supplied = .some (some reservation.successorCredential)) ∨
         ¬(slot ≠ none ∧ currentSuccessor ≠ .null) := by
@@ -39,7 +39,7 @@ theorem recover_denied_iff {reservation : Reservation} {scope : Option RawScope}
     · intro denied; exact absurd denied accepted
 
 /-- `recover` has one refusal: whatever it refuses, it refuses as `Denied`. -/
-theorem recover_refusal_is_denied {reservation : Reservation} {scope : Option RawScope}
+theorem recover_refusal_is_denied {reservation : Reservation} {scope : Option Scope}
     {bindingKey : Option Digest} {slot : Option Slot} {currentSuccessor : RawOption Principal}
     {supplied : RawOption Digest} {material : Bool} {deliveries : Int} {now : Option Time}
     {refusal : CeremonyError}
@@ -54,7 +54,7 @@ theorem recover_refusal_is_denied {reservation : Reservation} {scope : Option Ra
 /-- A supplied credential that is neither the predecessor's nor the successor's is always denied. -/
 theorem unrelated_credential_denied (reservation : Reservation) {hash : Option Digest}
     (unrelated : hash ≠ some reservation.predecessorCredential ∧ hash ≠ some reservation.successorCredential)
-    (scope : Option RawScope) (bindingKey : Option Digest) (slot : Option Slot)
+    (scope : Option Scope) (bindingKey : Option Digest) (slot : Option Slot)
     (currentSuccessor : RawOption Principal) (material : Bool) (deliveries : Int) (now : Option Time) :
     reservation.recover scope bindingKey slot currentSuccessor (.some hash) material deliveries now =
       .error .denied := by
@@ -76,7 +76,7 @@ slot as the reservation left it, strictly before the fixed deadline: the
 predecessor current at the captured generation and this reservation's
 ceremony, successor and deadline held.
 -/
-theorem recover_ok {reservation : Reservation} {scope : Option RawScope} {bindingKey : Option Digest}
+theorem recover_ok {reservation : Reservation} {scope : Option Scope} {bindingKey : Option Digest}
     {slot : Option Slot} {currentSuccessor : RawOption Principal} {supplied : RawOption Digest} {material : Bool}
     {deliveries : Int} {now : Option Time} {availability : Availability}
     (ok : reservation.recover scope bindingKey slot currentSuccessor supplied material deliveries now =
@@ -122,7 +122,7 @@ theorem recover_ok {reservation : Reservation} {scope : Option RawScope} {bindin
             · exact absurd ok.symm available
 
 /-- At a missing time nothing is available. -/
-theorem recover_missing_time {reservation : Reservation} {scope : Option RawScope}
+theorem recover_missing_time {reservation : Reservation} {scope : Option Scope}
     {bindingKey : Option Digest} {slot : Option Slot} {currentSuccessor : RawOption Principal}
     {supplied : RawOption Digest} {material : Bool} {deliveries : Int} {availability : Availability}
     (ok : reservation.recover scope bindingKey slot currentSuccessor supplied material deliveries none =
@@ -159,7 +159,7 @@ theorem alreadyActive_generation {reservation : Reservation} {observed : Slot}
     exact ⟨below, by rw [same, active_generation valid below]⟩
 
 /-- After the fixed deadline a pending handoff is never available, whatever is supplied. -/
-theorem pending_ends_at_deadline {reservation : Reservation} {scope : Option RawScope}
+theorem pending_ends_at_deadline {reservation : Reservation} {scope : Option Scope}
     {bindingKey : Option Digest} {slot : Option Slot} {currentSuccessor : RawOption Principal}
     {supplied : RawOption Digest} {material : Bool} {deliveries : Int} {now : Option Time}
     {availability : Availability}
@@ -234,7 +234,7 @@ theorem recover_after_activation {reservation : Reservation} {slot reserved acti
     (activate : reserved.activateReplacement (some (reservation.handoff valid)) activatedAt = .ok activated)
     (live : before later (some reservation.successorExpiresAt) = true ∧
       before later (some reservation.successorPrincipal.expiresAt) = true) :
-    reservation.recover (some reservation.scope.raw) (some reservation.bindingKey) (some activated)
+    reservation.recover (some reservation.scope) (some reservation.bindingKey) (some activated)
       (.some (some reservation.successorPrincipal)) (.some (some reservation.successorCredential))
       material deliveries later = .ok .alreadyActive := by
   have reservedValid := (BrowserSlot.Step.reserve _ reserve).valid slotValid
@@ -262,7 +262,7 @@ theorem recover_while_pending {reservation : Reservation} {valid : reservation.V
     (live : before now (some reservation.successorExpiresAt) = true ∧
       before now (some reservation.successorPrincipal.expiresAt) = true)
     (ahead : before now (some reservation.expiresAt) = true) :
-    reservation.recover (some reservation.scope.raw) (some reservation.bindingKey) (some reserved)
+    reservation.recover (some reservation.scope) (some reservation.bindingKey) (some reserved)
       (.some (some reservation.successorPrincipal)) supplied material deliveries now =
       .ok (if supplied = .some (some reservation.successorCredential) then .activationAvailable
         else if material = true ∧ 0 < deliveries then .deliveryAvailable else .unavailable) := by

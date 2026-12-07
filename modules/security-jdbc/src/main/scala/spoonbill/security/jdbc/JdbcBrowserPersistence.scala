@@ -42,7 +42,7 @@ final class JdbcBrowserPersistence[F[_], P](
   newId: () => UUID = () => UUID.randomUUID()
 )(using F: Effect[F])
     extends ReplacementBrowserPersistence[F, Direct, P] {
-  require(realm.matches("[A-Za-z0-9_.-]{1,96}") && namespace.matches("[A-Za-z0-9_.-]{1,96}"))
+  require(BrowserProviderScope.parse(realm, namespace).isRight, "Invalid browser provider scope")
   require(
     mode.concurrentChecks.forall(setting => clockSource.forall(_ eq setting.clockSource)),
     "Concurrent checks name the reserved clock source; do not pass a different clockSource"

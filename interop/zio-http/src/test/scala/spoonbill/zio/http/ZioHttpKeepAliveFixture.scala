@@ -1,6 +1,7 @@
 package spoonbill.zio.http
 
 import java.io.Closeable
+import spoonbill.core.auth.BrowserPolicy
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -88,11 +89,10 @@ object ZioHttpKeepAliveFixture {
   ): AuthenticationCompletionConfig[AppTask] = {
     val consumed = ConcurrentHashMap.newKeySet[UUID]()
     AuthenticationCompletionConfig[AppTask](
-      bindingCookieName = BindingCookie,
-      sessionCookieName = SessionCookie,
-      allowedOrigins = Set(Origin),
-      secureCookies = false,
-      cookieMaxAgeSeconds = 60L,
+      policy = BrowserPolicy
+        .parse(BindingCookie, SessionCookie, Set(Origin), false, 60L, logoutRedirect)
+        .toOption
+        .get,
       deliver = (handle, binding) =>
         ZIO.succeed {
           onDelivery()
@@ -100,8 +100,7 @@ object ZioHttpKeepAliveFixture {
             BrowserSessionToken.fromString(Token).toOption
           else None
         },
-      logout = (_, _) => ZIO.unit,
-      logoutRedirect = logoutRedirect
+      logout = (_, _) => ZIO.unit
     )
   }
 

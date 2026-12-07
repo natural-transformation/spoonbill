@@ -1,20 +1,6 @@
 [
   {
     "probe": "boundary-sweep",
-    "file": "auth/BrowserPolicyValidation.scala",
-    "source": "value != null && value.startsWith(\"/\") && !value.startsWith(\"//\") && !value.exists(c => c == '\\\\' || c <= ' ') &&",
-    "change": "<= -> <",
-    "why": "java.net.URI refuses a space, and the rule asks it next."
-  },
-  {
-    "probe": "boundary-sweep",
-    "file": "auth/BrowserPolicyValidation.scala",
-    "source": "value != null && value.startsWith(\"/\") && !value.startsWith(\"//\") && !value.exists(c => c == '\\\\' || c <= ' ') &&",
-    "change": "' ' -> '\\u001f'",
-    "why": "java.net.URI refuses a space, and the rule asks it next."
-  },
-  {
-    "probe": "boundary-sweep",
     "file": "auth/BrowserReplacementModels.scala",
     "source": "authority.generation >= 0 && authority.sessionId != null && authority.sessionId.exists(_ != null) &&",
     "change": "0 -> -1",
@@ -49,41 +35,6 @@
     "source": "else if (phase != BrowserCeremonyPhase.Begun || challenge.nonEmpty) Left(BrowserCeremonyError.Used)",
     "change": "challenge.nonEmpty -> false",
     "why": "A begun record has no challenge by the record's own rule, and `bind` asks for a begun record first."
-  },
-  {
-    "probe": "condition-sweep",
-    "file": "auth/BrowserPolicyValidation.scala",
-    "source": "value != null && value.startsWith(\"/\") && !value.startsWith(\"//\") && !value.exists(c => c == '\\\\' || c <= ' ') &&",
-    "change": "!value.exists(c => c == '\\\\' || c <= ' ') -> true",
-    "why": "java.net.URI refuses a backslash, a space and a control character, and the rule asks it next."
-  },
-  {
-    "probe": "condition-sweep",
-    "file": "auth/BrowserPolicyValidation.scala",
-    "source": "value != null && value.startsWith(\"/\") && !value.startsWith(\"//\") && !value.exists(c => c == '\\\\' || c <= ' ') &&",
-    "change": "c == '\\\\' -> false",
-    "why": "java.net.URI refuses a backslash, and the rule asks it next."
-  },
-  {
-    "probe": "condition-sweep",
-    "file": "auth/BrowserPolicyValidation.scala",
-    "source": "value != null && value.startsWith(\"/\") && !value.startsWith(\"//\") && !value.exists(c => c == '\\\\' || c <= ' ') &&",
-    "change": "c <= ' ' -> false",
-    "why": "java.net.URI refuses a space and a control character, and the rule asks it next."
-  },
-  {
-    "probe": "condition-sweep",
-    "file": "auth/BrowserPolicyValidation.scala",
-    "source": "Try(new URI(value)).toOption.exists(uri => uri.getScheme == null && uri.getRawAuthority == null)",
-    "change": "uri.getScheme == null -> true",
-    "why": "The text starts with one slash, and such a text has no scheme for java.net.URI."
-  },
-  {
-    "probe": "condition-sweep",
-    "file": "auth/BrowserPolicyValidation.scala",
-    "source": "Try(new URI(value)).toOption.exists(uri => uri.getScheme == null && uri.getRawAuthority == null)",
-    "change": "uri.getRawAuthority == null -> true",
-    "why": "The text starts with one slash and not with two, and such a text has no authority for java.net.URI."
   },
   {
     "probe": "condition-sweep",
@@ -280,5 +231,50 @@
     "source": "(last.nonEmpty && last.forall(isDigit)) || (last.startsWith(\"0x\") && last.drop(2).forall(isHexDigit))",
     "change": "last.nonEmpty -> true",
     "why": "An empty last label is a host with a last full stop. Read as an IPv4 address it has an empty octet, and read as a domain name an empty label: it is refused as `Host` either way."
+  },
+  {
+    "probe": "boundary-sweep",
+    "file": "auth/OriginRelativePath.scala",
+    "source": "(unit >= 'a' && unit <= 'z') || (unit >= 'A' && unit <= 'Z') || (unit >= '0' && unit <= '9') ||",
+    "change": "'A' -> '\\u0040'",
+    "why": "`@`, the character below `A`, is in the list of allowed characters too, so the range that takes it in allows nothing new."
+  },
+  {
+    "probe": "boundary-sweep",
+    "file": "auth/OriginRelativePath.scala",
+    "source": "(unit >= 'a' && unit <= 'z') || (unit >= 'A' && unit <= 'Z') || (unit >= '0' && unit <= '9') ||",
+    "change": "'0' -> '\\u002f'",
+    "why": "`/`, the character below `0`, is in the list of allowed characters too, so the range that takes it in allows nothing new."
+  },
+  {
+    "probe": "boundary-sweep",
+    "file": "auth/OriginRelativePath.scala",
+    "source": "(unit >= 'a' && unit <= 'z') || (unit >= 'A' && unit <= 'Z') || (unit >= '0' && unit <= '9') ||",
+    "change": "'9' -> '\\u003a'",
+    "why": "`:`, the character above `9`, is in the list of allowed characters too, so the range that takes it in allows nothing new."
+  },
+  {
+    "probe": "model-sweep",
+    "file": "BrowserPolicy.lean",
+    "source": "if valid : IsScopePart (some realm) ∧ IsScopePart (some cookieNamespace) then",
+    "change": "IsScopePart (some realm) -> True",
+    "outcome": "does not build",
+    "why": "Does not build: a scope holds the proof that both of its parts follow the rule (`Scope.valid`), and `parse` builds it from the condition that it asks. Without the realm's part that proof does not exist. `BrowserPolicy.Scope.parse_some_iff` and `Scope.parse_none_iff` state the rule for both parts."
+  },
+  {
+    "probe": "model-sweep",
+    "file": "BrowserPolicy.lean",
+    "source": "if valid : IsScopePart (some realm) ∧ IsScopePart (some cookieNamespace) then",
+    "change": "IsScopePart (some cookieNamespace) -> True",
+    "outcome": "does not build",
+    "why": "Does not build: a scope holds the proof that both of its parts follow the rule (`Scope.valid`), and `parse` builds it from the condition that it asks. Without the cookie namespace's part that proof does not exist. `BrowserPolicy.Scope.parse_some_iff` and `Scope.parse_none_iff` state the rule for both parts."
+  },
+  {
+    "probe": "model-sweep",
+    "file": "BrowserPolicy/Configuration.lean",
+    "source": "| some origin => if origin.origin.AllowedWith secureCookies then some origin else none",
+    "change": "origin.origin.AllowedWith secureCookies -> True",
+    "outcome": "passes",
+    "why": "Another condition decides the same thing. `allowedOrigin` builds the values of `Policy.settings`, and only `parse` reads them, after `Policy.errors` is empty: then every origin text satisfies `IsOrigin`, which is `AllowedWith` of the parsed origin (`BrowserPolicy.origin_iff`). So the check here never decides. In Scala the one filter in `BrowserPolicy.parse` gives both the error and the value; the model states the error through `IsOrigin` (`Policy.mem_errors_iff`, `insecure_only_on_loopback`)."
   }
 ]

@@ -76,9 +76,9 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
     def connection(): ConnectionId = ConnectionId.fromUuid(id())
     val time                       = new AtomicReference(start)
     val freshPages                 = new AtomicInteger()
-    val configuration              = BrowserConfiguration.create(BrowserProviderScope("test", "browser"), Set(origin),
+    val configuration              = BrowserConfiguration.parse("test", "browser", Set(origin),
       capacityWarningPercent = warningPercent)
-      .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity)
+      .fold(errors => throw new IllegalArgumentException(errors.map(_.message).mkString("; ")), identity)
     val provider = new InMemoryBrowserPersistence[Future, Map[UUID, HostPrincipal[String]], String](
       Map.empty,
       new InMemoryBrowserPersistence.Host[Map[UUID, HostPrincipal[String]], String] {
@@ -121,8 +121,8 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       method: Request.Method = Request.Method.Get,
       headers: Seq[(String, String)] = Seq("Origin" -> origin)
     ): HttpRequest[Future] = {
-      val cookies = binding.toSeq.map(configuration.bindingCookieName + "=" + _) ++
-        token.toSeq.map(configuration.sessionCookieName + "=" + _)
+      val cookies = binding.toSeq.map(configuration.policy.bindingCookieName.value + "=" + _) ++
+        token.toSeq.map(configuration.policy.sessionCookieName.value + "=" + _)
       Request(method, PathAndQuery.Root, headers, None, Stream.empty[Future, Bytes], Some(cookies.mkString("; ")))
     }
     def open(owner: ConnectionId, token: Option[String] = None): SessionGuard[Future, Page] = {
@@ -194,16 +194,16 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
     val seen           = new AtomicReference[Option[String]](None)
     val seenCredential = new AtomicReference[Option[String]](None)
     val loader: StateLoader[Future, Page] = (_, request) => {
-      seen.set(request.cookie(f.configuration.bindingCookieName))
-      seenCredential.set(request.cookie(f.configuration.sessionCookieName))
+      seen.set(request.cookie(f.configuration.policy.bindingCookieName.value))
+      seenCredential.set(request.cookie(f.configuration.policy.sessionCookieName.value))
       f.browser.currentPrincipal(request).map(result => Page(label = "initial public page", user = right(result)))
     }
     val service  = spoonbillService(f.configured.copy(stateLoader = loader))
     val response = await(service.http(f.request(token = Some("s" * 43), binding = None)))
     response.status.code shouldBe 200
     val cookie = response.headers.collectFirst {
-      case ("Set-Cookie", value) if value.startsWith(f.configuration.bindingCookieName + "=") =>
-        value.drop(f.configuration.bindingCookieName.length + 1).takeWhile(_ != ';')
+      case ("Set-Cookie", value) if value.startsWith(f.configuration.policy.bindingCookieName.value + "=") =>
+        value.drop(f.configuration.policy.bindingCookieName.value.length + 1).takeWhile(_ != ';')
     }.getOrElse(fail("The initial page did not establish a browser binding"))
     cookie should fullyMatch regex "[A-Za-z0-9_-]{43}"
     seen.get() shouldBe Some(cookie)
@@ -542,9 +542,8 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       val response = await(endpoint.logout(f.request(Some(staleToken), method = Request.Method.Post)))
       response.status.code shouldBe 303
       response.headers.exists { case (name, value) =>
-        name == "Set-Cookie" && value.startsWith(f.configuration.sessionCookieName + "=;") && value.contains(
-          "Max-Age=0"
-        )
+        val session = f.configuration.policy.sessionCookieName.value
+        name == "Set-Cookie" && value.startsWith(session + "=;") && value.contains("Max-Age=0")
       } shouldBe true
       await(f.provider.resources).bindings shouldBe 0
       await(f.browser.currentPrincipal(f.request())) shouldBe Right(None)
@@ -830,7 +829,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       val delivered = await(service.http(recover))
       delivered.status.code shouldBe 204
       val successorToken = delivered.header("Set-Cookie").get
-        .stripPrefix(f.configuration.sessionCookieName + "=").takeWhile(_ != ';')
+        .stripPrefix(f.configuration.policy.sessionCookieName.value + "=").takeWhile(_ != ';')
       successorToken should fullyMatch regex "[A-Za-z0-9_-]{43}"
       successorToken should not be successorSecret
       // Exhaust delivery while retaining the already accepted cookie. Bootstrap

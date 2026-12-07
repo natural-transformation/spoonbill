@@ -436,8 +436,9 @@ and link:migration-v7.md[the migration details].
 === Install the guarded coordinator
 
 For Spoonbill {version}, see the {code}examples/browser-auth/src/main/scala/example/browserauth/Application.scala[release's coordinator setup].
-On the 12.0 development branch, validate the provider scope and allowed origins
-with `BrowserConfiguration.create`. If validation succeeds, pass the configuration,
+On the 14.0 development branch, validate the provider scope, the allowed origins
+and the cookie settings with `BrowserConfiguration.parse`, which reports each broken
+rule as a `BrowserConfigurationError`. If validation succeeds, pass the configuration,
 provider and presentation policy to `BrowserAuthentication[F, S, P]`.
 Set `sessionMode = SessionMode.BrowserAuth(browser.bundle())` on
 `SpoonbillServiceConfig`. The bundle supplies session access control,

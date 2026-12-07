@@ -18,7 +18,7 @@ engine whether a browser sends each origin that the tables accept.
 | [scala-mutants.mjs](scala-mutants.mjs) | One planted defect of [scala-mutants.json](scala-mutants.json) at a time. | A table differs. |
 | [table-parts.mjs](table-parts.mjs) | Nothing. It reads the printed tables. | Every part of an input decides a row: two rows differ in it alone, and the model answers them differently. And every ASCII character decides a row in the first and in the last place of a text. |
 | [origin-soundness.mjs](origin-soundness.mjs) | Nothing. It reads the printed policy table and asks the `URL` class of Node. | Every origin that the model accepts is the origin that the engine sends for it, except one that the engine refuses for a label of [origin-exceptions.json](origin-exceptions.json), each with its reason. |
-| [model-sweep.mjs](model-sweep.mjs) | Every condition in the Lean models, dropped, and every bound in them, moved by one step, in a copy of the models. | A proof breaks: a theorem depends on that condition or that bound alone. |
+| [model-sweep.mjs](model-sweep.mjs) | Every condition in the Lean models (the files directly in `SpoonbillCore/`, and those that the model map of the formal README links), dropped, and every bound in them, moved by one step, in a copy of the models. | A proof breaks: a theorem depends on that condition or that bound alone. |
 | [lean-mutants.mjs](lean-mutants.mjs) | One planted defect of [lean-mutants.json](lean-mutants.json) at a time, in a copy of the models. | A proof breaks: the theorems pin the model. |
 | [check-the-checks.sh](check-the-checks.sh) | One fault at a time in a copy of the proofs or the catalogue. | The verification script refuses it, in the step that is meant to. |
 
@@ -230,8 +230,8 @@ For a part of a table that does not decide there are three cases.
    both, and name the parts in one record with the state `decides together`.
 
 A record is a claim, so check it. For a rule that leans on a library, ask the
-library: the records of the logout redirect rest on what `java.net.URI`
-answers for every short text that starts with one slash.
+library: `origin-soundness.mjs` asks the URL engine of Node about every origin
+that the rule on origins accepts.
 
 A check inside a constructor that Scala marks private is a third case for the
 Scala sources. A factory checks first, so no factory row reaches it. The

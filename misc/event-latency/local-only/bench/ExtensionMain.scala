@@ -62,8 +62,7 @@ object ExtensionMain {
         val browser = new BrowserAuthentication[Future, Counter, String](
           persistence,
           presentation,
-          BrowserConfiguration.create(GuardedMain.scope, Set(s"http://127.0.0.1:$port"), secureCookies = false)
-            .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity)
+          loopbackConfiguration(GuardedMain.scope, s"http://127.0.0.1:$port")
         )
         configureBrowser(browser, base)
     }

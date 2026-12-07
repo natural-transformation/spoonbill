@@ -14,11 +14,8 @@ def availability : Availability → String
   | .unavailable => "Unavailable"
   | .alreadyActive => "AlreadyActive"
 
-/-- One part of a scope: `ok` or `bad` for its syntax, and its number. -/
-def scopePart (part : ScopePart) : String := if part.wellFormed then s!"ok{part.n}" else s!"bad{part.n}"
-
-def rawScope (scope : RawScope) : String :=
-  s!"{nullable scopePart scope.realm}~{nullable scopePart scope.cookieNamespace}"
+/-- A scope: the numbers of its two parts. A scope checks itself, so every one here is valid. -/
+def replacementScope (value : Scope) : String := s!"{value.realm}~{value.cookieNamespace}"
 
 def host (value : Principal) : String :=
   s!"h:{text value.subject}:{long value.securityVersion}:{long value.policyVersion}:{time value.expiresAt}"
@@ -28,7 +25,7 @@ def authority (value : Authority) : String :=
     rawOption host value.host]
 
 def predecessor (value : Predecessor) : String :=
-  "!".intercalate [nullable rawScope value.scope, nullable authority value.authority,
+  "!".intercalate [nullable replacementScope value.scope, nullable authority value.authority,
     nullable digest value.credentialHash, bool value.viewFence]
 
 def successor (value : Successor) : String :=
@@ -59,7 +56,7 @@ def baseHost : Principal :=
 def baseAuthority : Authority :=
   { bindingKey := some ⟨1⟩, generation := 3, sessionId := .some (some ⟨3⟩), host := .some (some baseHost) }
 
-def baseScope : RawScope := { realm := some ⟨1, true⟩, cookieNamespace := some ⟨2, true⟩ }
+def baseScope : Scope := { realm := 1, cookieNamespace := 2 }
 
 def basePredecessor : Predecessor :=
   { scope := some baseScope, authority := some baseAuthority, credentialHash := some ⟨2⟩, viewFence := true }
@@ -109,9 +106,8 @@ def authorityChoices : List (Option Authority) :=
 
 def predecessorChoices : List (Option Predecessor) :=
   [some basePredecessor, none, some { basePredecessor with scope := none },
-    some { basePredecessor with scope := some { baseScope with realm := none } },
-    some { basePredecessor with scope := some { baseScope with cookieNamespace := some ⟨2, false⟩ } },
-    some { basePredecessor with scope := some { baseScope with realm := some ⟨9, true⟩ } },
+    some { basePredecessor with scope := some { baseScope with realm := 9 } },
+    some { basePredecessor with scope := some { baseScope with cookieNamespace := 9 } },
     some { basePredecessor with credentialHash := none },
     some { basePredecessor with credentialHash := some ⟨3⟩ },
     some { basePredecessor with viewFence := false }] ++
@@ -139,11 +135,11 @@ def successorChoices : List (Option Successor) :=
     some { baseSuccessor with expiresAt := some 60 }]
 
 /-- One row of `recover`: a stored reservation, what was observed, and the model's answer. -/
-def recoverRow (value : Reservation) (scope : Option RawScope) (bindingKey : Option Digest)
+def recoverRow (value : Reservation) (scope : Option Scope) (bindingKey : Option Digest)
     (observed : Option BrowserSlot.Slot) (current : RawOption Principal)
     (supplied : RawOption Digest) (material : Bool) (deliveries : Int) (now : Option Int) : String :=
   row (["recover", ceremonyRecord value.ceremony, predecessor value.rawPredecessor, successor value.rawSuccessor,
-    time value.expiresAt, nullable rawScope scope, nullable digest bindingKey, nullable slot observed,
+    time value.expiresAt, nullable replacementScope scope, nullable digest bindingKey, nullable slot observed,
     rawOption host current, rawOption digest supplied, bool material, long deliveries, nullable time now,
     except ceremonyError availability
       (value.recover scope bindingKey observed current supplied material deliveries now)])
@@ -187,8 +183,8 @@ def nearReservations : List Reservation :=
   let withHost (changed : Principal) : Predecessor :=
     { basePredecessor with authority := some { baseAuthority with host := .some (some changed) } }
   let predecessors : List Predecessor :=
-    [{ basePredecessor with scope := some { baseScope with realm := some ⟨9, true⟩ } },
-      { basePredecessor with scope := some { baseScope with cookieNamespace := some ⟨9, true⟩ } },
+    [{ basePredecessor with scope := some { baseScope with realm := 9 } },
+      { basePredecessor with scope := some { baseScope with cookieNamespace := 9 } },
       { basePredecessor with credentialHash := some ⟨9⟩ }, { basePredecessor with viewFence := false },
       { basePredecessor with authority := some { baseAuthority with bindingKey := some ⟨9⟩ } },
       { basePredecessor with authority := some { baseAuthority with generation := 4 } },
@@ -316,7 +312,7 @@ def browserReplacement : Array String := Id.run do
           for supplied in ([.none, .some (some first.predecessorCredential),
               .some (some first.successorCredential)] : List (RawOption Digest)) do
             for now in ([some 0, some 59, some 60, some 299, some 300] : List (Option Int)) do
-              out := out.push (recoverRow value (some first.scope.raw) (some first.bindingKey) (some observed)
+              out := out.push (recoverRow value (some first.scope) (some first.bindingKey) (some observed)
                 current supplied true 1 now)
   for value in stored.filterMap id do
     -- The slot that this reservation holds. A reservation at the last generation holds none, as no
@@ -324,17 +320,14 @@ def browserReplacement : Array String := Id.run do
     -- refusals that these rows ask about come before the slot is read.
     let reserved : BrowserSlot.Slot := ⟨value.generation, some value.predecessorSession, some value.held⟩
     let pending : BrowserSlot.Slot := if decide reserved.Valid then reserved else ⟨value.generation, none, none⟩
-    let sameScope := some value.scope.raw
+    let sameScope := some value.scope
     let sameBinding := some value.bindingKey
     let recovered := recoverRow value
     let credentials : List (RawOption Digest) :=
       [.none, .some (some value.predecessorCredential), .some (some value.successorCredential)]
     -- Who is refused: the scope, the binding and the supplied credential.
-    for scope in ([sameScope, none, some { value.scope.raw with realm := some ⟨9, true⟩ },
-        some { value.scope.raw with cookieNamespace := some ⟨9, true⟩ },
-        some { value.scope.raw with realm := none },
-        some { value.scope.raw with cookieNamespace := some ⟨value.scope.cookieNamespace, false⟩ }] :
-        List (Option RawScope)) do
+    for scope in ([sameScope, none, some { value.scope with realm := 9 },
+        some { value.scope with cookieNamespace := 9 }] : List (Option Scope)) do
       for bindingKey in ([sameBinding, none, some ⟨9⟩] : List (Option Digest)) do
         for supplied in credentials ++ ([.null, .some none, .some (some ⟨9⟩)] : List (RawOption Digest)) do
           out := out.push (recovered scope bindingKey (some pending) (.some (some value.successorPrincipal))

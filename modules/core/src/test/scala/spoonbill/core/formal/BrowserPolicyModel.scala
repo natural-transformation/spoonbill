@@ -1,41 +1,14 @@
 package spoonbill.core.formal
 
 import Codec.*
-import java.net.URI
-import scala.util.Try
 import spoonbill.core.auth.*
 import spoonbill.core.sensitive.{Purpose, RegionId}
 
 /**
- * The browser policy, the configuration, and the name and token rules against
- * `BrowserPolicy.lean`.
+ * The name, token, origin, path and scope rules against `BrowserPolicy.lean`.
+ * `BrowserConfigurationModel` checks the policy and the configuration.
  */
 private[formal] object BrowserPolicyModel {
-  // The models name a rule; the Scala code reports its message.
-  private val policyRules = Map(
-    "Invalid cookie name"                                                 -> "CookieName",
-    "The binding and session cookies must have distinct names"            -> "SameNames",
-    "A browser cookie must not reuse the device cookie"                   -> "DeviceCookie",
-    "__Host- cookies require Secure"                                      -> "HostPrefix",
-    "Invalid cookie lifetime"                                             -> "Lifetime",
-    "Browser authentication requires explicit origins"                    -> "NoOrigins",
-    "Origins must be exact HTTPS origins, written as a browser sends them; insecure mode is loopback only" -> "Origin",
-    "Logout redirect must be an origin-relative path"                     -> "LogoutRedirect"
-  )
-
-  private val configurationRules = policyRules ++ Map(
-    "Invalid browser provider scope"                       -> "Scope",
-    "Pending operation capacity must be positive"          -> "PendingOperations",
-    "Capacity warning percentage must be between 1 and 99" -> "WarningPercent"
-  )
-
-  /** The names of the broken rules, comma-separated. */
-  private def broken(messages: Vector[String], names: Map[String, String]): String =
-    messages.map(message => names.getOrElse(message, s"unknown message: $message")).mkString(",")
-
-  private def rules(messages: Vector[String], names: Map[String, String]): String =
-    if (messages.isEmpty) "ok" else broken(messages, names)
-
   /** An accepted origin: its scheme, its host and its port, separated by `~`, as `originParts` writes them. */
   private def showOrigin(origin: BrowserOrigin): String = {
     val scheme = origin.scheme match {
@@ -48,55 +21,29 @@ private[formal] object BrowserPolicyModel {
   // Scala's `private` does not reach the JVM: this is how Java code calls the constructor.
   private val originConstructor = classOf[BrowserOrigin].getDeclaredConstructor(classOf[String])
 
-  /**
-   * A set of origins: `null` when it is missing, else `[` and its texts
-   * separated by `|`.
-   */
-  private def origins(text: String): Set[String] = text match {
-    case "null"      => null
-    case "["         => Set.empty
-    case s"[$inside" => inside.split('|').map(origin => nullable(origin)(string)).toSet
+  // Scala's `private` does not reach the JVM: this is how Java code calls the constructors.
+  private val cookieConstructor = classOf[CookieName].getDeclaredConstructor(classOf[String])
+  private val pathConstructor   = classOf[OriginRelativePath].getDeclaredConstructor(classOf[String])
+
+  /** Whether two values are equal, with equal hashes; or why one text is no value. */
+  private def showSame[E, A](pair: Either[E, (A, A)]): String =
+    pair.fold(
+      error => s"err:$error",
+      (first, second) =>
+        if (first != second) "ok:false"
+        else if (first.hashCode == second.hashCode) "ok:true"
+        else "ok:equal, with another hash"
+    )
+
+  /** The argument of `equals` that a cell names: `value:` and a text, `null`, or the own text. */
+  private def argument(cell: String, own: String, value: String => Any): Any = cell match {
+    case s"value:$text" => value(string(text))
+    case "null"         => null
+    case "text"         => own
   }
 
-  private def scope(text: String): BrowserProviderScope = {
-    val part = cells(text, '~', 2)
-    BrowserProviderScope(nullable(part(0))(string), nullable(part(1))(string))
-  }
-
-  /** The nine settings of a `create` or `construct` row. */
-  final private case class Settings(
-    scope: BrowserProviderScope,
-    bindingName: String,
-    sessionName: String,
-    origins: Set[String],
-    secure: Boolean,
-    maxAge: Long,
-    redirect: String,
-    pending: Int,
-    percent: Int
-  ) {
-
-    /** Whether a configuration holds exactly these settings. */
-    def keptBy(made: BrowserConfiguration): Boolean =
-      made.scope == scope && made.allowedOrigins == origins && made.bindingCookieName == bindingName &&
-        made.sessionCookieName == sessionName && made.secureCookies == secure && made.cookieMaxAgeSeconds == maxAge &&
-        made.maxPendingOperations == pending && made.logoutRedirect == redirect && made.capacityWarningPercent == percent
-  }
-
-  private object Settings {
-    def apply(row: Vector[String]): Settings =
-      Settings(
-        nullable(row(0))(scope),
-        nullable(row(1))(string),
-        nullable(row(2))(string),
-        origins(row(3)),
-        boolean(row(4)),
-        long(row(5)),
-        nullable(row(6))(string),
-        long(row(7)).toInt,
-        long(row(8)).toInt
-      )
-  }
+  private def showScope(scope: BrowserProviderScope): String =
+    s"${showString(scope.realm)}~${showString(scope.cookieNamespace)}"
 
   // Scala's `private` does not reach the JVM: this is how Java code calls the constructors.
   private val regionConstructor  = classOf[RegionId].getDeclaredConstructor(classOf[String])
@@ -105,7 +52,7 @@ private[formal] object BrowserPolicyModel {
   val table: ModelTable = ModelTable(
     "browser-policy",
     Map(
-      "token" -> (row => BrowserPolicyValidation.token(nullable(row(0))(string)).toString),
+      "token" -> (row => BrowserPolicy.validToken(nullable(row(0))(string)).toString),
       // A region id and a purpose share one rule, so both must answer alike:
       // the name itself, or the same refusal.
       "name" -> { row =>
@@ -171,63 +118,60 @@ private[formal] object BrowserPolicyModel {
         else if (origin.hashCode == argument.hashCode) "true"
         else "equal, with another hash"
       },
-      "redirect" -> (row =>
-        Try(new URI(string(row(0)))).toOption
-          .exists(uri => uri.getScheme == null && uri.getRawAuthority == null)
-          .toString
+      "cookieName" -> (row =>
+        CookieName.parse(nullable(row(0))(string)).fold(error => s"err:$error", name => s"ok:${showString(name.value)}")
       ),
-      "errors" -> (row =>
-        rules(
-          BrowserPolicyValidation.errors(
-            nullable(row(0))(string),
-            nullable(row(1))(string),
-            origins(row(2)),
-            boolean(row(3)),
-            long(row(4)),
-            rawOption(row(5))(string)
-          ),
-          policyRules
+      // The constructor, as Java code can call it: the name, or `throws`.
+      "constructCookieName" -> { row =>
+        val text = nullable(row(0))(string)
+        built(cookieConstructor.newInstance(Array[AnyRef](text)*).asInstanceOf[CookieName])(made =>
+          showString(made.value)
         )
-      ),
-      // A refusal is `err:` and its rules, also when it names none. A success is
-      // `ok` only when the factory returned the settings it was given.
-      "create" -> { row =>
-        val asked = Settings(row)
-        BrowserConfiguration
-          .create(
-            scope = asked.scope,
-            allowedOrigins = asked.origins,
-            bindingCookieName = asked.bindingName,
-            sessionCookieName = asked.sessionName,
-            secureCookies = asked.secure,
-            cookieMaxAgeSeconds = asked.maxAge,
-            maxPendingOperations = asked.pending,
-            logoutRedirect = asked.redirect,
-            capacityWarningPercent = asked.percent
-          )
-          .fold(
-            messages => s"err:${broken(messages, configurationRules)}",
-            made => if (asked.keptBy(made)) "ok" else "changed"
-          )
       },
-      // The constructor, as the case-class mirror calls it, refuses what `create` refuses.
-      "construct" -> { row =>
-        val asked = Settings(row)
-        built(
-          BrowserConfiguration.fromProduct(
-            (
-              asked.scope,
-              asked.origins,
-              asked.bindingName,
-              asked.sessionName,
-              asked.secure,
-              asked.maxAge,
-              asked.pending,
-              asked.redirect,
-              asked.percent
-            )
-          )
-        )(made => if (asked.keptBy(made)) "same" else "changed")
+      "path" -> (row =>
+        OriginRelativePath
+          .parse(nullable(row(0))(string))
+          .fold(error => s"err:$error", path => s"ok:${showString(path.value)}")
+      ),
+      "constructPath" -> { row =>
+        val text = nullable(row(0))(string)
+        built(pathConstructor.newInstance(Array[AnyRef](text)*).asInstanceOf[OriginRelativePath])(made =>
+          showString(made.value)
+        )
+      },
+      // `equals` of two cookie names, and of two paths, that `parse` built. Equal values must also
+      // have equal hashes, or a map keyed by them loses its entries.
+      "cookieNameEquals" -> { row =>
+        val (left, right) = (string(row(0)), string(row(1)))
+        showSame(for (first <- CookieName.parse(left); second <- CookieName.parse(right)) yield (first, second))
+      },
+      "pathEquals" -> { row =>
+        val (left, right) = (string(row(0)), string(row(1)))
+        showSame(
+          for (first <- OriginRelativePath.parse(left); second <- OriginRelativePath.parse(right))
+            yield (first, second)
+        )
+      },
+      // `equals` called directly, so that `==` does not answer for it: a value of its kind, a missing
+      // reference, or its own text.
+      "cookieNameEqualsAny" -> { row =>
+        val name = CookieName.parse("ab").toOption.get
+        name.equals(argument(row(0), "ab", text => CookieName.parse(text).toOption.get)).toString
+      },
+      "pathEqualsAny" -> { row =>
+        val path = OriginRelativePath.parse("/ab").toOption.get
+        path.equals(argument(row(0), "/ab", text => OriginRelativePath.parse(text).toOption.get)).toString
+      },
+      "scope" -> { row =>
+        val (realm, cookieNamespace) = (nullable(row(0))(string), nullable(row(1))(string))
+        BrowserProviderScope
+          .parse(realm, cookieNamespace)
+          .fold(error => s"err:$error", scope => s"ok:${showScope(scope)}")
+      },
+      // The constructor is public: the scope, or `throws`.
+      "constructScope" -> { row =>
+        val (realm, cookieNamespace) = (nullable(row(0))(string), nullable(row(1))(string))
+        built(new BrowserProviderScope(realm, cookieNamespace))(showScope)
       }
     )
   )

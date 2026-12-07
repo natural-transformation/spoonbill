@@ -1,6 +1,7 @@
 package spoonbill.server.internal.services
 
 import java.nio.charset.StandardCharsets
+import spoonbill.core.auth.BrowserPolicy
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import org.scalatest.flatspec.AnyFlatSpec
@@ -38,14 +39,14 @@ class AuthenticationCompletionServiceSpec extends AnyFlatSpec with Matchers {
     secureCookies: Boolean = true,
     deliver: (UUID, BrowserBindingSecret) => Future[Option[BrowserSessionToken]] = (_, _) =>
       Future.successful(Some(token)),
-    logout: (BrowserBindingSecret, Option[BrowserSessionToken]) => Future[Unit] = (_, _) => Future.successful(())
+    logout: (BrowserBindingSecret, Option[BrowserSessionToken]) => Future[Unit] = (_, _) => Future.successful(()),
+    logoutRedirect: Option[String] = None
   ): AuthenticationCompletionConfig[Future] =
     AuthenticationCompletionConfig[Future](
-      bindingCookieName = bindingName,
-      sessionCookieName = sessionName,
-      allowedOrigins = allowedOrigins,
-      secureCookies = secureCookies,
-      cookieMaxAgeSeconds = 600,
+      // A policy that breaks a rule throws, as the completion config did before it held a policy.
+      policy = BrowserPolicy
+        .parse(bindingName, sessionName, allowedOrigins, secureCookies, 600, logoutRedirect)
+        .fold(errors => throw new IllegalArgumentException(errors.map(_.message).mkString("; ")), identity),
       deliver = deliver,
       logout = logout
     )
@@ -280,12 +281,12 @@ class AuthenticationCompletionServiceSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "redirect native HTML forms only after acknowledged logout" in {
-    val service  = new AuthenticationCompletionService[Future](config().copy(logoutRedirect = Some("/")))
+    val service  = new AuthenticationCompletionService[Future](config(logoutRedirect = Some("/")))
     val response = run(service.logout(request()))
     response.status.code shouldBe 303
     response.header("Location") shouldBe Some("/")
     response.header("Set-Cookie").get should include("Max-Age=0")
-    intercept[IllegalArgumentException](config().copy(logoutRedirect = Some("//other.example")))
+    intercept[IllegalArgumentException](config(logoutRedirect = Some("//other.example")))
   }
 
   "Replacement recovery" should "use strict checked POST input and deliver only an HttpOnly cookie" in {

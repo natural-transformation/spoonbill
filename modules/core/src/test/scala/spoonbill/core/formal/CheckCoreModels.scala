@@ -42,6 +42,7 @@ object CheckCoreModels {
     BrowserReplacementModel.table,
     CapacityModel.table,
     BrowserPolicyModel.table,
+    BrowserConfigurationModel.table,
     Sha256DigestModel.table
   )
 

@@ -1,6 +1,7 @@
 package spoonbill.pekko
 
 import java.util.concurrent.atomic.AtomicInteger
+import spoonbill.core.auth.BrowserPolicy
 import org.apache.pekko.actor.ActorSystem
 import org.apache.pekko.http.scaladsl.Http
 import org.apache.pekko.http.scaladsl.model.StatusCodes
@@ -68,11 +69,10 @@ final class PekkoMissingLocalViewReloadSpec extends AnyFreeSpec with Matchers wi
     // Guarded public WebSocket routes require an allowed Origin. These
     // callbacks do no authentication work and require no database or secrets.
     val completion = AuthenticationCompletionConfig[Future](
-      bindingCookieName = "test-binding",
-      sessionCookieName = "test-session",
-      allowedOrigins = Set("http://localhost"),
-      secureCookies = false,
-      cookieMaxAgeSeconds = 60L,
+      policy = BrowserPolicy
+        .parse("test-binding", "test-session", Set("http://localhost"), false, 60L, None)
+        .toOption
+        .get,
       deliver = (_, _) => Future.successful(None),
       logout = (_, _) => Future.unit
     )

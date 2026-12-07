@@ -14,7 +14,6 @@ import spoonbill.core.auth.{
   BrowserChallenge,
   BrowserConfiguration,
   BrowserPersistenceLimits,
-  BrowserProviderScope,
   BrowserRetentionPolicy,
   CeremonyId,
   HostPrincipal
@@ -175,7 +174,7 @@ final class ExternalProviderConformanceSpec extends BrowserReplacementConformanc
       db.persistence.hostSnapshot.auditWrites shouldBe 1
       db.committedSessions shouldBe 1
 
-      val config = BrowserConfiguration.create(BrowserProviderScope("spoonbill", "session"), Set("https://example.test")).toOption.get
+      val config = BrowserConfiguration.parse("spoonbill", "session", Set("https://example.test")).toOption.get
       val hidingDecorator = new BrowserPersistence[Future, String] {
         export db.persistence.{scope, capabilities, accepts, capture, claim, authorize, release, begin, bindChallenge,
           resume, pending, recover, deliver, logout, maintenance, close}

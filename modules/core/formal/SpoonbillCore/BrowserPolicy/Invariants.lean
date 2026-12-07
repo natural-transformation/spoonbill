@@ -1,10 +1,14 @@
-import SpoonbillCore.BrowserPolicy
+import SpoonbillCore.BrowserPolicy.Configuration
+import SpoonbillCore.BrowserPolicy.Names
+import SpoonbillCore.BrowserPolicy.Paths
 import SpoonbillCore.BrowserOrigin.Invariants
 
 /-!
 # Browser policy and configuration: invariants
 
-A configuration without errors satisfies every rule, and what follows from the rules.
+A policy or a configuration without errors satisfies every rule, and what
+follows from the rules. What `parse` builds from texts is what `create`
+accepts, so the constructor that `parse` calls never throws.
 -/
 
 namespace SpoonbillCore.BrowserPolicy
@@ -38,36 +42,43 @@ theorem Policy.errors_nil_iff (policy : Policy) : policy.errors = [] ↔ policy.
       · exact (host insecure).1 h
       · exact (host insecure).2 h
 
-/-- The configuration has no error exactly when it is valid. -/
-theorem Configuration.errors_nil_iff (configuration : Configuration) :
-    configuration.errors = [] ↔ configuration.Valid := by
-  unfold Configuration.errors Configuration.Valid
-  simp only [List.append_eq_nil_iff, singleton_or_nil_eq_nil, nil_or_singleton_eq_nil, List.map_eq_nil_iff,
-    Policy.errors_nil_iff]
+/-- The values have no error exactly when they are valid. -/
+theorem Settings.errors_nil_iff (settings : Settings) : settings.errors = [] ↔ settings.Valid := by
+  unfold Settings.errors Settings.Valid
+  simp only [List.append_eq_nil_iff, singleton_or_nil_eq_nil, nil_or_singleton_eq_nil]
   constructor
-  · rintro ⟨⟨⟨scope, pending⟩, percent⟩, policy⟩
-    exact ⟨scope, by omega, by omega, policy⟩
-  · rintro ⟨scope, pending, percent, policy⟩
-    exact ⟨⟨⟨scope, by omega⟩, by omega⟩, policy⟩
+  · rintro ⟨⟨⟨⟨⟨⟨⟨names, distinct⟩, device⟩, host⟩, lifetime⟩, some⟩, origins⟩, redirect⟩
+    refine ⟨names, distinct, ⟨fun h => device (.inl h), fun h => device (.inr h)⟩, ?_, by omega, some, origins,
+      redirect⟩
+    intro insecure
+    exact ⟨fun h => host ⟨insecure, .inl h⟩, fun h => host ⟨insecure, .inr h⟩⟩
+  · rintro ⟨names, distinct, device, host, lifetime, some, origins, redirect⟩
+    refine ⟨⟨⟨⟨⟨⟨⟨names, distinct⟩, ?_⟩, ?_⟩, by omega⟩, some⟩, origins⟩, redirect⟩
+    · rintro (h | h)
+      · exact device.1 h
+      · exact device.2 h
+    · rintro ⟨insecure, h | h⟩
+      · exact (host insecure).1 h
+      · exact (host insecure).2 h
 
-/-- A configuration exists only when it is valid: `create` and the constructor refuse every other one. -/
-theorem Configuration.create_ok_iff {configuration result : Configuration} :
-    configuration.create = .ok result ↔ result = configuration ∧ configuration.Valid := by
-  unfold Configuration.create
+/-- A policy exists only when it is valid: `create` and the constructor refuse every other one. -/
+theorem Settings.create_ok_iff {settings : Settings} {result : PolicyValue} :
+    settings.create = .ok result ↔ result.settings = settings ∧ settings.Valid := by
+  unfold Settings.create
   split
   · rename_i clean
     constructor
-    · intro h; cases h; exact ⟨rfl, (errors_nil_iff configuration).mp clean⟩
-    · rintro ⟨rfl, _⟩; rfl
+    · intro h; cases h; exact ⟨rfl, (Settings.errors_nil_iff settings).mp clean⟩
+    · rintro ⟨same, _⟩; cases result; cases same; rfl
   · rename_i broken
     constructor
     · intro h; cases h
-    · rintro ⟨_, valid⟩; exact absurd ((errors_nil_iff configuration).mpr valid) broken
+    · rintro ⟨_, valid⟩; exact absurd ((Settings.errors_nil_iff settings).mpr valid) broken
 
 /-- `create` reports the rules that are broken, and at least one. -/
-theorem Configuration.create_error_iff {configuration : Configuration} {found : List ConfigurationError} :
-    configuration.create = .error found ↔ found = configuration.errors ∧ found ≠ [] := by
-  unfold Configuration.create
+theorem Settings.create_error_iff {settings : Settings} {found : List PolicyError} :
+    settings.create = .error found ↔ found = settings.errors ∧ found ≠ [] := by
+  unfold Settings.create
   split
   · rename_i clean
     constructor
@@ -77,6 +88,122 @@ theorem Configuration.create_error_iff {configuration : Configuration} {found : 
     constructor
     · intro h; cases h; exact ⟨rfl, broken⟩
     · rintro ⟨rfl, _⟩; rfl
+
+/-- Every policy is valid: its constructor checks its values. -/
+theorem PolicyValue.settings_valid (policy : PolicyValue) : policy.settings.Valid :=
+  (Settings.errors_nil_iff policy.settings).mp policy.valid
+
+/-- An origin that `BrowserOrigin.parse` reads, as a policy holds it. -/
+theorem PolicyOrigin.parse_of_ok {text : Option Str} {origin : BrowserOrigin.Origin}
+    (found : BrowserOrigin.parse text = .ok origin) :
+    ∃ held, PolicyOrigin.parse text = some held ∧ held.origin = origin := by
+  unfold PolicyOrigin.parse
+  split
+  · rename_i other same
+    rw [found] at same
+    cases same
+    exact ⟨_, rfl, rfl⟩
+  · rename_i refusal same
+    rw [found] at same
+    cases same
+
+/-- An origin that the rule on texts allows is one that the rule on values allows. -/
+theorem allowedOrigin_of_isOrigin {text : Option Str} {secureCookies : Bool} (allowed : IsOrigin text secureCookies) :
+    AllowedOrigin (allowedOrigin text secureCookies) secureCookies := by
+  unfold IsOrigin at allowed
+  split at allowed
+  · rename_i origin found
+    obtain ⟨held, parsed, same⟩ := PolicyOrigin.parse_of_ok found
+    unfold allowedOrigin
+    rw [parsed]
+    subst same
+    simp only [allowed, ↓reduceIte]
+    exact ⟨held, rfl, allowed⟩
+  · exact allowed.elim
+
+/--
+What `parse` builds from valid texts is a valid policy: `create` accepts it,
+so the constructor that `parse` calls never throws.
+-/
+theorem Policy.settings_valid {policy : Policy} (valid : policy.Valid) : policy.settings.Valid := by
+  obtain ⟨⟨bindingName, sessionName⟩, distinct, ⟨bindingDevice, sessionDevice⟩, host, lifetime, present, origins,
+    redirect⟩ := valid
+  have bindingText : policy.settings.bindingText = policy.bindingCookieName := CookieName.parse_text bindingName
+  have sessionText : policy.settings.sessionText = policy.sessionCookieName := CookieName.parse_text sessionName
+  have someOf : ∀ {value : Option Str}, IsCookieName value → (CookieName.parse value).isSome := by
+    intro value name
+    have := CookieName.parse_text name
+    cases found : CookieName.parse value with
+    | some _ => rfl
+    | none => rw [found] at this; obtain ⟨_, same, _⟩ := name; rw [same] at this; cases this
+  refine ⟨⟨someOf bindingName, someOf sessionName⟩, ?_, ?_, ?_, lifetime, ?_, ?_, ?_⟩
+  · rw [bindingText, sessionText]; exact distinct
+  · rw [bindingText, sessionText]; exact ⟨bindingDevice, sessionDevice⟩
+  · rw [bindingText, sessionText]; exact host
+  · intro empty
+    apply present
+    have : policy.settings.origins = policy.origins.map fun origin => allowedOrigin origin policy.secureCookies := rfl
+    rw [this, List.map_eq_nil_iff] at empty
+    exact empty
+  · intro origin inside
+    have : policy.settings.origins = policy.origins.map fun origin => allowedOrigin origin policy.secureCookies := rfl
+    rw [this, List.mem_map] at inside
+    obtain ⟨text, given, rfl⟩ := inside
+    exact allowedOrigin_of_isOrigin (origins text given)
+  · unfold Settings.RedirectOk
+    unfold Policy.RedirectOk at redirect
+    unfold Policy.settings
+    cases given : policy.logoutRedirect with
+    | null => rw [given] at redirect; exact redirect.elim
+    | none => simp
+    | some value =>
+      rw [given] at redirect
+      simp only
+      cases found : RelativePath.parse value with
+      | some _ => rfl
+      | none => exact absurd redirect (RelativePath.parse_none_iff.mp found)
+
+/--
+`parse` builds the policy of the texts exactly when they break no rule: the
+values that `parse` reads from them, which the constructor accepts.
+-/
+theorem Policy.parse_ok_iff {policy : Policy} {result : PolicyValue} :
+    policy.parse = .ok result ↔ result.settings = policy.settings ∧ policy.Valid := by
+  unfold Policy.parse
+  split
+  · rename_i clean
+    have valid := (Policy.errors_nil_iff policy).mp clean
+    rw [Settings.create_ok_iff]
+    exact ⟨fun ⟨same, _⟩ => ⟨same, valid⟩, fun ⟨same, _⟩ => ⟨same, Policy.settings_valid valid⟩⟩
+  · rename_i broken
+    constructor
+    · intro h; cases h
+    · rintro ⟨_, valid⟩; exact absurd ((Policy.errors_nil_iff policy).mpr valid) broken
+
+/-- `parse` reports the rules that are broken, and at least one. -/
+theorem Policy.parse_error_iff {policy : Policy} {found : List PolicyError} :
+    policy.parse = .error found ↔ found = policy.errors ∧ found ≠ [] := by
+  unfold Policy.parse
+  split
+  · rename_i clean
+    have created : policy.settings.errors = [] :=
+      (Settings.errors_nil_iff policy.settings).mpr (Policy.settings_valid ((Policy.errors_nil_iff policy).mp clean))
+    unfold Settings.create
+    rw [dif_pos created]
+    constructor
+    · intro h; cases h
+    · rintro ⟨rfl, broken⟩; exact absurd clean broken
+  · rename_i broken
+    constructor
+    · intro h; cases h; exact ⟨rfl, broken⟩
+    · rintro ⟨rfl, _⟩; rfl
+
+/-- Texts that break no rule give a policy: the constructor that `parse` calls never throws. -/
+theorem Policy.parse_of_valid {policy : Policy} (valid : policy.Valid) :
+    ∃ result, policy.parse = .ok result ∧ result.settings = policy.settings := by
+  have created : policy.settings.errors = [] :=
+    (Settings.errors_nil_iff policy.settings).mpr (Policy.settings_valid valid)
+  exact ⟨⟨policy.settings, created⟩, Policy.parse_ok_iff.mpr ⟨rfl, valid⟩, rfl⟩
 
 /-! ## M2 to M4: what a valid configuration guarantees -/
 
@@ -147,37 +274,13 @@ theorem hasHostPrefix_iff (name : Option Str) :
   · rintro ⟨rest, rfl⟩
     exact ⟨hostPrefix ++ rest, rfl, by simp [hostPrefix]⟩
 
+theorem hostPrefix_eq : hostPrefix = "__Host-".toList.map Char.toNat := by decide
+
 /-- A valid policy has at least one origin, two different cookie names, and a lifetime of at most a year. -/
 theorem valid_policy_basics {policy : Policy} (valid : policy.Valid) :
     policy.origins ≠ [] ∧ policy.bindingCookieName ≠ policy.sessionCookieName ∧
       0 < policy.cookieMaxAgeSeconds ∧ policy.cookieMaxAgeSeconds ≤ 31536000 :=
   ⟨valid.2.2.2.2.2.1, valid.2.1, valid.2.2.2.2.1.1, valid.2.2.2.2.1.2⟩
-
-/--
-What the rule on a logout redirect accepts is a path as the rule reads one:
-one leading slash and no second one after it, no backslash, no character at
-or below the space, and no scheme or authority for `java.net.URI`. What a
-browser does with such a text is not modelled.
--/
-theorem redirect_is_relative_path {redirect : Option Redirect} (relative : IsRelativePath redirect) :
-    ∃ value rest, redirect = some value ∧ value.text = 47 :: rest ∧ rest.head? ≠ some 47 ∧
-      (∀ unit ∈ value.text, unit ≠ 92 ∧ 32 < unit) ∧ value.parsesRelative = true := by
-  obtain ⟨value, same, head, noDouble, clean, parses⟩ := relative
-  cases text : value.text with
-  | nil => rw [text] at head; cases head
-  | cons first rest =>
-    rw [text] at head noDouble clean
-    simp at head
-    subst head
-    refine ⟨value, rest, same, text, ?_, fun unit inside => clean unit (by rw [← text] at *; exact inside),
-      parses⟩
-    intro second
-    cases rest with
-    | nil => cases second
-    | cons next tail =>
-      simp at second
-      subst second
-      exact noDouble rfl
 
 /--
 A valid policy has a logout redirect option, which may be empty: the
@@ -194,177 +297,83 @@ theorem valid_policy_redirect {policy : Policy} (valid : policy.Valid) :
   | some value => rw [given] at accepted; exact .inr ⟨value, rfl, accepted⟩
 
 /--
-A valid configuration has a logout redirect, and it is a path as the rule
-reads one: one leading slash and no second one after it, no backslash, no
-character at or below the space, and no scheme or authority for
-`java.net.URI`.
+The rule on a policy's redirect accepts an empty option, and an option that
+holds a path that the rule on paths accepts; nothing else.
 -/
-theorem Configuration.redirect_is_relative_path {configuration : Configuration} (valid : configuration.Valid) :
-    ∃ value rest, configuration.logoutRedirect = some value ∧ value.text = 47 :: rest ∧
-      rest.head? ≠ some 47 ∧ (∀ unit ∈ value.text, unit ≠ 92 ∧ 32 < unit) ∧ value.parsesRelative = true := by
-  have accepted : configuration.policy.RedirectOk := valid.2.2.2.2.2.2.2.2.2.2
-  exact BrowserPolicy.redirect_is_relative_path accepted
+theorem Policy.redirectOk_iff (policy : Policy) :
+    policy.RedirectOk ↔
+      policy.logoutRedirect = .none ∨ ∃ value, policy.logoutRedirect = .some value ∧ IsRelativePath value := by
+  unfold Policy.RedirectOk
+  cases policy.logoutRedirect <;> simp
 
-/-! ## M5: names and tokens -/
+/-- The rule on the redirect of the values accepts an empty option, and an option that holds a path; nothing else. -/
+theorem Settings.redirectOk_iff (settings : Settings) :
+    settings.RedirectOk ↔
+      settings.logoutRedirect = .none ∨ ∃ path, settings.logoutRedirect = .some (some path) := by
+  unfold Settings.RedirectOk
+  cases settings.logoutRedirect with
+  | some value => cases value <;> simp
+  | _ => simp
 
-/-- A token character is an ASCII letter, a digit, `_` or `-`, and nothing else. -/
-theorem tokenChar_iff (unit : Nat) :
-    TokenChar unit ↔
-      (97 ≤ unit ∧ unit ≤ 122) ∨ (65 ≤ unit ∧ unit ≤ 90) ∨ (48 ≤ unit ∧ unit ≤ 57) ∨ unit = 95 ∨ unit = 45 :=
-  Iff.rfl
+/-- With secure cookies every origin of a policy is an HTTPS origin. -/
+theorem Settings.secure_origins_are_https {settings : Settings} (valid : settings.Valid)
+    (secure : settings.secureCookies = true) {origin : Option PolicyOrigin} (held : origin ∈ settings.origins) :
+    ∃ present, origin = some present ∧ present.origin.scheme = .https := by
+  obtain ⟨present, same, allowed⟩ := valid.2.2.2.2.2.2.1 origin held
+  rw [secure, BrowserOrigin.allowedWith_iff] at allowed
+  rcases allowed with ⟨_, https⟩ | ⟨insecure, _⟩
+  · exact ⟨present, same, https⟩
+  · cases insecure
 
-/-- A token is exactly 43 token characters. -/
-theorem token_iff (value : Option Str) :
-    IsToken value ↔ ∃ text, value = some text ∧ text.length = 43 ∧ ∀ unit ∈ text, TokenChar unit :=
-  Iff.rfl
-
-/-- A cookie name is 1 to 80 token characters. -/
-theorem cookieName_iff (value : Option Str) :
-    IsCookieName value ↔
-      ∃ text, value = some text ∧ 0 < text.length ∧ text.length ≤ 80 ∧ ∀ unit ∈ text, TokenChar unit :=
-  Iff.rfl
+/-- Without secure cookies every origin of a policy is on a loopback host, and no name has the host prefix. -/
+theorem Settings.insecure_only_on_loopback {settings : Settings} (valid : settings.Valid)
+    (insecure : settings.secureCookies = false) :
+    (∀ origin ∈ settings.origins, ∃ present, origin = some present ∧ present.origin.host ∈ BrowserOrigin.loopbackHosts) ∧
+      ¬HasHostPrefix settings.bindingText ∧ ¬HasHostPrefix settings.sessionText := by
+  refine ⟨?_, valid.2.2.2.1 insecure⟩
+  intro origin held
+  obtain ⟨present, same, allowed⟩ := valid.2.2.2.2.2.2.1 origin held
+  rw [insecure, BrowserOrigin.allowedWith_iff] at allowed
+  rcases allowed with ⟨secure, _⟩ | ⟨_, loopback⟩
+  · cases secure
+  · exact ⟨present, same, loopback⟩
 
 /--
-A scope is present, and each of its two parts is 1 to 96 characters that are
-token characters or the full stop.
+An `Origin` header is allowed exactly when it is the text of one of the
+policy's origins, as a browser writes it (M2): no other spelling of the same
+origin is.
 -/
-theorem scope_iff (scope : Option ScopeText) :
-    IsScope scope ↔
-      ∃ present, scope = some present ∧
-        (∃ realm, present.realm = some realm ∧ 0 < realm.length ∧ realm.length ≤ 96 ∧
-          ∀ unit ∈ realm, TokenChar unit ∨ unit = 46) ∧
-        (∃ name, present.cookieNamespace = some name ∧ 0 < name.length ∧ name.length ≤ 96 ∧
-          ∀ unit ∈ name, TokenChar unit ∨ unit = 46) :=
-  Iff.rfl
-
-/--
-A region id or a purpose starts with a lower-case letter. Up to 63 characters
-follow, each a lower-case letter, a digit, `_`, `.` or `-`. So a name holds no
-upper-case letter, no space and no control character.
--/
-theorem name_iff (value : Option Str) :
-    IsName value ↔
-      ∃ first rest, value = some (first :: rest) ∧ (97 ≤ first ∧ first ≤ 122) ∧ rest.length ≤ 63 ∧
-        ∀ unit ∈ rest, (97 ≤ unit ∧ unit ≤ 122) ∨ (48 ≤ unit ∧ unit ≤ 57) ∨ unit = 95 ∨ unit = 46 ∨ unit = 45 := by
-  unfold IsName
-  constructor
-  · intro name
-    split at name
-    · rename_i first rest
-      exact ⟨first, rest, rfl, name⟩
-    · exact name.elim
-  · rintro ⟨first, rest, rfl, name⟩
-    exact name
-
-/-- A token has exactly 43 characters, so it is never empty and never missing. -/
-theorem token_length {value : Option Str} (token : IsToken value) : ∃ text, value = some text ∧ text.length = 43 := by
-  obtain ⟨text, same, length, _⟩ := token
-  exact ⟨text, same, length⟩
-
-/-- A cookie name is a token character sequence: it holds none of the characters a cookie header separates on. -/
-theorem cookieName_has_no_separator {value : Option Str} (name : IsCookieName value) :
-    ∃ text, value = some text ∧ ∀ unit ∈ text, unit ≠ 59 ∧ unit ≠ 61 ∧ unit ≠ 44 ∧ unit ≠ 32 := by
-  obtain ⟨text, same, _, _, characters⟩ := name
-  refine ⟨text, same, fun unit inside => ?_⟩
-  have allowed := characters unit inside
-  unfold TokenChar Lower Upper Digit at allowed
-  omega
-
-/-- A region id or purpose has 1 to 64 characters. -/
-theorem name_length {value : Option Str} (name : IsName value) :
-    ∃ text, value = some text ∧ 0 < text.length ∧ text.length ≤ 64 := by
-  obtain ⟨first, rest, same, _, short, _⟩ := (name_iff value).mp name
-  exact ⟨first :: rest, same, by simp, by simp; omega⟩
-
-/-- `parse` returns the text itself, and only for a name. -/
-theorem parseName_ok_iff {value : Option Str} {name : Str} :
-    parseName value = .ok name ↔ value = some name ∧ IsName value := by
-  unfold parseName
-  cases value with
-  | none =>
-    constructor
-    · intro h; cases h
-    · rintro ⟨h, _⟩; cases h
+theorem Settings.allowsOrigin_iff {settings : Settings} {header : Option Str} :
+    settings.allowsOrigin header = true ↔
+      ∃ text origin, header = some text ∧ some origin ∈ settings.origins ∧ origin.origin.text = text := by
+  cases header with
+  | none => simp [Settings.allowsOrigin]
   | some text =>
-    simp only
-    split
-    · rename_i valid
-      constructor
-      · intro h; cases h; exact ⟨rfl, valid⟩
-      · rintro ⟨h, _⟩; cases h; rfl
-    · rename_i invalid
-      constructor
-      · intro h; cases h
-      · rintro ⟨h, valid⟩; cases h; exact absurd valid invalid
-
-/-- `parse` refuses everything else, and always with `InvalidName`. -/
-theorem parseName_error_iff {value : Option Str} {refusal : SensitivePresentation.SensitiveError} :
-    parseName value = .error refusal ↔ refusal = .invalidName ∧ ¬IsName value := by
-  unfold parseName
-  cases value with
-  | none =>
+    simp only [Settings.allowsOrigin, List.any_eq_true, beq_iff_eq, Option.some.injEq]
     constructor
-    · intro h; cases h; exact ⟨rfl, fun name => name.elim⟩
-    · rintro ⟨rfl, _⟩; rfl
-  | some text =>
-    simp only
-    split
-    · rename_i valid
-      constructor
-      · intro h; cases h
-      · rintro ⟨_, invalid⟩; exact absurd valid invalid
-    · rename_i invalid
-      constructor
-      · intro h; cases h; exact ⟨rfl, invalid⟩
-      · rintro ⟨rfl, _⟩; rfl
+    · rintro ⟨found, held, same⟩
+      cases found with
+      | none => cases same
+      | some origin => exact ⟨text, origin, rfl, held, Option.some.inj same⟩
+    · rintro ⟨_, origin, same, held, text⟩
+      cases same
+      exact ⟨some origin, held, by simp [text]⟩
 
 /--
-The constructor of a region id or a purpose builds exactly the names that
-`parse` returns, so Java code that calls it builds no other text.
+Every origin that a policy holds is one that `BrowserOrigin.parse` accepts as
+its own text: a text as a browser writes it, with a valid host and a port that
+the rule accepts (M2), so no two of them are spellings of one origin.
 -/
-theorem constructName_some_iff {value : Option Str} {name : Str} :
-    constructName value = some name ↔ parseName value = .ok name := by
-  rw [parseName_ok_iff]
-  unfold constructName
-  split
-  · rename_i valid
-    constructor
-    · intro same; exact ⟨same, valid⟩
-    · rintro ⟨same, _⟩; exact same
-  · rename_i invalid
-    constructor
-    · intro h; cases h
-    · rintro ⟨_, valid⟩; exact absurd valid invalid
+theorem PolicyOrigin.is_exact (origin : PolicyOrigin) :
+    BrowserOrigin.parse (some origin.origin.text) = .ok origin.origin ∧ BrowserOrigin.ValidHost origin.origin.host ∧
+      BrowserOrigin.portOf origin.origin.scheme origin.origin.port = .ok origin.origin.port := by
+  obtain ⟨_, host, port⟩ := BrowserOrigin.parse_ok origin.parsed
+  exact ⟨origin.parsed, host, port⟩
 
-/-- The constructor throws for every text that is not a name, also a missing one. -/
-theorem constructName_none_iff {value : Option Str} : constructName value = none ↔ ¬IsName value := by
-  unfold constructName
-  split
-  · rename_i valid
-    constructor
-    · intro missing
-      subst missing
-      exact absurd valid (fun name => name.elim)
-    · intro invalid; exact absurd valid invalid
-  · rename_i invalid
-    exact ⟨fun _ => invalid, fun _ => rfl⟩
-
-/-- Two region ids, or two purposes, are equal exactly when their names are. -/
-theorem sameName_iff {left right : Str} : sameName left right = true ↔ left = right := by
-  simp [sameName]
-
-/--
-A name equals an argument only when that is a name of its kind with the same
-text: never a name of the other kind, its own text or a missing reference.
--/
-theorem nameEqualsAny_iff {name : Str} {argument : NameArgument} :
-    nameEqualsAny name argument = true ↔ argument = .name name := by
-  cases argument with
-  | name value =>
-    simp only [nameEqualsAny, sameName_iff]
-    constructor
-    · intro same; rw [same]
-    · intro same; cases same; rfl
-  | other => simp [nameEqualsAny]
+/-- A policy has at least one origin, two different cookie names and a lifetime of at most a year. -/
+theorem Settings.valid_basics {settings : Settings} (valid : settings.Valid) :
+    settings.origins ≠ [] ∧ settings.bindingText ≠ settings.sessionText ∧
+      0 < settings.cookieMaxAgeSeconds ∧ settings.cookieMaxAgeSeconds ≤ 31536000 :=
+  ⟨valid.2.2.2.2.2.1, valid.2.1, valid.2.2.2.2.1.1, valid.2.2.2.2.1.2⟩
 
 end SpoonbillCore.BrowserPolicy

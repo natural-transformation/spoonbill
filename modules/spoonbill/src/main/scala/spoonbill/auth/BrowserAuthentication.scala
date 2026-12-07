@@ -389,11 +389,7 @@ final class BrowserAuthentication[F[_], S, P](
   }
 
   private[auth] val completion = AuthenticationCompletionConfig[F](
-    configuration.bindingCookieName,
-    configuration.sessionCookieName,
-    configuration.allowedOrigins,
-    configuration.secureCookies,
-    configuration.cookieMaxAgeSeconds,
+    configuration.policy,
     (id, binding) => gate(persistence.deliver(id, binding)),
     (binding, token) =>
       gate {
@@ -402,7 +398,6 @@ final class BrowserAuthentication[F[_], S, P](
           revoked.foldLeft(F.unit)((done, value) => done.flatMap(_ => detach(value)))
         }
       },
-    logoutRedirect = Some(configuration.logoutRedirect),
     replacement = replacementSupport.map { provider =>
       AuthenticationReplacementConfig[F](
         request => gate(provider.replacementPending(request).flatMap(requireResult(_, "replacementPending"))),

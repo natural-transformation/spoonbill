@@ -3,7 +3,7 @@ package spoonbill.server.internal.services
 import java.security.SecureRandom
 import java.util.{Base64, UUID}
 import spoonbill.auth.BrowserReplacementRequest
-import spoonbill.core.auth.{BrowserPolicyValidation, CeremonyId}
+import spoonbill.core.auth.{BrowserPolicy, CeremonyId}
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Stream}
 import spoonbill.effect.syntax.*
@@ -32,10 +32,14 @@ private[spoonbill] final class AuthenticationCompletionService[F[_]: Effect](
   private val random    = new SecureRandom()
   private val noStore   = Seq("Cache-Control" -> "no-store", "Pragma" -> "no-cache")
   private val forbidden = Response.Status(403, "Forbidden")
+  // The policy's cookie names, as texts where the transport writes and reads cookies.
+  private val policy            = config.policy
+  private val bindingCookieName = policy.bindingCookieName.value
+  private val sessionCookieName = policy.sessionCookieName.value
   private def replacementRequest(request: Request.Head, lookup: Option[CeremonyId]): Option[BrowserReplacementRequest] =
     if (!unambiguousCookies(request)) None
     else {
-      val token = request.cookie(config.sessionCookieName).map(BrowserSessionToken.fromString)
+      val token = request.cookie(sessionCookieName).map(BrowserSessionToken.fromString)
       // A session cookie that is no token refuses the request, as before.
       if (token.exists(_.isLeft)) None
       else
@@ -43,11 +47,11 @@ private[spoonbill] final class AuthenticationCompletionService[F[_]: Effect](
     }
 
   private def bindingOf(request: Request.Head): Option[BrowserBindingSecret] =
-    request.cookie(config.bindingCookieName).flatMap(BrowserBindingSecret.fromString(_).toOption)
+    request.cookie(bindingCookieName).flatMap(BrowserBindingSecret.fromString(_).toOption)
 
   def acceptsOrigin(request: Request.Head): Boolean =
     request.headers.collect { case (name, value) if name.equalsIgnoreCase("Origin") => value } match {
-      case Seq(origin) if config.allowedOrigins.contains(origin) =>
+      case Seq(origin) if policy.allowsOrigin(origin) =>
         request.headers.collect { case (name, value) if name.equalsIgnoreCase("Sec-Fetch-Site") => value } match {
           case Seq() | Seq("same-origin") => true
           case _                          => false
@@ -56,7 +60,7 @@ private[spoonbill] final class AuthenticationCompletionService[F[_]: Effect](
     }
 
   private def cookie(name: String, value: String, age: Long): (String, String) =
-    "Set-Cookie" -> s"$name=$value; Path=/; HttpOnly; SameSite=Lax; Max-Age=$age${if (config.secureCookies) "; Secure"
+    "Set-Cookie" -> s"$name=$value; Path=/; HttpOnly; SameSite=Lax; Max-Age=$age${if (policy.secureCookies) "; Secure"
     else ""}"
 
   private def unambiguousCookies(request: Request.Head): Boolean = {
@@ -65,7 +69,7 @@ private[spoonbill] final class AuthenticationCompletionService[F[_]: Effect](
       .map(_.trim)
       .filter(_.nonEmpty)
       .map(pair => scala.util.Try(java.net.URLDecoder.decode(pair.takeWhile(_ != '='), "UTF-8")).toOption)
-    names.forall(_.nonEmpty) && Seq(config.bindingCookieName, config.sessionCookieName)
+    names.forall(_.nonEmpty) && Seq(bindingCookieName, sessionCookieName)
       .forall(name => names.count(_.contains(name)) <= 1)
   }
 
@@ -74,14 +78,14 @@ private[spoonbill] final class AuthenticationCompletionService[F[_]: Effect](
    * reparenting a credential.
    */
   def initialCookies(request: Request.Head): F[Seq[(String, String)]] = F.delay {
-    if (request.cookie(config.bindingCookieName).exists(BrowserPolicyValidation.token)) Nil
+    if (request.cookie(bindingCookieName).exists(BrowserPolicy.validToken)) Nil
     else {
       val bytes = new Array[Byte](32)
       random.nextBytes(bytes)
       val binding = Base64.getUrlEncoder.withoutPadding().encodeToString(bytes)
       Seq(
-        cookie(config.bindingCookieName, binding, config.cookieMaxAgeSeconds),
-        cookie(config.sessionCookieName, "", 0)
+        cookie(bindingCookieName, binding, policy.cookieMaxAgeSeconds),
+        cookie(sessionCookieName, "", 0)
       )
     }
   }
@@ -93,16 +97,16 @@ private[spoonbill] final class AuthenticationCompletionService[F[_]: Effect](
   def prepareInitial(request: HttpRequest[F]): F[(HttpRequest[F], Seq[(String, String)])] =
     initialCookies(request).map { headers =>
       headers.collectFirst {
-        case ("Set-Cookie", value) if value.startsWith(config.bindingCookieName + "=") =>
-          value.drop(config.bindingCookieName.length + 1).takeWhile(_ != ';')
+        case ("Set-Cookie", value) if value.startsWith(bindingCookieName + "=") =>
+          value.drop(bindingCookieName.length + 1).takeWhile(_ != ';')
       } match {
         case None => request -> headers
         case Some(binding) =>
           val retained = request.renderedCookie.toSeq.flatMap(_.split(';')).map(_.trim).filter { pair =>
             val name = scala.util.Try(java.net.URLDecoder.decode(pair.takeWhile(_ != '='), "UTF-8")).toOption
-            name.exists(value => value != config.bindingCookieName && value != config.sessionCookieName)
+            name.exists(value => value != bindingCookieName && value != sessionCookieName)
           }
-          val cookie = (retained :+ s"${config.bindingCookieName}=$binding").mkString("; ")
+          val cookie = (retained :+ s"${bindingCookieName}=$binding").mkString("; ")
           request.copy(
             headers = request.headers.filterNot(_._1.equalsIgnoreCase("Cookie")) :+ ("Cookie" -> cookie),
             renderedCookie = Some(cookie)
@@ -130,7 +134,7 @@ private[spoonbill] final class AuthenticationCompletionService[F[_]: Effect](
                 HttpResponse(
                   Response.Status(204, "No Content"),
                   "",
-                  noStore :+ cookie(config.sessionCookieName, token.reveal, config.cookieMaxAgeSeconds)
+                  noStore :+ cookie(sessionCookieName, token.reveal, policy.cookieMaxAgeSeconds)
                 )
             }
           }
@@ -163,7 +167,7 @@ private[spoonbill] final class AuthenticationCompletionService[F[_]: Effect](
                   HttpResponse(
                     Response.Status(204, "No Content"),
                     "",
-                    noStore :+ cookie(config.sessionCookieName, token.reveal, config.cookieMaxAgeSeconds)
+                    noStore :+ cookie(sessionCookieName, token.reveal, policy.cookieMaxAgeSeconds)
                   )
                 case AuthenticationReplacementRecovery.Unavailable => HttpResponse(forbidden, "", noStore)
               }
@@ -262,11 +266,12 @@ private[spoonbill] final class AuthenticationCompletionService[F[_]: Effect](
         request.body.cancel().flatMap { _ =>
           // A session cookie that is no token is no credential: it arrives as
           // None, so logout stays binding-wide and still clears it.
-          val token = request.cookie(config.sessionCookieName).flatMap(BrowserSessionToken.fromString(_).toOption)
+          val token = request.cookie(sessionCookieName).flatMap(BrowserSessionToken.fromString(_).toOption)
           F.delayAsync(config.logout(secret, token)).flatMap { _ =>
-            val headers = noStore :+ cookie(config.sessionCookieName, "", 0)
-            config.logoutRedirect match {
-              case Some(path) => HttpResponse(Response.Status(303, "See Other"), "", headers :+ ("Location" -> path))
+            val headers = noStore :+ cookie(sessionCookieName, "", 0)
+            policy.logoutRedirect match {
+              case Some(path) =>
+                HttpResponse(Response.Status(303, "See Other"), "", headers :+ ("Location" -> path.value))
               case None       => HttpResponse(Response.Status(204, "No Content"), "", headers)
             }
           }

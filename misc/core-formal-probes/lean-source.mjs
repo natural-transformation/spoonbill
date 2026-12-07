@@ -1,7 +1,7 @@
 // How the probes read the Lean sources of modules/core/formal: which text is
 // code, where each declaration starts, and which declaration an error of a
 // build is in.
-import {readdirSync} from 'node:fs';
+import {existsSync, readdirSync, readFileSync} from 'node:fs';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {plain} from './sbt-session.mjs';
@@ -10,17 +10,48 @@ const here = dirname(fileURLToPath(import.meta.url));
 export const root = resolve(here, '../..');
 export const formal = join(root, 'modules/core/formal');
 export const library = join(formal, 'SpoonbillCore');
+export const readme = join(formal, 'README.md');
 
 /**
- * The model files: the Lean files directly in the library's directory. Each
- * holds the Scala decisions as functions. The theorems of a longer model and
- * the tables are in the directories below.
+ * The model files: the Lean files directly in the library's directory, and
+ * every file that the model map of the README links. Each holds the Scala
+ * decisions as functions. The theorems of a longer model and the tables are
+ * in the directories below, but a model may sit there too, as
+ * `BrowserPolicy/Configuration.lean` does: the map names it, so it is read as
+ * a model. A file that the map links and that does not exist stops the probe.
  */
-export function modelFiles() {
-  return readdirSync(library, {withFileTypes: true})
+export function modelFiles(readmeText = readFileSync(readme, 'utf8')) {
+  const direct = readdirSync(library, {withFileTypes: true})
     .filter(entry => entry.isFile() && entry.name.endsWith('.lean'))
-    .map(entry => join(library, entry.name))
-    .sort((left, right) => left.localeCompare(right));
+    .map(entry => join(library, entry.name));
+  const mapped = mappedModels(readmeText).map(path => join(formal, path));
+  for (const path of mapped) {
+    if (!existsSync(path)) throw new Error(`The model map of the README links a file that does not exist: ${path}`);
+  }
+  return [...new Set([...direct, ...mapped])].sort((left, right) => left.localeCompare(right));
+}
+
+/**
+ * The Lean files that the model map of the README links, as paths from the
+ * formal directory: the link in the first cell of each row of the table under
+ * the heading `## Models`, below its header and separator. The map ends where
+ * the table ends. A row whose first cell links no Lean file of the library
+ * stops the probe: a model written another way would leave the sweep unseen.
+ */
+export function mappedModels(readmeText) {
+  const lines = readmeText.split('\n');
+  const heading = lines.indexOf('## Models');
+  if (heading < 0) throw new Error('The README has no heading "## Models" above its model map.');
+  const start = lines.findIndex((line, at) => at > heading && line.startsWith('|'));
+  if (start < 0 || lines.slice(heading + 1, start).some(line => line.startsWith('#'))) {
+    throw new Error('The README has no model map under "## Models".');
+  }
+  const end = lines.findIndex((line, at) => at > start && !line.startsWith('|'));
+  return lines.slice(start + 2, end < 0 ? lines.length : end).map(line => {
+    const match = /^\| \[[^\]]+\]\((SpoonbillCore\/[^)]+\.lean)\) \|/.exec(line);
+    if (!match) throw new Error(`A row of the model map links no Lean file of SpoonbillCore: ${line}`);
+    return match[1];
+  });
 }
 
 /**

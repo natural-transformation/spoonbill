@@ -1,6 +1,7 @@
 package spoonbill.akka
 
 import akka.actor.ActorSystem
+import spoonbill.core.auth.BrowserPolicy
 import akka.http.scaladsl.Http
 import akka.stream.Materializer
 import java.net.{InetSocketAddress, Socket}
@@ -38,7 +39,7 @@ final class AkkaCookieFieldsSpec extends AnyFlatSpec with Matchers with BeforeAn
         Future.failed(new IllegalStateException("Unused WebSocket"))
     }
     val completion = AuthenticationCompletionConfig[Future](
-      "binding", "session", Set("http://localhost"), false, 60,
+      BrowserPolicy.parse("binding", "session", Set("http://localhost"), false, 60, None).toOption.get,
       (_, binding) => Future.successful {
         deliveries.incrementAndGet()
         if (BrowserBindingSecret.fromString(expected).contains(binding))

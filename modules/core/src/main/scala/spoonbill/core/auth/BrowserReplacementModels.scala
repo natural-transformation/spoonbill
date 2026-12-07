@@ -19,9 +19,10 @@ final case class BrowserReplacementPredecessor(
 
   // Everything that validAt checks except the clock. An opaque id cannot be
   // compared with null; its UUID can. A fence checks its own fields, and so
-  // does a host stamp: its subject, versions and expiry.
+  // does a host stamp: its subject, versions and expiry. So does a scope: its
+  // realm and cookie namespace.
   private[auth] def complete: Boolean =
-    scope != null && scope.valid && viewFence != null && credentialHash != null && authority != null &&
+    scope != null && viewFence != null && credentialHash != null && authority != null &&
       authority.bindingKey != null &&
       authority.generation >= 0 && authority.sessionId != null && authority.sessionId.exists(_ != null) &&
       authority.host != null && authority.host.exists(_ != null)

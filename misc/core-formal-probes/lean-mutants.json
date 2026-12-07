@@ -165,7 +165,7 @@
     "to": "HostPrincipal.ofStamp (Stamp.make subject policyVersion securityVersion expiresAt)"
   },
   {
-    "file": "BrowserPolicy.lean",
+    "file": "BrowserPolicy/Configuration.lean",
     "from": "cookieMaxAgeSeconds := configuration.cookieMaxAgeSeconds, logoutRedirect := .some configuration.logoutRedirect }",
     "to": "cookieMaxAgeSeconds := configuration.cookieMaxAgeSeconds, logoutRedirect := .none }"
   },
@@ -348,5 +348,85 @@
     "file": "Capacity.lean",
     "from": "    if warning.Valid then some warning else none\n  | none => none",
     "to": "    if warning.Valid then some warning else none\n  | none => some { resource := .retainedBindings, used, limit }"
+  },
+  {
+    "file": "BrowserPolicy.lean",
+    "from": "  | 37 :: _ => false",
+    "to": "  | 37 :: _ => true"
+  },
+  {
+    "file": "BrowserPolicy.lean",
+    "from": "text.count 35 ≤ 1",
+    "to": "text.count 35 ≤ 2"
+  },
+  {
+    "file": "BrowserPolicy.lean",
+    "from": "unit ∈ [45, 46, 95, 126,",
+    "to": "unit ∈ [91, 45, 46, 95, 126,"
+  },
+  {
+    "file": "BrowserPolicy/Configuration.lean",
+    "from": "    (if settings.RedirectOk then [] else [.logoutRedirect])",
+    "to": "    []"
+  },
+  {
+    "file": "BrowserPolicy/Configuration.lean",
+    "from": "      | some _ => if HasRedirect configuration.policy then [] else [.missingRedirect])",
+    "to": "      | some _ => [])"
+  },
+  {
+    "file": "BrowserPolicy/Configuration.lean",
+    "from": "    allowedOrigins := some (policy.origins.map fun origin => allowedOrigin origin policy.secureCookies),",
+    "to": "    allowedOrigins := some [],"
+  },
+  {
+    "file": "BrowserPolicy/Configuration.lean",
+    "from": "  | none => false\n  | some text => settings.origins.any",
+    "to": "  | none => true\n  | some text => settings.origins.any"
+  },
+  {
+    "file": "BrowserPolicy.lean",
+    "from": "  | 37 :: high :: low :: rest => decide (HexChar high) && decide (HexChar low) && pathCharacters rest",
+    "to": "  | 37 :: _ :: _ :: _ => false"
+  },
+  {
+    "file": "BrowserPolicy/Configuration.lean",
+    "from": "(if IsCookieName policy.bindingCookieName ∧ IsCookieName policy.sessionCookieName then [] else [.cookieName]) ++",
+    "to": "(if IsCookieName policy.bindingCookieName ∧ IsCookieName policy.sessionCookieName then [] else [.sameNames]) ++"
+  },
+  {
+    "file": "BrowserPolicy/Configuration.lean",
+    "from": "    (if settings.origins = [] then [.noOrigins] else []) ++",
+    "to": "    (if settings.origins = [] then [.origin] else []) ++"
+  },
+  {
+    "file": "BrowserPolicy/Configuration.lean",
+    "from": "    (if settings.cookieMaxAgeSeconds ≤ 0 ∨ 31536000 < settings.cookieMaxAgeSeconds then [.lifetime] else []) ++\n    (if settings.origins = [] then [.noOrigins] else []) ++\n",
+    "to": "    (if settings.origins = [] then [.noOrigins] else []) ++\n    (if settings.cookieMaxAgeSeconds ≤ 0 ∨ 31536000 < settings.cookieMaxAgeSeconds then [.lifetime] else []) ++\n"
+  },
+  {
+    "file": "BrowserPolicy/Configuration.lean",
+    "from": "      | none => [.missingPolicy]",
+    "to": "      | none => [.missingRedirect]"
+  },
+  {
+    "file": "BrowserPolicy/Configuration.lean",
+    "from": "  (if pending ≤ 0 then [.pendingOperations] else []) ++",
+    "to": "  (if pending ≤ 0 then [.warningPercent] else []) ++"
+  },
+  {
+    "file": "BrowserPolicy.lean",
+    "from": "def hostPrefix : Str := [95, 95, 72, 111, 115, 116, 45]",
+    "to": "def hostPrefix : Str := [95, 95, 72, 111, 115, 116, 46]"
+  },
+  {
+    "file": "BrowserPolicy/Configuration.lean",
+    "from": "  | .none => True\n  | .some value => IsRelativePath value",
+    "to": "  | .none => False\n  | .some value => IsRelativePath value"
+  },
+  {
+    "file": "BrowserPolicy/Configuration.lean",
+    "from": "  | .none => True\n  | .some value => value.isSome",
+    "to": "  | .none => False\n  | .some value => value.isSome"
   }
 ]

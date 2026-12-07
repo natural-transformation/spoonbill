@@ -255,23 +255,23 @@
     "to": "require(ceremonySeconds > 0)"
   },
   {
-    "file": "auth/BrowserPolicyValidation.scala",
+    "file": "auth/BrowserPolicy.scala",
     "from": "[A-Za-z0-9_-]{43}",
     "to": "[A-Za-z0-9_-]{42,43}"
   },
   {
-    "file": "auth/BrowserPolicyValidation.scala",
+    "file": "auth/OriginRelativePath.scala",
     "from": "value.startsWith(\"/\") && !value.startsWith(\"//\") &&",
     "to": "value.startsWith(\"/\") &&"
   },
   {
-    "file": "auth/BrowserPolicyValidation.scala",
-    "from": "cookieMaxAgeSeconds > 31536000L",
-    "to": "cookieMaxAgeSeconds >= 31536000L"
+    "file": "auth/BrowserPolicy.scala",
+    "from": "cookieMaxAgeSeconds > MaxCookieAgeSeconds",
+    "to": "cookieMaxAgeSeconds >= MaxCookieAgeSeconds"
   },
   {
-    "file": "auth/BrowserPolicyValidation.scala",
-    "from": "Option.when(names.contains(\"deviceId\"))",
+    "file": "auth/BrowserPolicy.scala",
+    "from": "Option.when(names.contains(DeviceCookie))",
     "to": "Option.when(false)"
   },
   {
@@ -311,8 +311,8 @@
   },
   {
     "file": "auth/BrowserConfiguration.scala",
-    "from": "      found.isEmpty,",
-    "to": "      false,"
+    "from": "      found.isEmpty,\n      new BrowserConfiguration(scope, policy, maxPendingOperations, capacityWarningPercent),",
+    "to": "      false,\n      new BrowserConfiguration(scope, policy, maxPendingOperations, capacityWarningPercent),"
   },
   {
     "file": "security/ViewOwnership.scala",
@@ -360,14 +360,14 @@
     "to": "      expiresAt == definition.expiresAt"
   },
   {
-    "file": "auth/BrowserConfiguration.scala",
-    "from": "        secureCookies,\n        cookieMaxAgeSeconds,\n        maxPendingOperations,\n        logoutRedirect,\n        capacityWarningPercent\n      ),\n      found",
-    "to": "        secureCookies,\n        3600L,\n        maxPendingOperations,\n        logoutRedirect,\n        capacityWarningPercent\n      ),\n      found"
+    "file": "auth/BrowserPolicy.scala",
+    "from": "        cookieMaxAgeSeconds,\n        logoutRedirect\n      ),\n      found",
+    "to": "        3600L,\n        logoutRedirect\n      ),\n      found"
   },
   {
-    "file": "auth/BrowserConfiguration.scala",
-    "from": "        bindingCookieName,\n        sessionCookieName,\n        secureCookies,\n        cookieMaxAgeSeconds,\n        maxPendingOperations,\n        logoutRedirect,\n        capacityWarningPercent\n      ),\n      found",
-    "to": "        sessionCookieName,\n        bindingCookieName,\n        secureCookies,\n        cookieMaxAgeSeconds,\n        maxPendingOperations,\n        logoutRedirect,\n        capacityWarningPercent\n      ),\n      found"
+    "file": "auth/BrowserPolicy.scala",
+    "from": "        bindingCookieName,\n        sessionCookieName,\n        allowedOrigins,\n        secureCookies,\n        cookieMaxAgeSeconds,\n        logoutRedirect\n      ),\n      found",
+    "to": "        sessionCookieName,\n        bindingCookieName,\n        allowedOrigins,\n        secureCookies,\n        cookieMaxAgeSeconds,\n        logoutRedirect\n      ),\n      found"
   },
   {
     "file": "auth/BrowserSlot.scala",
@@ -425,7 +425,7 @@
     "to": "val active = slot.generation > captured.generation &&"
   },
   {
-    "file": "auth/BrowserPolicyValidation.scala",
+    "file": "auth/CookieName.scala",
     "from": "value.matches(\"[A-Za-z0-9_-]{1,80}\")",
     "to": "value.matches(\"[A-Za-z_.,=-]{1,80}\")"
   },
@@ -480,12 +480,12 @@
     "to": "HostPrincipal(value, HostPrincipalStamp(subject, policyVersion, securityVersion, expiresAt))"
   },
   {
-    "file": "auth/BrowserPolicyValidation.scala",
+    "file": "auth/BrowserPolicy.scala",
     "from": "value.matches(\"[A-Za-z0-9_-]{43}\")",
     "to": "value.matches(\"[B-Za-y1-9_-]{43}\")"
   },
   {
-    "file": "auth/BrowserPolicyValidation.scala",
+    "file": "auth/BrowserPolicy.scala",
     "from": "value.matches(\"[A-Za-z0-9_-]{43}\")",
     "to": "value.matches(\"[@-\\\\[`-{/-:_-]{43}\")"
   },
@@ -703,5 +703,85 @@
     "file": "auth/BrowserPersistenceUsage.scala",
     "from": "      retainedViews,\n      activeViews,\n      retainedCeremonies,",
     "to": "      retainedViews,\n      retainedCeremonies,"
+  },
+  {
+    "file": "auth/OriginRelativePath.scala",
+    "from": "value.count(_ == '#') <= 1",
+    "to": "value.count(_ == '#') <= 2"
+  },
+  {
+    "file": "auth/OriginRelativePath.scala",
+    "from": "    case '%' :: _                   => false",
+    "to": "    case '%' :: _                   => true"
+  },
+  {
+    "file": "auth/OriginRelativePath.scala",
+    "from": "\"-._~!$&'()*+,;=:@/?#\"",
+    "to": "\"-._~!$&'()*+,;=:@/?#[]\""
+  },
+  {
+    "file": "auth/OriginRelativePath.scala",
+    "from": "(unit >= 'a' && unit <= 'f')",
+    "to": "(unit >= 'a' && unit <= 'g')"
+  },
+  {
+    "file": "auth/BrowserPolicy.scala",
+    "from": "val namesValid = binding.isDefined && session.isDefined",
+    "to": "val namesValid = binding.isDefined"
+  },
+  {
+    "file": "auth/BrowserPolicy.scala",
+    "from": "      case None       => Some(None)",
+    "to": "      case None       => None"
+  },
+  {
+    "file": "auth/BrowserPolicy.scala",
+    "from": "Option(logoutRedirect).filterNot(_.contains(null))",
+    "to": "Option(logoutRedirect)"
+  },
+  {
+    "file": "auth/BrowserPolicy.scala",
+    "from": "def allowsOrigin(headerValue: String): Boolean = originTexts.contains(headerValue)",
+    "to": "def allowsOrigin(headerValue: String): Boolean = originTexts.exists(text => headerValue != null && headerValue.startsWith(text))"
+  },
+  {
+    "file": "auth/BrowserConfiguration.scala",
+    "from": "      Some(logoutRedirect)\n",
+    "to": "      None\n"
+  },
+  {
+    "file": "auth/BrowserConfiguration.scala",
+    "from": "case (Right(parsedScope), Right(parsedPolicy)) if found.isEmpty =>",
+    "to": "case (Right(parsedScope), Right(parsedPolicy)) =>"
+  },
+  {
+    "file": "auth/BrowserConfiguration.scala",
+    "from": "Option.when(policy.logoutRedirect.isEmpty)(BrowserConfigurationError.MissingLogoutRedirect)",
+    "to": "Option.when(false)(BrowserConfigurationError.MissingLogoutRedirect)"
+  },
+  {
+    "file": "auth/BrowserConfiguration.scala",
+    "from": "part.matches(\"[A-Za-z0-9_.-]{1,96}\")",
+    "to": "part.matches(\"[A-Za-z0-9_.-]{0,96}\")"
+  },
+  {
+    "file": "auth/CookieName.scala",
+    "from": "    case _                => false",
+    "to": "    case _                => true"
+  },
+  {
+    "file": "auth/CookieName.scala",
+    "from": "override def hashCode(): Int  = value.hashCode",
+    "to": "override def hashCode(): Int  = System.identityHashCode(this)"
+  },
+  {
+    "file": "auth/OriginRelativePath.scala",
+    "from": "    case _                        => false",
+    "to": "    case _                        => true"
+  },
+  {
+    "file": "auth/OriginRelativePath.scala",
+    "from": "override def hashCode(): Int  = value.hashCode",
+    "to": "override def hashCode(): Int  = System.identityHashCode(this)"
   }
 ]

@@ -20,28 +20,17 @@ private[formal] object BrowserReplacementModel {
   )
 
   /**
-   * One part of a scope: `ok7` has the scope syntax, `bad7` has not (it holds a
-   * space).
+   * A scope: the numbers of its two parts, `1~2` for `part1` and `part2`. A
+   * scope checks itself, so the table holds only scopes that its constructor
+   * builds.
    */
-  private def part(text: String): String = text match {
-    case "null"        => null
-    case s"ok$number"  => s"part$number"
-    case s"bad$number" => s"bad part $number"
-  }
-
-  private def showPart(value: String): String = value match {
-    case null                => "null"
-    case s"bad part $number" => s"bad$number"
-    case s"part$number"      => s"ok$number"
-  }
-
   private def scope(text: String): BrowserProviderScope = {
     val parts = cells(text, '~', 2)
-    BrowserProviderScope(part(parts(0)), part(parts(1)))
+    BrowserProviderScope(s"part${parts(0)}", s"part${parts(1)}")
   }
 
   private def showScope(value: BrowserProviderScope): String =
-    s"${showPart(value.realm)}~${showPart(value.cookieNamespace)}"
+    s"${value.realm.stripPrefix("part")}~${value.cookieNamespace.stripPrefix("part")}"
 
   /**
    * `h:subject:securityVersion:policyVersion:expiresAt`. A stamp checks

@@ -8,6 +8,7 @@ import SpoonbillCore.Tables.ViewKey
 import SpoonbillCore.Tables.Replacement
 import SpoonbillCore.Tables.Capacity
 import SpoonbillCore.Tables.Policy
+import SpoonbillCore.Tables.Configuration
 import SpoonbillCore.Tables.Digest
 
 /-!
@@ -25,7 +26,8 @@ def tables : List (String × Array String) :=
     ("operation-authorization", operationAuthorization), ("browser-ceremony", browserCeremony),
     ("sensitive-presentation", sensitivePresentation), ("view-key", viewKey),
     ("browser-replacement", browserReplacement), ("capacity", capacity),
-    ("browser-policy", browserPolicy), ("sha256-digest", sha256Digest)]
+    ("browser-policy", browserPolicy), ("browser-configuration", browserConfiguration),
+    ("sha256-digest", sha256Digest)]
 
 def main (args : List String) : IO UInt32 := do
   match args with

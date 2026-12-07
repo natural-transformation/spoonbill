@@ -345,9 +345,9 @@ class BrowserReplacementModelsSpec extends AnyFlatSpec with Matchers {
         predecessor.copy(authority = predecessor.authority.copy(sessionId = None))
       ),
       reservation.attempt.copy(predecessor = predecessor.copy(authority = predecessor.authority.copy(host = None))),
-      // The predecessor names its provider scope and its view owner.
-      reservation.attempt.copy(predecessor = predecessor.copy(scope = BrowserProviderScope(null, "browser"))),
-      reservation.attempt.copy(predecessor = predecessor.copy(scope = BrowserProviderScope("bad scope", "browser"))),
+      // The predecessor names its provider scope and its view owner. A scope checks
+      // its own parts, so a predecessor only needs one.
+      reservation.attempt.copy(predecessor = predecessor.copy(scope = null)),
       // A fence checks its own fields, so a predecessor only needs one.
       reservation.attempt.copy(predecessor = predecessor.copy(viewFence = null)),
       reservation.attempt.copy(predecessor = null),

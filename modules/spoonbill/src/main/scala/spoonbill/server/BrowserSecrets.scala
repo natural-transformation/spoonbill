@@ -1,6 +1,6 @@
 package spoonbill.server
 
-import spoonbill.core.auth.BrowserPolicyValidation
+import spoonbill.core.auth.BrowserPolicy
 import spoonbill.core.security.Sha256Digest
 
 /**
@@ -18,7 +18,7 @@ import spoonbill.core.security.Sha256Digest
 final class BrowserBindingSecret private (text: String) {
   // Scala's `private` does not reach the JVM: Java code can call this
   // constructor, so the constructor itself checks the text.
-  require(BrowserPolicyValidation.token(text), BrowserBindingSecret.InvalidEncoding)
+  require(BrowserPolicy.validToken(text), BrowserBindingSecret.InvalidEncoding)
 
   /** A key for this browser, never a proof of it. */
   val digest: Sha256Digest = Sha256Digest.ofUtf8(text)
@@ -38,7 +38,7 @@ object BrowserBindingSecret {
   private val InvalidEncoding = "Invalid browser binding encoding"
 
   def fromString(value: String): Either[String, BrowserBindingSecret] =
-    if (BrowserPolicyValidation.token(value)) Right(new BrowserBindingSecret(value))
+    if (BrowserPolicy.validToken(value)) Right(new BrowserBindingSecret(value))
     else Left(InvalidEncoding)
 }
 
@@ -55,7 +55,7 @@ object BrowserBindingSecret {
  */
 final class BrowserSessionToken private (text: String) {
   // Checked here for the same reason as the binding's constructor.
-  require(BrowserPolicyValidation.token(text), BrowserSessionToken.InvalidEncoding)
+  require(BrowserPolicy.validToken(text), BrowserSessionToken.InvalidEncoding)
 
   /** A key for this credential, never a proof of it. */
   val digest: Sha256Digest = Sha256Digest.ofUtf8(text)
@@ -75,7 +75,7 @@ object BrowserSessionToken {
   private val InvalidEncoding = "Invalid browser credential encoding"
 
   def fromString(value: String): Either[String, BrowserSessionToken] =
-    if (BrowserPolicyValidation.token(value)) Right(new BrowserSessionToken(value))
+    if (BrowserPolicy.validToken(value)) Right(new BrowserSessionToken(value))
     else Left(InvalidEncoding)
 }
 

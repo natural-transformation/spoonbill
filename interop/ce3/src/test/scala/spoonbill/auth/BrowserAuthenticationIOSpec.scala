@@ -34,8 +34,8 @@ final class BrowserAuthenticationIOSpec extends AnyFlatSpec with Matchers {
       _ <- IO.defer {
         val ids      = new AtomicLong()
         val now      = Instant.parse("2026-10-11T00:00:00Z")
-        val settings = BrowserConfiguration.create(BrowserProviderScope("io", "cancellation"), Set("https://example.test"))
-          .fold(errors => throw new IllegalArgumentException(errors.mkString("; ")), identity)
+        val settings = BrowserConfiguration.parse("io", "cancellation", Set("https://example.test"))
+          .fold(errors => throw new IllegalArgumentException(errors.map(_.message).mkString("; ")), identity)
         val underlying = new InMemoryBrowserPersistence[IO, Unit, String](
           (),
           new InMemoryBrowserPersistence.Host[Unit, String] {
