@@ -244,9 +244,6 @@ def RelativePath.parse (value : Option Str) : Option RelativePath :=
   | some text => if valid : IsRelativePath (some text) then some { text, valid } else none
   | none => none
 
-/-- `OriginRelativePath.Root`: the path `/`. -/
-def RelativePath.root : RelativePath := { text := [47], valid := by decide }
-
 /-! ## The rules of a policy -/
 
 /-- One rule of a policy, in the order of `BrowserPolicyError`. -/

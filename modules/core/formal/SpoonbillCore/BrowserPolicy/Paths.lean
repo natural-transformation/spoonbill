@@ -198,4 +198,10 @@ theorem relative_path_of_units {text rest : Str} (start : text = 47 :: rest) (se
     simp only [List.take_succ_cons, List.take_zero, List.cons.injEq] at same
     exact second (by simp [same.2.1])
 
+/--
+`OriginRelativePath.Root`: the path `/`. It stands after the theorems on the
+rule, so that a change of the rule breaks them before this proof.
+-/
+def RelativePath.root : RelativePath := { text := [47], valid := by decide }
+
 end SpoonbillCore.BrowserPolicy
