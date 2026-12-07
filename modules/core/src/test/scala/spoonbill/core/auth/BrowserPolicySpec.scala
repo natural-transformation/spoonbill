@@ -106,6 +106,20 @@ class BrowserPolicySpec extends AnyFlatSpec with Matchers {
     BrowserPolicyError.InvalidLogoutRedirect.message shouldBe "Logout redirect must be an origin-relative path"
   }
 
+  it should "give each rule the message that 13.x reported for it" in {
+    BrowserPolicyError.values.map(error => error -> error.message).toMap shouldBe Map(
+      BrowserPolicyError.InvalidCookieName        -> "Invalid cookie name",
+      BrowserPolicyError.DuplicateCookieNames     -> "The binding and session cookies must have distinct names",
+      BrowserPolicyError.ReservedDeviceCookieName -> "A browser cookie must not reuse the device cookie",
+      BrowserPolicyError.HostPrefixRequiresSecure -> "__Host- cookies require Secure",
+      BrowserPolicyError.InvalidCookieLifetime    -> "Invalid cookie lifetime",
+      BrowserPolicyError.MissingOrigins           -> "Browser authentication requires explicit origins",
+      BrowserPolicyError.InvalidOrigin ->
+        "Origins must be exact HTTPS origins, written as a browser sends them; insecure mode is loopback only",
+      BrowserPolicyError.InvalidLogoutRedirect -> "Logout redirect must be an origin-relative path"
+    )
+  }
+
   it should "hold what it parsed" in {
     val policy = BrowserPolicy
       .parse("bind", "sess", Set("https://app.example", "https://app.example:8443"), true, 60, Some("/home"))

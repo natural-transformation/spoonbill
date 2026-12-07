@@ -42,34 +42,6 @@ theorem Policy.errors_nil_iff (policy : Policy) : policy.errors = [] ↔ policy.
       · exact (host insecure).1 h
       · exact (host insecure).2 h
 
-/-- `parse` builds the policy of the texts exactly when they break no rule. -/
-theorem Policy.parse_ok_iff {policy : Policy} {result : Settings} :
-    policy.parse = .ok result ↔ result = policy.settings ∧ policy.Valid := by
-  unfold Policy.parse
-  split
-  · rename_i clean
-    constructor
-    · intro h; cases h; exact ⟨rfl, (Policy.errors_nil_iff policy).mp clean⟩
-    · rintro ⟨rfl, _⟩; rfl
-  · rename_i broken
-    constructor
-    · intro h; cases h
-    · rintro ⟨_, valid⟩; exact absurd ((Policy.errors_nil_iff policy).mpr valid) broken
-
-/-- `parse` reports the rules that are broken, and at least one. -/
-theorem Policy.parse_error_iff {policy : Policy} {found : List PolicyError} :
-    policy.parse = .error found ↔ found = policy.errors ∧ found ≠ [] := by
-  unfold Policy.parse
-  split
-  · rename_i clean
-    constructor
-    · intro h; cases h
-    · rintro ⟨rfl, broken⟩; exact absurd clean broken
-  · rename_i broken
-    constructor
-    · intro h; cases h; exact ⟨rfl, broken⟩
-    · rintro ⟨rfl, _⟩; rfl
-
 /-- The values have no error exactly when they are valid. -/
 theorem Settings.errors_nil_iff (settings : Settings) : settings.errors = [] ↔ settings.Valid := by
   unfold Settings.errors Settings.Valid
@@ -90,14 +62,14 @@ theorem Settings.errors_nil_iff (settings : Settings) : settings.errors = [] ↔
       · exact (host insecure).2 h
 
 /-- A policy exists only when it is valid: `create` and the constructor refuse every other one. -/
-theorem Settings.create_ok_iff {settings result : Settings} :
-    settings.create = .ok result ↔ result = settings ∧ settings.Valid := by
+theorem Settings.create_ok_iff {settings : Settings} {result : PolicyValue} :
+    settings.create = .ok result ↔ result.settings = settings ∧ settings.Valid := by
   unfold Settings.create
   split
   · rename_i clean
     constructor
     · intro h; cases h; exact ⟨rfl, (Settings.errors_nil_iff settings).mp clean⟩
-    · rintro ⟨rfl, _⟩; rfl
+    · rintro ⟨same, _⟩; cases result; cases same; rfl
   · rename_i broken
     constructor
     · intro h; cases h
@@ -117,16 +89,36 @@ theorem Settings.create_error_iff {settings : Settings} {found : List PolicyErro
     · intro h; cases h; exact ⟨rfl, broken⟩
     · rintro ⟨rfl, _⟩; rfl
 
+/-- Every policy is valid: its constructor checks its values. -/
+theorem PolicyValue.settings_valid (policy : PolicyValue) : policy.settings.Valid :=
+  (Settings.errors_nil_iff policy.settings).mp policy.valid
+
+/-- An origin that `BrowserOrigin.parse` reads, as a policy holds it. -/
+theorem PolicyOrigin.parse_of_ok {text : Option Str} {origin : BrowserOrigin.Origin}
+    (found : BrowserOrigin.parse text = .ok origin) :
+    ∃ held, PolicyOrigin.parse text = some held ∧ held.origin = origin := by
+  unfold PolicyOrigin.parse
+  split
+  · rename_i other same
+    rw [found] at same
+    cases same
+    exact ⟨_, rfl, rfl⟩
+  · rename_i refusal same
+    rw [found] at same
+    cases same
+
 /-- An origin that the rule on texts allows is one that the rule on values allows. -/
 theorem allowedOrigin_of_isOrigin {text : Option Str} {secureCookies : Bool} (allowed : IsOrigin text secureCookies) :
     AllowedOrigin (allowedOrigin text secureCookies) secureCookies := by
   unfold IsOrigin at allowed
-  unfold allowedOrigin
   split at allowed
   · rename_i origin found
-    rw [found]
+    obtain ⟨held, parsed, same⟩ := PolicyOrigin.parse_of_ok found
+    unfold allowedOrigin
+    rw [parsed]
+    subst same
     simp only [allowed, ↓reduceIte]
-    exact ⟨origin, rfl, allowed⟩
+    exact ⟨held, rfl, allowed⟩
   · exact allowed.elim
 
 /--
@@ -170,6 +162,48 @@ theorem Policy.settings_valid {policy : Policy} (valid : policy.Valid) : policy.
       cases found : RelativePath.parse value with
       | some _ => rfl
       | none => exact absurd redirect (RelativePath.parse_none_iff.mp found)
+
+/--
+`parse` builds the policy of the texts exactly when they break no rule: the
+values that `parse` reads from them, which the constructor accepts.
+-/
+theorem Policy.parse_ok_iff {policy : Policy} {result : PolicyValue} :
+    policy.parse = .ok result ↔ result.settings = policy.settings ∧ policy.Valid := by
+  unfold Policy.parse
+  split
+  · rename_i clean
+    have valid := (Policy.errors_nil_iff policy).mp clean
+    rw [Settings.create_ok_iff]
+    exact ⟨fun ⟨same, _⟩ => ⟨same, valid⟩, fun ⟨same, _⟩ => ⟨same, Policy.settings_valid valid⟩⟩
+  · rename_i broken
+    constructor
+    · intro h; cases h
+    · rintro ⟨_, valid⟩; exact absurd ((Policy.errors_nil_iff policy).mpr valid) broken
+
+/-- `parse` reports the rules that are broken, and at least one. -/
+theorem Policy.parse_error_iff {policy : Policy} {found : List PolicyError} :
+    policy.parse = .error found ↔ found = policy.errors ∧ found ≠ [] := by
+  unfold Policy.parse
+  split
+  · rename_i clean
+    have created : policy.settings.errors = [] :=
+      (Settings.errors_nil_iff policy.settings).mpr (Policy.settings_valid ((Policy.errors_nil_iff policy).mp clean))
+    unfold Settings.create
+    rw [dif_pos created]
+    constructor
+    · intro h; cases h
+    · rintro ⟨rfl, broken⟩; exact absurd clean broken
+  · rename_i broken
+    constructor
+    · intro h; cases h; exact ⟨rfl, broken⟩
+    · rintro ⟨rfl, _⟩; rfl
+
+/-- Texts that break no rule give a policy: the constructor that `parse` calls never throws. -/
+theorem Policy.parse_of_valid {policy : Policy} (valid : policy.Valid) :
+    ∃ result, policy.parse = .ok result ∧ result.settings = policy.settings := by
+  have created : policy.settings.errors = [] :=
+    (Settings.errors_nil_iff policy.settings).mpr (Policy.settings_valid valid)
+  exact ⟨⟨policy.settings, created⟩, Policy.parse_ok_iff.mpr ⟨rfl, valid⟩, rfl⟩
 
 /-! ## M2 to M4: what a valid configuration guarantees -/
 
@@ -262,8 +296,8 @@ theorem valid_policy_redirect {policy : Policy} (valid : policy.Valid) :
 
 /-- With secure cookies every origin of a policy is an HTTPS origin. -/
 theorem Settings.secure_origins_are_https {settings : Settings} (valid : settings.Valid)
-    (secure : settings.secureCookies = true) {origin : Option BrowserOrigin.Origin} (held : origin ∈ settings.origins) :
-    ∃ present, origin = some present ∧ present.scheme = .https := by
+    (secure : settings.secureCookies = true) {origin : Option PolicyOrigin} (held : origin ∈ settings.origins) :
+    ∃ present, origin = some present ∧ present.origin.scheme = .https := by
   obtain ⟨present, same, allowed⟩ := valid.2.2.2.2.2.2.1 origin held
   rw [secure, BrowserOrigin.allowedWith_iff] at allowed
   rcases allowed with ⟨_, https⟩ | ⟨insecure, _⟩
@@ -273,7 +307,7 @@ theorem Settings.secure_origins_are_https {settings : Settings} (valid : setting
 /-- Without secure cookies every origin of a policy is on a loopback host, and no name has the host prefix. -/
 theorem Settings.insecure_only_on_loopback {settings : Settings} (valid : settings.Valid)
     (insecure : settings.secureCookies = false) :
-    (∀ origin ∈ settings.origins, ∃ present, origin = some present ∧ present.host ∈ BrowserOrigin.loopbackHosts) ∧
+    (∀ origin ∈ settings.origins, ∃ present, origin = some present ∧ present.origin.host ∈ BrowserOrigin.loopbackHosts) ∧
       ¬HasHostPrefix settings.bindingText ∧ ¬HasHostPrefix settings.sessionText := by
   refine ⟨?_, valid.2.2.2.1 insecure⟩
   intro origin held
@@ -290,7 +324,7 @@ origin is.
 -/
 theorem Settings.allowsOrigin_iff {settings : Settings} {header : Option Str} :
     settings.allowsOrigin header = true ↔
-      ∃ text origin, header = some text ∧ some origin ∈ settings.origins ∧ origin.text = text := by
+      ∃ text origin, header = some text ∧ some origin ∈ settings.origins ∧ origin.origin.text = text := by
   cases header with
   | none => simp [Settings.allowsOrigin]
   | some text =>
@@ -303,6 +337,17 @@ theorem Settings.allowsOrigin_iff {settings : Settings} {header : Option Str} :
     · rintro ⟨_, origin, same, held, text⟩
       cases same
       exact ⟨some origin, held, by simp [text]⟩
+
+/--
+Every origin that a policy holds is one that `BrowserOrigin.parse` accepts as
+its own text: a text as a browser writes it, with a valid host and a port that
+the rule accepts (M2), so no two of them are spellings of one origin.
+-/
+theorem PolicyOrigin.is_exact (origin : PolicyOrigin) :
+    BrowserOrigin.parse (some origin.origin.text) = .ok origin.origin ∧ BrowserOrigin.ValidHost origin.origin.host ∧
+      BrowserOrigin.portOf origin.origin.scheme origin.origin.port = .ok origin.origin.port := by
+  obtain ⟨_, host, port⟩ := BrowserOrigin.parse_ok origin.parsed
+  exact ⟨origin.parsed, host, port⟩
 
 /-- A policy has at least one origin, two different cookie names and a lifetime of at most a year. -/
 theorem Settings.valid_basics {settings : Settings} (valid : settings.Valid) :

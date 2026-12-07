@@ -763,5 +763,25 @@
     "file": "auth/BrowserConfiguration.scala",
     "from": "part.matches(\"[A-Za-z0-9_.-]{1,96}\")",
     "to": "part.matches(\"[A-Za-z0-9_.-]{0,96}\")"
+  },
+  {
+    "file": "auth/CookieName.scala",
+    "from": "    case _                => false",
+    "to": "    case _                => true"
+  },
+  {
+    "file": "auth/CookieName.scala",
+    "from": "override def hashCode(): Int  = value.hashCode",
+    "to": "override def hashCode(): Int  = System.identityHashCode(this)"
+  },
+  {
+    "file": "auth/OriginRelativePath.scala",
+    "from": "    case _                        => false",
+    "to": "    case _                        => true"
+  },
+  {
+    "file": "auth/OriginRelativePath.scala",
+    "from": "override def hashCode(): Int  = value.hashCode",
+    "to": "override def hashCode(): Int  = System.identityHashCode(this)"
   }
 ]

@@ -70,6 +70,23 @@ theorem hexChar_iff (unit : Nat) :
     HexChar unit ↔ (48 ≤ unit ∧ unit ≤ 57) ∨ (97 ≤ unit ∧ unit ≤ 102) ∨ (65 ≤ unit ∧ unit ≤ 70) :=
   Iff.rfl
 
+/--
+`characters` accepts a `%` exactly when two hex digits follow it and it
+accepts the rest: so it accepts every escape of two hex digits.
+-/
+theorem pathCharacters_escape_iff {high low : Nat} {rest : Str} :
+    pathCharacters (37 :: high :: low :: rest) = true ↔ HexChar high ∧ HexChar low ∧ pathCharacters rest = true := by
+  simp [pathCharacters, and_assoc]
+
+/--
+`characters` accepts a character other than `%` exactly when the rule allows
+it and `characters` accepts the rest.
+-/
+theorem pathCharacters_unit_iff {unit : Nat} {rest : Str} (notPercent : unit ≠ 37) :
+    pathCharacters (unit :: rest) = true ↔ PathChar unit ∧ pathCharacters rest = true := by
+  rw [pathCharacters.eq_4 unit rest (fun _ _ _ percent _ => notPercent percent) notPercent]
+  simp
+
 /-- `characters` accepts every text of characters that the rule allows and that holds no `%`. -/
 theorem pathCharacters_of_units {text : Str} (allowed : ∀ unit ∈ text, PathChar unit ∧ unit ≠ 37) :
     pathCharacters text = true := by
@@ -197,6 +214,20 @@ theorem relative_path_of_units {text rest : Str} (start : text = 47 :: rest) (se
     intro same
     simp only [List.take_succ_cons, List.take_zero, List.cons.injEq] at same
     exact second (by simp [same.2.1])
+
+/-- In a path that the rule accepts, each `%` starts an escape of two hex digits. -/
+theorem relative_path_escapes {text : Str} (relative : IsRelativePath (some text)) :
+    ∀ front rest, text = front ++ 37 :: rest →
+      ∃ high low tail, rest = high :: low :: tail ∧ HexChar high ∧ HexChar low := by
+  obtain ⟨_, same, _, _, _, characters⟩ := relative
+  cases same
+  exact pathCharacters_escape characters
+
+/-- Two paths of the model are equal exactly when their texts are, as `sameName` compares them. -/
+theorem RelativePath.eq_iff {left right : RelativePath} : left = right ↔ left.text = right.text := by
+  cases left
+  cases right
+  simp
 
 /--
 `OriginRelativePath.Root`: the path `/`. It stands after the theorems on the

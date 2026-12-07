@@ -256,4 +256,13 @@ theorem Scope.parse_none_iff {text : ScopeText} : Scope.parse text = none ↔ ¬
     subst realmSame nameSame
     exact missing realm name rfl
 
+/--
+Two cookie names of the model are equal exactly when their texts are, as
+`sameName` compares them: the proof that a text is a name adds nothing.
+-/
+theorem CookieName.eq_iff {left right : CookieName} : left = right ↔ left.text = right.text := by
+  cases left
+  cases right
+  simp
+
 end SpoonbillCore.BrowserPolicy

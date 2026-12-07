@@ -42,8 +42,8 @@ def originSet (set : Option (List OriginSample)) : String :=
   | some samples => "[" ++ "|".intercalate (samples.map fun sample => nullable str sample)
 
 /-- A set of origins as `create` takes them, written as their texts. -/
-def typedOrigins (set : Option (List (Option BrowserOrigin.Origin))) : String :=
-  originSet (set.map fun origins => origins.map fun origin => origin.map (·.text))
+def typedOrigins (set : Option (List (Option PolicyOrigin))) : String :=
+  originSet (set.map fun origins => origins.map fun origin => origin.map (·.origin.text))
 
 /-- The redirect of a policy as a text option. -/
 def redirectText : RawOption RelativePath → RawOption Str
@@ -66,7 +66,7 @@ def scopeCell (scope : Scope) : String := str scope.realm ++ "~" ++ str scope.co
 /-- Whether the values of a policy are the texts that `parse` was given. -/
 def keptTexts (policy : Policy) (settings : Settings) : Bool :=
   settings.bindingText = policy.bindingCookieName && settings.sessionText = policy.sessionCookieName &&
-    settings.origins.map (·.map (·.text)) = policy.origins && settings.secureCookies = policy.secureCookies &&
+    settings.origins.map (·.map (·.origin.text)) = policy.origins && settings.secureCookies = policy.secureCookies &&
     settings.cookieMaxAgeSeconds = policy.cookieMaxAgeSeconds &&
     redirectText settings.logoutRedirect = policy.logoutRedirect
 
@@ -76,17 +76,14 @@ def policyParseRow (policy : Policy) : String :=
     originSet policy.allowedOrigins, bool policy.secureCookies, long policy.cookieMaxAgeSeconds,
     rawOption str policy.logoutRedirect,
     match policy.parse with
-    | .ok made => if keptTexts policy made then "ok" else "changed"
+    | .ok made => if keptTexts policy made.settings then "ok" else "changed"
     | .error broken => "err:" ++ rules (broken.map policyError)]
 
 /-- The values of these texts as `create` takes them: a text that its type refuses is missing. -/
 def typedSettings (policy : Policy) : Settings :=
   { bindingCookieName := CookieName.parse policy.bindingCookieName,
     sessionCookieName := CookieName.parse policy.sessionCookieName,
-    allowedOrigins := policy.allowedOrigins.map fun origins => origins.map fun origin =>
-      match BrowserOrigin.parse origin with
-      | .ok parsed => some parsed
-      | .error _ => none,
+    allowedOrigins := policy.allowedOrigins.map fun origins => origins.map PolicyOrigin.parse,
     secureCookies := policy.secureCookies, cookieMaxAgeSeconds := policy.cookieMaxAgeSeconds,
     logoutRedirect :=
       match policy.logoutRedirect with
@@ -102,11 +99,11 @@ case-class mirror calls it, refuses what `create` refuses.
 def policyCreateRows (settings : Settings) : Array String :=
   #[row (["policyCreate"] ++ settingsCells settings ++
       [match settings.create with
-        | .ok made => if made = settings then "ok" else "changed"
+        | .ok made => if made.settings = settings then "ok" else "changed"
         | .error broken => "err:" ++ rules (broken.map policyError)]),
     row (["policyConstruct"] ++ settingsCells settings ++
       [match settings.create with
-        | .ok made => if made = settings then "ok:same" else "ok:changed"
+        | .ok made => if made.settings = settings then "ok:same" else "ok:changed"
         | .error _ => "throws"])]
 
 /-- The `parse` row of a configuration's texts. A success says whether it holds what it was given. -/
@@ -122,7 +119,7 @@ def configurationParseRow (configuration : ConfigurationText) : String :=
           (match configuration.scope.realm, configuration.scope.cookieNamespace with
             | some realm, some cookieNamespace => some (realm, cookieNamespace)
             | _, _ => none) &&
-        made.policy.map (keptTexts configuration.policy) = some true &&
+        made.policy.map (fun policy => keptTexts configuration.policy policy.settings) = some true &&
         made.maxPendingOperations = configuration.maxPendingOperations &&
         made.capacityWarningPercent = configuration.capacityWarningPercent
       if kept then "ok" else "changed"
@@ -131,7 +128,7 @@ def configurationParseRow (configuration : ConfigurationText) : String :=
 /-- The `create` row and the `construct` row of a configuration's values. -/
 def configurationCreateRows (configuration : Configuration) : Array String :=
   let cells : List String :=
-    [nullable scopeCell configuration.scope, nullable policyCell configuration.policy,
+    [nullable scopeCell configuration.scope, nullable (fun policy => policyCell policy.settings) configuration.policy,
       long configuration.maxPendingOperations, long configuration.capacityWarningPercent]
   #[row (["configurationCreate"] ++ cells ++
       [match configuration.create with
@@ -287,11 +284,11 @@ def browserConfiguration : Array String := Id.run do
         maxPendingOperations := 7, logoutRedirect := some (units "/home"), capacityWarningPercent := 42 })
   -- `BrowserConfiguration.create` and the constructor: each scope and each policy, present or
   -- missing, with each limit. The policies are ones that `parse` built.
-  let parsed (policy : Policy) : Option Settings :=
+  let parsed (policy : Policy) : Option PolicyValue :=
     match policy.parse with
     | .ok made => some made
     | .error _ => none
-  let policies : List (Option Settings) :=
+  let policies : List (Option PolicyValue) :=
     [parsed (policyOf standardBinding standardSession (some [exactOrigin]) true 3600 root),
       parsed (policyOf standardBinding standardSession (some [exactOrigin]) true 3600 .none), none,
       parsed (policyOf (some (units "bind_cookie")) (some (units "sess_cookie")) (some [loopbackHttp]) false 60
@@ -303,7 +300,8 @@ def browserConfiguration : Array String := Id.run do
   -- character in the first and in the last place of a header.
   let allowsRow (origins : List OriginSample) (header : Option Str) : Array String :=
     match parsed (policyOf standardBinding standardSession (some origins) true 3600 root) with
-    | some held => #[row ["allowsOrigin", originSet (some origins), nullable str header, bool (held.allowsOrigin header)]]
+    | some held =>
+      #[row ["allowsOrigin", originSet (some origins), nullable str header, bool (held.settings.allowsOrigin header)]]
     | none => #[]
   for origins in ([[exactOrigin], [secondOrigin], [exactOrigin, secondOrigin], [secondOrigin, exactOrigin],
       [loopbackHttps, secondOrigin], [exactOrigin, loopbackHttps]] : List (List OriginSample)) do

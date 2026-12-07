@@ -141,3 +141,11 @@ beyond ASCII and for brackets in a query or a fragment.
 | `BrowserProviderScope` with a missing part, or one that is not 1 to 96 characters of `[A-Za-z0-9_.-]`, was built, and `create` reported it | `IllegalArgumentException`; `BrowserProviderScope.parse(realm, cookieNamespace)` returns `InvalidScope` instead | Build a scope from untrusted texts with `parse`. |
 | A logout redirect such as `/café` or `/search?q=[1]` was accepted | `InvalidLogoutRedirect` | Escape the characters: `/caf%C3%A9`, `/search?q=%5B1%5D`. |
 | An `Origin` header was compared with the allowed origins as texts by the transports | `BrowserPolicy.allowsOrigin(header)` compares it with the texts of the policy's origins, the same rule | Nothing. |
+
+The compiler points out each field that moved to the policy, but not a
+comparison with a text. Without `-language:strictEquality`, Scala 3 accepts
+`policy.bindingCookieName == "spoonbill_binding"` and
+`policy.logoutRedirect == Some("/")`, and both are always `false`: a
+`CookieName`, an `OriginRelativePath` and a `BrowserOrigin` equal only a value
+of their own type. Compare `value` with the text:
+`policy.bindingCookieName.value == "spoonbill_binding"`.

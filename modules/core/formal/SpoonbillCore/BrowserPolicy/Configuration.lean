@@ -1,4 +1,5 @@
 import SpoonbillCore.BrowserPolicy
+import SpoonbillCore.BrowserOrigin.Invariants
 
 /-!
 # Browser policy and configuration
@@ -71,14 +72,36 @@ end Policy
 
 /-! ## `BrowserPolicy.create` and the constructor: the rules on values -/
 
-/--
-An allowed origin as `create` takes it: `none` for a missing one. The model of
-`BrowserOrigin.lean` builds an origin only from a text that `parse` accepts.
--/
-def AllowedOrigin (origin : Option BrowserOrigin.Origin) (secureCookies : Bool) : Prop :=
-  Present (fun present => present.AllowedWith secureCookies) origin
+/-- An origin that `BrowserOrigin.parse` built from a text is the one it builds from its own text. -/
+theorem parse_own_text {text : Option Str} {origin : BrowserOrigin.Origin}
+    (found : BrowserOrigin.parse text = .ok origin) : BrowserOrigin.parse (some origin.text) = .ok origin := by
+  cases text with
+  | none => cases found
+  | some value =>
+    obtain ⟨same, _, _⟩ := BrowserOrigin.parse_ok found
+    rw [← same]
+    exact found
 
-instance (origin : Option BrowserOrigin.Origin) (secureCookies : Bool) :
+/--
+A `BrowserOrigin` as a policy holds one: the origin that `parse` builds from
+its own text, as the constructor of `BrowserOrigin` checks.
+-/
+structure PolicyOrigin where
+  origin : BrowserOrigin.Origin
+  parsed : BrowserOrigin.parse (some origin.text) = .ok origin
+  deriving DecidableEq, Repr
+
+/-- `BrowserOrigin.parse` and the constructor, as a policy holds the origin: `none` where it refuses the text. -/
+def PolicyOrigin.parse (text : Option Str) : Option PolicyOrigin :=
+  match found : BrowserOrigin.parse text with
+  | .ok origin => some { origin, parsed := parse_own_text found }
+  | .error _ => none
+
+/-- An allowed origin as `create` takes it: `none` for a missing one. -/
+def AllowedOrigin (origin : Option PolicyOrigin) (secureCookies : Bool) : Prop :=
+  Present (fun present => present.origin.AllowedWith secureCookies) origin
+
+instance (origin : Option PolicyOrigin) (secureCookies : Bool) :
     Decidable (AllowedOrigin origin secureCookies) := by
   unfold AllowedOrigin; infer_instance
 
@@ -86,7 +109,7 @@ instance (origin : Option BrowserOrigin.Origin) (secureCookies : Bool) :
 structure Settings where
   bindingCookieName : Option CookieName
   sessionCookieName : Option CookieName
-  allowedOrigins : Option (List (Option BrowserOrigin.Origin))
+  allowedOrigins : Option (List (Option PolicyOrigin))
   secureCookies : Bool
   cookieMaxAgeSeconds : Int
   logoutRedirect : RawOption RelativePath
@@ -99,7 +122,7 @@ def bindingText (settings : Settings) : Option Str := settings.bindingCookieName
 
 def sessionText (settings : Settings) : Option Str := settings.sessionCookieName.map (·.text)
 
-def origins (settings : Settings) : List (Option BrowserOrigin.Origin) := settings.allowedOrigins.getD []
+def origins (settings : Settings) : List (Option PolicyOrigin) := settings.allowedOrigins.getD []
 
 /-- `Option(logoutRedirect).filterNot(_.contains(null))` is present. -/
 def RedirectOk (settings : Settings) : Prop :=
@@ -144,19 +167,25 @@ the text of one of the origins. A missing header is not.
 def allowsOrigin (settings : Settings) (header : Option Str) : Bool :=
   match header with
   | none => false
-  | some text => settings.origins.any fun origin => origin.map (·.text) == some text
-
-/-- `BrowserPolicy.create`: the policy, or its errors. The constructor checks the same rules. -/
-def create (settings : Settings) : Except (List PolicyError) Settings :=
-  if settings.errors = [] then .ok settings else .error settings.errors
+  | some text => settings.origins.any fun origin => origin.map (·.origin.text) == some text
 
 end Settings
 
+/-- A `BrowserPolicy`: values that break no rule, as its constructor checks them. -/
+structure PolicyValue where
+  settings : Settings
+  valid : settings.errors = []
+  deriving DecidableEq, Repr
+
+/-- `BrowserPolicy.create`: the policy of the values, or each rule that they break. The constructor checks the same rules. -/
+def Settings.create (settings : Settings) : Except (List PolicyError) PolicyValue :=
+  if valid : settings.errors = [] then .ok { settings, valid } else .error settings.errors
+
 /-- An origin text that `parse` reads and the cookie setting allows, or `none`. -/
-def allowedOrigin (text : Option Str) (secureCookies : Bool) : Option BrowserOrigin.Origin :=
-  match BrowserOrigin.parse text with
-  | .ok origin => if origin.AllowedWith secureCookies then some origin else none
-  | .error _ => none
+def allowedOrigin (text : Option Str) (secureCookies : Bool) : Option PolicyOrigin :=
+  match PolicyOrigin.parse text with
+  | some origin => if origin.origin.AllowedWith secureCookies then some origin else none
+  | none => none
 
 namespace Policy
 
@@ -172,9 +201,13 @@ def settings (policy : Policy) : Settings :=
       | .none => .none
       | .some value => .some (RelativePath.parse value) }
 
-/-- `BrowserPolicy.parse`: the policy of the texts, or each rule that they break. -/
-def parse (policy : Policy) : Except (List PolicyError) Settings :=
-  if policy.errors = [] then .ok policy.settings else .error policy.errors
+/--
+`BrowserPolicy.parse`: the policy of the texts, or each rule that they break.
+Texts that break no rule give values that the constructor checks again, as
+`create` does.
+-/
+def parse (policy : Policy) : Except (List PolicyError) PolicyValue :=
+  if policy.errors = [] then policy.settings.create else .error policy.errors
 
 end Policy
 
@@ -192,11 +225,11 @@ inductive ConfigurationError where
 
 /--
 The fields of a `BrowserConfiguration`, as `create` and the constructor take
-them. A policy here is one that its own constructor built.
+them. A scope and a policy here are ones that their own constructors built.
 -/
 structure Configuration where
   scope : Option Scope
-  policy : Option Settings
+  policy : Option PolicyValue
   maxPendingOperations : Int
   capacityWarningPercent : Int
   deriving DecidableEq, Repr
@@ -209,15 +242,15 @@ def limitErrors (pending percent : Int) : List ConfigurationError :=
     (if percent ≤ 0 ∨ 100 ≤ percent then [.warningPercent] else [])
 
 /-- The policy is present and holds a logout redirect. -/
-def HasRedirect (policy : Option Settings) : Prop :=
-  Present (fun present => ∃ path, present.logoutRedirect = .some (some path)) policy
+def HasRedirect (policy : Option PolicyValue) : Prop :=
+  Present (fun present => ∃ path, present.settings.logoutRedirect = .some (some path)) policy
 
-instance (policy : Option Settings) : Decidable (HasRedirect policy) := by
+instance (policy : Option PolicyValue) : Decidable (HasRedirect policy) := by
   unfold HasRedirect Present
   match policy with
   | none => exact isFalse (fun ⟨_, missing, _⟩ => by cases missing)
   | some present =>
-    match given : present.logoutRedirect with
+    match given : present.settings.logoutRedirect with
     | .some (some path) => exact isTrue ⟨present, rfl, path, given⟩
     | .some none => exact isFalse (fun ⟨_, same, _, has⟩ => by cases same; rw [given] at has; cases has)
     | .none => exact isFalse (fun ⟨_, same, _, has⟩ => by cases same; rw [given] at has; cases has)
@@ -284,15 +317,23 @@ def errors (configuration : ConfigurationText) : List ConfigurationError :=
     Configuration.limitErrors configuration.maxPendingOperations configuration.capacityWarningPercent ++
     configuration.policy.errors.map .policy
 
-/-- What `parse` builds: the scope and the policy as their own factories read them. -/
-def made (configuration : ConfigurationText) : Configuration :=
-  { scope := Scope.parse configuration.scope, policy := some configuration.policy.settings,
+/-- What `parse` builds of a policy: the scope as its own factory reads it, the policy, and the two numbers. -/
+def made (configuration : ConfigurationText) (policy : PolicyValue) : Configuration :=
+  { scope := Scope.parse configuration.scope, policy := some policy,
     maxPendingOperations := configuration.maxPendingOperations,
     capacityWarningPercent := configuration.capacityWarningPercent }
 
-/-- `BrowserConfiguration.parse`: the configuration of the texts, or each rule that they break. -/
+/--
+`BrowserConfiguration.parse`: the configuration of the texts, or each rule
+that they break. Texts that break no rule give the policy that
+`BrowserPolicy.parse` builds of them.
+-/
 def parse (configuration : ConfigurationText) : Except (List ConfigurationError) Configuration :=
-  if configuration.errors = [] then .ok configuration.made else .error configuration.errors
+  if configuration.errors = [] then
+    match configuration.policy.parse with
+    | .ok policy => .ok (configuration.made policy)
+    | .error broken => .error (broken.map .policy)
+  else .error configuration.errors
 
 end ConfigurationText
 

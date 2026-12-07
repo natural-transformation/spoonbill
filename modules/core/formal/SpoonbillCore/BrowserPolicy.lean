@@ -111,14 +111,17 @@ def constructName (value : Option Str) : Option Str :=
 /--
 `equals` of `RegionId` and of `Purpose`: two names of one kind are equal when
 their texts are. A region id never equals a purpose; the model keeps the two
-kinds apart by where it holds them.
+kinds apart by where it holds them. `equals` of `CookieName` and of
+`OriginRelativePath` compares their texts the same way, and the tables ask
+it of both.
 -/
 def sameName (left right : Str) : Bool := left == right
 
 /--
 What `equals` of a region id or a purpose may be given: a name of its own
 kind, or anything else, which includes a name of the other kind, its own
-text and a missing reference.
+text and a missing reference. The same holds for a cookie name and a path: a
+value of its own type, or anything else.
 -/
 inductive NameArgument where
   | name (value : Str)

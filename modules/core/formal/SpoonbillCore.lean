@@ -34,6 +34,7 @@ import SpoonbillCore.BrowserPolicy
 import SpoonbillCore.BrowserPolicy.Configuration
 import SpoonbillCore.BrowserPolicy.Invariants
 import SpoonbillCore.BrowserPolicy.ConfigurationInvariants
+import SpoonbillCore.BrowserPolicy.Errors
 import SpoonbillCore.BrowserPolicy.Names
 import SpoonbillCore.BrowserPolicy.Paths
 import SpoonbillCore.Sha256Digest

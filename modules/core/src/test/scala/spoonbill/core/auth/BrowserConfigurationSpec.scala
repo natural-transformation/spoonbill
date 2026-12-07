@@ -165,4 +165,17 @@ class BrowserConfigurationSpec extends AnyFlatSpec with Matchers {
     }
     an[IllegalArgumentException] should be thrownBy scope.copy(realm = "bad scope")
   }
+
+  "Each rule of a configuration" should "keep its message, and give a rule of the policy the policy's" in {
+    Vector(
+      BrowserConfigurationError.InvalidScope                  -> "Invalid browser provider scope",
+      BrowserConfigurationError.NonPositivePendingOperations  -> "Pending operation capacity must be positive",
+      BrowserConfigurationError.InvalidCapacityWarningPercent -> "Capacity warning percentage must be between 1 and 99",
+      BrowserConfigurationError.MissingPolicy                 -> "Missing browser policy",
+      BrowserConfigurationError.MissingLogoutRedirect         -> "Browser authentication requires a logout redirect"
+    ).foreach((error, message) => withClue(error)(error.message shouldBe message))
+    BrowserPolicyError.values.foreach { error =>
+      withClue(error)(BrowserConfigurationError.Policy(error).message shouldBe error.message)
+    }
+  }
 }
