@@ -45,12 +45,15 @@ test('a named bound, a duration and the last value of a counter move', () => {
   assert.deepEqual(notes(moves('if (value == Long.MaxValue) refused')), ['Long.MaxValue -> (Long.MaxValue - 1L)']);
 });
 
-test('the numbers of the arithmetic move, and the default value of a parameter does not', () => {
+test('the numbers of the arithmetic move, and a parameter default and a serial version do not', () => {
   assert.deepEqual(notes(moves('val MaxLength: Int = 3 + 1 + Other.MaxLength')), ['3 -> 2', '3 -> 4', '1 -> 0', '1 -> 2']);
   assert.deepEqual(notes(moves('Right(value + 1)')), ['1 -> 0', '1 -> 2']);
   assert.deepEqual(notes(moves('def warnings(atPercent: Int = 80): Warnings')), []);
   assert.deepEqual(notes(moves('  retained: Int = 32768,\n  pending: Long = 30\n)')), []);
   assert.deepEqual(notes(moves('val digest = Sha256Digest.ofUtf8("SHA-256")')), []);
+  // The version names the format of a serialized class; the number in its body still moves.
+  assert.deepEqual(notes(moves('@SerialVersionUID(1L)\nfinal class Id(value: Int) { def next = value + 2 }')), ['2 -> 1', '2 -> 3']);
+  assert.deepEqual(notes(moves('@SerialVersionUID( -7L ) final class Id')), []);
 });
 
 test('the bounds of a repetition move, and an interpolation does not', () => {

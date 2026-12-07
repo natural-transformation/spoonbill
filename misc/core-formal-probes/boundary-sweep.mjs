@@ -17,7 +17,9 @@
 //
 // The last line takes the numbers of the arithmetic: the step of a counter,
 // the rounding of a threshold, an index into a text. Default values of
-// parameters are not bounds and stay as they are. Comments are skipped.
+// parameters are not bounds and stay as they are. Neither is the version of a
+// class's serialized form, `@SerialVersionUID(1L)`: it names a format, and no
+// table writes one. Comments are skipped.
 //
 // Every move is made in a copy of the repository under target/core-formal:
 // the sources of the checkout are never written.
@@ -81,11 +83,14 @@ export function moves(text, path = 'Source.scala') {
       each(/\b(Long|Int)\.MaxValue\b/g, (match, at) =>
         add(at, at + match[0].length, `(${match[0]} - 1${match[1] === 'Long' ? 'L' : ''})`));
       // Any other whole number, except the default value of a parameter: `name: Type = 80`
-      // before a comma, a closing bracket or the end of the line.
+      // before a comma, a closing bracket or the end of the line; and except the version of a
+      // serialized form, the number of `@SerialVersionUID(1L)`.
       each(/(?<![\w.])(\d+)(L?)\b(?!\.\d)/g, (match, at) => {
-        const typed = /\w\s*:\s*[\w.\[\]]+\s*=\s*$/.test(text.slice(text.lastIndexOf('\n', at) + 1, at));
+        const before = text.slice(text.lastIndexOf('\n', at) + 1, at);
+        const typed = /\w\s*:\s*[\w.\[\]]+\s*=\s*$/.test(before);
         const alone = /^[ \t]*([,)]|\r?\n|$)/.test(text.slice(at + match[0].length));
-        if (!moved.has(at) && !(typed && alone)) number(match[1], match[2], at);
+        const version = /@SerialVersionUID\(\s*-?\s*$/.test(before);
+        if (!moved.has(at) && !(typed && alone) && !version) number(match[1], match[2], at);
       });
     } else if (/^'[^\\']'$/.test(part)) {
       // A character beside an ordered comparison: the next character, and the one before.
