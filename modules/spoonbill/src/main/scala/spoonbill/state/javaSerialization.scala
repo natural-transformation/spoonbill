@@ -47,6 +47,14 @@ object javaSerialization {
         case _: InvalidClassException =>
           // That means state type was changed
           None
+        case _: ClassCastException =>
+          // So does this: a class with a fixed serial version whose field
+          // cannot hold the value that the stream has for it, such as a text
+          // where the field holds a `DeviceId` now. The stream cannot become a
+          // state of this type, as above. A stream that a class refuses when
+          // it is read back (`InvalidObjectException` from `readResolve`) is
+          // no such case: it reaches the caller.
+          None
       } finally {
         objectStream.close()
         byteStream.close()

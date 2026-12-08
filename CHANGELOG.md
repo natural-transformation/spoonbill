@@ -31,7 +31,11 @@ what an application changes.
   a cast or Java code can no longer give a sensitive presentation a name that
   `parse` refuses, such as an empty one or one with a line break. A name
   equals only a name of its kind with the same text and prints its text. A
-  cast from a `String` now throws `ClassCastException`.
+  cast from a `String` now throws `ClassCastException`. Both stay
+  serializable for a state that Java serialization writes, and one read
+  back from a stream is checked again; a state that 13.x wrote and that
+  holds one does not read back as it was written, and 13.x cannot read one
+  that 14.0 wrote.
 - **The browser slot holds its reservation.** `BrowserSlot` keeps the
   ceremony, the successor and the completion deadline of the replacement that
   reserved it, as `BrowserSlotState.Reserved(predecessor, SlotReservation)`.
@@ -57,6 +61,13 @@ what an application changes.
   `java.net.URI` refused, is accepted. A check in the probes asks a URL
   Standard engine whether a browser sends each accepted origin of the tables
   as written.
+- **A stored value that its field no longer takes reads as no state.**
+  `spoonbill.state.javaSerialization` answered no state for a class whose
+  serial version changed, and threw `ClassCastException` for a class with a
+  fixed `@SerialVersionUID` whose field cannot hold the value that the
+  stream has for it, such as a state of 13.x with a text where 14.0 has an
+  id or a name. It answers no state for that too. A stream that a class refuses when it is read back
+  still throws `InvalidObjectException`.
 
 ### Changes
 

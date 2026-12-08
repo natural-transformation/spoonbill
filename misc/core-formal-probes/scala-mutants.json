@@ -406,8 +406,8 @@
   },
   {
     "file": "sensitive/SensitivePresentation.scala",
-    "from": "override def hashCode(): Int  = value.hashCode\n  override def toString: String = value\n}\n\nobject Purpose {",
-    "to": "override def hashCode(): Int  = System.identityHashCode(this)\n  override def toString: String = value\n}\n\nobject Purpose {"
+    "from": "override def hashCode(): Int  = value.hashCode\n  override def toString: String = value\n\n  // As in `RegionId`: a purpose read back",
+    "to": "override def hashCode(): Int  = System.identityHashCode(this)\n  override def toString: String = value\n\n  // As in `RegionId`: a purpose read back"
   },
   {
     "file": "security/Sha256Digest.scala",

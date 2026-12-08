@@ -316,11 +316,12 @@ exists.
   name ask only that it is present. The models hold these values as ids,
   which is how the Scala code compares them. Nothing here covers code that
   reads a forged value without building a record.
-- **Values read back from a stream.** A device id, a session id and a view
-  key are `Serializable`, so that a state can hold them. Java serialization
-  builds one without its constructor, and `readResolve` then builds it again
-  through `fromString` or `parse`. No model and no table covers that step: no
-  row writes or reads a stream. `ViewKeySpec` tests it. The records are not
+- **Values read back from a stream.** A device id, a session id, a view key,
+  a region id and a purpose are `Serializable`, so that a state can hold
+  them. Java serialization builds one without its constructor, and
+  `readResolve` then builds it again through `fromString` or `parse`. No
+  model and no table covers that step: no row writes or reads a stream.
+  `ViewKeySpec` and `SensitivePresentationSpec` test it. The records are not
   built again: a `ViewFence` or a `ViewOwnership` read back from a stream
   runs no check. Java serialization cannot write a `ViewOwnership` that was
   built, since its `Sha256Digest` is not `Serializable`, but a stream with
