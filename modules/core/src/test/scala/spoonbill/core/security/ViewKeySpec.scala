@@ -1,5 +1,6 @@
 package spoonbill.core.security
 
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, InvalidObjectException, ObjectInputStream, ObjectOutputStream}
 import java.lang.reflect.InvocationTargetException
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -55,19 +56,82 @@ class ViewKeySpec extends AnyFlatSpec with Matchers {
     keys.distinct.size shouldBe pairs.size
   }
 
-  it should "refuse ids that break their rules at its JVM entry" in {
-    // The id types erase to String, so Java code reaches the factory with any strings.
-    val factory = Class.forName("spoonbill.core.security.ViewKey$package$ViewKey$")
-    val module  = factory.getField("MODULE$").get(null)
-    val build   = factory.getMethod("apply", classOf[String], classOf[String])
-    build.invoke(module, "a", "null") shouldBe "1,anull"
-    val invalid: Seq[(String, String)] =
-      Seq(("a", null), (null, "b"), ("", "b"), ("a", ""), ("a", "."), ("a", ".."), ("x" * 129, "b"), ("a", "x" * 61),
-        ("a,b", "c"), ("a", "b:c"))
-    invalid.foreach { (device, session) =>
-      intercept[InvocationTargetException](build.invoke(module, device, session)).getCause shouldBe
-        an[IllegalArgumentException]
+  it should "refuse ids that break their rules at their JVM entry" in {
+    // Scala's `private` does not reach the JVM: Java code can call the three constructors.
+    val newDevice  = classOf[DeviceId].getDeclaredConstructor(classOf[String])
+    val newSession = classOf[SessionId].getDeclaredConstructor(classOf[String])
+    val newKey     = classOf[ViewKey].getDeclaredConstructor(classOf[DeviceId], classOf[SessionId])
+    newKey.newInstance(newDevice.newInstance("a"), newSession.newInstance("null")).value shouldBe "1,anull"
+    val refused: Seq[() => Any] =
+      Seq(null, "", "x" * 129, "a,b", "b:c").map(text => () => newDevice.newInstance(text)) ++
+        Seq(null, "", ".", "..", "x" * 61, "a,b", "b:c").map(text => () => newSession.newInstance(text)) ++
+        Seq(() => newKey.newInstance(null, session("b")), () => newKey.newInstance(device("a"), null))
+    refused.foreach { build =>
+      intercept[InvocationTargetException](build()).getCause shouldBe an[IllegalArgumentException]
     }
+  }
+
+  it should "never take a text for an id or a key" in {
+    // A cast fails at once: the ids and the key are classes, not opaque types over String.
+    a[ClassCastException] should be thrownBy "a".asInstanceOf[DeviceId]
+    a[ClassCastException] should be thrownBy "a".asInstanceOf[SessionId]
+    a[ClassCastException] should be thrownBy "1,ab".asInstanceOf[ViewKey]
+  }
+
+  private def written(value: AnyRef): Array[Byte] = {
+    val bytes = new ByteArrayOutputStream()
+    val out   = new ObjectOutputStream(bytes)
+    try out.writeObject(value)
+    finally out.close()
+    bytes.toByteArray
+  }
+
+  private def read(data: Array[Byte]): AnyRef = {
+    val in = new ObjectInputStream(new ByteArrayInputStream(data))
+    try in.readObject()
+    finally in.close()
+  }
+
+  /** The stream with one text in it replaced by another of the same length. */
+  private def replaced(data: Array[Byte], from: String, to: String): Array[Byte] = {
+    val text = new String(data, "ISO-8859-1")
+    // The text is in the stream exactly once.
+    text.indexOf(from) should be >= 0
+    text.indexOf(from) shouldBe text.lastIndexOf(from)
+    text.replace(from, to).getBytes("ISO-8859-1")
+  }
+
+  "The ids and the key" should "survive Java serialization, as a state that holds them is written that way" in {
+    Seq(device("zzqq"), session("zzqq"), ViewKey(device("zzqq"), session("ab"))).foreach { value =>
+      read(written(value)) shouldBe value
+    }
+  }
+
+  it should "refuse a stream whose text breaks the rule, since reading one back runs no constructor" in {
+    Seq(device("zzqq"), session("zzqq"), ViewKey(device("zzqq"), session("ab"))).foreach { value =>
+      an[InvalidObjectException] should be thrownBy read(replaced(written(value), "zzqq", "zz/q"))
+    }
+    // A key whose length runs past its text: no id is left for the session, so `parse` refuses the key.
+    an[InvalidObjectException] should be thrownBy read(replaced(written(ViewKey(device("zzqq"), session("ab"))), "4,zz", "9,zz"))
+    // A session id of allowed characters that is `..`: the dot rule holds when one is read back too.
+    an[InvalidObjectException] should be thrownBy read(replaced(written(session("qz")), "qz", ".."))
+  }
+
+  it should "equal exactly a value of their own kind with the same text, and print the text" in {
+    device("a") shouldBe device("a")
+    device("a").hashCode shouldBe device("a").hashCode
+    device("a") should not be device("b")
+    session("a") shouldBe session("a")
+    session("a").hashCode shouldBe session("a").hashCode
+    ViewKey(device("a"), session("b")) shouldBe ViewKey(device("a"), session("b"))
+    ViewKey(device("a"), session("b")).hashCode shouldBe ViewKey(device("a"), session("b")).hashCode
+    ViewKey(device("a"), session("b")) should not be ViewKey(device("a"), session("c"))
+    // Neither equals its own text, nor a value of another kind with the same text.
+    (device("a"): Any) should not be "a"
+    (device("a"): Any) should not be session("a")
+    (ViewKey(device("a"), session("b")): Any) should not be "1,ab"
+    Seq(device("a").toString, session("b").toString, ViewKey(device("a"), session("b")).toString) shouldBe
+      Seq("a", "b", "1,ab")
   }
 
   it should "be at most 192 characters, the width of the stored view id columns" in {

@@ -45,25 +45,28 @@ class ViewOwnershipSpec extends AnyFlatSpec with Matchers {
     ).foreach(text => ViewKey.parse(text) shouldBe None)
   }
 
-  "A view fence" should "refuse a missing or malformed view, a missing owner and an epoch below 1" in {
-    // The id types erase on the JVM, where this constructor takes any values.
+  "A view fence" should "refuse a missing view, a missing owner and an epoch below 1" in {
+    // Java code reaches this constructor with any values of its types. A view key is a class that
+    // checked itself when it was built, so a missing one is what is left to refuse.
     val constructor = classOf[ViewFence].getConstructors.head
-    constructor.newInstance("6,deviceview", uuid(1), Long.box(1L)) shouldBe ViewFence(view, owner(1), epoch(1))
-    Seq[(String, UUID, Long)](
+    constructor.newInstance(view, uuid(1), Long.box(1L)) shouldBe ViewFence(view, owner(1), epoch(1))
+    Seq[(ViewKey, UUID, Long)](
       (null, uuid(1), 1L),
-      ("6:deviceview", uuid(1), 1L),
-      ("6,deviceview", null, 1L),
-      ("6,deviceview", uuid(1), 0L),
-      ("6,deviceview", uuid(1), -1L)
+      (view, null, 1L),
+      (view, uuid(1), 0L),
+      (view, uuid(1), -1L)
     ).foreach { (view, owner, epoch) =>
       intercept[InvocationTargetException](constructor.newInstance(view, owner, Long.box(epoch))).getCause shouldBe
         an[IllegalArgumentException]
     }
+    // A text is no view key: the JVM refuses it before the constructor runs.
+    an[IllegalArgumentException] should be thrownBy constructor.newInstance("6,deviceview", uuid(1), Long.box(1L))
     val mirror = summon[deriving.Mirror.ProductOf[ViewFence]]
-    intercept[IllegalArgumentException](mirror.fromProduct(("6:deviceview", uuid(1), 1L)))
+    a[ClassCastException] should be thrownBy mirror.fromProduct(("6,deviceview", uuid(1), 1L))
+    intercept[IllegalArgumentException](mirror.fromProduct((null, uuid(1), 1L)))
     // The mirror unboxes a missing epoch to 0: refused as an explicit 0 is.
-    intercept[IllegalArgumentException](mirror.fromProduct(("6,deviceview", uuid(1), null)))
-    intercept[IllegalArgumentException](mirror.fromProduct(("6,deviceview", uuid(1), 0L)))
+    intercept[IllegalArgumentException](mirror.fromProduct((view, uuid(1), null)))
+    intercept[IllegalArgumentException](mirror.fromProduct((view, uuid(1), 0L)))
   }
 
   "ViewOwnership.firstClaim" should "give a fresh view a fence at the persisted floor, including the last epoch" in {
@@ -155,7 +158,6 @@ class ViewOwnershipSpec extends AnyFlatSpec with Matchers {
   it should "refuse a missing or malformed value" in {
     Seq(
       ViewOwnership.reconstitute(null.asInstanceOf[ViewKey], binding, epoch(1), None),
-      ViewOwnership.reconstitute("6:deviceview".asInstanceOf[ViewKey], binding, epoch(1), None),
       ViewOwnership.reconstitute(view, null, epoch(1), None),
       ViewOwnership.reconstitute(view, binding, (-1L).asInstanceOf[ViewOwnershipEpoch], None),
       ViewOwnership.reconstitute(view, binding, epoch(1), null),
@@ -163,20 +165,21 @@ class ViewOwnershipSpec extends AnyFlatSpec with Matchers {
       // No acquisition gives an owner epoch 0.
       ViewOwnership.reconstitute(view, binding, epoch(0), Some(owner(1)))
     ).foreach(_ shouldBe None)
+    // A text is no view key: the cast itself fails, before any record is read.
+    a[ClassCastException] should be thrownBy "6:deviceview".asInstanceOf[ViewKey]
   }
 
   "The ViewOwnership constructor" should "refuse the same values from the mirror and the JVM" in {
     val mirror = summon[deriving.Mirror.ProductOf[ViewOwnership]]
     mirror.fromProduct((view, binding, epoch(1), None)) shouldBe ViewOwnership.create(view, binding, epoch(1))
     val constructor = classOf[ViewOwnership].getConstructors.head
-    Seq[(String, Sha256Digest, Long, Option[UUID])](
+    Seq[(ViewKey, Sha256Digest, Long, Option[UUID])](
       (null, binding, 1L, None),
-      ("6:deviceview", binding, 1L, None),
-      ("6,deviceview", null, 1L, None),
-      ("6,deviceview", binding, -1L, None),
-      ("6,deviceview", binding, 1L, null),
-      ("6,deviceview", binding, 1L, Some(null)),
-      ("6,deviceview", binding, 0L, Some(uuid(1)))
+      (view, null, 1L, None),
+      (view, binding, -1L, None),
+      (view, binding, 1L, null),
+      (view, binding, 1L, Some(null)),
+      (view, binding, 0L, Some(uuid(1)))
     ).foreach { (view, digest, value, held) =>
       intercept[IllegalArgumentException](mirror.fromProduct((view, digest, value, held)))
       intercept[InvocationTargetException](constructor.newInstance(view, digest, Long.box(value), held)).getCause shouldBe
@@ -186,5 +189,8 @@ class ViewOwnershipSpec extends AnyFlatSpec with Matchers {
     // an unowned one equals one at an explicit 0, so decode through reconstitute.
     intercept[IllegalArgumentException](mirror.fromProduct((view, binding, null, Some(owner(1)))))
     mirror.fromProduct((view, binding, null, None)) shouldBe ViewOwnership.create(view, binding, epoch(0))
+    // A text is no view key, for the mirror and for Java code alike.
+    a[ClassCastException] should be thrownBy mirror.fromProduct(("6,deviceview", binding, 1L, None))
+    an[IllegalArgumentException] should be thrownBy constructor.newInstance("6,deviceview", binding, Long.box(1L), None)
   }
 }

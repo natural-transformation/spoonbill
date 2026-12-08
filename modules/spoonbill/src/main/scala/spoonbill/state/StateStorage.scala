@@ -95,7 +95,7 @@ object StateStorage {
 
     def get(deviceId: DeviceId, sessionId: SessionId): F[StateManager[F]] = {
       def errored = Effect[F]
-        .fail[StateManager[F]](new NoSuchElementException(s"There is no state for $deviceId/$sessionId"))
+        .fail[StateManager[F]](new NoSuchElementException(s"There is no state for ${deviceId.value}/${sessionId.value}"))
       val key = mkKey(deviceId, sessionId)
       cache.get(key) match {
         case None =>

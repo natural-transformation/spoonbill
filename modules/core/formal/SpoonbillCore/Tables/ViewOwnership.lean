@@ -19,13 +19,13 @@ def ownershipError : OwnershipError → String
 def view (value : View) : String := s!"v{value.n}"
 
 /--
-A view key as the JVM passes it, with its text: `null`, `bad` and a text that
-is no key, or the key. The model of the ownership knows one value that is no
-key, and the table gives it each text of `malformedKeys` in turn.
+A view key as the JVM passes it, with its text: `null`, or the key. A key is a
+class that is built from two checked ids or read by `parse`, and no
+constructor takes a text, so a text that is no key cannot arrive. The rows of
+`view-key` ask `parse` about each text of `malformedKeys`.
 -/
 def rawViews : List (RawView × String) :=
-  [(.missing, "null")] ++ malformedKeys.map (fun text => (.malformed, "bad" ++ str text)) ++
-    [(.canonical ⟨1⟩, view ⟨1⟩), (.canonical ⟨2⟩, view ⟨2⟩)]
+  [(.missing, "null"), (.canonical ⟨1⟩, view ⟨1⟩), (.canonical ⟨2⟩, view ⟨2⟩)]
 
 def fence (value : Fence) : String := s!"{view value.view}/{uuid value.owner}/{long value.epoch}"
 

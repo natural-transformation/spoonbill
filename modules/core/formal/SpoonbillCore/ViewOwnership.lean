@@ -9,8 +9,8 @@ its browser binding, its epoch and its owner) and the fence that an owner
 presents.
 
 A view key is a canonical string (`ViewKey.lean`). Ownership only asks whether
-a key is canonical and whether two keys are equal, so here a canonical key is
-a `View`, and a key as the JVM passes it is a `RawView`.
+a key is present and whether two keys are equal, so here a key is a `View`,
+and a key as the JVM passes it is a `RawView`.
 -/
 
 namespace SpoonbillCore.ViewOwnership
@@ -20,14 +20,16 @@ structure View where
   n : Nat
   deriving DecidableEq, Repr
 
-/-- A `ViewKey` as the JVM passes it: the type erases to `String`, so any text can arrive. -/
+/--
+A `ViewKey` as the JVM passes it: a key, or a missing one. A key is a class
+that checked itself when it was built, so no other text can arrive.
+-/
 inductive RawView where
   | missing
-  | malformed
   | canonical (view : View)
   deriving DecidableEq, Repr
 
-/-- `ViewKey.parse(view.value)`: the key when it is canonical. -/
+/-- `view != null`: the key when it is present. -/
 def RawView.clean : RawView → Option View
   | .canonical view => some view
   | _ => none

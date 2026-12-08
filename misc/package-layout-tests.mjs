@@ -86,6 +86,16 @@ test('the id probe finds the id types of 12.0', () => {
   assert.deepEqual(idsOf({...build, ...runtime, ...corePackage, ...typedIds}), {status: 0, output: 'typed-ids', error: ''});
 });
 
+test('the id probe finds the id classes of 14.0', () => {
+  const classIds = {
+    'modules/core/src/main/scala/spoonbill/core/security/ViewKey.scala':
+      'package spoonbill.core.security\n\nfinal class DeviceId private (val value: String) {\n}\n',
+  };
+  assert.deepEqual(idsOf({...build, ...runtime, ...corePackage, ...classIds}), {status: 0, output: 'typed-ids', error: ''});
+  // The real source of the checkout is read the same way.
+  assert.equal(spawnSync('bash', [idScript, fileURLToPath(new URL('..', import.meta.url))], {encoding: 'utf8'}).stdout.trim(), 'typed-ids');
+});
+
 test('the id probe reads string ids in both package layouts', () => {
   // Main between the package move and the id types has the core package but string ids.
   assert.deepEqual(layoutOf({...build, ...runtime, ...corePackage}).output, 'from-12');

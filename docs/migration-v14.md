@@ -158,3 +158,97 @@ every such comparison: `policy.logoutRedirect == Some("/")` and
 `BrowserOrigin` equal only a value of their own type. Compare `value` with
 the text: `policy.bindingCookieName.value == "spoonbill_binding"`,
 `policy.logoutRedirect.map(_.value) == Some("/")`.
+
+## Device ids, session ids and view keys
+
+`DeviceId`, `SessionId` and `ViewKey` in `spoonbill.core.security` are now
+final classes instead of opaque types over `String`. The constructor of an id
+checks the rule of `fromString`, and a key is built from two ids, so neither a
+cast nor Java code can make an id or a key that `fromString` or `parse`
+refuses. Scala code that builds ids with `fromString` or `Qsid.of`, builds keys
+with `ViewKey(deviceId, sessionId)` or `ViewKey.parse`, and reads `value`,
+compiles unchanged. The text of a key, the session id in the page and the
+device cookie stay the same.
+
+| 13.x behaviour | 14.0 behaviour | What to change |
+| --- | --- | --- |
+| A cast such as `"text".asInstanceOf[DeviceId]` made an id or a key of any text | The cast throws `ClassCastException` | Build ids with `DeviceId.fromString`, `SessionId.fromString` or `Qsid.of`, and keys with `ViewKey(deviceId, sessionId)` or `ViewKey.parse`. |
+| Java code passed a `String` where an id or a key was expected, and `ViewKey.apply`, the `Qsid` constructor, `ViewFence` and `ViewOwnership` read it again | Java code passes a `DeviceId`, a `SessionId` or a `ViewKey`. The constructor of an id throws `IllegalArgumentException` for a text that `fromString` refuses, and the four refuse only a missing value | Build ids with `fromString`. |
+| Code compiled against 13.x passed and received the ids and keys as `String`s, in `Qsid`, `StateStorage`, `PresentationStore` and `IdGenerator` among others | It passes and receives the classes | Recompile. |
+| `value` was an extension method | `value` is a member, `value()` from Java | Nothing in Scala. |
+| An id was a `String` at run time, so it equalled its text, and a device id equalled a session id with the same text | An id or a key equals only one of its own kind with the same text | Compare `value` with a text. |
+| An id or a key printed its text | Unchanged: `toString` is the text | Nothing. |
+| An id or a key in a state that Java serialization writes, in development mode or by `StateStorage.fromRepository`, was a `String` | It is serializable as its class, and is checked again when it is read back: a stream with a text that `fromString` or `parse` refuses throws `InvalidObjectException` | Nothing. |
+| A state that 13.x wrote with Java serialization could hold an id, a key or a `Qsid`, or name a class that mentions one | 14.0 does not read a state that holds one back as it was written, and 13.x cannot read one that 14.0 wrote. A state that holds none can fail too. See [States that 13.x stored](#states-that-13x-stored) | Remove such states when you upgrade. That section says when and where. |
+
+The compiler points out a comparison of an id with a text: Scala 3 refuses
+`deviceId == "device"`, as it refused it for the opaque types of 13.x. It does
+not point out every comparison whose answer changes. These compile:
+`deviceId == sessionId`, `Option(deviceId) == Some("device")`,
+`List(deviceId).contains("device")`, `deviceId.equals("device")`, a
+comparison through `Any`, one in Java, and a lookup of an id in a collection
+of texts: `contains` or `remove` of a `java.util.Set[String]`, `get`,
+`containsKey` or `remove` of a `java.util.Map[String, _]`, which all take any
+object, and `contains` of a `List[String]`. In 13.x they answered `true` when
+the texts matched; in 14.0 they answer `false`, and the lookup finds nothing.
+Compare and look up the text: `deviceId.value == "device"`,
+`sessions.contains(sessionId.value)`.
+
+An id given where any value is taken is no text either. The value of
+`access.property(element).set("value", sessionId)` went to the page as a
+quoted text in 13.x; in 14.0 it goes without quotes, the page cannot read
+that message, and the property is not set. Pass the text: `sessionId.value`.
+
+### States that 13.x stored
+
+This is about states written with Java serialization
+(`spoonbill.state.javaSerialization`): by `StateStorage.fromRepository`, by a
+storage of your own, or in development mode.
+
+Java serialization ties a stored state to the classes that its stream names.
+An id or a key is a `String` in a stream of 13.x and a class in a stream of
+14.0.
+
+- A state that **holds** an id, a key or a `Qsid` does not read back in 14.0
+  as it was written, and 13.x cannot read one that 14.0 wrote.
+- A state that holds none **can fail too**, when a class that its stream names
+  has an id or a key in a field, in a method or in a function. The stream
+  names the classes of the state and of its parts. For a function that the
+  state holds, it names the class in which the function was written.
+
+How a state fails depends on those classes. For example:
+
+- **No state.** `javaSerialization` answers no state where the serial version
+  of a class changed. That is so for `Qsid`, and for a class without
+  `@SerialVersionUID` that has a field of type `DeviceId` or a public method
+  that takes or returns an id.
+- **An exception when the state is read.** A field of type `DeviceId` in a
+  class with a fixed `@SerialVersionUID` throws `ClassCastException`. A
+  function of an id, such as the ordering of a `TreeSet[DeviceId]`, can throw
+  `InvalidObjectException`.
+- **A text where the id was.** An id in a `List`, an `Option` or a `Map` reads
+  back as its text. Code that then uses it as an id, such as reading `value`,
+  throws `ClassCastException`. A comparison or a lookup answers `false` or
+  finds nothing.
+
+A state with several such parts can end in any of these ways. 13.x, reading a
+state that 14.0 wrote and that holds one, answers no state or throws.
+
+When you upgrade:
+
+1. Stop every 13.x server. A server that still runs writes the states of its
+   open pages again.
+2. Remove the states that hold an id, a key or a `Qsid`, or that may name a
+   class with one, wherever they are kept: the entries of the repository
+   behind `StateStorage.fromRepository` or of your own storage, and in
+   development mode the files under `target/spoonbill/sessions`, or under
+   `sessions` in the directory that `spoonbill.dev.directory` names. If you
+   are not sure which states those are, remove every state that 13.x stored
+   with Java serialization.
+3. Start 14.0.
+
+If 14.0 has already run on such states, stop it and remove what it stored
+since then as well: a state that 14.0 read and wrote back keeps the texts it
+read. To go back to 13.x, stop the 14.0 servers and remove such states that
+14.0 stored, before 13.x starts. Do not let 13.x and 14.0 servers share such
+states.

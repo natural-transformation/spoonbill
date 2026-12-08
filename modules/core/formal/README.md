@@ -140,12 +140,13 @@ transitions, of any length.
 
 | Id | Invariant | Theorems |
 | --- | --- | --- |
-| E1 | A device id has 1 to 128 allowed characters; a session id has 1 to 60 and is neither `.` nor `..`. An allowed character is an ASCII letter, a digit, or one of `.`, `_`, `~` and `-`. So it is printable, and it is none of the characters that separate or escape in a cookie, a URL path or a file name. No id holds a comma, which ends the length of a key. | `ViewKey.deviceId_some_iff`, `ViewKey.sessionId_some_iff`, `ViewKey.deviceId_shape`, `ViewKey.sessionId_shape`, `ViewKey.allowed_iff`, `ViewKey.allowed_is_plain`, `ViewKey.allowed_ne_comma`, `ViewKey.comma_eq` |
-| E2 | A key has at most 192 characters. | `ViewKey.key_length_le`, `ViewKey.maxLength_eq`, `ViewKey.decimal_length_le`, `ViewKey.apply_some_iff` |
+| E1 | A device id has 1 to 128 allowed characters; a session id has 1 to 60 and is neither `.` nor `..`. An allowed character is an ASCII letter, a digit, or one of `.`, `_`, `~` and `-`. So it is printable, and it is none of the characters that separate or escape in a cookie, a URL path or a file name. No id holds a comma, which ends the length of a key. The constructor of each id, as Java code can call it, builds exactly the ids that `fromString` returns and refuses every other text, a missing one too. | `ViewKey.deviceId_some_iff`, `ViewKey.sessionId_some_iff`, `ViewKey.deviceId_shape`, `ViewKey.sessionId_shape`, `ViewKey.allowed_iff`, `ViewKey.allowed_is_plain`, `ViewKey.allowed_ne_comma`, `ViewKey.comma_eq` |
+| E2 | A key has at most 192 characters. The key's constructor, as Java code can call it, builds the key of any two ids and refuses a missing one. | `ViewKey.key_length_le`, `ViewKey.maxLength_eq`, `ViewKey.decimal_length_le`, `ViewKey.apply_some_iff` |
 | E3 | No two pairs of ids give the same key. | `ViewKey.key_injective`, `ViewKey.decimal_injective`, `ViewKey.append_comma_inj` |
 | E4 | `parse` reads back every key that `apply` builds. | `ViewKey.parse_key`, `ViewKey.asciiToInt_readsLengths`, `ViewKey.apply_some_iff` |
 | E5 | `parse` accepts only what `apply` builds, and returns the text itself: a view has one stored form. | `ViewKey.parse_closed`, `ViewKey.parse_some_iff`, `ViewKey.parse_idempotent` |
-| E6 | Where `parse` builds a key, `apply` accepts the ids, so its check never throws there. | `ViewKey.apply_of_valid`, `ViewKey.apply_some_iff` |
+| E6 | Where `parse` builds a key, the two texts it reads are ids, so building the key from them never throws there. | `ViewKey.parse_closed`, `ViewKey.apply_of_valid`, `ViewKey.apply_some_iff` |
+| E7 | Two device ids, two session ids or two keys are equal exactly when their texts are, case included. None equals a value of another kind, its own text or a missing reference. | `ViewKey.sameId_iff`, `ViewKey.idEqualsAny_iff` |
 
 ### F. View ownership
 
@@ -304,13 +305,26 @@ exists.
 - **Cryptography and timing.** That `Sha256Digest.ofUtf8` computes SHA-256, and
   that comparing two digests takes constant time, are properties of
   `MessageDigest`.
-- **Casts around an opaque type.** A cast can forge a counter or an id. The
-  records check their fields in the constructor for that reason, and the models
-  cover those checks. A region id and a purpose are classes, not opaque types:
-  a cast cannot make one from a text, and their constructors check the name
-  (M5). So a presentation asks only that both are present. The models hold
-  these two names as ids, which is how the Scala code compares them. Nothing
-  here covers code that reads a forged value without building a record.
+- **Casts around an opaque type.** A cast can forge a counter or an id that
+  is an opaque type over a number or a UUID. The records check their fields in
+  the constructor for that reason, and the models cover those checks. A device
+  id, a session id, a view key, a region id and a purpose are classes, not
+  opaque types: a cast cannot make one from a text. The constructors of the
+  ids and of the names check the text (E1, M5), and the key's constructor
+  takes two such ids and refuses a missing one (E2). So a key is built from
+  two ids without reading them again, and the records that hold a key or a
+  name ask only that it is present. The models hold these values as ids,
+  which is how the Scala code compares them. Nothing here covers code that
+  reads a forged value without building a record.
+- **Values read back from a stream.** A device id, a session id and a view
+  key are `Serializable`, so that a state can hold them. Java serialization
+  builds one without its constructor, and `readResolve` then builds it again
+  through `fromString` or `parse`. No model and no table covers that step: no
+  row writes or reads a stream. `ViewKeySpec` tests it. The records are not
+  built again: a `ViewFence` or a `ViewOwnership` read back from a stream
+  runs no check. Java serialization cannot write a `ViewOwnership` that was
+  built, since its `Sha256Digest` is not `Serializable`, but a stream with
+  the digest left out reads back.
 - **What a browser sends.** M2 states the rule in numbers and characters, and
   M6 the computing parts on examples. No model here is a model of the URL
   Standard: that a browser sends every accepted text as it is written is

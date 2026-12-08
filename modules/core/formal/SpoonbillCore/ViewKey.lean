@@ -6,6 +6,11 @@ import SpoonbillCore.Prelude
 Model of `ViewKey.scala`: the device id, the session id and the key that is
 built from both, `<length of the device id>,<device id><session id>`.
 
+The three are classes. The constructor of an id checks the rule that
+`fromString` answers, and the key's constructor refuses a missing id, so a
+key built from texts through these constructors is built exactly where the
+model's `apply` gives one.
+
 A text is a `Str`: the UTF-16 code units of a JVM string.
 
 `parse` reads the length with `String.toIntOption`. The model takes that
@@ -43,13 +48,13 @@ instance (text : Str) : Decidable (IsDeviceId text) := by unfold IsDeviceId; inf
 
 instance (text : Str) : Decidable (IsSessionId text) := by unfold IsSessionId; infer_instance
 
-/-- `DeviceId.fromString`. A missing text is `none`. -/
+/-- `DeviceId.fromString`, and the constructor that Java code can call, which throws where this is `none`. A missing text is `none`. -/
 def deviceId (value : Option Str) : Option Str :=
   match value with
   | none => none
   | some text => if IsDeviceId text then some text else none
 
-/-- `SessionId.fromString`. A missing text is `none`. -/
+/-- `SessionId.fromString`, and the constructor that Java code can call, which throws where this is `none`. A missing text is `none`. -/
 def sessionId (value : Option Str) : Option Str :=
   match value with
   | none => none
@@ -67,7 +72,11 @@ def decimal (n : Nat) : Str :=
 /-- The text of a key: the length of the device id, a comma, then both ids. -/
 def key (device session : Str) : Str := decimal device.length ++ comma :: (device ++ session)
 
-/-- `ViewKey.apply`: `none` when it throws `IllegalArgumentException` for an id that is not valid. -/
+/--
+`ViewKey.apply` of two ids that their constructors build from these texts:
+`none` when a constructor throws `IllegalArgumentException` for a text that is
+no id, or `apply` throws it for a missing id.
+-/
 def apply (device session : Option Str) : Option Str :=
   match deviceId device, sessionId session with
   | some device, some session => some (key device session)
@@ -102,5 +111,27 @@ def parse (toInt : Str → Option Int) (value : Option Str) : Option Str :=
           match deviceId (some (rest.take length.toNat)), sessionId (some (rest.drop length.toNat)) with
           | some device, some session => if key device session = text then some (key device session) else none
           | _, _ => none
+
+/--
+`equals` of `DeviceId`, of `SessionId` and of `ViewKey`: two values of one kind
+are equal when their texts are. A device id never equals a session id or a key;
+the model keeps the kinds apart by where it holds them.
+-/
+def sameId (left right : Str) : Bool := left == right
+
+/--
+What `equals` of an id or a key may be given: a value of its own kind, or
+anything else, which includes a value of another kind, its own text and a
+missing reference.
+-/
+inductive IdArgument where
+  | value (text : Str)
+  | other
+  deriving DecidableEq, Repr
+
+/-- `equals` for any argument: an id or a key equals nothing that is no value of its kind. -/
+def idEqualsAny (text : Str) : IdArgument → Bool
+  | .value other => sameId text other
+  | .other => false
 
 end SpoonbillCore.ViewKey

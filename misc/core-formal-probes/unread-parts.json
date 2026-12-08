@@ -292,5 +292,12 @@
     "parts": ["1/1#characters", "1/2#characters", "2/1#characters", "2/2#characters", "2/3#characters", "2/6#characters"],
     "state": "some characters never decide",
     "why": "A configuration takes a scope and a policy that their own constructors checked, and holds each whole: `create` asks only whether the scope is present, and whether the policy is present and holds a redirect. The rows of `scope` in `browser-policy` and of `policyCreate` here ask about each of their parts. A factory that kept another scope or policy than it was given answers `changed`."
+  },
+  {
+    "table": "view-key",
+    "operation": "newViewKey",
+    "parts": ["1#characters", "2#characters"],
+    "state": "some characters never decide",
+    "why": "The key's constructor takes two ids that their own constructors checked, and asks only whether each is present. The rows of `newDeviceId` and `newSessionId` ask about every character in the first and the last place of an id, and the rows of `apply` build keys from those ids."
   }
 ]

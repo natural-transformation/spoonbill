@@ -22,13 +22,11 @@ import spoonbill.core.security.{DeviceId, SessionId, ViewKey}
  * Qualified Session Identifier
  */
 case class Qsid(deviceId: DeviceId, sessionId: SessionId) {
-  // The id types do not reach the JVM: Java code and the case class mirror
-  // (`fromProduct`) can pass any strings. So the constructor checks both again.
+  // Java code and the case class mirror (`fromProduct`) can pass a missing id.
+  // Each id is a class that checked its rule when it was made, so only a
+  // missing one is left to refuse.
   locally {
-    require(
-      DeviceId.fromString(deviceId.value).isDefined && SessionId.fromString(sessionId.value).isDefined,
-      "Not a qualified session id"
-    )
+    require(deviceId != null && sessionId != null, "Not a qualified session id")
   }
 
   /** The key of this view in state storage and in the browser authentication providers. */
@@ -36,7 +34,7 @@ case class Qsid(deviceId: DeviceId, sessionId: SessionId) {
 
   // For messages only. Two pairs can print the same: use `viewKey` as a key.
   override lazy val toString: String =
-    s"$deviceId-$sessionId"
+    s"${deviceId.value}-${sessionId.value}"
 }
 
 object Qsid {

@@ -355,4 +355,25 @@ theorem asciiToInt_readsLengths : ReadsLengths asciiToInt := by
           (48 + n % 10 - 48) = n := by omega
       rw [value, if_pos (by omega)]
 
+/-! ## E7: equality -/
+
+/-- Two device ids, two session ids or two keys are equal exactly when their texts are. -/
+theorem sameId_iff {left right : Str} : sameId left right = true ↔ left = right := by
+  simp [sameId]
+
+/--
+An id or a key equals an argument only when that is a value of its kind with
+the same text: never a value of another kind, its own text or a missing
+reference.
+-/
+theorem idEqualsAny_iff {text : Str} {argument : IdArgument} :
+    idEqualsAny text argument = true ↔ argument = .value text := by
+  cases argument with
+  | value other =>
+    simp only [idEqualsAny, sameId_iff]
+    constructor
+    · intro same; rw [same]
+    · intro same; cases same; rfl
+  | other => simp [idEqualsAny]
+
 end SpoonbillCore.ViewKey

@@ -26,6 +26,15 @@ test('ambient runtime APIs and qualified calls cannot enter core', () => {
   ]) assert.ok(violations(value).length > 0, value);
 });
 
+test('a serializable value may refuse a stream, and the rest of java.io stays out of core', () => {
+  assert.deepEqual(violations('private def readResolve(): AnyRef = throw new java.io.InvalidObjectException("Not an id")'), []);
+  assert.deepEqual(violations('import java.io.InvalidObjectException'), []);
+  for (const value of [
+    'java.io.File', 'import java.io.{File, InvalidObjectException}', 'new java.io.ObjectOutputStream(out)',
+    'java.io.InvalidObjectExceptions', 'import java.io._',
+  ]) assert.ok(violations(value).length > 0, value);
+});
+
 test('a machine may live in the standalone package but refuses the standalone runtime', () => {
   assert.deepEqual(violations('package spoonbill.standalone\nobject SetupInputMachine { case class State(open: Boolean) }'), []);
   for (const source of [
