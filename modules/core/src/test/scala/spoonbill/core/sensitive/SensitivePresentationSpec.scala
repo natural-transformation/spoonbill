@@ -1,5 +1,6 @@
 package spoonbill.core.sensitive
 
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, InvalidObjectException, ObjectInputStream, ObjectOutputStream, ObjectStreamClass}
 import java.time.Instant
 import java.util.UUID
 import org.scalatest.flatspec.AnyFlatSpec
@@ -169,5 +170,46 @@ class SensitivePresentationSpec extends AnyFlatSpec with Matchers {
     region.value shouldBe "recovery"
     region.toString shouldBe "recovery"
     s"$purpose" shouldBe "mfa.recovery-codes"
+  }
+
+  private val names = Vector[AnyRef](accepted(RegionId.parse("recovery")), accepted(Purpose.parse("recovery")))
+
+  /**
+   * The value as Java serialization writes it. `text` gives what is written in
+   * the place of the name's own text, as a stream that was changed would hold.
+   */
+  private def written(value: AnyRef, text: String => String = identity): Array[Byte] = {
+    val bytes = new ByteArrayOutputStream()
+    val out = new ObjectOutputStream(bytes) {
+      enableReplaceObject(true)
+      override def replaceObject(part: AnyRef): AnyRef = part match {
+        case name: String => text(name)
+        case other        => other
+      }
+    }
+    try out.writeObject(value)
+    finally out.close()
+    bytes.toByteArray
+  }
+
+  private def read(data: Array[Byte]): AnyRef = {
+    val in = new ObjectInputStream(new ByteArrayInputStream(data))
+    try in.readObject()
+    finally in.close()
+  }
+
+  it should "survive Java serialization, as a state that holds them is written that way" in {
+    names.foreach(name => read(written(name)) shouldBe name)
+    // A fixed serial version: a change of either class that keeps its one
+    // field leaves the stored states readable.
+    ObjectStreamClass.lookup(classOf[RegionId]).getSerialVersionUID shouldBe 1L
+    ObjectStreamClass.lookup(classOf[Purpose]).getSerialVersionUID shouldBe 1L
+  }
+
+  it should "refuse a stream whose name parse refuses, since reading one back runs no constructor" in {
+    for {
+      name <- names
+      text <- Vector[String]("", "BAD\nNAME", null)
+    } an[InvalidObjectException] should be thrownBy read(written(name, _ => text))
   }
 }

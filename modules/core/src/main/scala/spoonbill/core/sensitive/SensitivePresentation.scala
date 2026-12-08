@@ -11,7 +11,8 @@ import spoonbill.core.security.Identifiers.ConnectionId
  * that `parse` refuses. Two region ids are equal when their names are, and the
  * text of one is its name.
  */
-final class RegionId private (val value: String) {
+@SerialVersionUID(1L)
+final class RegionId private (val value: String) extends Serializable {
   // Scala's `private` does not reach the JVM: Java code can call this
   // constructor. So it checks the rule that `parse` reports as a value.
   require(Names.valid(value), "Not a region id")
@@ -22,6 +23,13 @@ final class RegionId private (val value: String) {
   }
   override def hashCode(): Int  = value.hashCode
   override def toString: String = value
+
+  // A state may hold a region id and be written with Java serialization, as it
+  // could when a name was a `String`. Reading one back does not run the
+  // constructor, so the name is built again by `parse`: a stream with a name
+  // that breaks the rule is refused.
+  private def readResolve(): AnyRef =
+    RegionId.parse(value).getOrElse(throw new java.io.InvalidObjectException("Not a region id"))
 }
 
 object RegionId {
@@ -33,7 +41,8 @@ object RegionId {
  * What a sensitive presentation is for. A class for the same reason as
  * `RegionId`, with the same rule; a purpose never equals a region id.
  */
-final class Purpose private (val value: String) {
+@SerialVersionUID(1L)
+final class Purpose private (val value: String) extends Serializable {
   // As in `RegionId`: Java code can call this constructor.
   require(Names.valid(value), "Not a purpose")
 
@@ -43,6 +52,10 @@ final class Purpose private (val value: String) {
   }
   override def hashCode(): Int  = value.hashCode
   override def toString: String = value
+
+  // As in `RegionId`: a purpose read back from a stream is built again.
+  private def readResolve(): AnyRef =
+    Purpose.parse(value).getOrElse(throw new java.io.InvalidObjectException("Not a purpose"))
 }
 
 object Purpose {
