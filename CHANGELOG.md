@@ -68,6 +68,11 @@ what an application changes.
   stream has for it, such as a state of 13.x with a text where 14.0 has an
   id or a name. It answers no state for that too. A stream that a class refuses when it is read back
   still throws `InvalidObjectException`.
+- **A heartbeat limit below 2 is refused.** `SpoonbillServiceConfig` throws
+  `IllegalArgumentException` for a `heartbeatLimit` below 2. With 1 a page
+  reached the limit at its first heartbeat interval and reloaded without
+  ever sending a heartbeat; with 0 or less the page had no limit. The
+  parameter now says what the limit counts.
 
 ### Changes
 

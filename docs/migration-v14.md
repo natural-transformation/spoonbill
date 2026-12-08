@@ -268,3 +268,18 @@ since then as well: a state that 14.0 read and wrote back keeps the texts it
 read. To go back to 13.x, stop the 14.0 servers and remove such states that
 14.0 stored, before 13.x starts. Do not let 13.x and 14.0 servers share such
 states.
+
+## The heartbeat limit is at least 2
+
+A page counts its heartbeats that have no reply yet; on long polling, one
+whose request failed is not counted. At each `heartbeatInterval` it adds one:
+below `heartbeatLimit` it sends that heartbeat, and at the limit it reloads
+instead (a long-polling page polls again first). With a limit of 1 the page
+reached the limit at its first interval, so it never sent a heartbeat: a
+WebSocket page reloaded then, and a long-polling page polled again and
+reloaded at the next interval. A limit of 0 or less was no limit on the page,
+while the server still answered each heartbeat. 14.0 refuses such limits.
+
+| 13.x | 14.0 | What to change |
+| --- | --- | --- |
+| `SpoonbillServiceConfig` took any `heartbeatLimit = Some(n)` | A limit below 2 throws `IllegalArgumentException` when the configuration is built | Use `Some(2)`, the default, or more. For what 0 or less did, use a large limit such as `Some(Int.MaxValue)`. `None` is no limit as well, but the server then does not answer heartbeats, so a long-polling page whose link came back hides its connection-lost notice only when a frame, or the end of `longPollingWait`, answers its poll. |

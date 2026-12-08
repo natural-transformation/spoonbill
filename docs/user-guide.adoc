@@ -1036,8 +1036,14 @@ assets. See {code}modules/spoonbill/src/main/scala/spoonbill/server/SpoonbillSer
 
 === Connections and operations
 
-The default heartbeat interval is five seconds and the default limit is two
-unanswered heartbeats. `heartbeatInterval` and `heartbeatLimit` configure this;
+The default heartbeat interval is five seconds and the default limit is 2: a
+WebSocket page sends a heartbeat, and reloads at the next interval if no reply
+has come. A long-polling page polls again first, and reloads at the next limit
+if still no reply has come; while its link is down it shows the
+connection-lost notice instead of reloading. From 14.0, a limit below 2 is
+refused: see
+link:migration-v14.md#the-heartbeat-limit-is-at-least-2[the 14.0 migration guide].
+`heartbeatInterval` and `heartbeatLimit` configure this;
 `None` disables the client's unanswered-heartbeat limit and server heartbeat
 replies, while the client continues sending heartbeats. Client connection loss
 can lead to reconnect or reload. A recovered guarded view must reauthorize and

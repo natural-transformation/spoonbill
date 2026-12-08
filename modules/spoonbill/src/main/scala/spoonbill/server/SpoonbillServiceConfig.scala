@@ -42,6 +42,19 @@ case class SpoonbillServiceConfig[F[_], S, M](
   recovery: PartialFunction[Throwable, S => S] = PartialFunction.empty[Throwable, S => S],
   sessionIdleTimeout: FiniteDuration = 60.seconds,
   delayedRender: FiniteDuration = 0.seconds,
+  // The page counts its heartbeats that have no reply yet. At each
+  // heartbeatInterval it adds one: below the limit it sends that heartbeat,
+  // and at the limit it reloads instead. A reply takes one off the count.
+  // So with the default, 2, a WebSocket page sends a heartbeat and reloads
+  // at the next interval if no reply has come. A long-polling page first
+  // polls again at the limit, and reloads at the next limit unless a reply
+  // came or a heartbeat failed in between. A heartbeat fails when its
+  // request fails or is still open at the next interval. It is not counted:
+  // it is a failed poll, so a page whose link is down shows the
+  // connection-lost notice and does not reload. A limit below 2 is refused:
+  // with 1 the page would reload without ever sending a heartbeat. `None`
+  // turns the limit off: the page still sends heartbeats, and the server
+  // does not answer them.
   heartbeatLimit: Option[Int] = Some(2),
   presetIds: Boolean = false,
   webSocketEnabled: Boolean = true,
@@ -55,7 +68,11 @@ case class SpoonbillServiceConfig[F[_], S, M](
   // 204. Never more than half of sessionIdleTimeout. A proxy whose read timeout
   // is shorter than this wait breaks long polling: set this below it.
   longPollingWait: FiniteDuration = 15.seconds
-)(implicit val executionContext: ExecutionContext)
+)(implicit val executionContext: ExecutionContext) {
+  // The constructor runs for `apply`, `new` and `copy`, so a configuration
+  // with a heartbeat limit below 2 fails when it is built.
+  require(heartbeatLimit.forall(_ >= 2), "heartbeatLimit must be None or at least 2")
+}
 
 object SpoonbillServiceConfig {
 
