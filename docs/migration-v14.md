@@ -186,6 +186,15 @@ The compiler points out a comparison of an id with a text: Scala 3 refuses
 not point out every comparison whose answer changes. These compile:
 `deviceId == sessionId`, `Option(deviceId) == Some("device")`,
 `List(deviceId).contains("device")`, `deviceId.equals("device")`, a
-comparison through `Any`, and one in Java. In
-13.x they answered `true` when the texts matched; in 14.0 they answer
-`false`. Compare `value` with the text: `deviceId.value == "device"`.
+comparison through `Any`, one in Java, and a lookup of an id in a collection
+of texts: `contains` or `remove` of a `java.util.Set[String]`, `get`,
+`containsKey` or `remove` of a `java.util.Map[String, _]`, which all take any
+object, and `contains` of a `List[String]`. In 13.x they answered `true` when
+the texts matched; in 14.0 they answer `false`, and the lookup finds nothing.
+Compare and look up the text: `deviceId.value == "device"`,
+`sessions.contains(sessionId.value)`.
+
+An id given where any value is taken is no text either. The value of
+`access.property(element).set("value", sessionId)` went to the page as a
+quoted text in 13.x; in 14.0 it goes without quotes, the page cannot read
+that message, and the property is not set. Pass the text: `sessionId.value`.

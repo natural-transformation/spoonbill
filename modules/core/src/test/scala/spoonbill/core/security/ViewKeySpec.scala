@@ -95,6 +95,8 @@ class ViewKeySpec extends AnyFlatSpec with Matchers {
   /** The stream with one text in it replaced by another of the same length. */
   private def replaced(data: Array[Byte], from: String, to: String): Array[Byte] = {
     val text = new String(data, "ISO-8859-1")
+    // The text is in the stream exactly once.
+    text.indexOf(from) should be >= 0
     text.indexOf(from) shouldBe text.lastIndexOf(from)
     text.replace(from, to).getBytes("ISO-8859-1")
   }
@@ -111,6 +113,8 @@ class ViewKeySpec extends AnyFlatSpec with Matchers {
     }
     // A key whose length runs past its text: no id is left for the session, so `parse` refuses the key.
     an[InvalidObjectException] should be thrownBy read(replaced(written(ViewKey(device("zzqq"), session("ab"))), "4,zz", "9,zz"))
+    // A session id of allowed characters that is `..`: the dot rule holds when one is read back too.
+    an[InvalidObjectException] should be thrownBy read(replaced(written(session("qz")), "qz", ".."))
   }
 
   it should "equal exactly a value of their own kind with the same text, and print the text" in {
