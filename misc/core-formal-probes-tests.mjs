@@ -295,7 +295,10 @@ test('an error at a documentation comment, or at a blank line, belongs to the de
     'theorem fourth : 3 = 3 := rfl',                                       // 11
     '',                                                                    // 12
     'theorem fifth : 4 = 4 := rfl',                                        // 13
-    '/-- A comment at the end of the file. -/',                            // 14
+    '/-- A comment of two lines,',                                         // 14
+    '    as the proofs of the library write most of theirs. -/',           // 15
+    'theorem sixth : 5 = 5 := rfl',                                        // 16
+    '/-- A comment at the end of the file. -/',                            // 17
   ].join('\n');
   const broken = (...lines) => brokenTheorems(lines.map(leanError).join('\n'), () => source);
   // The theorem by rfl is named once, and the theorem above its comment is not named.
@@ -304,8 +307,13 @@ test('an error at a documentation comment, or at a blank line, belongs to the de
   assert.deepEqual(broken(6), []);
   assert.deepEqual(broken(9), ['fourth']);
   assert.deepEqual(broken(12), ['fifth']);
-  assert.deepEqual(broken(14), []);
+  // Lean reports at the first line of a comment; a line inside it reads the same.
+  assert.deepEqual(broken(14), ['sixth']);
+  assert.deepEqual(broken(15), ['sixth']);
+  assert.deepEqual(broken(17), []);
   assert.deepEqual(broken(99), []);
+  // Lean counts lines from 1, so no declaration holds a line 0.
+  assert.deepEqual(broken(0), []);
 });
 
 test('a record of a model change says whether the change builds, and the other outcome fails the run', () => {
