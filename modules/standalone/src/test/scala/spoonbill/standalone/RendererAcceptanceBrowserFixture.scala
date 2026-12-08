@@ -78,13 +78,16 @@ object RendererAcceptanceBrowserFixture {
     private val forgotten                                   = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
     override private[spoonbill] def localToProcess: Boolean = true
     def forget(session: String): Unit                       = { forgotten.add(session); () }
+    // The set holds texts, and its `contains` and `remove` take any object: a
+    // session id, which equals no text, would never be found. So it asks for
+    // the id's text.
     def exists(device: DeviceId, session: SessionId): Future[Boolean] =
-      if (forgotten.contains(session)) Future.successful(false) else underlying.exists(device, session)
+      if (forgotten.contains(session.value)) Future.successful(false) else underlying.exists(device, session)
     def get(device: DeviceId, session: SessionId): Future[StateManager[Future]] =
-      if (forgotten.contains(session)) Future.failed(new NoSuchElementException("Forgotten by the fixture"))
+      if (forgotten.contains(session.value)) Future.failed(new NoSuchElementException("Forgotten by the fixture"))
       else underlying.get(device, session)
     def create(device: DeviceId, session: SessionId, state: Int): Future[StateManager[Future]] = {
-      forgotten.remove(session)
+      forgotten.remove(session.value)
       underlying.create(device, session, state)
     }
     def remove(device: DeviceId, session: SessionId): Unit = underlying.remove(device, session)
