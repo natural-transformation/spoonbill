@@ -98,7 +98,8 @@ what an application changes.
   page and the cookies stay the same. A cast from a `String` now throws
   `ClassCastException`. The three stay serializable for a state that Java
   serialization writes, and one read back from a stream is checked again; a
-  state that 13.x wrote and that holds one cannot be read by 14.0.
+  state that 13.x wrote and that holds one does not read back as it was
+  written, and 13.x cannot read one that 14.0 wrote.
 
 The Lean models of `modules/core` hold these checks, with a theorem for each
 and rows in the decision tables.
