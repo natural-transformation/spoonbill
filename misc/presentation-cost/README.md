@@ -74,3 +74,9 @@ fifth snapshot screen's slow baseline must not be described as a universal 2×
 improvement. The final complete comparison observes snapshot throughput 99.7%
 of its paired fast baseline, equal allocation and equal quantized p99. The other
 four workloads also pass; all evidence remains available for review.
+
+In 14.0.0, the change that made `DeviceId`, `SessionId` and `ViewKey` classes
+was measured with this fixture, the guarded-session benchmark and the event-latency
+harness under a bar declared before the first run.
+[Its record](evidence/2026-12-07-checked-view-ids.json) holds the bar, the medians,
+the artifact hashes and the hashes of the recordings of both collections.

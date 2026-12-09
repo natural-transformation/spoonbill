@@ -1,9 +1,18 @@
 # Changelog
 
-## Unreleased
+## 14.0.0 — 2026-12-09
 
-Development of 14.0.0. The [14.0 migration guide](docs/migration-v14.md) lists
-what an application changes.
+Spoonbill 14.0.0 makes the core's ids, keys, names and records check
+themselves and holds the browser settings in one checked `BrowserPolicy`. It
+refuses at start an allowed origin in another spelling than a browser sends,
+such as a default port or upper case, and, on purpose, a host with a last full
+stop or a name longer than DNS allows, which 13.x accepted. It also refuses a
+heartbeat limit below 2. Upgrade all Spoonbill modules together, recompile,
+and follow the [14.0 migration guide](docs/migration-v14.md).
+Before 14.0 starts, stop every 13.x server and remove the states that 13.x
+stored with Java serialization and that hold an id, a key or a name, or name a
+class with one; if you are not sure which, remove them all: see
+[States that 13.x stored](docs/migration-v14.md#states-that-13x-stored).
 
 ### Fixes
 
@@ -54,9 +63,12 @@ what an application changes.
   a lower-case scheme and host, a port only when it is not the default and
   without a leading zero, an IPv4 address as four decimal octets, an IPv6
   address in its shortest form. Configurations with `https://app.example:443`,
-  `https://APP.example`, `https://app.example.` or a non-canonical IP address
-  started and then refused every browser; they are refused at start now, as
-  are a label of more than 63 characters and a host of more than 253.
+  `https://APP.example` or an IP address in a form a browser does not send,
+  such as `https://0127.0.0.1` or `https://[::01]`, started and then refused
+  every browser; they are refused at start now. So are, on purpose,
+  `https://app.example.`, which a browser on that host sends but which is
+  another origin than `https://app.example`, a label of more than 63
+  characters and a host of more than 253.
   `https://host.3com`, which
   `java.net.URI` refused, is accepted. A check in the probes asks a URL
   Standard engine whether a browser sends each accepted origin of the tables
@@ -115,10 +127,25 @@ what an application changes.
   `ClassCastException`. The three stay serializable for a state that Java
   serialization writes, and one read back from a stream is checked again; a
   state that 13.x wrote and that holds one does not read back as it was
-  written, and 13.x cannot read one that 14.0 wrote.
+  written, and 13.x cannot read one that 14.0 wrote. The change met its
+  declared performance bar; the
+  [evidence](misc/presentation-cost/evidence/2026-12-07-checked-view-ids.json)
+  holds the bar, the medians, the artifact hashes and the hashes of the
+  recordings of both collections.
 
 The Lean models of `modules/core` hold these checks, with a theorem for each
 and rows in the decision tables.
+
+### Known limitations, now documented
+
+- On Cats Effect 2 and Monix a cancellation runs the finalizer of
+  `Effect.guarantee` at once, without waiting for uncancelable work, so such a
+  finalizer cannot end mutual exclusion there. `Effect` and both instances say
+  so; the Cats Effect 3 and ZIO instances wait.
+- On a WebSocket, an unguarded page, or a guarded view that is not recovered,
+  can miss a frame when its connection breaks. It then shows an older state
+  after it reconnects, while its clicks run the handlers of the newer one. The
+  user guide's section on connections says so; a reload brings the page back.
 
 ## 13.0.0 — 2026-12-03
 

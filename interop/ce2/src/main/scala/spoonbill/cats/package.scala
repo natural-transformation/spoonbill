@@ -26,6 +26,12 @@ import scala.util.Try
 
 package object cats {
 
+  /**
+   * The Cats Effect 2 instance. A cancellation of an `IO` does not wait for
+   * uncancelable work: it returns at once and runs the finalizers of
+   * `guarantee` at once, while the uncancelable task goes on. So the finalizer
+   * of `guarantee` can run before its task settles; see `Effect.guarantee`.
+   */
   implicit object IOEffect extends KEffect[IO] {
 
     private val cs = TrieMap.empty[ExecutionContext, ContextShift[IO]]

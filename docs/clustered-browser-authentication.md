@@ -1,6 +1,6 @@
 # Shared PostgreSQL browser authentication
 
-Spoonbill 13.0.0 supports an opt-in shared-store mode through the ordinary
+Spoonbill 14.0.0 supports an opt-in shared-store mode through the ordinary
 `JdbcBrowserPersistence` / `BrowserAuthentication` integration. Multiple web
 processes can use the same realm, cookie namespace, host database and credential
 vault. Each physical view has one current database owner. A reconnect claims a
@@ -12,15 +12,16 @@ Shared-store mode has been available since 5.0.0. Existing single-owner
 applications keep their explicit exclusive mode and do not acquire the clustered
 snapshot cost unless they opt into it.
 
-For current applications, use matching **13.0.0** Spoonbill modules, the
+For current applications, use matching **14.0.0** Spoonbill modules, the
 [browser authentication guide](browser-authentication.md), and the
-[12.0 migration guide](migration-v12.md). Recompile custom integrations before
+[14.0 migration guide](migration-v14.md); deployments older than 12 apply the
+[12.0 migration guide](migration-v12.md) first. Recompile custom integrations before
 running the correctness fixture below. Release-specific measurements in the
 [v5 validation report](browser-auth-v5-validation.md),
 [5.0 snapshot testing guide](migration-testing-5.0.0-snapshot.md),
 [4.1 snapshot validation report](clustered-browser-authentication-validation.md),
 and [consumer feedback](snapshot-4.1.0-consumer-feedback.md) remain historical
-records; they are not performance acceptance evidence for 13.0.0.
+records; they are not performance acceptance evidence for 14.0.0.
 
 ## External payload storage
 
@@ -33,7 +34,7 @@ payloads whose placement or size justifies the cost; it does not remove
 PostgreSQL from a deployment that keeps the JDBC authority provider.
 
 ```scala
-val payloads: SnapshotPayloadStore[Future] = ...   // yours, or a library's
+val payloads: SnapshotPayloadStore[Future] = ???   // yours, or a library's
 val binding = PayloadRecovery.projectedWithPayloads[Future, Principal, Page, DraftPresentation](
   persistence.snapshotReferences(),  // SnapshotReferenceSettings() by default
   payloads,

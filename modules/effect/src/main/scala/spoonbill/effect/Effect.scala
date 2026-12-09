@@ -36,6 +36,11 @@ trait Effect[F[_]] {
   /**
    * Run resource cleanup to completion before honoring external cancellation.
    * Preserve the calling effect's environment and local context.
+   *
+   * On Cats Effect 2 (`spoonbill.cats.IOEffect`) and Monix
+   * (`spoonbill.monix.MonixTaskEffect`) a cancellation does not wait for this
+   * task: it returns at once, and the finalizers of an enclosing [[guarantee]]
+   * run while the task goes on. See [[guarantee]].
    */
   def uncancelable[A](task: => F[A]): F[A]
 
@@ -46,6 +51,15 @@ trait Effect[F[_]] {
    * guarantee so cancellation runs the finalizer too. The finalizer is taken by
    * name because a strict effect evaluates it when constructed; it should not
    * fail.
+   *
+   * On Cats Effect 2 (`spoonbill.cats.IOEffect`) and Monix
+   * (`spoonbill.monix.MonixTaskEffect`) a cancellation runs the finalizer at
+   * once and does not wait for [[uncancelable]] work in `task`. So the
+   * finalizer can run before `task` settles: after `task` took something, which
+   * the finalizer then gives back while `task` still uses it, or before, so
+   * that the finalizer finds nothing to give back and `task` takes it later.
+   * On those two runtimes, do not end mutual exclusion in such a finalizer. The
+   * Cats Effect 3 and ZIO instances wait until the uncancelable work has ended.
    */
   def guarantee[A](task: F[A])(finalizer: => F[Unit]): F[A] =
     flatMap(recover(map(task)(value => Right(value): Either[Throwable, A])) { case error => Left(error) }) { result =>

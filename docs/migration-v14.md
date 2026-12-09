@@ -1,10 +1,9 @@
 # Migrating to Spoonbill 14.0
 
-Status: in development. This guide grows with each change of the 14.0.0
-train. The release version will be `14.0.0`. Upgrade all Spoonbill artifacts
-together and recompile the application and its adapters. Deployments on
-12.x first follow the [13.0.0 changelog](../CHANGELOG.md#1300--2026-12-03):
-`spoonbill-pekko` moves to Pekko 2. Deployments older than 12 apply the
+The release version is `14.0.0`. Upgrade all Spoonbill artifacts together and
+recompile the application and its adapters. Deployments on 12.x first follow
+the [13.0.0 changelog](../CHANGELOG.md#1300--2026-12-03): `spoonbill-pekko`
+moves to Pekko 2. Deployments older than 12 apply the
 [12.0 migration guide](migration-v12.md) first.
 
 ## Missing values in core records
