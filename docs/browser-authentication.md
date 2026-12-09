@@ -15,7 +15,7 @@ not deployment defaults.
 For multiple live web nodes and rolling handoff, use the explicit
 [shared PostgreSQL mode and presentation projection](clustered-browser-authentication.md).
 Explicit exclusive mode retains its single-owner deployment contract.
-The installation below targets Spoonbill **13.0.0**.
+The installation below targets Spoonbill **14.0.0**.
 Use matching versions for all Spoonbill modules and recompile application
 integrations when upgrading.
 
@@ -332,6 +332,11 @@ a new authorized ceremony instead of replaying disclosure. The memory example's
 encryption key and results are process-local. The JDBC example keeps encrypted
 results in host tables and uses deployment-owned vault keys. Applications must
 bound and expire their own results; the reference `Accounts.maintenance` does so.
+
+Upgrading from 13.x needs no schema change, and the JDBC tables stay as they
+are. Follow the [14.0 migration guide](migration-v14.md) for the browser
+policy, the allowed origins, and the page states that 13.x stored with Java
+serialization, which are removed before 14.0 starts.
 
 Spoonbill 12.0 uses PostgreSQL schema V8. An existing JDBC installation
 applies V8 once, after draining and stopping every older reader, writer and

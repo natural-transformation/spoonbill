@@ -1,0 +1,663 @@
+{
+  "change": "DeviceId, SessionId and ViewKey become classes that check themselves (#86, merged as bc4da96e)",
+  "adr": "docs/adr/0004-runtime-performance-validation.md",
+  "protocol": {
+    "declared": "2026-12-07, before the first run; the bar is the owner's",
+    "base": "6f166749ac4267e67d01aecde940c3892ce3098d (the head of #84; its main sources equal those of e5da2e0c, the merge of #84)",
+    "rules": [
+      "misc/presentation-cost, all five workloads, three alternating pairs, 3 s measured, 2 s warmup: head median ops/s at least 95% of the base, bytes/op at most 110%; on lease, bytes/op at most the base and sampled p99 at most 110%",
+      "misc/websocket-performance CoreGuardedSessionBenchmark, 30 calibration and 30 comparison blocks: no calibrated regression (\"inconclusive\" passes)",
+      "misc/event-latency, guarded memory mode, 1 and 16 users, five alternated pairs: the median of the per-run patchMs p50 and p99 at most 110% of the base"
+    ],
+    "edgeRule": "one confirmation rerun at most, for a lease p99 miss of at most 50 ns or an event-latency ratio between 110.0% and 111.0%; not needed",
+    "ifTheBarFails": "the change waits for 15.0.0; no cost is accepted"
+  },
+  "collections": [
+    {
+      "label": "first, 2026-12-07 18:43 to 18:52 UTC",
+      "head": "f460f745bf808d0c006ffbca6071857336816fe8",
+      "note": "The main sources of the change as first reviewed. The event-latency artifacts are the two Spoonbill jars that the change touches; the other jars of that classpath were built from each side's own tree.",
+      "passed": true,
+      "results": {
+        "presentationCost": [
+          {
+            "workload": "read",
+            "base": {
+              "operationsPerSecond": 113309560,
+              "bytesPerOperation": 48,
+              "p99Nanos": 42
+            },
+            "head": {
+              "operationsPerSecond": 114394587,
+              "bytesPerOperation": 48,
+              "p99Nanos": 42
+            },
+            "throughputRatio": 1.0096,
+            "allocationRatio": 1,
+            "p99Ratio": 1,
+            "passed": true
+          },
+          {
+            "workload": "read-clock",
+            "base": {
+              "operationsPerSecond": 90041869,
+              "bytesPerOperation": 72,
+              "p99Nanos": 42
+            },
+            "head": {
+              "operationsPerSecond": 90191990,
+              "bytesPerOperation": 72,
+              "p99Nanos": 42
+            },
+            "throughputRatio": 1.0017,
+            "allocationRatio": 1,
+            "p99Ratio": 1,
+            "passed": true
+          },
+          {
+            "workload": "write",
+            "base": {
+              "operationsPerSecond": 71405249,
+              "bytesPerOperation": 120,
+              "p99Nanos": 42
+            },
+            "head": {
+              "operationsPerSecond": 69342926,
+              "bytesPerOperation": 120,
+              "p99Nanos": 42
+            },
+            "throughputRatio": 0.9711,
+            "allocationRatio": 1,
+            "p99Ratio": 1,
+            "passed": true
+          },
+          {
+            "workload": "snapshot",
+            "base": {
+              "operationsPerSecond": 82604832,
+              "bytesPerOperation": 56,
+              "p99Nanos": 42
+            },
+            "head": {
+              "operationsPerSecond": 82368624,
+              "bytesPerOperation": 56,
+              "p99Nanos": 42
+            },
+            "throughputRatio": 0.9971,
+            "allocationRatio": 1,
+            "p99Ratio": 1,
+            "passed": true
+          },
+          {
+            "workload": "lease",
+            "base": {
+              "operationsPerSecond": 8280013,
+              "bytesPerOperation": 1008.01,
+              "p99Nanos": 208
+            },
+            "head": {
+              "operationsPerSecond": 14710652,
+              "bytesPerOperation": 768,
+              "p99Nanos": 208
+            },
+            "throughputRatio": 1.7766,
+            "allocationRatio": 0.7619,
+            "p99Ratio": 1,
+            "passed": true
+          }
+        ],
+        "coreGuardedSession": {
+          "status": "inconclusive",
+          "ratios": {
+            "blockP50Ns": 0.9921,
+            "blockP95Ns": 0.9799,
+            "blockP99Ns": 0.9854,
+            "operationsPerSecond": 1.0102,
+            "cpuNsPerOperation": 0.9988,
+            "allocatedBytesPerOperation": 0.9997
+          },
+          "passed": true
+        },
+        "eventLatencyMemory": [
+          {
+            "users": 1,
+            "base": {
+              "patchMsP50": 1.1,
+              "patchMsP99": 2.24
+            },
+            "head": {
+              "patchMsP50": 1.11,
+              "patchMsP99": 2.21
+            },
+            "p50Ratio": 1.0091,
+            "p99Ratio": 0.9866,
+            "passed": true
+          },
+          {
+            "users": 16,
+            "base": {
+              "patchMsP50": 1.13,
+              "patchMsP99": 7.4
+            },
+            "head": {
+              "patchMsP50": 1.12,
+              "patchMsP99": 6.59
+            },
+            "p50Ratio": 0.9912,
+            "p99Ratio": 0.8905,
+            "passed": true
+          }
+        ]
+      },
+      "artifacts": {
+        "presentationBase": {
+          "0-spoonbill_3-tests.jar": "c80776969ced1715996d97d74f1794e2db39b28dc738eec2c27b3e4bf118b21a",
+          "1-spoonbill-core_3.jar": "cb6d35796395549428f31b4bb92080ad12149d5d61901414f5700e5e86fb472a",
+          "5-spoonbill_3.jar": "9ccad27ece18eb8de7b1bc69211998235b8b289d66ba9784f3b30e026cd48c4a"
+        },
+        "presentationHead": {
+          "0-spoonbill_3-tests.jar": "0bef91bb16277573a6db1d99638716907dae6822bf3ae71a36d291b9b59cb56e",
+          "1-spoonbill-core_3.jar": "b15e5123df02834dfa7f6e2ecc2e4786d1db4fbcd22e2035dbd1d9f077874590",
+          "5-spoonbill_3.jar": "38ea15f8822b7abf938a3657183e776ef90a62cbfaf9d322f134bae7bfcde883"
+        },
+        "coreBase": {
+          "0-spoonbill_3-tests.jar": "92e455ab13fc01ce5bcc0b87983a153289f1d5ed5be51d2771b43d966aad397a",
+          "1-spoonbill-core_3.jar": "cb6d35796395549428f31b4bb92080ad12149d5d61901414f5700e5e86fb472a",
+          "5-spoonbill_3.jar": "9ccad27ece18eb8de7b1bc69211998235b8b289d66ba9784f3b30e026cd48c4a"
+        },
+        "coreHead": {
+          "0-spoonbill_3-tests.jar": "56a8e1cce138c0cadaeb3f4dd35a70be19db2f174c6f8d78cbd6404469ddbe12",
+          "1-spoonbill-core_3.jar": "b15e5123df02834dfa7f6e2ecc2e4786d1db4fbcd22e2035dbd1d9f077874590",
+          "5-spoonbill_3.jar": "38ea15f8822b7abf938a3657183e776ef90a62cbfaf9d322f134bae7bfcde883"
+        },
+        "latencyBase": {
+          "spoonbill_3-14.0.0-SNAPSHOT.jar": "2190cc8c9f0ef811e633d98bdb5b3347df3d680647a8ff5dd12a2ca06571593c",
+          "spoonbill-core_3-14.0.0-SNAPSHOT.jar": "755e32ca9b8999aebc8522235946b00fd9e70cb48562ffcc4b08edfe84206130"
+        },
+        "latencyHead": {
+          "spoonbill_3-14.0.0-SNAPSHOT.jar": "f4f91340aadd27f6c0facb3874be319f7cb64096eb014cba0eeff4fd5e164374",
+          "spoonbill-core_3-14.0.0-SNAPSHOT.jar": "9acd63126e982649bc050c6d1353ba825397e40555d072a33cb9ef95540c3a99"
+        },
+        "flakeLock": "c809dfb0b59201e93d8c3e5d574afc8aa3efc5a9d3a1d096f27ed05699e7fb12"
+      },
+      "recordings": {
+        "presentationRows": {
+          "lease-baseline-1": "114dada9bb3b6a0dee7c2faddd103b2909e46fd9e049b0e6274488874059d61b",
+          "lease-baseline-2": "5dada1d9bde28f86c4c485baf0fd530733bcecd24a12269e8cda6ef4cb179751",
+          "lease-baseline-3": "9a675d257949c88c68a78167ab714cd7f2cc72e1620283fed0ba38c53d5a5b3e",
+          "lease-candidate-1": "74f3e9d2ac785eb36523728cb409bcf17ac5b0cdb88ec3cecf4884ecd8e30686",
+          "lease-candidate-2": "fb020a47886ae73d89b0b1259d30266883732f0e1b7c42f42fcfc0298d091e15",
+          "lease-candidate-3": "e31ae3ef9fd30ed7eef6056d37497b3791b2d4c7c1867f0bf18e707741c59386",
+          "read-baseline-1": "4fef48b6688316634c2fa88a91bfd1da99e266954cf1129c32e7b83d431ce86a",
+          "read-baseline-2": "33622b2ee48040e5edadfd7b7ffbd04ead14a377d76e5a7cd694907ac16a4f92",
+          "read-baseline-3": "0103f7234fc5ec90663ec5e49cb51e672aea1bfbef5d50c3352a491b677cd022",
+          "read-candidate-1": "9eb08ed090c1370df307540454b9eb55b864b62b729ff332ffbfa7b08d0a03be",
+          "read-candidate-2": "71e8e860d85d953e5ee336b8ac9ea96d3105d0579a0e09a6548fc698be6ea2b9",
+          "read-candidate-3": "132549dc9e7cb72fb6c8450ca0ba0ff556be404005c616f39fcd9f5a8b3172e8",
+          "read-clock-baseline-1": "5f000abe62ae1e6dab86c502b129751fb359fab63a294880c18a03dd75c60958",
+          "read-clock-baseline-2": "8e48540d06e85a4f61dc56ce051262a3c6920003692171337ec551557b2a1d67",
+          "read-clock-baseline-3": "5b633c5d9b08f4221fe3d49dfe48fca717e060a0b5f55bbdf464f8061d383995",
+          "read-clock-candidate-1": "20d2bd2a111708bfb424625e2fc1e1389d8954d5a5834b64f09e7cb222e46b8b",
+          "read-clock-candidate-2": "3ad8c8f61ff26503e91bb157619b5a0c508f79821bf86abe783c1ae33c3384df",
+          "read-clock-candidate-3": "cab72abaa084f4f569e08200fc8bc79f0916e957db3dff086ae79ad5da8ccf5b",
+          "snapshot-baseline-1": "97c6946b245d94dc26615b8ffbdfe885d0f658794b4e00519cc5338cb6588b5e",
+          "snapshot-baseline-2": "9d012551053969e7b556a653b02628d4c3ec1e90202563d1d5973519756e3129",
+          "snapshot-baseline-3": "fe77903078e1faa2b466927df80b834d726a8a8fc795c96764c14d90da321e81",
+          "snapshot-candidate-1": "dfe6ab0df3c85e21f8eca54fdbbe742c6e9c350cb9574a6b769bbfce08e3c77d",
+          "snapshot-candidate-2": "0983e4102ae2a71947fd8fcc8e02d99b5915d41b057f09a22927e9d3d9bef547",
+          "snapshot-candidate-3": "d0f7457bc881a535bea14e2571c144f53cbe74741a087d2b1035c23f0580bb2b",
+          "write-baseline-1": "6159f634c84772a59aa93d45a350da66b90982202ad6824b423232d5d7ad6e57",
+          "write-baseline-2": "91a7810fc13ec60d58013e4a778459f0e7290f3fb9ebffb5971b3bb69bbedf40",
+          "write-baseline-3": "f7a387e3b829f0c5841cfee69ae0b9c60d393295991c0c4fc4798833c250298d",
+          "write-candidate-1": "8f6f1462519b66f9ab7f2c1d25e66f847de720b475be5d008ea207ada4a7185e",
+          "write-candidate-2": "570dc69a451778c778f3e0e66da608a54c1d2fec7647f5820a4d2a3734c2ae8d",
+          "write-candidate-3": "f6bef782ec59e32c3b9f04692093f89ba7de24c9c30c0b7615c620087670ed92"
+        },
+        "presentationAnalysis": "e47f8c062df9e6038a387da57b33a283027dfa4e34dfe4ba71708c4f112880da",
+        "coreCalibration": "2ad41e4869978c033c8d177cce77144f71af57f46585e87104cb15b972a36ebe",
+        "coreComparison": "f59a4a1cb3ba44e16db99c00985f5b972aa60651cb578367469b1c168f07964f",
+        "coreAnalysis": "bade03158e1dc23ee7f5cc03f9be9e3fbe52662be3b26ffee3c8d9ffa866963a",
+        "eventLatency": [
+          {
+            "users": 1,
+            "pair": 1,
+            "side": "base",
+            "sha256": "b69bf26d865618ac2c86e7322fb2e479657f7ffe1533af438ded01477fe8e469"
+          },
+          {
+            "users": 1,
+            "pair": 1,
+            "side": "head",
+            "sha256": "795489e600fb2126ffb155fb60365223d431599dbd329d603f208f9e0f31c96f"
+          },
+          {
+            "users": 1,
+            "pair": 2,
+            "side": "base",
+            "sha256": "5ce330a503af1b893d393ab7ec8d76ad4a7cc59a648b7f37becaa94d8b95404f"
+          },
+          {
+            "users": 1,
+            "pair": 2,
+            "side": "head",
+            "sha256": "d1a1b4c6b4af9d88e173b95b3e305429623303158a07332c87422a0daf8038cf"
+          },
+          {
+            "users": 1,
+            "pair": 3,
+            "side": "base",
+            "sha256": "eb19fab2fe1110d784e9dd5b80050c7e6ae0fb4104c6a4de3b75d8ef482c9fe9"
+          },
+          {
+            "users": 1,
+            "pair": 3,
+            "side": "head",
+            "sha256": "4fb6325b1225366e896d9f2e91cf9d3db854cbdeb02c9c1d15008f55b830158f"
+          },
+          {
+            "users": 1,
+            "pair": 4,
+            "side": "base",
+            "sha256": "1dff5e99c6bbc637a6b07a5abe3e1617b430e6c7f624b9f9e7b78e75dd4876ab"
+          },
+          {
+            "users": 1,
+            "pair": 4,
+            "side": "head",
+            "sha256": "f37a32ad90542dcaf5c6fdcf83dc157ada201202de2a961bad273354c52c3042"
+          },
+          {
+            "users": 1,
+            "pair": 5,
+            "side": "base",
+            "sha256": "01423a6c46588b4f5995f5e5f7ef74dc9392f8457564c42dbb1d58bc6ac17977"
+          },
+          {
+            "users": 1,
+            "pair": 5,
+            "side": "head",
+            "sha256": "90e8f5a4b775bff9d8408bc94a2166c7ae7df3d8d1fa53101ae83170bd62bd46"
+          },
+          {
+            "users": 16,
+            "pair": 1,
+            "side": "base",
+            "sha256": "49f86cbfae02e7f28cae1d620fa7e7ddb6d0441b3a48826f509de5b69c9f1350"
+          },
+          {
+            "users": 16,
+            "pair": 1,
+            "side": "head",
+            "sha256": "1c0ad12a4311abf77c735640b5bf35b0cab2c282cfaea957c6888b277f18f9f5"
+          },
+          {
+            "users": 16,
+            "pair": 2,
+            "side": "base",
+            "sha256": "f0211cc7ac99cff72ad34138bb020ab36482b8c811a6b3b0e668dd65d48b28c9"
+          },
+          {
+            "users": 16,
+            "pair": 2,
+            "side": "head",
+            "sha256": "6d110644a3838010a8e89e2bf2f74927917e08bb65e3f2d60a28c4e5e5ea80b6"
+          },
+          {
+            "users": 16,
+            "pair": 3,
+            "side": "base",
+            "sha256": "b8967a92df32e2f674eef01f7c46ad0d815ba822eb2c9cda8c504e0ecff0f0ae"
+          },
+          {
+            "users": 16,
+            "pair": 3,
+            "side": "head",
+            "sha256": "b67b233007591b18ded5e3b8f7aa65142b24b21a1930a51d1bd1e44a139258c4"
+          },
+          {
+            "users": 16,
+            "pair": 4,
+            "side": "base",
+            "sha256": "a189ca80a4d82866e2a2c2698b0778490d7b874ebf8085e10aa6da2772733840"
+          },
+          {
+            "users": 16,
+            "pair": 4,
+            "side": "head",
+            "sha256": "3d5f6c19ec731f87271db5f9f7f95f20c1ba7e483f8dfda5fd2127e892720f10"
+          },
+          {
+            "users": 16,
+            "pair": 5,
+            "side": "base",
+            "sha256": "8dc40f16d0f5f52e5fa16716cfca9f0a754f63835ca82902ab88b57c06f8568c"
+          },
+          {
+            "users": 16,
+            "pair": 5,
+            "side": "head",
+            "sha256": "3e7ca7a4aefde2982b6ad0838bdaab64ce8128e8af7685b93fbd65fdb8d26a2d"
+          }
+        ]
+      }
+    },
+    {
+      "label": "second, 2026-12-07 20:43 to 20:52 UTC",
+      "head": "912cea4a73cbbb582f57bd87c90b2f33e964f956",
+      "note": "The review made the three classes serializable (912cea4a), a change of a main source, so the whole protocol ran again with a fresh calibration. The event-latency head jars were hashed after the run, from the build that ran it (built 20:42 UTC, unchanged since); the flake lock is the same in the trees of both heads.",
+      "passed": true,
+      "results": {
+        "presentationCost": [
+          {
+            "workload": "read",
+            "base": {
+              "operationsPerSecond": 114490412,
+              "bytesPerOperation": 48,
+              "p99Nanos": 42
+            },
+            "head": {
+              "operationsPerSecond": 115254354,
+              "bytesPerOperation": 48,
+              "p99Nanos": 42
+            },
+            "throughputRatio": 1.0067,
+            "allocationRatio": 1,
+            "p99Ratio": 1,
+            "passed": true
+          },
+          {
+            "workload": "read-clock",
+            "base": {
+              "operationsPerSecond": 89509339,
+              "bytesPerOperation": 72,
+              "p99Nanos": 42
+            },
+            "head": {
+              "operationsPerSecond": 89326343,
+              "bytesPerOperation": 72,
+              "p99Nanos": 42
+            },
+            "throughputRatio": 0.998,
+            "allocationRatio": 1,
+            "p99Ratio": 1,
+            "passed": true
+          },
+          {
+            "workload": "write",
+            "base": {
+              "operationsPerSecond": 70881089,
+              "bytesPerOperation": 120,
+              "p99Nanos": 42
+            },
+            "head": {
+              "operationsPerSecond": 72495893,
+              "bytesPerOperation": 120,
+              "p99Nanos": 42
+            },
+            "throughputRatio": 1.0228,
+            "allocationRatio": 1,
+            "p99Ratio": 1,
+            "passed": true
+          },
+          {
+            "workload": "snapshot",
+            "base": {
+              "operationsPerSecond": 82753143,
+              "bytesPerOperation": 56,
+              "p99Nanos": 42
+            },
+            "head": {
+              "operationsPerSecond": 82278232,
+              "bytesPerOperation": 56,
+              "p99Nanos": 42
+            },
+            "throughputRatio": 0.9943,
+            "allocationRatio": 1,
+            "p99Ratio": 1,
+            "passed": true
+          },
+          {
+            "workload": "lease",
+            "base": {
+              "operationsPerSecond": 8353381,
+              "bytesPerOperation": 1008.01,
+              "p99Nanos": 208
+            },
+            "head": {
+              "operationsPerSecond": 14899497,
+              "bytesPerOperation": 768,
+              "p99Nanos": 208
+            },
+            "throughputRatio": 1.7836,
+            "allocationRatio": 0.7619,
+            "p99Ratio": 1,
+            "passed": true
+          }
+        ],
+        "coreGuardedSession": {
+          "status": "inconclusive",
+          "ratios": {
+            "blockP50Ns": 0.9993,
+            "blockP95Ns": 1.0203,
+            "blockP99Ns": 1.0202,
+            "operationsPerSecond": 0.996,
+            "cpuNsPerOperation": 1.0057,
+            "allocatedBytesPerOperation": 1.0002
+          },
+          "passed": true
+        },
+        "eventLatencyMemory": [
+          {
+            "users": 1,
+            "base": {
+              "patchMsP50": 0.93,
+              "patchMsP99": 1.74
+            },
+            "head": {
+              "patchMsP50": 0.92,
+              "patchMsP99": 1.81
+            },
+            "p50Ratio": 0.9892,
+            "p99Ratio": 1.0402,
+            "passed": true
+          },
+          {
+            "users": 16,
+            "base": {
+              "patchMsP50": 1,
+              "patchMsP99": 7.97
+            },
+            "head": {
+              "patchMsP50": 1.01,
+              "patchMsP99": 6.66
+            },
+            "p50Ratio": 1.01,
+            "p99Ratio": 0.8356,
+            "passed": true
+          }
+        ]
+      },
+      "artifacts": {
+        "presentationHead": {
+          "0-spoonbill_3-tests.jar": "0bef91bb16277573a6db1d99638716907dae6822bf3ae71a36d291b9b59cb56e",
+          "1-spoonbill-core_3.jar": "40e5a29503eaaed5e91d20ac3197d9fd1832ba8a1fc7a273889c7b35361bc30f",
+          "5-spoonbill_3.jar": "42da14b1faa43ac71db3efc4365ee4dbf5fcdbd291c1c0062a0cfde3c0243a4a"
+        },
+        "coreHead": {
+          "0-spoonbill_3-tests.jar": "39e08fe6a610b298e9cde32ae6e058abb2b3c8485a8b9a24d48f9f837e994585",
+          "1-spoonbill-core_3.jar": "40e5a29503eaaed5e91d20ac3197d9fd1832ba8a1fc7a273889c7b35361bc30f",
+          "5-spoonbill_3.jar": "42da14b1faa43ac71db3efc4365ee4dbf5fcdbd291c1c0062a0cfde3c0243a4a"
+        },
+        "latencyHead": {
+          "spoonbill_3-14.0.0-SNAPSHOT.jar": "0291a9ab02ebe20b0cdf1c15d79a0c18c50d5cadd9d7d0db138a47bd2bbccf59",
+          "spoonbill-core_3-14.0.0-SNAPSHOT.jar": "f5f791556e2ea864181f52e8a94480f80ea2192632eaf20648cfa6a9ca260183"
+        },
+        "flakeLock": "c809dfb0b59201e93d8c3e5d574afc8aa3efc5a9d3a1d096f27ed05699e7fb12",
+        "base": "the builds of the first collection"
+      },
+      "recordings": {
+        "presentationRows": {
+          "lease-baseline-1": "f10b582df8007148ee1e793dc37f1cb258b42d483a67d8ee608afc3f1cb5eb6b",
+          "lease-baseline-2": "3b80b91f6d0107ce1af62153e830defc3009f119b736bf023b6f8bcb45081ab4",
+          "lease-baseline-3": "f0ee54f712e36a4e9fda4cd9901e028137e2f113b7feb6a1b12f182fd33f372c",
+          "lease-candidate-1": "114df10661a0ae53a60fe61c0b66a95f34b3f38febb5a90f42e213f08862b2a3",
+          "lease-candidate-2": "08243967eb0c980c88c2832115359f6ba920990c130e1e677a2fd6078e1644dd",
+          "lease-candidate-3": "baf0a9e8c59cd96da7ef8f2926cff18e93443b72f4434ef899480519c304b7ab",
+          "read-baseline-1": "98fcb97dd6ba956e8637c08bd24878933615ff635b3254b5ea7a4bc8b8244817",
+          "read-baseline-2": "ace5304554eaa7b67de5dc62eb34990669b5a1b861d20c38a684b79d3bfc2d3c",
+          "read-baseline-3": "e537b568bb71f458c423b36d9261cdaaf7b7a89ded6e50b8766aea0beae35abd",
+          "read-candidate-1": "37a56cb638677fb84f7a971504237df3d3b052b85db24991f7df48214a5bded7",
+          "read-candidate-2": "0f4006ff13e9a242f4b51f0e8ae4baa2b5752a5a70233508c0e3cfad2f08cb79",
+          "read-candidate-3": "3e84c23be3349ff0c26757a5ad9371253be32c06cc456e6946e831aa45d9eaeb",
+          "read-clock-baseline-1": "402109fad972875b6d1b4f19edf687feb48f7905c520b2f27da11b591c2d4a18",
+          "read-clock-baseline-2": "e98bf401fa9b7c3199ab07c169f56ae2656f73d8bc62508bc8a2fc791a59d293",
+          "read-clock-baseline-3": "84e1e9699dfc892d8aa123ed454d05f9754a08529e35862259cfd7293151419c",
+          "read-clock-candidate-1": "36ef32855025d0552b94a0250ae5f1800dd6167942df0f33077bd665efb8e2bf",
+          "read-clock-candidate-2": "efaa9d046f7d6da8080993fc34acdf2e6ec975e0b27298d3e7f62895f647e090",
+          "read-clock-candidate-3": "e30a6c00788506c0f9672b6fcb687da784009bf3e32d3b8dadde5156ae992003",
+          "snapshot-baseline-1": "a052b490d651f5f82591b1ef15cf7ca889efe9917c5ca07126ecedcb5c334a39",
+          "snapshot-baseline-2": "4fd4777a98e18d1d1909582b8eeb8d7b52959f2eb753ad2eafaf1bf4012bd4a2",
+          "snapshot-baseline-3": "251f5914a323c257d69a179b379bd566fbfcb24df82f225c32347980fe36e60f",
+          "snapshot-candidate-1": "cde8d5fb1f1ffe9efd41ed83515e5a5231232a1ef53afba65131d5abc5e46975",
+          "snapshot-candidate-2": "38be94a0d2c6ef700beb5ce1a78db2ccaac45f6a8e303fba027b64f0204f5aba",
+          "snapshot-candidate-3": "af80763e3fc68da8b2f813833af107eb0d02f66715e7475da7462813aa7bf52f",
+          "write-baseline-1": "f4a57c83af6fb984b10ff01086e5d6fc05a9d71244e167c4561fd0214b09657b",
+          "write-baseline-2": "388c0a247ea6dafa3f93e926cf4c81387206f8edd23721a705153fced70140e4",
+          "write-baseline-3": "52c29b2f25f5a2fce4afab7b7e439de4971c213b1a749aec45d83f8e0752288c",
+          "write-candidate-1": "e8130c5a277e9406c937f80c46ae1c531bbc368d07798ae0065d9f4a54e3f878",
+          "write-candidate-2": "ec06f1247bf3e60bb290f0d719b96a0826ffec1eb9d7baa72ecdfb73a86fad99",
+          "write-candidate-3": "e28ba4d804d287e6ffa2b53f693a532ae87cf09fe5a23b47b221b46f0a257b73"
+        },
+        "presentationAnalysis": "bbd079bc89a6d35cd4dc8278d64c2e1e361337c9fa4cd67db1f7eda349f3d784",
+        "coreCalibration": "e7b95a70a0eca52c3bf1a5cb7453c6d125a89622aa53fa822b61fee2f52e3db9",
+        "coreComparison": "af0b5d4a11ccdf9b80069ee4b1fa82ee146680bf5182ff15389c6236140d2662",
+        "coreAnalysis": "11e74aa8624ef6b60fcb056d90c72aa13d99b561626705b4c7e8d9d84cec1b53",
+        "eventLatency": [
+          {
+            "users": 1,
+            "pair": 1,
+            "side": "base",
+            "sha256": "18d4cdaa6577df5c063f3a12c76336e3bbba460f3f74b3f59fc7b1bfc89110fd"
+          },
+          {
+            "users": 1,
+            "pair": 1,
+            "side": "head",
+            "sha256": "0d0b76665782fb8e7fd69328f9abfcc1d21799bb77093a293778099475d49830"
+          },
+          {
+            "users": 1,
+            "pair": 2,
+            "side": "base",
+            "sha256": "8cae7ed3a839078c924dd5ecf3d338e20ed4049489eed7cd9d30e93fc3ff1cfd"
+          },
+          {
+            "users": 1,
+            "pair": 2,
+            "side": "head",
+            "sha256": "df209bdcff44feb63b85cb61ad0ecd12adec7b2e9b0d78ba7b2e745dd05acce0"
+          },
+          {
+            "users": 1,
+            "pair": 3,
+            "side": "base",
+            "sha256": "c8207b68f4b892cf26a840b708ae058e29848341e3ba36df7d522c0c9341b8d4"
+          },
+          {
+            "users": 1,
+            "pair": 3,
+            "side": "head",
+            "sha256": "4ebbab5fd5dc3f8b108e24528423863b0302d3f1eb35d0d78a944ddd77dcac29"
+          },
+          {
+            "users": 1,
+            "pair": 4,
+            "side": "base",
+            "sha256": "50c52988483de8b7f2a71e63a002b3840738db0b30fb485e2dfa6f602b61a522"
+          },
+          {
+            "users": 1,
+            "pair": 4,
+            "side": "head",
+            "sha256": "dc217307d190a40bffe3bbb0d1a8af37a844b791f586843f0add7cec3989e502"
+          },
+          {
+            "users": 1,
+            "pair": 5,
+            "side": "base",
+            "sha256": "a8de558b89b6913130eb31ff6596ff43701065b726531b4b75e21df7e67e6de9"
+          },
+          {
+            "users": 1,
+            "pair": 5,
+            "side": "head",
+            "sha256": "46d649da1b3e4035577bde5247f4b24ee355a17c7d7e6619f631f24721f4885d"
+          },
+          {
+            "users": 16,
+            "pair": 1,
+            "side": "base",
+            "sha256": "e6c12bae34486142bb6f472d2ac37f85cf479ab4432bbc8fea516906f534f7c3"
+          },
+          {
+            "users": 16,
+            "pair": 1,
+            "side": "head",
+            "sha256": "6ce3b6a05962316dbdfc2db0cf0bdeb72603170ffbf9c7913383f9f481d1f28c"
+          },
+          {
+            "users": 16,
+            "pair": 2,
+            "side": "base",
+            "sha256": "3a1647417720060663a4ee392c6def41f4491bdcdfaf7c617812eee26815284c"
+          },
+          {
+            "users": 16,
+            "pair": 2,
+            "side": "head",
+            "sha256": "c7f9554a81293aa5bd2d5dc134811699c55ef55e1571738f3fc8765c5acc5e98"
+          },
+          {
+            "users": 16,
+            "pair": 3,
+            "side": "base",
+            "sha256": "c5dd07bbb26ec1f4bb2cef6f55114ce60cc0963bb1ec80f4f2c457e6802b9d8e"
+          },
+          {
+            "users": 16,
+            "pair": 3,
+            "side": "head",
+            "sha256": "341f6e864e88f69b21879d8fe3959c865338b28d9ffcc83067d7f7e22098b3af"
+          },
+          {
+            "users": 16,
+            "pair": 4,
+            "side": "base",
+            "sha256": "1ba3b8f48f29c33062c02e0e78dabf63a99445a38c2c72fade4308797b83bad9"
+          },
+          {
+            "users": 16,
+            "pair": 4,
+            "side": "head",
+            "sha256": "a2e4ff90a07a0c27e4a0352bd078005109b19b8d7732e228b17c12134de3f541"
+          },
+          {
+            "users": 16,
+            "pair": 5,
+            "side": "base",
+            "sha256": "c5ff296a4c67372101aaaa24a16ddc7d1f52d54cf43c6e36296455cc32611c08"
+          },
+          {
+            "users": 16,
+            "pair": 5,
+            "side": "head",
+            "sha256": "ed6f62ed098cf439de21ef83d996c895c7402dee9efd993dd30d19724b2149d8"
+          }
+        ]
+      }
+    }
+  ],
+  "standsFor": "The main sources of 912cea4a equal those of the merged change: the later commits of #86 changed tests, models, probes and documents only, and the one merge of main into it (557d13ce, which brought #84 and #85) brought no main source.",
+  "rawRecords": "Kept outside the repository: every row, the classpaths, the scripts and the load averages of the window. The recordings section holds the SHA-256 of each recording.",
+  "passed": true
+}

@@ -1,9 +1,9 @@
-= Spoonbill 13 User Guide
+= Spoonbill 14 User Guide
 Aleksey Fomkin <a@fomkin.org>
 :source-highlighter: highlight.js
 :sectnums:
 :toc:
-:version: 13.0.0
+:version: 14.0.0
 :scala-version: 3.3.9
 :code: https://github.com/natural-transformation/spoonbill/blob/v{version}/
 // The {code} links follow the release tag. When :version: changes, check that every
@@ -28,6 +28,19 @@ Presentation state is distinct from domain storage and authentication authority.
 The browser remains an untrusted input source. For account-bearing applications,
 use the guarded authentication integration described in <<authentication>>.
 The small public examples below intentionally have no accounts.
+
+Version 14 makes the core's ids, keys, names and records check themselves and
+holds the browser settings in one checked `BrowserPolicy`. It refuses at start
+an allowed origin in another spelling than a browser sends, such as a default
+port or upper case, and, on purpose, a host with a last full stop or a name
+longer than DNS allows. It also refuses a heartbeat limit below 2. Before
+14.0 starts, stop every 13.x server and remove the states that 13.x stored with
+Java serialization and that hold, or name a class with, an id, a key or a name,
+or all of them if you are not sure: see
+link:migration-v14.md#states-that-13x-stored[States that 13.x stored]. Upgrade
+every Spoonbill module together and recompile consumers. See
+link:migration-v14.md[the 14.0 migration guide] and
+link:../CHANGELOG.md#1400--2026-12-09[the 14.0.0 changelog].
 
 Version 13 moves `spoonbill-pekko` to Pekko 2.0.0 and Pekko HTTP 2.0.1, which
 are not binary compatible with Pekko 1, and builds with Scala 3.3.9. Move Pekko
@@ -436,9 +449,9 @@ and link:migration-v7.md[the migration details].
 === Install the guarded coordinator
 
 For Spoonbill {version}, see the {code}examples/browser-auth/src/main/scala/example/browserauth/Application.scala[release's coordinator setup].
-On the 14.0 development branch, validate the provider scope, the allowed origins
-and the cookie settings with `BrowserConfiguration.parse`, which reports each broken
-rule as a `BrowserConfigurationError`. If validation succeeds, pass the configuration,
+Validate the provider scope, the allowed origins and the cookie settings with
+`BrowserConfiguration.parse`, which reports each broken rule as a
+`BrowserConfigurationError`. If validation succeeds, pass the configuration,
 provider and presentation policy to `BrowserAuthentication[F, S, P]`.
 Set `sessionMode = SessionMode.BrowserAuth(browser.bundle())` on
 `SpoonbillServiceConfig`. The bundle supplies session access control,
@@ -452,7 +465,13 @@ A display field saying an account is signed in is not authority. Authenticated
 typed forms use `browser.authority`; protected domain writes must additionally
 revalidate the captured view in the transaction performing the write.
 
-Deploy with exact HTTPS origins and secure cookies. Insecure HTTP configuration
+Deploy with exact HTTPS origins, written as a browser sends them (`https://app.example`,
+not `https://app.example:443` or `https://APP.example`), and secure cookies. A
+configuration refuses another spelling of the same origin at start, and a host
+with a last full stop;
+link:migration-v14.md#allowed-origins-are-written-as-a-browser-sends-them[the 14.0 migration guide]
+lists what changed from 13.x, and `BrowserOrigin` states the whole rule.
+Insecure HTTP configuration
 is restricted to explicitly allowed loopback origins. Use a consistent realm,
 cookie namespace and provider scope. In-memory fixtures are useful for examples;
 production persistence, account policy, password verification and key ownership
@@ -1048,6 +1067,14 @@ link:migration-v14.md#the-heartbeat-limit-is-at-least-2[the 14.0 migration guide
 replies, while the client continues sending heartbeats. Client connection loss
 can lead to reconnect or reload. A recovered guarded view must reauthorize and
 establish its baseline before user events are admitted.
+
+On a WebSocket, a page whose connection breaks while a frame that changes the
+DOM is on its way reconnects without that frame. The new view takes the page
+as it is, so the page can show an older state than the server holds, while a
+click runs the server's handler for the newer state. This holds for unguarded
+sessions and for a guarded view that is not recovered; a recovered guarded view
+starts from the whole document instead. A reload brings such a page back in
+line. A long-polling page asks again for the frames it missed.
 
 Configure proxies for WebSocket upgrades, the correct mount path, and idle/drain
 timeouts consistent with your service. Test rolling shutdown and reconnects

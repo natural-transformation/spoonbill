@@ -22,6 +22,12 @@ import spoonbill.effect.Effect
 import scala.concurrent.{blocking => futureBlocking, ExecutionContext, Future}
 import scala.util.Try
 
+/**
+ * The Monix instance. A cancellation of a `Task` does not wait for
+ * uncancelable work: it returns at once and runs the finalizers of
+ * `guarantee` at once, while the uncancelable task goes on. So the finalizer of
+ * `guarantee` can run before its task settles; see `Effect.guarantee`.
+ */
 class MonixTaskEffect(implicit scheduler: Scheduler) extends Effect[Task] {
 
   def pure[A](value: A): Task[A] =

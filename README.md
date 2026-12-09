@@ -32,14 +32,19 @@ database adapter is shipped.
 
 ```scala
 // build.sbt
-libraryDependencies += "com.natural-transformation" %% "spoonbill" % "13.0.0"
+libraryDependencies += "com.natural-transformation" %% "spoonbill" % "14.0.0"
 ```
 
-The latest release is [Spoonbill 13.0.0](https://github.com/natural-transformation/spoonbill/releases/tag/v13.0.0),
+The latest release is [Spoonbill 14.0.0](https://github.com/natural-transformation/spoonbill/releases/tag/v14.0.0),
 published for Scala 3. Upgrade every Spoonbill module together and recompile
-consumers. Version 13 moves `spoonbill-pekko` to Pekko 2 and Pekko HTTP 2.0.1;
-see the [13.0.0 changelog](CHANGELOG.md#1300--2026-12-03). Deployments older
-than 12 apply the [12.0 migration guide](docs/migration-v12.md) first. It covers
+consumers. Version 14 makes the core's ids, keys, names and records check
+themselves and holds the browser settings in one checked policy; follow the
+[14.0 migration guide](docs/migration-v14.md), which also says which states
+that 13.x stored to remove before 14.0 starts, and see the
+[14.0.0 changelog](CHANGELOG.md#1400--2026-12-09). Deployments on 12.x first
+follow the [13.0.0 changelog](CHANGELOG.md#1300--2026-12-03), which moves
+`spoonbill-pekko` to Pekko 2. Deployments older than 12 apply the
+[12.0 migration guide](docs/migration-v12.md) first. It covers
 packages, value types, session and JDBC ownership modes, and the PostgreSQL V8
 schema upgrade. Deployments older than 11 apply the
 [11.0 migration guide](docs/migration-v11.md) first. When upgrading from
@@ -71,6 +76,7 @@ the managed IO application.
 * [Browser authentication](docs/browser-authentication.md)
 * [Shared PostgreSQL browser authentication](docs/clustered-browser-authentication.md)
 * [Qualifying a payload adapter](docs/recovery-adapter-qualification.md) — portable UI recovery for external snapshot storage
+* [Migrating to 14.0: checked ids and names, one browser policy, browser origins and the heartbeat limit](docs/migration-v14.md)
 * [Migrating to 12.0: packages, value types and the V8 schema](docs/migration-v12.md)
 * [Migrating to 11.0: extensions, Future instances and streams](docs/migration-v11.md)
 * [Migrating to 10.0: Avocet 2 and portable UI recovery](docs/migration-v10.md)
