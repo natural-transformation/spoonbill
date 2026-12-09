@@ -80,6 +80,16 @@ class with one; if you are not sure which, remove them all: see
   stream has for it, such as a state of 13.x with a text where 14.0 has an
   id or a name. It answers no state for that too. A stream that a class refuses when it is read back
   still throws `InvalidObjectException`.
+- **An unguarded page whose stored state reads as no state reloads at once.**
+  The stored state of a page without session access control could be there
+  and read as no state, as `javaSerialization` answers for a stream whose
+  class changed. Its attach failed: the server answered `500`, a long-polling
+  page reloaded at its next poll, and a WebSocket page fell back to long
+  polling and stayed on it until its tab closed. The page is now told to
+  reload at once, as a page whose state is missing is
+  ([ADR 0006](docs/adr/0006-legacy-attach-needs-stored-state.md)), and keeps
+  its WebSocket. The server writes a debug line in place of the error. A read
+  that fails, such as one from a storage that is down, stays an error.
 - **A heartbeat limit below 2 is refused.** `SpoonbillServiceConfig` throws
   `IllegalArgumentException` for a `heartbeatLimit` below 2. With 1 a page
   reached the limit at its first heartbeat interval and reloaded without

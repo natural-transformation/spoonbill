@@ -1,6 +1,7 @@
 # ADR 0006 — A legacy attach needs its stored state
 
-Status: accepted on 2026-11-22 as an interim rule with a known cost. To be
+Status: accepted on 2026-11-22 as an interim rule with a known cost. Extended
+on 2026-12-09 to a stored state that reads as no state. To be
 revisited; see the last section. The
 [design of long polling that resumes](../long-polling-resume-design.md), which
 came with this decision, has the full reasoning.
@@ -55,10 +56,22 @@ storage. The page loads again, is rendered from its own address and gets a new
 session. For a legacy session a page render is the only place that stores its
 first state.
 
-The server counts these reloads in
+Since 2026-12-09 a stored state that is there and reads as no state gets the
+same answer. The Java codec (`javaSerialization`) answers no state for a
+stream that cannot become a state of the expected type, such as one whose
+class changed in a release. Such an attach failed before: the server
+answered `500`, a long-polling page reloaded at its next poll, and a
+WebSocket page fell back to long polling and stayed on it until its tab
+closed. A read that fails, such as one from a storage that is down, stays an
+error: it must not make a page drop its state. The attach deletes nothing
+for it beyond what a failed attach does (`abandon` in
+[`LegacySessionLifecycle`](../../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/LegacySessionLifecycle.scala)).
+
+The server counts the reloads for a missing state in
 [`Metrics.MissingStateReloads`](../../modules/spoonbill/src/main/scala/spoonbill/Metrics.scala)
 (`missing-state-reloads`), so that the cost of this rule can be seen in a
-deployment.
+deployment. A reload for a state that reads as no state is not counted there;
+the server writes a debug line for it.
 
 Guarded sessions are not changed. The rule gives a legacy attach the answer
 that a guarded attach already gives when it cannot know what the page shows.
@@ -70,14 +83,19 @@ and the tests that pin the rule:
 - [`MissingStateReloadSpec`](../../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/MissingStateReloadSpec.scala):
   a page rendered at a route whose stored state is gone, the reconnect of a
   WebSocket page with a repository and with the default storage, two attaches
-  without a state, and an attach that finds its state.
+  without a state, and an attach that finds its state. A state that reads as
+  no state, written by a class that changed, at a WebSocket attach after a
+  restart and at two attaches, and one that a storage of the application
+  answers so at a first poll; a storage that is down and a stream that its
+  class refuses stay errors.
 - The missing-view specs of the three adapters:
   [Akka](../../interop/akka/src/test/scala/AkkaMissingLocalViewReloadSpec.scala),
   [Pekko](../../interop/pekko/src/test/scala/PekkoMissingLocalViewReloadSpec.scala)
   and [standalone](../../modules/standalone/src/test/scala/spoonbill/standalone/StandaloneMissingViewReloadSpec.scala).
-- In Chromium and WebKit, a page at a route whose state is gone before it
-  connects, by WebSocket and by long polling: it reloads once and shows its
-  route ([`misc/long-polling-native-tests.cjs`](../../misc/long-polling-native-tests.cjs)).
+- In Chromium and WebKit, a page at a route whose state is gone, or reads as
+  no state, before it connects, by WebSocket and by long polling: it reloads
+  once and shows its route, and a WebSocket page keeps its WebSocket
+  ([`misc/long-polling-native-tests.cjs`](../../misc/long-polling-native-tests.cjs)).
 
 ## Alternatives and consequences
 

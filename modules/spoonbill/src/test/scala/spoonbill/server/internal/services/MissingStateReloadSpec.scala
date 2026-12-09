@@ -3,19 +3,22 @@ package spoonbill.server.internal.services
 import avocet.Id
 import avocet.dsl.*
 import avocet.dsl.html.*
+import java.io.{IOException, InvalidObjectException}
+import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.collection.concurrent.TrieMap
-import scala.concurrent.{Await, Future}
+import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
-import scala.util.Success
+import scala.util.{Failure, Success}
 import spoonbill.{Metrics, Qsid, Router}
+import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.effect.{Effect, Queue, Reporter}
 import spoonbill.internal.TimerTestSupport.Worker
 import spoonbill.server.{SessionMode, SpoonbillServiceConfig, StateLoader}
-import spoonbill.state.StateStorage
+import spoonbill.state.{StateDeserializer, StateManager, StateSerializer, StateStorage, javaSerialization}
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.{PathAndQuery, Request}
 
@@ -23,7 +26,8 @@ import spoonbill.web.{PathAndQuery, Request}
  * An unguarded attach never builds a state. When the stored state of its
  * session is missing, the page is told to reload: it loads again, is rendered
  * from its own address, and stores a new state. ADR 0006 records the decision
- * and its cost.
+ * and its cost. A state that is there and reads as no state, as the Java codec
+ * answers for a stream whose class changed, is answered the same way.
  */
 class MissingStateReloadSpec extends AnyFlatSpec with Matchers {
   private given Effect[Future]              = Effect.futureEffect
@@ -49,26 +53,67 @@ class MissingStateReloadSpec extends AnyFlatSpec with Matchers {
     // states. The counter is one for the whole JVM, and suites run in
     // parallel, so its exact count is read through this line of one service.
     def missingStates: Int = debugs.count(_.startsWith("State is missing for"))
+    // The line of an attach whose stored state reads as no state.
+    def unreadable: Int = debugs.count(_.contains("cannot be read; the page is told to reload"))
   }
 
   /** A repository in memory, under a storage of `StateStorage.fromRepository`. */
   private final class Repository {
     val rows = TrieMap.empty[String, TrieMap[Id, Array[Byte]]]
-    val storage: StateStorage[Future, String] = StateStorage.fromRepository[Future, String](
+    // While it is set, a snapshot cannot be loaded: the repository is down.
+    @volatile var down = false
+
+    /** A storage over these rows, as one server has it. A second one is a server after a restart. */
+    def newStorage(): StateStorage[Future, String] = StateStorage.fromRepository[Future, String](
       repositoryExists = key => Future.successful(rows.contains(key)),
-      loadSnapshot = key => Future.successful(rows.getOrElse(key, TrieMap.empty).toMap),
+      loadSnapshot = key =>
+        if (down) Future.failed(new IOException("The repository is down"))
+        else Future.successful(rows.getOrElse(key, TrieMap.empty).toMap),
       createSnapshot = (key, snapshot) => Future.successful { rows.put(key, TrieMap.from(snapshot)); () },
       writeNode = (key, node, bytes) => Future.successful { rows.getOrElseUpdate(key, TrieMap.empty).put(node, bytes); () },
       deleteNode = (key, node) => Future.successful { rows.get(key).foreach(_.remove(node)); () },
       removeRepository = key => Future.successful { rows.remove(key); () }
     )
+    val storage: StateStorage[Future, String] = newStorage()
+
+    /** Puts a stream in place of the stored top-level state of the one row. */
+    def replaceState(stream: Array[Byte]): Unit = { rows.values.foreach(_.put(Id.TopLevel, stream)); () }
+  }
+
+  /**
+   * A storage of the application's own whose reads answer no state from the
+   * time it is spoiled, as a codec does for a stream that it cannot read.
+   */
+  private final class SpoiledReads(underlying: StateStorage[Future, String]) extends StateStorage[Future, String] {
+    @volatile var spoiled = false
+    override private[spoonbill] def localToProcess: Boolean = underlying.localToProcess
+    def exists(deviceId: DeviceId, sessionId: SessionId): Future[Boolean] = underlying.exists(deviceId, sessionId)
+    def create(deviceId: DeviceId, sessionId: SessionId, state: String): Future[StateManager[Future]] =
+      underlying.create(deviceId, sessionId, state)
+    def remove(deviceId: DeviceId, sessionId: SessionId): Unit = underlying.remove(deviceId, sessionId)
+    def get(deviceId: DeviceId, sessionId: SessionId): Future[StateManager[Future]] =
+      underlying.get(deviceId, sessionId).map { manager =>
+        new StateManager[Future] {
+          def snapshot: Future[StateManager.Snapshot] = manager.snapshot
+          def read[T: StateDeserializer](nodeId: Id): Future[Option[T]] =
+            if (spoiled) Future.successful(None) else manager.read[T](nodeId)
+          def delete(nodeId: Id): Future[Unit]                        = manager.delete(nodeId)
+          def write[T: StateSerializer](nodeId: Id, value: T): Future[Unit] = manager.write(nodeId, value)
+        }: StateManager[Future]
+      }(ExecutionContext.parasitic)
   }
 
   /**
    * One service of an application with a route `/orders/<id>`. The state
    * loader gives the home page; the router makes the order of the address.
+   *
+   * @param qsid
+   *   the session; one that another service rendered, for a server after a restart
    */
-  private final class Fixture(storage: Option[StateStorage[Future, String]] = None) {
+  private final class Fixture(
+    storage: Option[StateStorage[Future, String]] = None,
+    val qsid: Qsid = Qsid.of("missing-state", UUID.randomUUID().toString)
+  ) {
     val worker   = new Worker
     val reporter = new Recording
     val loads    = new AtomicInteger()
@@ -86,7 +131,6 @@ class MissingStateReloadSpec extends AnyFlatSpec with Matchers {
       sessionMode = SessionMode.Legacy(storage)
     )(worker)
     val service = new SessionsService(config, new PageService(config))
-    val qsid    = Qsid.of("missing-state", UUID.randomUUID().toString)
     private val bridge = Request(Request.Method.Get, PathAndQuery.fromString("/bridge/web-socket/session"), Nil, None, ())
 
     def render(path: String): String = {
@@ -226,4 +270,113 @@ class MissingStateReloadSpec extends AnyFlatSpec with Matchers {
     fixture.reporter.reloads shouldBe 1
     fixture.reporter.missingStates shouldBe 0
   }
+
+  /** A page rendered by one server, and a server after a restart over the same repository. */
+  private def restartedWith(stream: Option[Array[Byte]], down: Boolean = false): (Repository, Fixture) = {
+    val repository = new Repository
+    val rendered   = new Fixture(Some(repository.storage))
+    rendered.render("/orders/42") shouldBe "order 42"
+    stream.foreach(repository.replaceState)
+    repository.down = down
+    (repository, new Fixture(Some(repository.newStorage()), rendered.qsid))
+  }
+
+  "A page whose stored state cannot be read" should "be told to reload when it connects after a restart" in {
+    // A release changed the class of the state: the row holds a stream that
+    // the codec of this release answers with no state.
+    val stream = MissingStateReloadSpec.streamOfAChangedClass()
+    javaSerialization.deserializer[String].deserialize(stream) shouldBe None
+    val (repository, restarted) = restartedWith(Some(stream))
+
+    val start = restarted.attach()
+    withClue(start.value)(isReload(start) shouldBe true)
+    restarted.registered shouldBe false
+    // No state was built for the bridge request.
+    restarted.loads.get() shouldBe 0
+    restarted.reporter.unreadable shouldBe 1
+    restarted.reporter.missingStates shouldBe 0
+    restarted.reporter.errors shouldBe empty
+    // The row stays: one read does not delete from a storage that servers may share.
+    repository.rows.values.toList.map(_.get(Id.TopLevel).map(_.toSeq)) shouldBe List(Some(stream.toSeq))
+  }
+
+  it should "be told to reload at its first poll" in {
+    val spoiled = new SpoiledReads(new Repository().storage)
+    val fixture = new Fixture(Some(spoiled))
+    fixture.render("/orders/42")
+    spoiled.spoiled = true
+
+    val start = fixture.poll()
+    withClue(start.value)(isReload(start) shouldBe true)
+    fixture.registered shouldBe false
+    fixture.loads.get() shouldBe 1
+    fixture.reporter.unreadable shouldBe 1
+    fixture.reporter.missingStates shouldBe 0
+  }
+
+  it should "be told to reload at each of two attaches" in {
+    val (_, restarted) = restartedWith(Some(MissingStateReloadSpec.streamOfAChangedClass()))
+    def bridge = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
+    val first  = restarted.service.createAppIfNeeded(restarted.qsid, bridge, Queue[Future, String]().stream)
+    val second = restarted.service.createAppIfNeeded(restarted.qsid, bridge, Queue[Future, String]().stream)
+    restarted.worker.drain()
+    withClue(first.value)(isReload(first) shouldBe true)
+    withClue(second.value)(isReload(second) shouldBe true)
+    restarted.registered shouldBe false
+    restarted.loads.get() shouldBe 0
+    restarted.reporter.unreadable shouldBe 2
+  }
+
+  "A page whose stored state cannot be loaded" should "get the error of the storage, not a reload" in {
+    // A storage that is down must not make a page drop its state.
+    val (repository, restarted) = restartedWith(None, down = true)
+    restarted.attach().value match {
+      case Some(Failure(error: IOException)) => error.getMessage shouldBe "The repository is down"
+      case other                             => fail(s"The attach did not fail with the storage's error: $other")
+    }
+    restarted.reporter.unreadable shouldBe 0
+    repository.rows should have size 1
+  }
+
+  it should "get the error when the codec refuses the stream" in {
+    // A stream that a class refuses when it is read back is no state of a
+    // changed class: the codec throws, and the attach fails with it.
+    val stream = MissingStateReloadSpec.streamThatIsRefused()
+    an[InvalidObjectException] should be thrownBy javaSerialization.deserializer[String].deserialize(stream)
+    val (_, restarted) = restartedWith(Some(stream))
+    restarted.attach().value match {
+      case Some(Failure(_: InvalidObjectException)) => succeed
+      case other                                    => fail(s"The attach did not fail with the codec's error: $other")
+    }
+    restarted.reporter.unreadable shouldBe 0
+  }
+}
+
+object MissingStateReloadSpec {
+
+  /** A state of an earlier release of the application. */
+  final case class EarlierState(text: String)
+
+  /** A state that refuses its stream when it is read back, as a class with a check in `readResolve` does. */
+  final case class RefusingState(text: String) {
+    @throws[java.io.ObjectStreamException]
+    private def readResolve(): AnyRef = throw new InvalidObjectException("The stream is refused")
+  }
+
+  /**
+   * A stream of an [[EarlierState]] whose serial version is not the one of the
+   * class: the stream of a class that changed since it was written.
+   */
+  def streamOfAChangedClass(): Array[Byte] = {
+    val stream = javaSerialization.serializer[EarlierState].serialize(EarlierState("order 42"))
+    // The descriptor of a class holds its name and then its serial version, in eight bytes.
+    val name  = classOf[EarlierState].getName.getBytes(UTF_8).toSeq
+    val start = stream.indexOfSlice(name)
+    require(start >= 0, "The stream names no class EarlierState")
+    val version = start + name.length
+    stream(version) = (stream(version) ^ 1).toByte
+    stream
+  }
+
+  def streamThatIsRefused(): Array[Byte] = javaSerialization.serializer[RefusingState].serialize(RefusingState("order 42"))
 }

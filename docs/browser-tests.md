@@ -154,6 +154,7 @@ test a WebSocket. In Chromium and WebKit:
 | `back` | Back is pressed while a patch is held, and the history event leaves before the patch arrives: the page ends at the route that Back went to, without a reload |
 | `view-ends` | Every poll fails for longer than the idle timeout: the page reloads once and works |
 | `lost-state-lp`, `lost-state-ws` | The stored state of a page at `/orders/42` is gone before it connects, by long polling and by WebSocket: the page reloads once, shows its route, and a click runs its handler |
+| `unreadable-state-lp`, `unreadable-state-ws` | The stored state of a page at `/orders/42` is there before it connects, but reads as no state, as the Java codec answers for a stream whose class changed: the first poll is told to reload, and a WebSocket page has a WebSocket again after its reload. The page reloads once, shows its route, and a click runs its handler |
 | `pause-heartbeat` | With the heartbeat on and its replies held, the page polls again at the limit, the next heartbeat is taken, and the page calls `Spoonbill.disconnect()`: it does not reload, keeps what the user typed, and works again after `Spoonbill.connect()` |
 | `back-pause` | Back is pressed while long polling is paused: `Spoonbill.connect()` reloads the page at the URL that Back went to, and a click runs the handler of that route |
 | `ws-connect` | `Spoonbill.connect()` on an open WebSocket: no second socket opens, the bridge is not built again, and a click runs one handler |

@@ -1251,8 +1251,14 @@ async function viewEnds(browser) {
   return state;
 }
 
-/** A page at a route loses its stored state before it connects: after one reload it shows the route again. */
-async function lostState(browser, polling) {
+/**
+ * A page at a route loses its stored state before it connects: after one
+ * reload it shows the route again. With `fixture` `unreadable` the state is
+ * still there, but it reads as no state, as the Java codec answers for a
+ * stream whose class changed: the page is answered the same way, with no
+ * failed request, and a WebSocket page keeps its WebSocket.
+ */
+async function lostState(browser, polling, fixture = 'forget') {
   const {context, page, state} = await open(browser, '/orders/42', {polling, beforeLoad: async (page, context) => {
     // The first load of the document: its state is forgotten before the page
     // connects, so its client script waits for that. The document itself is
@@ -1264,7 +1270,7 @@ async function lostState(browser, polling) {
     page.on('response', response => {
       if (!first || !/\/orders\/42$/.test(response.url())) return;
       first = false;
-      arrived(response.text().then(body => control(context, `forget/${/sid:'([^']+)'/.exec(body)[1]}`)));
+      arrived(response.text().then(body => control(context, `${fixture}/${/sid:'([^']+)'/.exec(body)[1]}`)));
     });
     let held = false;
     await page.route(/\/static\/spoonbill-client/, async route => {
@@ -1296,6 +1302,8 @@ const all = [
   ['hanging-link', 'with the heartbeat on, a link that hangs shows the notice, and the page goes on', hangingLink],
   ['lost-state-lp', 'a page at a route whose state is gone reloads once to it, on long polling', browser => lostState(browser, true)],
   ['lost-state-ws', 'a page at a route whose state is gone reloads once to it, on a WebSocket', browser => lostState(browser, false)],
+  ['unreadable-state-lp', 'a page at a route whose state reads as no state reloads once to it, on long polling', browser => lostState(browser, true, 'unreadable')],
+  ['unreadable-state-ws', 'a page at a route whose state reads as no state reloads once to it, and keeps its WebSocket', browser => lostState(browser, false, 'unreadable')],
   ['pause-heartbeat', 'a page paused with a heartbeat taken and its re-poll spent does not reload, and resumes', pauseWithHeartbeat],
   ['back-pause', 'Back during a pause: connect() reloads at the new URL, and the click runs its handler', backDuringPause],
   ['ws-connect', 'connect() on an open WebSocket starts nothing, and a click goes out once', webSocketConnect],

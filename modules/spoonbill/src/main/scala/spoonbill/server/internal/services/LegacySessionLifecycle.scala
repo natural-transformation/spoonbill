@@ -27,7 +27,6 @@ import java.util.concurrent.CancellationException
 import spoonbill.Metrics
 import spoonbill.effect.{Effect, Hub, Scheduler, Stream, Var}
 import spoonbill.internal.{ApplicationInstance, DevMode, ExtensionRuntime, Frontend}
-import spoonbill.server.internal.BadRequestException
 import spoonbill.state.{StateDeserializer, StateSerializer, StateStorage}
 
 /** Interprets admission, construction and retirement for one legacy attachment. */
@@ -203,10 +202,13 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
     for {
       stateManager      <- stateStorage.get(qsid.deviceId, qsid.sessionId)
       maybeInitialState <- stateManager.read[S](avocet.Id.TopLevel)
-      // Top level state should exists. See 'initAppState'.
+      // Top level state should exist. See 'initAppState'.
+      // A state that is there and reads as no state, as the Java codec answers
+      // for a stream whose class changed, fails the attach with
+      // `UnreadableState`: it rolls back, and `attachOrReload` reloads the page.
       initialState <-
         maybeInitialState.fold(
-          Effect[F].fail[S](BadRequestException(s"Top level state should exists. Snapshot for $qsid is corrupted"))
+          Effect[F].fail[S](new LegacySessionLifecycle.UnreadableState(qsid))
         )(Effect[F].pure(_))
       in      <- incomingHub.newStream()
       frontend = new Frontend[F](
@@ -325,12 +327,22 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
           apps.remove(qsid).flatMap(_ => Effect[F].fail[App](error))
         else Effect[F].fail[App](error)
       }
-    }.flatMap(attached).recoverF { case error: DevMode.InvalidSavedRenderContext =>
-      config.reporter.error(error.getMessage, error)
-      incomingStream.cancel().recover { case cleanupError =>
-        config.reporter.error(s"Unable to close invalid development session $qsid", cleanupError)
-        ()
-      }.map(_ => SessionStart.Reload[F](): SessionStart[F])
+    }.flatMap(attached).recoverF {
+      case error: DevMode.InvalidSavedRenderContext =>
+        config.reporter.error(error.getMessage, error)
+        incomingStream.cancel().recover { case cleanupError =>
+          config.reporter.error(s"Unable to close invalid development session $qsid", cleanupError)
+          ()
+        }.map(_ => SessionStart.Reload[F](): SessionStart[F])
+      case _: LegacySessionLifecycle.UnreadableState =>
+        // As for a missing state (ADR 0006), also for every attach that waited
+        // for this one. The rollback treats the stored entry as for any failed
+        // attach (`abandon`). A read that fails stays an error.
+        Effect[F].delay(config.reporter.debug(s"State of $qsid cannot be read; the page is told to reload")) *>
+          incomingStream.cancel().recover { case cleanupError =>
+            config.reporter.error(s"Unable to close session $qsid whose stored state cannot be read", cleanupError)
+            ()
+          }.map(_ => SessionStart.Reload[F](): SessionStart[F])
     }
 
   private def withRecord(attach: => F[SessionStart[F]]): F[SessionStart[F]] =
@@ -372,4 +384,11 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
         }.map(_ => SessionStart.Reload[F](): SessionStart[F])
     })))
   }
+}
+
+private[services] object LegacySessionLifecycle {
+
+  /** A stored state that reads as no state. One per attach, without stack trace or suppressed errors. */
+  final class UnreadableState(qsid: Qsid)
+      extends RuntimeException(s"The stored state of $qsid cannot be read", null, false, false)
 }

@@ -71,13 +71,17 @@ object RendererAcceptanceBrowserFixture {
   /**
    * The default storage, and the sessions that a control made it forget: a
    * page whose stored state is gone before it connects. As with a state that
-   * was removed, a later `create` of that session stores a new one.
+   * was removed, a later `create` of that session stores a new one. A control
+   * can also spoil the state of a session: it is there, and its reads answer
+   * no state, as the Java codec answers for a stream whose class changed.
    */
   final class ForgettingStorage extends StateStorage[Future, Int] {
     private val underlying                                  = StateStorage[Future, Int]()
     private val forgotten                                   = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
+    private val spoiled                                     = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
     override private[spoonbill] def localToProcess: Boolean = true
     def forget(session: String): Unit                       = { forgotten.add(session); () }
+    def spoil(session: String): Unit                        = { spoiled.add(session); () }
     // The set holds texts, and its `contains` and `remove` take any object: a
     // session id, which equals no text, would never be found. So it asks for
     // the id's text.
@@ -85,7 +89,14 @@ object RendererAcceptanceBrowserFixture {
       if (forgotten.contains(session.value)) Future.successful(false) else underlying.exists(device, session)
     def get(device: DeviceId, session: SessionId): Future[StateManager[Future]] =
       if (forgotten.contains(session.value)) Future.failed(new NoSuchElementException("Forgotten by the fixture"))
+      else if (spoiled.contains(session.value)) underlying.get(device, session).map(unreadable)(ExecutionContext.parasitic)
       else underlying.get(device, session)
+    private def unreadable(manager: StateManager[Future]): StateManager[Future] = new StateManager[Future] {
+      def snapshot: Future[StateManager.Snapshot]                             = manager.snapshot
+      def read[T: spoonbill.state.StateDeserializer](nodeId: avocet.Id): Future[Option[T]] = Future.successful(None)
+      def delete(nodeId: avocet.Id): Future[Unit]                             = manager.delete(nodeId)
+      def write[T: spoonbill.state.StateSerializer](nodeId: avocet.Id, value: T): Future[Unit] = manager.write(nodeId, value)
+    }
     def create(device: DeviceId, session: SessionId, state: Int): Future[StateManager[Future]] = {
       forgotten.remove(session.value)
       underlying.create(device, session, state)
@@ -218,6 +229,10 @@ object RendererAcceptanceBrowserFixture {
           // The stored state of this session is gone, as after a removal.
           active.storage.forget(path.stripPrefix("/fixture/forget/"))
           HttpResponse.ok[Future]("forgotten")
+        } else if (path.startsWith("/fixture/unreadable/") && request.method == Request.Method.Post) {
+          // The stored state of this session is there and reads as no state from now on.
+          active.storage.spoil(path.stripPrefix("/fixture/unreadable/"))
+          HttpResponse.ok[Future]("unreadable")
         } else if (path == "/fixture/hold-route" && request.method == Request.Method.Post) {
           // Route changes wait from now on, until the release.
           active.routeHold.hold()
