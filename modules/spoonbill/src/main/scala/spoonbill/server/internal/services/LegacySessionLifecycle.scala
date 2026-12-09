@@ -204,8 +204,9 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
       maybeInitialState <- stateManager.read[S](avocet.Id.TopLevel)
       // Top level state should exist. See 'initAppState'.
       // A state that is there and reads as no state, as the Java codec answers
-      // for a stream whose class changed, fails the attach with
-      // `UnreadableState`: it rolls back, and `attachOrReload` reloads the page.
+      // for a stream whose serial version changed or whose field cannot hold
+      // its value, fails the attach with `UnreadableState`: it rolls back, and
+      // `attachOrReload` reloads the page.
       initialState <-
         maybeInitialState.fold(
           Effect[F].fail[S](new LegacySessionLifecycle.UnreadableState(qsid))
@@ -337,8 +338,9 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
       case _: LegacySessionLifecycle.UnreadableState =>
         // As for a missing state (ADR 0006), also for every attach that waited
         // for this one. The rollback treats the stored entry as for any failed
-        // attach (`abandon`). A read that fails stays an error.
-        Effect[F].delay(config.reporter.debug(s"State of $qsid cannot be read; the page is told to reload")) *>
+        // attach (`abandon`). A read that fails stays an error. A warning, with
+        // no ids: a state type that never reads back reloads every page.
+        Effect[F].delay(config.reporter.warning("A stored state cannot be read; the page is told to reload")) *>
           incomingStream.cancel().recover { case cleanupError =>
             config.reporter.error(s"Unable to close session $qsid whose stored state cannot be read", cleanupError)
             ()
@@ -388,7 +390,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
 
 private[services] object LegacySessionLifecycle {
 
-  /** A stored state that reads as no state. One per attach, without stack trace or suppressed errors. */
+  /** A stored state that reads as no state. No stack trace or suppressed errors: waiting attaches share it. */
   final class UnreadableState(qsid: Qsid)
       extends RuntimeException(s"The stored state of $qsid cannot be read", null, false, false)
 }

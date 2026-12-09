@@ -73,7 +73,7 @@ object RendererAcceptanceBrowserFixture {
    * page whose stored state is gone before it connects. As with a state that
    * was removed, a later `create` of that session stores a new one. A control
    * can also spoil the state of a session: it is there, and its reads answer
-   * no state, as the Java codec answers for a stream whose class changed.
+   * no state, as the Java codec answers for a stream whose serial version changed.
    */
   final class ForgettingStorage extends StateStorage[Future, Int] {
     private val underlying                                  = StateStorage[Future, Int]()

@@ -81,15 +81,22 @@ class with one; if you are not sure which, remove them all: see
   id or a name. It answers no state for that too. A stream that a class refuses when it is read back
   still throws `InvalidObjectException`.
 - **An unguarded page whose stored state reads as no state reloads at once.**
-  The stored state of a page without session access control could be there
-  and read as no state, as `javaSerialization` answers for a stream whose
-  class changed. Its attach failed: the server answered `500`, a long-polling
-  page reloaded at its next poll, and a WebSocket page fell back to long
-  polling and stayed on it until its tab closed. The page is now told to
-  reload at once, as a page whose state is missing is
+  The top-level state of a page without session access control could be
+  there and read as no state: `javaSerialization` answers so where the read
+  throws `InvalidClassException`, as for a class whose serial version
+  changed, or `ClassCastException`, as for a field that cannot hold the value
+  in the stream. Its attach failed, and the server answered `500` (`400` to a
+  WebSocket on Pekko and Akka). A WebSocket page that had worked and
+  reconnected, as after a restart, kept trying again and did not reload. A
+  page that met the state at its first connection was told to reload after
+  the failed request, and a WebSocket page then stayed on long polling until
+  its tab closed. The page is now told to reload at once, as a page whose
+  state is missing is
   ([ADR 0006](docs/adr/0006-legacy-attach-needs-stored-state.md)), and keeps
-  its WebSocket. The server writes a debug line in place of the error. A read
-  that fails, such as one from a storage that is down, stays an error.
+  its WebSocket; the server writes a warning. A read that throws stays an
+  error: from a storage that is down, for a class that is gone
+  (`ClassNotFoundException`) or for a stream that its class refuses
+  (`InvalidObjectException`).
 - **A heartbeat limit below 2 is refused.** `SpoonbillServiceConfig` throws
   `IllegalArgumentException` for a `heartbeatLimit` below 2. With 1 a page
   reached the limit at its first heartbeat interval and reloaded without

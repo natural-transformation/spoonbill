@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.collection.concurrent.TrieMap
-import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import scala.util.{Failure, Success}
 import spoonbill.{Metrics, Qsid, Router}
@@ -27,7 +27,7 @@ import spoonbill.web.{PathAndQuery, Request}
  * session is missing, the page is told to reload: it loads again, is rendered
  * from its own address, and stores a new state. ADR 0006 records the decision
  * and its cost. A state that is there and reads as no state, as the Java codec
- * answers for a stream whose class changed, is answered the same way.
+ * answers for a stream whose serial version changed, is answered the same way.
  */
 class MissingStateReloadSpec extends AnyFlatSpec with Matchers {
   private given Effect[Future]              = Effect.futureEffect
@@ -35,14 +35,15 @@ class MissingStateReloadSpec extends AnyFlatSpec with Matchers {
 
   private val missing = "the page is told to reload"
 
-  /** Records the debug lines of one service. */
+  /** Records the debug lines, warnings and errors of one service. */
   private final class Recording extends Reporter {
-    @volatile var debugs = Vector.empty[String]
-    @volatile var errors = Vector.empty[String]
+    @volatile var debugs   = Vector.empty[String]
+    @volatile var warnings = Vector.empty[String]
+    @volatile var errors   = Vector.empty[String]
     def error(message: String, cause: Throwable): Unit                = synchronized(errors :+= message)
     def error(message: String): Unit                                  = synchronized(errors :+= message)
-    def warning(message: String, cause: Throwable): Unit              = ()
-    def warning(message: String): Unit                                = ()
+    def warning(message: String, cause: Throwable): Unit              = synchronized(warnings :+= message)
+    def warning(message: String): Unit                                = synchronized(warnings :+= message)
     def info(message: String): Unit                                   = ()
     def debug(message: String): Unit                                  = synchronized(debugs :+= message)
     def debug(message: String, arg1: Any): Unit                       = ()
@@ -53,8 +54,10 @@ class MissingStateReloadSpec extends AnyFlatSpec with Matchers {
     // states. The counter is one for the whole JVM, and suites run in
     // parallel, so its exact count is read through this line of one service.
     def missingStates: Int = debugs.count(_.startsWith("State is missing for"))
-    // The line of an attach whose stored state reads as no state.
-    def unreadable: Int = debugs.count(_.contains("cannot be read; the page is told to reload"))
+    // The warning of an attach whose stored state reads as no state.
+    def unreadable: Int = warnings.count(_ == "A stored state cannot be read; the page is told to reload")
+    // The line of an attach that reads the stored state and builds a view.
+    def creates: Int = debugs.count(_.startsWith("Create session"))
   }
 
   /** A repository in memory, under a storage of `StateStorage.fromRepository`. */
@@ -62,13 +65,18 @@ class MissingStateReloadSpec extends AnyFlatSpec with Matchers {
     val rows = TrieMap.empty[String, TrieMap[Id, Array[Byte]]]
     // While it is set, a snapshot cannot be loaded: the repository is down.
     @volatile var down = false
+    // While it is set, a snapshot is loaded only once the promise completes.
+    @volatile var gate: Option[Promise[Unit]] = None
 
     /** A storage over these rows, as one server has it. A second one is a server after a restart. */
     def newStorage(): StateStorage[Future, String] = StateStorage.fromRepository[Future, String](
       repositoryExists = key => Future.successful(rows.contains(key)),
       loadSnapshot = key =>
         if (down) Future.failed(new IOException("The repository is down"))
-        else Future.successful(rows.getOrElse(key, TrieMap.empty).toMap),
+        else {
+          val loaded = rows.getOrElse(key, TrieMap.empty).toMap
+          gate.fold(Future.successful(loaded))(_.future.map(_ => loaded)(ExecutionContext.parasitic))
+        },
       createSnapshot = (key, snapshot) => Future.successful { rows.put(key, TrieMap.from(snapshot)); () },
       writeNode = (key, node, bytes) => Future.successful { rows.getOrElseUpdate(key, TrieMap.empty).put(node, bytes); () },
       deleteNode = (key, node) => Future.successful { rows.get(key).foreach(_.remove(node)); () },
@@ -282,7 +290,7 @@ class MissingStateReloadSpec extends AnyFlatSpec with Matchers {
   }
 
   "A page whose stored state cannot be read" should "be told to reload when it connects after a restart" in {
-    // A release changed the class of the state: the row holds a stream that
+    // A release changed the serial version of the state's class: the row holds a stream that
     // the codec of this release answers with no state.
     val stream = MissingStateReloadSpec.streamOfAChangedClass()
     javaSerialization.deserializer[String].deserialize(stream) shouldBe None
@@ -314,17 +322,30 @@ class MissingStateReloadSpec extends AnyFlatSpec with Matchers {
     fixture.reporter.missingStates shouldBe 0
   }
 
-  it should "be told to reload at each of two attaches" in {
-    val (_, restarted) = restartedWith(Some(MissingStateReloadSpec.streamOfAChangedClass()))
+  it should "be told to reload at an attach that waited for the one that read it" in {
+    val (repository, restarted) = restartedWith(Some(MissingStateReloadSpec.streamOfAChangedClass()))
+    // The first attach waits for its snapshot, so the second one waits in the
+    // table of views for the outcome of the first.
+    val loaded = Promise[Unit]()
+    repository.gate = Some(loaded)
     def bridge = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
     val first  = restarted.service.createAppIfNeeded(restarted.qsid, bridge, Queue[Future, String]().stream)
+    restarted.worker.drain()
     val second = restarted.service.createAppIfNeeded(restarted.qsid, bridge, Queue[Future, String]().stream)
+    restarted.worker.drain()
+    (first.value, second.value) shouldBe ((None, None))
+    restarted.reporter.creates shouldBe 1
+
+    loaded.success(())
     restarted.worker.drain()
     withClue(first.value)(isReload(first) shouldBe true)
     withClue(second.value)(isReload(second) shouldBe true)
+    // One read for both.
+    restarted.reporter.creates shouldBe 1
     restarted.registered shouldBe false
     restarted.loads.get() shouldBe 0
     restarted.reporter.unreadable shouldBe 2
+    restarted.reporter.errors shouldBe empty
   }
 
   "A page whose stored state cannot be loaded" should "get the error of the storage, not a reload" in {
@@ -353,7 +374,6 @@ class MissingStateReloadSpec extends AnyFlatSpec with Matchers {
 }
 
 object MissingStateReloadSpec {
-
   /** A state of an earlier release of the application. */
   final case class EarlierState(text: String)
 
@@ -363,10 +383,7 @@ object MissingStateReloadSpec {
     private def readResolve(): AnyRef = throw new InvalidObjectException("The stream is refused")
   }
 
-  /**
-   * A stream of an [[EarlierState]] whose serial version is not the one of the
-   * class: the stream of a class that changed since it was written.
-   */
+  /** A stream of an [[EarlierState]] with another serial version: of a class that changed since it was written. */
   def streamOfAChangedClass(): Array[Byte] = {
     val stream = javaSerialization.serializer[EarlierState].serialize(EarlierState("order 42"))
     // The descriptor of a class holds its name and then its serial version, in eight bytes.

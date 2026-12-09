@@ -1255,7 +1255,7 @@ async function viewEnds(browser) {
  * A page at a route loses its stored state before it connects: after one
  * reload it shows the route again. With `fixture` `unreadable` the state is
  * still there, but it reads as no state, as the Java codec answers for a
- * stream whose class changed: the page is answered the same way, with no
+ * stream whose serial version changed: the page is answered the same way, with no
  * failed request, and a WebSocket page keeps its WebSocket.
  */
 async function lostState(browser, polling, fixture = 'forget') {
@@ -1287,7 +1287,41 @@ async function lostState(browser, polling, fixture = 'forget') {
     assert.deepEqual((await status(context)).clicks, [42]);
     assert.equal(state.loads, 2, 'The page reloaded more than once');
     // On long polling the server told the page to reload: its first answer.
+    // A WebSocket page was told so over its socket, and never polled.
     if (polling) assert.equal(state.answers[0].body, '[1]', 'The first poll was not told to reload');
+    else assert.equal(state.answers.length, 0, 'The WebSocket page fell back to long polling');
+  } finally { state.finished = true; await context.close(); }
+  return state;
+}
+
+/**
+ * A WebSocket page that works loses its socket, and its stored state now reads
+ * as no state, as after a restart with a state class whose serial version
+ * changed. The page reconnects by WebSocket: it is told to reload once, keeps
+ * its WebSocket, shows its route, and a click runs its handler.
+ */
+async function unreadableReconnect(browser) {
+  let sid;
+  const {context, page, state} = await open(browser, '/orders/42', {polling: false, beforeLoad: async page => {
+    await keepSockets(page);
+    page.on('response', response => {
+      if (sid !== undefined || !/\/orders\/42$/.test(response.url())) return;
+      sid = null;
+      response.text().then(body => { sid = /sid:'([^']+)'/.exec(body)[1]; });
+    });
+  }});
+  try {
+    await waitFor(() => typeof sid === 'string', 'The session of the page is not known');
+    await control(context, `unreadable/${sid}`);
+    await page.evaluate(() => window.__sockets.at(-1).close());
+    await waitFor(() => state.loads === 2, 'The page was not told to reload', 15000);
+    await usable(page, state, false, 'The reloaded page never became ready to take a click');
+    assert.equal(await stage(page), 'stage 42');
+    await page.click('#resume-act');
+    await waitFor(async () => (await status(context)).clicks.length === 1, 'The reloaded page ran no handler');
+    assert.deepEqual((await status(context)).clicks, [42]);
+    assert.equal(state.loads, 2, 'The page reloaded more than once');
+    assert.equal(state.answers.length, 0, 'The WebSocket page fell back to long polling');
   } finally { state.finished = true; await context.close(); }
   return state;
 }
@@ -1304,6 +1338,7 @@ const all = [
   ['lost-state-ws', 'a page at a route whose state is gone reloads once to it, on a WebSocket', browser => lostState(browser, false)],
   ['unreadable-state-lp', 'a page at a route whose state reads as no state reloads once to it, on long polling', browser => lostState(browser, true, 'unreadable')],
   ['unreadable-state-ws', 'a page at a route whose state reads as no state reloads once to it, and keeps its WebSocket', browser => lostState(browser, false, 'unreadable')],
+  ['unreadable-reconnect-ws', 'a WebSocket page that reconnects to a state that reads as no state reloads once, and keeps its WebSocket', unreadableReconnect],
   ['pause-heartbeat', 'a page paused with a heartbeat taken and its re-poll spent does not reload, and resumes', pauseWithHeartbeat],
   ['back-pause', 'Back during a pause: connect() reloads at the new URL, and the click runs its handler', backDuringPause],
   ['ws-connect', 'connect() on an open WebSocket starts nothing, and a click goes out once', webSocketConnect],

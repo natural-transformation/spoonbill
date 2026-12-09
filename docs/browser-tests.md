@@ -154,7 +154,8 @@ test a WebSocket. In Chromium and WebKit:
 | `back` | Back is pressed while a patch is held, and the history event leaves before the patch arrives: the page ends at the route that Back went to, without a reload |
 | `view-ends` | Every poll fails for longer than the idle timeout: the page reloads once and works |
 | `lost-state-lp`, `lost-state-ws` | The stored state of a page at `/orders/42` is gone before it connects, by long polling and by WebSocket: the page reloads once, shows its route, and a click runs its handler |
-| `unreadable-state-lp`, `unreadable-state-ws` | The stored state of a page at `/orders/42` is there before it connects, but reads as no state, as the Java codec answers for a stream whose class changed: the first poll is told to reload, and a WebSocket page has a WebSocket again after its reload. The page reloads once, shows its route, and a click runs its handler |
+| `unreadable-state-lp`, `unreadable-state-ws` | The stored state of a page at `/orders/42` is there before it connects, but reads as no state, as the Java codec answers for a stream whose serial version changed: the first poll is told to reload, and a WebSocket page is told so over its socket, never polls, and has a WebSocket again after its reload. The page reloads once, shows its route, and a click runs its handler |
+| `unreadable-reconnect-ws` | A WebSocket page at `/orders/42` works, its stored state then reads as no state, and its socket closes: the page reconnects by WebSocket, is told to reload once, never polls, shows its route, and a click runs its handler |
 | `pause-heartbeat` | With the heartbeat on and its replies held, the page polls again at the limit, the next heartbeat is taken, and the page calls `Spoonbill.disconnect()`: it does not reload, keeps what the user typed, and works again after `Spoonbill.connect()` |
 | `back-pause` | Back is pressed while long polling is paused: `Spoonbill.connect()` reloads the page at the URL that Back went to, and a click runs the handler of that route |
 | `ws-connect` | `Spoonbill.connect()` on an open WebSocket: no second socket opens, the bridge is not built again, and a click runs one handler |
@@ -209,7 +210,12 @@ WebKit on the third version, as its third review of the same day found:
 Back reached stage 0, and the page reloaded before `Spoonbill.connect()`. On
 that version `history-unicode` fails with the client of PR 39 at `3abb1412`,
 in Chromium and WebKit: Back added an entry. With the client of this fix it
-passes on that version too, so the mixed run shows it.
+passes on that version too, so the mixed run shows it. The
+`unreadable-state-*` and `unreadable-reconnect-ws` cases fail in Chromium
+when the attach fails for a state that reads as no state, as it did before
+14.0.0: the first poll is answered with an error, the WebSocket page of the
+first connection never becomes ready to take a click, and the page that
+reconnects is never told to reload.
 
 All the cases take about three minutes in both engines; the script stops
 them after 600 seconds.
