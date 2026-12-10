@@ -335,8 +335,9 @@ bound and expire their own results; the reference `Accounts.maintenance` does so
 
 Upgrading from 13.x needs no schema change, and the JDBC tables stay as they
 are. Follow the [14.0 migration guide](migration-v14.md) for the browser
-policy, the allowed origins, and the page states that 13.x stored with Java
-serialization, which are removed before 14.0 starts.
+policy and the allowed origins. Before 14.0 starts, remove some of the page
+states that 13.x stored with Java serialization:
+[States that 13.x stored](migration-v14.md#states-that-13x-stored) says which.
 
 Spoonbill 12.0 uses PostgreSQL schema V8. An existing JDBC installation
 applies V8 once, after draining and stopping every older reader, writer and

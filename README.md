@@ -41,7 +41,7 @@ consumers. Version 14 makes the core's ids, keys, names and records check
 themselves and holds the browser settings in one checked policy; follow the
 [14.0 migration guide](docs/migration-v14.md), which also says which states
 that 13.x stored to remove before 14.0 starts, and see the
-[14.0.0 changelog](CHANGELOG.md#1400--2026-12-09). Deployments on 12.x first
+[14.0.0 changelog](CHANGELOG.md#1400--2026-12-10). Deployments on 12.x first
 follow the [13.0.0 changelog](CHANGELOG.md#1300--2026-12-03), which moves
 `spoonbill-pekko` to Pekko 2. Deployments older than 12 apply the
 [12.0 migration guide](docs/migration-v12.md) first. It covers

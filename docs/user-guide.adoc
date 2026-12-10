@@ -35,12 +35,13 @@ an allowed origin in another spelling than a browser sends, such as a default
 port or upper case, and, on purpose, a host with a last full stop or a name
 longer than DNS allows. It also refuses a heartbeat limit below 2. Before
 14.0 starts, stop every 13.x server and remove the states that 13.x stored with
-Java serialization and that hold, or name a class with, an id, a key or a name,
-or all of them if you are not sure: see
+Java serialization and that hold an id, a key, a name or a record of browser
+authentication whose stored form 14.0 changed, or name a class with an id, a
+key or a name, or all of them if you are not sure: see
 link:migration-v14.md#states-that-13x-stored[States that 13.x stored]. Upgrade
 every Spoonbill module together and recompile consumers. See
 link:migration-v14.md[the 14.0 migration guide] and
-link:../CHANGELOG.md#1400--2026-12-09[the 14.0.0 changelog].
+link:../CHANGELOG.md#1400--2026-12-10[the 14.0.0 changelog].
 
 Version 13 moves `spoonbill-pekko` to Pekko 2.0.0 and Pekko HTTP 2.0.1, which
 are not binary compatible with Pekko 1, and builds with Scala 3.3.9. Move Pekko
