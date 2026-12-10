@@ -45,12 +45,14 @@ class RepositoryOrdersSpec extends AnyFlatSpec with Matchers {
     def wrong(newestFirst: Boolean): Option[String] = {
       steps.settle(newestFirst)
       val there = steps.settled(steps.exists())
+      // Asked here: the load of `found` can leave an empty copy of its own.
+      val empty = steps.emptyCopy && there && steps.row.isEmpty
       val found = steps.found()
       val ours  = steps.lastWrite.filter(write => !write.disturbed && write.succeeded).flatMap(_.stores).flatMap(created.get)
       if (results.exists(!_.isCompleted)) Some("a call has not ended")
       else if (steps.early > 0) Some("a call came to the repository while a deletion ran")
       else if (steps.asBefore) { left += 1; None }
-      else if (there != steps.row.isDefined && !steps.emptyCopy) Some(s"exists says $there, and the repository has ${steps.row}")
+      else if (there != steps.row.isDefined && !empty) Some(s"exists says $there, and the repository has ${steps.row}")
       else if (found != steps.row) Some(s"get finds $found, and the repository has ${steps.row}")
       else if (ours.exists(manager => steps.settled(manager) ne steps.settled(steps.get()))) Some("get has another manager")
       else None

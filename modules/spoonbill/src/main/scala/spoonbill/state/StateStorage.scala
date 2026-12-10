@@ -351,7 +351,8 @@ object StateStorage {
        * A call that was cancelled counts as disturbed. On Cats Effect 2 and
        * Monix an uncancelable operation then goes on, and can store its state
        * after another call has loaded the one before. So a `create` drops what
-       * is there.
+       * is there. As in 14.0.0, the copy from before stays if that load is
+       * answered later still, or if the `create` fails although it has stored.
        */
       private def keep(turn: RepositoryDeletionMachine.Turn, snapshot: Map[Id, Array[Byte]]): StateManager[F] = {
         val stateManager = repositoryStateManager(turn.key, snapshot)

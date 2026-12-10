@@ -32,7 +32,13 @@ private[state] final class RepositorySteps(effect: Effect[Future] = Effect.futur
     def landed: Boolean            = result.nonEmpty
     def succeeded: Boolean         = answered.future.value.exists(_.isSuccess)
     def land(): Unit               = if (result.isEmpty) result = Some(takeEffect())
-    def answer(): Unit             = { land(); end(); answered.complete(Success(result.get)); () }
+    def answer(): Unit = {
+      land()
+      if (name == "load" && result.contains(Map.empty) && !disturbed) emptyCopy = true
+      end()
+      answered.complete(Success(result.get))
+      ()
+    }
     def fail(): Unit = {
       if (stores.nonEmpty && landed && !disturbed) asBefore = true
       end()
@@ -82,11 +88,7 @@ private[state] final class RepositorySteps(effect: Effect[Future] = Effect.futur
 
   def newStorage(): StateStorage[Future, String] = StateStorage.fromRepository[Future, String](
     repositoryExists = _ => call("exists")(row.isDefined),
-    loadSnapshot = _ =>
-      call("load") {
-        if (row.isEmpty) emptyCopy = true
-        row.fold(Map.empty)(text => Map(Id.TopLevel -> RepositorySteps.bytes(text)))
-      },
+    loadSnapshot = _ => call("load")(row.fold(Map.empty)(text => Map(Id.TopLevel -> RepositorySteps.bytes(text)))),
     createSnapshot = (_, snapshot) => {
       val state = Some(RepositorySteps.text(snapshot(Id.TopLevel)))
       call("create", state) { row = state }
