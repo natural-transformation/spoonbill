@@ -6,6 +6,7 @@ import avocet.dsl.html.*
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import scala.collection.concurrent.TrieMap
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.util.Try
@@ -334,6 +335,38 @@ object LongPollingSessionChecks {
     start match {
       case SessionStart.Reload() => assert(!view, "An attach that was told to reload left a view")
       case other                 => throw new AssertionError(s"An attach to an unreadable state got $other, and a view=$view")
+    }
+  }
+
+  /**
+   * A WebSocket attach while the repository still deletes the state of its
+   * session, as after the view before has retired. It waits for the deletion,
+   * and is then told to reload.
+   */
+  def attachDuringDeletion[F[_]: Effect](implicit ec: ExecutionContext): Unit = {
+    val F       = Effect[F]
+    val rows    = TrieMap.empty[String, Map[Id, Array[Byte]]]
+    val deleted = AsyncTable.unsafeCreateEmpty[F, Unit, Unit]
+    val storage = StateStorage.fromRepository[F, Int](
+      repositoryExists = key => F.delay(rows.contains(key)),
+      loadSnapshot = key => F.delay(rows.getOrElse(key, Map.empty)),
+      createSnapshot = (key, snapshot) => F.delay { rows.put(key, snapshot); () },
+      writeNode = (key, node, bytes) => F.delay { rows.updateWith(key)(_.map(_.updated(node, bytes))); () },
+      deleteNode = (key, node) => F.delay { rows.updateWith(key)(_.map(_ - node)); () },
+      removeRepository = key => F.map(deleted.get(())) { _ => rows.remove(key); () }
+    )
+    val server = new Server[F](() => F.unit, Some(storage))
+    run(server.render())
+    storage.remove(server.qsid.deviceId, server.qsid.sessionId)
+    val head   = Request(Request.Method.Get, PathAndQuery.fromString("/bridge/web-socket/x"), Nil, None, ())
+    val attach = Effect[F].toFuture(server.sessions.createAppIfNeeded(server.qsid, head, Queue[F, String]().stream))
+    try assert(Try(Await.ready(attach, 1.second)).isFailure, s"The attach did not wait for the deletion: ${attach.value}")
+    finally run(deleted.put((), ()))
+    val start = Await.result(attach, 10.seconds)
+    val view  = run(server.sessions.getApp(server.qsid)).nonEmpty
+    start match {
+      case SessionStart.Reload() => assert(!view && rows.isEmpty, s"After a reload: a view=$view, rows=${rows.size}")
+      case other                 => throw new AssertionError(s"An attach during a deletion got $other, and a view=$view")
     }
   }
 }

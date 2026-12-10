@@ -4,7 +4,8 @@ import avocet.Id
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import org.scalatest.flatspec.AsyncFlatSpec
 import org.scalatest.matchers.should.Matchers
-import scala.concurrent.Future
+import scala.collection.concurrent.TrieMap
+import scala.concurrent.{Future, Promise}
 import spoonbill.Qsid
 import spoonbill.effect.{Effect, Queue}
 import spoonbill.core.security.Identifiers.ConnectionId
@@ -51,7 +52,7 @@ class GuardedRestoreCleanupSpec extends AsyncFlatSpec with Matchers {
     }
   }
 
-  private def service(storage: PromotingStorage, control: SessionAccessControl[Future, String]) = {
+  private def service(storage: StateStorage[Future, String], control: SessionAccessControl[Future, String]) = {
     val config = SpoonbillServiceConfig[Future, String, Any](
       stateLoader = StateLoader.default[Future, String]("public"),
       sessionMode = SessionMode.CustomGuard(control, bootstrapStorage = Some(storage))
@@ -111,7 +112,7 @@ class GuardedRestoreCleanupSpec extends AsyncFlatSpec with Matchers {
       }
   }
 
-  private def deniedRestoration(storage: PromotingStorage, opened: AtomicInteger, closed: AtomicInteger) = {
+  private def deniedRestoration(storage: StateStorage[Future, String], opened: AtomicInteger, closed: AtomicInteger) = {
     val control = new SessionAccessControl[Future, String] {
       def authorizeHttp(request: Request.Head, state: String): Future[Unit] = Future.unit
       def open(qsid: Qsid, request: Request.Head, connectionId: ConnectionId): Future[SessionGuard[Future, String]] = {
@@ -196,6 +197,38 @@ class GuardedRestoreCleanupSpec extends AsyncFlatSpec with Matchers {
       storage.active.get() shouldBe 0
       closed.get() shouldBe 2
       app shouldBe None
+    }
+  }
+
+  it should "wait for a deletion in a repository that has not ended, and then reload the page" in {
+    val rows     = TrieMap.empty[String, Map[Id, Array[Byte]]]
+    val deletion = Promise[Unit]()
+    val storage = StateStorage.fromRepository[Future, String](
+      repositoryExists = key => Future.successful(rows.contains(key)),
+      loadSnapshot = key => Future.successful(rows.getOrElse(key, Map.empty)),
+      createSnapshot = (key, snapshot) => Future.successful { rows.put(key, snapshot); () },
+      writeNode = (_, _, _) => Future.unit,
+      deleteNode = (_, _) => Future.unit,
+      removeRepository = key => deletion.future.map { _ => rows.remove(key); () }
+    )
+    val opened   = new AtomicInteger(0)
+    val sessions = deniedRestoration(storage, opened, new AtomicInteger(0))
+    def attach() = sessions.createAppIfNeeded(qsid, request, Queue[Future, String]().stream)
+    for {
+      _      <- storage.create(qsid.deviceId, qsid.sessionId, "protected")
+      denied <- attach().failed
+      // The teardown of the denied attach has started the deletion of the row.
+      again   = attach()
+      waits   = !again.isCompleted && opened.get() == 1 && rows.nonEmpty
+      _       = deletion.success(())
+      start  <- again
+    } yield {
+      denied shouldBe a[SessionAccessDenied]
+      waits shouldBe true
+      // No guard is opened for a state that is about to go.
+      start shouldBe SessionStart.Reload()
+      opened.get() shouldBe 1
+      rows shouldBe empty
     }
   }
 }

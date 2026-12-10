@@ -1031,6 +1031,20 @@ bundle and explicit snapshot projection; do not replace it with a generic
 repository adapter. See
 {code}modules/spoonbill/src/main/scala/spoonbill/state/StateStorage.scala[state storage].
 
+When the view of a page retires, for example because its WebSocket has closed, a
+storage over a repository starts `removeRepository` and does not wait for it. A
+page whose WebSocket reconnects while that deletion runs waits until it has
+ended. Then it reloads, like any page whose stored state is gone. If the
+deletion fails while the page still waits, the page gets its view instead. The
+storage sets no limit to this wait, but a server ends a WebSocket handshake that
+takes too long, and the page then connects again.
+
+So `removeRepository` has to end, and only when the repository has stopped
+deleting. Do not give it a time limit after which the deletion can still happen:
+it would take the state away under the new view. All this holds for a repository
+that one storage in one process uses alone. A deletion that another server has
+started is not waited for.
+
 === Development and render scheduling
 
 For the default unguarded store, the JVM property `-Dspoonbill.dev=true` or the

@@ -255,6 +255,27 @@ object StateStorage {
       }
   }
 
+  /**
+   * A storage over a repository of the application, such as a table of a
+   * database. `remove` starts `removeRepository` and does not wait for it. A
+   * call for the same key that comes before that deletion has ended waits for
+   * it: `exists` and `get`, so that no view starts over a state that is about
+   * to go, and `create`, so that the deletion does not take the new state.
+   *
+   * The wait has no time limit. So `removeRepository` has to end, and it must
+   * not end while it can still delete. After a deletion that ended with an
+   * error the calls go on with what the repository holds.
+   *
+   * A storage waits only for the deletions that it has started itself, and not
+   * for those of another server or of another storage over the same repository.
+   *
+   * @param removeRepository
+   *   deletes the state of a key
+   * @param onRemoveError
+   *   gets the error of a deletion that failed
+   * @param key
+   *   the key of a session in the repository
+   */
   def fromRepository[F[_]: Effect, S: StateSerializer](
     repositoryExists: String => F[Boolean],
     loadSnapshot: String => F[Map[Id, Array[Byte]]],
@@ -267,19 +288,22 @@ object StateStorage {
   ): StateStorage[F, S] =
     new StateStorage[F, S] {
 
-      private val cache = TrieMap.empty[String, StateManager[F]]
+      private val cache     = TrieMap.empty[String, StateManager[F]]
+      private val deletions = new RepositoryDeletions[F]
 
       def exists(deviceId: DeviceId, sessionId: SessionId): F[Boolean] = {
         val storageKey = key(deviceId, sessionId)
-        if (cache.contains(storageKey)) Effect[F].pure(true)
-        else repositoryExists(storageKey)
+        deletions.afterwards(storageKey) {
+          if (cache.contains(storageKey)) Effect[F].pure(true)
+          else repositoryExists(storageKey)
+        }
       }
 
       def create(deviceId: DeviceId, sessionId: SessionId, topLevelState: S): F[StateManager[F]] = {
         val storageKey = key(deviceId, sessionId)
         val topLevelBytes = implicitly[StateSerializer[S]].serialize(topLevelState)
         val initialSnapshot = Map(Id.TopLevel -> topLevelBytes)
-        Effect[F].flatMap(createSnapshot(storageKey, initialSnapshot)) { _ =>
+        Effect[F].flatMap(deletions.afterwards(storageKey)(createSnapshot(storageKey, initialSnapshot))) { _ =>
           val stateManager = repositoryStateManager(storageKey, initialSnapshot)
           Effect[F].map(Effect[F].delay(cache.put(storageKey, stateManager)))(_ => stateManager)
         }
@@ -287,24 +311,25 @@ object StateStorage {
 
       def get(deviceId: DeviceId, sessionId: SessionId): F[StateManager[F]] = {
         val storageKey = key(deviceId, sessionId)
-        cache.get(storageKey) match {
-          case Some(stateManager) =>
-            Effect[F].pure(stateManager)
-          case None =>
-            Effect[F].map(loadSnapshot(storageKey)) { snapshot =>
-              val stateManager = repositoryStateManager(storageKey, snapshot)
-              cache.put(storageKey, stateManager)
-              stateManager
-            }
+        deletions.afterwards(storageKey) {
+          cache.get(storageKey) match {
+            case Some(stateManager) =>
+              Effect[F].pure(stateManager)
+            case None =>
+              Effect[F].map(loadSnapshot(storageKey)) { snapshot =>
+                val stateManager = repositoryStateManager(storageKey, snapshot)
+                cache.put(storageKey, stateManager)
+                stateManager
+              }
+          }
         }
       }
 
       def remove(deviceId: DeviceId, sessionId: SessionId): Unit = {
         val storageKey = key(deviceId, sessionId)
-        cache.remove(storageKey)
-        Effect[F].runAsync(removeRepository(storageKey)) {
-          case Left(error) => onRemoveError(error)
-          case Right(_)    => ()
+        deletions.start(storageKey, onRemoveError) {
+          cache.remove(storageKey)
+          removeRepository(storageKey)
         }
       }
 

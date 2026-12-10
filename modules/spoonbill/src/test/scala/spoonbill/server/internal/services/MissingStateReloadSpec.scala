@@ -1,7 +1,9 @@
 package spoonbill.server.internal.services
 
+import java.io.IOException
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+import scala.concurrent.Promise
 import scala.util.Success
 import spoonbill.Metrics
 
@@ -63,6 +65,55 @@ class MissingStateReloadSpec extends AnyFlatSpec with Matchers {
 
     isReload(fixture.attach()) shouldBe true
     fixture.reporter.reloads shouldBe 1
+  }
+
+  /** A page whose view has retired, over a repository that has not ended the deletion of its state. */
+  private def retiring(repository: Repository, deletion: Promise[Unit]): Fixture = {
+    val fixture = new Fixture(Some(repository.storage))
+    repository.deletion = Some(deletion)
+    fixture.render("/orders/42")
+    fixture.attach().value match {
+      case Some(Success(SessionStart.Attached(_, release))) =>
+        await(release())
+        fixture.worker.drain()
+      case other => fail(s"The first attach got no view: $other")
+    }
+    // The retirement has started the deletion of the row, which has not ended.
+    fixture.registered shouldBe false
+    repository.rows should not be empty
+    fixture
+  }
+
+  it should "wait at its reconnect for a deletion of its state that has not ended" in {
+    // Without the wait it would get a view over a row that is about to go.
+    val repository = new Repository
+    val deletion   = Promise[Unit]()
+    val fixture    = retiring(repository, deletion)
+    val reconnect  = fixture.attach()
+    reconnect.value shouldBe None
+    fixture.registered shouldBe false
+
+    deletion.success(())
+    fixture.worker.drain()
+    withClue(reconnect.value)(isReload(reconnect) shouldBe true)
+    fixture.registered shouldBe false
+    fixture.reporter.missingStates shouldBe 1
+  }
+
+  it should "go on from its state after a deletion that failed" in {
+    val repository = new Repository
+    val deletion   = Promise[Unit]()
+    val fixture    = retiring(repository, deletion)
+    val reconnect  = fixture.attach()
+    reconnect.value shouldBe None
+    deletion.failure(new IOException("The deletion fails"))
+    fixture.worker.drain()
+    reconnect.value match {
+      case Some(Success(SessionStart.Attached(_, _))) => fixture.viewState shouldBe Some("order 42")
+      case other                                      => fail(s"The reconnect got no view: $other")
+    }
+    repository.rows should not be empty
+    fixture.reporter.reloads shouldBe 0
   }
 
   it should "go on from its state with the default storage" in {
