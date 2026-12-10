@@ -1,6 +1,6 @@
 # Changelog
 
-## 14.0.0 — 2026-12-09
+## 14.0.0 — 2026-12-10
 
 Spoonbill 14.0.0 makes the core's ids, keys, names and records check
 themselves and holds the browser settings in one checked `BrowserPolicy`. It
@@ -10,8 +10,9 @@ stop or a name longer than DNS allows, which 13.x accepted. It also refuses a
 heartbeat limit below 2. Upgrade all Spoonbill modules together, recompile,
 and follow the [14.0 migration guide](docs/migration-v14.md).
 Before 14.0 starts, stop every 13.x server and remove the states that 13.x
-stored with Java serialization and that hold an id, a key or a name, or name a
-class with one; if you are not sure which, remove them all: see
+stored with Java serialization and that hold an id, a key, a name or a record
+of browser authentication, or name a class with an id, a key or a name; if you
+are not sure which, remove them all: see
 [States that 13.x stored](docs/migration-v14.md#states-that-13x-stored).
 
 ### Fixes

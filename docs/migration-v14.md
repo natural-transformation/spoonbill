@@ -109,6 +109,12 @@ configuration may allow it.
 | A host whose last label starts with a digit and is no number (`https://host.3com`) was refused by `java.net.URI` | accepted, as a browser sends it | Nothing. |
 | The configuration error said "Origins must be exact HTTPS origins; insecure mode is loopback only" | "Origins must be exact HTTPS origins, written as a browser sends them; insecure mode is loopback only" | Update code that matches the message. |
 
+Check every place that an allowed origin comes from. An application that takes
+it from another setting, such as the base URL of its links, with `java.net.URI`
+keeps a default port and the case of the host: a base URL of
+`https://APP.example:443/start` gave an origin that 13.x accepted, and with
+which 14.0 does not start.
+
 A label that starts with `xn--` is checked as ASCII only: its Punycode is not
 decoded. Write an internationalized domain name in Punycode
 (`https://xn--bcher-kva.example`); a text with other characters is refused.
@@ -149,7 +155,7 @@ beyond ASCII and for brackets in a query or a fragment.
 
 | 13.x | 14.0 | What to change |
 | --- | --- | --- |
-| `BrowserConfiguration.create(scope, origins, bindingCookieName = …, …)` returned `Either[Vector[String], BrowserConfiguration]` | `BrowserConfiguration.parse(realm, cookieNamespace, origins, bindingCookieName = …, …)` takes the same settings, with the scope as its two texts, and returns `Either[Vector[BrowserConfigurationError], BrowserConfiguration]`. `BrowserConfiguration.create(scope, policy, maxPendingOperations, capacityWarningPercent)` takes a scope and a policy that are built already | Call `parse` with `scope.realm` and `scope.cookieNamespace`; read an error's text with `message`. |
+| `BrowserConfiguration.create(scope, origins, bindingCookieName = …, …)` returned `Either[Vector[String], BrowserConfiguration]` | `BrowserConfiguration.parse(realm, cookieNamespace, origins, bindingCookieName = …, …)` takes the same settings, with the scope as its two texts, and returns `Either[Vector[BrowserConfigurationError], BrowserConfiguration]`. `BrowserConfiguration.create(scope, policy, maxPendingOperations, capacityWarningPercent)` takes a scope and a policy that are built already | Call `parse` with `scope.realm` and `scope.cookieNamespace`. Read an error's text with `message`, as in `errors.map(_.message).mkString("; ")`: `errors.mkString("; ")` still compiles, and gives names such as `Policy(InvalidOrigin)`. To change one setting of a configuration, build its policy again with `BrowserPolicy.create`. |
 | `configuration.bindingCookieName`, `sessionCookieName`, `allowedOrigins`, `secureCookies`, `cookieMaxAgeSeconds` and `logoutRedirect` were fields of the configuration, as texts | They are fields of `configuration.policy`: two `CookieName`s, a `Set[BrowserOrigin]`, and an `Option[OriginRelativePath]` that a configuration always fills | Read `configuration.policy.bindingCookieName.value`, and so on. |
 | `AuthenticationCompletionConfig(bindingCookieName, sessionCookieName, allowedOrigins, secureCookies, cookieMaxAgeSeconds, deliver, logout, logoutRedirect = None, replacement = None)` checked the settings in its constructor | `AuthenticationCompletionConfig(policy, deliver, logout, replacement = None)` | Build the policy with `BrowserPolicy.parse(bindingCookieName, sessionCookieName, allowedOrigins, secureCookies, cookieMaxAgeSeconds, logoutRedirect)`, and handle its errors. |
 | `BrowserPolicyValidation.token(value)` | `BrowserPolicy.validToken(value)` | Rename the call. |
@@ -228,6 +234,10 @@ a class in a stream of 14.0.
   has one of them in a field, in a method or in a function. The stream
   names the classes of the state and of its parts. For a function that the
   state holds, it names the class in which the function was written.
+- A state that holds a **record of browser authentication** that 14.0 changes,
+  such as a `CeremonyId`, a `BrowserChallenge`, a `HostPrincipal`, a
+  `HostPrincipalStamp` or a `BrowserProviderScope`, reads as no state: in 14.0
+  when 13.x wrote it, and in 13.x when 14.0 wrote it.
 
 How a state fails depends on those classes. For example, with a `DeviceId`;
 the other ids, the key and the names fail in the same ways:
@@ -257,13 +267,14 @@ When you upgrade:
 
 1. Stop every 13.x server. A server that still runs writes the states of its
    open pages again.
-2. Remove the states that hold an id, a key, a `Qsid`, a region id or a
-   purpose, or that may name a class with one, wherever they are kept: the
-   entries of the repository behind `StateStorage.fromRepository` or of your
-   own storage, and in development mode the files under
-   `target/spoonbill/sessions`, or under `sessions` in the directory that
-   `spoonbill.dev.directory` names. If you are not sure which states those
-   are, remove every state that 13.x stored with Java serialization.
+2. Remove the states that hold an id, a key, a `Qsid`, a region id, a purpose
+   or a record of browser authentication, or that may name a class with one of
+   the first five, wherever they are kept: the entries of the repository behind
+   `StateStorage.fromRepository` or of your own storage, and in development
+   mode the files under `target/spoonbill/sessions`, or under `sessions` in the
+   directory that `spoonbill.dev.directory` names. If you are not sure which
+   states those are, remove every state that 13.x stored with Java
+   serialization.
 3. Start 14.0.
 
 If 14.0 has already run on such states, stop it and remove what it stored
