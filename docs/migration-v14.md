@@ -300,9 +300,16 @@ When you upgrade:
    of the first five, wherever they are kept: the entries of the repository
    behind `StateStorage.fromRepository` or of your own storage, and in
    development mode the files under `target/spoonbill/sessions`, or under
-   `sessions` in the directory that `spoonbill.dev.directory` names. If you are
-   not sure which states those are, remove every state that 13.x stored with
-   Java serialization.
+   `sessions` in the directory that `spoonbill.dev.directory` names.
+
+   Repair or remove as well the states that hold a value that 14.0 reads back
+   but refuses to build: a `BrowserPersistenceUsage` with a negative count or
+   without limits, or a `BrowserPersistenceLimits` without a retention policy.
+   Reading a state back does not run the checks of these two records, so such
+   a value can fail later, when it is used. Spoonbill itself builds none.
+
+   If you are not sure which states those are, remove every state that 13.x
+   stored with Java serialization.
 3. Start 14.0.
 
 If 14.0 has already run on such states, stop it and remove what it stored
