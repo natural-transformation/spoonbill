@@ -1286,11 +1286,18 @@ async function lostState(browser, polling, fixture = 'forget') {
     await waitFor(async () => (await status(context)).clicks.length === 1, 'The reloaded page ran no handler');
     assert.deepEqual((await status(context)).clicks, [42]);
     assert.equal(state.loads, 2, 'The page reloaded more than once');
-    // On long polling the server told the page to reload: its first answer.
-    // A WebSocket page was told so over its first socket, and never tried to
-    // poll: a poll that was aborted has no answer, so the attempts count.
-    if (polling) assert.equal(state.answers[0].body, '[1]', 'The first poll was not told to reload');
-    else {
+    // On long polling the server told the page to reload: its answer to the one
+    // poll of that page. The poll of a page whose first answer is lost goes out
+    // again and is told to reload too, for the page has used up its record. A
+    // WebSocket page was told so over its first socket, and never tried to
+    // poll. A poll that was aborted has no answer, so the attempts count.
+    if (polling) {
+      const first = state.polled[0].page;
+      assert.equal(state.polled.filter(poll => poll.page === first).length, 1, 'The first poll went out again');
+      const {page: answered, status: code, body} = state.answers[0];
+      assert.deepEqual({page: answered, code, body}, {page: first, code: 200, body: '[1]'},
+        'The first poll was not told to reload');
+    } else {
       assert.equal(state.polled.length, 0, 'The WebSocket page tried to poll');
       assert.ok(state.sockets[0].includes('[1]'), 'The first socket was not told to reload');
     }
@@ -1325,11 +1332,10 @@ async function unreadableReconnect(browser) {
     await waitFor(async () => (await status(context)).clicks.length === 1, 'The reloaded page ran no handler');
     assert.deepEqual((await status(context)).clicks, [42]);
     assert.equal(state.loads, 2, 'The page reloaded more than once');
-    // The page never tried to poll, and the socket it reconnected with, between
-    // its first and that of the new document, was told to reload.
+    // The page never tried to poll, and the first socket that it reconnected
+    // with was told to reload: a reconnect that fails goes out again.
     assert.equal(state.polled.length, 0, 'The WebSocket page tried to poll');
-    assert.ok(state.sockets.slice(1, -1).some(frames => frames.includes('[1]')),
-      'The socket that reconnected was not told to reload');
+    assert.ok(state.sockets[1].includes('[1]'), 'The first reconnect was not told to reload');
   } finally { state.finished = true; await context.close(); }
   return state;
 }

@@ -109,14 +109,19 @@ private[services] object StoredStateFixture {
       }(ExecutionContext.parasitic)
   }
 
-  /** The input of one attach, which counts how often it is cancelled, and can fail to. */
-  final class Input(failing: Boolean = false) extends Stream[Future, String] {
+  /**
+   * The input of one attach, which counts how often it is cancelled.
+   *
+   * @param failing
+   *   what its cancel does instead, for one that cannot close
+   */
+  final class Input(failing: Option[() => Future[Unit]] = None) extends Stream[Future, String] {
     val cancels             = new AtomicInteger()
     private val stream      = Queue[Future, String]().stream
     def pull(): Future[Option[String]] = stream.pull()
     def cancel(): Future[Unit] = {
       cancels.incrementAndGet()
-      if (failing) Future.failed(new IllegalStateException("The input does not close")) else stream.cancel()
+      failing.fold(stream.cancel())(_())
     }
   }
 

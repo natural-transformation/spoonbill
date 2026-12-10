@@ -286,7 +286,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
     val owner = if (app.frontend.resuming) PollAdmissionMachine.Transport.Poll else PollAdmissionMachine.Transport.WebSocket
     val built = created.get().exists(_.app eq app)
     def leave(start: SessionStart[F]): F[SessionStart[F]] =
-      incomingStream.cancel().recover { case _ => () }.map(_ => start)
+      Effect[F].delayAsync(incomingStream.cancel()).recover { case _ => () }.map(_ => start)
     PollAdmissionMachine.output(owner, built, transport) match {
       case PollAdmissionMachine.Output.Owns if transport == PollAdmissionMachine.Transport.Poll =>
         val frames = app.frontend.outgoingFrames
@@ -354,11 +354,11 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
   /**
    * Tells the page to reload. Like every rejected session, it releases its
    * input. The report is best effort: a reporter that throws neither keeps the
-   * input open nor leaves the page without its answer.
+   * input open nor stops the answer. Nor does a cancel that fails or throws.
    */
   private def reload(report: => Unit): F[SessionStart[F]] =
     Effect[F].delay(report).recover { case _ => () } *>
-      incomingStream.cancel().recover { case error =>
+      Effect[F].delayAsync(incomingStream.cancel()).recover { case error =>
         try config.reporter.error(s"Unable to close session $qsid that is told to reload", error)
         catch { case scala.util.control.NonFatal(_) => () }
       }.map(_ => SessionStart.Reload[F](): SessionStart[F])

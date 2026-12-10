@@ -108,6 +108,20 @@ class MissingStateReloadSpec extends AnyFlatSpec with Matchers {
     fixture.reporter.missingStates shouldBe 0
   }
 
+  "A WebSocket whose session has a poll's view" should "be refused when its input does not close" in {
+    // The page of a refused socket is told to reload too. The input of an
+    // adapter can throw at its cancel, which leaves no effect to recover.
+    val fixture = new Fixture()
+    fixture.render("/orders/7")
+    fixture.poll().value match {
+      case Some(Success(SessionStart.Owned(_, _))) => succeed
+      case other                                   => fail(s"The poll got no view: $other")
+    }
+    val input = new Input(Some(() => throw new IllegalStateException("The input does not close")))
+    fixture.attach(input).value shouldBe Some(Success(SessionStart.Refused()))
+    input.cancels.get() shouldBe 1
+  }
+
   "A reload of another cause" should "not count as a reload for a missing state" in {
     // A poll of a page that this server did not render: it has no fresh-page
     // record, and is told to reload before the storage is asked.

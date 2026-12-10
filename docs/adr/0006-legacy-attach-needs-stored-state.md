@@ -86,8 +86,11 @@ The server counts the reloads for a missing state in
 deployment. A reload for a state that reads as no state is not counted there;
 the server writes a warning for it, without the ids of the session. A state
 type that never reads back, for example one that a serial filter refuses,
-reloads every page, and the warning shows it. A state that was removed
-between the look into the storage and the read gives the same warning.
+reloads every page, and the warning shows it. A state that is removed between
+the look into the storage and the read gives the same reload and warning only
+where the storage then answers no state, as over a repository that loads an
+empty snapshot for a missing row. Where the load fails instead, the attach
+gets that error, without this warning.
 
 Guarded sessions are not changed. The rule gives a legacy attach the answer
 that a guarded attach already gives when it cannot know what the page shows.
@@ -104,10 +107,11 @@ and the tests that pin the rule:
   a state that reads as no state, written by a class whose serial version
   changed, at a WebSocket attach after a restart and at an attach that waited
   for that one, and one that a storage of the application answers so at a
-  first poll; a repository storage keeps no copy in memory, and a report of
-  the reload that throws does not stop it; a storage that is down and a stream that its class refuses
-  stay errors. On Cats Effect 3 and on ZIO 2 with an error type that wraps
-  errors, the shared checks of
+  first poll; a repository storage keeps no copy in memory, and neither a
+  report that throws nor an input whose cancel fails or throws stops the
+  reload; a storage that is down and a stream that its class refuses stay
+  errors. On Cats Effect 3 and on ZIO 2 with an error type that wraps errors,
+  the shared checks of
   [`LongPollingSessionChecks`](../../misc/extension-runtime-tests/LongPollingSessionChecks.scala)
   attach to such a state too.
 - The missing-view specs of the three adapters:

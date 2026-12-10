@@ -5,7 +5,7 @@ import java.io.{IOException, InvalidObjectException}
 import java.nio.charset.StandardCharsets.UTF_8
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import scala.concurrent.Promise
+import scala.concurrent.{Future, Promise}
 import scala.util.{Failure, Success}
 import spoonbill.state.javaSerialization
 import spoonbill.state.javaSerialization.*
@@ -119,15 +119,24 @@ class UnreadableStateReloadSpec extends AnyFlatSpec with Matchers {
 
   it should "be told to reload, and its input released, when the reporter throws and the input does not close" in {
     // The warning, and the error of an input that does not close, are for the
-    // developer: neither may keep the input open or change the answer.
-    val reporter       = new Recording(line => line.startsWith("A stored state") || line.startsWith("Unable to close"))
-    val (_, restarted) = restartedWith(Some(UnreadableStateReloadSpec.streamOfAChangedClass()), reporter = reporter)
-    val input          = new Input(failing = true)
-    val start          = restarted.attach(input)
-    withClue(start.value)(isReload(start) shouldBe true)
-    input.cancels.get() shouldBe 1
-    reporter.unreadable shouldBe 1
-    reporter.errors.count(_.startsWith("Unable to close session")) shouldBe 1
+    // developer: neither may keep the input open or change the answer. The
+    // cancel of an input can fail in two ways: it answers a failed effect, or
+    // it throws and answers none.
+    def broken                = new IllegalStateException("The input does not close")
+    val failed: Future[Unit]  = Future.failed(broken)
+    val closes                = List[(String, () => Future[Unit])](("fails", () => failed), ("throws", () => throw broken))
+    closes.foreach { case (clue, close) =>
+      withClue(s"The cancel $clue: ") {
+        val reporter       = new Recording(line => line.startsWith("A stored state") || line.startsWith("Unable to close"))
+        val (_, restarted) = restartedWith(Some(UnreadableStateReloadSpec.streamOfAChangedClass()), reporter = reporter)
+        val input          = new Input(Some(close))
+        val start          = restarted.attach(input)
+        withClue(start.value)(isReload(start) shouldBe true)
+        input.cancels.get() shouldBe 1
+        reporter.unreadable shouldBe 1
+        reporter.errors.count(_.startsWith("Unable to close session")) shouldBe 1
+      }
+    }
   }
 
   "A page whose stored state cannot be loaded" should "get the error of the storage, not a reload" in {
