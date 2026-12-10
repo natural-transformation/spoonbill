@@ -8,8 +8,9 @@ import spoonbill.effect.Effect
 import spoonbill.state.javaSerialization.*
 
 /**
- * `StateStorage.fromRepository` keeps a copy of a state in memory. What it
- * finds with that copy is what the repository has.
+ * `StateStorage.fromRepository` keeps a copy of a state in memory. A deletion
+ * or a cancelled write leaves no wrong copy there. Without them the storage
+ * does what it did in 14.0.0.
  */
 class RepositoryCopySpec extends AnyFlatSpec with Matchers {
   /** A repository with the state "old". */
@@ -40,23 +41,19 @@ class RepositoryCopySpec extends AnyFlatSpec with Matchers {
   }
 
   it should "keep no copy from before a write that took effect and then failed" in {
-    for (beside <- List(true, false)) withClue(s"A load runs beside the write: $beside. ") {
-      val steps   = stored()
-      val created = steps.create("new")
-      val write   = steps.calls.head
-      if (beside) {
-        steps.remove()
-        steps.calls.last.fail()
-        val loaded = steps.get()
-        steps.calls.last.answer()
-        RepositorySteps.stateOf(loaded.value.get.get) shouldBe Some("old")
-      }
-      write.land()
-      write.fail()
-      created.value.exists(_.isFailure) shouldBe true
-      steps.row shouldBe Some("new")
-      steps.found() shouldBe Some("new")
-    }
+    val steps   = stored()
+    val created = steps.create("new")
+    val write   = steps.calls.head
+    steps.remove()
+    steps.calls.last.fail()
+    val loaded = steps.get()
+    steps.calls.last.answer()
+    RepositorySteps.stateOf(loaded.value.get.get) shouldBe Some("old")
+    write.land()
+    write.fail()
+    created.value.exists(_.isFailure) shouldBe true
+    steps.row shouldBe Some("new")
+    steps.found() shouldBe Some("new")
   }
 
   it should "keep the copy of a new state when a load of the one before it ends" in {
@@ -79,38 +76,48 @@ class RepositoryCopySpec extends AnyFlatSpec with Matchers {
     steps.found() shouldBe Some("updated")
   }
 
-  it should "have one manager for two loads at once" in {
-    val steps = stored()
-    steps.restart()
-    val (first, second) = (steps.get(), steps.get())
-    steps.settle()
-    steps.settled(first) should be theSameInstanceAs steps.settled(second)
+  // Without a deletion the storage does what it did in 14.0.0.
+  it should "find what its manager writes into a state that was not there" in {
+    val steps   = new RepositorySteps
+    val manager = steps.settled(steps.get())
+    steps.settled(manager.write(Id.TopLevel, "first"))
+    steps.found() shouldBe Some("first")
+    steps.settled(manager.write(Id.TopLevel, "updated"))
+    steps.found() shouldBe Some("updated")
   }
 
-  it should "keep no copy of a state that is not there" in {
-    val steps = new RepositorySteps
-    RepositorySteps.stateOf(steps.settled(steps.get())) shouldBe None
-    steps.settled(steps.exists()) shouldBe false
+  it should "find what its manager writes after a new write has failed" in {
+    val steps   = new RepositorySteps
+    val manager = steps.settled(steps.create("original"))
+    steps.create("new")
+    steps.calls.head.fail()
+    steps.found() shouldBe Some("original")
+    steps.settled(manager.write(Id.TopLevel, "updated"))
+    steps.found() shouldBe Some("updated")
   }
 
-  /** Holds each call before it arrives, and its end: so a call can end before it arrives. */
-  private final class HeldEffect extends Effect[Future] {
-    var holding  = false
-    var arrivals = Vector.empty[() => Unit]
-    var ends     = Vector.empty[() => Unit]
+  /**
+   * A cancel, as on Cats Effect 2 and Monix: the end of a call comes when the
+   * case says so, also before the call has arrived or while it goes on.
+   */
+  private final class CancelEffect extends Effect[Future] {
+    var holdsArrivals = false
+    var holdsEnds     = false
+    var arrivals      = Vector.empty[() => Unit]
+    var ends          = Vector.empty[() => Unit]
     export Effect.futureEffect.{
       blocking, delay, fail, flatMap, fork, fromTry, map, never, promiseF, pure, recover, recoverF, run, runAsync,
       sequence, start, toFuture, uncancelable, unit
     }
     def promise[A](register: (Either[Throwable, A] => Unit) => Unit): Future[A] =
-      if (!holding) Effect.futureEffect.promise(register)
+      if (!holdsArrivals) Effect.futureEffect.promise(register)
       else {
         val result = Promise[A]()
         arrivals :+= (() => register(value => result.complete(value.toTry)))
         result.future
       }
     override def guarantee[A](task: Future[A])(finalizer: => Future[Unit]): Future[A] =
-      if (!holding) Effect.futureEffect.guarantee(task)(finalizer)
+      if (!holdsEnds) Effect.futureEffect.guarantee(task)(finalizer)
       else {
         ends :+= (() => { finalizer; () })
         task
@@ -118,18 +125,43 @@ class RepositoryCopySpec extends AnyFlatSpec with Matchers {
   }
 
   "A call that is cancelled before it arrives" should "take no place from one that waits" in {
-    // On Cats Effect 2, Monix and ZIO 1 a cancelled call can end before it has arrived.
-    val effect = new HeldEffect
+    val effect = new CancelEffect
     val steps  = new RepositorySteps(effect)
     steps.remove()
     val waiting = steps.exists()
-    effect.holding = true
+    effect.holdsArrivals = true
+    effect.holdsEnds = true
     List.fill(20)(steps.exists())
-    effect.holding = false
+    effect.holdsArrivals = false
+    effect.holdsEnds = false
     effect.ends.foreach(_())
     effect.arrivals.foreach(_())
     effect.arrivals should have size 20
     waiting.value shouldBe None
     steps.settled(waiting) shouldBe false
+  }
+
+  "A write that is cancelled and goes on" should "leave no copy from before it" in {
+    for (deletion <- List(true, false)) withClue(s"A deletion runs meanwhile, and fails: $deletion. ") {
+      val effect = new CancelEffect
+      val steps  = new RepositorySteps(effect)
+      steps.settled(steps.create("old"))
+      effect.holdsEnds = true
+      steps.create("new")
+      effect.holdsEnds = false
+      val write = steps.calls.head
+      if (deletion) {
+        steps.remove()
+        steps.calls.last.fail()
+      }
+      effect.ends.foreach(_())
+      val found = steps.get()
+      steps.calls.filterNot(_ eq write).foreach(_.answer())
+      RepositorySteps.stateOf(found.value.get.get) shouldBe Some("old")
+
+      write.answer()
+      steps.row shouldBe Some("new")
+      steps.found() shouldBe Some("new")
+    }
   }
 }

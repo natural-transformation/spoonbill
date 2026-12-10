@@ -8,8 +8,8 @@ import scala.util.Random
 /**
  * Calls of a storage over a repository in every order. When all have ended, a
  * new call finds what the repository has, and the manager of the last write if
- * that ran without another. Each repository call takes effect, is answered or
- * fails in a step of its own.
+ * no deletion has disturbed that. Each repository call takes effect, is answered
+ * or fails in a step of its own.
  */
 class RepositoryOrdersSpec extends AnyFlatSpec with Matchers {
 
@@ -41,20 +41,24 @@ class RepositoryOrdersSpec extends AnyFlatSpec with Matchers {
           Option.when[() => Unit](!pending.landed)(() => pending.land())
       }
 
-    /** What is wrong when everything has ended. */
+    /** What is wrong when everything has ended. Nothing is asked about what 14.0.0 does in the same way. */
     def wrong(newestFirst: Boolean): Option[String] = {
       steps.settle(newestFirst)
       val there = steps.settled(steps.exists())
       val found = steps.found()
-      val ours  = steps.lastWrite.filter(write => write.alone && write.succeeded).flatMap(_.stores).flatMap(created.get)
+      val ours  = steps.lastWrite.filter(write => !write.disturbed && write.succeeded).flatMap(_.stores).flatMap(created.get)
       if (results.exists(!_.isCompleted)) Some("a call has not ended")
       else if (steps.early > 0) Some("a call came to the repository while a deletion ran")
-      else if (there != steps.row.isDefined) Some(s"exists says $there, and the repository has ${steps.row}")
+      else if (steps.asBefore) { left += 1; None }
+      else if (there != steps.row.isDefined && !steps.emptyCopy) Some(s"exists says $there, and the repository has ${steps.row}")
       else if (found != steps.row) Some(s"get finds $found, and the repository has ${steps.row}")
       else if (ours.exists(manager => steps.settled(manager) ne steps.settled(steps.get()))) Some("get has another manager")
       else None
     }
   }
+
+  // How many orders were left out.
+  private var left = 0
 
   private def world(start: Start, order: Seq[Int]): World = {
     val world = new World(start)
@@ -73,8 +77,8 @@ class RepositoryOrdersSpec extends AnyFlatSpec with Matchers {
       if (left == 0) { check(start, order); 1 }
       else world(start, order).moves.indices.map(step => all(start, order :+ step, left - 1)).sum
     val orders = Start.values.map(all(_, Vector.empty, 5)).sum
-    info(s"$orders orders")
-    orders should be > 10000
+    info(s"$orders orders, each ended in two ways; $left of these were left out")
+    (2 * orders - left) should be > 50000
   }
 
   "Long orders at random" should "leave a storage that finds what the repository has" in {

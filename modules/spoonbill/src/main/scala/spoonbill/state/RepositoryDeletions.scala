@@ -3,6 +3,7 @@ package spoonbill.state
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
 import scala.annotation.tailrec
+import scala.concurrent.ExecutionContext
 import spoonbill.effect.Effect
 import RepositoryDeletionMachine.{Command, Deletion, Event, State, Turn}
 
@@ -32,19 +33,20 @@ private[state] final class RepositoryDeletions[F[_]: Effect] {
 
   private def step(event: Event[Call], void: () => Boolean = () => false): Unit = transition(event, void) match {
     case Command.Nothing            => ()
-    case Command.GoOn(call)         => call(Right(true))
-    case Command.ArriveAgain(calls) => resume(calls)
+    case Command.GoOn(call)         => tell(call, Right(true))
+    case Command.ArriveAgain(calls) => calls.foreach(tell(_, Right(false)))
     case Command.GiveUp(call) =>
-      call(Left(new RejectedExecutionException("Too many calls wait for a deletion of one state in the repository")))
+      tell(call, Left(new RejectedExecutionException("Too many calls wait for a deletion of one state in the repository")))
   }
 
-  /** With `Future` a call can go on right here, and throw a fatal error. It must not keep the others waiting. */
-  private def resume(calls: List[Call]): Unit = calls match {
-    case call :: rest =>
-      try call(Right(false))
-      finally resume(rest)
-    case Nil => ()
-  }
+  /**
+   * Lets a call go on, or fail. With `Future` all that follows it can run right
+   * here, and throw a fatal error. That is printed, as an execution context does
+   * it: whoever runs this, or waits behind this call, is another request.
+   */
+  private def tell(call: Call, answer: Either[Throwable, Boolean]): Unit =
+    try call(answer)
+    catch { case error: Throwable => ExecutionContext.defaultReporter(error) }
 
   /**
    * Starts a deletion, and reports its error. It runs until it ends, with or
@@ -89,8 +91,8 @@ private[state] final class RepositoryDeletions[F[_]: Effect] {
   }
 
   /**
-   * Whether no deletion and no other write has run beside an operation. To be
-   * asked while it runs. If not, what it has loaded or stored may be gone.
+   * Whether no deletion has disturbed an operation. To be asked while it runs.
+   * If one has, what the operation has loaded or stored may be gone.
    */
-  def alone(turn: Turn): Boolean = RepositoryDeletionMachine.alone(state.get(), turn)
+  def undisturbed(turn: Turn): Boolean = RepositoryDeletionMachine.undisturbed(state.get(), turn)
 }

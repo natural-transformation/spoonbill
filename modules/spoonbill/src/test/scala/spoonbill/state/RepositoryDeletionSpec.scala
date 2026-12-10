@@ -361,10 +361,24 @@ class RepositoryDeletionSpec extends AnyFlatSpec with Matchers {
     val database = new Database
     val view     = database.stored()
     database.remove(view)
-    database.exists(view).map(_ => throw new NoClassDefFoundError("a fatal error"))(ExecutionContext.parasitic)
+    database.exists(view).map(_ => throw new NoClassDefFoundError("Printed by a test"))(ExecutionContext.parasitic)
     val other = database.exists(view)
-    a[NoClassDefFoundError] should be thrownBy database.deletions.head.success(())
+    database.deletions.head.success(())
     await(other) shouldBe false
+  }
+
+  it should "let a call wait when the one that it pushes out throws a fatal error" in {
+    val database = new Database
+    val view     = database.stored()
+    database.remove(view)
+    database.exists(view).recover { case _ => throw new NoClassDefFoundError("Printed by a test") }(ExecutionContext.parasitic)
+    val reads = List.fill(15)(database.exists(view))
+    val write = database.create(view, "new")
+    (write.value, reads.flatMap(_.value)) shouldBe (None, Nil)
+
+    database.deletions.head.success(())
+    stateOf(await(write)) shouldBe Some("new")
+    database.holds(view) shouldBe Some("new")
   }
 
   it should "wait when the application keeps two sessions under one key" in {

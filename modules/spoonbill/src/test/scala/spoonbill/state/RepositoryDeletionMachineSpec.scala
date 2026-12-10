@@ -68,30 +68,34 @@ class RepositoryDeletionMachineSpec extends AnyFlatSpec with Matchers {
       Command.ArriveAgain(List(2))
   }
 
-  it should "be alone until a deletion of its key starts" in {
+  it should "be disturbed by a deletion of its key that starts while it runs" in {
     val (runs, _) = run(arrived(1), arrived(2, "b"))
-    alone(runs, read(1)) shouldBe true
+    undisturbed(runs, read(1)) shouldBe true
     val (deleting, _) = step(runs, Event.Started("a", first))
-    alone(deleting, read(1)) shouldBe false
-    alone(deleting, Turn("b", 2, writes = false)) shouldBe true
+    undisturbed(deleting, read(1)) shouldBe false
+    undisturbed(deleting, Turn("b", 2, writes = false)) shouldBe true
     // Also when the deletion has ended before the call.
-    alone(step(deleting, Event.Ended("a", first))._1, read(1)) shouldBe false
+    undisturbed(step(deleting, Event.Ended("a", first))._1, read(1)) shouldBe false
   }
 
-  it should "be alone only without another call that writes, before it and after it" in {
-    val (before, _) = run(arrived(1), arrived(2, writes = true), arrived(3))
-    List(read(1), write(2), read(3)).filter(alone(before, _)) shouldBe List(write(2))
-    val (two, _) = run(arrived(1, writes = true), arrived(2, writes = true))
-    List(write(1), write(2)).filter(alone(two, _)) shouldBe Nil
-    // A write that has ended is beside no later call.
-    val (ended, _) = run(arrived(1, writes = true), Event.Finished(write(1)), arrived(2), arrived(3))
-    List(read(2), read(3)).filter(alone(ended, _)) shouldBe List(read(2), read(3))
-  }
-
-  it should "not be alone beside a write that a deletion has passed" in {
+  it should "be disturbed while a disturbed call runs that writes" in {
     val (state, _) = run(arrived(1, writes = true), Event.Started("a", first), Event.Ended("a", first), arrived(2))
-    alone(state, read(2)) shouldBe false
-    alone(step(step(state, Event.Finished(write(1)))._1, arrived(3))._1, read(3)) shouldBe true
+    undisturbed(state, read(2)) shouldBe false
+    // Another write beside the first one does the same when the first one has ended.
+    val (two, _) = run(
+      List(arrived(1, writes = true), Event.Started("a", first), Event.Ended("a", first)) ++
+        List(arrived(2, writes = true), Event.Finished(write(1)), arrived(3))*
+    )
+    List(write(2), read(3)).filter(undisturbed(two, _)) shouldBe Nil
+    val (after, _) = step(step(two, Event.Finished(write(2)))._1, arrived(4))
+    undisturbed(after, read(4)) shouldBe true
+  }
+
+  it should "not be disturbed by a call that only reads, or by a write without a deletion" in {
+    val (reads, _) = run(arrived(1), Event.Started("a", first), Event.Ended("a", first), arrived(2))
+    undisturbed(reads, read(2)) shouldBe true
+    val (writes, _) = run(arrived(1, writes = true), arrived(2), arrived(3, writes = true))
+    List(write(1), read(2), write(3)).forall(undisturbed(writes, _)) shouldBe true
   }
 
   it should "leave nothing behind when it has finished" in {
@@ -112,7 +116,7 @@ class RepositoryDeletionMachineSpec extends AnyFlatSpec with Matchers {
       (State(), List(Command.Nothing, Command.ArriveAgain(Nil), Command.Nothing))
   }
 
-  "Every history of five events" should "let go of each call once, and know which calls are alone" in {
+  "Every history of five events" should "let go of each call once, and know which calls are disturbed" in {
     type History = List[Event[Int]]
     // A call is known by its place in the history. One that finishes is the last of its key.
     def lastCall(history: History, key: String): Turn =
@@ -148,13 +152,13 @@ class RepositoryDeletionMachineSpec extends AnyFlatSpec with Matchers {
           if runs(history.take(place), turn.key).isEmpty && !history.drop(place).contains(Event.Finished(turn)) =>
         turn
     }.toSet
-    // Those beside which nothing else has written, at any time since they came.
-    def lonely(history: History): Set[Turn] = running(history).filter { turn =>
-      (turn.place.toInt + 1 to history.size).forall { end =>
-        val sofar = history.take(end)
-        runs(sofar, turn.key).isEmpty && !running(sofar).exists(other => other != turn && other.key == turn.key && other.writes)
-      }
+    // A call is disturbed if a deletion starts while it runs, or if a disturbed call that writes ran when it came.
+    def disturbed(history: History, turn: Turn): Boolean = {
+      val before = history.take(turn.place.toInt)
+      history.drop(turn.place.toInt).exists { case Event.Started(key, _) => key == turn.key; case _ => false } ||
+      running(before).exists(other => other.key == turn.key && other.writes && disturbed(before, other))
     }
+    def quiet(history: History): Set[Turn] = running(history).filterNot(disturbed(history, _))
 
     def check(history: History, state: State[Int], before: Set[Int], left: Int): Int =
       if (left == 0) 1
@@ -172,9 +176,9 @@ class RepositoryDeletionMachineSpec extends AnyFlatSpec with Matchers {
           val after = gone(events)
           if (calls != (after -- before).toList.sorted) fail(s"$events: $calls wait no more")
           val turns = events.collect { case Event.Arrived(turn, _) => turn }
-          if (turns.filter(alone(next, _)).toSet != lonely(events)) fail(s"$events: $next")
+          if (turns.filter(undisturbed(next, _)).toSet != quiet(events)) fail(s"$events: $next")
           val busy = Set("a", "b").filter { key =>
-            runs(events, key).nonEmpty || lonely(events).exists(_.key == key) || running(events).exists(turn => turn.key == key && turn.writes)
+            runs(events, key).nonEmpty || quiet(events).exists(_.key == key) || running(events).exists(turn => turn.key == key && turn.writes)
           }
           if (next.keys.keySet != busy) fail(s"$events: the state has ${next.keys.keySet}, and $busy are busy")
           check(events, next, after, left - 1)

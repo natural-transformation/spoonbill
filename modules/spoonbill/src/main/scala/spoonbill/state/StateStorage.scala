@@ -263,14 +263,15 @@ object StateStorage {
    * to go, and `create`, so that the deletion does not take the new state.
    *
    * The wait has no time limit. So `removeRepository` has to end, and it must
-   * not end while it can still delete. After a deletion that ended with an
-   * error the calls go on with what the repository holds. At most 16 calls wait
-   * for one key; a further one makes the oldest of them fail.
+   * not end while it can still delete. It must not call this storage for the
+   * same key: that call would wait for the deletion, and the deletion for the
+   * call. After a deletion that ended with an error the calls go on with what
+   * the repository holds. At most 16 calls wait for one key; a further one makes
+   * the oldest of them fail.
    *
    * A deletion does not wait for a call that already runs when it starts. The
-   * storage keeps a copy in memory of what a call has loaded or stored, but only
-   * if no deletion and no other `create` of the key ran at the same time.
-   * Otherwise a later call asks the repository.
+   * storage then keeps no copy in memory of what that call loads or stores, so
+   * a later call asks the repository.
    *
    * A storage waits only for the deletions that it has started itself, and not
    * for those of another server or of another storage over the same repository.
@@ -310,7 +311,6 @@ object StateStorage {
         val topLevelBytes = implicitly[StateSerializer[S]].serialize(topLevelState)
         val initialSnapshot = Map(Id.TopLevel -> topLevelBytes)
         deletions.afterwards(storageKey, writes = true) { turn =>
-          forget(storageKey)
           Effect[F].map(createSnapshot(storageKey, initialSnapshot))(_ => keep(turn, initialSnapshot))
         }
       }
@@ -330,7 +330,7 @@ object StateStorage {
       def remove(deviceId: DeviceId, sessionId: SessionId): Unit = {
         val storageKey = key(deviceId, sessionId)
         deletions.start(storageKey, onRemoveError) {
-          forget(storageKey)
+          cache.synchronized(cache.remove(storageKey))
           removeRepository(storageKey)
         }
       }
@@ -343,29 +343,23 @@ object StateStorage {
       }
 
       /**
-       * The manager of a state that a call has loaded or stored. The storage
-       * keeps it if no deletion and no other `create` has run beside the call:
-       * if one has, only the repository knows which of them came last. Of two
-       * loads at once it keeps the manager of the first, for both. A state
-       * that is not there has no manager to keep.
+       * The manager of a state that a call has loaded or stored. It stays in
+       * the cache, unless a deletion has disturbed the call. Under one lock with
+       * the removal above: a deletion that starts after the question finds the
+       * manager in the cache.
+       *
+       * A call that was cancelled counts as disturbed. On Cats Effect 2 and
+       * Monix an uncancelable operation then goes on, and can store its state
+       * after another call has loaded the one before. So a `create` drops what
+       * is there.
        */
       private def keep(turn: RepositoryDeletionMachine.Turn, snapshot: Map[Id, Array[Byte]]): StateManager[F] = {
         val stateManager = repositoryStateManager(turn.key, snapshot)
         cache.synchronized {
-          if (snapshot.nonEmpty && deletions.alone(turn)) cache.putIfAbsent(turn.key, stateManager).getOrElse(stateManager)
-          else stateManager
+          if (deletions.undisturbed(turn)) cache.put(turn.key, stateManager)
+          else if (turn.writes) cache.remove(turn.key)
         }
-      }
-
-      /**
-       * The state in the repository is about to change: the deletion or the
-       * `create` that asks for this has just begun to run. So no other call
-       * that runs now is alone any more, and a manager that one of them has
-       * kept just before is dropped here. That is what the lock is for.
-       */
-      private def forget(storageKey: String): Unit = cache.synchronized {
-        cache.remove(storageKey)
-        ()
+        stateManager
       }
 
       private def repositoryStateManager(storageKey: String, initialSnapshot: Map[Id, Array[Byte]]): StateManager[F] =

@@ -1044,7 +1044,9 @@ fail.
 
 So `removeRepository` has to end, and only when the repository has stopped
 deleting. Do not give it a time limit after which the deletion can still happen:
-it would take the state away under the new view. All this holds for a repository
+it would take the state away under the new view. And do not call the storage in
+it for the same state: that call would wait for the deletion, and the deletion
+for the call. All this holds for a repository
 that one storage in one process uses alone. A deletion that another server has
 started is not waited for.
 

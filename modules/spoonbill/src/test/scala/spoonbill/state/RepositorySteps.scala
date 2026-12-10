@@ -25,15 +25,20 @@ private[state] final class RepositorySteps(effect: Effect[Future] = Effect.futur
   final class Call(val name: String, takeEffect: () => Any, val stores: Option[String]) {
     private val answered           = Promise[Any]()
     private var result             = Option.empty[Any]
-    // Whether no other write has run beside this one.
-    var alone                      = !calls.exists(_.writes)
+    // Whether a deletion has started while this call ran, or a disturbed `create` still ran when it came.
+    var disturbed: Boolean         = calls.exists(call => call.disturbed && call.stores.nonEmpty)
     def writes: Boolean            = stores.nonEmpty || name == "remove"
     def future[A]: Future[A]       = answered.future.asInstanceOf[Future[A]]
     def landed: Boolean            = result.nonEmpty
     def succeeded: Boolean         = answered.future.value.exists(_.isSuccess)
     def land(): Unit               = if (result.isEmpty) result = Some(takeEffect())
     def answer(): Unit             = { land(); end(); answered.complete(Success(result.get)); () }
-    def fail(): Unit               = { end(); answered.complete(Failure(RepositorySteps.Failed)); () }
+    def fail(): Unit = {
+      if (stores.nonEmpty && landed && !disturbed) asBefore = true
+      end()
+      answered.complete(Failure(RepositorySteps.Failed))
+      ()
+    }
     private def end(): Unit        = calls = calls.filterNot(_ eq this)
   }
 
@@ -49,12 +54,27 @@ private[state] final class RepositorySteps(effect: Effect[Future] = Effect.futur
   /** The last call that writes. */
   var lastWrite = Option.empty[Call]
 
+  /**
+   * The storage can keep a wrong copy without a deletion, as in 14.0.0: a
+   * `create` ran beside another call, or took effect and then failed. A deletion
+   * drops that copy.
+   */
+  var asBefore = false
+
+  /** As in 14.0.0, a load that finds no state leaves a copy, and `exists` finds that. */
+  var emptyCopy = false
+
   private def call[A](name: String, stores: Option[String] = None)(takeEffect: => A): Future[A] = {
     if (name != "remove" && calls.exists(_.name == "remove")) early += 1
     val next = new Call(name, () => takeEffect, stores)
-    if (next.writes) {
-      calls.filter(_.writes).foreach(_.alone = false)
-      lastWrite = Some(next)
+    if (next.writes) lastWrite = Some(next)
+    if (name == "remove") {
+      calls.foreach(_.disturbed = true)
+      asBefore = false
+      emptyCopy = false
+    } else if (!next.disturbed) {
+      val beside = calls.filter(call => !call.disturbed && call.name != "exists")
+      if (name != "exists" && beside.exists(call => call.stores.nonEmpty || stores.nonEmpty)) asBefore = true
     }
     calls :+= next
     next.future[A]
@@ -62,7 +82,11 @@ private[state] final class RepositorySteps(effect: Effect[Future] = Effect.futur
 
   def newStorage(): StateStorage[Future, String] = StateStorage.fromRepository[Future, String](
     repositoryExists = _ => call("exists")(row.isDefined),
-    loadSnapshot = _ => call("load")(row.fold(Map.empty)(text => Map(Id.TopLevel -> RepositorySteps.bytes(text)))),
+    loadSnapshot = _ =>
+      call("load") {
+        if (row.isEmpty) emptyCopy = true
+        row.fold(Map.empty)(text => Map(Id.TopLevel -> RepositorySteps.bytes(text)))
+      },
     createSnapshot = (_, snapshot) => {
       val state = Some(RepositorySteps.text(snapshot(Id.TopLevel)))
       call("create", state) { row = state }
