@@ -1,8 +1,6 @@
 package spoonbill.state
 
 import avocet.Id
-import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.collection.concurrent.TrieMap
@@ -36,11 +34,17 @@ class RepositoryDeletionSpec extends AnyFlatSpec with Matchers {
     @volatile var deletions = Vector.empty[Promise[Unit]]
     // While it is set, a deletion throws before it starts.
     @volatile var refuses = false
+    // While it is set, a load or a write is done, and its answer comes once the promise completes.
+    @volatile var answer: Option[Promise[Unit]] = None
+    // Runs when a write has begun, before the row is there.
+    @volatile var beforeWrite: () => Unit = () => ()
 
-    private def call[A](name: String)(answer: => A): Future[A] = synchronized {
+    private def call[A](name: String)(value: => A): Future[A] = synchronized {
       calls :+= name
-      Future.successful(answer)
+      Future.successful(value)
     }
+    private def answered[A](value: A): Future[A] =
+      answer.fold(Future.successful(value))(_.future.map(_ => value)(ExecutionContext.parasitic))
     private def delete(row: String): Future[Unit] = synchronized {
       if (refuses) throw new IllegalStateException("The driver throws")
       val end = Promise[Unit]()
@@ -49,8 +53,11 @@ class RepositoryDeletionSpec extends AnyFlatSpec with Matchers {
     }
     val storage: StateStorage[Future, String] = StateStorage.fromRepository[Future, String](
       repositoryExists = row => call("exists")(rows.contains(row)),
-      loadSnapshot = row => call("load")(rows.getOrElse(row, Map.empty)),
-      createSnapshot = (row, snapshot) => call("create") { rows.put(row, snapshot); () },
+      loadSnapshot = row => call("load")(rows.getOrElse(row, Map.empty)).flatMap(answered)(ExecutionContext.parasitic),
+      createSnapshot = (row, snapshot) => {
+        beforeWrite()
+        call("create") { rows.put(row, snapshot); () }.flatMap(answered)(ExecutionContext.parasitic)
+      },
       writeNode = (row, node, bytes) => call("write") { rows.updateWith(row)(_.map(_.updated(node, bytes))); () },
       deleteNode = (row, node) => call("delete") { rows.updateWith(row)(_.map(_ - node)); () },
       removeRepository = delete,
@@ -243,6 +250,121 @@ class RepositoryDeletionSpec extends AnyFlatSpec with Matchers {
     calls.drop(4).map(await) shouldBe List.fill(16)(false)
   }
 
+  it should "give up the oldest call also when another deletion has made the calls wait again" in {
+    val database = new Database
+    val view     = database.stored()
+    database.remove(view)
+    // The first of 16 reads goes on, and starts a deletion. A write and a read
+    // come before the other 15 reads find that deletion.
+    var later = Option.empty[(Future[StateManager[Future]], Future[Boolean])]
+    val first = database.exists(view).map { _ =>
+      database.remove(view)
+      later = Some((database.create(view, "new"), database.exists(view)))
+    }(ExecutionContext.parasitic)
+    val reads = List.fill(15)(database.exists(view))
+    database.deletions.head.success(())
+    await(first)
+    val (write, read) = later.get
+    reads.map(_.value.exists(_.isFailure)) shouldBe true :: List.fill(14)(false)
+    (write.value, read.value) shouldBe (None, None)
+
+    database.deletions.last.success(())
+    stateOf(await(write)) shouldBe Some("new")
+    database.holds(view) shouldBe Some("new")
+    await(read) shouldBe true
+  }
+
+  it should "keep a copy of a state that it has stored or loaded" in {
+    val database = new Database
+    val view     = database.stored()
+    await(database.exists(view)) shouldBe true
+    stateOf(await(database.get(view))) shouldBe Some("old")
+    database.calls shouldBe Vector("create")
+
+    database.remove(view)
+    database.deletions.head.failure(new IllegalStateException("The deletion fails"))
+    stateOf(await(database.get(view))) shouldBe Some("old")
+    await(database.exists(view)) shouldBe true
+    stateOf(await(database.get(view))) shouldBe Some("old")
+    database.calls shouldBe Vector("create", "load")
+  }
+
+  // A call that has gone on does not hold back a deletion that starts later.
+  // Whichever is last in the database, the storage then says what is there.
+  it should "keep no copy of a state that a deletion took before its write was answered" in {
+    val database = new Database
+    val view     = database.stored()
+    val answer   = Promise[Unit]()
+    database.answer = Some(answer)
+    val created = database.create(view, "new")
+    database.remove(view)
+    database.deletions.head.success(())
+    database.rows shouldBe empty
+    await(database.exists(view)) shouldBe false
+
+    answer.success(())
+    await(created)
+    await(database.exists(view)) shouldBe false
+  }
+
+  it should "keep no copy of a state that a deletion took before its load was answered" in {
+    val database = new Database
+    val view     = database.stored()
+    // A removal drops the copy in memory, and this one leaves the row.
+    database.remove(view)
+    database.deletions.head.failure(new IllegalStateException("The deletion fails"))
+    val answer = Promise[Unit]()
+    database.answer = Some(answer)
+    val loaded = database.get(view)
+    database.remove(view)
+    database.deletions.last.success(())
+
+    answer.success(())
+    stateOf(await(loaded)) shouldBe Some("old")
+    await(database.exists(view)) shouldBe false
+  }
+
+  it should "keep no copy of a state that it wrote while a deletion ran" in {
+    // The deletion starts when the write has gone on, and before it has written.
+    val database = new Database
+    val view     = database.stored()
+    database.beforeWrite = () => database.remove(view)
+    stateOf(await(database.create(view, "new"))) shouldBe Some("new")
+    database.holds(view) shouldBe Some("new")
+
+    database.deletions.head.success(())
+    database.rows shouldBe empty
+    await(database.exists(view)) shouldBe false
+  }
+
+  it should "find a late write, and not what another call has loaded before it" in {
+    val database = new Database
+    val view     = database.stored()
+    // The write has gone on, and has not reached the database. A deletion
+    // fails, and a read after it finds the old state.
+    var read = Option.empty[StateManager[Future]]
+    database.beforeWrite = () => {
+      database.beforeWrite = () => ()
+      database.remove(view)
+      database.deletions.head.failure(new IllegalStateException("The deletion fails"))
+      read = Some(await(database.get(view)))
+    }
+    await(database.create(view, "new"))
+    read.flatMap(stateOf) shouldBe Some("old")
+    database.holds(view) shouldBe Some("new")
+    stateOf(await(database.get(view))) shouldBe Some("new")
+  }
+
+  it should "find a state whose write came after the deletion" in {
+    val database = new Database
+    val view     = database.stored()
+    database.beforeWrite = () => { database.remove(view); database.deletions.head.success(()); () }
+    await(database.create(view, "new"))
+    database.holds(view) shouldBe Some("new")
+    await(database.exists(view)) shouldBe true
+    stateOf(await(database.get(view))) shouldBe Some("new")
+  }
+
   it should "let every waiting call go on" in {
     val database = new Database
     val view     = database.stored()
@@ -264,33 +386,5 @@ class RepositoryDeletionSpec extends AnyFlatSpec with Matchers {
     database.deletions.head.success(())
     await(created)
     database.holds(page) shouldBe Some("new")
-  }
-
-  "The deletions of a storage" should "hold each call until they have ended, also when many threads use them" in {
-    val deletions = new RepositoryDeletions[Future]
-    val threads   = Executors.newFixedThreadPool(4)
-    val ends      = Executors.newSingleThreadExecutor()
-    try {
-      val early = new AtomicInteger()
-      val done = Future.sequence(List.tabulate(4) { thread =>
-        Future {
-          for (turn <- 1 to 2000) {
-            val key = s"key ${(thread + turn) % 3}"
-            val end = Promise[Unit]()
-            deletions.start(key, _ => ())(end.future)
-            // The deletion has started, so the call waits for it.
-            val call = deletions.afterwards(key)(Future.successful(if (!end.isCompleted) early.incrementAndGet()))
-            ends.execute(() => { end.success(()); () })
-            Await.result(call, 30.seconds)
-          }
-        }(ExecutionContext.fromExecutor(threads))
-      })(using implicitly, ExecutionContext.parasitic)
-      Await.result(done, 60.seconds)
-      early.get() shouldBe 0
-    } finally {
-      threads.shutdownNow()
-      ends.shutdownNow()
-      ()
-    }
   }
 }

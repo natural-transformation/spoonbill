@@ -20,9 +20,9 @@ import spoonbill.state.javaSerialization.*
 import spoonbill.web.{PathAndQuery, Request}
 
 /**
- * Long-polling cases that need an effect that can be cancelled. `Future`
- * cannot be cancelled, so only the lazy-effect modules run them. And one
- * attach that needs an effect with an error type of its own.
+ * Cases of long polling, of attaches and of a storage over a repository that
+ * only the lazy-effect modules run. Most need an effect that can be cancelled,
+ * which a `Future` cannot. One needs an effect with an error type of its own.
  */
 object LongPollingSessionChecks {
 
@@ -368,5 +368,32 @@ object LongPollingSessionChecks {
       case SessionStart.Reload() => assert(!view && rows.isEmpty, s"After a reload: a view=$view, rows=${rows.size}")
       case other                 => throw new AssertionError(s"An attach during a deletion got $other, and a view=$view")
     }
+  }
+
+  /**
+   * 40 calls of a storage over a repository that are cancelled while they wait
+   * for a deletion. A cancelled call no longer counts among the 16 that can
+   * wait, so the one call that still waits is not given up.
+   */
+  def cancelledWait[F[_]: Effect](start: F[Unit] => () => Unit)(implicit ec: ExecutionContext): Unit = {
+    val F       = Effect[F]
+    val deleted = AsyncTable.unsafeCreateEmpty[F, Unit, Unit]
+    val storage = StateStorage.fromRepository[F, Int](
+      _ => F.pure(false), _ => F.pure(Map.empty), (_, _) => F.unit, (_, _, _) => F.unit, (_, _) => F.unit,
+      removeRepository = _ => deleted.get(())
+    )
+    val qsid   = Qsid.of("cancelled-wait", UUID.randomUUID().toString)
+    val exists = () => storage.exists(qsid.deviceId, qsid.sessionId)
+    storage.remove(qsid.deviceId, qsid.sessionId)
+    val waiting = Effect[F].toFuture(exists())
+    try
+      for (_ <- 1 to 40) {
+        val begun  = new CountDownLatch(1)
+        val cancel = start(F.flatMap(F.delay(begun.countDown()))(_ => F.map(exists())(_ => ())))
+        assert(begun.await(10, TimeUnit.SECONDS), "The call never began")
+        Await.result(request(cancel), 10.seconds)
+      }
+    finally run(deleted.put((), ()))
+    assert(!Await.result(waiting, 10.seconds), "The state is there")
   }
 }

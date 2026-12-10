@@ -56,4 +56,8 @@ class LongPollingSpec extends AnyFlatSpec {
   "An attach whose stored state is being deleted" should "wait for the deletion and then be told to reload" in {
     LongPollingSessionChecks.attachDuringDeletion[Task]
   }
+
+  "A call of a storage that is cancelled while it waits for a deletion" should "leave its place to another" in {
+    LongPollingSessionChecks.cancelledWait[Task](interruptible)
+  }
 }

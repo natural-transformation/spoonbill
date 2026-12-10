@@ -1,14 +1,14 @@
 package spoonbill.state
 
 import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
 import scala.annotation.tailrec
 import spoonbill.effect.Effect
-import RepositoryDeletionMachine.{Command, Deletion, Event, State}
+import RepositoryDeletionMachine.{Command, Deletion, Event, State, Turn}
 
 /**
  * The deletions that one storage over a repository has started, and the calls
- * that wait for them. [[RepositoryDeletionMachine]] holds the rules.
+ * that wait or run. [[RepositoryDeletionMachine]] holds the rules.
  */
 private[state] final class RepositoryDeletions[F[_]: Effect] {
 
@@ -16,6 +16,8 @@ private[state] final class RepositoryDeletions[F[_]: Effect] {
   private type Call = Effect.Promise[Boolean]
 
   private val state = new AtomicReference(State[Call]())
+  // Numbers the calls as they come.
+  private val places = new AtomicLong()
 
   @tailrec private def transition(event: Event[Call]): Command[Call] = {
     val before          = state.get()
@@ -55,8 +57,22 @@ private[state] final class RepositoryDeletions[F[_]: Effect] {
    * [[RepositoryDeletionMachine.MaxWaiting]] newer calls wait, this call fails
    * and the operation does not run.
    */
-  def afterwards[A](key: String)(operation: => F[A]): F[A] =
-    Effect[F].flatMap(Effect[F].promise[Boolean](call => step(Event.Arrived(key, call)))) { goesOn =>
-      if (goesOn) Effect[F].delayAsync(operation) else afterwards(key)(operation)
-    }
+  def afterwards[A](key: String)(operation: Turn => F[A]): F[A] = Effect[F].delayAsync {
+    val turn = Turn(key, places.incrementAndGet())
+    def arrive(): F[A] =
+      Effect[F].flatMap(Effect[F].promise[Boolean](call => step(Event.Arrived(turn, call)))) { goesOn =>
+        if (goesOn) Effect[F].delayAsync(operation(turn)) else arrive()
+      }
+    // Also when the call is cancelled, while it waits or while it runs. On Cats
+    // Effect 2, Monix and ZIO 1 a cancel can come just before the call arrives.
+    // Its place then stays in the state until a deletion of the key ends. A
+    // deletion never waits for a call, so this costs only that place.
+    Effect[F].guarantee(arrive())(Effect[F].delay(step(Event.Finished(turn))))
+  }
+
+  /**
+   * Whether a deletion has started since an operation went on, so that what
+   * the operation loads or stores may be gone. To be asked while it runs.
+   */
+  def overtaken(turn: Turn): Boolean = RepositoryDeletionMachine.overtaken(state.get(), turn)
 }

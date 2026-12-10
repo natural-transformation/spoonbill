@@ -267,6 +267,10 @@ object StateStorage {
    * error the calls go on with what the repository holds. At most 16 calls wait
    * for one key; a further one makes the oldest of them fail.
    *
+   * A deletion does not wait for a call that already runs when it starts. The
+   * storage then keeps no copy in memory of what that call loads or stores, so
+   * a later call asks the repository.
+   *
    * A storage waits only for the deletions that it has started itself, and not
    * for those of another server or of another storage over the same repository.
    *
@@ -294,7 +298,7 @@ object StateStorage {
 
       def exists(deviceId: DeviceId, sessionId: SessionId): F[Boolean] = {
         val storageKey = key(deviceId, sessionId)
-        deletions.afterwards(storageKey) {
+        deletions.afterwards(storageKey) { _ =>
           if (cache.contains(storageKey)) Effect[F].pure(true)
           else repositoryExists(storageKey)
         }
@@ -304,24 +308,19 @@ object StateStorage {
         val storageKey = key(deviceId, sessionId)
         val topLevelBytes = implicitly[StateSerializer[S]].serialize(topLevelState)
         val initialSnapshot = Map(Id.TopLevel -> topLevelBytes)
-        Effect[F].flatMap(deletions.afterwards(storageKey)(createSnapshot(storageKey, initialSnapshot))) { _ =>
-          val stateManager = repositoryStateManager(storageKey, initialSnapshot)
-          Effect[F].map(Effect[F].delay(cache.put(storageKey, stateManager)))(_ => stateManager)
+        deletions.afterwards(storageKey) { turn =>
+          Effect[F].map(createSnapshot(storageKey, initialSnapshot))(_ => keep(turn, initialSnapshot))
         }
       }
 
       def get(deviceId: DeviceId, sessionId: SessionId): F[StateManager[F]] = {
         val storageKey = key(deviceId, sessionId)
-        deletions.afterwards(storageKey) {
+        deletions.afterwards(storageKey) { turn =>
           cache.get(storageKey) match {
             case Some(stateManager) =>
               Effect[F].pure(stateManager)
             case None =>
-              Effect[F].map(loadSnapshot(storageKey)) { snapshot =>
-                val stateManager = repositoryStateManager(storageKey, snapshot)
-                cache.put(storageKey, stateManager)
-                stateManager
-              }
+              Effect[F].map(loadSnapshot(storageKey))(keep(turn, _))
           }
         }
       }
@@ -329,7 +328,7 @@ object StateStorage {
       def remove(deviceId: DeviceId, sessionId: SessionId): Unit = {
         val storageKey = key(deviceId, sessionId)
         deletions.start(storageKey, onRemoveError) {
-          cache.remove(storageKey)
+          cache.synchronized(cache.remove(storageKey))
           removeRepository(storageKey)
         }
       }
@@ -339,6 +338,23 @@ object StateStorage {
       override private[spoonbill] def evict(deviceId: DeviceId, sessionId: SessionId, manager: StateManager[F]): Unit = {
         cache.remove(key(deviceId, sessionId), manager)
         ()
+      }
+
+      /**
+       * The manager of a state that a call has loaded or stored. It stays in
+       * the cache, unless a deletion has overtaken the call. Then nothing stays
+       * there, also not what another call has loaded meanwhile: only the
+       * repository knows which of them came last.
+       */
+      private def keep(turn: RepositoryDeletionMachine.Turn, snapshot: Map[Id, Array[Byte]]): StateManager[F] = {
+        val stateManager = repositoryStateManager(turn.key, snapshot)
+        // Under one lock with the removal above: a deletion that starts after
+        // the question finds the manager in the cache.
+        cache.synchronized {
+          if (deletions.overtaken(turn)) cache.remove(turn.key)
+          else cache.put(turn.key, stateManager)
+        }
+        stateManager
       }
 
       private def repositoryStateManager(storageKey: String, initialSnapshot: Map[Id, Array[Byte]]): StateManager[F] =

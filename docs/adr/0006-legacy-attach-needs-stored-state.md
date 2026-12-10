@@ -38,10 +38,10 @@ row was gone after the socket closed, the reconnect succeeded, and its view
 started from the default state. With the default storage the view started
 from the state of the order.
 
-One more thing is known about a repository and is not changed by this
-decision. Its removal returns when the deletion has only started. A reconnect
-that is faster than the deletion finds the row, and loses it under its view.
-Since 2026-12-10 such a reconnect waits for the deletion; see the decision.
+One more thing is known about a repository and was not changed by this decision
+on 2026-11-22. Its removal returns when the deletion has only started. A
+reconnect that is faster than the deletion finds the row, and loses it under
+its view. Since 2026-12-10 such a reconnect waits for the deletion; see below.
 
 A guarded attach never takes a bridge path for the address of a page. When it
 has to build a state, it uses the address that the page reports, or the one
@@ -96,11 +96,12 @@ gets that error, without this warning.
 Guarded sessions are not changed. The rule gives a legacy attach the answer
 that a guarded attach already gives when it cannot know what the page shows.
 
-Since 2026-12-10 a storage over a repository answers for a state only when no
-deletion of it runs that the storage has started: `exists`, `get` and `create`
-wait until it has ended. A reconnect that is faster than the deletion, which
-used to get a view and lose the row under it, then finds no row and gets the
-reload, as a slower one does. A guarded attach to such a storage waits too. The
+Since 2026-12-10 a call of a storage over a repository (`exists`, `get` or
+`create`) waits while a deletion of its state runs that the storage has started.
+A reconnect that is faster than the deletion, which used to get a view and lose
+the row under it, then finds no row and gets the reload, as a slower one does. A
+guarded attach to such a storage waits too. A deletion does not wait for a call
+that already runs; the storage then keeps nothing of that call in memory. The
 wait has no time limit: a limit would let the late deletion take the row again.
 Instead at most 16 calls wait for one state, and a further one makes the oldest
 of them fail: a page whose connection times out while it waits connects again,

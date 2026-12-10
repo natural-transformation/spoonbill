@@ -14,9 +14,12 @@
   the first connection of the page waits, and the state is still there, the page
   gets its view. The wait has no time limit: a `removeRepository` that never
   ends keeps such a page waiting. At most 16 calls wait for one key; a further
-  one makes the oldest of them fail. Also, a `repositoryExists`, `loadSnapshot`
-  or `createSnapshot` that throws before it returns an effect now fails the
-  effect of the call, where the call itself threw before.
+  one makes the oldest of them fail. When a deletion starts while a `get` or a
+  `create` of its key still runs, the storage no longer keeps the state of that
+  call in memory, where it stayed after the deletion: a later call asks the
+  repository. Also, a `repositoryExists`, `loadSnapshot` or `createSnapshot`
+  that throws before it returns an effect now fails the effect of the call,
+  where the call itself threw before.
 
 ## 14.0.0 — 2026-12-10
 
