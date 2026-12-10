@@ -14,12 +14,17 @@
   the first connection of the page waits, and the state is still there, the page
   gets its view. The wait has no time limit: a `removeRepository` that never
   ends keeps such a page waiting. At most 16 calls wait for one key; a further
-  one makes the oldest of them fail. When a deletion starts while a `get` or a
-  `create` of its key still runs, the storage no longer keeps the state of that
-  call in memory, where it stayed after the deletion: a later call asks the
-  repository. Also, a `repositoryExists`, `loadSnapshot` or `createSnapshot`
-  that throws before it returns an effect now fails the effect of the call,
-  where the call itself threw before.
+  one makes the oldest of them fail.
+- **The copy in memory of a repository's state.** `StateStorage.fromRepository`
+  could keep a copy of a state that the repository no longer had. Now it keeps
+  what a `get` or a `create` has loaded or stored only if no deletion and no
+  other `create` of the same key ran at the same time. A `create` that fails
+  leaves no copy, and neither does a `get` that finds no state: after such a
+  `get`, `exists` said that the state was there. Without a copy, the next call
+  asks the repository.
+- **A repository callback that throws.** A `repositoryExists`, `loadSnapshot`
+  or `createSnapshot` that throws before it returns an effect now fails the
+  effect of the call, where the call itself threw before.
 
 ## 14.0.0 — 2026-12-10
 

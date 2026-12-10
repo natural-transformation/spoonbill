@@ -1,7 +1,7 @@
 package spoonbill.state
 
 import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
 import scala.annotation.tailrec
 import spoonbill.effect.Effect
 import RepositoryDeletionMachine.{Command, Deletion, Event, State, Turn}
@@ -19,18 +19,31 @@ private[state] final class RepositoryDeletions[F[_]: Effect] {
   // Numbers the calls as they come.
   private val places = new AtomicLong()
 
-  @tailrec private def transition(event: Event[Call]): Command[Call] = {
-    val before          = state.get()
-    val (next, command) = RepositoryDeletionMachine.step(before, event)
-    if (state.compareAndSet(before, next)) command else transition(event)
+  /** Takes the event, unless it has become void. */
+  @tailrec private def transition(event: Event[Call], void: () => Boolean): Command[Call] = {
+    val before = state.get()
+    // Asked after the state is read: see `over` in `afterwards`.
+    if (void()) Command.Nothing
+    else {
+      val (next, command) = RepositoryDeletionMachine.step(before, event)
+      if (state.compareAndSet(before, next)) command else transition(event, void)
+    }
   }
 
-  private def step(event: Event[Call]): Unit = transition(event) match {
+  private def step(event: Event[Call], void: () => Boolean = () => false): Unit = transition(event, void) match {
     case Command.Nothing            => ()
     case Command.GoOn(call)         => call(Right(true))
-    case Command.ArriveAgain(calls) => calls.foreach(_(Right(false)))
+    case Command.ArriveAgain(calls) => resume(calls)
     case Command.GiveUp(call) =>
       call(Left(new RejectedExecutionException("Too many calls wait for a deletion of one state in the repository")))
+  }
+
+  /** With `Future` a call can go on right here, and throw a fatal error. It must not keep the others waiting. */
+  private def resume(calls: List[Call]): Unit = calls match {
+    case call :: rest =>
+      try call(Right(false))
+      finally resume(rest)
+    case Nil => ()
   }
 
   /**
@@ -56,23 +69,28 @@ private[state] final class RepositoryDeletions[F[_]: Effect] {
    * that run have ended. An operation that throws is one that fails. When
    * [[RepositoryDeletionMachine.MaxWaiting]] newer calls wait, this call fails
    * and the operation does not run.
+   *
+   * @param writes
+   *   whether the operation stores a state
    */
-  def afterwards[A](key: String)(operation: Turn => F[A]): F[A] = Effect[F].delayAsync {
-    val turn = Turn(key, places.incrementAndGet())
+  def afterwards[A](key: String, writes: Boolean = false)(operation: Turn => F[A]): F[A] = Effect[F].delayAsync {
+    val turn = Turn(key, places.incrementAndGet(), writes)
+    // Set once nobody waits for the call any more. On Cats Effect 2, Monix and
+    // ZIO 1 a cancel can come before the call has arrived, and it must not
+    // arrive after that. The end sets `over` and then replaces the state. So an
+    // arrival that has not seen `over` is there before that end, which takes it
+    // out again, or it does not find the state that it has read.
+    val over = new AtomicBoolean()
     def arrive(): F[A] =
-      Effect[F].flatMap(Effect[F].promise[Boolean](call => step(Event.Arrived(turn, call)))) { goesOn =>
+      Effect[F].flatMap(Effect[F].promise[Boolean](call => step(Event.Arrived(turn, call), () => over.get()))) { goesOn =>
         if (goesOn) Effect[F].delayAsync(operation(turn)) else arrive()
       }
-    // Also when the call is cancelled, while it waits or while it runs. On Cats
-    // Effect 2, Monix and ZIO 1 a cancel can come just before the call arrives.
-    // Its place then stays in the state until a deletion of the key ends. A
-    // deletion never waits for a call, so this costs only that place.
-    Effect[F].guarantee(arrive())(Effect[F].delay(step(Event.Finished(turn))))
+    Effect[F].guarantee(arrive())(Effect[F].delay { over.set(true); step(Event.Finished(turn)) })
   }
 
   /**
-   * Whether a deletion has started since an operation went on, so that what
-   * the operation loads or stores may be gone. To be asked while it runs.
+   * Whether no deletion and no other write has run beside an operation. To be
+   * asked while it runs. If not, what it has loaded or stored may be gone.
    */
-  def overtaken(turn: Turn): Boolean = RepositoryDeletionMachine.overtaken(state.get(), turn)
+  def alone(turn: Turn): Boolean = RepositoryDeletionMachine.alone(state.get(), turn)
 }

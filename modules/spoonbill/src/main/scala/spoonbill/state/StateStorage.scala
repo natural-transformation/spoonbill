@@ -268,8 +268,9 @@ object StateStorage {
    * for one key; a further one makes the oldest of them fail.
    *
    * A deletion does not wait for a call that already runs when it starts. The
-   * storage then keeps no copy in memory of what that call loads or stores, so
-   * a later call asks the repository.
+   * storage keeps a copy in memory of what a call has loaded or stored, but only
+   * if no deletion and no other `create` of the key ran at the same time.
+   * Otherwise a later call asks the repository.
    *
    * A storage waits only for the deletions that it has started itself, and not
    * for those of another server or of another storage over the same repository.
@@ -308,7 +309,8 @@ object StateStorage {
         val storageKey = key(deviceId, sessionId)
         val topLevelBytes = implicitly[StateSerializer[S]].serialize(topLevelState)
         val initialSnapshot = Map(Id.TopLevel -> topLevelBytes)
-        deletions.afterwards(storageKey) { turn =>
+        deletions.afterwards(storageKey, writes = true) { turn =>
+          forget(storageKey)
           Effect[F].map(createSnapshot(storageKey, initialSnapshot))(_ => keep(turn, initialSnapshot))
         }
       }
@@ -328,7 +330,7 @@ object StateStorage {
       def remove(deviceId: DeviceId, sessionId: SessionId): Unit = {
         val storageKey = key(deviceId, sessionId)
         deletions.start(storageKey, onRemoveError) {
-          cache.synchronized(cache.remove(storageKey))
+          forget(storageKey)
           removeRepository(storageKey)
         }
       }
@@ -341,20 +343,29 @@ object StateStorage {
       }
 
       /**
-       * The manager of a state that a call has loaded or stored. It stays in
-       * the cache, unless a deletion has overtaken the call. Then nothing stays
-       * there, also not what another call has loaded meanwhile: only the
-       * repository knows which of them came last.
+       * The manager of a state that a call has loaded or stored. The storage
+       * keeps it if no deletion and no other `create` has run beside the call:
+       * if one has, only the repository knows which of them came last. Of two
+       * loads at once it keeps the manager of the first, for both. A state
+       * that is not there has no manager to keep.
        */
       private def keep(turn: RepositoryDeletionMachine.Turn, snapshot: Map[Id, Array[Byte]]): StateManager[F] = {
         val stateManager = repositoryStateManager(turn.key, snapshot)
-        // Under one lock with the removal above: a deletion that starts after
-        // the question finds the manager in the cache.
         cache.synchronized {
-          if (deletions.overtaken(turn)) cache.remove(turn.key)
-          else cache.put(turn.key, stateManager)
+          if (snapshot.nonEmpty && deletions.alone(turn)) cache.putIfAbsent(turn.key, stateManager).getOrElse(stateManager)
+          else stateManager
         }
-        stateManager
+      }
+
+      /**
+       * The state in the repository is about to change: the deletion or the
+       * `create` that asks for this has just begun to run. So no other call
+       * that runs now is alone any more, and a manager that one of them has
+       * kept just before is dropped here. That is what the lock is for.
+       */
+      private def forget(storageKey: String): Unit = cache.synchronized {
+        cache.remove(storageKey)
+        ()
       }
 
       private def repositoryStateManager(storageKey: String, initialSnapshot: Map[Id, Array[Byte]]): StateManager[F] =

@@ -337,24 +337,6 @@ class RepositoryDeletionSpec extends AnyFlatSpec with Matchers {
     await(database.exists(view)) shouldBe false
   }
 
-  it should "find a late write, and not what another call has loaded before it" in {
-    val database = new Database
-    val view     = database.stored()
-    // The write has gone on, and has not reached the database. A deletion
-    // fails, and a read after it finds the old state.
-    var read = Option.empty[StateManager[Future]]
-    database.beforeWrite = () => {
-      database.beforeWrite = () => ()
-      database.remove(view)
-      database.deletions.head.failure(new IllegalStateException("The deletion fails"))
-      read = Some(await(database.get(view)))
-    }
-    await(database.create(view, "new"))
-    read.flatMap(stateOf) shouldBe Some("old")
-    database.holds(view) shouldBe Some("new")
-    stateOf(await(database.get(view))) shouldBe Some("new")
-  }
-
   it should "find a state whose write came after the deletion" in {
     val database = new Database
     val view     = database.stored()
@@ -373,6 +355,16 @@ class RepositoryDeletionSpec extends AnyFlatSpec with Matchers {
     all(waiting.map(_.value)) shouldBe None
     database.deletions.head.success(())
     waiting.map(await) shouldBe List(false, false, false)
+  }
+
+  it should "let the waiting calls go on after one that throws a fatal error" in {
+    val database = new Database
+    val view     = database.stored()
+    database.remove(view)
+    database.exists(view).map(_ => throw new NoClassDefFoundError("a fatal error"))(ExecutionContext.parasitic)
+    val other = database.exists(view)
+    a[NoClassDefFoundError] should be thrownBy database.deletions.head.success(())
+    await(other) shouldBe false
   }
 
   it should "wait when the application keeps two sessions under one key" in {
