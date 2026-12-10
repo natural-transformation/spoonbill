@@ -27,8 +27,7 @@ import java.util.concurrent.CancellationException
 import spoonbill.Metrics
 import spoonbill.effect.{Effect, Hub, Scheduler, Stream, Var}
 import spoonbill.internal.{ApplicationInstance, DevMode, ExtensionRuntime, Frontend}
-import spoonbill.server.internal.BadRequestException
-import spoonbill.state.{StateDeserializer, StateSerializer, StateStorage}
+import spoonbill.state.{StateDeserializer, StateManager, StateSerializer, StateStorage}
 
 /** Interprets admission, construction and retirement for one legacy attachment. */
 private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSerializer: StateDeserializer, M](
@@ -108,16 +107,17 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
   }
 
   /**
-   * A failed attach. The view is closed and its extensions are destroyed.
-   * Nothing has reached the browser, so the state the page was rendered with
-   * is written back: the next attach must not trust a state the browser
-   * never saw. Every waiting attach gets the error.
+   * An attach without a view: it failed, or its stored state reads as no
+   * state. The view, if there is one, is closed and its extensions are
+   * destroyed. Nothing has reached the browser, so the state the page was
+   * rendered with is written back: the next attach must not trust a state the
+   * browser never saw. Every waiting attach gets the error, or `Unreadable`.
    */
   private def abandon(): F[Unit] = {
-    // The table entry is left alone here. This attach fills it, and the
-    // fill ends with the error: the table then gives the error to every
-    // attach that waits. An entry that is failed or removed before the fill
-    // has ended is written again when it ends, and that failure would stay.
+    // The table entry is left alone here. This attach fills it, and the fill
+    // ends with the error or with `Unreadable`: the table then gives it to
+    // every attach that waits. An entry that is failed or removed before the
+    // fill has ended is written again when it ends, and it would stay.
     created.get() match {
       case Some(view) => retire(view, LegacySessionMachine.Cause.Abandoned)(view.restore, () => Effect[F].unit)
       // Nothing was built, so nothing is retired. The machine still learns
@@ -198,16 +198,29 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
       .flatMap(_ => retire(view, LegacySessionMachine.Cause.Disconnected)(() => Effect[F].unit, () => apps.remove(qsid)))
   }
 
-  private def create(): F[ApplicationInstance[F, S, M]] = {
+  private def create(): F[RegisteredView[App]] = {
     config.reporter.debug(s"Create session $qsid")
     for {
       stateManager      <- stateStorage.get(qsid.deviceId, qsid.sessionId)
       maybeInitialState <- stateManager.read[S](avocet.Id.TopLevel)
-      // Top level state should exists. See 'initAppState'.
-      initialState <-
-        maybeInitialState.fold(
-          Effect[F].fail[S](BadRequestException(s"Top level state should exists. Snapshot for $qsid is corrupted"))
-        )(Effect[F].pure(_))
+      // Top level state should exist. See 'initAppState'.
+      registered <- maybeInitialState match {
+        case Some(initialState) =>
+          build(stateManager, initialState).map(app => RegisteredView.View(app): RegisteredView[App])
+        case None =>
+          // The state is there and reads as no state, as the Java codec answers
+          // for a stream whose serial version changed or whose field cannot
+          // hold its value; or it was removed since the look into the storage.
+          // The page is told to reload (ADR 0006). A repository storage drops
+          // its copy; the stored entry is treated as for any failed attach.
+          Effect[F].delay(stateStorage.evict(qsid.deviceId, qsid.sessionId, stateManager))
+            .flatMap(_ => abandon()).map(_ => RegisteredView.Unreadable: RegisteredView[App])
+      }
+    } yield registered
+  }
+
+  private def build(stateManager: StateManager[F], initialState: S): F[App] =
+    for {
       in      <- incomingHub.newStream()
       frontend = new Frontend[F](
                    in,
@@ -261,10 +274,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
                )
                .flatMap(_ => runtime.start())
            }
-    } yield {
-      app
-    }
-  }
+    } yield app
 
   // Canceling this connection's input is the legacy close signal. Keep the
   // thunk lazy: eager effects would otherwise drop the stream at construction.
@@ -276,7 +286,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
     val owner = if (app.frontend.resuming) PollAdmissionMachine.Transport.Poll else PollAdmissionMachine.Transport.WebSocket
     val built = created.get().exists(_.app eq app)
     def leave(start: SessionStart[F]): F[SessionStart[F]] =
-      incomingStream.cancel().recover { case _ => () }.map(_ => start)
+      Effect[F].delayAsync(incomingStream.cancel()).recover { case _ => () }.map(_ => start)
     PollAdmissionMachine.output(owner, built, transport) match {
       case PollAdmissionMachine.Output.Owns if transport == PollAdmissionMachine.Transport.Poll =>
         val frames = app.frontend.outgoingFrames
@@ -312,26 +322,46 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
           case error =>
             abandon().flatMap(_ => Effect[F].fail(error))
         }
-      }.recoverF { case error =>
-        // The fill has ended, and every attach that waited for it has its
-        // error. A view that was rolled back leaves nothing behind, so its
-        // failure must not answer the attaches that come later: the page
-        // reconnects, and that attach builds a view of its own. Only the
-        // attach that rolled back takes the entry out, once, and in the
-        // same step that a cancelled request cannot split. The machine
-        // knows which attach that is. An attach that only waited, and a
-        // terminal failure such as an invalid render context, leave it.
-        if (transition(LegacySessionMachine.Event.Published) == LegacySessionMachine.Command.Forget)
-          apps.remove(qsid).flatMap(_ => Effect[F].fail[App](error))
-        else Effect[F].fail[App](error)
-      }
-    }.flatMap(attached).recoverF { case error: DevMode.InvalidSavedRenderContext =>
-      config.reporter.error(error.getMessage, error)
-      incomingStream.cancel().recover { case cleanupError =>
-        config.reporter.error(s"Unable to close invalid development session $qsid", cleanupError)
-        ()
-      }.map(_ => SessionStart.Reload[F](): SessionStart[F])
+      }.flatMap { registered =>
+        registered match {
+          case RegisteredView.Unreadable => published().map(_ => registered)
+          case _                         => Effect[F].pure(registered)
+        }
+      }.recoverF { case error => published().flatMap(_ => Effect[F].fail(error)) }
+    }.flatMap {
+      case RegisteredView.View(app) => attached(app)
+      case RegisteredView.Unreadable =>
+        // As for a missing state (ADR 0006), also for every attach that waited
+        // for this one. A read that fails stays an error. A warning, with no
+        // ids: a state type that never reads back reloads every page.
+        reload(config.reporter.warning("A stored state cannot be read; the page is told to reload"))
+    }.recoverF { case error: DevMode.InvalidSavedRenderContext =>
+      reload(config.reporter.error(error.getMessage, error))
     }
+
+  // The fill has ended, and every attach that waited for it has its error or
+  // its answer. An attach that was rolled back leaves nothing behind, so its
+  // end must not answer the attaches that come later: the page reconnects,
+  // and that attach builds a view of its own. Only the attach that rolled
+  // back takes the entry out, once, and in the same step that a cancelled
+  // request cannot split. The machine knows which attach that is. An attach
+  // that only waited, and a terminal failure such as an invalid render
+  // context, leave it.
+  private def published(): F[Unit] =
+    if (transition(LegacySessionMachine.Event.Published) == LegacySessionMachine.Command.Forget) apps.remove(qsid)
+    else Effect[F].unit
+
+  /**
+   * Tells the page to reload. Like every rejected session, it releases its
+   * input. The report is best effort: a reporter that throws neither keeps the
+   * input open nor stops the answer. Nor does a cancel that fails or throws.
+   */
+  private def reload(report: => Unit): F[SessionStart[F]] =
+    Effect[F].delay(report).recover { case _ => () } *>
+      Effect[F].delayAsync(incomingStream.cancel()).recover { case error =>
+        try config.reporter.error(s"Unable to close session $qsid that is told to reload", error)
+        catch { case scala.util.control.NonFatal(_) => () }
+      }.map(_ => SessionStart.Reload[F](): SessionStart[F])
 
   private def withRecord(attach: => F[SessionStart[F]]): F[SessionStart[F]] =
     if (PollAdmissionMachine.goesOn(transport, freshPages.claim(qsid, transport))) attach
@@ -339,9 +369,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
       // A poll goes on only for a page that this server rendered and that
       // nothing has claimed in its lifetime. A record whose state is being
       // removed refuses every attach.
-      Effect[F].delay(config.reporter.debug(s"No fresh page for $qsid; the page is told to reload")) *>
-        incomingStream.cancel().recover { case _ => () }.map(_ => SessionStart.Reload[F](): SessionStart[F])
-
+      reload(config.reporter.debug(s"No fresh page for $qsid; the page is told to reload"))
 
   def start(): F[SessionStart[F]] = {
     // The claim of the record, the look into the storage and the attach are
@@ -362,14 +390,10 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
         // reload: it is rendered again from its own address, under a new
         // session. ADR 0006 records this decision, its cost and when to
         // revisit it.
-        // Like every rejected session, it releases its input first.
-        Effect[F].delay {
+        reload {
           Metrics.MissingStateReloads.update(_ + 1)
           config.reporter.debug(s"State is missing for $qsid; the page is told to reload")
-        } *> incomingStream.cancel().recover { case cleanupError =>
-          config.reporter.error(s"Unable to close session $qsid without a stored state", cleanupError)
-          ()
-        }.map(_ => SessionStart.Reload[F](): SessionStart[F])
+        }
     })))
   }
 }

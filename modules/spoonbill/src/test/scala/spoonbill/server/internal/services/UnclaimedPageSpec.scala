@@ -8,6 +8,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
+import scala.util.Success
 import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.effect.{Effect, Queue}
 import spoonbill.state.{StateManager, StateStorage}
@@ -29,10 +30,14 @@ class UnclaimedPageSpec extends AnyFlatSpec with Matchers {
     val rows    = TrieMap.empty[String, TrieMap[Id, Array[Byte]]]
     val removes = new AtomicInteger()
     val held    = Promise[Unit]()
+    // While it is set, a row cannot be loaded.
+    @volatile var failLoads = false
     /** A storage over this repository, as each server has one. */
     def storage(): StateStorage[Future, Int] = StateStorage.fromRepository[Future, Int](
       repositoryExists = key => Future.successful(rows.contains(key)),
-      loadSnapshot = key => Future.successful(rows.getOrElse(key, TrieMap.empty).toMap),
+      loadSnapshot = key =>
+        if (failLoads) Future.failed(new IllegalStateException("the row cannot be loaded"))
+        else Future.successful(rows.getOrElse(key, TrieMap.empty).toMap),
       createSnapshot = (key, snapshot) => Future.successful { rows.put(key, TrieMap.from(snapshot)); () },
       writeNode = (key, node, bytes) => Future.successful { rows.getOrElseUpdate(key, TrieMap.empty).put(node, bytes); () },
       deleteNode = (key, node) => Future.successful { rows.get(key).foreach(_.remove(node)); () },
@@ -92,11 +97,15 @@ class UnclaimedPageSpec extends AnyFlatSpec with Matchers {
     f.sessions.freshPageRecords shouldBe 1
     // An expired page polls and is told to reload.
     read(await(f.poll(pages.head, 0L))).body shouldBe reload
-    // On another server, an attach of a page whose row holds no state fails
-    // before it has a view.
+    // On another server, an attach of a page whose row holds no state is told
+    // to reload before it has a view, as for a state that reads as no state.
     val other = new LongPollingFixture(storage = Some(repository.storage()))
     repository.rows.put(repository.key(pages(1)), TrieMap.empty)
-    other.webSocket(other.Page(pages(1).qsid, pages(1).id)).value.exists(_.isFailure) shouldBe true
+    other.webSocket(other.Page(pages(1).qsid, pages(1).id)).value.collect { case Success(SessionStart.Reload()) => true } shouldBe Some(true)
+    // And an attach of a page whose row cannot be loaded fails before it has a view.
+    repository.failLoads = true
+    other.webSocket(other.Page(pages(2).qsid, pages(2).id)).value.exists(_.isFailure) shouldBe true
+    repository.failLoads = false
     repository.removes.get() shouldBe 0
     repository.rows.keySet should contain allElementsOf pages.map(repository.key)
   }

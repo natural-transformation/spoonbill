@@ -1,5 +1,6 @@
 package spoonbill.server.internal.services
 
+import avocet.Id
 import avocet.dsl.*
 import avocet.dsl.html.*
 import java.util.UUID
@@ -13,13 +14,14 @@ import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.data.Bytes
 import spoonbill.effect.{AsyncTable, Effect, Queue, Reporter, Stream}
 import spoonbill.server.*
-import spoonbill.state.{StateManager, StateStorage}
+import spoonbill.state.{StateDeserializer, StateManager, StateSerializer, StateStorage}
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.{PathAndQuery, Request}
 
 /**
  * Long-polling cases that need an effect that can be cancelled. `Future`
- * cannot be cancelled, so only the lazy-effect modules run them.
+ * cannot be cancelled, so only the lazy-effect modules run them. And one
+ * attach that needs an effect with an error type of its own.
  */
 object LongPollingSessionChecks {
 
@@ -297,6 +299,41 @@ object LongPollingSessionChecks {
     } finally {
       Try(run(release.putEither((), Right(()), silent = true)))
       ()
+    }
+  }
+
+  /**
+   * An attach whose stored state reads as no state is told to reload, also
+   * under an effect whose error type wraps every error: the answer is a
+   * value, not an error that the attach would know by its class.
+   */
+  def unreadableState[F[_]: Effect](implicit ec: ExecutionContext): Unit = {
+    val F       = Effect[F]
+    val spoiled = new AtomicBoolean(false)
+    val storage = new StateStorage[F, Int] {
+      private val underlying                                                           = StateStorage[F, Int]()
+      def exists(device: DeviceId, session: SessionId): F[Boolean]                      = underlying.exists(device, session)
+      def remove(device: DeviceId, session: SessionId): Unit                            = underlying.remove(device, session)
+      def create(device: DeviceId, session: SessionId, state: Int): F[StateManager[F]] = underlying.create(device, session, state)
+      def get(device: DeviceId, session: SessionId): F[StateManager[F]] = F.map(underlying.get(device, session)) { manager =>
+        new StateManager[F] {
+          def snapshot: F[StateManager.Snapshot] = manager.snapshot
+          def read[T: StateDeserializer](node: Id): F[Option[T]] =
+            if (spoiled.get()) F.pure(None) else manager.read[T](node)
+          def delete(node: Id): F[Unit]                             = manager.delete(node)
+          def write[T: StateSerializer](node: Id, value: T): F[Unit] = manager.write(node, value)
+        }: StateManager[F]
+      }
+    }
+    val server = new Server[F](() => F.unit, Some(storage))
+    run(server.render())
+    spoiled.set(true)
+    val head  = Request(Request.Method.Get, PathAndQuery.fromString("/bridge/web-socket/x"), Nil, None, ())
+    val start = run(server.sessions.createAppIfNeeded(server.qsid, head, Queue[F, String]().stream))
+    val view  = run(server.sessions.getApp(server.qsid)).nonEmpty
+    start match {
+      case SessionStart.Reload() => assert(!view, "An attach that was told to reload left a view")
+      case other                 => throw new AssertionError(s"An attach to an unreadable state got $other, and a view=$view")
     }
   }
 }

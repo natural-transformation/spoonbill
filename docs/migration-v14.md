@@ -238,7 +238,11 @@ the other ids, the key and the names fail in the same ways:
   as a text where the field is a `DeviceId` now. That is so for `Qsid`, for a
   class without `@SerialVersionUID` that has a field of type `DeviceId` or a
   public method that takes or returns an id, and for a field of type
-  `DeviceId` in a class with a fixed `@SerialVersionUID`.
+  `DeviceId` in a class with a fixed `@SerialVersionUID`. A page without
+  session access control whose top-level state reads as no state is told to
+  reload when it connects, as one whose state is missing, and starts from a
+  fresh state. A component whose own state reads as no state starts from its
+  initial state, without a reload.
 - **An exception when the state is read.** A function of an id, such as the
   ordering of a `TreeSet[DeviceId]`, can throw `InvalidObjectException`.
 - **A text where the id was.** An id in a `List`, an `Option` or a `Map` reads

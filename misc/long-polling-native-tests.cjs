@@ -1251,8 +1251,14 @@ async function viewEnds(browser) {
   return state;
 }
 
-/** A page at a route loses its stored state before it connects: after one reload it shows the route again. */
-async function lostState(browser, polling) {
+/**
+ * A page at a route loses its stored state before it connects: after one
+ * reload it shows the route again. With `fixture` `unreadable` the state is
+ * still there, but it reads as no state, as the Java codec answers for a
+ * stream whose serial version changed: the page is answered the same way, with no
+ * failed request, and a WebSocket page keeps its WebSocket.
+ */
+async function lostState(browser, polling, fixture = 'forget') {
   const {context, page, state} = await open(browser, '/orders/42', {polling, beforeLoad: async (page, context) => {
     // The first load of the document: its state is forgotten before the page
     // connects, so its client script waits for that. The document itself is
@@ -1264,7 +1270,7 @@ async function lostState(browser, polling) {
     page.on('response', response => {
       if (!first || !/\/orders\/42$/.test(response.url())) return;
       first = false;
-      arrived(response.text().then(body => control(context, `forget/${/sid:'([^']+)'/.exec(body)[1]}`)));
+      arrived(response.text().then(body => control(context, `${fixture}/${/sid:'([^']+)'/.exec(body)[1]}`)));
     });
     let held = false;
     await page.route(/\/static\/spoonbill-client/, async route => {
@@ -1280,8 +1286,56 @@ async function lostState(browser, polling) {
     await waitFor(async () => (await status(context)).clicks.length === 1, 'The reloaded page ran no handler');
     assert.deepEqual((await status(context)).clicks, [42]);
     assert.equal(state.loads, 2, 'The page reloaded more than once');
-    // On long polling the server told the page to reload: its first answer.
-    if (polling) assert.equal(state.answers[0].body, '[1]', 'The first poll was not told to reload');
+    // On long polling the server told the page to reload: its answer to the one
+    // poll of that page. The poll of a page whose first answer is lost goes out
+    // again and is told to reload too, for the page has used up its record. A
+    // WebSocket page was told so over its first socket, and never tried to
+    // poll. A poll that was aborted has no answer, so the attempts count.
+    if (polling) {
+      const first = state.polled[0].page;
+      assert.equal(state.polled.filter(poll => poll.page === first).length, 1, 'The first poll went out again');
+      const {page: answered, status: code, body} = state.answers[0];
+      assert.deepEqual({page: answered, code, body}, {page: first, code: 200, body: '[1]'},
+        'The first poll was not told to reload');
+    } else {
+      assert.equal(state.polled.length, 0, 'The WebSocket page tried to poll');
+      assert.ok(state.sockets[0].includes('[1]'), 'The first socket was not told to reload');
+    }
+  } finally { state.finished = true; await context.close(); }
+  return state;
+}
+
+/**
+ * A WebSocket page that works loses its socket, and its stored state now reads
+ * as no state, as after a restart with a state class whose serial version
+ * changed. The page reconnects by WebSocket: it is told to reload once, keeps
+ * its WebSocket, shows its route, and a click runs its handler.
+ */
+async function unreadableReconnect(browser) {
+  let sid;
+  const {context, page, state} = await open(browser, '/orders/42', {polling: false, beforeLoad: async page => {
+    await keepSockets(page);
+    page.on('response', response => {
+      if (sid !== undefined || !/\/orders\/42$/.test(response.url())) return;
+      sid = null;
+      response.text().then(body => { sid = /sid:'([^']+)'/.exec(body)[1]; });
+    });
+  }});
+  try {
+    await waitFor(() => typeof sid === 'string', 'The session of the page is not known');
+    await control(context, `unreadable/${sid}`);
+    await page.evaluate(() => window.__sockets.at(-1).close());
+    await waitFor(() => state.loads === 2, 'The page was not told to reload', 15000);
+    await usable(page, state, false, 'The reloaded page never became ready to take a click');
+    assert.equal(await stage(page), 'stage 42');
+    await page.click('#resume-act');
+    await waitFor(async () => (await status(context)).clicks.length === 1, 'The reloaded page ran no handler');
+    assert.deepEqual((await status(context)).clicks, [42]);
+    assert.equal(state.loads, 2, 'The page reloaded more than once');
+    // The page never tried to poll, and the first socket that it reconnected
+    // with was told to reload: a reconnect that fails goes out again.
+    assert.equal(state.polled.length, 0, 'The WebSocket page tried to poll');
+    assert.ok(state.sockets[1].includes('[1]'), 'The first reconnect was not told to reload');
   } finally { state.finished = true; await context.close(); }
   return state;
 }
@@ -1296,6 +1350,9 @@ const all = [
   ['hanging-link', 'with the heartbeat on, a link that hangs shows the notice, and the page goes on', hangingLink],
   ['lost-state-lp', 'a page at a route whose state is gone reloads once to it, on long polling', browser => lostState(browser, true)],
   ['lost-state-ws', 'a page at a route whose state is gone reloads once to it, on a WebSocket', browser => lostState(browser, false)],
+  ['unreadable-state-lp', 'a page at a route whose state reads as no state reloads once to it, on long polling', browser => lostState(browser, true, 'unreadable')],
+  ['unreadable-state-ws', 'a page at a route whose state reads as no state reloads once to it, and keeps its WebSocket', browser => lostState(browser, false, 'unreadable')],
+  ['unreadable-reconnect-ws', 'a WebSocket page that reconnects to a state that reads as no state reloads once, and keeps its WebSocket', unreadableReconnect],
   ['pause-heartbeat', 'a page paused with a heartbeat taken and its re-poll spent does not reload, and resumes', pauseWithHeartbeat],
   ['back-pause', 'Back during a pause: connect() reloads at the new URL, and the click runs its handler', backDuringPause],
   ['ws-connect', 'connect() on an open WebSocket starts nothing, and a click goes out once', webSocketConnect],

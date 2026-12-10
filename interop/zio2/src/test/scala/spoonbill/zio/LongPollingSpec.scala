@@ -1,6 +1,6 @@
 package spoonbill.zio
 
-import _root_.zio.{Duration, Runtime, Task, Unsafe}
+import _root_.zio.{Duration, Runtime, Task, Unsafe, ZIO}
 import org.scalatest.flatspec.AnyFlatSpec
 import scala.concurrent.ExecutionContext
 import spoonbill.effect.Effect
@@ -39,5 +39,17 @@ class LongPollingSpec extends AnyFlatSpec {
 
   it should "run a WebSocket attach that was cancelled after its claim to its end" in {
     LongPollingSessionChecks.cancelledWebSocketAttach[Task](interruptible)
+  }
+
+  // The error type of the example in the Scaladoc of `zioEffectInstance`: each
+  // way it wraps an error, so Spoonbill cannot know its own errors by their class.
+  private sealed trait AppError
+  private final case class Unexpected(error: Throwable)           extends AppError
+  private final case class AppErrorException(error: AppError) extends Throwable
+  private type AppIO[A] = ZIO[Any, AppError, A]
+
+  "An attach whose stored state reads as no state" should "be told to reload under an error type that wraps every error" in {
+    given Effect[AppIO] = zioEffectInstance[Any, AppError](Runtime.default)(Unexpected(_))(AppErrorException(_))
+    LongPollingSessionChecks.unreadableState[AppIO]
   }
 }
