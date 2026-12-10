@@ -32,7 +32,8 @@ private[spoonbill] object LegacySessionMachine {
     case Finished(stage: Stage)
 
     /**
-     * The attach failed before it had a view. There is nothing to retire.
+     * The attach failed before it had a view, or its stored state reads as no
+     * state. There is nothing to retire.
      *
      * @param removesState
      *   whether the storage is local to this process: then the state of the

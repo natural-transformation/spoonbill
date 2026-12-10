@@ -456,7 +456,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
     _         <- Effect[F].delay(appRef.set(Some(app)))
     _ <- initializeApplication(app, guard, rawManager, initial, attachMode, extensions)
     _ <- requireLive()
-    _ <- apps.put(qsid, app)
+    _ <- apps.put(qsid, RegisteredView.View(app))
     // Publish before arming cleanup, so an early disconnect cannot be followed
     // by a late put resurrecting a closed app in the local registry.
     _ <- Effect[F].start(terminal.get(()).flatMap(_ => cleanup()))

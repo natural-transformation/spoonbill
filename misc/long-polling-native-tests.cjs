@@ -1287,9 +1287,13 @@ async function lostState(browser, polling, fixture = 'forget') {
     assert.deepEqual((await status(context)).clicks, [42]);
     assert.equal(state.loads, 2, 'The page reloaded more than once');
     // On long polling the server told the page to reload: its first answer.
-    // A WebSocket page was told so over its socket, and never polled.
+    // A WebSocket page was told so over its first socket, and never tried to
+    // poll: a poll that was aborted has no answer, so the attempts count.
     if (polling) assert.equal(state.answers[0].body, '[1]', 'The first poll was not told to reload');
-    else assert.equal(state.answers.length, 0, 'The WebSocket page fell back to long polling');
+    else {
+      assert.equal(state.polled.length, 0, 'The WebSocket page tried to poll');
+      assert.ok(state.sockets[0].includes('[1]'), 'The first socket was not told to reload');
+    }
   } finally { state.finished = true; await context.close(); }
   return state;
 }
@@ -1321,7 +1325,11 @@ async function unreadableReconnect(browser) {
     await waitFor(async () => (await status(context)).clicks.length === 1, 'The reloaded page ran no handler');
     assert.deepEqual((await status(context)).clicks, [42]);
     assert.equal(state.loads, 2, 'The page reloaded more than once');
-    assert.equal(state.answers.length, 0, 'The WebSocket page fell back to long polling');
+    // The page never tried to poll, and the socket it reconnected with, between
+    // its first and that of the new document, was told to reload.
+    assert.equal(state.polled.length, 0, 'The WebSocket page tried to poll');
+    assert.ok(state.sockets.slice(1, -1).some(frames => frames.includes('[1]')),
+      'The socket that reconnected was not told to reload');
   } finally { state.finished = true; await context.close(); }
   return state;
 }

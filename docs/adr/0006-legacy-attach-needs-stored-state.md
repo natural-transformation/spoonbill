@@ -65,15 +65,20 @@ to a WebSocket on Pekko and Akka). A WebSocket page that had worked and
 reconnected, as after a restart, kept trying again and did not reload. A
 page that met the state at its first connection was told to reload after the
 failed request, and a WebSocket page then stayed on long polling until its
-tab closed. For a state that reads as no state, the attach deletes nothing
-beyond what a failed attach does (`abandon` in
+tab closed. For a state that reads as no state, the attach drops the copy
+that this server holds in memory, and deletes nothing beyond what a failed
+attach does (`abandon` in
 [`LegacySessionLifecycle`](../../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/LegacySessionLifecycle.scala)).
+It gives its answer to the attaches that wait for it as a value, not as an
+error: an effect may wrap an error, and a runtime may print one.
 
 A read that throws stays an error: from a storage that is down, for a class
 that is gone (`ClassNotFoundException`), or for a stream that its class
-refuses (`InvalidObjectException`). A WebSocket page then attaches again once
-the read works. A long-polling page is told to reload at its next poll, as
-after any failed attach: the failed one used up its fresh-page record.
+refuses (`InvalidObjectException`). A page whose WebSocket had opened before
+then attaches again once the read works. A page whose first WebSocket
+handshake fails goes on with long polling, and that page, like any
+long-polling page, is told to reload at its next poll: the failed attach
+used up its fresh-page record.
 
 The server counts the reloads for a missing state in
 [`Metrics.MissingStateReloads`](../../modules/spoonbill/src/main/scala/spoonbill/Metrics.scala)
@@ -93,11 +98,17 @@ and the tests that pin the rule:
 - [`MissingStateReloadSpec`](../../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/MissingStateReloadSpec.scala):
   a page rendered at a route whose stored state is gone, the reconnect of a
   WebSocket page with a repository and with the default storage, two attaches
-  without a state, and an attach that finds its state. A state that reads as
-  no state, written by a class whose serial version changed, at a WebSocket
-  attach after a restart and at an attach that waited for that one, and one
-  that a storage of the application answers so at a first poll; a storage
-  that is down and a stream that its class refuses stay errors.
+  without a state, and an attach that finds its state.
+- [`UnreadableStateReloadSpec`](../../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/UnreadableStateReloadSpec.scala):
+  a state that reads as no state, written by a class whose serial version
+  changed, at a WebSocket attach after a restart and at an attach that waited
+  for that one, and one that a storage of the application answers so at a
+  first poll; no copy stays in memory, and a reporter that throws does not
+  stop the reload; a storage that is down and a stream that its class refuses
+  stay errors. On Cats Effect 3 and on ZIO 2 with an error type that wraps
+  errors, the shared checks of
+  [`LongPollingSessionChecks`](../../misc/extension-runtime-tests/LongPollingSessionChecks.scala)
+  attach to such a state too.
 - The missing-view specs of the three adapters:
   [Akka](../../interop/akka/src/test/scala/AkkaMissingLocalViewReloadSpec.scala),
   [Pekko](../../interop/pekko/src/test/scala/PekkoMissingLocalViewReloadSpec.scala)

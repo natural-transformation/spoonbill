@@ -39,4 +39,8 @@ class LongPollingIOSpec extends AnyFlatSpec {
   it should "run a WebSocket attach that was cancelled after its claim to its end" in {
     LongPollingSessionChecks.cancelledWebSocketAttach[IO](cancelable)
   }
+
+  "An attach whose stored state reads as no state" should "be told to reload" in {
+    LongPollingSessionChecks.unreadableState[IO]
+  }
 }

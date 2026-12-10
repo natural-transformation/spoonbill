@@ -71,7 +71,7 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
     case SessionMode.BrowserAuth(bundle) => GuardedStore(bundle.access, bundle.presentationStore, None)
   }
 
-  private[services] val apps = AsyncTable.unsafeCreateEmpty[F, Qsid, App]
+  private[services] val apps = AsyncTable.unsafeCreateEmpty[F, Qsid, RegisteredView[App]]
   private type Metadata = SessionRegistryMachine.State[Qsid, ConnectionId, PathAndQuery]
   private val registryMonitor = new Object
   private var metadata = SessionRegistryMachine.State[Qsid, ConnectionId, PathAndQuery]()
@@ -181,7 +181,7 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
     } yield state
 
   def getApp(qsid: Qsid): F[Option[App]] =
-    apps.getImmediately(qsid)
+    apps.getImmediately(qsid).map(_.collect { case RegisteredView.View(app) => app })
 
   private[services] def freshPageRecords: Int = stores match {
     case legacy: LegacyStore => legacy.freshPages.freshPageRecords
