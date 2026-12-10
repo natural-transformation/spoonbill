@@ -100,6 +100,22 @@ class MissingStateReloadSpec extends AnyFlatSpec with Matchers {
     fixture.reporter.missingStates shouldBe 1
   }
 
+  it should "keep only its newest reconnects while a deletion of its state does not end" in {
+    // A page whose handshake times out connects again, and the attach of the
+    // handshake before goes on waiting.
+    val repository = new Repository
+    val deletion   = Promise[Unit]()
+    val fixture    = retiring(repository, deletion)
+    val reconnects = List.fill(40)(fixture.attach())
+    reconnects.count(_.value.isEmpty) shouldBe 16
+    reconnects.last.value shouldBe None
+
+    deletion.success(())
+    fixture.worker.drain()
+    withClue(reconnects.last.value)(isReload(reconnects.last) shouldBe true)
+    fixture.registered shouldBe false
+  }
+
   it should "go on from its state after a deletion that failed" in {
     val repository = new Repository
     val deletion   = Promise[Unit]()

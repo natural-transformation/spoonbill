@@ -1035,9 +1035,12 @@ When the view of a page retires, for example because its WebSocket has closed, a
 storage over a repository starts `removeRepository` and does not wait for it. A
 page whose WebSocket reconnects while that deletion runs waits until it has
 ended. Then it reloads, like any page whose stored state is gone. If the
-deletion fails while the page still waits, the page gets its view instead. The
-storage sets no limit to this wait, but a server ends a WebSocket handshake that
-takes too long, and the page then connects again.
+deletion fails while the first connection of the page waits, and the state is
+still there, the page gets its view instead. The storage sets no limit to this
+wait, but a server ends a WebSocket handshake that takes too long. The page then
+connects again, and it can reload also after a deletion that failed. At most 16
+such connections wait for one state; a further one makes the oldest of them
+fail.
 
 So `removeRepository` has to end, and only when the repository has stopped
 deleting. Do not give it a time limit after which the deletion can still happen:

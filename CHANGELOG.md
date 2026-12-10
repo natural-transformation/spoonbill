@@ -11,11 +11,12 @@
   Now `exists`, `get` and `create` wait for the deletions of the same key that
   the storage has started. The page waits, finds no state and reloads, as it
   does after a deletion that ended before it came. If the deletion fails while
-  the page still waits, the page gets its view. The wait has no time limit: a
-  `removeRepository` that never ends keeps such a page waiting. Also, a
-  `repositoryExists`, `loadSnapshot` or `createSnapshot` that throws before it
-  returns an effect now fails the effect of the call, where the call itself
-  threw before.
+  the first connection of the page waits, and the state is still there, the page
+  gets its view. The wait has no time limit: a `removeRepository` that never
+  ends keeps such a page waiting. At most 16 calls wait for one key; a further
+  one makes the oldest of them fail. Also, a `repositoryExists`, `loadSnapshot`
+  or `createSnapshot` that throws before it returns an effect now fails the
+  effect of the call, where the call itself threw before.
 
 ## 14.0.0 — 2026-12-10
 

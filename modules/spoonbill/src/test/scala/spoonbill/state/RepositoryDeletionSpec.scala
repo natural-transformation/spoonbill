@@ -133,6 +133,28 @@ class RepositoryDeletionSpec extends AnyFlatSpec with Matchers {
     reported shouldBe Vector("The deletion fails")
   }
 
+  it should "find no state after a deletion that took it and then failed" in {
+    // The database commits the deletion, and its answer is lost.
+    val database = new Database
+    val view     = database.stored()
+    database.remove(view)
+    val exists = database.exists(view)
+    database.rows.clear()
+    database.deletions.head.failure(new IllegalStateException("The connection is lost"))
+    await(exists) shouldBe false
+  }
+
+  it should "let the handler of a failed deletion read the state" in {
+    @volatile var found = Option.empty[Boolean]
+    lazy val database: Database = new Database(onRemoveError = _ => found = Some(Await.result(database.exists(view), 1.second)))
+    lazy val view               = database.stored()
+    database.remove(view)
+    val exists = database.exists(view)
+    database.deletions.head.failure(new IllegalStateException("The deletion fails"))
+    found shouldBe Some(true)
+    await(exists) shouldBe true
+  }
+
   it should "go on after a failed deletion whose handler throws" in {
     // The handler's error goes to the execution context, which prints it.
     val database = new Database(onRemoveError = _ => throw new IllegalStateException("The handler throws"))
@@ -188,6 +210,39 @@ class RepositoryDeletionSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "wait for a deletion that starts before its turn comes" in {
+    val database = new Database
+    val view     = database.stored()
+    database.remove(view)
+    // The first call that goes on starts another deletion, before the second one goes on.
+    val exists  = database.exists(view).map(_ => database.remove(view))(ExecutionContext.parasitic)
+    val created = database.create(view, "new")
+    database.deletions.head.success(())
+    await(exists)
+    database.deletions should have size 2
+    created.value shouldBe None
+    database.rows shouldBe empty
+
+    database.deletions.last.success(())
+    stateOf(await(created)) shouldBe Some("new")
+    database.holds(view) shouldBe Some("new")
+  }
+
+  it should "give up the oldest call when more than 16 wait" in {
+    // A page whose handshakes time out leaves the calls of the earlier ones behind.
+    val database = new Database
+    val view     = database.stored()
+    database.remove(view)
+    val calls = List.fill(20)(database.exists(view))
+    calls.take(4).map(_.value.exists(_.isFailure)) shouldBe List.fill(4)(true)
+    calls.drop(4).map(_.value) shouldBe List.fill(16)(None)
+    val other = database.stored()
+    await(database.exists(other)) shouldBe true
+
+    database.deletions.head.success(())
+    calls.drop(4).map(await) shouldBe List.fill(16)(false)
+  }
+
   it should "let every waiting call go on" in {
     val database = new Database
     val view     = database.stored()
@@ -217,20 +272,20 @@ class RepositoryDeletionSpec extends AnyFlatSpec with Matchers {
     val ends      = Executors.newSingleThreadExecutor()
     try {
       val early = new AtomicInteger()
-      val calls = Future.sequence(List.tabulate(4) { thread =>
+      val done = Future.sequence(List.tabulate(4) { thread =>
         Future {
-          List.tabulate(2000) { turn =>
+          for (turn <- 1 to 2000) {
             val key = s"key ${(thread + turn) % 3}"
             val end = Promise[Unit]()
             deletions.start(key, _ => ())(end.future)
             // The deletion has started, so the call waits for it.
             val call = deletions.afterwards(key)(Future.successful(if (!end.isCompleted) early.incrementAndGet()))
             ends.execute(() => { end.success(()); () })
-            call
+            Await.result(call, 30.seconds)
           }
         }(ExecutionContext.fromExecutor(threads))
       })(using implicitly, ExecutionContext.parasitic)
-      Await.result(calls, 30.seconds).flatten.foreach(Await.result(_, 30.seconds))
+      Await.result(done, 60.seconds)
       early.get() shouldBe 0
     } finally {
       threads.shutdownNow()

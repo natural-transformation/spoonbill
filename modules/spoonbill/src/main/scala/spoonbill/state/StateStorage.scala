@@ -264,7 +264,8 @@ object StateStorage {
    *
    * The wait has no time limit. So `removeRepository` has to end, and it must
    * not end while it can still delete. After a deletion that ended with an
-   * error the calls go on with what the repository holds.
+   * error the calls go on with what the repository holds. At most 16 calls wait
+   * for one key; a further one makes the oldest of them fail.
    *
    * A storage waits only for the deletions that it has started itself, and not
    * for those of another server or of another storage over the same repository.

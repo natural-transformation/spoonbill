@@ -102,8 +102,11 @@ wait until it has ended. A reconnect that is faster than the deletion, which
 used to get a view and lose the row under it, then finds no row and gets the
 reload, as a slower one does. A guarded attach to such a storage waits too. The
 wait has no time limit: a limit would let the late deletion take the row again.
-It does not hold across servers, nor across two storages over one repository;
-that needs the fence of the last section.
+Instead at most 16 calls wait for one state, and a further one makes the oldest
+of them fail: a page whose connection times out while it waits connects again,
+and the call of the old connection goes on waiting. The wait does not hold
+across servers, nor across two storages over one repository; that needs the
+fence of the last section.
 
 See the [attach of a legacy session](../../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/SessionsService.scala)
 (`createLegacy`), the [storage](../../modules/spoonbill/src/main/scala/spoonbill/state/StateStorage.scala)
