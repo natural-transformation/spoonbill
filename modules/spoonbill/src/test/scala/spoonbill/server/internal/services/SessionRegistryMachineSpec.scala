@@ -149,6 +149,27 @@ class SessionRegistryMachineSpec extends AnyFlatSpec with Matchers {
     claimFresh(many, "first", 5L, lifetime, takeExpired = false)._2 shouldBe FreshClaim.Fresh
   }
 
+  it should "stay as gone for the newest pages whose state was removed, when it is asked to" in {
+    def gone(keep: Int, keys: String*) = keys.foldLeft(State[String, Long, String]()) { (state, key) =>
+      freshReleased(expireFresh(rendered(state, key, 0L), 100L, lifetime, 100, removes = true)._1, key, keep)
+    }
+    val state = gone(2, "a", "b", "c")
+    state.slots.keySet shouldBe Set("b", "c")
+    state.goneOrder.keys.toVector shouldBe Vector("b", "c")
+    state.freshOrder.size shouldBe 0
+    // Its attach is told to reload, and no expiry takes it.
+    claimFresh(state, "b", 100L, lifetime, takeExpired = true) shouldBe (state, FreshClaim.Releasing)
+    claimFresh(state, "a", 100L, lifetime, takeExpired = true) shouldBe (state, FreshClaim.Absent)
+    expireFresh(state, 10000L, lifetime, 100, removes = true) shouldBe (state, Vector.empty)
+    // Without the wish nothing stays.
+    gone(0, "a", "b") shouldBe State[String, Long, String]()
+    // A page that is stored again is no longer gone, and nothing ends its record.
+    val again = rendered(storing(state, "b"), "b", 200L)
+    again.goneOrder.keys.toVector shouldBe Vector("c")
+    val later = freshReleased(expireFresh(rendered(rendered(again, "d", 100L), "b", 200L), 150L, lifetime, 100, removes = true)._1, "d", 1)
+    (record(later, "b"), record(later, "c"), record(later, "d")) shouldBe (Some(FreshPage.Waiting(200L)), None, Some(FreshPage.Gone))
+  }
+
   it should "leave the other fields of its session alone" in {
     val owned = claim(renderedAt("p" -> 100L), "p", 1L)._1
     val taken = claimFresh(owned, "p", 105L, lifetime, takeExpired = false)._1

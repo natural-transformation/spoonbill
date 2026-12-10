@@ -61,7 +61,13 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
     // Custom guards delegate removal to the service. Browser guards release
     // their own fenced leases and retain failed provider releases for maintenance.
     cleanup: Option[StateStorage[F, S]]
-  ) extends SessionStores
+  ) extends SessionStores {
+    // A page that no attach has claimed loses its state only in a storage that
+    // is local to this process. Any other storage has no records.
+    val freshPages: Option[FreshPageRegistry[F, S]] = cleanup.filter(_.localToProcess).map { storage =>
+      new FreshPageRegistry(storage, config.sessionIdleTimeout.toNanos, nanoTime, config.reporter, keepGone = 5000)
+    }
+  }
 
   private val stores: SessionStores = config.sessionMode match {
     case SessionMode.Legacy(storage) => LegacyStore(storage.getOrElse(StateStorage[F, S]()))
@@ -165,11 +171,19 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
                  .lift(rh.pq)
                  .fold(Effect[F].pure(defaultState))(f => f(defaultState))
       _ <- config.sessionMode.accessControl.fold(Effect[F].unit)(control => required(control.authorizeHttp(rh, state)))
-      _ <- config.sessionMode.accessControl.flatMap(_.prepareHttp(qsid, rh, state)).fold(Effect[F].unit)(required(_))
+      registered <- config.sessionMode.accessControl.flatMap(_.prepareHttp(qsid, rh, state))
+                      .fold(Effect[F].pure(false))(required(_).map(_ => true))
       _ <- stores match {
              case legacy: LegacyStore => legacy.freshPages.store(qsid, state)
              case guarded: GuardedStore =>
-               Effect[F].delayAsync(guarded.presentation.create(qsid.deviceId, qsid.sessionId, state)).map(_ => ())
+               // A page that the host has registered can have its view on
+               // another server, so this one does not know when nothing has
+               // claimed it. Such a page has no record and does not expire.
+               guarded.freshPages.filterNot(_ => registered) match {
+                 case Some(pages) => pages.store(qsid, state)
+                 case None =>
+                   Effect[F].delayAsync(guarded.presentation.create(qsid.deviceId, qsid.sessionId, state)).map(_ => ())
+               }
            }
       _ <- Effect[F].delay {
              bootstrapPath.foreach { path =>
@@ -185,7 +199,7 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
 
   private[services] def freshPageRecords: Int = stores match {
     case legacy: LegacyStore => legacy.freshPages.freshPageRecords
-    case _: GuardedStore => 0
+    case guarded: GuardedStore => guarded.freshPages.fold(0)(_.freshPageRecords)
   }
 
   /**
@@ -206,12 +220,13 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
     activity: Option[Stream[F, Unit]] = None
   ): F[SessionStart[F]] =
     stores match {
-      // A guarded page has no fresh-page record, so its claim finds none, and a
-      // poll never builds its view.
+      // A poll never builds the view of a guarded page, and leaves its
+      // fresh-page record alone.
       case _: GuardedStore if transport == PollAdmissionMachine.Transport.Poll =>
         incomingStream.cancel().recover { case _ => () }.map(_ => SessionStart.Reload[F](): SessionStart[F])
       case guarded: GuardedStore =>
-        new GuardedSessionLifecycle(this, qsid, rh, incomingStream, guarded.access, guarded.presentation, guarded.cleanup).start()
+        new GuardedSessionLifecycle(this, qsid, rh, incomingStream, guarded.access, guarded.presentation, guarded.cleanup,
+          guarded.freshPages).start()
       case legacy: LegacyStore =>
         new LegacySessionLifecycle(this, qsid, incomingStream, transport, page, activity, legacy.storage, legacy.freshPages).start()
     }

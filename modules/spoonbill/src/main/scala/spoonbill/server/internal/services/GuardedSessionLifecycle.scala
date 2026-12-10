@@ -37,7 +37,8 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
   incoming: Stream[F, String],
   access: SessionAccessControl[F, S],
   presentation: PresentationStore[F, S],
-  cleanupStorage: Option[StateStorage[F, S]]
+  cleanupStorage: Option[StateStorage[F, S]],
+  freshPages: Option[FreshPageRegistry[F, S]]
 ) {
   import service.{App, Extensions, applicationRequest, apps, claimAttachment, config, extensionBound, pageService,
     recordRemovalFailure, releaseAttachment, required, retryStorageRemoval, scheduler, scheduleDrainWarning, unsafeScheduleIdle}
@@ -225,7 +226,9 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
           attempt(Effect[F].delay(takeGuard()).flatMap(_.fold(Effect[F].unit)(guard => required(guard.close()))))
         case Stage.DestroyExtensions => attempt(extensionsRef.get().fold(Effect[F].unit)(_.destroy()))
         case Stage.RemoveStorage =>
-          cleanupStorage.filter(_ => GuardedSessionMachine.ownsStorage(lifecycle.get())).fold(Effect[F].unit) { storage =>
+          // A state that was not acquired stays, and its page waits for another attach.
+          if (GuardedSessionMachine.holdsPage(lifecycle.get())) attempt(Effect[F].delay(freshPages.foreach(_.giveBack(qsid))))
+          else cleanupStorage.filter(_ => GuardedSessionMachine.ownsStorage(lifecycle.get())).fold(Effect[F].unit) { storage =>
             Effect[F].delay(storage.remove(qsid.deviceId, qsid.sessionId)).recover { case error =>
               recordRemovalFailure(qsid)
               config.reporter.error("Guarded storage cleanup failed; retry required before restoration", error)
@@ -470,6 +473,21 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
   } yield SessionStart.Attached(frontend.outgoingMessages, () => cleanup())
 
 
+  /**
+   * Takes the fresh-page record of the page, so that its state cannot expire
+   * while this attach runs. It comes before the first look into the storage,
+   * and after the attachment: no other attach of the page runs. The answer is
+   * no for a page whose state has expired: it is told to reload.
+   */
+  private def claimPage(): F[Boolean] = Effect[F].delay {
+    import SessionRegistryMachine.FreshClaim
+    freshPages.forall(_.claim(qsid, PollAdmissionMachine.Transport.WebSocket) match {
+      case FreshClaim.Fresh | FreshClaim.Expired => transition(GuardedSessionMachine.Event.ClaimPage); true
+      case FreshClaim.Absent                     => true
+      case FreshClaim.Releasing                  => false
+    })
+  }
+
   def start(): F[SessionStart[F]] = {
     // Whether this attach holds the attachment of the view, and whether it has
     // completed. In between, the attach owns everything it has created so far.
@@ -480,10 +498,14 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
       transition(GuardedSessionMachine.Event.Claim)
     }.flatMap { _ =>
       cleanupStorage.fold(Effect[F].unit)(retryStorageRemoval(qsid, _))
-        .flatMap(_ => create())
-        .map[SessionStart[F]] { started =>
-          transition(GuardedSessionMachine.Event.Attach)
-          started
+        .flatMap(_ => claimPage())
+        .flatMap[SessionStart[F]] {
+          case true =>
+            create().map { started =>
+              transition(GuardedSessionMachine.Event.Attach)
+              started
+            }
+          case false => cleanup().map(_ => SessionStart.Reload())
         }
         .recoverF[SessionStart[F]] {
           // A missing baseline can be discovered after the guard is acquired.

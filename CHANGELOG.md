@@ -23,6 +23,17 @@
 - **A repository callback that throws.** A `repositoryExists`, `loadSnapshot`
   or `createSnapshot` that throws before it returns an effect now fails the
   effect of the call, where the call itself threw before.
+- **The state of a guarded page that never connects.** With
+  `SessionMode.CustomGuard`, the stored state of a page stayed in memory for
+  good when no view ever took it: the page never connected, as with a crawler,
+  or its guard refused it. Now a later render removes it, once the page has
+  waited for `sessionIdleTimeout` since it was rendered or last refused. The
+  state of an unguarded page goes the same way since 11.0.0. A page that
+  connects for the first time after that is told to reload. Two kinds of pages
+  keep their state as before: those in a storage other than
+  `StateStorage.ephemeral`, the default, or `StateStorage.apply`, and those
+  that `SessionAccessControl.prepareHttp` has registered, because their view
+  can be on another server.
 
 ## 14.0.0 — 2026-12-10
 

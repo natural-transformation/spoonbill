@@ -1,0 +1,201 @@
+package spoonbill.server.internal.services
+
+import avocet.dsl.*
+import avocet.dsl.html.*
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+import scala.collection.concurrent.TrieMap
+import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.concurrent.duration.*
+import spoonbill.Qsid
+import spoonbill.core.security.{DeviceId, SessionId}
+import spoonbill.core.security.Identifiers.ConnectionId
+import spoonbill.effect.{Effect, Queue, Scheduler}
+import spoonbill.internal.TimerTestSupport.{Reports, Worker}
+import spoonbill.server.*
+import spoonbill.state.{StateManager, StateStorage}
+import spoonbill.state.javaSerialization.*
+import spoonbill.web.{PathAndQuery, Request}
+
+/**
+ * One server whose pages have a custom guard, for the cases of a page that no
+ * attach has claimed. The worker runs the tasks of the service when a case
+ * drains it. The clock of the fresh-page records moves only when a case moves
+ * it, and no timer of the service ever fires.
+ *
+ * @param lifetime
+ *   the idle timeout of a session, which is the lifetime of an unclaimed page
+ * @param storage
+ *   the bootstrap storage of the guard
+ * @param resume
+ *   what `resume` of the guard answers for a page without a local state
+ * @param registers
+ *   whether the guard registers each page that is rendered
+ */
+private[services] final class GuardedPageFixture(
+  storage: Option[StateStorage[Future, Int]],
+  lifetime: FiniteDuration = 10.seconds,
+  resume: Option[() => Future[Unit]] = None,
+  registers: Boolean = false
+) {
+  import GuardedPageFixture.*
+  private given Effect[Future] = Effect.futureEffect
+
+  val worker  = new Worker
+  val reports = new Reports
+  /** How often a guard was asked to open a page, and to resume one. */
+  val opened, resumed = new AtomicInteger()
+
+  /** What an attach waits for while its guard opens. */
+  @volatile var opening: () => Future[Unit] = () => Future.unit
+  private val nanos                         = new java.util.concurrent.atomic.AtomicLong()
+
+  private def guard: SessionGuard[Future, Int] = new SessionGuard[Future, Int] {
+    val applicationStateInitialization: ApplicationStateInitialization[Future] =
+      ApplicationStateInitialization.Retained[Future]()
+    def authorize(state: Int): Future[Unit] = Future.unit
+    def connected(state: Int): Future[Int]  = Future.successful(state)
+    def close(): Future[Unit]               = Future.unit
+  }
+  private val control = new SessionAccessControl[Future, Int] {
+    def authorizeHttp(request: Request.Head, state: Int): Future[Unit] = Future.unit
+    override def prepareHttp(qsid: Qsid, request: Request.Head, state: Int): Option[Future[Unit]] =
+      Option.when(registers)(Future.unit)
+    def open(qsid: Qsid, request: Request.Head, connection: ConnectionId): Future[SessionGuard[Future, Int]] = {
+      opened.incrementAndGet()
+      opening().map(_ => guard)(ExecutionContext.parasitic)
+    }
+    override def resume(
+      qsid: Qsid,
+      request: Request.Head,
+      connection: ConnectionId
+    ): Option[Future[SessionGuard[Future, Int]]] = GuardedPageFixture.this.resume.map { answer =>
+      resumed.incrementAndGet()
+      answer().map(_ => guard)(ExecutionContext.parasitic)
+    }
+  }
+  private val config = SpoonbillServiceConfig[Future, Int, Unit](
+    stateLoader = StateLoader.default(0),
+    document = state => Html(body(p(s"count $state"))),
+    reporter = reports,
+    sessionMode = SessionMode.CustomGuard(control, bootstrapStorage = storage),
+    sessionIdleTimeout = lifetime
+  )(worker)
+  val sessions = new SessionsService(
+    config,
+    new PageService(config),
+    requiredTiming = Some(NoTimer),
+    idleTiming = Some(NoTimer),
+    nanoTime = () => nanos.get(),
+    drainTiming = Some(NoTimer)
+  )
+
+  private def request(path: String): Request[Unit] =
+    Request(Request.Method.Get, PathAndQuery.fromString(path), Nil, None, ())
+
+  /** A render of `page`, as a browser loads it before it connects. */
+  def rendering(page: Qsid): Future[Int] = {
+    val rendered = sessions.initAppState(page, request("/"))
+    worker.drain()
+    rendered
+  }
+
+  /** Renders a new page. A render also ends the records that have expired. */
+  def render(): Qsid = {
+    val page = Qsid.of("guarded-page", UUID.randomUUID().toString)
+    await(rendering(page))
+    page
+  }
+
+  /** An attach of `page`, with the input that it comes through. */
+  def attach(
+    page: Qsid,
+    input: Queue[Future, String] = Queue[Future, String](),
+    transport: PollAdmissionMachine.Transport = PollAdmissionMachine.Transport.WebSocket
+  ): Future[SessionStart[Future]] = {
+    val start = sessions.createAppIfNeeded(page, request("/bridge/web-socket/x"), input.stream, transport)
+    worker.drain()
+    start
+  }
+
+  /** The connection of a view closes. */
+  def close(input: Queue[Future, String]): Unit = {
+    await(input.close())
+    worker.drain()
+  }
+
+  /** Whether `page` has a view. */
+  def hasView(page: Qsid): Boolean = {
+    val app = sessions.getApp(page)
+    worker.drain()
+    await(app).nonEmpty
+  }
+
+  /** Moves the clock of the fresh-page records, and nothing else. */
+  def advance(by: FiniteDuration): Unit = { nanos.addAndGet(by.toNanos); () }
+}
+
+private[services] object GuardedPageFixture {
+  def await[A](value: Future[A]): A = Await.result(value, 5.seconds)
+
+  /** What an attach came to. */
+  def outcome(start: Future[SessionStart[Future]]): String = start.value match {
+    case None                                                      => "waits"
+    case Some(scala.util.Success(SessionStart.Attached(_, _)))     => "view"
+    case Some(scala.util.Success(SessionStart.Reload()))           => "reload"
+    case Some(scala.util.Success(other))                           => other.toString
+    case Some(scala.util.Failure(_: SessionAccessDenied))          => "denied"
+    case Some(scala.util.Failure(error))                           => s"failed: ${error.getMessage}"
+  }
+
+  /** A scheduler of jobs that never run. */
+  private object NoTimer extends SessionsService.RequiredTiming[Future] with SessionsService.IdleTiming[Future] {
+    private val handle = new Scheduler.JobHandler[Future, Unit] {
+      def unsafeCancel(): Unit   = ()
+      def cancel(): Future[Unit] = Future.unit
+      def result: Future[Unit]   = Future.unit
+    }
+    def scheduleOnce(delay: FiniteDuration)(job: => Future[Unit]): Future[Scheduler.JobHandler[Future, Unit]] =
+      Future.successful(handle)
+    def unsafeScheduleOnce(delay: FiniteDuration)(job: => Future[Unit]): Scheduler.JobHandler[Future, Unit] = handle
+  }
+
+  /**
+   * The storage that a custom guard gets by default, with a record of what the
+   * service asks of it. A case can hold a read, or run code in a removal.
+   */
+  final class Memory(capacity: Int = 5000)(using Effect[Future]) extends StateStorage[Future, Int] {
+    private val underlying = new StateStorage.DefaultStateStorage[Future, Int](capacity, allowDevMode = false)
+    val reads              = new AtomicInteger()
+    val removed, dropped   = TrieMap.empty[String, Int]
+    @volatile var dropping: () => Unit              = () => ()
+    @volatile var storing: () => Future[Unit]       = () => Future.unit
+    @volatile var reading: () => Future[Unit]       = () => Future.unit
+    override private[spoonbill] def localToProcess: Boolean = true
+    private def count(table: TrieMap[String, Int], session: SessionId): Unit = {
+      table.updateWith(session.value)(n => Some(n.getOrElse(0) + 1))
+      ()
+    }
+    def exists(device: DeviceId, session: SessionId): Future[Boolean] = {
+      reads.incrementAndGet()
+      reading().flatMap(_ => underlying.exists(device, session))(ExecutionContext.parasitic)
+    }
+    def get(device: DeviceId, session: SessionId): Future[StateManager[Future]] = {
+      reads.incrementAndGet()
+      underlying.get(device, session)
+    }
+    def create(device: DeviceId, session: SessionId, state: Int): Future[StateManager[Future]] =
+      storing().flatMap(_ => underlying.create(device, session, state))(ExecutionContext.parasitic)
+    def remove(device: DeviceId, session: SessionId): Unit = {
+      count(removed, session)
+      underlying.remove(device, session)
+    }
+    override private[spoonbill] def drop(device: DeviceId, session: SessionId): Unit = {
+      dropping()
+      count(dropped, session)
+      underlying.drop(device, session)
+    }
+    /** Whether the storage has the state of `page`. */
+    def holds(page: Qsid): Boolean = await(underlying.exists(page.deviceId, page.sessionId))
+  }
+}

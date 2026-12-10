@@ -10,6 +10,9 @@ import scala.collection.immutable.TreeMap
  * An unguarded page has a fresh-page record: reserved while its state is
  * stored, made when the state is stored, and taken once by the attach of its
  * session. A write that fails or is cancelled ends the reservation.
+ * A page of a custom guard has one too, if its storage is local to this
+ * process. Its attach gives the record back when it ends before it has
+ * acquired the state, for example because its guard refused it.
  * It is positive evidence that the stored state is the one that the page
  * shows. A record ends in one of three steps of this one state, so only one
  * can win: a claim takes it, or an expiry takes it at a later render, or the
@@ -18,7 +21,7 @@ import scala.collection.immutable.TreeMap
  */
 private[spoonbill] object SessionRegistryMachine {
 
-  /** The fresh-page record of an unguarded page, with the time when the page was rendered. */
+  /** The fresh-page record of a page, with the time when the page was rendered. */
   enum FreshPage {
 
     /**
@@ -33,6 +36,14 @@ private[spoonbill] object SessionRegistryMachine {
 
     /** Expired, and its state is being removed from a storage that is local to this process. */
     case Releasing(rendered: Long)
+
+    /**
+     * Expired, and its state is removed. Only a guarded session keeps this,
+     * and only for its newest such pages: a guard that can resume a page
+     * without a local state might refuse this one for good, since it never
+     * opened it. So the page is told to reload, and its guard is not asked.
+     */
+    case Gone
   }
 
   /** What a claim of the fresh-page record finds. */
@@ -47,7 +58,7 @@ private[spoonbill] object SessionRegistryMachine {
     /** No record: the page was not rendered by this server, or an attach took the record. */
     case Absent
 
-    /** The state of this page is being removed. */
+    /** The state of this page is being removed, or it is gone. */
     case Releasing
   }
 
@@ -91,7 +102,9 @@ private[spoonbill] object SessionRegistryMachine {
   final case class State[K, C, P](
     slots: Map[K, Slot[C, P]] = Map.empty[K, Slot[C, P]],
     bootstrapOrder: Order[K] = Order.empty[K],
-    freshOrder: Order[K] = Order.empty[K]
+    freshOrder: Order[K] = Order.empty[K],
+    // The records that are gone, the oldest first.
+    goneOrder: Order[K] = Order.empty[K]
   )
   private def slot[K, C, P](state: State[K, C, P], key: K): Slot[C, P] =
     state.slots.getOrElse(key, Slot[C, P]())
@@ -140,7 +153,7 @@ private[spoonbill] object SessionRegistryMachine {
   private def withFresh[K, C, P](state: State[K, C, P], key: K, value: Option[FreshPage]): State[K, C, P] =
     put(state, key, slot(state, key).copy(fresh = value))
   private def withoutFresh[K, C, P](state: State[K, C, P], key: K): State[K, C, P] =
-    withFresh(state.copy(freshOrder = state.freshOrder.removed(key)), key, None)
+    withFresh(state.copy(freshOrder = state.freshOrder.removed(key), goneOrder = state.goneOrder.removed(key)), key, None)
 
   /**
    * The state of a page is being stored: its record is reserved, so that no
@@ -151,7 +164,7 @@ private[spoonbill] object SessionRegistryMachine {
   def storing[K, C, P](state: State[K, C, P], key: K): State[K, C, P] =
     slot(state, key).fresh match {
       case Some(FreshPage.Releasing(_)) => state
-      case _                            => withFresh(state.copy(freshOrder = state.freshOrder.removed(key)), key, Some(FreshPage.Storing))
+      case _                            => withFresh(withoutFresh(state, key), key, Some(FreshPage.Storing))
     }
 
   /**
@@ -175,7 +188,8 @@ private[spoonbill] object SessionRegistryMachine {
       case Some(FreshPage.Releasing(_)) => state
       case _ =>
         // A new render moves the record to the end of the order.
-        withFresh(state.copy(freshOrder = state.freshOrder.last(key)), key, Some(FreshPage.Waiting(now)))
+        val ended = withoutFresh(state, key)
+        withFresh(ended.copy(freshOrder = ended.freshOrder.last(key)), key, Some(FreshPage.Waiting(now)))
     }
 
   /**
@@ -194,7 +208,7 @@ private[spoonbill] object SessionRegistryMachine {
     slot(state, key).fresh match {
       case None                         => (state, FreshClaim.Absent)
       case Some(FreshPage.Storing)      => (state, FreshClaim.Absent)
-      case Some(FreshPage.Releasing(_)) => (state, FreshClaim.Releasing)
+      case Some(FreshPage.Releasing(_) | FreshPage.Gone) => (state, FreshClaim.Releasing)
       case Some(FreshPage.Waiting(rendered)) =>
         if (fresh(rendered, now, lifetimeNanos)) (withoutFresh(state, key), FreshClaim.Fresh)
         else if (takeExpired) (withoutFresh(state, key), FreshClaim.Expired)
@@ -238,11 +252,21 @@ private[spoonbill] object SessionRegistryMachine {
     else (expired.foldLeft(state) { case (next, (key, _)) => withoutFresh(next, key) }, Vector.empty[K])
   }
 
-  /** The removal of the state of a releasing record has returned. The record is gone. */
-  def freshReleased[K, C, P](state: State[K, C, P], key: K): State[K, C, P] =
+  /**
+   * The removal of the state of a releasing record has returned. The record is
+   * gone: it ends, or with `keepGone` it stays as [[FreshPage.Gone]] until
+   * that many newer records are gone.
+   */
+  def freshReleased[K, C, P](state: State[K, C, P], key: K, keepGone: Int = 0): State[K, C, P] =
     slot(state, key).fresh match {
-      case Some(FreshPage.Releasing(_)) => withoutFresh(state, key)
-      case _                            => state
+      case Some(FreshPage.Releasing(_)) =>
+        val ended = withoutFresh(state, key)
+        if (keepGone <= 0) ended
+        else {
+          val kept = withFresh(ended.copy(goneOrder = ended.goneOrder.last(key)), key, Some(FreshPage.Gone))
+          if (kept.goneOrder.size <= keepGone) kept else withoutFresh(kept, kept.goneOrder.headKey)
+        }
+      case _ => state
     }
 
   /** The removal failed. The record is back, and a later expiry gives it out again. */

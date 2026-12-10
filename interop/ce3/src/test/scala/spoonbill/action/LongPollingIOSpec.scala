@@ -7,7 +7,7 @@ import scala.concurrent.{Await, ExecutionContext}
 import scala.concurrent.duration.*
 import spoonbill.cats.IO3Effect
 import spoonbill.effect.Effect
-import spoonbill.server.internal.services.LongPollingSessionChecks
+import spoonbill.server.internal.services.{GuardedPageChecks, LongPollingSessionChecks}
 
 /** The long-polling checks that need cancellation, under cats-effect. */
 class LongPollingIOSpec extends AnyFlatSpec {
@@ -50,5 +50,13 @@ class LongPollingIOSpec extends AnyFlatSpec {
 
   "A call of a storage that is cancelled while it waits for a deletion" should "leave its place to another" in {
     LongPollingSessionChecks.cancelledWait[IO](cancelable)
+  }
+
+  "A guarded page whose attach is cancelled while its guard opens" should "wait for another attach, or expire" in {
+    GuardedPageChecks.cancelledOpening[IO](cancelable)
+  }
+
+  "A guarded page whose state has expired" should "be told to reload" in {
+    GuardedPageChecks.expiredPage[IO]
   }
 }

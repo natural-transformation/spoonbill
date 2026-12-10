@@ -1050,6 +1050,14 @@ for the call. All this holds for a repository
 that one storage in one process uses alone. A deletion that another server has
 started is not waited for.
 
+A page that is rendered and never connects, for example because a crawler
+loaded it, does not keep its state in the built-in stores in memory. Once the
+page has waited for `sessionIdleTimeout`, a later render removes the state. A
+page that connects for the first time after that reloads. The same holds for a
+page whose custom guard refused it, from its last refusal on. Nothing is
+removed from a storage over a repository or a storage of your own, and nothing
+of a page that a custom guard has registered in `prepareHttp`.
+
 === Development and render scheduling
 
 For the default unguarded store, the JVM property `-Dspoonbill.dev=true` or the

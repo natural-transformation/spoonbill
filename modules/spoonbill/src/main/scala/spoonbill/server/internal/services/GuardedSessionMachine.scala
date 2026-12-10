@@ -18,7 +18,13 @@ private[spoonbill] object GuardedSessionMachine {
   enum Attachment { case Unclaimed, Acquiring, Attached }
   enum Admission  { case Open, Denied                   }
   enum Terminal   { case Pending, Signalled             }
-  enum Storage    { case Unacquired, Acquired           }
+  /**
+   * What the attach has of the stored state of its page. `Claimed`: the
+   * fresh-page record, so that the state cannot expire, and not the state yet.
+   * An attach that ends so gives the record back. `Acquired`: the state, which
+   * the teardown removes.
+   */
+  enum Storage    { case Unacquired, Claimed, Acquired  }
   enum Stage {
     case StopExtensions, StopComponents, DenyAndStopIdle, RejectReady, CloseFrontend
     case DrainWrites, DestroyApplication, CloseGuard, DestroyExtensions
@@ -37,7 +43,7 @@ private[spoonbill] object GuardedSessionMachine {
     cleanup: Cleanup = Cleanup.Idle
   )
   enum Event {
-    case Claim, Attach, Deny, Signal, AcquireStorage, BeginCleanup, CleanupFailed
+    case Claim, Attach, Deny, Signal, ClaimPage, AcquireStorage, BeginCleanup, CleanupFailed
     case Finished(stage: Stage)
   }
   enum Command {
@@ -48,6 +54,7 @@ private[spoonbill] object GuardedSessionMachine {
   def live(state: State): Boolean          = state.admission == Admission.Open
   def signalled(state: State): Boolean     = state.terminal == Terminal.Signalled
   def ownsStorage(state: State): Boolean   = state.storage == Storage.Acquired
+  def holdsPage(state: State): Boolean     = state.storage == Storage.Claimed
   def needsRollback(state: State): Boolean = state.attachment == Attachment.Acquiring
 
   private def after(stage: Stage): Option[Stage] = stage match {
@@ -72,6 +79,8 @@ private[spoonbill] object GuardedSessionMachine {
     case Event.Deny   => (state.copy(admission = Admission.Denied), Command.None)
     case Event.Signal if state.terminal == Terminal.Pending =>
       (state.copy(terminal = Terminal.Signalled), Command.Signal)
+    case Event.ClaimPage if state.storage == Storage.Unacquired =>
+      (state.copy(storage = Storage.Claimed), Command.None)
     case Event.AcquireStorage => (state.copy(storage = Storage.Acquired), Command.None)
     case Event.BeginCleanup if state.cleanup == Cleanup.Idle =>
       (state.copy(cleanup = Cleanup.Running(Stage.StopExtensions)), Command.Run(Stage.StopExtensions))

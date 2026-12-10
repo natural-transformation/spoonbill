@@ -49,6 +49,17 @@ attachment fence before restoration. Application handles and asynchronous
 publication stay in `AsyncTable`, outside the
 [metadata registry](../../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/SessionRegistryMachine.scala).
 
+A rendered page has a record until an attach takes its state, and the state of
+a page whose record expires is removed, if the storage is local to the process.
+An attach takes the record before it looks into the storage, so the two cannot
+both have the state. The attach of a custom guard that ends before it has
+acquired the state gives the record back: a guard may refuse a page now and
+open it a moment later. A page whose state has expired is told to reload, and
+its guard is not asked to resume it: a guard refuses a page that it has never
+opened, and the page would connect again for ever. A page that the host has
+registered in `prepareHttp` has no record, since its view can be on another
+server. See [page tests](../../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/GuardedUnclaimedPageSpec.scala).
+
 ### Application startup and component replacement use different retry rules
 
 Application startup has one owner and a shared completion observed by that owner

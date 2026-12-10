@@ -28,6 +28,13 @@ object SessionMode {
    * Each service allocates an ephemeral bootstrap store when none is supplied.
    * The service marks acquired state for removal on teardown and retries a
    * failed removal before restoring that view. The host owns external resources.
+   *
+   * A page that no attach has claimed within the idle timeout of a session
+   * loses its state at a later render, and is told to reload if it connects
+   * after all. This holds for the stores of `StateStorage.ephemeral` and
+   * `StateStorage.apply`, which are local to the process, and for a page that
+   * `SessionAccessControl.prepareHttp` did not register: the view of a
+   * registered one can be on another server.
    */
   final case class CustomGuard[F[_], S](
     access: SessionAccessControl[F, S],
