@@ -11,8 +11,8 @@ heartbeat limit below 2. Upgrade all Spoonbill modules together, recompile,
 and follow the [14.0 migration guide](docs/migration-v14.md).
 Before 14.0 starts, stop every 13.x server and remove the states that 13.x
 stored with Java serialization and that hold an id, a key, a name or a record
-of browser authentication, or name a class with an id, a key or a name; if you
-are not sure which, remove them all: see
+of browser authentication whose stored form 14.0 changed, or name a class with
+an id, a key or a name; if you are not sure which, remove them all: see
 [States that 13.x stored](docs/migration-v14.md#states-that-13x-stored).
 
 ### Fixes
@@ -131,7 +131,9 @@ are not sure which, remove them all: see
   text of 13.x. `BrowserPolicyValidation` is gone: its token rule is
   `BrowserPolicy.validToken`. The rule on a logout redirect reads characters
   instead of `java.net.URI`, and refuses characters beyond ASCII and brackets
-  in a query or a fragment, which it accepted.
+  in a query or a fragment, which it accepted. Java serialization no longer
+  writes a page state that holds a `BrowserConfiguration` or an
+  `AuthenticationCompletionConfig`: it throws `NotSerializableException`.
 
 - **Device ids, session ids and view keys check themselves.** `DeviceId`,
   `SessionId` and `ViewKey` are classes instead of opaque types over

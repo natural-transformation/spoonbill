@@ -155,13 +155,25 @@ beyond ASCII and for brackets in a query or a fragment.
 
 | 13.x | 14.0 | What to change |
 | --- | --- | --- |
-| `BrowserConfiguration.create(scope, origins, bindingCookieName = …, …)` returned `Either[Vector[String], BrowserConfiguration]` | `BrowserConfiguration.parse(realm, cookieNamespace, origins, bindingCookieName = …, …)` takes the same settings, with the scope as its two texts, and returns `Either[Vector[BrowserConfigurationError], BrowserConfiguration]`. `BrowserConfiguration.create(scope, policy, maxPendingOperations, capacityWarningPercent)` takes a scope and a policy that are built already | Call `parse` with `scope.realm` and `scope.cookieNamespace`. Read an error's text with `message`, as in `errors.map(_.message).mkString("; ")`: `errors.mkString("; ")` still compiles, and gives names such as `Policy(InvalidOrigin)`. To change one setting of a configuration, build its policy again with `BrowserPolicy.create`. |
+| `BrowserConfiguration.create(scope, origins, bindingCookieName = …, …)` returned `Either[Vector[String], BrowserConfiguration]` | `BrowserConfiguration.parse(realm, cookieNamespace, origins, bindingCookieName = …, …)` takes the same settings, with the scope as its two texts, and returns `Either[Vector[BrowserConfigurationError], BrowserConfiguration]`. `BrowserConfiguration.create(scope, policy, maxPendingOperations, capacityWarningPercent)` takes a scope and a policy that are built already | Call `parse` with `scope.realm` and `scope.cookieNamespace`. Read an error's text with `message`, as in `errors.map(_.message).mkString("; ")`: `errors.mkString("; ")` still compiles, and gives names such as `Policy(InvalidOrigin)`. |
 | `configuration.bindingCookieName`, `sessionCookieName`, `allowedOrigins`, `secureCookies`, `cookieMaxAgeSeconds` and `logoutRedirect` were fields of the configuration, as texts | They are fields of `configuration.policy`: two `CookieName`s, a `Set[BrowserOrigin]`, and an `Option[OriginRelativePath]` that a configuration always fills | Read `configuration.policy.bindingCookieName.value`, and so on. |
 | `AuthenticationCompletionConfig(bindingCookieName, sessionCookieName, allowedOrigins, secureCookies, cookieMaxAgeSeconds, deliver, logout, logoutRedirect = None, replacement = None)` checked the settings in its constructor | `AuthenticationCompletionConfig(policy, deliver, logout, replacement = None)` | Build the policy with `BrowserPolicy.parse(bindingCookieName, sessionCookieName, allowedOrigins, secureCookies, cookieMaxAgeSeconds, logoutRedirect)`, and handle its errors. |
 | `BrowserPolicyValidation.token(value)` | `BrowserPolicy.validToken(value)` | Rename the call. |
 | `BrowserProviderScope` with a missing part, or one that is not 1 to 96 characters of `[A-Za-z0-9_.-]`, was built, and `create` reported it | `IllegalArgumentException`; `BrowserProviderScope.parse(realm, cookieNamespace)` returns `InvalidScope` instead | Build a scope from untrusted texts with `parse`. |
 | A logout redirect such as `/café` or `/search?q=[1]` was accepted | `InvalidLogoutRedirect` | Escape the characters: `/caf%C3%A9`, `/search?q=%5B1%5D`. |
 | An `Origin` header was compared with the allowed origins as texts by the transports | `BrowserPolicy.allowsOrigin(header)` compares it with the texts of the policy's origins, the same rule | Nothing. |
+| A state that Java serialization writes could hold a `BrowserConfiguration` or an `AuthenticationCompletionConfig` | The write throws `NotSerializableException`. See [States that 13.x stored](#states-that-13x-stored) | Keep them out of the state. That section says what to keep instead. |
+
+To change one setting of a configuration `c`, build it again:
+
+- For `maxPendingOperations`, call
+  `BrowserConfiguration.create(c.scope, c.policy, newLimit, c.capacityWarningPercent)`.
+- For a setting of the policy, such as a cookie name, the cookie lifetime, an
+  origin or the logout redirect, build `newPolicy` with `BrowserPolicy.create`
+  from the new value and the other fields of `c.policy`. Then call
+  `BrowserConfiguration.create(c.scope, newPolicy, c.maxPendingOperations, c.capacityWarningPercent)`.
+
+Always give both limits: a limit that you leave out goes back to its default.
 
 The compiler points out each field that moved to the policy, and it refuses
 a comparison of a value with a text, such as
@@ -234,13 +246,28 @@ a class in a stream of 14.0.
   has one of them in a field, in a method or in a function. The stream
   names the classes of the state and of its parts. For a function that the
   state holds, it names the class in which the function was written.
-- A state that holds a **record of browser authentication** that 14.0 changes,
-  such as a `CeremonyId`, a `BrowserChallenge`, a `HostPrincipal`, a
-  `HostPrincipalStamp` or a `BrowserProviderScope`, reads as no state: in 14.0
-  when 13.x wrote it, and in 13.x when 14.0 wrote it.
+- A state that holds a **record of browser authentication whose stored form
+  14.0 changed** reads as no state: in 14.0 when 13.x wrote it, and in 13.x
+  when 14.0 wrote it. There are nine such records, two of which 14.0 cannot
+  write at all: `AuthenticationCompletionConfig`, `BrowserCapacityWarning`,
+  `BrowserChallenge`, `BrowserConfiguration`, `BrowserProviderScope`,
+  `BrowserSlot`, `CeremonyId`, `HostPrincipal` and `HostPrincipalStamp`. One
+  can be inside another value: a `BrowserContinuation` holds a `CeremonyId`,
+  and a `BrowserOwnedView` a `BrowserProviderScope`. A
+  `BrowserRetentionPolicy` or a `BrowserPersistenceLimits` still reads back as
+  it was written.
+- 14.0 **cannot write** a state that holds a `BrowserConfiguration` or an
+  `AuthenticationCompletionConfig`: the write throws
+  `NotSerializableException`. Both hold a `BrowserPolicy`, whose
+  `BrowserOrigin`, `CookieName` and `OriginRelativePath` values are not
+  serializable. Removing the stored states is not enough: 14.0 cannot write
+  the new ones either. Keep all these values out of the state. If the state
+  needs a setting, keep its text, number or flag, and build the value again
+  with `BrowserConfiguration.parse` or `BrowserPolicy.parse`.
 
-How a state fails depends on those classes. For example, with a `DeviceId`;
-the other ids, the key and the names fail in the same ways:
+How a state with an id, a key or a name fails depends on the classes that its
+stream names. For example, with a `DeviceId`; the other ids, the key and the
+names fail in the same ways:
 
 - **No state.** `javaSerialization` answers no state where the serial version
   of a class changed, and where a field of a class with a fixed
@@ -260,21 +287,22 @@ the other ids, the key and the names fail in the same ways:
   throws `ClassCastException`. A comparison or a lookup answers `false` or
   finds nothing.
 
-A state with several such parts can end in any of these ways. 13.x, reading a
-state that 14.0 wrote and that holds one, answers no state or throws.
+A state with several such parts, or with one of them and one of the nine
+records, can end in any of these ways. 13.x, reading a state that 14.0 wrote
+and that holds one, answers no state or throws.
 
 When you upgrade:
 
 1. Stop every 13.x server. A server that still runs writes the states of its
    open pages again.
 2. Remove the states that hold an id, a key, a `Qsid`, a region id, a purpose
-   or a record of browser authentication, or that may name a class with one of
-   the first five, wherever they are kept: the entries of the repository behind
-   `StateStorage.fromRepository` or of your own storage, and in development
-   mode the files under `target/spoonbill/sessions`, or under `sessions` in the
-   directory that `spoonbill.dev.directory` names. If you are not sure which
-   states those are, remove every state that 13.x stored with Java
-   serialization.
+   or one of the nine records listed above, or that may name a class with one
+   of the first five, wherever they are kept: the entries of the repository
+   behind `StateStorage.fromRepository` or of your own storage, and in
+   development mode the files under `target/spoonbill/sessions`, or under
+   `sessions` in the directory that `spoonbill.dev.directory` names. If you are
+   not sure which states those are, remove every state that 13.x stored with
+   Java serialization.
 3. Start 14.0.
 
 If 14.0 has already run on such states, stop it and remove what it stored
