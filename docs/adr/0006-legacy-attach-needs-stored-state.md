@@ -66,8 +66,8 @@ reconnected, as after a restart, kept trying again and did not reload. A
 page that met the state at its first connection was told to reload after the
 failed request, and a WebSocket page then stayed on long polling until its
 tab closed. For a state that reads as no state, the attach drops the copy
-that this server holds in memory, and deletes nothing beyond what a failed
-attach does (`abandon` in
+that a storage over a repository (`StateStorage.fromRepository`) holds in
+memory, and deletes nothing beyond what a failed attach does (`abandon` in
 [`LegacySessionLifecycle`](../../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/LegacySessionLifecycle.scala)).
 It gives its answer to the attaches that wait for it as a value, not as an
 error: an effect may wrap an error, and a runtime may print one.
@@ -86,7 +86,8 @@ The server counts the reloads for a missing state in
 deployment. A reload for a state that reads as no state is not counted there;
 the server writes a warning for it, without the ids of the session. A state
 type that never reads back, for example one that a serial filter refuses,
-reloads every page, and the warning shows it.
+reloads every page, and the warning shows it. A state that was removed
+between the look into the storage and the read gives the same warning.
 
 Guarded sessions are not changed. The rule gives a legacy attach the answer
 that a guarded attach already gives when it cannot know what the page shows.
@@ -103,8 +104,8 @@ and the tests that pin the rule:
   a state that reads as no state, written by a class whose serial version
   changed, at a WebSocket attach after a restart and at an attach that waited
   for that one, and one that a storage of the application answers so at a
-  first poll; no copy stays in memory, and a reporter that throws does not
-  stop the reload; a storage that is down and a stream that its class refuses
+  first poll; a repository storage keeps no copy in memory, and a report of
+  the reload that throws does not stop it; a storage that is down and a stream that its class refuses
   stay errors. On Cats Effect 3 and on ZIO 2 with an error type that wraps
   errors, the shared checks of
   [`LongPollingSessionChecks`](../../misc/extension-runtime-tests/LongPollingSessionChecks.scala)

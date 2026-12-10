@@ -210,9 +210,9 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
         case None =>
           // The state is there and reads as no state, as the Java codec answers
           // for a stream whose serial version changed or whose field cannot
-          // hold its value: the page is told to reload (ADR 0006). This
-          // process drops its copy; the stored entry is treated as for any
-          // attach that fails before it has a view.
+          // hold its value; or it was removed since the look into the storage.
+          // The page is told to reload (ADR 0006). A repository storage drops
+          // its copy; the stored entry is treated as for any failed attach.
           Effect[F].delay(stateStorage.evict(qsid.deviceId, qsid.sessionId, stateManager))
             .flatMap(_ => abandon()).map(_ => RegisteredView.Unreadable: RegisteredView[App])
       }

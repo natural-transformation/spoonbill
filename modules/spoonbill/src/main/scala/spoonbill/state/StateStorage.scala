@@ -57,7 +57,8 @@ abstract class StateStorage[F[_]: Effect, S] extends PresentationStore[F, S] {
    * Drops this process's copy of a state that reads as no state, and nothing
    * stored. The attach that read it through `manager` calls it, while it holds
    * the entry of the session in the table of views, so no other attach of the
-   * session reads it meanwhile. By default there is no copy to drop.
+   * session reads it meanwhile. By default nothing is dropped: a storage that
+   * an application writes keeps what it caches.
    */
   private[spoonbill] def evict(deviceId: DeviceId, sessionId: SessionId, manager: StateManager[F]): Unit = ()
 }

@@ -6,8 +6,9 @@ package spoonbill.server.internal.services
  * Rollback and disconnected retirement retain distinct restore/registry
  * effects.
  *
- * A rollback has one step after its stages: its failure is taken out of the
- * registry, once the registry has given it to the attaches that waited.
+ * A rollback has one step after its stages: its failure, or its answer that
+ * the stored state reads as no state, is taken out of the registry, once the
+ * registry has given it to the attaches that waited.
  */
 private[spoonbill] object LegacySessionMachine {
   enum Connection { case Open, Closed            }
@@ -21,7 +22,7 @@ private[spoonbill] object LegacySessionMachine {
     case Running(cause: Cause, stage: Stage)
     case Done(cause: Cause)
 
-    /** A rollback whose failure is out of the registry. */
+    /** A rollback whose failure or answer is out of the registry. */
     case Forgotten
     case Failed(cause: Cause)
   }
@@ -41,14 +42,14 @@ private[spoonbill] object LegacySessionMachine {
      */
     case NothingBuilt(removesState: Boolean)
 
-    /** The registry has given the failure of an attach to every attach that waited for it. */
+    /** The registry has given the failure or the answer of an attach to every attach that waited for it. */
     case Published
   }
   enum Command {
     case None
     case Run(stage: Stage)
 
-    /** Take the failure of this attach out of the registry. */
+    /** Take the failure or the answer of this attach out of the registry. */
     case Forget
 
     /** Remove the stored state of the session. */
@@ -88,7 +89,7 @@ private[spoonbill] object LegacySessionMachine {
       (state.copy(retirement = Retirement.Done(Cause.Abandoned)), if (removesState) Command.RemoveState else Command.None)
     case Event.Published =>
       state.retirement match {
-        // Only the attach that rolled back takes the failure out, and once.
+        // Only the attach that rolled back takes its end out, and once.
         // An attach that only waited leaves the registry alone.
         case Retirement.Done(Cause.Abandoned) => (state.copy(retirement = Retirement.Forgotten), Command.Forget)
         case _                                => (state, Command.None)

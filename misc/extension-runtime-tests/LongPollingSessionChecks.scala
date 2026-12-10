@@ -20,7 +20,8 @@ import spoonbill.web.{PathAndQuery, Request}
 
 /**
  * Long-polling cases that need an effect that can be cancelled. `Future`
- * cannot be cancelled, so only the lazy-effect modules run them.
+ * cannot be cancelled, so only the lazy-effect modules run them. And one
+ * attach that needs an effect with an error type of its own.
  */
 object LongPollingSessionChecks {
 
