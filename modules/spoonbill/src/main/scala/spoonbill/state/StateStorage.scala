@@ -255,6 +255,34 @@ object StateStorage {
       }
   }
 
+  /**
+   * A storage over a repository of the application, such as a table of a
+   * database. `remove` starts `removeRepository` and does not wait for it. A
+   * call for the same key that comes before that deletion has ended waits for
+   * it: `exists` and `get`, so that no view starts over a state that is about
+   * to go, and `create`, so that the deletion does not take the new state.
+   *
+   * The wait has no time limit. So `removeRepository` has to end, and it must
+   * not end while it can still delete. It must not call this storage for the
+   * same key: that call would wait for the deletion, and the deletion for the
+   * call. After a deletion that ended with an error the calls go on with what
+   * the repository holds. At most 16 calls wait for one key; a further one makes
+   * the oldest of them fail.
+   *
+   * A deletion does not wait for a call that already runs when it starts. The
+   * storage then keeps no copy in memory of what that call loads or stores, so
+   * a later call asks the repository.
+   *
+   * A storage waits only for the deletions that it has started itself, and not
+   * for those of another server or of another storage over the same repository.
+   *
+   * @param removeRepository
+   *   deletes the state of a key
+   * @param onRemoveError
+   *   gets the error of a deletion that failed
+   * @param key
+   *   the key of a session in the repository
+   */
   def fromRepository[F[_]: Effect, S: StateSerializer](
     repositoryExists: String => F[Boolean],
     loadSnapshot: String => F[Map[Id, Array[Byte]]],
@@ -267,44 +295,43 @@ object StateStorage {
   ): StateStorage[F, S] =
     new StateStorage[F, S] {
 
-      private val cache = TrieMap.empty[String, StateManager[F]]
+      private val cache     = TrieMap.empty[String, StateManager[F]]
+      private val deletions = new RepositoryDeletions[F]
 
       def exists(deviceId: DeviceId, sessionId: SessionId): F[Boolean] = {
         val storageKey = key(deviceId, sessionId)
-        if (cache.contains(storageKey)) Effect[F].pure(true)
-        else repositoryExists(storageKey)
+        deletions.afterwards(storageKey) { _ =>
+          if (cache.contains(storageKey)) Effect[F].pure(true)
+          else repositoryExists(storageKey)
+        }
       }
 
       def create(deviceId: DeviceId, sessionId: SessionId, topLevelState: S): F[StateManager[F]] = {
         val storageKey = key(deviceId, sessionId)
         val topLevelBytes = implicitly[StateSerializer[S]].serialize(topLevelState)
         val initialSnapshot = Map(Id.TopLevel -> topLevelBytes)
-        Effect[F].flatMap(createSnapshot(storageKey, initialSnapshot)) { _ =>
-          val stateManager = repositoryStateManager(storageKey, initialSnapshot)
-          Effect[F].map(Effect[F].delay(cache.put(storageKey, stateManager)))(_ => stateManager)
+        deletions.afterwards(storageKey, writes = true) { turn =>
+          Effect[F].map(createSnapshot(storageKey, initialSnapshot))(_ => keep(turn, initialSnapshot))
         }
       }
 
       def get(deviceId: DeviceId, sessionId: SessionId): F[StateManager[F]] = {
         val storageKey = key(deviceId, sessionId)
-        cache.get(storageKey) match {
-          case Some(stateManager) =>
-            Effect[F].pure(stateManager)
-          case None =>
-            Effect[F].map(loadSnapshot(storageKey)) { snapshot =>
-              val stateManager = repositoryStateManager(storageKey, snapshot)
-              cache.put(storageKey, stateManager)
-              stateManager
-            }
+        deletions.afterwards(storageKey) { turn =>
+          cache.get(storageKey) match {
+            case Some(stateManager) =>
+              Effect[F].pure(stateManager)
+            case None =>
+              Effect[F].map(loadSnapshot(storageKey))(keep(turn, _))
+          }
         }
       }
 
       def remove(deviceId: DeviceId, sessionId: SessionId): Unit = {
         val storageKey = key(deviceId, sessionId)
-        cache.remove(storageKey)
-        Effect[F].runAsync(removeRepository(storageKey)) {
-          case Left(error) => onRemoveError(error)
-          case Right(_)    => ()
+        deletions.start(storageKey, onRemoveError) {
+          cache.synchronized(cache.remove(storageKey))
+          removeRepository(storageKey)
         }
       }
 
@@ -313,6 +340,27 @@ object StateStorage {
       override private[spoonbill] def evict(deviceId: DeviceId, sessionId: SessionId, manager: StateManager[F]): Unit = {
         cache.remove(key(deviceId, sessionId), manager)
         ()
+      }
+
+      /**
+       * The manager of a state that a call has loaded or stored. It stays in
+       * the cache, unless a deletion has disturbed the call. Under one lock with
+       * the removal above: a deletion that starts after the question finds the
+       * manager in the cache.
+       *
+       * A call that was cancelled counts as disturbed. On Cats Effect 2 and
+       * Monix an uncancelable operation then goes on, and can store its state
+       * after another call has loaded the one before. So a `create` drops what
+       * is there. As in 14.0.0, the copy from before stays if that load is
+       * answered later still, or if the `create` fails although it has stored.
+       */
+      private def keep(turn: RepositoryDeletionMachine.Turn, snapshot: Map[Id, Array[Byte]]): StateManager[F] = {
+        val stateManager = repositoryStateManager(turn.key, snapshot)
+        cache.synchronized {
+          if (deletions.undisturbed(turn)) cache.put(turn.key, stateManager)
+          else if (turn.writes) cache.remove(turn.key)
+        }
+        stateManager
       }
 
       private def repositoryStateManager(storageKey: String, initialSnapshot: Map[Id, Array[Byte]]): StateManager[F] =

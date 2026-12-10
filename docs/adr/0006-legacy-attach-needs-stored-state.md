@@ -1,8 +1,8 @@
 # ADR 0006 — A legacy attach needs its stored state
 
 Status: accepted on 2026-11-22 as an interim rule with a known cost. Extended
-on 2026-12-09 to a stored state that reads as no state. To be
-revisited; see the last section. The
+on 2026-12-09 to a stored state that reads as no state, and on 2026-12-10 to a
+state that a repository still deletes. To be revisited; see the last section. The
 [design of long polling that resumes](../long-polling-resume-design.md), which
 came with this decision, has the full reasoning.
 
@@ -38,9 +38,10 @@ row was gone after the socket closed, the reconnect succeeded, and its view
 started from the default state. With the default storage the view started
 from the state of the order.
 
-One more thing is known about a repository and is not changed by this
-decision. Its removal returns when the deletion has only started. A reconnect
-that is faster than the deletion finds the row, and loses it under its view.
+One more thing is known about a repository and was not changed by this decision
+on 2026-11-22. Its removal returns when the deletion has only started. A
+reconnect that is faster than the deletion finds the row, and loses it under
+its view. Since 2026-12-10 such a reconnect waits for the deletion; see below.
 
 A guarded attach never takes a bridge path for the address of a page. When it
 has to build a state, it uses the address that the page reports, or the one
@@ -95,14 +96,32 @@ gets that error, without this warning.
 Guarded sessions are not changed. The rule gives a legacy attach the answer
 that a guarded attach already gives when it cannot know what the page shows.
 
+Since 2026-12-10 a call of a storage over a repository (`exists`, `get` or
+`create`) waits while a deletion of its state runs that the storage has started.
+A reconnect that is faster than the deletion, which used to get a view and lose
+the row under it, then finds no row and gets the reload, as a slower one does. A
+guarded attach to such a storage waits too. A deletion does not wait for a call
+that already runs; the storage then keeps nothing of that call in memory. The
+wait has no time limit: a limit would let the late deletion take the row again.
+Instead at most 16 calls wait for one state, and a further one makes the oldest
+of them fail: a page whose connection times out while it waits connects again,
+and the call of the old connection goes on waiting. The wait does not hold
+across servers, nor across two storages over one repository; that needs the
+fence of the last section.
+
 See the [attach of a legacy session](../../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/SessionsService.scala)
 (`createLegacy`), the [storage](../../modules/spoonbill/src/main/scala/spoonbill/state/StateStorage.scala)
 and the tests that pin the rule:
 
 - [`MissingStateReloadSpec`](../../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/MissingStateReloadSpec.scala):
   a page rendered at a route whose stored state is gone, the reconnect of a
-  WebSocket page with a repository and with the default storage, two attaches
-  without a state, and an attach that finds its state.
+  WebSocket page with a repository and with the default storage, its reconnect
+  while the repository still deletes its state, two attaches without a state,
+  and an attach that finds its state.
+- [`RepositoryDeletionSpec`](../../modules/spoonbill/src/test/scala/spoonbill/state/RepositoryDeletionSpec.scala):
+  the calls that wait for a deletion in a repository, and what they get when it
+  has ended, with or without an error. On Cats Effect 3 and on ZIO 2 the shared
+  checks named below attach during a deletion too.
 - [`UnreadableStateReloadSpec`](../../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/UnreadableStateReloadSpec.scala):
   a state that reads as no state, written by a class whose serial version
   changed, at a WebSocket attach after a restart and at an attach that waited

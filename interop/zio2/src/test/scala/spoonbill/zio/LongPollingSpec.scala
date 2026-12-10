@@ -52,4 +52,12 @@ class LongPollingSpec extends AnyFlatSpec {
     given Effect[AppIO] = zioEffectInstance[Any, AppError](Runtime.default)(Unexpected(_))(AppErrorException(_))
     LongPollingSessionChecks.unreadableState[AppIO]
   }
+
+  "An attach whose stored state is being deleted" should "wait for the deletion and then be told to reload" in {
+    LongPollingSessionChecks.attachDuringDeletion[Task]
+  }
+
+  "A call of a storage that is cancelled while it waits for a deletion" should "leave its place to another" in {
+    LongPollingSessionChecks.cancelledWait[Task](interruptible)
+  }
 }

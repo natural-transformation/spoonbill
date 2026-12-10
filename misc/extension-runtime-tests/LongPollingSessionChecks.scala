@@ -6,6 +6,7 @@ import avocet.dsl.html.*
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import scala.collection.concurrent.TrieMap
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.util.Try
@@ -19,9 +20,9 @@ import spoonbill.state.javaSerialization.*
 import spoonbill.web.{PathAndQuery, Request}
 
 /**
- * Long-polling cases that need an effect that can be cancelled. `Future`
- * cannot be cancelled, so only the lazy-effect modules run them. And one
- * attach that needs an effect with an error type of its own.
+ * Cases of long polling, of attaches and of a storage over a repository that
+ * only the lazy-effect modules run. Most need an effect that can be cancelled,
+ * which a `Future` cannot. One needs an effect with an error type of its own.
  */
 object LongPollingSessionChecks {
 
@@ -335,5 +336,64 @@ object LongPollingSessionChecks {
       case SessionStart.Reload() => assert(!view, "An attach that was told to reload left a view")
       case other                 => throw new AssertionError(s"An attach to an unreadable state got $other, and a view=$view")
     }
+  }
+
+  /**
+   * A WebSocket attach while the repository still deletes the state of its
+   * session, as after the view before has retired. It waits for the deletion,
+   * and is then told to reload.
+   */
+  def attachDuringDeletion[F[_]: Effect](implicit ec: ExecutionContext): Unit = {
+    val F       = Effect[F]
+    val rows    = TrieMap.empty[String, Map[Id, Array[Byte]]]
+    val deleted = AsyncTable.unsafeCreateEmpty[F, Unit, Unit]
+    val storage = StateStorage.fromRepository[F, Int](
+      repositoryExists = key => F.delay(rows.contains(key)),
+      loadSnapshot = key => F.delay(rows.getOrElse(key, Map.empty)),
+      createSnapshot = (key, snapshot) => F.delay { rows.put(key, snapshot); () },
+      writeNode = (key, node, bytes) => F.delay { rows.updateWith(key)(_.map(_.updated(node, bytes))); () },
+      deleteNode = (key, node) => F.delay { rows.updateWith(key)(_.map(_ - node)); () },
+      removeRepository = key => F.map(deleted.get(())) { _ => rows.remove(key); () }
+    )
+    val server = new Server[F](() => F.unit, Some(storage))
+    run(server.render())
+    storage.remove(server.qsid.deviceId, server.qsid.sessionId)
+    val head   = Request(Request.Method.Get, PathAndQuery.fromString("/bridge/web-socket/x"), Nil, None, ())
+    val attach = Effect[F].toFuture(server.sessions.createAppIfNeeded(server.qsid, head, Queue[F, String]().stream))
+    try assert(Try(Await.ready(attach, 1.second)).isFailure, s"The attach did not wait for the deletion: ${attach.value}")
+    finally run(deleted.put((), ()))
+    val start = Await.result(attach, 10.seconds)
+    val view  = run(server.sessions.getApp(server.qsid)).nonEmpty
+    start match {
+      case SessionStart.Reload() => assert(!view && rows.isEmpty, s"After a reload: a view=$view, rows=${rows.size}")
+      case other                 => throw new AssertionError(s"An attach during a deletion got $other, and a view=$view")
+    }
+  }
+
+  /**
+   * 40 calls of a storage over a repository that are cancelled while they wait
+   * for a deletion. A cancelled call no longer counts among the 16 that can
+   * wait, so the one call that still waits is not given up.
+   */
+  def cancelledWait[F[_]: Effect](start: F[Unit] => () => Unit)(implicit ec: ExecutionContext): Unit = {
+    val F       = Effect[F]
+    val deleted = AsyncTable.unsafeCreateEmpty[F, Unit, Unit]
+    val storage = StateStorage.fromRepository[F, Int](
+      _ => F.pure(false), _ => F.pure(Map.empty), (_, _) => F.unit, (_, _, _) => F.unit, (_, _) => F.unit,
+      removeRepository = _ => deleted.get(())
+    )
+    val qsid   = Qsid.of("cancelled-wait", UUID.randomUUID().toString)
+    val exists = () => storage.exists(qsid.deviceId, qsid.sessionId)
+    storage.remove(qsid.deviceId, qsid.sessionId)
+    val waiting = Effect[F].toFuture(exists())
+    try
+      for (_ <- 1 to 40) {
+        val begun  = new CountDownLatch(1)
+        val cancel = start(F.flatMap(F.delay(begun.countDown()))(_ => F.map(exists())(_ => ())))
+        assert(begun.await(10, TimeUnit.SECONDS), "The call never began")
+        Await.result(request(cancel), 10.seconds)
+      }
+    finally run(deleted.put((), ()))
+    assert(!Await.result(waiting, 10.seconds), "The state is there")
   }
 }

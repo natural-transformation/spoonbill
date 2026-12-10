@@ -43,4 +43,12 @@ class LongPollingIOSpec extends AnyFlatSpec {
   "An attach whose stored state reads as no state" should "be told to reload" in {
     LongPollingSessionChecks.unreadableState[IO]
   }
+
+  "An attach whose stored state is being deleted" should "wait for the deletion and then be told to reload" in {
+    LongPollingSessionChecks.attachDuringDeletion[IO]
+  }
+
+  "A call of a storage that is cancelled while it waits for a deletion" should "leave its place to another" in {
+    LongPollingSessionChecks.cancelledWait[IO](cancelable)
+  }
 }

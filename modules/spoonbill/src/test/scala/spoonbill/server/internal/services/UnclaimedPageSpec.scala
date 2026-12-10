@@ -11,7 +11,7 @@ import scala.concurrent.duration.*
 import scala.util.Success
 import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.effect.{Effect, Queue}
-import spoonbill.state.{StateManager, StateStorage}
+import spoonbill.state.{StateManager, StateSerializer, StateStorage}
 import spoonbill.state.javaSerialization.*
 
 /**
@@ -223,24 +223,28 @@ class UnclaimedPageSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "leave no reservation when the storage fails, also when it throws before it returns an effect" in {
-    // The review at b6194262: fromRepository calls the serializer and the
-    // snapshot callback while it builds its effect, so a callback that throws
-    // throws out of create itself.
+    // The review at b6194262: fromRepository calls the serializer while it
+    // builds its effect, so one that throws throws out of create itself.
     val rows = TrieMap.empty[String, Map[Id, Array[Byte]]]
     @volatile var writes: String = "fail"
+    val serializer = new StateSerializer[Int] {
+      def serialize(value: Int): Array[Byte] =
+        if (writes == "throw") throw new IllegalStateException("the serializer threw")
+        else implicitly[StateSerializer[Int]].serialize(value)
+    }
     val storage = StateStorage.fromRepository[Future, Int](
       repositoryExists = key => Future.successful(rows.contains(key)),
       loadSnapshot = key => Future.successful(rows.getOrElse(key, Map.empty)),
       createSnapshot = (key, snapshot) =>
         writes match {
-          case "fail"  => Future.failed(new IllegalStateException("the database is down"))
-          case "throw" => throw new IllegalStateException("the database driver threw")
-          case _       => Future.successful { rows.put(key, snapshot); () }
+          case "fail"     => Future.failed(new IllegalStateException("the database is down"))
+          case "callback" => throw new IllegalStateException("the database driver threw")
+          case _          => Future.successful { rows.put(key, snapshot); () }
         },
       writeNode = (key, node, bytes) => Future.successful { rows.updateWith(key)(_.map(_.updated(node, bytes))); () },
       deleteNode = (_, _) => Future.unit,
       removeRepository = key => Future.successful { rows.remove(key); () }
-    )
+    )(using summon[Effect[Future]], serializer)
     val f = new LongPollingFixture(idleTimeout = 10.seconds, storage = Some(storage))
     def renderFails(): Unit = {
       val rendered = f.sessions.initAppState(
@@ -250,7 +254,7 @@ class UnclaimedPageSpec extends AnyFlatSpec with Matchers {
       f.worker.drain()
       rendered.value.exists(_.isFailure) shouldBe true
     }
-    for (mode <- List("fail", "throw")) {
+    for (mode <- List("fail", "callback", "throw")) {
       writes = mode
       for (_ <- 1 to 10) renderFails()
       withClue(s"after writes that $mode: ")(f.sessions.freshPageRecords shouldBe 0)

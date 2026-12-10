@@ -65,6 +65,8 @@ private[services] object StoredStateFixture {
     @volatile var down = false
     // While it is set, a snapshot is loaded only once the promise completes.
     @volatile var gate: Option[Promise[Unit]] = None
+    // While it is set, a deletion ends only once the promise completes, and fails if the promise does.
+    @volatile var deletion: Option[Promise[Unit]] = None
 
     /** A storage over these rows, as one server has it. A second one is a server after a restart. */
     def newStorage(): StateStorage[Future, String] = StateStorage.fromRepository[Future, String](
@@ -78,7 +80,9 @@ private[services] object StoredStateFixture {
       createSnapshot = (key, snapshot) => Future.successful { rows.put(key, TrieMap.from(snapshot)); () },
       writeNode = (key, node, bytes) => Future.successful { rows.getOrElseUpdate(key, TrieMap.empty).put(node, bytes); () },
       deleteNode = (key, node) => Future.successful { rows.get(key).foreach(_.remove(node)); () },
-      removeRepository = key => Future.successful { rows.remove(key); () }
+      removeRepository = key =>
+        deletion.fold(Future.successful { rows.remove(key); () })(_.future.map { _ => rows.remove(key); () }(ExecutionContext.parasitic)),
+      onRemoveError = _ => ()
     )
     val storage: StateStorage[Future, String] = newStorage()
 
