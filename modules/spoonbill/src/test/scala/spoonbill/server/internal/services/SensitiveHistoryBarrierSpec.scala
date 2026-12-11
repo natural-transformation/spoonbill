@@ -23,7 +23,7 @@ class SensitiveHistoryBarrierSpec extends AsyncFlatSpec with Matchers {
   private implicit val effect: Effect[Future] = Effect.futureEffect
   private def accepted[A](result: Either[SensitiveError, A]): A = result.fold(error => fail(error.toString), identity)
 
-  "Sensitive history barrier" should "release a waiting disclosure before routing and confirm only after serialized route mutation" in {
+  "Sensitive history barrier" should "release a waiting disclosure before routing and confirm only after publishing the route" in {
     val timeoutExecutor = Executors.newSingleThreadScheduledExecutor((run: Runnable) => {
       val thread = new Thread(run, "sensitive-history-test-timeout")
       thread.setDaemon(true)
@@ -59,10 +59,15 @@ class SensitiveHistoryBarrierSpec extends AsyncFlatSpec with Matchers {
     }
     val config = SpoonbillServiceConfig[Future, String, Any](
       stateLoader = StateLoader.default("initial"),
+      delayedRender = 200.millis,
       router = Router[Future, String](fromState = PartialFunction.empty, toState = {
         case path if path == next => _ => { routeEntered.trySuccess(()); finishRoute.future }
+        case path if path == PathAndQuery.fromString("/broken") => _ => Future.successful("broken")
       }),
-      document = state => Html(body(div(state), SensitiveRegion[spoonbill.Context.Binding[Future, String, Any]](region))),
+      document = state => {
+        if (state == "broken") throw new IllegalStateException("Route render failed")
+        Html(body(div(state), SensitiveRegion[spoonbill.Context.Binding[Future, String, Any]](region)))
+      },
       sessionMode = SessionMode.CustomGuard(control)
     )(executionContext)
     val service = new SessionsService(config, new PageService(config))
@@ -95,16 +100,22 @@ class SensitiveHistoryBarrierSpec extends AsyncFlatSpec with Matchers {
       _ = waiting.isCompleted shouldBe false
       _ = finishRoute.success("next")
       first <- waiting
-      barrier <- first match {
-        case Some(frame) if frame.startsWith("[24,") => Future.successful(frame)
-        case Some(_) => until(app.frontend, "[24,")
-        case None => Future.failed(new AssertionError("Closed before navigation barrier"))
-      }
+      _ = first.getOrElse(fail("Closed before the route was published")) should startWith("[4,")
+      barrier <- until(app.frontend, "[24,")
       state <- app.topLevelComponentInstance.browserAccess.state
+      // An unmatched path changes no state and needs no render before confirmation.
+      _ <- incoming.enqueue("[3,\"/unmatched\"]")
+      unchanged <- until(app.frontend, "[24,")
+      // A render failure closes the guarded view without sending a confirmation.
+      _ <- incoming.enqueue("[3,\"/broken\"]")
+      end <- app.frontend.outgoingMessages.pull()
+      _ <- guardClosed.future
     } yield {
       clear should startWith("[23,")
       outcome shouldBe DisclosureOutcome.Uncertain
       barrier shouldBe "[24,1]"
+      unchanged shouldBe "[24,2]"
+      end shouldBe None
       state shouldBe "next"
     }
     bounded(workflow, 10L, "Sensitive history regression timed out").transformWith { result =>
