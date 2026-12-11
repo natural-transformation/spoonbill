@@ -130,7 +130,11 @@ async function exercise(browser, engine, scenario, ids) {
     page.on('websocket', socket => {
       sockets.push(socket);
       socket.on('framereceived', event => {
-        frames.push(JSON.parse(Buffer.isBuffer(event.payload) ? event.payload.toString('utf8') : event.payload));
+        const text = Buffer.isBuffer(event.payload) ? event.payload.toString('utf8') : event.payload;
+        if (/^@\d+$/.test(text)) return; // Resume synchronization, not a UI procedure.
+        const numbered = /^\d+:\d+:(\[[\s\S]*)$/.exec(text);
+        assert.ok(numbered || text === '[1]', 'UI frames must be numbered, except an initial reload');
+        frames.push(JSON.parse(numbered ? numbered[1] : text));
       });
     });
 
@@ -138,6 +142,7 @@ async function exercise(browser, engine, scenario, ids) {
     const response = await page.goto(origin);
     assert.equal(response.status(), 200);
     const html = await response.text();
+    assert.match(html, /wsr:true/, 'The unguarded page advertises WebSocket resume');
     const doctype = '<!DOCTYPE html>\n';
     assert.ok(html.startsWith(ids === "preset" ? `${doctype}<html k="1">` : `${doctype}<html>`), "Actual HTML5 response");
     assert.ok(!/>\s+</.test(html.slice(doctype.length)), 'SSR is not pretty-printed');

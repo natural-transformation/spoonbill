@@ -2,7 +2,7 @@ import {ConnectionType, initialConnection, connectionStep, connectionOpened, con
   currentTransport, currentSchedule, authenticationPending, nextTransport, socketSenderStep,
   linkUp, noticeShown, pollDelay, pollAnswer, reloadWait, transportNote, frameKind, afterFrame,
   reloadStarted, messageSent, repollsAfterMessage, resumes, connectStarts, socketState, outgoingMessage,
-  pollDeadline, nextHistory, navigationRecovery, historyAccepted, connectReloads} from './connection-machine.js';
+  pollDeadline, nextHistory, navigationRecovery, historyAccepted, connectReloads, socketFrame} from './connection-machine.js';
 export {ConnectionType} from './connection-machine.js';
 
 const MAX_PENDING_SENDS = 128;
@@ -85,6 +85,7 @@ export class Connection {
     this._webSocketProtocolsEnabled = !(options && options['wsp'] === false);
     this._webSocketCompressionEnabled = options && options['wsc'] === true;
     this._guarded = options && options['auth'] === true;
+    this._resumeSocket = !this._guarded && Boolean(options && options['wsr'] === true);
     this._replacementEnabled = this._guarded && options['replacement'] === true;
     this._replacementAbort = null;
     if (this._replacementEnabled) {
@@ -221,6 +222,9 @@ export class Connection {
       }
       const applicationPath = (pathname.slice(mount.length) || '/') + (this._location.search || '');
       uri += '?__spoonbill_location=' + encodeURIComponent(applicationPath);
+    } else if (this._resumeSocket) {
+      this._lifecycle = connectionStep(this._lifecycle, {type: 'socket-attempt'});
+      uri += `?resume=${this._lifecycle.socketAttempt}&page=${this._lifecycle.page}&seen=${this._lifecycle.seen}`;
     }
 
     let protocols = null;
@@ -291,7 +295,8 @@ export class Connection {
         drainSends();
       });
     };
-    this._lifecycle = connectionStep(this._lifecycle, {type: 'install', transport: ConnectionType.WEB_SOCKET, epoch});
+    this._lifecycle = connectionStep(this._lifecycle,
+      {type: 'install', transport: ConnectionType.WEB_SOCKET, epoch, resuming: this._resumeSocket});
     // A transport that replaces this one closes its socket, so that the server
     // does not keep it open.
     this._retire = () => {
@@ -300,7 +305,7 @@ export class Connection {
     };
 
     this._webSocket.addEventListener('open', (event) => {
-      if (isCurrent()) this._onOpen();
+      if (isCurrent() && !this._resumeSocket) this._onOpen();
     });
     this._webSocket.addEventListener('close', (event) => {
       clearPendingSends();
@@ -311,6 +316,28 @@ export class Connection {
       if (isCurrent()) this._onError();
     });
 
+    let synced = false;
+    const receive = data => {
+      if (!isCurrent()) return;
+      if (!this._resumeSocket) return this._onMessage(data);
+      const frame = socketFrame(this._lifecycle, data, synced);
+      if (frame.action === 'reload') return this.reloadPage();
+      if (frame.action === 'sync') {
+        if (!resumes(this._lifecycle, this._locationKey())) return this.reloadPage();
+        synced = true;
+        const paused = this._lifecycle.paused;
+        this._lifecycle = connectionStep(this._lifecycle, {type: 'socket-synced'});
+        this._onOpen();
+        if (paused) this._dispatcher.dispatchEvent(this._createEvent('resume'));
+        if (canSend()) for (const reply of this._kept.splice(0)) this._send(reply);
+        return;
+      }
+      const applied = this._deliver(frame.body);
+      const {state, next} = afterFrame(this._lifecycle, applied, frame.domFrame);
+      this._lifecycle = state;
+      if (next === 'reload') return this.reloadPage();
+      if (canSend()) this._send('@' + state.seen);
+    };
     let processMessage = async (data) => {
       if (!isCurrent()) return;
       if (data instanceof Blob) {
@@ -324,7 +351,7 @@ export class Connection {
         // Check is Blob.text supported
         if(data.text) {
           data = await data.text();
-          if (isCurrent()) this._onMessage(data);
+          receive(data);
         } else {
           const text = await new Promise((resolve, reject) => {
             const reader = new FileReader();
@@ -333,13 +360,13 @@ export class Connection {
             reader.onabort = () => reject(new Error('Websocket frame decoding aborted'));
             reader.readAsText(data);
           });
-          if (isCurrent()) this._onMessage(text);
+          receive(text);
         }
       } else if (data instanceof ArrayBuffer) {
         const decoder = typeof TextDecoder === 'undefined' ? null : new TextDecoder();
-        this._onMessage(decoder ? decoder.decode(new Uint8Array(data)) : String(data));
+        receive(decoder ? decoder.decode(new Uint8Array(data)) : String(data));
       } else {
-        this._onMessage(String(data));
+        receive(String(data));
       }
     }
 
@@ -364,6 +391,7 @@ export class Connection {
       }).finally(() => {
         if (this._processing === processing) this._processing = null;
         processing = null;
+        if (messages.length) tryProcessMessage();
       });
     }
 
@@ -586,7 +614,7 @@ export class Connection {
    * is none, as while long polling is paused. The heartbeat counts for one.
    * @return {?Object}
    */
-  get transportEpoch() { return this._lifecycle.epoch; }
+  get transportEpoch() { return this._lifecycle.paused ? null : this._lifecycle.epoch; }
 
   /** @private @return {string} The path and query of the page now. */
   _locationKey() { return (this._location.pathname || '/') + (this._location.search || ''); }
@@ -602,6 +630,9 @@ export class Connection {
 
   /** @return {boolean} The connection runs on long polling. */
   get longPolling() { return this._lifecycle.transport === ConnectionType.LONG_POLLING; }
+
+  /** Whether the bridge must tag browser events with a page and DOM revision. */
+  get resumingSocket() { return this._resumeSocket && !this.longPolling; }
 
   /** @return {boolean} No poll failed since the last answer. */
   get linkUp() { return linkUp(this._lifecycle); }
@@ -727,6 +758,16 @@ export class Connection {
     }
     if (this._webSocket !== disconnectedSocket || this._lifecycle.epoch !== disconnectedEpoch) return;
 
+    // The logical view and its bridge survive the physical socket. Wait for
+    // all decoded frames before advertising the cursor on the next attempt.
+    if (this._resumeSocket && connectionOpened(this._lifecycle)) {
+      const paused = this._lifecycle.paused;
+      this._lifecycle = connectionStep(this._lifecycle, {type: 'socket-interrupted', location: this._locationKey()});
+      if (!paused) this._dispatcher.dispatchEvent(this._createEvent('interrupt'));
+      if (this._lifecycle.reconnect) this.connect();
+      return;
+    }
+
     // Allow reconnect to re-emit open and reinitialize the bridge.
     this._lifecycle = connectionStep(this._lifecycle, {type: 'close', epoch: disconnectedEpoch});
     let event = this._createEvent('close');
@@ -800,13 +841,18 @@ export class Connection {
    */
   send(data, onAnswer, kind = 'other') {
     if (authenticationPending(this._lifecycle) || !this._send) return false;
-    switch (outgoingMessage(this._lifecycle, kind, this._kept.length)) {
+    // An RPC can finish while the last frame is still decoding after close.
+    // Use the pause rules now, before the close handler can finish its wait.
+    const closing = this.resumingSocket && this._webSocket.readyState !== WebSocket.OPEN;
+    const state = closing ? {...this._lifecycle, paused: true} : this._lifecycle;
+    switch (outgoingMessage(state, kind, this._kept.length)) {
       case 'keep':
         // A reply waits for the transport that resumes the page.
         this._kept.push(data);
         return true;
       case 'missed':
-        this._lifecycle = connectionStep(this._lifecycle, {type: 'navigation-missed'});
+        if (closing) this.navigationUnresolved();
+        else this._lifecycle = connectionStep(this._lifecycle, {type: 'navigation-missed'});
         return false;
       case 'drop':
         return false;

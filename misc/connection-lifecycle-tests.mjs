@@ -156,6 +156,83 @@ test('websocket reopening emits a fresh open and ready lifecycle without private
   assert.deepEqual(events, ['open', 'ready', 'first', 'close', 'open', 'ready']);
 }));
 
+test('a resumed WebSocket keeps its bridge, confirms applied frames and rejects late callbacks', () => environment(async env => {
+  const connection = env.create({wsr: true});
+  const events = [];
+  for (const name of ['open', 'ready', 'close', 'message', 'interrupt', 'resume'])
+    connection.dispatcher.addEventListener(name, event => events.push(event.data ?? name));
+  connection.connect(); env.nextTimer();
+  const first = env.sockets[0];
+  assert.deepEqual(query(first.url), {resume: '1', page: connection.page, seen: '0'});
+  first.open();
+  assert.deepEqual(events, []);
+  first.message('@0');
+  first.message('1:0:[17,true]');
+  first.message('2:1:[4,"a:b"]');
+  await env.flush();
+  assert.deepEqual(await Promise.all(first.sent.map(blob => blob.text())), ['@1', '@2']);
+  first.close();
+  await env.flush();
+  assert.equal(connection.send('click'), false);
+  assert.equal(connection.send('reply', undefined, 'reply'), true);
+  env.nextTimer();
+  const second = env.sockets[1];
+  assert.deepEqual(query(second.url), {resume: '2', page: connection.page, seen: '2'});
+  second.open();
+  assert.equal(connection.send('click'), false);
+  first.message('3:2:[4]');
+  second.message('@2');
+  second.message('3:1:[16]');
+  await env.flush();
+  assert.deepEqual(await Promise.all(second.sent.map(blob => blob.text())), ['reply', '@3']);
+  assert.deepEqual(events, ['open', 'ready', '[17,true]', '[4,"a:b"]', 'interrupt', 'resume', '[16]']);
+  assert.equal(env.reloads.count, 0);
+}));
+
+for (const frame of ['@1', '[17]', '2:0:[16]', '1:0:[4]', '1:1:[16]', '1:0:bad', '01:0:[16]'])
+  test(`an invalid resumable socket frame triggers reload without acknowledgement (${frame})`, () => environment(async env => {
+    const connection = env.create({wsr: true});
+    connection.connect(); env.nextTimer();
+    const socket = env.sockets[0];
+    socket.open();
+    if (frame.includes(':')) socket.message('@0');
+    socket.message(frame);
+    await env.flush();
+    assert.equal(env.reloads.count, 1);
+    assert.equal(socket.sent.length, 0);
+  }));
+
+test('a reply produced as a resumable socket closes waits for synchronization', () => environment(async env => {
+  const connection = env.create({wsr: true});
+  connection.connect(); env.nextTimer();
+  const first = env.sockets[0];
+  first.open(); first.message('@0');
+  await env.flush();
+  first.lingers = true;
+  first.close();
+  assert.equal(connection.send('rpc', undefined, 'reply'), true);
+  first.finishClose();
+  await env.flush();
+  env.nextTimer();
+  const second = env.sockets[1];
+  second.open();
+  assert.equal(second.sent.length, 0);
+  second.message('@0');
+  await env.flush();
+  assert.deepEqual(await Promise.all(second.sent.map(blob => blob.text())), ['rpc']);
+}));
+
+test('a failed WebSocket DOM patch is never acknowledged or played again', () => environment(async env => {
+  const connection = env.create({wsr: true});
+  connection.dispatcher.addEventListener('message', event => { event.applied = false; });
+  connection.connect(); env.nextTimer();
+  const socket = env.sockets[0];
+  socket.open(); socket.message('@0'); socket.message('1:1:[4]');
+  await env.flush();
+  assert.equal(env.reloads.count, 1);
+  assert.equal(socket.sent.length, 0);
+}));
+
 test('guarded reconnect backoff is capped and resets on transport open', () => environment(async env => {
   const connection = env.create({auth: true});
   let ready = 0;

@@ -27,7 +27,7 @@ export function initialConnection() {
     // The close handler of the WebSocket has started and has not ended: it
     // waits for the last frame to decode before it tears the bridge down.
     closing: false,
-    // Long polling that resumes. The page id names this document for its whole
+    // Resumable transports. The page id names this document for its whole
     // life; `seen` is the last frame that it applied, `dom` the DOM frames among
     // them, and `failures` the polls that failed in a row.
     page: null,
@@ -64,6 +64,7 @@ export function initialConnection() {
     // For the note "start with long polling": this document tried a WebSocket,
     // or it started with long polling because of the note.
     triedWebSocket: false,
+    socketAttempt: 0,
     fromNote: false
   };
 }
@@ -115,6 +116,22 @@ export function pollAnswer(state, status, frameHeader, domHeader, kind) {
   if (frame === null || dom === null) return 'reload';
   if (frame !== state.seen + 1 || dom !== state.dom + (kind === 'dom' ? 1 : 0)) return 'reload';
   return 'apply';
+}
+
+/** A resumed socket first echoes the cursor. Every following frame carries
+ * the next sequence number and the DOM revision after application. Keep the
+ * body as text so the bridge sees the original JSON, including number spellings.
+ */
+export function socketFrame(state, data, synced) {
+  if (!synced)
+    return data === '@' + state.seen ? {action: 'sync'} : {action: 'reload'};
+  const first = data.indexOf(':'), second = data.indexOf(':', first + 1);
+  if (first < 1 || second <= first + 1) return {action: 'reload'};
+  const body = data.slice(second + 1);
+  const kind = frameKind(body);
+  if (!body.startsWith('[') || pollAnswer(state, 200, data.slice(0, first), data.slice(first + 1, second), kind) !== 'apply')
+    return {action: 'reload'};
+  return {action: 'apply', body, domFrame: kind === 'dom'};
 }
 
 /**
@@ -311,6 +328,14 @@ export function connectionStep(state, event) {
   switch (event.type) {
     case 'clear-delivery':
       return {...state, deliveredEpoch: null};
+    case 'socket-attempt':
+      return {...state, socketAttempt: state.socketAttempt + 1};
+    case 'socket-interrupted':
+      return {...state, epoch: null, closing: false, paused: true,
+        pausedAt: state.paused ? state.pausedAt : event.location};
+    case 'socket-synced':
+      return {...state, paused: false, pausedAt: null, reconnectDelay: MIN_RECONNECT_TIMEOUT,
+        resumeCount: state.paused ? state.resumeCount + 1 : state.resumeCount};
     case 'install':
       // A page that reloads takes no new transport.
       if (state.reloading !== null) return state;
@@ -323,7 +348,8 @@ export function connectionStep(state, event) {
         {...state, transport: event.transport, epoch: event.epoch, replaced: false, paused: false, pausedAt: null,
           missedNavigation: false, closing: false, resumeCount: state.paused ? state.resumeCount + 1 : state.resumeCount} :
         {...state, transport: event.transport, epoch: event.epoch, deliveredEpoch: null, triedWebSocket: true,
-          paused: false, pausedAt: null, missedNavigation: false, closing: false};
+          paused: Boolean(event.resuming && state.paused), pausedAt: event.resuming ? state.pausedAt : null,
+          missedNavigation: false, closing: false};
     case 'open':
       if (!currentTransport(state, event.epoch) || connectionOpened(state)) return state;
       return {...state, phase: connectionReady(state) ? 'ready' : 'opened',

@@ -19,9 +19,9 @@ export class Bridge {
     this._spoonbill = new Spoonbill(config, this._onCallback.bind(this));
     this._spoonbill.registerRoot(document.children[0]);
     this._connection = connection;
-    // A long-polling bridge starts with the view of its page: its user events
+    // A resumable bridge starts with the view of its page. Its user events
     // carry the page id and the DOM revision that the page shows.
-    this._lifecycle = initialBridge(config['auth'] === true, connection.longPolling ? connection.page : null);
+    this._lifecycle = initialBridge(config['auth'] === true, connection.longPolling || connection.resumingSocket ? connection.page : null);
     this._guarded = config['auth'] === true;
     // The timer of the wait for the confirmation of a navigation: a handle
     // only (navigationDeadline decides). A bridge that was destroyed takes no
@@ -38,6 +38,12 @@ export class Bridge {
       });
 
     connection.dispatcher.addEventListener("message", this._messageHandler);
+    this._interrupted = () => {
+      // The socket may have lost the history event itself. Never replay it.
+      if (connection.resumingSocket && this._lifecycle.navigation.pending !== null)
+        connection.navigationUnresolved();
+    };
+    connection.dispatcher.addEventListener('interrupt', this._interrupted);
 
     let interval = parseInt(config['heartbeat']['interval'], 10);
 
@@ -413,6 +419,7 @@ export class Bridge {
     clearTimeout(this._navigationTimer);
     this._navigationTimer = null;
     this._connection.dispatcher.removeEventListener("message", this._messageHandler);
+    this._connection.dispatcher.removeEventListener('interrupt', this._interrupted);
     this._spoonbill.destroy();
   }
 }
