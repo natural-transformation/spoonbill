@@ -3,7 +3,7 @@ package spoonbill.server.internal.services
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import scala.concurrent.Future
+import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.Qsid
 import spoonbill.core.security.{DeviceId, SessionId}
@@ -113,6 +113,30 @@ class GuardedPageElsewhereSpec extends AnyFlatSpec with Matchers {
   }
 
   for (registers <- List(true, false))
+    "A page that takes the id of one whose attach runs" should s"keep its state when that attach is refused (registered=$registers)" in {
+      val storage = new Memory()
+      val f       = new GuardedPageFixture(Some(storage))
+      val page    = f.render()
+      val gate    = Promise[Unit]()
+      f.opening = () => gate.future
+      val before = f.attach(page)
+      if (registers) f.registering = Some(() => Future.unit)
+      await(f.rendering(page))
+      f.registering = None
+      gate.failure(new SessionAccessDenied)
+      f.worker.drain()
+      outcome(before) shouldBe "denied"
+      // The refusal gave nothing back: a registered page has no record, and
+      // another one has the lifetime of its own render.
+      f.sessions.freshPageRecords shouldBe (if (registers) 0 else 1)
+      f.opening = () => Future.unit
+      f.advance(if (registers) 1.hour else 9.seconds)
+      f.render()
+      storage.holds(page) shouldBe true
+      outcome(f.attach(page)) shouldBe "view"
+    }
+
+  for (registers <- List(true, false))
     "A render under the id of a page whose state is being removed" should s"wait for the end of that (registered=$registers)" in {
       val storage  = new Memory()
       val f        = new GuardedPageFixture(Some(storage))
@@ -121,9 +145,12 @@ class GuardedPageElsewhereSpec extends AnyFlatSpec with Matchers {
       val release  = new CountDownLatch(1)
       storage.dropping = () => { removing.countDown(); release.await(10, TimeUnit.SECONDS); () }
       f.advance(11.seconds)
-      // Each on a thread of its own: both wait.
-      val sweeps  = new Thread(() => { f.render(); () })
-      val renders = new Thread(() => { f.rendering(page); () })
+      // Each on a thread of its own: both wait. Each keeps what came of it.
+      val results = new java.util.concurrent.ConcurrentHashMap[String, String]()
+      def thread(name: String)(work: => Any): Thread =
+        new Thread(() => { results.put(name, scala.util.Try(work).fold(_.toString, _ => "done")); () })
+      val sweeps  = thread("sweep")(f.render())
+      val renders = thread("render")(await(f.rendering(page)))
       sweeps.start()
       try {
         removing.await(10, TimeUnit.SECONDS) shouldBe true
@@ -135,6 +162,7 @@ class GuardedPageElsewhereSpec extends AnyFlatSpec with Matchers {
         release.countDown()
         List(sweeps, renders).foreach(_.join(10000))
       }
+      (results.get("sweep"), results.get("render")) shouldBe ("done", "done")
       storage.holds(page) shouldBe true
       outcome(f.attach(page)) shouldBe "view"
     }

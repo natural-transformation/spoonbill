@@ -11,13 +11,17 @@ import scala.collection.immutable.TreeMap
  * stored, made when the state is stored, and taken once by the attach of its
  * session. A write that fails or is cancelled ends the reservation.
  * The record is positive evidence that the stored state is the one that the
- * page shows. A page of a custom guard has a record too, if the service made
- * its storage itself. Its attach gives the record back when it ends before it
- * has acquired the state, for example because its guard refused to open the
- * page. A record ends in one of four steps of this one state, so only one
- * can win: a claim takes it, or an expiry takes it at a later render, or the
- * removal of its state ends it, or a new page takes its id. A claimed record cannot expire, and a record
- * whose state is being removed refuses every claim.
+ * page shows. A record ends in one of three steps of this one state, so only
+ * one can win: a claim takes it, or an expiry takes it at a later render, or
+ * the removal of its state ends it. A claimed record cannot expire, and a
+ * record whose state is being removed refuses every claim.
+ *
+ * A page of a custom guard has a record too, if the service made its storage
+ * itself. Its attach does not take the record but holds it, until it ends:
+ * with the state, and then the record ends, or without, and then the record
+ * waits again. A guard may refuse a page now and open it a moment later. A
+ * record belongs to the newest page under its id: a new render replaces it,
+ * whatever it is, and an attach of the page before then holds nothing.
  */
 private[spoonbill] object SessionRegistryMachine {
 
@@ -37,6 +41,9 @@ private[spoonbill] object SessionRegistryMachine {
     /** Expired, and its state is being removed from a storage that is local to this process. */
     case Releasing(rendered: Long)
 
+    /** A guarded attach holds it: no expiry takes it, and no other claim finds it. */
+    case Held
+
     /**
      * Expired, and its state is removed. Only a guarded session keeps this,
      * and only for its newest such pages: a guard that can resume a page
@@ -55,7 +62,7 @@ private[spoonbill] object SessionRegistryMachine {
     /** A record older than its lifetime. The claim took it only when it was asked to. */
     case Expired
 
-    /** No record: this server did not render the page, or made no record of it, or an attach took the record. */
+    /** No record: this server did not render the page, or made no record of it, or an attach has it. */
     case Absent
 
     /** The state of this page is being removed, or it is gone. */
@@ -207,12 +214,37 @@ private[spoonbill] object SessionRegistryMachine {
   ): (State[K, C, P], FreshClaim) =
     slot(state, key).fresh match {
       case None                         => (state, FreshClaim.Absent)
-      case Some(FreshPage.Storing)      => (state, FreshClaim.Absent)
+      case Some(FreshPage.Storing | FreshPage.Held)      => (state, FreshClaim.Absent)
       case Some(FreshPage.Releasing(_) | FreshPage.Gone) => (state, FreshClaim.Releasing)
       case Some(FreshPage.Waiting(rendered)) =>
         if (fresh(rendered, now, lifetimeNanos)) (withoutFresh(state, key), FreshClaim.Fresh)
         else if (takeExpired) (withoutFresh(state, key), FreshClaim.Expired)
         else (state, FreshClaim.Expired)
+    }
+
+  /**
+   * A guarded attach claims the record of its session at any age, and holds
+   * it. What it finds is what [[claimFresh]] finds.
+   */
+  def holdFresh[K, C, P](state: State[K, C, P], key: K, now: Long, lifetimeNanos: Long): (State[K, C, P], FreshClaim) =
+    slot(state, key).fresh match {
+      case Some(FreshPage.Waiting(rendered)) =>
+        val held = withFresh(state.copy(freshOrder = state.freshOrder.removed(key)), key, Some(FreshPage.Held))
+        (held, if (fresh(rendered, now, lifetimeNanos)) FreshClaim.Fresh else FreshClaim.Expired)
+      case _ => claimFresh(state, key, now, lifetimeNanos, takeExpired = true)
+    }
+
+  /**
+   * The attach that holds the record has ended, at `now`. If it acquired the
+   * state, the record ends. If not, the state is still the one of the render,
+   * and the record waits again from now on. A record that a new page has
+   * replaced stays as it is.
+   */
+  def freshReturned[K, C, P](state: State[K, C, P], key: K, now: Long, acquired: Boolean): State[K, C, P] =
+    slot(state, key).fresh match {
+      case Some(FreshPage.Held) if acquired => withoutFresh(state, key)
+      case Some(FreshPage.Held)             => rendered(state, key, now)
+      case _                                => state
     }
 
   /**
@@ -269,8 +301,12 @@ private[spoonbill] object SessionRegistryMachine {
       case _ => state
     }
 
-  /** A new page takes the id of the session. The record of the page before ends, whatever it is. */
-  def freshForgotten[K, C, P](state: State[K, C, P], key: K): State[K, C, P] = withoutFresh(state, key)
+  /** The state of a page is stored, and the page gets no record: the host has registered it. */
+  def storedWithout[K, C, P](state: State[K, C, P], key: K): State[K, C, P] =
+    slot(state, key).fresh match {
+      case Some(FreshPage.Storing) => withoutFresh(state, key)
+      case _                       => state
+    }
 
   /** The removal failed. The record is back, and a later expiry gives it out again. */
   def freshRemovalFailed[K, C, P](state: State[K, C, P], key: K): State[K, C, P] =

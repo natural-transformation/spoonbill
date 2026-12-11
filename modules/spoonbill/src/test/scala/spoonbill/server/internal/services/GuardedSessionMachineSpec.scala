@@ -42,20 +42,6 @@ class GuardedSessionMachineSpec extends AnyFlatSpec with Matchers {
     ownsStorage(step(denied, Event.AcquireStorage)._1) shouldBe true
   }
 
-  it should "give the record of a page back only while the state of the page is not acquired" in {
-    holdsPage(State()) shouldBe false
-    val claimed = step(State(), Event.ClaimPage)._1
-    (holdsPage(claimed), ownsStorage(claimed)) shouldBe (true, false)
-    val acquired = step(claimed, Event.AcquireStorage)._1
-    (holdsPage(acquired), ownsStorage(acquired)) shouldBe (false, true)
-    // What was acquired stays acquired, and a claim changes nothing else.
-    step(acquired, Event.ClaimPage) shouldBe (acquired, Command.None)
-    step(claimed, Event.ClaimPage) shouldBe (claimed, Command.None)
-    claimed.copy(storage = Storage.Unacquired) shouldBe State()
-    // An attach without a record acquires the state as before.
-    ownsStorage(step(State(), Event.AcquireStorage)._1) shouldBe true
-  }
-
   it should "stop delivery and component admission before denying access, then drain before releasing resources" in {
     val (started, first) = step(State(), Event.BeginCleanup)
     first shouldBe Command.Run(Stage.StopExtensions)

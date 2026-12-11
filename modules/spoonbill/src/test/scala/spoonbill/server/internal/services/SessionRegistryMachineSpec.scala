@@ -170,6 +170,32 @@ class SessionRegistryMachineSpec extends AnyFlatSpec with Matchers {
     (record(later, "b"), record(later, "c"), record(later, "d")) shouldBe (Some(FreshPage.Waiting(200L)), None, Some(FreshPage.Gone))
   }
 
+  "A record that a guarded attach holds" should "neither expire nor be claimed, and end or wait again when the attach ends" in {
+    val (held, claim) = holdFresh(renderedAt("p" -> 100L), "p", 500L, lifetime)
+    (claim, record(held, "p"), held.freshOrder.size) shouldBe (FreshClaim.Expired, Some(FreshPage.Held), 0)
+    holdFresh(renderedAt("p" -> 100L), "p", 105L, lifetime)._2 shouldBe FreshClaim.Fresh
+    expireFresh(held, 10000L, lifetime, 100, removes = true) shouldBe (held, Vector.empty)
+    holdFresh(held, "p", 500L, lifetime) shouldBe (held, FreshClaim.Absent)
+    claimFresh(held, "p", 500L, lifetime, takeExpired = true) shouldBe (held, FreshClaim.Absent)
+    // With the state the record ends; without, it waits from the end of the attach on.
+    freshReturned(held, "p", 600L, acquired = true) shouldBe State[String, Long, String]()
+    record(freshReturned(held, "p", 600L, acquired = false), "p") shouldBe Some(FreshPage.Waiting(600L))
+    // Only a held record is returned.
+    freshReturned(renderedAt("p" -> 100L), "p", 600L, acquired = false) shouldBe renderedAt("p" -> 100L)
+  }
+
+  it should "belong to the newest page of its id: a new render replaces it, and the attach of the page before ends nothing" in {
+    val held = holdFresh(renderedAt("p" -> 100L), "p", 105L, lifetime)._1
+    val replaced = rendered(storing(held, "p"), "p", 300L)
+    freshReturned(replaced, "p", 400L, acquired = false) shouldBe replaced
+    freshReturned(replaced, "p", 400L, acquired = true) shouldBe replaced
+    // A registered page gets no record, and the attach before cannot make one.
+    val registered = storedWithout(storing(held, "p"), "p")
+    registered shouldBe State[String, Long, String]()
+    freshReturned(registered, "p", 400L, acquired = false) shouldBe registered
+    storedWithout(renderedAt("q" -> 1L), "q") shouldBe renderedAt("q" -> 1L)
+  }
+
   it should "leave the other fields of its session alone" in {
     val owned = claim(renderedAt("p" -> 100L), "p", 1L)._1
     val taken = claimFresh(owned, "p", 105L, lifetime, takeExpired = false)._1

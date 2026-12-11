@@ -226,9 +226,11 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
           attempt(Effect[F].delay(takeGuard()).flatMap(_.fold(Effect[F].unit)(guard => required(guard.close()))))
         case Stage.DestroyExtensions => attempt(extensionsRef.get().fold(Effect[F].unit)(_.destroy()))
         case Stage.RemoveStorage =>
-          // A state that was not acquired stays, and its page waits for another attach.
-          if (GuardedSessionMachine.holdsPage(lifecycle.get())) attempt(Effect[F].delay(freshPages.foreach(_.giveBack(qsid))))
-          else cleanupStorage.filter(_ => GuardedSessionMachine.ownsStorage(lifecycle.get())).fold(Effect[F].unit) { storage =>
+          // The record of the page ends with an acquired state. A state that
+          // was not acquired stays, and its page waits for another attach.
+          attempt(Effect[F].delay {
+            freshPages.foreach(_.release(qsid, acquired = GuardedSessionMachine.ownsStorage(lifecycle.get())))
+          }) *> cleanupStorage.filter(_ => GuardedSessionMachine.ownsStorage(lifecycle.get())).fold(Effect[F].unit) { storage =>
             Effect[F].delay(storage.remove(qsid.deviceId, qsid.sessionId)).recover { case error =>
               recordRemovalFailure(qsid)
               config.reporter.error("Guarded storage cleanup failed; retry required before restoration", error)
@@ -474,20 +476,14 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
 
 
   /**
-   * Takes the fresh-page record of the page, so that its state cannot expire
+   * Holds the fresh-page record of the page, so that its state cannot expire
    * while this attach runs. It comes before the first look into the storage,
    * and after the attachment: no other attach of the page runs. The answer is
    * no for a page whose state was removed, or is being removed: it is told to
    * reload.
    */
-  private def claimPage(): F[Boolean] = Effect[F].delay {
-    import SessionRegistryMachine.FreshClaim
-    freshPages.forall(_.claim(qsid, PollAdmissionMachine.Transport.WebSocket) match {
-      case FreshClaim.Fresh | FreshClaim.Expired => transition(GuardedSessionMachine.Event.ClaimPage); true
-      case FreshClaim.Absent                     => true
-      case FreshClaim.Releasing                  => false
-    })
-  }
+  private def claimPage(): F[Boolean] =
+    Effect[F].delay(freshPages.forall(_.hold(qsid) != SessionRegistryMachine.FreshClaim.Releasing))
 
   def start(): F[SessionStart[F]] = {
     // Whether this attach holds the attachment of the view, and whether it has

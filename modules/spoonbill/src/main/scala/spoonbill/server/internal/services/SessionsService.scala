@@ -178,15 +178,15 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
       _ <- stores match {
              case legacy: LegacyStore => legacy.freshPages.store(qsid, state)
              case guarded: GuardedStore =>
-               def create: F[Unit] =
-                 Effect[F].delayAsync(guarded.presentation.create(qsid.deviceId, qsid.sessionId, state)).map(_ => ())
                guarded.freshPages match {
-                 case None => create
-                 // A page that the host has registered can have its view on
-                 // another server, so this server cannot know that nothing has
-                 // claimed it. Such a page has no record and does not expire.
-                 case Some(pages) if registered => pages.forget(qsid) *> create *> pages.expire()
-                 case Some(pages)               => pages.forget(qsid) *> pages.store(qsid, state)
+                 case None =>
+                   Effect[F].delayAsync(guarded.presentation.create(qsid.deviceId, qsid.sessionId, state)).map(_ => ())
+                 // The page takes its id and its state in one step that no
+                 // cancel splits: the store is in memory. A page that the host
+                 // has registered can have its view on another server, so this
+                 // server cannot know that nothing has claimed it. It gets no
+                 // record and does not expire.
+                 case Some(pages) => Effect[F].uncancelable(pages.store(qsid, state, record = !registered))
                }
            }
       _ <- Effect[F].delay {

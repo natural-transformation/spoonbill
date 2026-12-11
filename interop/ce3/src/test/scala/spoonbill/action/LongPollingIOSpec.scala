@@ -56,6 +56,10 @@ class LongPollingIOSpec extends AnyFlatSpec {
     GuardedPageChecks.cancelledOpening[IO](cancelable)
   }
 
+  "A render that takes the id of a guarded page" should "write its state and its record also when it is cancelled" in {
+    GuardedPageChecks.cancelledReplacement[IO](cancelable)
+  }
+
   "A guarded page whose state has expired" should "be told to reload" in {
     GuardedPageChecks.expiredPage[IO]
   }

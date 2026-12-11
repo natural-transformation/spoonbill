@@ -65,6 +65,10 @@ class LongPollingSpec extends AnyFlatSpec {
     GuardedPageChecks.cancelledOpening[Task](interruptible)
   }
 
+  "A render that takes the id of a guarded page" should "write its state and its record also when it is cancelled" in {
+    GuardedPageChecks.cancelledReplacement[Task](interruptible)
+  }
+
   "A guarded page whose state has expired" should "be told to reload under an error type that wraps every error" in {
     given Effect[AppIO] = zioEffectInstance[Any, AppError](Runtime.default)(Unexpected(_))(AppErrorException(_))
     GuardedPageChecks.expiredPage[AppIO]
