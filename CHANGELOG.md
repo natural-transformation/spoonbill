@@ -4,6 +4,9 @@
 
 ### Fixes
 
+- **Development mode.** If the new state cannot be serialized, the last
+  saved state now survives a restart. If the first write fails during
+  serialization, creating the same session again can save its initial state.
 - **A reconnect while a repository deletes the state.** When a view retires,
   `StateStorage.fromRepository` starts `removeRepository` and does not wait for
   it. A page whose WebSocket reconnected before that deletion had ended got a

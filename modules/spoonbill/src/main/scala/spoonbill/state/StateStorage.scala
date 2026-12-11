@@ -16,7 +16,8 @@
 
 package spoonbill.state
 
-import java.io.{File, FileInputStream, FileOutputStream}
+import java.io.{File, FileInputStream}
+import java.nio.file.Files
 import java.util
 import spoonbill.core.security.{DeviceId, SessionId, ViewKey}
 import spoonbill.effect.Effect
@@ -216,15 +217,11 @@ object StateStorage {
     }
 
     def write[T: StateSerializer](nodeId: Id, value: T): F[Unit] = Effect[F].delay {
-      val file = getStateFile(nodeId)
-      if (!file.exists()) {
-        file.getParentFile.mkdirs()
-        file.createNewFile()
-      }
-
-      val outputStream = new FileOutputStream(file)
-      val data         = implicitly[StateSerializer[T]].serialize(value)
-      outputStream.write(data)
+      // Creating the directory marks the session as saved. Opening the file truncates it.
+      val data = implicitly[StateSerializer[T]].serialize(value)
+      if (!directory.exists()) directory.mkdirs()
+      Files.write(getStateFile(nodeId).toPath, data)
+      ()
     }
 
     def readFile(file: File): Array[Byte] = {
