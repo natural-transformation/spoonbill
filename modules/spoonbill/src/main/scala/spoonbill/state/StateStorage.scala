@@ -36,8 +36,8 @@ abstract class StateStorage[F[_]: Effect, S] extends PresentationStore[F, S] {
   /**
    * Whether this storage is local to this process: no other process can hold a
    * view over one of its states, and `remove` has done its work when it
-   * returns. Only such a storage loses the state of an unguarded page that
-   * nothing has claimed. A storage that an application writes is not local,
+   * returns. Only such a storage loses the state of a page that nothing has
+   * claimed. A storage that an application writes is not local,
    * and a storage over a repository is not either: its `remove` returns when the
    * deletion has only started, and another server can hold the view.
    */
@@ -65,7 +65,7 @@ abstract class StateStorage[F[_]: Effect, S] extends PresentationStore[F, S] {
 
 object StateStorage {
 
-  private[spoonbill] final class DefaultStateStorage[F[_]: Effect, S: StateSerializer](
+  private[spoonbill] class DefaultStateStorage[F[_]: Effect, S: StateSerializer](
     forDeletionCacheCapacity: Int, allowDevMode: Boolean = true)
       extends StateStorage[F, S] {
 
@@ -150,6 +150,19 @@ object StateStorage {
           forDeletionCache.put(key, sm)
         }
       }
+    }
+
+    /**
+     * Stores a state in memory at once, without an effect, as `create` does
+     * outside development mode. Only the service that made this storage for a
+     * custom guard calls it, in the step in which it also makes the record of
+     * the page. That storage never uses development mode.
+     */
+    private[spoonbill] def putAtOnce(deviceId: DeviceId, sessionId: SessionId, state: S): Unit = {
+      val sm = new SimpleInMemoryStateManager[F]()
+      sm.cache.put(Id.TopLevel, state)
+      cache.put(mkKey(deviceId, sessionId), sm)
+      ()
     }
 
     // Past the for-deletion cache. In development mode the files stay, as after `remove`.

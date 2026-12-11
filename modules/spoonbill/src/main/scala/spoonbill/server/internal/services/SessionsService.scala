@@ -43,7 +43,9 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
   // The clock of the fresh-page records. It chooses between a view and a
   // reload; it never decides that a removal is safe.
   nanoTime: () => Long = () => System.nanoTime(),
-  drainTiming: Option[SessionsService.RequiredTiming[F]] = None
+  drainTiming: Option[SessionsService.RequiredTiming[F]] = None,
+  // The storage that the service makes for a custom guard that brings none. Only tests pass it.
+  ownStorage: Option[StateStorage.DefaultStateStorage[F, S]] = None
 ) {
 
   import config.reporter.Implicit
@@ -60,14 +62,23 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
     presentation: PresentationStore[F, S],
     // Custom guards delegate removal to the service. Browser guards release
     // their own fenced leases and retain failed provider releases for maintenance.
-    cleanup: Option[StateStorage[F, S]]
+    cleanup: Option[StateStorage[F, S]],
+    own: Option[OwnStorage] = None
   ) extends SessionStores
+  // The storage that the service made for a custom guard, and the records of its pages.
+  private final case class OwnStorage(storage: StateStorage.DefaultStateStorage[F, S], pages: FreshPageRegistry[F, S])
 
   private val stores: SessionStores = config.sessionMode match {
     case SessionMode.Legacy(storage) => LegacyStore(storage.getOrElse(StateStorage[F, S]()))
-    case SessionMode.CustomGuard(access, _, bootstrap) =>
-      val storage = bootstrap.getOrElse(StateStorage.ephemeral[F, S]())
-      GuardedStore(access, storage, Some(storage))
+    // A storage that the application brings can have other users, which may
+    // have a view over a page of this service. So nothing expires in it.
+    case SessionMode.CustomGuard(access, _, Some(storage)) => GuardedStore(access, storage, Some(storage))
+    case SessionMode.CustomGuard(access, _, None) =>
+      // As StateStorage.ephemeral makes it: in memory, also in development mode.
+      val storage = ownStorage.getOrElse(new StateStorage.DefaultStateStorage[F, S](5000, allowDevMode = false))
+      val pages =
+        new FreshPageRegistry(storage, config.sessionIdleTimeout.toNanos, nanoTime, config.reporter, keepGone = 5000)
+      GuardedStore(access, storage, Some(storage), Some(OwnStorage(storage, pages)))
     case SessionMode.BrowserAuth(bundle) => GuardedStore(bundle.access, bundle.presentationStore, None)
   }
 
@@ -153,11 +164,16 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
       Qsid(deviceId, sessionId)
     }
 
-  /**
-   * Builds and stores the state of a session for a page render, the only
-   * caller. An attach never builds a state: see [[LegacySessionLifecycle]].
-   */
+  /** Render just the state when a test does not need an HTTP response. */
   def initAppState(qsid: Qsid, rh: Head): F[S] =
+    renderPage(qsid, rh)(state => Effect[F].pure(state))
+
+  /**
+   * A guarded page that can expire gets its full timeout once the HTTP
+   * response is ready. Until then a slow render or a final access check can
+   * still fail, and another render must not sweep its state.
+   */
+  private[services] def renderPage[A](qsid: Qsid, rh: Head)(render: S => F[A]): F[A] =
     for {
       bootstrapPath <- Effect[F].delay(Option.when(config.sessionMode.accessControl.nonEmpty)(checkedApplicationPath(rh.pq)))
       defaultState  <- config.stateLoader(qsid.deviceId, rh)
@@ -165,11 +181,32 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
                  .lift(rh.pq)
                  .fold(Effect[F].pure(defaultState))(f => f(defaultState))
       _ <- config.sessionMode.accessControl.fold(Effect[F].unit)(control => required(control.authorizeHttp(rh, state)))
-      _ <- config.sessionMode.accessControl.flatMap(_.prepareHttp(qsid, rh, state)).fold(Effect[F].unit)(required(_))
+      registered <- config.sessionMode.accessControl.flatMap(_.prepareHttp(qsid, rh, state))
+                      .fold(Effect[F].pure(false))(required(_).map(_ => true))
+      page <- stores match {
+                case guarded: GuardedStore if guarded.own.nonEmpty && !registered =>
+                  render(state).flatMap(page => storePage(qsid, state, registered, bootstrapPath).as(page))
+                case _ =>
+                  storePage(qsid, state, registered, bootstrapPath).flatMap(_ => render(state))
+              }
+    } yield page
+
+  private def storePage(qsid: Qsid, state: S, registered: Boolean, bootstrapPath: Option[PathAndQuery]): F[Unit] =
+    for {
       _ <- stores match {
              case legacy: LegacyStore => legacy.freshPages.store(qsid, state)
              case guarded: GuardedStore =>
-               Effect[F].delayAsync(guarded.presentation.create(qsid.deviceId, qsid.sessionId, state)).map(_ => ())
+               guarded.own match {
+                 case None =>
+                   Effect[F].delayAsync(guarded.presentation.create(qsid.deviceId, qsid.sessionId, state)).map(_ => ())
+                 // A page that the host has registered can have its view on
+                 // another server, so this server cannot know that nothing has
+                 // claimed it. It gets no record and does not expire.
+                 case Some(own) =>
+                   own.pages.renderAtOnce(qsid, record = !registered) {
+                     own.storage.putAtOnce(qsid.deviceId, qsid.sessionId, state)
+                   }
+               }
            }
       _ <- Effect[F].delay {
              bootstrapPath.foreach { path =>
@@ -178,14 +215,14 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
                }
              }
            }
-    } yield state
+    } yield ()
 
   def getApp(qsid: Qsid): F[Option[App]] =
     apps.getImmediately(qsid).map(_.collect { case RegisteredView.View(app) => app })
 
   private[services] def freshPageRecords: Int = stores match {
     case legacy: LegacyStore => legacy.freshPages.freshPageRecords
-    case _: GuardedStore => 0
+    case guarded: GuardedStore => guarded.own.fold(0)(_.pages.freshPageRecords)
   }
 
   /**
@@ -206,12 +243,13 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
     activity: Option[Stream[F, Unit]] = None
   ): F[SessionStart[F]] =
     stores match {
-      // A guarded page has no fresh-page record, so its claim finds none, and a
-      // poll never builds its view.
+      // A poll never builds the view of a guarded page, and leaves its
+      // fresh-page record alone.
       case _: GuardedStore if transport == PollAdmissionMachine.Transport.Poll =>
         incomingStream.cancel().recover { case _ => () }.map(_ => SessionStart.Reload[F](): SessionStart[F])
       case guarded: GuardedStore =>
-        new GuardedSessionLifecycle(this, qsid, rh, incomingStream, guarded.access, guarded.presentation, guarded.cleanup).start()
+        new GuardedSessionLifecycle(this, qsid, rh, incomingStream, guarded.access, guarded.presentation, guarded.cleanup,
+          guarded.own.map(_.pages)).start()
       case legacy: LegacyStore =>
         new LegacySessionLifecycle(this, qsid, incomingStream, transport, page, activity, legacy.storage, legacy.freshPages).start()
     }

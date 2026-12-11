@@ -16,6 +16,7 @@
 
 package spoonbill.server.internal.services
 
+import spoonbill.Qsid
 import spoonbill.effect.Effect
 import spoonbill.effect.syntax._
 import spoonbill.server.{HttpRequest, HttpResponse, SpoonbillServiceConfig}
@@ -33,9 +34,12 @@ private[spoonbill] final class ServerSideRenderingService[F[_]: Effect, S, M](
     config.router.toState.isDefinedAt(pq)
 
   def serverSideRenderedPage(request: HttpRequest[F]): F[HttpResponse[F]] =
+    sessionsService.initSession(request).flatMap { qsid =>
+      sessionsService.renderPage(qsid, request)(state => renderResponse(qsid, request, state))
+    }
+
+  private def renderResponse(qsid: Qsid, request: HttpRequest[F], state: S): F[HttpResponse[F]] =
     for {
-      qsid  <- sessionsService.initSession(request)
-      state <- sessionsService.initAppState(qsid, request)
       // Check access before constructing or rendering the document.
       _ <- config.sessionMode.accessControl.fold(Effect[F].unit)(_.authorizeHttp(request, state))
       rc     = new Html5RenderContext[F, S, M](config.presetIds)
@@ -59,7 +63,5 @@ private[spoonbill] final class ServerSideRenderingService[F[_]: Effect, S, M](
                       )
                     )
                   )
-    } yield {
-      response
-    }
+    } yield response
 }

@@ -23,6 +23,19 @@
 - **A repository callback that throws.** A `repositoryExists`, `loadSnapshot`
   or `createSnapshot` that throws before it returns an effect now fails the
   effect of the call, where the call itself threw before.
+- **The state of a guarded page that never connects.** With
+  `SessionMode.CustomGuard` and no `bootstrapStorage`, the stored state of a
+  page stayed in memory for good when the page never connected, as with a
+  crawler, or when its guard refused to open it. A guarded page now has
+  `sessionIdleTimeout` to connect, starting when its HTTP response is ready.
+  The timeout restarts when a connection ends without acquiring the state.
+  After the timeout, a later render removes the state. The server tells the
+  newest 5000 pages whose state it removed to reload. An older page goes to
+  `SessionAccessControl.resume`, as after a restart. Without a `resume` hook,
+  it reloads even if the application's effect wraps errors. Nothing changes with a
+  `bootstrapStorage` of your own, since other services can use it too, or for a
+  page that `SessionAccessControl.prepareHttp` has registered, since its view
+  can be on another server.
 
 ## 14.0.0 — 2026-12-10
 

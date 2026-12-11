@@ -149,6 +149,57 @@ class SessionRegistryMachineSpec extends AnyFlatSpec with Matchers {
     claimFresh(many, "first", 5L, lifetime, takeExpired = false)._2 shouldBe FreshClaim.Fresh
   }
 
+  it should "stay as gone for the newest pages whose state was removed, when it is asked to" in {
+    def gone(keep: Int, keys: String*) = keys.foldLeft(State[String, Long, String]()) { (state, key) =>
+      freshReleased(expireFresh(rendered(state, key, 0L), 100L, lifetime, 100, removes = true)._1, key, keep)
+    }
+    val state = gone(2, "a", "b", "c")
+    state.slots.keySet shouldBe Set("b", "c")
+    state.goneOrder.keys.toVector shouldBe Vector("b", "c")
+    state.freshOrder.size shouldBe 0
+    // Its attach is told to reload, and no expiry takes it.
+    claimFresh(state, "b", 100L, lifetime, takeExpired = true) shouldBe (state, FreshClaim.Releasing)
+    claimFresh(state, "a", 100L, lifetime, takeExpired = true) shouldBe (state, FreshClaim.Absent)
+    expireFresh(state, 10000L, lifetime, 100, removes = true) shouldBe (state, Vector.empty)
+    // Without the wish nothing stays.
+    gone(0, "a", "b") shouldBe State[String, Long, String]()
+    // A page that is stored again is no longer gone, and nothing ends its record.
+    val again = rendered(storing(state, "b"), "b", 200L)
+    again.goneOrder.keys.toVector shouldBe Vector("c")
+    val later = freshReleased(expireFresh(rendered(rendered(again, "d", 100L), "b", 200L), 150L, lifetime, 100, removes = true)._1, "d", 1)
+    (record(later, "b"), record(later, "c"), record(later, "d")) shouldBe (Some(FreshPage.Waiting(200L)), None, Some(FreshPage.Gone))
+  }
+
+  "A record that a guarded attach holds" should "neither expire nor be claimed, and end or wait again when the attach ends" in {
+    val (held, claim) = holdFresh(renderedAt("p" -> 100L), "p", 500L, lifetime)
+    (claim, record(held, "p"), held.freshOrder.size) shouldBe (FreshClaim.Expired, Some(FreshPage.Held), 0)
+    holdFresh(renderedAt("p" -> 100L), "p", 105L, lifetime)._2 shouldBe FreshClaim.Fresh
+    expireFresh(held, 10000L, lifetime, 100, removes = true) shouldBe (held, Vector.empty)
+    holdFresh(held, "p", 500L, lifetime) shouldBe (held, FreshClaim.Absent)
+    claimFresh(held, "p", 500L, lifetime, takeExpired = true) shouldBe (held, FreshClaim.Absent)
+    // With the state the record ends; without, it waits from the end of the attach on.
+    freshReturned(held, "p", 600L, acquired = true) shouldBe State[String, Long, String]()
+    record(freshReturned(held, "p", 600L, acquired = false), "p") shouldBe Some(FreshPage.Waiting(600L))
+    // Only a held record is returned.
+    freshReturned(renderedAt("p" -> 100L), "p", 600L, acquired = false) shouldBe renderedAt("p" -> 100L)
+  }
+
+  it should "belong to the newest page of its id: a new render replaces it, and the attach of the page before ends nothing" in {
+    val held = holdFresh(renderedAt("p" -> 100L), "p", 105L, lifetime)._1
+    val renewed = SessionRegistryMachine.replaced(held, "p", Some(300L))
+    record(renewed, "p") shouldBe Some(FreshPage.Waiting(300L))
+    renewed.freshOrder.keys.toVector shouldBe Vector("p")
+    freshReturned(renewed, "p", 400L, acquired = false) shouldBe renewed
+    freshReturned(renewed, "p", 400L, acquired = true) shouldBe renewed
+    // A registered page gets no record, and the attach before cannot make one.
+    val registered = SessionRegistryMachine.replaced(held, "p", None)
+    registered shouldBe State[String, Long, String]()
+    freshReturned(registered, "p", 400L, acquired = false) shouldBe registered
+    // A page that replaces a gone one is no longer gone.
+    val gone = freshReleased(expireFresh(renderedAt("q" -> 1L), 500L, lifetime, 100, removes = true)._1, "q", 1)
+    SessionRegistryMachine.replaced(gone, "q", None) shouldBe State[String, Long, String]()
+  }
+
   it should "leave the other fields of its session alone" in {
     val owned = claim(renderedAt("p" -> 100L), "p", 1L)._1
     val taken = claimFresh(owned, "p", 105L, lifetime, takeExpired = false)._1

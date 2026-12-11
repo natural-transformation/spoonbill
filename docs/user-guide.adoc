@@ -1050,6 +1050,33 @@ for the call. All this holds for a repository
 that one storage in one process uses alone. A deletion that another server has
 started is not waited for.
 
+A page can be rendered and never connect, for example when a crawler loads it.
+Two kinds of services do not keep the state of such a page in memory for good:
+an unguarded one with a store of `StateStorage.apply`, which is the default, or
+`StateStorage.ephemeral`, and one with a custom guard and no `bootstrapStorage`
+of your own. Once the page has waited for `sessionIdleTimeout`, 60 seconds by
+default, a later page render removes its state. If the page connects after that,
+it reloads. In development mode an unguarded page can still find its state in a
+file.
+
+With a custom guard, the timeout starts when the HTTP response is ready.
+Time spent rendering the document and checking access does not count towards
+it. The timeout restarts whenever a connection ends without acquiring the
+state, for example when the guard refuses to open the page.
+
+The server remembers the newest 5000 guarded pages whose state it removed.
+It tells those pages to reload without calling the guard. For an older page,
+the guard's `resume` decides, as after a restart. If it refuses the page, the
+browser keeps trying to connect until the user reloads it. If the guard has
+no `resume` hook, the server tells the page to reload directly. This also
+works with a custom ZIO error mapping that wraps Spoonbill exceptions.
+
+Any other storage keeps the states of pages that never connect. So does one that
+you pass as `bootstrapStorage`, since other services can use it too. A page that
+a custom guard has registered in `prepareHttp` keeps its state as well, since its
+view can be on another server. Browser authentication has its own store and its
+own limits.
+
 === Development and render scheduling
 
 For the default unguarded store, the JVM property `-Dspoonbill.dev=true` or the

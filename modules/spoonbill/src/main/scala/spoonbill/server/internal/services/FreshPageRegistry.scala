@@ -23,15 +23,25 @@ import spoonbill.state.StateStorage
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.web.PathAndQuery
 
-/** Fresh-page reservations and reclamation for one legacy service's storage. */
+/**
+ * Fresh-page reservations and reclamation for the storage of one service: an
+ * unguarded one, or one with a custom guard that made its storage itself.
+ *
+ * @param keepGone
+ *   how many pages whose state was removed the service remembers, the newest
+ *   ones. An attach of such a page is told to reload at once.
+ */
 private[services] final class FreshPageRegistry[F[_]: Effect, S](
   storage: StateStorage[F, S],
   freshLifetime: Long,
   nanoTime: () => Long,
-  reporter: Reporter
+  reporter: Reporter,
+  keepGone: Int = 0
 ) {
   private type Metadata = SessionRegistryMachine.State[Qsid, ConnectionId, PathAndQuery]
   private val registryMonitor = new Object
+  // One expiry at a time. Who has this lock finds no record releasing.
+  private val expiryMonitor = new Object
   private var metadata = SessionRegistryMachine.State[Qsid, ConnectionId, PathAndQuery]()
   private def updateMetadata(change: Metadata => Metadata): Unit = registryMonitor.synchronized {
     metadata = change(metadata)
@@ -48,13 +58,36 @@ private[services] final class FreshPageRegistry[F[_]: Effect, S](
       Effect[F].delay(updateMetadata(SessionRegistryMachine.storing(_, qsid)))
         .flatMap(_ => Effect[F].delayAsync(storage.create(qsid.deviceId, qsid.sessionId, state)))
         .flatMap(_ => Effect[F].delay(updateMetadata(SessionRegistryMachine.rendered(_, qsid, nanoTime()))))
-    )(Effect[F].delay(endReservation(qsid))).flatMap { _ =>
-      // Finish every removal this sweep claimed even if the render is cancelled.
-      Effect[F].uncancelable(Effect[F].delay(expireFreshPages()))
-    }
+    )(Effect[F].delay(endReservation(qsid))).flatMap(_ => expire())
+
+  /**
+   * A page of a custom guard takes its id: its state is written and its record
+   * made, in one step that no attach, expiry or other render of the id comes
+   * between, and after any removal under the id has ended. The record waits
+   * from now on, or the page gets none: the host has registered it. Whatever
+   * record the id had ends.
+   *
+   * @param write
+   *   writes the state at once, in memory
+   */
+  def renderAtOnce(qsid: Qsid, record: Boolean)(write: => Unit): F[Unit] =
+    Effect[F].delay {
+      expiryMonitor.synchronized(registryMonitor.synchronized {
+        write
+        metadata = SessionRegistryMachine.replaced(metadata, qsid, Option.when(record)(nanoTime()))
+      })
+    }.flatMap(_ => expire())
+
+  /** A render ends the records that have expired. */
+  private def expire(): F[Unit] =
+    // Finish every removal this sweep claimed even if the render is cancelled.
+    Effect[F].uncancelable(Effect[F].delay(expiryMonitor.synchronized(expireFreshPages())))
 
   /** The fresh-page records that this service holds, reservations too. Only for tests. */
-  private[services] def freshPageRecords: Int = registryMonitor.synchronized(metadata.slots.values.count(_.fresh.nonEmpty))
+  private[services] def freshPageRecords: Int = registryMonitor.synchronized {
+    import SessionRegistryMachine.FreshPage
+    metadata.slots.values.count(_.fresh.exists(record => record != FreshPage.Gone && record != FreshPage.Held))
+  }
 
   /**
    * The write of a render has ended. A reservation that is still there was not
@@ -106,13 +139,13 @@ private[services] final class FreshPageRegistry[F[_]: Effect, S](
         // back for a later expiry. A key left releasing would refuse every
         // attach of its session for good.
         updateMetadata(metadata =>
-          if (dropped.isSuccess) SessionRegistryMachine.freshReleased(metadata, qsid)
+          if (dropped.isSuccess) SessionRegistryMachine.freshReleased(metadata, qsid, keepGone)
           else SessionRegistryMachine.freshRemovalFailed(metadata, qsid)
         )
     }
   }
 
-  /** An unguarded attach claims the fresh-page record of its session. */
+  /** An attach claims the fresh-page record of its session. */
   def claim(qsid: Qsid, transport: PollAdmissionMachine.Transport): SessionRegistryMachine.FreshClaim =
     registryMonitor.synchronized {
       val (next, claim) = SessionRegistryMachine.claimFresh(
@@ -125,5 +158,21 @@ private[services] final class FreshPageRegistry[F[_]: Effect, S](
       metadata = next
       claim
     }
+
+  /** A guarded attach claims the record of its session, and holds it until it ends. */
+  def hold(qsid: Qsid): SessionRegistryMachine.FreshClaim =
+    registryMonitor.synchronized {
+      val (next, claim) = SessionRegistryMachine.holdFresh(metadata, qsid, nanoTime(), freshLifetime)
+      metadata = next
+      claim
+    }
+
+  /**
+   * A guarded attach has ended, with the state of its page or without it. The
+   * record that it holds ends, or waits again from now on: a page that keeps
+   * trying keeps its state.
+   */
+  def release(qsid: Qsid, acquired: Boolean): Unit =
+    updateMetadata(SessionRegistryMachine.freshReturned(_, qsid, nanoTime(), acquired))
 
 }

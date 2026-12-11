@@ -4,7 +4,7 @@ import _root_.zio.{Duration, Runtime, Task, Unsafe, ZIO}
 import org.scalatest.flatspec.AnyFlatSpec
 import scala.concurrent.ExecutionContext
 import spoonbill.effect.Effect
-import spoonbill.server.internal.services.LongPollingSessionChecks
+import spoonbill.server.internal.services.{GuardedPageChecks, LongPollingSessionChecks}
 
 /** The long-polling checks that need cancellation, under ZIO 2. */
 class LongPollingSpec extends AnyFlatSpec {
@@ -59,5 +59,27 @@ class LongPollingSpec extends AnyFlatSpec {
 
   "A call of a storage that is cancelled while it waits for a deletion" should "leave its place to another" in {
     LongPollingSessionChecks.cancelledWait[Task](interruptible)
+  }
+
+  "A guarded page whose attach is interrupted while its guard opens" should "wait for another attach, or expire" in {
+    GuardedPageChecks.cancelledOpening[Task](interruptible)
+  }
+
+  "A render that takes the id of a guarded page" should "write its state and its record also when it is cancelled" in {
+    GuardedPageChecks.cancelledReplacement[Task] { effect =>
+      Unsafe.unsafe { implicit unsafe =>
+        val fiber = Runtime.default.unsafe.fork(effect)
+        () => {
+          // Send the interruption now and observe the exit after the write resumes.
+          Runtime.default.unsafe.run(fiber.interruptFork).getOrThrowFiberFailure()
+          Runtime.default.unsafe.runToFuture(fiber.await.map(_.isInterrupted))
+        }
+      }
+    }
+  }
+
+  "A guarded page whose state has expired" should "be told to reload under an error type that wraps every error" in {
+    given Effect[AppIO] = zioEffectInstance[Any, AppError](Runtime.default)(Unexpected(_))(AppErrorException(_))
+    GuardedPageChecks.expiredPage[AppIO]
   }
 }

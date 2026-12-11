@@ -37,7 +37,8 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
   incoming: Stream[F, String],
   access: SessionAccessControl[F, S],
   presentation: PresentationStore[F, S],
-  cleanupStorage: Option[StateStorage[F, S]]
+  cleanupStorage: Option[StateStorage[F, S]],
+  freshPages: Option[FreshPageRegistry[F, S]]
 ) {
   import service.{App, Extensions, applicationRequest, apps, claimAttachment, config, extensionBound, pageService,
     recordRemovalFailure, releaseAttachment, required, retryStorageRemoval, scheduler, scheduleDrainWarning, unsafeScheduleIdle}
@@ -225,7 +226,11 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
           attempt(Effect[F].delay(takeGuard()).flatMap(_.fold(Effect[F].unit)(guard => required(guard.close()))))
         case Stage.DestroyExtensions => attempt(extensionsRef.get().fold(Effect[F].unit)(_.destroy()))
         case Stage.RemoveStorage =>
-          cleanupStorage.filter(_ => GuardedSessionMachine.ownsStorage(lifecycle.get())).fold(Effect[F].unit) { storage =>
+          // The record of the page ends with an acquired state. A state that
+          // was not acquired stays, and its page waits for another attach.
+          attempt(Effect[F].delay {
+            freshPages.foreach(_.release(qsid, acquired = GuardedSessionMachine.ownsStorage(lifecycle.get())))
+          }) *> cleanupStorage.filter(_ => GuardedSessionMachine.ownsStorage(lifecycle.get())).fold(Effect[F].unit) { storage =>
             Effect[F].delay(storage.remove(qsid.deviceId, qsid.sessionId)).recover { case error =>
               recordRemovalFailure(qsid)
               config.reporter.error("Guarded storage cleanup failed; retry required before restoration", error)
@@ -363,14 +368,8 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
       }
   }
 
-  private def create(): F[SessionStart[F]] = for {
-    localExists <- presentation.exists(qsid.deviceId, qsid.sessionId)
-    guard <- required(
-               (if (localExists) access.open(qsid, rh, connectionId)
-                else access.resume(qsid, rh, connectionId).getOrElse(Effect[F].fail(MissingLocalView)))
-                 .flatMap(registerGuard)
-             )
-    snapshots      = guard.viewSnapshots
+  private def create(guard: SessionGuard[F, S], localExists: Boolean): F[SessionStart[F]] = for {
+    snapshots     <- Effect[F].delay(guard.viewSnapshots)
     initialization = guard.applicationStateInitialization
     attachMode = GuardedSessionMachine.attachMode(snapshots.nonEmpty, initialization match {
                    case ApplicationStateInitialization.Retained() => false
@@ -469,6 +468,30 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
     // does not release a session that is about to be attached.
   } yield SessionStart.Attached(frontend.outgoingMessages, () => cleanup())
 
+  private final case class OpenedPage(guard: SessionGuard[F, S], localExists: Boolean)
+
+  /**
+   * Hold the record before reading storage. A remembered expiry bypasses the
+   * guard. Once forgotten, the page goes through restart recovery. Without
+   * a resume hook both paths return None so a typed error mapping cannot
+   * turn the reload into a failed connection.
+   */
+  private def openPage(): F[Option[OpenedPage]] =
+    Effect[F].delay(freshPages.forall(_.hold(qsid) != SessionRegistryMachine.FreshClaim.Releasing)).flatMap {
+      case false => Effect[F].pure(None)
+      case true =>
+        presentation.exists(qsid.deviceId, qsid.sessionId).flatMap { localExists =>
+          required[Option[OpenedPage]] {
+            val opening =
+              if (localExists) Some(access.open(qsid, rh, connectionId))
+              else access.resume(qsid, rh, connectionId)
+            opening match {
+              case None       => Effect[F].pure(None)
+              case Some(task) => task.flatMap(registerGuard).map(guard => Some(OpenedPage(guard, localExists)))
+            }
+          }
+        }
+    }
 
   def start(): F[SessionStart[F]] = {
     // Whether this attach holds the attachment of the view, and whether it has
@@ -480,10 +503,14 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
       transition(GuardedSessionMachine.Event.Claim)
     }.flatMap { _ =>
       cleanupStorage.fold(Effect[F].unit)(retryStorageRemoval(qsid, _))
-        .flatMap(_ => create())
-        .map[SessionStart[F]] { started =>
-          transition(GuardedSessionMachine.Event.Attach)
-          started
+        .flatMap(_ => openPage())
+        .flatMap[SessionStart[F]] {
+          case Some(page) =>
+            create(page.guard, page.localExists).map { started =>
+              transition(GuardedSessionMachine.Event.Attach)
+              started
+            }
+          case None => cleanup().map(_ => SessionStart.Reload())
         }
         .recoverF[SessionStart[F]] {
           // A missing baseline can be discovered after the guard is acquired.
