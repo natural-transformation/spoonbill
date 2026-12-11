@@ -6,7 +6,7 @@ import scala.concurrent.ExecutionContext
 import spoonbill.effect.Effect
 import spoonbill.server.internal.services.{GuardedPageChecks, LongPollingSessionChecks}
 
-/** The long-polling checks that need cancellation, under ZIO 2. */
+/** ZIO 2 checks for cancellation and error handling in long polling and WebSocket attachment. */
 class LongPollingSpec extends AnyFlatSpec {
   private given Effect[Task]     = new Zio2Effect[Any, Throwable](Runtime.default, identity, identity)
   private given ExecutionContext = ExecutionContext.global

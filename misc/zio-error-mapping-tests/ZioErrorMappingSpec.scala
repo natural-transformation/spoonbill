@@ -7,12 +7,11 @@ private[zio] object ErrorMappingExample {
   import _root_.zio.{Runtime, ZIO}
   import spoonbill.effect.Effect
 
-  sealed trait MyError
-  object MyError {
-    final case class UserNotFound(id: Long) extends MyError
-    final case class Unexpected(e: Throwable) extends MyError
+  enum MyError {
+    case UserNotFound(id: Long)
+    case Unexpected(e: Throwable)
   }
-  final case class MyErrorException(error: MyError) extends Exception
+  final case class MyErrorException(error: MyError) extends Exception(error.productPrefix)
 
   type AppIO[A] = ZIO[Any, MyError, A]
   given zioEffect: Effect[AppIO] =
@@ -26,7 +25,7 @@ private[zio] object ErrorMappingExample {
 }
 
 class ZioErrorMappingSpec extends AnyFlatSpec {
-  import ErrorMappingExample.{AppIO, MyError, zioEffect}
+  import ErrorMappingExample.{AppIO, MyError, MyErrorException, zioEffect}
   import _root_.zio.ZIO
 
   "The zioEffectInstance example" should "let Spoonbill recover the original exception by class" in {
@@ -35,6 +34,12 @@ class ZioErrorMappingSpec extends AnyFlatSpec {
       case error: IllegalStateException => error
     }
     assert(zioEffect.run(recovered).exists(_ eq original))
+  }
+
+  it should "name the application error in the exception message without including its fields" in {
+    val failed: AppIO[String] = ZIO.fail(MyError.UserNotFound(7))
+    val message = zioEffect.recover(failed) { case error: MyErrorException => error.getMessage }
+    assert(zioEffect.run(message) == Right("UserNotFound"))
   }
 
   it should "preserve an application error that Spoonbill catches and raises again" in {

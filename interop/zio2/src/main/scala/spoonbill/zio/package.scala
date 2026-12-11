@@ -37,25 +37,24 @@ package object zio {
   /**
    * Provides an `Effect` for ZIO with a custom error type.
    *
-   * Spoonbill recovers some exceptions by class. For each of Spoonbill's
-   * own exceptions, `unliftError(liftError(e))` must return the original
-   * exception. In the other direction, Spoonbill may catch an application
-   * error, clean up and raise it again. In that case `liftError` must undo
-   * `unliftError` so the application gets its own error back.
+   * Spoonbill recovers exceptions such as `java.util.concurrent.TimeoutException`
+   * by class. For every exception except the wrapper reserved for application
+   * errors, `unliftError(liftError(e))` must return `e` itself.
    *
-   * Reserve `MyErrorException` for carrying application errors through
-   * Spoonbill. Use `Unexpected` for all other exceptions.
+   * Reserve `MyErrorException` for carrying application errors. When Spoonbill
+   * catches one and raises it again after cleanup, `liftError` must unwrap it
+   * so the application gets its original error back. The exception message
+   * names the error without printing its fields.
    *
    * {{{
    *   import _root_.zio.{Runtime, ZIO}
    *   import spoonbill.effect.Effect
    *
-   *   sealed trait MyError
-   *   object MyError {
-   *     final case class UserNotFound(id: Long) extends MyError
-   *     final case class Unexpected(e: Throwable) extends MyError
+   *   enum MyError {
+   *     case UserNotFound(id: Long)
+   *     case Unexpected(e: Throwable)
    *   }
-   *   final case class MyErrorException(error: MyError) extends Exception
+   *   final case class MyErrorException(error: MyError) extends Exception(error.productPrefix)
    *
    *   type AppIO[A] = ZIO[Any, MyError, A]
    *   given zioEffect: Effect[AppIO] =
