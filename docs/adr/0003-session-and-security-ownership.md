@@ -49,17 +49,17 @@ attachment fence before restoration. Application handles and asynchronous
 publication stay in `AsyncTable`, outside the
 [metadata registry](../../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/SessionRegistryMachine.scala).
 
-The server keeps a record of each page that it renders until an attach takes
-it. When a record expires, the state of its page is removed, if the storage is
-local to the process. With a custom guard the service must also have made the
+The server keeps a record of a rendered page until an attach takes it. When a
+record expires, the state of its page is removed, if the storage is local to the
+process. With a custom guard the service keeps records only if it made the
 storage itself: a storage that the application brings can have other users, and
-one of them can have the view of the page. An attach takes the record before it
-looks into the storage, so no state is removed under an attach. The attach of a
-custom guard that ends before it has acquired the state gives the record back:
-a guard may refuse a page now and open it a moment later. A page whose state was
-removed is told to reload. Its guard is not asked to resume it: the guard has
-never opened this page and would refuse it, and the page would connect again for
-ever. The server remembers the newest 5000 such pages, and treats an older one
+one of them can have the view of the page. With browser authentication it keeps
+none. An attach takes the record before it looks into the storage, so no state
+is removed under an attach. The attach of a custom guard that ends before it has
+acquired the state gives the record back: a guard may refuse a page now and open
+it a moment later. A page whose state was removed is told to reload. Its guard
+is not asked to resume it: the guard may never have opened the page and refuse
+it, and the page would then connect again for ever. The server remembers the newest 5000 such pages, and treats an older one
 as after a restart. A page that the host has registered in `prepareHttp` has no
 record, since its view can be on another server. A render ends the record that
 an earlier page left under the same id. See

@@ -14,9 +14,9 @@ import scala.collection.immutable.TreeMap
  * page shows. A page of a custom guard has a record too, if the service made
  * its storage itself. Its attach gives the record back when it ends before it
  * has acquired the state, for example because its guard refused to open the
- * page. A record ends in one of three steps of this one state, so only one
+ * page. A record ends in one of four steps of this one state, so only one
  * can win: a claim takes it, or an expiry takes it at a later render, or the
- * removal of its state ends it. A claimed record cannot expire, and a record
+ * removal of its state ends it, or a new page takes its id. A claimed record cannot expire, and a record
  * whose state is being removed refuses every claim.
  */
 private[spoonbill] object SessionRegistryMachine {
@@ -40,8 +40,8 @@ private[spoonbill] object SessionRegistryMachine {
     /**
      * Expired, and its state is removed. Only a guarded session keeps this,
      * and only for its newest such pages: a guard that can resume a page
-     * without a local state might refuse this one for good, since it never
-     * opened it. So the page is told to reload, and its guard is not asked.
+     * without a local state might refuse this one for good, since it may never
+     * have opened it. So the page is told to reload, and its guard is not asked.
      */
     case Gone
   }
@@ -55,7 +55,7 @@ private[spoonbill] object SessionRegistryMachine {
     /** A record older than its lifetime. The claim took it only when it was asked to. */
     case Expired
 
-    /** No record: the page was not rendered by this server, or an attach took the record. */
+    /** No record: this server did not render the page, or made no record of it, or an attach took the record. */
     case Absent
 
     /** The state of this page is being removed, or it is gone. */

@@ -8,7 +8,6 @@ import scala.concurrent.duration.*
 import spoonbill.Qsid
 import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.effect.{Effect, Queue}
-import spoonbill.internal.TimerTestSupport.Reports
 import spoonbill.server.SessionAccessDenied
 import spoonbill.state.{StateManager, StateStorage}
 
@@ -113,34 +112,30 @@ class GuardedPageElsewhereSpec extends AnyFlatSpec with Matchers {
     outcome(f.attach(page)) shouldBe "view"
   }
 
-  "A render under the id of a page whose state is being removed" should "wait for the end of that" in {
-    val storage = new Memory()
-    var now     = 0L
-    val pages   = new FreshPageRegistry[Future, Int](storage, 10.seconds.toNanos, () => now, new Reports, keepGone = 1)
-    val page    = Qsid.of("guarded-page", "page")
-    val (removing, forgetting, release, done) =
-      (new CountDownLatch(1), new CountDownLatch(1), new CountDownLatch(1), new CountDownLatch(1))
-    await(pages.store(page, 1))
-    now = 11.seconds.toNanos
-    storage.dropping = () => { removing.countDown(); release.await(10, TimeUnit.SECONDS); () }
-    // Each on a thread of its own: both wait.
-    val threads = List[Runnable](
-      () => { pages.expire(); () },
-      () => { forgetting.countDown(); pages.forget(page); done.countDown() }
-    ).map(new Thread(_))
-    try {
-      threads(0).start()
-      removing.await(10, TimeUnit.SECONDS) shouldBe true
-      threads(1).start()
-      forgetting.await(10, TimeUnit.SECONDS) shouldBe true
-      // A render that went on now would lose its state to the removal.
-      done.await(200, TimeUnit.MILLISECONDS) shouldBe false
-    } finally {
-      release.countDown()
-      threads.foreach(_.join(10000))
+  for (registers <- List(true, false))
+    "A render under the id of a page whose state is being removed" should s"wait for the end of that (registered=$registers)" in {
+      val storage  = new Memory()
+      val f        = new GuardedPageFixture(Some(storage))
+      val page     = f.render()
+      val removing = new CountDownLatch(1)
+      val release  = new CountDownLatch(1)
+      storage.dropping = () => { removing.countDown(); release.await(10, TimeUnit.SECONDS); () }
+      f.advance(11.seconds)
+      // Each on a thread of its own: both wait.
+      val sweeps  = new Thread(() => { f.render(); () })
+      val renders = new Thread(() => { f.rendering(page); () })
+      sweeps.start()
+      try {
+        removing.await(10, TimeUnit.SECONDS) shouldBe true
+        if (registers) f.registering = Some(() => Future.unit)
+        renders.start()
+        // A render that goes on stores its state now, and loses it to the removal.
+        renders.join(500)
+      } finally {
+        release.countDown()
+        List(sweeps, renders).foreach(_.join(10000))
+      }
+      storage.holds(page) shouldBe true
+      outcome(f.attach(page)) shouldBe "view"
     }
-    done.getCount shouldBe 0
-    storage.holds(page) shouldBe false
-    pages.claim(page, PollAdmissionMachine.Transport.WebSocket) shouldBe SessionRegistryMachine.FreshClaim.Absent
-  }
 }

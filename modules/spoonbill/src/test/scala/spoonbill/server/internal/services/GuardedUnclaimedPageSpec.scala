@@ -1,23 +1,21 @@
 package spoonbill.server.internal.services
 
-import avocet.Id
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import scala.collection.concurrent.TrieMap
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.Qsid
 import spoonbill.effect.{Effect, Queue}
 import spoonbill.server.SessionAccessDenied
-import spoonbill.state.StateStorage
-import spoonbill.state.javaSerialization.*
 
 /**
- * The state of a page of a custom guard that no attach has claimed. A storage
- * that is local to this process loses it at a render after its lifetime, as it
- * loses the state of an unguarded page (see [[UnclaimedPageSpec]]).
+ * The state of a page of a custom guard that no attach has claimed. The service
+ * removes it at a render after its lifetime from the storage that it made
+ * itself, as it removes the state of an unguarded page (see
+ * [[UnclaimedPageSpec]]). In [[GuardedPageElsewhereSpec]] are the pages that
+ * keep their states.
  */
 class GuardedUnclaimedPageSpec extends AnyFlatSpec with Matchers {
   import GuardedPageFixture.*
@@ -337,31 +335,6 @@ class GuardedUnclaimedPageSpec extends AnyFlatSpec with Matchers {
     f.reports.errors.map(_._1).exists(_.contains("Unable to remove the state of an unclaimed page")) shouldBe true
     f.render()
     storage.holds(page) shouldBe false
-  }
-
-  "A storage that is not local" should "never be asked to remove the state of an unclaimed page" in {
-    val rows    = TrieMap.empty[String, Map[Id, Array[Byte]]]
-    val removes = new AtomicInteger()
-    val storage = StateStorage.fromRepository[Future, Int](
-      repositoryExists = key => Future.successful(rows.contains(key)),
-      loadSnapshot = key => Future.successful(rows.getOrElse(key, Map.empty)),
-      createSnapshot = (key, snapshot) => Future.successful { rows.put(key, snapshot); () },
-      writeNode = (_, _, _) => Future.unit,
-      deleteNode = (_, _) => Future.unit,
-      removeRepository = key => Future.successful { removes.incrementAndGet(); rows.remove(key); () }
-    )
-    val f    = new GuardedPageFixture(None, brought = Some(storage))
-    val page = f.render()
-    val late = f.render()
-    // No record is made that could end.
-    f.sessions.freshPageRecords shouldBe 0
-    f.opening = () => denied()
-    outcome(f.attach(page)) shouldBe "denied"
-    f.advance(1.hour)
-    f.render()
-    (removes.get(), rows.size) shouldBe (0, 3)
-    f.opening = () => Future.unit
-    outcome(f.attach(late)) shouldBe "view"
   }
 
   "The storage that a custom guard gets by default" should "lose the states of unclaimed pages too" in {

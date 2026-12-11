@@ -29,10 +29,10 @@ object SessionMode {
    * The service marks acquired state for removal on teardown and retries a
    * failed removal before restoring that view. The host owns external resources.
    *
-   * In the store that the service allocates, a page that does not connect
-   * within the idle timeout of a session, or that its guard refuses to open,
-   * loses its state at a later page render. If it connects after that, it
-   * reloads. The service remembers the newest 5000 such pages; an older one
+   * In the store that the service allocates, a page loses its state at a later
+   * page render once it has waited for the idle timeout of a session, since it
+   * was rendered or since its guard last refused to open it. If it connects
+   * after that, it reloads. The service remembers the newest 5000 such pages; an older one
    * goes to `SessionAccessControl.resume`, as after a restart. A page that
    * `SessionAccessControl.prepareHttp` has registered keeps its state, since
    * its view can be on another server. So does every page in a store that is
