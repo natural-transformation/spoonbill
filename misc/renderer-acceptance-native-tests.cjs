@@ -163,6 +163,18 @@ async function checkPolicy(page, scenario) {
   const mode = policies[scenario];
   const polling = scenario === 'csp-polling';
   let sockets = 0, polls = 0, posts = 0;
+  // The first poll can signal ready before a later LISTEN_EVENT frame
+  // installs the click handler. Observe the actual registration on each load.
+  await page.addInitScript(() => {
+    const add = document.addEventListener;
+    document.addEventListener = function (...args) {
+      add.apply(this, args);
+      if (args[0] === 'click') {
+        window.__f2Listening = true;
+        delete document.addEventListener;
+      }
+    };
+  });
   page.on('websocket', () => sockets++);
   page.on('request', request => {
     const path = new URL(request.url()).pathname;
@@ -172,12 +184,13 @@ async function checkPolicy(page, scenario) {
 
   async function checkDocument(response) {
     await checkPagePolicy(response, mode, false, 'window.__f2Marker=true');
-    await page.waitForFunction(() => window.Spoonbill?.ready === true);
+    await page.waitForFunction(() => window.Spoonbill?.ready === true && window.__f2Listening === true);
     assert.equal(await page.evaluate(() => window.__f2Marker === true), mode === 'report-only');
   }
 
   await checkDocument(await page.goto(origin));
   await page.click('#advance');
+  await waitStatus(page.context(), status => status.advance === 1, 'The advance handler must run');
   await page.waitForFunction(() => document.querySelector('#stage').textContent === '1');
   assert.equal(sockets, polling ? 0 : 1);
   assert.equal(polls > 0, polling);
