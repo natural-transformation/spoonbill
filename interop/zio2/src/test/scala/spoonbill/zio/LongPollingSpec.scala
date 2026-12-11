@@ -6,7 +6,7 @@ import scala.concurrent.ExecutionContext
 import spoonbill.effect.Effect
 import spoonbill.server.internal.services.{GuardedPageChecks, LongPollingSessionChecks}
 
-/** The long-polling checks that need cancellation, under ZIO 2. */
+/** ZIO 2 checks for cancellation and error handling in long polling and WebSocket attachment. */
 class LongPollingSpec extends AnyFlatSpec {
   private given Effect[Task]     = new Zio2Effect[Any, Throwable](Runtime.default, identity, identity)
   private given ExecutionContext = ExecutionContext.global
@@ -41,8 +41,8 @@ class LongPollingSpec extends AnyFlatSpec {
     LongPollingSessionChecks.cancelledWebSocketAttach[Task](interruptible)
   }
 
-  // The error type of the example in the Scaladoc of `zioEffectInstance`: each
-  // way it wraps an error, so Spoonbill cannot know its own errors by their class.
+  // Deliberately wrap errors both ways. These reloads must work even when
+  // Spoonbill cannot recognize its own exceptions.
   private sealed trait AppError
   private final case class Unexpected(error: Throwable)           extends AppError
   private final case class AppErrorException(error: AppError) extends Throwable
@@ -81,5 +81,15 @@ class LongPollingSpec extends AnyFlatSpec {
   "A guarded page whose state has expired" should "be told to reload under an error type that wraps every error" in {
     given Effect[AppIO] = zioEffectInstance[Any, AppError](Runtime.default)(Unexpected(_))(AppErrorException(_))
     GuardedPageChecks.expiredPage[AppIO]
+  }
+
+  "The zioEffectInstance example" should "reload when the state disappears while the guard opens" in {
+    import ErrorMappingExample.zioEffect
+    GuardedPageChecks.missingLocalView[ErrorMappingExample.AppIO](reconstruct = false)
+  }
+
+  it should "reload when the guard needs to reconstruct a page without a location" in {
+    import ErrorMappingExample.zioEffect
+    GuardedPageChecks.missingLocalView[ErrorMappingExample.AppIO](reconstruct = true)
   }
 }

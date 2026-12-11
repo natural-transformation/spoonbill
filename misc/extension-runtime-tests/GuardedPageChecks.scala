@@ -45,23 +45,27 @@ object GuardedPageChecks {
    * @param storage
    *   the storage that the service makes for the guard, when a check holds it
    */
-  private final class Server[F[_]: Effect](opening: () => F[Unit], storage: Option[StateStorage.DefaultStateStorage[F, String]] = None)(
-    implicit ec: ExecutionContext
-  ) {
+  private final class Server[F[_]: Effect](
+    opening: () => F[Unit],
+    storage: Option[StateStorage.DefaultStateStorage[F, String]] = None,
+    reconstruct: Boolean = false
+  )(implicit ec: ExecutionContext) {
     private val F     = Effect[F]
     private val clock = new AtomicLong()
     @volatile var initialState = "initial"
     val opened        = new AtomicInteger()
+    val closed        = new AtomicInteger()
     private val control = new SessionAccessControl[F, String] {
       def authorizeHttp(request: Request.Head, state: String): F[Unit] = F.unit
       def open(qsid: Qsid, request: Request.Head, connection: ConnectionId): F[SessionGuard[F, String]] =
         F.map(F.flatMap(F.delay(opened.incrementAndGet()))(_ => opening())) { _ =>
           new SessionGuard[F, String] {
             val applicationStateInitialization: ApplicationStateInitialization[F] =
-              ApplicationStateInitialization.Retained[F]()
+              if (reconstruct) ApplicationStateInitialization.Reconstructed[F](() => F.unit)
+              else ApplicationStateInitialization.Retained[F]()
             def authorize(state: String): F[Unit]   = F.unit
             def connected(state: String): F[String] = F.pure(state)
-            def close(): F[Unit]                    = F.unit
+            def close(): F[Unit]                    = F.delay { closed.incrementAndGet(); () }
           }
         }
     }
@@ -169,6 +173,24 @@ object GuardedPageChecks {
     server.advance(30.seconds)
     server.render()
     assert(!run(storage.exists(page.deviceId, page.sessionId)), "The replacement stayed after its lifetime")
+  }
+
+  /** Both missing baselines are discovered after the guard has opened. */
+  def missingLocalView[F[_]: Effect](reconstruct: Boolean)(implicit ec: ExecutionContext): Unit = {
+    val storage = new StateStorage.DefaultStateStorage[F, String](5000, allowDevMode = false)
+    val page    = Qsid.of("guarded-page-checks", "missing-view")
+    // A restarted service has state but no remembered location. For a retained
+    // view, lose the state between the first lookup and restoration instead.
+    run(storage.create(page.deviceId, page.sessionId, "initial"))
+    val server = new Server[F](
+      () => Effect[F].delay { if (!reconstruct) storage.drop(page.deviceId, page.sessionId) },
+      Some(storage),
+      reconstruct
+    )
+    val bridge = Request(Request.Method.Get, PathAndQuery.fromString("/bridge/web-socket/x"), Nil, None, ())
+    val result = run(server.sessions.createAppIfNeeded(page, bridge, Queue[F, String]().stream))
+    assert(result == SessionStart.Reload[F](), s"Expected a reload, got $result")
+    assert(server.opened.get() == 1 && server.closed.get() == 1, "Expected the guard to open and close once")
   }
 
   /** A guard without resume must reload both remembered and forgotten pages. */
