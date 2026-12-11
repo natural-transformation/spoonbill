@@ -31,10 +31,12 @@ object SessionMode {
    *
    * A page that does not connect within the idle timeout of a session, or
    * that its guard refuses to open, loses its state at a later page render. If
-   * it connects after that, it reloads. Only the stores of
-   * `StateStorage.ephemeral` and `StateStorage.apply` do this, and never for a
-   * page that `SessionAccessControl.prepareHttp` has registered: its view can
-   * be on another server.
+   * it connects after that, it reloads. The service remembers the newest 5000
+   * such pages; an older one goes to `SessionAccessControl.resume`, as after a
+   * restart. Only a store of `StateStorage.ephemeral` or `StateStorage.apply`
+   * that no other service uses does this, and never for a page that
+   * `SessionAccessControl.prepareHttp` has registered: its view can be on
+   * another server.
    */
   final case class CustomGuard[F[_], S](
     access: SessionAccessControl[F, S],

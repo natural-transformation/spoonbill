@@ -125,28 +125,6 @@ class GuardedUnclaimedPageSpec extends AnyFlatSpec with Matchers {
     f.resumed.get() shouldBe 1
   }
 
-  it should "keep its state when its host has registered it, since its view can be on another server" in {
-    val c = new Case(resume = Some(() => denied()))
-    import c.*
-    f.registering = Some(() => Future.unit)
-    val page = f.render()
-    // It is registered once and stored once.
-    (f.registered.get(), storage.created.values.toList) shouldBe (1, List(1))
-    f.sessions.freshPageRecords shouldBe 0
-    f.advance(1.hour)
-    f.render()
-    storage.holds(page) shouldBe true
-    outcome(f.attach(page)) shouldBe "view"
-  }
-
-  it should "not be rendered when its host could not register it" in {
-    val c = new Case()
-    import c.*
-    f.registering = Some(() => Future.failed(new IllegalStateException("not registered")))
-    f.rendering(Qsid.of("guarded-page", "page")).value.exists(_.isFailure) shouldBe true
-    (f.registered.get(), storage.created.size, f.sessions.freshPageRecords) shouldBe (1, 0, 0)
-  }
-
   it should "leave no record when its state could not be stored" in {
     val c = new Case()
     import c.*

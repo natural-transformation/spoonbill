@@ -31,10 +31,14 @@
   rendered, or since its guard last refused to open it, a later page render
   removes the state. A page that connects after that reloads. So
   `sessionIdleTimeout` is now also the time that a guarded page has for its
-  first connection. Nothing changes for a storage other than
-  `StateStorage.ephemeral`, the default, or `StateStorage.apply`, nor for a
-  page that `SessionAccessControl.prepareHttp` has registered, since its view
-  can be on another server.
+  first connection. The server remembers the newest 5000 pages whose state it
+  removed. An older one goes to `SessionAccessControl.resume`, as after a
+  restart, and reloads if the guard has no `resume`. Nothing changes for:
+  - a storage other than `StateStorage.ephemeral`, the default, or
+    `StateStorage.apply`;
+  - a storage that several services share;
+  - a page that `SessionAccessControl.prepareHttp` has registered, since its
+    view can be on another server.
 
 ## 14.0.0 — 2026-12-10
 

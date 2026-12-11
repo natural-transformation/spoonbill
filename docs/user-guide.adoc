@@ -1055,10 +1055,17 @@ The stores of `StateStorage.ephemeral` and `StateStorage.apply` do not keep the
 state of such a page for good. Once it has waited for `sessionIdleTimeout`, 60
 seconds by default, a later page render removes its state. If the page connects
 after that, it reloads. The same holds for a page that a custom guard refuses
-to open; its time starts again at each refusal. A storage over a repository, or
-one of your own, keeps these states, and every storage keeps the state of a
-page that the guard has registered in `prepareHttp`. Browser authentication has
-its own store and its own limits.
+to open; its time starts again at each refusal.
+
+With a custom guard, the server remembers the newest 5000 pages whose state it
+has removed. An older one is treated as after a restart of the server: the
+guard's `resume` decides, if it has one, and a page that it refuses keeps trying
+to connect until the user reloads it. Without a `resume` the page reloads.
+
+A storage over a repository, or one of your own, keeps the states of pages that
+never connect. With a custom guard, so does a storage that several services
+share, and every storage for a page that the guard has registered in
+`prepareHttp`. Browser authentication has its own store and its own limits.
 
 === Development and render scheduling
 

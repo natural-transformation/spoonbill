@@ -31,13 +31,17 @@ import spoonbill.web.PathAndQuery
  * @param keepGone
  *   how many pages whose state was removed the service remembers, the newest
  *   ones. An attach of such a page is told to reload at once.
+ * @param exclusive
+ *   whether it removes a state only while no other service has the storage. A
+ *   page that this service rendered can have its view at the other one.
  */
 private[services] final class FreshPageRegistry[F[_]: Effect, S](
   storage: StateStorage[F, S],
   freshLifetime: Long,
   nanoTime: () => Long,
   reporter: Reporter,
-  keepGone: Int = 0
+  keepGone: Int = 0,
+  exclusive: Boolean = false
 ) {
   private type Metadata = SessionRegistryMachine.State[Qsid, ConnectionId, PathAndQuery]
   private val registryMonitor = new Object
@@ -57,10 +61,12 @@ private[services] final class FreshPageRegistry[F[_]: Effect, S](
       Effect[F].delay(updateMetadata(SessionRegistryMachine.storing(_, qsid)))
         .flatMap(_ => Effect[F].delayAsync(storage.create(qsid.deviceId, qsid.sessionId, state)))
         .flatMap(_ => Effect[F].delay(updateMetadata(SessionRegistryMachine.rendered(_, qsid, nanoTime()))))
-    )(Effect[F].delay(endReservation(qsid))).flatMap { _ =>
-      // Finish every removal this sweep claimed even if the render is cancelled.
-      Effect[F].uncancelable(Effect[F].delay(expireFreshPages()))
-    }
+    )(Effect[F].delay(endReservation(qsid))).flatMap(_ => expire())
+
+  /** A render ends the records that have expired. */
+  def expire(): F[Unit] =
+    // Finish every removal this sweep claimed even if the render is cancelled.
+    Effect[F].uncancelable(Effect[F].delay(expireFreshPages()))
 
   /** The fresh-page records that this service holds, reservations too. Only for tests. */
   private[services] def freshPageRecords: Int = registryMonitor.synchronized {
@@ -95,10 +101,13 @@ private[services] final class FreshPageRegistry[F[_]: Effect, S](
    * so every attach of its session is told to reload and no attach reads the
    * storage. From any other storage nothing is removed.
    */
-  private def expireFreshPages(): Unit = {
+  private def expireFreshPages(): Unit =
+    if (exclusive) storage.withExclusivity(alone => expireFreshPages(removes = alone && storage.localToProcess))
+    else expireFreshPages(removes = storage.localToProcess)
+
+  private def expireFreshPages(removes: Boolean): Unit = {
     val removing = registryMonitor.synchronized {
-      val (next, keys) =
-        SessionRegistryMachine.expireFresh(metadata, nanoTime(), freshLifetime, 100, removes = storage.localToProcess)
+      val (next, keys) = SessionRegistryMachine.expireFresh(metadata, nanoTime(), freshLifetime, 100, removes)
       metadata = next
       keys
     }

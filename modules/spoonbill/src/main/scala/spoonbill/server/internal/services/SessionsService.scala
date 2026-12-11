@@ -63,16 +63,22 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
     cleanup: Option[StateStorage[F, S]]
   ) extends SessionStores {
     // A page that no attach has claimed loses its state only in a storage that
-    // is local to this process. Any other storage has no records.
+    // is local to this process, while this service has it alone. Any other
+    // storage has no records.
     val freshPages: Option[FreshPageRegistry[F, S]] = cleanup.filter(_.localToProcess).map { storage =>
-      new FreshPageRegistry(storage, config.sessionIdleTimeout.toNanos, nanoTime, config.reporter, keepGone = 5000)
+      new FreshPageRegistry(storage, config.sessionIdleTimeout.toNanos, nanoTime, config.reporter, keepGone = 5000,
+        exclusive = true)
     }
   }
 
   private val stores: SessionStores = config.sessionMode match {
-    case SessionMode.Legacy(storage) => LegacyStore(storage.getOrElse(StateStorage[F, S]()))
+    case SessionMode.Legacy(configured) =>
+      val storage = configured.getOrElse(StateStorage[F, S]())
+      storage.serviceAdded()
+      LegacyStore(storage)
     case SessionMode.CustomGuard(access, _, bootstrap) =>
       val storage = bootstrap.getOrElse(StateStorage.ephemeral[F, S]())
+      storage.serviceAdded()
       GuardedStore(access, storage, Some(storage))
     case SessionMode.BrowserAuth(bundle) => GuardedStore(bundle.access, bundle.presentationStore, None)
   }
@@ -181,8 +187,9 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
                // claimed it. Such a page has no record and does not expire.
                guarded.freshPages match {
                  case Some(pages) if !registered => pages.store(qsid, state)
-                 case _ =>
-                   Effect[F].delayAsync(guarded.presentation.create(qsid.deviceId, qsid.sessionId, state)).map(_ => ())
+                 case pages =>
+                   Effect[F].delayAsync(guarded.presentation.create(qsid.deviceId, qsid.sessionId, state))
+                     .flatMap(_ => pages.fold(Effect[F].unit)(_.expire()))
                }
            }
       _ <- Effect[F].delay {
