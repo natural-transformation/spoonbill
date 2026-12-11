@@ -8,6 +8,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
+import spoonbill.Qsid
 import spoonbill.effect.{Effect, Queue}
 import spoonbill.server.SessionAccessDenied
 import spoonbill.state.StateStorage
@@ -25,9 +26,9 @@ class GuardedUnclaimedPageSpec extends AnyFlatSpec with Matchers {
   private final class Case(
     val storage: Memory = new Memory(),
     resume: Option[() => Future[Unit]] = None,
-    registers: Boolean = false
+    lifetime: FiniteDuration = 10.seconds
   ) {
-    val f = new GuardedPageFixture(Some(storage), resume = resume, registers = registers)
+    val f = new GuardedPageFixture(Some(storage), lifetime, resume)
   }
   private def denied(): Future[Unit] = Future.failed(new SessionAccessDenied)
 
@@ -46,6 +47,20 @@ class GuardedUnclaimedPageSpec extends AnyFlatSpec with Matchers {
     // For good: past the cache of the states whose views have retired.
     storage.removed shouldBe empty
     f.opened.get() shouldBe 0
+  }
+
+  it should "lose it after the idle timeout of a session, whatever that is" in {
+    for (lifetime <- List(1.second, 3.minutes)) {
+      val c = new Case(lifetime = lifetime)
+      import c.*
+      val page = f.render()
+      f.advance(lifetime)
+      f.render()
+      storage.holds(page) shouldBe true
+      f.advance(1.nano)
+      f.render()
+      storage.holds(page) shouldBe false
+    }
   }
 
   it should "leave nothing behind, however many there are" in {
@@ -92,14 +107,30 @@ class GuardedUnclaimedPageSpec extends AnyFlatSpec with Matchers {
     for (_ <- 1 to 2) outcome(f.attach(page)) shouldBe "reload"
     (f.opened.get(), f.resumed.get()) shouldBe (0, 0)
     // A page that this server did not render, as after a restart.
-    outcome(f.attach(spoonbill.Qsid.of("guarded-page", "another"))) shouldBe "denied"
+    outcome(f.attach(Qsid.of("guarded-page", "another"))) shouldBe "denied"
+    f.resumed.get() shouldBe 1
+  }
+
+  it should "be told so only while it is among the newest 5000 such pages" in {
+    val c = new Case(resume = Some(() => denied()))
+    import c.*
+    val pages = Vector.fill(5001)(f.render())
+    f.advance(11.seconds)
+    Vector.fill(51)(f.render())
+    pages.count(storage.holds) shouldBe 0
+    List(pages(1), pages(5000)).map(page => outcome(f.attach(page))) shouldBe List("reload", "reload")
+    f.resumed.get() shouldBe 0
+    outcome(f.attach(pages.head)) shouldBe "denied"
     f.resumed.get() shouldBe 1
   }
 
   it should "keep its state when its host has registered it, since its view can be on another server" in {
-    val c = new Case(resume = Some(() => denied()), registers = true)
+    val c = new Case(resume = Some(() => denied()))
     import c.*
+    f.registering = Some(() => Future.unit)
     val page = f.render()
+    // It is registered once and stored once.
+    (f.registered.get(), storage.created.values.toList) shouldBe (1, List(1))
     f.sessions.freshPageRecords shouldBe 0
     f.advance(1.hour)
     f.render()
@@ -107,11 +138,19 @@ class GuardedUnclaimedPageSpec extends AnyFlatSpec with Matchers {
     outcome(f.attach(page)) shouldBe "view"
   }
 
+  it should "not be rendered when its host could not register it" in {
+    val c = new Case()
+    import c.*
+    f.registering = Some(() => Future.failed(new IllegalStateException("not registered")))
+    f.rendering(Qsid.of("guarded-page", "page")).value.exists(_.isFailure) shouldBe true
+    (f.registered.get(), storage.created.size, f.sessions.freshPageRecords) shouldBe (1, 0, 0)
+  }
+
   it should "leave no record when its state could not be stored" in {
     val c = new Case()
     import c.*
     storage.storing = () => Future.failed(new IllegalStateException("not stored"))
-    for (_ <- 1 to 3) f.rendering(spoonbill.Qsid.of("guarded-page", java.util.UUID.randomUUID().toString)).value.exists(_.isFailure) shouldBe true
+    for (n <- 1 to 3) f.rendering(Qsid.of("guarded-page", s"page-$n")).value.exists(_.isFailure) shouldBe true
     f.sessions.freshPageRecords shouldBe 0
   }
 
@@ -171,7 +210,7 @@ class GuardedUnclaimedPageSpec extends AnyFlatSpec with Matchers {
     outcome(attach) shouldBe "view"
   }
 
-  "A page whose guard refused it" should "connect again within a lifetime of that, as before" in {
+  "A page whose guard refused to open it" should "connect again within a lifetime of that, as before" in {
     val c = new Case()
     import c.*
     val page = f.render()
@@ -218,6 +257,36 @@ class GuardedUnclaimedPageSpec extends AnyFlatSpec with Matchers {
     outcome(again) shouldBe "view"
   }
 
+  it should "not be opened by another attach before the refused one has given its record back and ended" in {
+    val c = new Case()
+    import c.*
+    val page    = f.render()
+    var reads   = 0
+    var another = ""
+    f.opening = () => denied()
+    // The refused attach reads the clock when it takes the record, and when it gives it back.
+    f.readingClock = () => {
+      reads += 1
+      if (reads == 2) {
+        f.opening = () => Future.unit
+        another = outcome(f.attach(page))
+      }
+    }
+    outcome(f.attach(page)) shouldBe "denied"
+    f.readingClock = () => ()
+    (reads, another) shouldBe (2, "denied")
+    f.sessions.freshPageRecords shouldBe 1
+  }
+
+  it should "keep its record when its attach did not get the attachment" in {
+    // Every attach is refused at once when a session may not idle at all.
+    val c = new Case(lifetime = Duration.Zero)
+    import c.*
+    val page = f.render()
+    outcome(f.attach(page)) shouldBe "denied"
+    (f.opened.get(), f.sessions.freshPageRecords) shouldBe (0, 1)
+  }
+
   it should "lose its state also when the storage failed before the guard was opened" in {
     val c = new Case()
     import c.*
@@ -229,6 +298,20 @@ class GuardedUnclaimedPageSpec extends AnyFlatSpec with Matchers {
     f.advance(11.seconds)
     f.render()
     storage.holds(page) shouldBe false
+  }
+
+  "A page that its guard refused after it had opened it" should "keep its state as before, like a page whose view has closed" in {
+    val c = new Case()
+    import c.*
+    val page = f.render()
+    f.checking = () => denied()
+    outcome(f.attach(page)) shouldBe "denied"
+    (storage.removed.values.toList, f.sessions.freshPageRecords) shouldBe (List(1), 0)
+    f.advance(1.hour)
+    f.render()
+    storage.dropped shouldBe empty
+    f.checking = () => Future.unit
+    outcome(f.attach(page)) shouldBe "view"
   }
 
   "A second attach of a page whose first one runs" should "be refused and change nothing" in {
@@ -254,6 +337,13 @@ class GuardedUnclaimedPageSpec extends AnyFlatSpec with Matchers {
     outcome(f.attach(page, transport = PollAdmissionMachine.Transport.Poll)) shouldBe "reload"
     f.sessions.freshPageRecords shouldBe 1
     outcome(f.attach(page)) shouldBe "view"
+    // The poll does not start the lifetime of a page again.
+    val polled = f.render()
+    f.advance(9.seconds)
+    outcome(f.attach(polled, transport = PollAdmissionMachine.Transport.Poll)) shouldBe "reload"
+    f.advance(2.seconds)
+    f.render()
+    storage.holds(polled) shouldBe false
   }
 
   "A removal that fails" should "be reported, and tried again at a later render" in {

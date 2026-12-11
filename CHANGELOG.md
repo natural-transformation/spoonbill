@@ -25,14 +25,15 @@
   effect of the call, where the call itself threw before.
 - **The state of a guarded page that never connects.** With
   `SessionMode.CustomGuard`, the stored state of a page stayed in memory for
-  good when no view ever took it: the page never connected, as with a crawler,
-  or its guard refused it. Now a later render removes it, once the page has
-  waited for `sessionIdleTimeout` since it was rendered or last refused. The
-  state of an unguarded page goes the same way since 11.0.0. A page that
-  connects for the first time after that is told to reload. Two kinds of pages
-  keep their state as before: those in a storage other than
-  `StateStorage.ephemeral`, the default, or `StateStorage.apply`, and those
-  that `SessionAccessControl.prepareHttp` has registered, because their view
+  good when the page never connected, as with a crawler, or when its guard
+  refused to open it. Now it expires, as the state of an unguarded page does
+  since 11.0.0: once the page has waited for `sessionIdleTimeout` since it was
+  rendered, or since its guard last refused to open it, a later page render
+  removes the state. A page that connects after that reloads. So
+  `sessionIdleTimeout` is now also the time that a guarded page has for its
+  first connection. Nothing changes for a storage other than
+  `StateStorage.ephemeral`, the default, or `StateStorage.apply`, nor for a
+  page that `SessionAccessControl.prepareHttp` has registered, since its view
   can be on another server.
 
 ## 14.0.0 — 2026-12-10

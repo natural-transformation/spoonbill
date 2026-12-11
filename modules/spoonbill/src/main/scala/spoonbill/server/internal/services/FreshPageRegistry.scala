@@ -29,8 +29,8 @@ import spoonbill.web.PathAndQuery
  * process.
  *
  * @param keepGone
- *   for how many of the newest pages whose state has expired an attach is told
- *   to reload before it does anything else
+ *   how many pages whose state was removed the service remembers, the newest
+ *   ones. An attach of such a page is told to reload at once.
  */
 private[services] final class FreshPageRegistry[F[_]: Effect, S](
   storage: StateStorage[F, S],

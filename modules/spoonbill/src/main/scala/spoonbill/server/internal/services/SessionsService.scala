@@ -177,11 +177,11 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
              case legacy: LegacyStore => legacy.freshPages.store(qsid, state)
              case guarded: GuardedStore =>
                // A page that the host has registered can have its view on
-               // another server, so this one does not know when nothing has
+               // another server, so this server cannot know that nothing has
                // claimed it. Such a page has no record and does not expire.
-               guarded.freshPages.filterNot(_ => registered) match {
-                 case Some(pages) => pages.store(qsid, state)
-                 case None =>
+               guarded.freshPages match {
+                 case Some(pages) if !registered => pages.store(qsid, state)
+                 case _ =>
                    Effect[F].delayAsync(guarded.presentation.create(qsid.deviceId, qsid.sessionId, state)).map(_ => ())
                }
            }

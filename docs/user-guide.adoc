@@ -1050,13 +1050,15 @@ for the call. All this holds for a repository
 that one storage in one process uses alone. A deletion that another server has
 started is not waited for.
 
-A page that is rendered and never connects, for example because a crawler
-loaded it, does not keep its state in the built-in stores in memory. Once the
-page has waited for `sessionIdleTimeout`, a later render removes the state. A
-page that connects for the first time after that reloads. The same holds for a
-page whose custom guard refused it, from its last refusal on. Nothing is
-removed from a storage over a repository or a storage of your own, and nothing
-of a page that a custom guard has registered in `prepareHttp`.
+A page can be rendered and never connect, for example when a crawler loads it.
+The stores of `StateStorage.ephemeral` and `StateStorage.apply` do not keep the
+state of such a page for good. Once it has waited for `sessionIdleTimeout`, 60
+seconds by default, a later page render removes its state. If the page connects
+after that, it reloads. The same holds for a page that a custom guard refuses
+to open; its time starts again at each refusal. A storage over a repository, or
+one of your own, keeps these states, and every storage keeps the state of a
+page that the guard has registered in `prepareHttp`. Browser authentication has
+its own store and its own limits.
 
 === Development and render scheduling
 

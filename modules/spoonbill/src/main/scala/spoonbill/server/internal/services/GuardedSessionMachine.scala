@@ -19,10 +19,10 @@ private[spoonbill] object GuardedSessionMachine {
   enum Admission  { case Open, Denied                   }
   enum Terminal   { case Pending, Signalled             }
   /**
-   * What the attach has of the stored state of its page. `Claimed`: the
-   * fresh-page record, so that the state cannot expire, and not the state yet.
-   * An attach that ends so gives the record back. `Acquired`: the state, which
-   * the teardown removes.
+   * What the attach has of the stored state of its page. `Claimed`: it took
+   * the fresh-page record, so the state cannot expire, but it does not have
+   * the state yet. If it ends now, it gives the record back. `Acquired`: it
+   * has the state, and the teardown removes it.
    */
   enum Storage    { case Unacquired, Claimed, Acquired  }
   enum Stage {

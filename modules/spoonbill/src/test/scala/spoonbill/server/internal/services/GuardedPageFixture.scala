@@ -3,7 +3,7 @@ package spoonbill.server.internal.services
 import avocet.dsl.*
 import avocet.dsl.html.*
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
@@ -29,38 +29,44 @@ import spoonbill.web.{PathAndQuery, Request}
  *   the bootstrap storage of the guard
  * @param resume
  *   what `resume` of the guard answers for a page without a local state
- * @param registers
- *   whether the guard registers each page that is rendered
  */
 private[services] final class GuardedPageFixture(
   storage: Option[StateStorage[Future, Int]],
   lifetime: FiniteDuration = 10.seconds,
-  resume: Option[() => Future[Unit]] = None,
-  registers: Boolean = false
+  resume: Option[() => Future[Unit]] = None
 ) {
   import GuardedPageFixture.*
   private given Effect[Future] = Effect.futureEffect
 
   val worker  = new Worker
   val reports = new Reports
-  /** How often a guard was asked to open a page, and to resume one. */
-  val opened, resumed = new AtomicInteger()
+  /** How often a guard was asked to open a page, to resume one, and to register one. */
+  val opened, resumed, registered = new AtomicInteger()
 
-  /** What an attach waits for while its guard opens. */
-  @volatile var opening: () => Future[Unit] = () => Future.unit
-  private val nanos                         = new java.util.concurrent.atomic.AtomicLong()
+  /** What an attach waits for while its guard opens, and at each check of an opened guard. */
+  @volatile var opening, checking: () => Future[Unit] = () => Future.unit
+
+  /** How the guard registers a page that is rendered, if it does. */
+  @volatile var registering: Option[() => Future[Unit]] = None
+
+  /** Runs when the service reads the clock of the records. */
+  @volatile var readingClock: () => Unit = () => ()
+  private val nanos                      = new AtomicLong()
 
   private def guard: SessionGuard[Future, Int] = new SessionGuard[Future, Int] {
     val applicationStateInitialization: ApplicationStateInitialization[Future] =
       ApplicationStateInitialization.Retained[Future]()
-    def authorize(state: Int): Future[Unit] = Future.unit
+    def authorize(state: Int): Future[Unit] = checking()
     def connected(state: Int): Future[Int]  = Future.successful(state)
     def close(): Future[Unit]               = Future.unit
   }
   private val control = new SessionAccessControl[Future, Int] {
     def authorizeHttp(request: Request.Head, state: Int): Future[Unit] = Future.unit
     override def prepareHttp(qsid: Qsid, request: Request.Head, state: Int): Option[Future[Unit]] =
-      Option.when(registers)(Future.unit)
+      registering.map { register =>
+        registered.incrementAndGet()
+        register()
+      }
     def open(qsid: Qsid, request: Request.Head, connection: ConnectionId): Future[SessionGuard[Future, Int]] = {
       opened.incrementAndGet()
       opening().map(_ => guard)(ExecutionContext.parasitic)
@@ -86,7 +92,7 @@ private[services] final class GuardedPageFixture(
     new PageService(config),
     requiredTiming = Some(NoTimer),
     idleTiming = Some(NoTimer),
-    nanoTime = () => nanos.get(),
+    nanoTime = () => { readingClock(); nanos.get() },
     drainTiming = Some(NoTimer)
   )
 
@@ -167,10 +173,9 @@ private[services] object GuardedPageFixture {
   final class Memory(capacity: Int = 5000)(using Effect[Future]) extends StateStorage[Future, Int] {
     private val underlying = new StateStorage.DefaultStateStorage[Future, Int](capacity, allowDevMode = false)
     val reads              = new AtomicInteger()
-    val removed, dropped   = TrieMap.empty[String, Int]
+    val created, removed, dropped                   = TrieMap.empty[String, Int]
     @volatile var dropping: () => Unit              = () => ()
-    @volatile var storing: () => Future[Unit]       = () => Future.unit
-    @volatile var reading: () => Future[Unit]       = () => Future.unit
+    @volatile var storing, reading: () => Future[Unit] = () => Future.unit
     override private[spoonbill] def localToProcess: Boolean = true
     private def count(table: TrieMap[String, Int], session: SessionId): Unit = {
       table.updateWith(session.value)(n => Some(n.getOrElse(0) + 1))
@@ -184,8 +189,10 @@ private[services] object GuardedPageFixture {
       reads.incrementAndGet()
       underlying.get(device, session)
     }
-    def create(device: DeviceId, session: SessionId, state: Int): Future[StateManager[Future]] =
+    def create(device: DeviceId, session: SessionId, state: Int): Future[StateManager[Future]] = {
+      count(created, session)
       storing().flatMap(_ => underlying.create(device, session, state))(ExecutionContext.parasitic)
+    }
     def remove(device: DeviceId, session: SessionId): Unit = {
       count(removed, session)
       underlying.remove(device, session)

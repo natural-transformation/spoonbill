@@ -477,7 +477,8 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
    * Takes the fresh-page record of the page, so that its state cannot expire
    * while this attach runs. It comes before the first look into the storage,
    * and after the attachment: no other attach of the page runs. The answer is
-   * no for a page whose state has expired: it is told to reload.
+   * no for a page whose state was removed, or is being removed: it is told to
+   * reload.
    */
   private def claimPage(): F[Boolean] = Effect[F].delay {
     import SessionRegistryMachine.FreshClaim

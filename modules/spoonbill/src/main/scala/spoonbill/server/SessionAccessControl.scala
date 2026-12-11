@@ -15,7 +15,8 @@ trait SessionAccessControl[F[_], S] {
 
   /**
    * Optional durable registration of the server-generated bootstrap before the
-   * HTTP response can direct its first socket to another serving node.
+   * HTTP response can direct its first socket to another serving node. A page
+   * that is registered keeps its stored state here until it connects here.
    */
   def prepareHttp(qsid: Qsid, request: Request.Head, state: S): Option[F[Unit]] = None
   def open(qsid: Qsid, request: Request.Head, connectionId: ConnectionId): F[SessionGuard[F, S]]

@@ -10,11 +10,11 @@ import scala.collection.immutable.TreeMap
  * An unguarded page has a fresh-page record: reserved while its state is
  * stored, made when the state is stored, and taken once by the attach of its
  * session. A write that fails or is cancelled ends the reservation.
- * A page of a custom guard has one too, if its storage is local to this
- * process. Its attach gives the record back when it ends before it has
- * acquired the state, for example because its guard refused it.
- * It is positive evidence that the stored state is the one that the page
- * shows. A record ends in one of three steps of this one state, so only one
+ * The record is positive evidence that the stored state is the one that the
+ * page shows. A page of a custom guard has a record too, if its storage is
+ * local to this process. Its attach gives the record back when it ends before
+ * it has acquired the state, for example because its guard refused to open the
+ * page. A record ends in one of three steps of this one state, so only one
  * can win: a claim takes it, or an expiry takes it at a later render, or the
  * removal of its state ends it. A claimed record cannot expire, and a record
  * whose state is being removed refuses every claim.
@@ -193,7 +193,7 @@ private[spoonbill] object SessionRegistryMachine {
     }
 
   /**
-   * An unguarded attach claims the record of its session. A record within its
+   * An attach claims the record of its session. A record within its
    * lifetime is taken. An expired one is taken only with `takeExpired`: a poll
    * leaves it where it is, so that the expiry can end it. The age is checked
    * here, so the answer does not depend on other renders.

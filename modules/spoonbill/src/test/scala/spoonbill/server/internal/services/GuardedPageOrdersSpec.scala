@@ -8,8 +8,8 @@ import spoonbill.effect.{Effect, Queue}
 import spoonbill.server.SessionAccessDenied
 
 /**
- * The life of one page of a custom guard, in every order of seven steps. A
- * small model says what each step does. Its one rule beside the rules of
+ * The life of one page of a custom guard, in every order of six steps out of
+ * seven kinds. A small model says what each step does. Its one rule beside the rules of
  * before: a render drops the state of a page whose lifetime is over, unless an
  * attach of the page runs or one has acquired the state.
  */
@@ -40,8 +40,20 @@ class GuardedPageOrdersSpec extends AnyFlatSpec with Matchers {
   /**
    * @param age
    *   how long the page has waited for an attach, or none when nothing can expire
+   * @param held
+   *   whether the attach that opens took the record of the page
+   * @param retired
+   *   whether the page had a view that closed
+   * @param gone
+   *   whether the state of the page has expired
    */
-  private final case class Model(attach: Attach, age: Option[FiniteDuration], held: Boolean, gone: Boolean) {
+  private final case class Model(
+    attach: Attach,
+    age: Option[FiniteDuration],
+    held: Boolean = false,
+    retired: Boolean = false,
+    gone: Boolean = false
+  ) {
     def enabled: Vector[Step] = Vector(Step.Lifetime, Step.Moment, Step.Render, Step.Connect) ++ (attach match {
       case Attach.Away    => Vector.empty
       case Attach.Opening => Vector(Step.Open, Step.Refuse)
@@ -55,13 +67,13 @@ class GuardedPageOrdersSpec extends AnyFlatSpec with Matchers {
       case Step.Connect                          => (copy(attach = Attach.Opening, age = None, held = age.nonEmpty), "waits")
       case Step.Open                             => (copy(attach = Attach.Viewed, held = false), "view")
       case Step.Refuse => (copy(attach = Attach.Away, age = Option.when(held)(Duration.Zero), held = false), "denied")
-      case Step.Close    => (copy(attach = Attach.Away), "")
+      case Step.Close    => (copy(attach = Attach.Away, retired = true), "")
       case Step.Lifetime => (copy(age = age.map(_ + 11.seconds)), "")
       case Step.Moment   => (copy(age = age.map(_ + 4.seconds)), "")
       case Step.Render   => if (age.exists(_ > 10.seconds)) (copy(age = None, gone = true), "") else (this, "")
     }
   }
-  private val rendered = Model(Attach.Away, Some(Duration.Zero), held = false, gone = false)
+  private val rendered = Model(Attach.Away, Some(Duration.Zero))
 
   /** One service and one page of it, for one order of the steps. */
   private final class Run {
@@ -118,7 +130,7 @@ class GuardedPageOrdersSpec extends AnyFlatSpec with Matchers {
     count should be > 5000
   }
 
-  it should "leave no state behind without a view, a running attach or a record, in every order" in {
+  it should "leave no state behind but that of an attach, a view or a view that closed, in every order" in {
     for (order <- orders(5)) withClue(s"${order.mkString(", ")}: ") {
       val run = new Run
       order.foreach(run(_))
@@ -127,8 +139,7 @@ class GuardedPageOrdersSpec extends AnyFlatSpec with Matchers {
       run.f.advance(11.seconds)
       run.f.render()
       run.f.sessions.freshPageRecords shouldBe 1
-      val retired = run.storage.removed.contains(run.page.sessionId.value)
-      run.storage.holds(run.page) shouldBe (model.attach != Attach.Away || retired)
+      run.storage.holds(run.page) shouldBe (model.attach != Attach.Away || model.retired)
     }
   }
 }
