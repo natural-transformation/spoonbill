@@ -6,6 +6,7 @@
 const assert = require('node:assert/strict');
 const {setTimeout: pause} = require('node:timers/promises');
 const {scenarios, decodeOps, sortOps} = require('./renderer-acceptance-cases.cjs');
+const {checkPagePolicy} = require('./browser-page-policy.cjs');
 assert.ok(process.env.PLAYWRIGHT_DRIVER_PATH, 'Use nix develop .#browser');
 assert.ok(process.env.SPOONBILL_F2_ORIGIN, 'Start through scripts/test-renderer-acceptance.sh');
 const {chromium, webkit} = require(process.env.PLAYWRIGHT_DRIVER_PATH);
@@ -20,7 +21,8 @@ function selection(name, all) {
 }
 const engines = selection('SPOONBILL_F2_ENGINES', ['chromium', 'webkit']);
 const idModes = selection('SPOONBILL_F2_ID_MODES', ['plain', 'preset']);
-const cases = selection('SPOONBILL_F2_SCENARIOS', [...Object.keys(scenarios), 'bootstrap']);
+const policies = {'csp': 'example', 'csp-polling': 'example', 'csp-report': 'report-only', 'csp-eval': 'eval'};
+const cases = selection('SPOONBILL_F2_SCENARIOS', [...Object.keys(scenarios), 'bootstrap', ...Object.keys(policies)]);
 const fault = selection('SPOONBILL_F2_FAULT', ['none', 'truncate-names'])[0];
 
 async function control(context, command, timeout = 10000) {
@@ -157,6 +159,37 @@ async function checkBootstrap(page, ids) {
   assert.notEqual(await colour('entity'), styled);
 }
 
+async function checkPolicy(page, scenario) {
+  const mode = policies[scenario];
+  const polling = scenario === 'csp-polling';
+  let sockets = 0, polls = 0, posts = 0;
+  page.on('websocket', () => sockets++);
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname;
+    if (/^\/bridge\/long-polling\/[^/]+\/subscribe$/.test(path)) polls++;
+    if (/^\/bridge\/long-polling\/[^/]+\/publish$/.test(path)) posts++;
+  });
+
+  async function checkDocument(response) {
+    await checkPagePolicy(response, mode, false, 'window.__f2Marker=true');
+    await page.waitForFunction(() => window.Spoonbill?.ready === true);
+    assert.equal(await page.evaluate(() => window.__f2Marker === true), mode === 'report-only');
+  }
+
+  await checkDocument(await page.goto(origin));
+  await page.click('#advance');
+  await page.waitForFunction(() => document.querySelector('#stage').textContent === '1');
+  assert.equal(sockets, polling ? 0 : 1);
+  assert.equal(polls > 0, polling);
+  assert.equal(posts > 0, polling);
+
+  await page.click('#eval');
+  const status = await waitStatus(page.context(), s => s.evals.length > 0, 'evalJs must return promptly');
+  assert.deepEqual(status.evals, [mode === 'example' ? 'failed' : '42']);
+  // The shared response check rejects reuse, including on a reload with the same device cookie.
+  await checkDocument(await page.reload());
+}
+
 async function exercise(browser, engine, scenario, ids) {
   const context = await browser.newContext();
   const errors = [], frames = [], sockets = [];
@@ -168,9 +201,10 @@ async function exercise(browser, engine, scenario, ids) {
     page.setDefaultTimeout(10000);
     page.setDefaultNavigationTimeout(10000);
     page.on('pageerror', error => errors.push(`pageerror ${clip(error.message)}`));
-    if (scenario === 'bootstrap') {
-      phase = 'mounted-bootstrap';
-      await checkBootstrap(page, ids);
+    if (scenario === 'bootstrap' || policies[scenario]) {
+      phase = scenario;
+      if (scenario === 'bootstrap') await checkBootstrap(page, ids);
+      else await checkPolicy(page, scenario);
       assert.deepEqual(errors, []);
       console.log(JSON.stringify({engine, scenario, ids, result: 'pass'}));
       return;

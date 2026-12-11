@@ -19,9 +19,7 @@ repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 test_root="$(mktemp -d "${TMPDIR:-/tmp}/spoonbill-browser-auth-v4.XXXXXX")"
 server_pid=''
-cleanup() {
-  local status=$?
-  trap - EXIT INT TERM
+stop_server() {
   if [[ -n "$server_pid" ]]; then
     kill -TERM "$server_pid" 2>/dev/null || true
     for attempt in {1..150}; do
@@ -30,7 +28,13 @@ cleanup() {
     done
     kill -KILL "$server_pid" 2>/dev/null || true
     wait "$server_pid" 2>/dev/null || true
+    server_pid=''
   fi
+}
+cleanup() {
+  local status=$?
+  trap - EXIT INT TERM
+  stop_server
   if [[ "$status" -ne 0 && -f "$test_root/server.log" ]]; then cat "$test_root/server.log" >&2; fi
   rm -rf -- "$test_root"
   exit "$status"
@@ -58,18 +62,21 @@ process.stdout.write(lines[0]);
 NODE
 )"
 fi
-port="$(node -e 'const net = require("node:net"); const server = net.createServer(); server.listen(0, "127.0.0.1", () => { console.log(server.address().port); server.close(); });')"
-export SPOONBILL_AUTH_ORIGIN="http://localhost:$port"
 export SPOONBILL_AUTH_DELIVERY_LIMIT=1
-server_args=("$port")
-if [[ "${SPOONBILL_AUTH_PROVIDER:-memory}" == jdbc ]]; then
-  # A fresh owned namespace in the caller's disposable PostgreSQL instance.
-  export SPOONBILL_AUTH_SCHEMA="example_$(node -e 'process.stdout.write(require("node:crypto").randomUUID().replaceAll("-", ""))')"
-  server_args+=(--initialize)
-fi
-java -Xms128m -Xmx512m -cp "$classpath" "$server_main" "${server_args[@]}" > "$test_root/server.log" 2>&1 &
-server_pid=$!
-node <<'NODE'
+run_suite() {
+  local policy="$1" port
+  port="$(node -e 'const net = require("node:net"); const server = net.createServer(); server.listen(0, "127.0.0.1", () => { console.log(server.address().port); server.close(); });')"
+  export SPOONBILL_AUTH_ORIGIN="http://localhost:$port"
+  local server_args=("$port")
+  if [[ "${SPOONBILL_AUTH_PROVIDER:-memory}" == jdbc ]]; then
+    # A fresh owned namespace in the caller's disposable PostgreSQL instance.
+    export SPOONBILL_AUTH_SCHEMA="example_$(node -e 'process.stdout.write(require("node:crypto").randomUUID().replaceAll("-", ""))')"
+    server_args+=(--initialize)
+  fi
+  if [[ "$policy" == strict ]]; then server_args+=(--strict-csp); fi
+  java -Xms128m -Xmx512m -cp "$classpath" "$server_main" "${server_args[@]}" > "$test_root/server.log" 2>&1 &
+  server_pid=$!
+  node <<'NODE'
 const {setTimeout: pause} = require('node:timers/promises');
 (async () => {
   const deadline = Date.now() + 45000;
@@ -83,5 +90,9 @@ const {setTimeout: pause} = require('node:timers/promises');
   throw new Error('The public example did not become ready within its startup bound');
 })().catch(error => { console.error(error.message); process.exitCode = 1; });
 NODE
-nix develop .#browser --no-write-lock-file --command \
-  timeout --kill-after=10s 390s node misc/browser-auth-native-tests.cjs
+  nix develop .#browser --no-write-lock-file --command \
+    timeout --kill-after=10s 390s node misc/browser-auth-native-tests.cjs "$policy"
+  stop_server
+}
+run_suite off
+if [[ "${SPOONBILL_AUTH_PROVIDER:-memory}" == memory ]]; then run_suite strict; fi

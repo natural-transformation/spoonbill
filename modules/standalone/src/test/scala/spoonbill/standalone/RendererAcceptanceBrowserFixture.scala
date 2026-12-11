@@ -15,6 +15,7 @@ import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Reporter, Stream}
 import spoonbill.http.io.ServerSocket
 import spoonbill.server.{
+  ContentSecurityPolicy,
   HttpRequest,
   HttpResponse,
   spoonbillService,
@@ -181,6 +182,17 @@ object RendererAcceptanceBrowserFixture {
       SpoonbillServiceConfig[Future, Int, Any](
         stateLoader = StateLoader.default(0),
         document = RendererAcceptanceDocuments.document(scenario, counters),
+        webSocketEnabled = scenario != "csp-polling",
+        contentSecurityPolicy = scenario match {
+          case "csp" | "csp-polling" | "csp-report" | "csp-eval" =>
+            Some { nonce =>
+              val eval = if (scenario == "csp-eval") " 'unsafe-eval'" else ""
+              val policy = s"script-src 'self' ${nonce.source}$eval; object-src 'none'; base-uri 'self'"
+              if (scenario == "csp-report") ContentSecurityPolicy.reportOnly(policy)
+              else ContentSecurityPolicy.enforced(policy)
+            }
+          case _ => None
+        },
         rootPath = root,
         connectionLostWidget =
           if (mounted) RendererAcceptanceDocuments.bootstrapNotice

@@ -4,7 +4,7 @@ import avocet.{Id, RenderContext, StatefulRenderContext, XmlNs}
 import spoonbill.Context.Binding
 import spoonbill.Qsid
 import spoonbill.effect.Effect
-import spoonbill.server.SpoonbillServiceConfig
+import spoonbill.server.{ScriptNonce, SpoonbillServiceConfig}
 import spoonbill.server.internal.NoticeRenderContext
 import spoonbill.server.internal.services.PageService.UpgradeHeadRenderContextProxy
 
@@ -19,7 +19,7 @@ final class PageService[F[_]: Effect, S, M](config: SpoonbillServiceConfig[F, S,
     PageService.scriptString(rc.forWidgetDecoder, escapeHtml = false)
   }
 
-  def appendScripts(rc: RenderContext[_], qsid: Qsid): Unit = {
+  def appendScripts(rc: RenderContext[_], qsid: Qsid, nonce: Option[ScriptNonce] = None): Unit = {
     val rp = config.rootPath
     val heartbeat: String = {
       val interval = config.heartbeatInterval.toMillis
@@ -45,9 +45,11 @@ final class PageService[F[_]: Effect, S, M](config: SpoonbillServiceConfig[F, S,
       s"window['kfg']={sid:'${qsid.sessionId.value}',r:'$mount',clw:'$clw',heartbeat:$heartbeat$presetIds$wsFlag$wsProtocolsFlag$wsCompressionFlag$authFlag$replacementFlag$pollWait}"
 
     rc.openNode(XmlNs.html, "script")
+    nonce.foreach(n => rc.setAttr(XmlNs.html, "nonce", n.value))
     rc.addTextNode(kfg)
     rc.closeNode("script")
     rc.openNode(XmlNs.html, "script")
+    nonce.foreach(n => rc.setAttr(XmlNs.html, "nonce", n.value))
     rc.setAttr(XmlNs.html, name = "src", (rp / "static/spoonbill-client.min.js").mkString)
     rc.setAttr(XmlNs.html, name = "defer", "")
     rc.closeNode("script")
@@ -67,10 +69,14 @@ final class PageService[F[_]: Effect, S, M](config: SpoonbillServiceConfig[F, S,
       override def addMisc(misc: B): Unit           = k(proxy, misc)
     }
 
-  def setupStatelessProxy(rc: RenderContext[B], qsid: Qsid): RenderContext[Binding[F, S, M]] =
+  def setupStatelessProxy(
+    rc: RenderContext[B],
+    qsid: Qsid,
+    nonce: Option[ScriptNonce] = None
+  ): RenderContext[Binding[F, S, M]] =
     new UpgradeHeadRenderContextProxy[B] { proxy =>
       val underlyingRenderContext: RenderContext[B] = rc
-      def upgradeHead(): Unit                       = appendScripts(rc, qsid)
+      def upgradeHead(): Unit                       = appendScripts(rc, qsid, nonce)
     }
 }
 

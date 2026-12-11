@@ -14,6 +14,7 @@ import spoonbill.server.{
   BrowserSessionToken,
   HttpRequest,
   HttpResponse,
+  ScriptNonce,
   SessionAccessDenied,
   WebSocketRequest,
   WebSocketResponse
@@ -179,7 +180,10 @@ private[spoonbill] final class AuthenticationCompletionService[F[_]: Effect](
    * delivers a credential, activates a session, or invokes an application
    * loader.
    */
-  def replacementBootstrap(request: HttpRequest[F]): F[Option[HttpResponse[F]]] =
+  def replacementBootstrap(
+    request: HttpRequest[F],
+    nonce: Option[ScriptNonce] = None
+  ): F[Option[HttpResponse[F]]] =
     (config.replacement, replacementRequest(request, None)) match {
       case (Some(replacement), Some(bound)) if request.method == Request.Method.Get =>
         F.delayAsync(replacement.pending(bound)).flatMap {
@@ -190,9 +194,10 @@ private[spoonbill] final class AuthenticationCompletionService[F[_]: Effect](
               .replace("\"", "&quot;")
               .replace("<", "&lt;")
             val logout = (rootPath + "auth/logout").replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;")
+            val nonceAttr = nonce.fold("")(n => s""" nonce="${n.value}"""")
             HttpResponse(
               Response.Status.Ok,
-              s"""<!doctype html><html><head><meta charset="utf-8"><title>Restoring session</title></head><body><p id="spoonbill-recovery-status">Restoring your secure session…</p><form method="post" action="$logout"><button>Sign in again</button></form><script src="$script" defer></script></body></html>""",
+              s"""<!doctype html><html><head><meta charset="utf-8"><title>Restoring session</title></head><body><p id="spoonbill-recovery-status">Restoring your secure session…</p><form method="post" action="$logout"><button>Sign in again</button></form><script$nonceAttr src="$script" defer></script></body></html>""",
               noStore :+ ("Content-Type" -> "text/html; charset=utf-8")
             ).map(Some(_))
         }

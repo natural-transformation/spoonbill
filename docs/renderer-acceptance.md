@@ -25,13 +25,13 @@ line, as for `test-sensitive-acknowledgement.sh`.
 | File | Role |
 | --- | --- |
 | `modules/standalone/src/test/scala/spoonbill/standalone/RendererAcceptanceBrowserFixture.scala` | Loopback service. Each run is a fresh, unguarded `spoonbillService`. |
-| `modules/standalone/src/test/scala/spoonbill/standalone/RendererAcceptanceDocuments.scala` | The four synthetic pages and their handler counters. |
+| `modules/standalone/src/test/scala/spoonbill/standalone/RendererAcceptanceDocuments.scala` | The synthetic pages, connection-lost notice and handler counters. |
 | `modules/standalone/src/test/scala/avocet/RendererCollisionWitnesses.scala` | Avocet's fixed collision witnesses. The fixture refuses to start unless they still collide in the resolved avocet-core JAR. |
 | `misc/renderer-acceptance-native-tests.cjs` | Browser runner. |
 | `misc/renderer-acceptance-cases.cjs` | Expected server ids, attributes, styles, text and patch operations. |
 | `scripts/test-renderer-acceptance.sh` | Owned-process runner and fault probe. |
 
-## What each run does
+## What the four DOM patch cases do
 
 The service is unguarded, so the browser keeps the parsed server-rendered page
 as its baseline. The first event-driven patch therefore addresses parsed nodes.
@@ -62,7 +62,7 @@ made on a detached element. That serialization must be non-empty. WebKit
 re-quotes `'x'` as `"x"`, so a raw string comparison would test serialization,
 not separation.
 
-## Cases
+## DOM patch cases
 
 | Case | Data | Required observation |
 | --- | --- | --- |
@@ -74,6 +74,24 @@ not separation.
 Each case runs with the default ids and with `presetIds = true`. With preset
 ids every parsed element must carry `k` equal to its last server id segment;
 the server writes it after the styles.
+
+## Page startup cases
+
+These scenarios also run in both engines and with both id modes.
+
+- `bootstrap` serves the page at `/a&b/`. The fixture removes the mount prefix
+  for HTTP and WebSocket requests. The browser checks the bundle and bridge
+  paths, submits a form and clicks a button before disconnecting to show the
+  real connection-lost notice. The test checks its text, attributes, raw data
+  block, textarea, CSS selectors and migration cases. The client still decodes
+  a literal `&lt;` inside a CSS string.
+- `csp` and `csp-polling` enforce the user guide's policy on a WebSocket and
+  forced long polling. The response header and both framework scripts must
+  share a fresh nonce on navigation and reload. The application marker must
+  stay blocked, a click must update the page and `evalJs` must fail promptly.
+- `csp-report` uses that policy in report-only mode. The marker runs and
+  `evalJs` succeeds. In `csp-eval` the enforced policy additionally allows
+  `'unsafe-eval'`. The marker remains blocked and `evalJs` succeeds.
 
 ## Discovered defect: preset ids and text after an element (fixed)
 

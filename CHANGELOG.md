@@ -2,7 +2,20 @@
 
 ## Unreleased
 
-### Next major release
+### 15.0 development
+
+- **Content Security Policy.** Set `SpoonbillServiceConfig.contentSecurityPolicy`
+  to build enforced or report-only headers, or both, with a fresh nonce per
+  HTML response. Spoonbill gives it only to its own startup and recovery
+  scripts. Check application scripts and `evalJs` before enforcing a policy.
+  See [Content Security Policy in the user guide](docs/user-guide.adoc#content-security-policy).
+- **Upgrade all Spoonbill modules together and recompile.** Even with the
+  default `None`, the new final parameter changes the JVM signatures of the
+  `SpoonbillServiceConfig` constructor, `apply` and `copy`. Old binaries can
+  fail with `NoSuchMethodError`. Ordinary construction still works after
+  recompilation. Add a 24th field to positional pattern matches and update
+  code that expects `productArity` to be 23. Both this change and the notice
+  migration below are for 15.0 and are excluded from 14.0.1.
 
 - **Mount paths and connection-lost notices.** Spoonbill now escapes both
   values in the page's configuration script. An apostrophe or line break in

@@ -67,7 +67,10 @@ case class SpoonbillServiceConfig[F[_], S, M](
   // How long a long poll waits for a frame at most before it is answered with
   // 204. Never more than half of sessionIdleTimeout. A proxy whose read timeout
   // is shorter than this wait breaks long polling: set this below it.
-  longPollingWait: FiniteDuration = 15.seconds
+  longPollingWait: FiniteDuration = 15.seconds,
+  // Built once per rendered or recovery document. Only Spoonbill's bootstrap
+  // scripts receive this nonce. A builder failure fails the page request.
+  contentSecurityPolicy: Option[ScriptNonce => ContentSecurityPolicy] = None
 )(implicit val executionContext: ExecutionContext) {
   // The constructor runs for `apply`, `new` and `copy`, so a configuration
   // with a heartbeat limit below 2 fails when it is built.

@@ -249,6 +249,20 @@ env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --comm
   bash scripts/test-browser-auth.sh
 ```
 
+The memory suite runs twice, first with the default configuration, then with
+`--strict-csp` on the example's `Main`. The latter sets
+`script-src 'nonce-…' 'strict-dynamic'`. The password flow counts assignments to
+`window.kfg` and `window.Spoonbill` from before the first script. Sign-in and a
+cut WebSocket must each replace the head in the same document, leave both
+counts at one and allow a protected action after reconnect.
+
+The second-tab flow checks the policy and script tags in the actual recovery
+document before releasing the recovery POST. With the strict policy it also
+requests a separate recovery document and serves it in an isolated browser
+context with just the script nonce removed. The browser must block the script
+before it attempts recovery. Each original document, including the two
+recovery responses, must have a distinct nonce.
+
 Replacement delivery can use `/auth/complete` or checked `/auth/recover` when
 the predecessor closes before sending its completion control. Cookie-loss
 injection therefore captures one real 204/new HttpOnly cookie on either path.
@@ -279,6 +293,10 @@ it from the default shell; it starts the `.#browser` shell itself:
 env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --command \
   bash scripts/test-zio-http-browser-auth.sh
 ```
+
+The fixture enforces the user guide's example policy. The runner matches
+the initial navigation's header nonce to both scripts in that response body
+before looking at the live view, where a reset replaces the scripts.
 
 The fixture submits an invalid password before the valid one, inserting an error
 banner before the setup controls. It checks that the authentication reconnect

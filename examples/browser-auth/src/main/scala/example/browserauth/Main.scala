@@ -24,7 +24,7 @@ import scala.concurrent.duration.*
 import scala.util.{Failure, Success, Try, Using}
 import spoonbill.pekko.{pekkoHttpService, PekkoHttpServerConfig}
 import spoonbill.security.CredentialVault
-import spoonbill.server.SessionAccessDenied
+import spoonbill.server.{ContentSecurityPolicy, SessionAccessDenied}
 import spoonbill.state.javaSerialization.*
 
 /**
@@ -64,8 +64,8 @@ object Main {
   }
 
   def main(args: Array[String]): Unit = {
-    val positional = args.filterNot(_ == "--initialize")
-    require(positional.length <= 1, "Use [port] [--initialize]")
+    val positional = args.filterNot(arg => arg == "--initialize" || arg == "--strict-csp")
+    require(positional.length <= 1, "Use [port] [--initialize] [--strict-csp]")
     val port = positional.headOption.fold(8080)(_.toInt)
     require(port > 0 && port <= 65535, "Port must be between 1 and 65535")
     val provider = sys.env.getOrElse("SPOONBILL_AUTH_PROVIDER", "memory")
@@ -194,7 +194,13 @@ object Main {
         case None => accounts.initialize()
       }
       initialize.onComplete(result => initialized.tryComplete(result))(ExecutionContext.parasitic)
-      val service = pekkoHttpService(application.config).apply(PekkoHttpServerConfig(maxRequestBodySize = 64 * 1024))
+      val config =
+        if (args.contains("--strict-csp"))
+          application.config.copy(contentSecurityPolicy = Some { nonce =>
+            ContentSecurityPolicy.enforced(s"script-src ${nonce.source} 'strict-dynamic'")
+          })
+        else application.config
+      val service = pekkoHttpService(config).apply(PekkoHttpServerConfig(maxRequestBodySize = 64 * 1024))
       val denied = ExceptionHandler { case _: SessionAccessDenied =>
         complete(
           HttpResponse(

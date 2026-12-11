@@ -21,7 +21,11 @@ import spoonbill.state.javaSerialization.*
 object RendererAcceptanceDocuments {
 
   val scenarios: Set[String] =
-    Set("long-names", "collisions", "encoding", "first-patch", "bootstrap", "resume", "resume-heartbeat", "resume-long", "resume-unicode", "resume-unicode-query")
+    Set(
+      "long-names", "collisions", "encoding", "first-patch", "bootstrap",
+      "csp", "csp-polling", "csp-report", "csp-eval",
+      "resume", "resume-heartbeat", "resume-long", "resume-unicode", "resume-unicode-query"
+    )
 
   /** Handler invocations observed by the service; read through the status control. */
   final class Counters {
@@ -31,7 +35,7 @@ object RendererAcceptanceDocuments {
     val component = new AtomicInteger()
     // The stages whose `resume-act` handler ran, in order.
     val clicks = new java.util.concurrent.ConcurrentLinkedQueue[Integer]()
-    // The results of the `resume-eval` command, in order: the result, or `failed`.
+    // The results of evalJs commands, in order: the result, or `failed`.
     val evals = new java.util.concurrent.ConcurrentLinkedQueue[String]()
     def json: String = {
       val ran     = clicks.toArray.mkString(",")
@@ -141,6 +145,18 @@ object RendererAcceptanceDocuments {
       p(id := "stage", stage.toString),
       button(id := "submit", AttrDef("type") := "submit", "Submit"),
       event("submit")(access => access.transition(_ + 2))
+    )
+
+  private def evalButton(counters: Counters, name: String, code: String): Node =
+    button(
+      id := name,
+      "Eval",
+      event("click") { access =>
+        access.evalJs(code).transform { result =>
+          counters.evals.add(result.fold(_ => "failed", identity))
+          scala.util.Success(())
+        }(scala.concurrent.ExecutionContext.parasitic)
+      }
     )
 
   private def frame(counters: Counters, stage: Int, scenario: Node): Node =
@@ -270,18 +286,7 @@ object RendererAcceptanceDocuments {
       ),
       // A command whose code pauses long polling: its result must still reach
       // the server, once (the review of PR 39 at 17fd8ee0, finding 3).
-      button(
-        id := "resume-eval",
-        "Eval",
-        event("click") { access =>
-          access
-            .evalJs("window.Spoonbill.disconnect(); 42")
-            .transform { result =>
-              counters.evals.add(result.fold(_ => "failed", identity))
-              scala.util.Success(())
-            }(scala.concurrent.ExecutionContext.parasitic)
-        }
-      )
+      evalButton(counters, "resume-eval", "window.Spoonbill.disconnect(); 42")
     )
 
   def document(scenario: String, run: Counters)(stage: Int): Node = {
@@ -292,6 +297,12 @@ object RendererAcceptanceDocuments {
       case "encoding"    => encoding(stage)
       case "first-patch" => firstPatch(stage)
       case "bootstrap"   => bootstrap(stage)
+      case "csp" | "csp-polling" | "csp-report" | "csp-eval" =>
+        div(
+          script("window.__f2Marker=true"),
+          p(id := "stage", stage.toString),
+          evalButton(run, "eval", "40 + 2")
+        )
       case "resume"      => resume(run, stage)
       // The same page, with a short heartbeat (see the fixture).
       case "resume-heartbeat" => resume(run, stage)
