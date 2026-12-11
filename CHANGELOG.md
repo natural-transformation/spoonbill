@@ -37,6 +37,14 @@
   page that `SessionAccessControl.prepareHttp` has registered, since its view
   can be on another server.
 
+### Documentation
+
+- **Custom ZIO errors.** The `zioEffectInstance` examples for ZIO 1 and 2
+  now preserve both Spoonbill exceptions and application errors. If you
+  copied the earlier example, update both conversions. Wrapping errors in
+  both directions can turn a guarded page reload into a failed connection
+  and hide an application error after cleanup. The adapters are unchanged.
+
 ## 14.0.0 — 2026-12-10
 
 Spoonbill 14.0.0 makes the core's ids, keys, names and records check

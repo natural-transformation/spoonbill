@@ -923,6 +923,13 @@ construction and flattens the result. With Future these operations still run
 eagerly and do not introduce a scheduling barrier. These distinctions matter for
 callbacks and resource ownership.
 
+For a custom error type in ZIO 1 or 2, make the two conversions in
+`zioEffectInstance` undo each other. When `liftError` wraps a Spoonbill
+exception, `unliftError` must return that same exception so Spoonbill can
+recognize it by class. Wrapping it again can turn a guarded page reload
+into a failed connection. When `unliftError` wraps an application error,
+`liftError` must return that error so it survives cleanup and rethrow.
+
 Sources and examples:
 {code}interop/ce3/src/main/scala/spoonbill/cats/IO3Effect.scala[IO adapter],
 {code}examples/cats/src/main/scala/CatsIOExample.scala[IO application],

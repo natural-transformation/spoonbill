@@ -35,24 +35,37 @@ package object zio {
     ZLayer(ZIO.runtime.map(taskEffectInstance))
 
   /**
-   * Provides [[Effect]] instance for ZIO with arbitrary runtime and error
-   * types. Spoonbill uses Throwable inside itself. That means if you want to work
-   * with your own [[E]], you should provide functions to convert [[Throwable]]
-   * to [[E]] and vice versa.
+   * Provides an `Effect` for ZIO with a custom error type.
+   *
+   * Spoonbill recovers some exceptions by class. For each of Spoonbill's
+   * own exceptions, `unliftError(liftError(e))` must return the original
+   * exception. In the other direction, Spoonbill may catch an application
+   * error, clean up and raise it again. In that case `liftError` must undo
+   * `unliftError` so the application gets its own error back.
+   *
+   * Reserve `MyErrorException` for carrying application errors through
+   * Spoonbill. Use `Unexpected` for all other exceptions.
    *
    * {{{
+   *   import _root_.zio.{Runtime, ZIO}
+   *   import spoonbill.effect.Effect
+   *
    *   sealed trait MyError
    *   object MyError {
-   *     case class UserNotFound(id: Long) extends MyError
-   *     case object DoNotLikeIt extends MyError
-   *     case class Unexpected(e: Throwable) extends MyError
+   *     final case class UserNotFound(id: Long) extends MyError
+   *     final case class Unexpected(e: Throwable) extends MyError
    *   }
-   *   case class MyErrorException(error: MyError) extends Throwable
+   *   final case class MyErrorException(error: MyError) extends Exception
    *
-   *   val runtime = new DefaultRuntime {}
-   *   implicit val zioEffect = spoonbill.zio.zioEffectInstance(runtime)(MyError.Unexpected)(MyErrorException)
-   *
-   *   val ctx = Context[IO[MyError, *], MyState, Any]
+   *   type AppIO[A] = ZIO[Any, MyError, A]
+   *   given zioEffect: Effect[AppIO] =
+   *     spoonbill.zio.zioEffectInstance[Any, MyError](Runtime.default) {
+   *       case MyErrorException(error) => error
+   *       case e                       => MyError.Unexpected(e)
+   *     } {
+   *       case MyError.Unexpected(e) => e
+   *       case error                 => MyErrorException(error)
+   *     }
    * }}}
    */
   final def zioEffectInstance[R, E](runtime: Runtime[R])(liftError: Throwable => E)(
