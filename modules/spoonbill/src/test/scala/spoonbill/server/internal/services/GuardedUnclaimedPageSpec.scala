@@ -350,7 +350,7 @@ class GuardedUnclaimedPageSpec extends AnyFlatSpec with Matchers {
       deleteNode = (_, _) => Future.unit,
       removeRepository = key => Future.successful { removes.incrementAndGet(); rows.remove(key); () }
     )
-    val f    = new GuardedPageFixture(Some(storage))
+    val f    = new GuardedPageFixture(None, brought = Some(storage))
     val page = f.render()
     val late = f.render()
     // No record is made that could end.

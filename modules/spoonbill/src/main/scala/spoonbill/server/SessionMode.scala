@@ -29,14 +29,14 @@ object SessionMode {
    * The service marks acquired state for removal on teardown and retries a
    * failed removal before restoring that view. The host owns external resources.
    *
-   * A page that does not connect within the idle timeout of a session, or
-   * that its guard refuses to open, loses its state at a later page render. If
-   * it connects after that, it reloads. The service remembers the newest 5000
-   * such pages; an older one goes to `SessionAccessControl.resume`, as after a
-   * restart. Only a store of `StateStorage.ephemeral` or `StateStorage.apply`
-   * that no other service uses does this, and never for a page that
-   * `SessionAccessControl.prepareHttp` has registered: its view can be on
-   * another server.
+   * In the store that the service allocates, a page that does not connect
+   * within the idle timeout of a session, or that its guard refuses to open,
+   * loses its state at a later page render. If it connects after that, it
+   * reloads. The service remembers the newest 5000 such pages; an older one
+   * goes to `SessionAccessControl.resume`, as after a restart. A page that
+   * `SessionAccessControl.prepareHttp` has registered keeps its state, since
+   * its view can be on another server. So does every page in a store that is
+   * supplied, since other services can use it too.
    */
   final case class CustomGuard[F[_], S](
     access: SessionAccessControl[F, S],

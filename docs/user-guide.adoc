@@ -1051,21 +1051,26 @@ that one storage in one process uses alone. A deletion that another server has
 started is not waited for.
 
 A page can be rendered and never connect, for example when a crawler loads it.
-The stores of `StateStorage.ephemeral` and `StateStorage.apply` do not keep the
-state of such a page for good. Once it has waited for `sessionIdleTimeout`, 60
-seconds by default, a later page render removes its state. If the page connects
-after that, it reloads. The same holds for a page that a custom guard refuses
-to open; its time starts again at each refusal.
+Two kinds of services do not keep the state of such a page in memory for good:
+an unguarded one with a store of `StateStorage.apply`, which is the default, or
+`StateStorage.ephemeral`, and one with a custom guard and no `bootstrapStorage`
+of your own. Once the page has waited for `sessionIdleTimeout`, 60 seconds by
+default, a later page render removes its state. If the page connects after that,
+it reloads. In development mode an unguarded page can still find its state in a
+file.
 
-With a custom guard, the server remembers the newest 5000 pages whose state it
-has removed. An older one is treated as after a restart of the server: the
-guard's `resume` decides, if it has one, and a page that it refuses keeps trying
-to connect until the user reloads it. Without a `resume` the page reloads.
+With a custom guard, the same holds for a page that the guard refuses to open;
+its time starts again at each refusal. The server remembers the newest 5000
+pages whose state it has removed. An older one is treated as after a restart of
+the server: the guard's `resume` decides, if it has one, and a page that it
+refuses keeps trying to connect until the user reloads it. Without a `resume`
+the page reloads.
 
-A storage over a repository, or one of your own, keeps the states of pages that
-never connect. With a custom guard, so does a storage that several services
-share, and every storage for a page that the guard has registered in
-`prepareHttp`. Browser authentication has its own store and its own limits.
+Any other storage keeps the states of pages that never connect. So does one that
+you pass as `bootstrapStorage`, since other services can use it too. A page that
+a custom guard has registered in `prepareHttp` keeps its state as well, since its
+view can be on another server. Browser authentication has its own store and its
+own limits.
 
 === Development and render scheduling
 

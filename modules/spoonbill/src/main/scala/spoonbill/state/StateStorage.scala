@@ -61,21 +61,6 @@ abstract class StateStorage[F[_]: Effect, S] extends PresentationStore[F, S] {
    * an application writes keeps what it caches.
    */
   private[spoonbill] def evict(deviceId: DeviceId, sessionId: SessionId, manager: StateManager[F]): Unit = ()
-
-  // The services that were built over this storage. Nothing tells when a
-  // service has ended, so none is taken out again.
-  private var services     = 0
-  private val servicesLock = new Object
-
-  /** A service is being built over this storage. */
-  private[spoonbill] final def serviceAdded(): Unit = servicesLock.synchronized { services += 1 }
-
-  /**
-   * Runs a task that removes states, and tells it whether this storage has only
-   * one service. No other service can be built over the storage meanwhile.
-   */
-  private[spoonbill] final def withExclusivity(task: Boolean => Unit): Unit =
-    servicesLock.synchronized(task(services <= 1))
 }
 
 object StateStorage {

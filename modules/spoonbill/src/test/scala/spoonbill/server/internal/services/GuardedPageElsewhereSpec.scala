@@ -3,92 +3,59 @@ package spoonbill.server.internal.services
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.Future
 import scala.concurrent.duration.*
 import spoonbill.Qsid
+import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.effect.{Effect, Queue}
+import spoonbill.internal.TimerTestSupport.Reports
 import spoonbill.server.SessionAccessDenied
-import spoonbill.state.StateStorage
+import spoonbill.state.{StateManager, StateStorage}
 
 /**
- * A page of a custom guard whose view can be elsewhere: at another service over
- * the same storage, or, when the host has registered the page, on another
- * server. Its state does not expire.
+ * A page of a custom guard whose state does not expire, since its view can be
+ * elsewhere: the application brought the storage, or the host has registered
+ * the page. And pages that follow each other under one id.
  */
 class GuardedPageElsewhereSpec extends AnyFlatSpec with Matchers {
   import GuardedPageFixture.*
   import spoonbill.state.javaSerialization.*
   private given Effect[Future] = Effect.futureEffect
 
-  "A page whose view was at another service over the same storage" should "come back to its state there" in {
-    val storage         = StateStorage.ephemeral[Future, Int]()
-    val (first, second) = (new GuardedPageFixture(Some(storage)), new GuardedPageFixture(Some(storage)))
-    val page            = first.render()
-    val input           = Queue[Future, String]()
-    outcome(second.attach(page, input)) shouldBe "view"
-    second.close(input)
-    first.advance(11.seconds)
-    first.render()
-    outcome(second.attach(page)) shouldBe "view"
+  /** A storage of the application that passes every call on to another one. */
+  private final class Forwarding(to: StateStorage[Future, Int]) extends StateStorage[Future, Int] {
+    def exists(device: DeviceId, session: SessionId): Future[Boolean]           = to.exists(device, session)
+    def get(device: DeviceId, session: SessionId): Future[StateManager[Future]] = to.get(device, session)
+    def create(device: DeviceId, session: SessionId, state: Int): Future[StateManager[Future]] =
+      to.create(device, session, state)
+    def remove(device: DeviceId, session: SessionId): Unit = to.remove(device, session)
   }
 
-  "A page of a storage that two services share" should "keep its state, and leave no record" in {
-    val storage         = new Memory()
-    val (first, second) = (new GuardedPageFixture(Some(storage)), new GuardedPageFixture(Some(storage)))
-    val pages           = Vector.fill(3)(first.render())
-    first.advance(11.seconds)
-    first.render()
-    pages.map(storage.holds) shouldBe Vector(true, true, true)
-    first.sessions.freshPageRecords shouldBe 1
-    // Either service gives it its view.
-    outcome(first.attach(pages(0))) shouldBe "view"
-    outcome(second.attach(pages(1))) shouldBe "view"
-  }
+  for ((name, other) <- List[(String, StateStorage[Future, Int] => StateStorage[Future, Int])](
+      "the storage itself" -> identity,
+      "a storage that passes every call on to it" -> (new Forwarding(_))
+    ))
+    "A storage that the application brings" should s"keep the state of a page whose view is at another service, which has $name" in {
+      val storage = StateStorage.ephemeral[Future, Int]()
+      val renders = new GuardedPageFixture(None, brought = Some(storage))
+      val serves  = new GuardedPageFixture(None, brought = Some(other(storage)))
+      val page    = renders.render()
+      val input   = Queue[Future, String]()
+      outcome(serves.attach(page, input)) shouldBe "view"
+      serves.close(input)
+      renders.advance(11.seconds)
+      renders.render()
+      outcome(serves.attach(page)) shouldBe "view"
+    }
 
-  it should "keep its state also when the second service was built after its render" in {
+  it should "keep the state of a page that never connects" in {
     val storage = new Memory()
-    val first   = new GuardedPageFixture(Some(storage))
-    val page    = first.render()
-    val second  = new GuardedPageFixture(Some(storage))
-    first.advance(11.seconds)
-    first.render()
-    storage.holds(page) shouldBe true
-    outcome(second.attach(page)) shouldBe "view"
-  }
-
-  it should "keep its state also when the second service has no guard" in {
-    val storage = new Memory()
-    val first   = new GuardedPageFixture(Some(storage))
-    val page    = first.render()
-    new LongPollingFixture(storage = Some(storage))
-    first.advance(11.seconds)
-    first.render()
-    storage.holds(page) shouldBe true
-  }
-
-  "A service over a storage that another one clears" should "not be there before the states of that are gone" in {
-    val storage = new Memory()
-    val first   = new GuardedPageFixture(Some(storage))
-    val page    = first.render()
-    val entered = new CountDownLatch(1)
-    val release = new CountDownLatch(1)
-    storage.dropping = () => { entered.countDown(); release.await(10, TimeUnit.SECONDS); () }
-    first.advance(11.seconds)
-    val rendering = Future(first.render())(ExecutionContext.global)
-    val started   = new CountDownLatch(1)
-    val building = Future {
-      entered.await(10, TimeUnit.SECONDS)
-      started.countDown()
-      new GuardedPageFixture(Some(storage))
-    }(ExecutionContext.global)
-    try {
-      started.await(10, TimeUnit.SECONDS) shouldBe true
-      // It would find the state of the page, and the first service then removes it.
-      Thread.sleep(200)
-      building.isCompleted shouldBe false
-    } finally release.countDown()
-    await(rendering)
-    outcome(await(building).attach(page)) shouldBe "reload"
+    val f       = new GuardedPageFixture(None, brought = Some(storage))
+    val page    = f.render()
+    f.advance(1.hour)
+    f.render()
+    (storage.holds(page), f.sessions.freshPageRecords) shouldBe (true, 0)
+    outcome(f.attach(page)) shouldBe "view"
   }
 
   "A page that its host has registered" should "keep its state" in {
@@ -123,5 +90,57 @@ class GuardedPageElsewhereSpec extends AnyFlatSpec with Matchers {
     f.registering = Some(() => Future.failed(new IllegalStateException("not registered")))
     f.rendering(Qsid.of("guarded-page", "page")).value.exists(_.isFailure) shouldBe true
     (f.registered.get(), storage.created.size, f.sessions.freshPageRecords) shouldBe (1, 0, 0)
+  }
+
+  for {
+    registers <- List(true, false)
+    (time, before) <- List[(String, GuardedPageFixture => Unit)](
+      "waits" -> (_ => ()),
+      "has waited too long" -> (_.advance(11.seconds)),
+      "has expired" -> { f => f.advance(11.seconds); f.render(); () }
+    )
+  } s"A page under the id of one that $time" should s"have a state of its own (registered=$registers)" in {
+    val storage = new Memory()
+    val f       = new GuardedPageFixture(Some(storage))
+    val page    = f.render()
+    before(f)
+    if (registers) f.registering = Some(() => Future.unit)
+    await(f.rendering(page))
+    // A registered page does not expire, and another one has a lifetime of its own.
+    f.advance(if (registers) 1.hour else 9.seconds)
+    f.render()
+    storage.holds(page) shouldBe true
+    outcome(f.attach(page)) shouldBe "view"
+  }
+
+  "A render under the id of a page whose state is being removed" should "wait for the end of that" in {
+    val storage = new Memory()
+    var now     = 0L
+    val pages   = new FreshPageRegistry[Future, Int](storage, 10.seconds.toNanos, () => now, new Reports, keepGone = 1)
+    val page    = Qsid.of("guarded-page", "page")
+    val (removing, forgetting, release, done) =
+      (new CountDownLatch(1), new CountDownLatch(1), new CountDownLatch(1), new CountDownLatch(1))
+    await(pages.store(page, 1))
+    now = 11.seconds.toNanos
+    storage.dropping = () => { removing.countDown(); release.await(10, TimeUnit.SECONDS); () }
+    // Each on a thread of its own: both wait.
+    val threads = List[Runnable](
+      () => { pages.expire(); () },
+      () => { forgetting.countDown(); pages.forget(page); done.countDown() }
+    ).map(new Thread(_))
+    try {
+      threads(0).start()
+      removing.await(10, TimeUnit.SECONDS) shouldBe true
+      threads(1).start()
+      forgetting.await(10, TimeUnit.SECONDS) shouldBe true
+      // A render that went on now would lose its state to the removal.
+      done.await(200, TimeUnit.MILLISECONDS) shouldBe false
+    } finally {
+      release.countDown()
+      threads.foreach(_.join(10000))
+    }
+    done.getCount shouldBe 0
+    storage.holds(page) shouldBe false
+    pages.claim(page, PollAdmissionMachine.Transport.WebSocket) shouldBe SessionRegistryMachine.FreshClaim.Absent
   }
 }

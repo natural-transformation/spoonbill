@@ -26,14 +26,18 @@ import spoonbill.web.{PathAndQuery, Request}
  * @param lifetime
  *   the idle timeout of a session, which is the lifetime of an unclaimed page
  * @param storage
- *   the bootstrap storage of the guard
+ *   the storage that the service makes for the guard, or the one that it makes
+ *   outside the tests
+ * @param brought
+ *   the storage that the application brings instead
  * @param resume
  *   what `resume` of the guard answers for a page without a local state
  */
 private[services] final class GuardedPageFixture(
   storage: Option[StateStorage[Future, Int]],
   lifetime: FiniteDuration = 10.seconds,
-  resume: Option[() => Future[Unit]] = None
+  resume: Option[() => Future[Unit]] = None,
+  brought: Option[StateStorage[Future, Int]] = None
 ) {
   import GuardedPageFixture.*
   private given Effect[Future] = Effect.futureEffect
@@ -84,7 +88,7 @@ private[services] final class GuardedPageFixture(
     stateLoader = StateLoader.default(0),
     document = state => Html(body(p(s"count $state"))),
     reporter = reports,
-    sessionMode = SessionMode.CustomGuard(control, bootstrapStorage = storage),
+    sessionMode = SessionMode.CustomGuard(control, bootstrapStorage = brought),
     sessionIdleTimeout = lifetime
   )(worker)
   val sessions = new SessionsService(
@@ -93,7 +97,8 @@ private[services] final class GuardedPageFixture(
     requiredTiming = Some(NoTimer),
     idleTiming = Some(NoTimer),
     nanoTime = () => { readingClock(); nanos.get() },
-    drainTiming = Some(NoTimer)
+    drainTiming = Some(NoTimer),
+    ownStorage = storage
   )
 
   private def request(path: String): Request[Unit] =

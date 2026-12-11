@@ -25,26 +25,23 @@ import spoonbill.web.PathAndQuery
 
 /**
  * Fresh-page reservations and reclamation for the storage of one service: an
- * unguarded one, or one with a custom guard whose storage is local to this
- * process.
+ * unguarded one, or one with a custom guard that made its storage itself.
  *
  * @param keepGone
  *   how many pages whose state was removed the service remembers, the newest
  *   ones. An attach of such a page is told to reload at once.
- * @param exclusive
- *   whether it removes a state only while no other service has the storage. A
- *   page that this service rendered can have its view at the other one.
  */
 private[services] final class FreshPageRegistry[F[_]: Effect, S](
   storage: StateStorage[F, S],
   freshLifetime: Long,
   nanoTime: () => Long,
   reporter: Reporter,
-  keepGone: Int = 0,
-  exclusive: Boolean = false
+  keepGone: Int = 0
 ) {
   private type Metadata = SessionRegistryMachine.State[Qsid, ConnectionId, PathAndQuery]
   private val registryMonitor = new Object
+  // One expiry at a time. Who has this lock finds no record releasing.
+  private val expiryMonitor = new Object
   private var metadata = SessionRegistryMachine.State[Qsid, ConnectionId, PathAndQuery]()
   private def updateMetadata(change: Metadata => Metadata): Unit = registryMonitor.synchronized {
     metadata = change(metadata)
@@ -66,7 +63,16 @@ private[services] final class FreshPageRegistry[F[_]: Effect, S](
   /** A render ends the records that have expired. */
   def expire(): F[Unit] =
     // Finish every removal this sweep claimed even if the render is cancelled.
-    Effect[F].uncancelable(Effect[F].delay(expireFreshPages()))
+    Effect[F].uncancelable(Effect[F].delay(expiryMonitor.synchronized(expireFreshPages())))
+
+  /**
+   * A page is about to be rendered under an id that an earlier page may have
+   * had. The record of that one ends, and a removal of its state that runs has
+   * ended: neither can take the state of the new page.
+   */
+  def forget(qsid: Qsid): F[Unit] = Effect[F].delay {
+    expiryMonitor.synchronized(updateMetadata(SessionRegistryMachine.freshForgotten(_, qsid)))
+  }
 
   /** The fresh-page records that this service holds, reservations too. Only for tests. */
   private[services] def freshPageRecords: Int = registryMonitor.synchronized {
@@ -101,13 +107,10 @@ private[services] final class FreshPageRegistry[F[_]: Effect, S](
    * so every attach of its session is told to reload and no attach reads the
    * storage. From any other storage nothing is removed.
    */
-  private def expireFreshPages(): Unit =
-    if (exclusive) storage.withExclusivity(alone => expireFreshPages(removes = alone && storage.localToProcess))
-    else expireFreshPages(removes = storage.localToProcess)
-
-  private def expireFreshPages(removes: Boolean): Unit = {
+  private def expireFreshPages(): Unit = {
     val removing = registryMonitor.synchronized {
-      val (next, keys) = SessionRegistryMachine.expireFresh(metadata, nanoTime(), freshLifetime, 100, removes)
+      val (next, keys) =
+        SessionRegistryMachine.expireFresh(metadata, nanoTime(), freshLifetime, 100, removes = storage.localToProcess)
       metadata = next
       keys
     }

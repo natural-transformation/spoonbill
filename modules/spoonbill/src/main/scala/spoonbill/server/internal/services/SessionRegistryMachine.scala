@@ -11,9 +11,9 @@ import scala.collection.immutable.TreeMap
  * stored, made when the state is stored, and taken once by the attach of its
  * session. A write that fails or is cancelled ends the reservation.
  * The record is positive evidence that the stored state is the one that the
- * page shows. A page of a custom guard has a record too, if its storage is
- * local to this process. Its attach gives the record back when it ends before
- * it has acquired the state, for example because its guard refused to open the
+ * page shows. A page of a custom guard has a record too, if the service made
+ * its storage itself. Its attach gives the record back when it ends before it
+ * has acquired the state, for example because its guard refused to open the
  * page. A record ends in one of three steps of this one state, so only one
  * can win: a claim takes it, or an expiry takes it at a later render, or the
  * removal of its state ends it. A claimed record cannot expire, and a record
@@ -268,6 +268,9 @@ private[spoonbill] object SessionRegistryMachine {
         }
       case _ => state
     }
+
+  /** A new page takes the id of the session. The record of the page before ends, whatever it is. */
+  def freshForgotten[K, C, P](state: State[K, C, P], key: K): State[K, C, P] = withoutFresh(state, key)
 
   /** The removal failed. The record is back, and a later expiry gives it out again. */
   def freshRemovalFailed[K, C, P](state: State[K, C, P], key: K): State[K, C, P] =

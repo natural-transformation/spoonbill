@@ -43,7 +43,9 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
   // The clock of the fresh-page records. It chooses between a view and a
   // reload; it never decides that a removal is safe.
   nanoTime: () => Long = () => System.nanoTime(),
-  drainTiming: Option[SessionsService.RequiredTiming[F]] = None
+  drainTiming: Option[SessionsService.RequiredTiming[F]] = None,
+  // The storage that the service makes for a custom guard that brings none. Only tests pass it.
+  ownStorage: Option[StateStorage[F, S]] = None
 ) {
 
   import config.reporter.Implicit
@@ -60,26 +62,20 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
     presentation: PresentationStore[F, S],
     // Custom guards delegate removal to the service. Browser guards release
     // their own fenced leases and retain failed provider releases for maintenance.
-    cleanup: Option[StateStorage[F, S]]
-  ) extends SessionStores {
-    // A page that no attach has claimed loses its state only in a storage that
-    // is local to this process, while this service has it alone. Any other
-    // storage has no records.
-    val freshPages: Option[FreshPageRegistry[F, S]] = cleanup.filter(_.localToProcess).map { storage =>
-      new FreshPageRegistry(storage, config.sessionIdleTimeout.toNanos, nanoTime, config.reporter, keepGone = 5000,
-        exclusive = true)
-    }
-  }
+    cleanup: Option[StateStorage[F, S]],
+    freshPages: Option[FreshPageRegistry[F, S]] = None
+  ) extends SessionStores
 
   private val stores: SessionStores = config.sessionMode match {
-    case SessionMode.Legacy(configured) =>
-      val storage = configured.getOrElse(StateStorage[F, S]())
-      storage.serviceAdded()
-      LegacyStore(storage)
-    case SessionMode.CustomGuard(access, _, bootstrap) =>
-      val storage = bootstrap.getOrElse(StateStorage.ephemeral[F, S]())
-      storage.serviceAdded()
-      GuardedStore(access, storage, Some(storage))
+    case SessionMode.Legacy(storage) => LegacyStore(storage.getOrElse(StateStorage[F, S]()))
+    // A storage that the application brings can have other users, which may
+    // have a view over a page of this service. So nothing expires in it.
+    case SessionMode.CustomGuard(access, _, Some(storage)) => GuardedStore(access, storage, Some(storage))
+    case SessionMode.CustomGuard(access, _, None) =>
+      val storage = ownStorage.getOrElse(StateStorage.ephemeral[F, S]())
+      val pages =
+        new FreshPageRegistry(storage, config.sessionIdleTimeout.toNanos, nanoTime, config.reporter, keepGone = 5000)
+      GuardedStore(access, storage, Some(storage), Some(pages))
     case SessionMode.BrowserAuth(bundle) => GuardedStore(bundle.access, bundle.presentationStore, None)
   }
 
@@ -182,14 +178,15 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
       _ <- stores match {
              case legacy: LegacyStore => legacy.freshPages.store(qsid, state)
              case guarded: GuardedStore =>
-               // A page that the host has registered can have its view on
-               // another server, so this server cannot know that nothing has
-               // claimed it. Such a page has no record and does not expire.
+               def create: F[Unit] =
+                 Effect[F].delayAsync(guarded.presentation.create(qsid.deviceId, qsid.sessionId, state)).map(_ => ())
                guarded.freshPages match {
-                 case Some(pages) if !registered => pages.store(qsid, state)
-                 case pages =>
-                   Effect[F].delayAsync(guarded.presentation.create(qsid.deviceId, qsid.sessionId, state))
-                     .flatMap(_ => pages.fold(Effect[F].unit)(_.expire()))
+                 case None => create
+                 // A page that the host has registered can have its view on
+                 // another server, so this server cannot know that nothing has
+                 // claimed it. Such a page has no record and does not expire.
+                 case Some(pages) if registered => pages.forget(qsid) *> create *> pages.expire()
+                 case Some(pages)               => pages.forget(qsid) *> pages.store(qsid, state)
                }
            }
       _ <- Effect[F].delay {

@@ -24,21 +24,19 @@
   or `createSnapshot` that throws before it returns an effect now fails the
   effect of the call, where the call itself threw before.
 - **The state of a guarded page that never connects.** With
-  `SessionMode.CustomGuard`, the stored state of a page stayed in memory for
-  good when the page never connected, as with a crawler, or when its guard
-  refused to open it. Now it expires, as the state of an unguarded page does
-  since 11.0.0: once the page has waited for `sessionIdleTimeout` since it was
-  rendered, or since its guard last refused to open it, a later page render
-  removes the state. A page that connects after that reloads. So
-  `sessionIdleTimeout` is now also the time that a guarded page has for its
-  first connection. The server remembers the newest 5000 pages whose state it
-  removed. An older one goes to `SessionAccessControl.resume`, as after a
-  restart, and reloads if the guard has no `resume`. Nothing changes for:
-  - a storage other than `StateStorage.ephemeral`, the default, or
-    `StateStorage.apply`;
-  - a storage that several services share;
-  - a page that `SessionAccessControl.prepareHttp` has registered, since its
-    view can be on another server.
+  `SessionMode.CustomGuard` and no `bootstrapStorage`, the stored state of a
+  page stayed in memory for good when the page never connected, as with a
+  crawler, or when its guard refused to open it. Now it expires, as the state of
+  an unguarded page does since 11.0.0: once the page has waited for
+  `sessionIdleTimeout` since it was rendered, or since its guard last refused to
+  open it, a later page render removes the state. A page that connects after
+  that reloads. So `sessionIdleTimeout` is now also the time that a guarded page
+  has for its first connection. The server remembers the newest 5000 pages whose
+  state it removed. An older one goes to `SessionAccessControl.resume`, as after
+  a restart, and reloads if the guard has no `resume`. Nothing changes with a
+  `bootstrapStorage` of your own, since other services can use it too, or for a
+  page that `SessionAccessControl.prepareHttp` has registered, since its view
+  can be on another server.
 
 ## 14.0.0 — 2026-12-10
 
