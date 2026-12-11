@@ -30,6 +30,47 @@ class GuardedUnclaimedPageSpec extends AnyFlatSpec with Matchers {
   }
   private def denied(): Future[Unit] = Future.failed(new SessionAccessDenied)
 
+  for ((check, when) <- List(2 -> "before", 3 -> "after"))
+    "A guarded HTTP response" should s"have a full lifetime after a slow check $when rendering the document" in {
+      val c = new Case()
+      import c.*
+      val gate  = Promise[Unit]()
+      val calls = new AtomicInteger()
+      f.authorizingHttp = () => if (calls.incrementAndGet() == check) gate.future else Future.unit
+      val response = f.renderHttp()
+      val page     = f.prepared.get
+      calls.get() shouldBe check
+      f.advance(11.seconds)
+      await(f.renderHttp()).status.code shouldBe 200
+      val other = f.prepared.get
+      other should not equal page
+      response.isCompleted shouldBe false
+      gate.success(())
+      f.worker.drain()
+      await(response).status.code shouldBe 200
+      calls.get() shouldBe 6
+      f.advance(10.seconds)
+      f.render()
+      storage.holds(page) shouldBe true
+      outcome(f.attach(page)) shouldBe "view"
+      // Both responses became ready at the same clock reading. Only the
+      // unclaimed page expires when the next render runs past the deadline.
+      f.advance(1.nano)
+      f.render()
+      storage.holds(other) shouldBe false
+      storage.holds(page) shouldBe true
+    }
+
+  "A guarded HTTP response refused at the last check" should "leave no page or expiry record" in {
+    val c = new Case()
+    import c.*
+    val calls = new AtomicInteger()
+    f.authorizingHttp = () => if (calls.incrementAndGet() == 3) denied() else Future.unit
+    intercept[SessionAccessDenied](await(f.renderHttp()))
+    storage.holds(f.prepared.get) shouldBe false
+    f.sessions.freshPageRecords shouldBe 0
+  }
+
   "A page of a custom guard that never connects" should "lose its state at a render after its lifetime" in {
     val c = new Case()
     import c.*

@@ -1,6 +1,7 @@
 package spoonbill.action
 
 import _root_.cats.effect.IO
+import _root_.cats.effect.unsafe.IORuntime
 import _root_.cats.effect.unsafe.implicits.global
 import org.scalatest.flatspec.AnyFlatSpec
 import scala.concurrent.{Await, ExecutionContext}
@@ -57,7 +58,12 @@ class LongPollingIOSpec extends AnyFlatSpec {
   }
 
   "A render that takes the id of a guarded page" should "write its state and its record also when it is cancelled" in {
-    GuardedPageChecks.cancelledReplacement[IO](cancelable)
+    // Run cancel on the calling thread until it waits for the blocked render.
+    val direct = IORuntime(ExecutionContext.parasitic, ExecutionContext.global, global.scheduler, () => (), global.config)
+    GuardedPageChecks.cancelledReplacement[IO] { effect =>
+      val fiber = effect.start.unsafeRunSync()
+      () => fiber.cancel.flatMap(_ => fiber.join).map(_.isCanceled).unsafeToFuture()(direct)
+    }
   }
 
   "A guarded page whose state has expired" should "be told to reload" in {

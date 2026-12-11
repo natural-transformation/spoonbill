@@ -26,15 +26,13 @@
 - **The state of a guarded page that never connects.** With
   `SessionMode.CustomGuard` and no `bootstrapStorage`, the stored state of a
   page stayed in memory for good when the page never connected, as with a
-  crawler, or when its guard refused to open it. Now it expires, as the state of
-  an unguarded page does since 11.0.0: once the page has waited for
-  `sessionIdleTimeout` since it was rendered, or since a connection of it last
-  ended without its state, as when its guard refuses to open it, a later page
-  render removes the state. A page that connects after
-  that reloads. So `sessionIdleTimeout` is now also the time that a guarded page
-  has for its first connection. The server remembers the newest 5000 pages whose
-  state it removed. An older one goes to `SessionAccessControl.resume`, as after
-  a restart, and reloads if the guard has no `resume`. Nothing changes with a
+  crawler, or when its guard refused to open it. A guarded page now has
+  `sessionIdleTimeout` to connect, starting when its HTTP response is ready.
+  The timeout restarts when a connection ends without acquiring the state.
+  After the timeout, a later render removes the state. The server tells the
+  newest 5000 pages whose state it removed to reload. An older page goes to
+  `SessionAccessControl.resume`, as after a restart. Without a `resume` hook,
+  it reloads even if the application's effect wraps errors. Nothing changes with a
   `bootstrapStorage` of your own, since other services can use it too, or for a
   page that `SessionAccessControl.prepareHttp` has registered, since its view
   can be on another server.

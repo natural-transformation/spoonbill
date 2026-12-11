@@ -60,20 +60,22 @@ is removed under an attach of its page.
 The attach of a custom guard holds the record instead of taking it. If it ends
 with the state, the record ends. If it ends without, the record waits again: a
 guard may refuse a page now and open it a moment later. A record belongs to the
-newest page under its id. A render of such a page writes its state and its
-record in one step, under the lock of the expiries: no attach, expiry or other
-render of the id comes between, and no cancel stops it half way. The storage is
-in memory, so the step is short. A late attach of an earlier page under the id
-then holds nothing. An id that a custom `IdGenerator` gives twice still mixes
-the two pages, as in 14.0: the attach of the earlier page reads the state of
-the newer one, and that state can expire under it.
+newest page under its id. For a guarded page subject to expiry, the service
+waits until the HTTP response is ready before storing the state and starting
+the timeout. Neither rendering nor access checks hold the expiry lock. The
+service writes the state and its record in one synchronous step under that
+lock. A pending attach of an earlier page under the id then holds nothing.
+If a custom `IdGenerator` gives two pages the same id, the pages can still
+mix, as in 14.0. The earlier page can read the newer page's state, and
+that state can expire during the attach.
 
 A page whose state was removed is told to reload. Its guard is not asked to
 resume it: the guard may never have opened the page and refuse it, and the page
 would then connect again for ever. The server remembers the newest 5000 such
-pages, and treats an older one as after a restart. A page that the host has
-registered in `prepareHttp` has no record, since its view can be on another
-server. See
+pages, and treats an older one as after a restart. If the guard offers no
+`resume`, the service returns a reload directly so the application's error
+mapping cannot hide it. A page that the host has registered in `prepareHttp`
+has no record, since its view can be on another server. See
 [page tests](../../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/GuardedUnclaimedPageSpec.scala)
 and [tests of pages whose view is elsewhere](../../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/GuardedPageElsewhereSpec.scala).
 

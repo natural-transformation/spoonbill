@@ -164,11 +164,16 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
       Qsid(deviceId, sessionId)
     }
 
-  /**
-   * Builds and stores the state of a session for a page render, the only
-   * caller. An attach never builds a state: see [[LegacySessionLifecycle]].
-   */
+  /** Render just the state when a test does not need an HTTP response. */
   def initAppState(qsid: Qsid, rh: Head): F[S] =
+    renderPage(qsid, rh)(state => Effect[F].pure(state))
+
+  /**
+   * A guarded page that can expire gets its full timeout once the HTTP
+   * response is ready. Until then a slow render or a final access check can
+   * still fail, and another render must not sweep its state.
+   */
+  private[services] def renderPage[A](qsid: Qsid, rh: Head)(render: S => F[A]): F[A] =
     for {
       bootstrapPath <- Effect[F].delay(Option.when(config.sessionMode.accessControl.nonEmpty)(checkedApplicationPath(rh.pq)))
       defaultState  <- config.stateLoader(qsid.deviceId, rh)
@@ -178,6 +183,16 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
       _ <- config.sessionMode.accessControl.fold(Effect[F].unit)(control => required(control.authorizeHttp(rh, state)))
       registered <- config.sessionMode.accessControl.flatMap(_.prepareHttp(qsid, rh, state))
                       .fold(Effect[F].pure(false))(required(_).map(_ => true))
+      page <- stores match {
+                case guarded: GuardedStore if guarded.own.nonEmpty && !registered =>
+                  render(state).flatMap(page => storePage(qsid, state, registered, bootstrapPath).as(page))
+                case _ =>
+                  storePage(qsid, state, registered, bootstrapPath).flatMap(_ => render(state))
+              }
+    } yield page
+
+  private def storePage(qsid: Qsid, state: S, registered: Boolean, bootstrapPath: Option[PathAndQuery]): F[Unit] =
+    for {
       _ <- stores match {
              case legacy: LegacyStore => legacy.freshPages.store(qsid, state)
              case guarded: GuardedStore =>
@@ -200,7 +215,7 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
                }
              }
            }
-    } yield state
+    } yield ()
 
   def getApp(qsid: Qsid): F[Option[App]] =
     apps.getImmediately(qsid).map(_.collect { case RegisteredView.View(app) => app })

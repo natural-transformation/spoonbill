@@ -50,6 +50,7 @@ object GuardedPageChecks {
   ) {
     private val F     = Effect[F]
     private val clock = new AtomicLong()
+    @volatile var initialState = "initial"
     val opened        = new AtomicInteger()
     private val control = new SessionAccessControl[F, String] {
       def authorizeHttp(request: Request.Head, state: String): F[Unit] = F.unit
@@ -65,7 +66,7 @@ object GuardedPageChecks {
         }
     }
     private val config = SpoonbillServiceConfig[F, String, String](
-      stateLoader = StateLoader.default("initial"),
+      stateLoader = StateLoader.forDeviceId(_ => F.delay(initialState)),
       document = state => Html(body(div(state))),
       reporter = quiet,
       sessionMode = SessionMode.CustomGuard(control)
@@ -128,53 +129,60 @@ object GuardedPageChecks {
    * splits: the new state is there with its record, and it expires as any
    * other. A render stopped half way would leave a state without a record,
    * which no expiry finds, or no state at all.
+   *
+   * @param start
+   *   starts the render and returns a function that requests cancellation
+   *   before it returns a future of whether the fiber actually got cancelled
    */
-  def cancelledReplacement[F[_]: Effect](start: F[Unit] => () => Unit)(implicit ec: ExecutionContext): Unit = {
+  def cancelledReplacement[F[_]: Effect](start: F[Unit] => () => Future[Boolean])(implicit ec: ExecutionContext): Unit = {
     val F       = Effect[F]
     val release = new CountDownLatch(1)
     val entered = new CountDownLatch(1)
-    @volatile var holding = false
     val storage = new StateStorage.DefaultStateStorage[F, String](5000, allowDevMode = false) {
       override private[spoonbill] def putAtOnce(device: DeviceId, session: SessionId, state: String): Unit = {
-        if (holding) { entered.countDown(); release.await(10, TimeUnit.SECONDS) }
+        if (state == "replacement") {
+          entered.countDown()
+          assert(release.await(10, TimeUnit.SECONDS), "The write was never released")
+        }
         super.putAtOnce(device, session, state)
       }
     }
     val server = new Server[F](() => F.unit, Some(storage))
-    def stored(page: Qsid): Boolean = run(storage.exists(page.deviceId, page.sessionId))
+    val page   = server.render()
+    def stored: Option[String] = run(F.flatMap(storage.get(page.deviceId, page.sessionId))(_.read[String](avocet.Id.TopLevel)))
+    assert(stored.contains("initial"))
+    server.advance(30.seconds)
+    server.initialState = "replacement"
     try {
-      val page = server.render()
-      holding = true
       val cancel = start(F.map(server.rendering(page))(_ => ()))
       assert(entered.await(10, TimeUnit.SECONDS), "The render never wrote")
-      val cancelling = Future(cancel())
+      val cancelled = cancel()
+      assert(!cancelled.isCompleted, "Cancellation finished while the write was held")
       release.countDown()
-      Await.result(cancelling, 10.seconds)
-      holding = false
-      assert(stored(page) && server.sessions.freshPageRecords == 1,
-        s"After the cancelled render: stored=${stored(page)}, records=${server.sessions.freshPageRecords}")
-      server.advance(61.seconds)
-      server.render()
-      assert(!stored(page), "The state of the page stayed after its lifetime")
-    } finally {
-      release.countDown()
-      ()
-    }
+      assert(Await.result(cancelled, 10.seconds), "The replacement render was never cancelled")
+    } finally release.countDown()
+    assert(server.sessions.freshPageRecords == 1)
+    server.initialState = "initial"
+    server.advance(31.seconds) // The original record would have expired by now.
+    server.render()
+    assert(stored.contains("replacement"), "The replacement lost its state or kept the old expiry")
+    server.advance(30.seconds)
+    server.render()
+    assert(!run(storage.exists(page.deviceId, page.sessionId)), "The replacement stayed after its lifetime")
   }
 
-  /**
-   * A page whose state has expired is told to reload, also under an effect
-   * whose error type wraps every error: the answer is a value, not an error
-   * that the attach would know by its class.
-   */
+  /** A guard without resume must reload both remembered and forgotten pages. */
   def expiredPage[F[_]: Effect](implicit ec: ExecutionContext): Unit = {
     val server = new Server[F](() => Effect[F].unit)
     val page   = server.render()
     server.advance(61.seconds)
     server.render()
-    run(server.attach(page)) match {
-      case SessionStart.Reload() => ()
-      case other                 => throw new AssertionError(s"An attach after the expiry got $other")
+    // After eviction the server has neither a record nor a state for the id.
+    for (id <- List(page, Qsid.of("guarded-page-checks", "forgotten"))) {
+      run(server.attach(id)) match {
+        case SessionStart.Reload() => ()
+        case other                 => throw new AssertionError(s"An attach after the expiry got $other")
+      }
     }
     assert(server.opened.get() == 0, "The guard of an expired page was opened")
   }

@@ -10,7 +10,7 @@ import scala.concurrent.duration.*
 import spoonbill.Qsid
 import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.core.security.Identifiers.ConnectionId
-import spoonbill.effect.{Effect, Queue, Scheduler}
+import spoonbill.effect.{Effect, Queue, Scheduler, Stream}
 import spoonbill.internal.TimerTestSupport.{Reports, Worker}
 import spoonbill.server.*
 import spoonbill.state.{StateManager, StateStorage}
@@ -50,6 +50,10 @@ private[services] final class GuardedPageFixture(
   /** What an attach waits for while its guard opens, and at each check of an opened guard. */
   @volatile var opening, checking: () => Future[Unit] = () => Future.unit
 
+  /** The HTTP checks and the id offered to the guard before rendering the document. */
+  @volatile var authorizingHttp: () => Future[Unit] = () => Future.unit
+  @volatile var prepared: Option[Qsid] = None
+
   /** How the guard registers a page that is rendered, if it does. */
   @volatile var registering: Option[() => Future[Unit]] = None
 
@@ -65,12 +69,14 @@ private[services] final class GuardedPageFixture(
     def close(): Future[Unit]               = Future.unit
   }
   private val control = new SessionAccessControl[Future, Int] {
-    def authorizeHttp(request: Request.Head, state: Int): Future[Unit] = Future.unit
-    override def prepareHttp(qsid: Qsid, request: Request.Head, state: Int): Option[Future[Unit]] =
+    def authorizeHttp(request: Request.Head, state: Int): Future[Unit] = authorizingHttp()
+    override def prepareHttp(qsid: Qsid, request: Request.Head, state: Int): Option[Future[Unit]] = {
+      prepared = Some(qsid)
       registering.map { register =>
         registered.incrementAndGet()
         register()
       }
+    }
     def open(qsid: Qsid, request: Request.Head, connection: ConnectionId): Future[SessionGuard[Future, Int]] = {
       opened.incrementAndGet()
       opening().map(_ => guard)(ExecutionContext.parasitic)
@@ -103,6 +109,15 @@ private[services] final class GuardedPageFixture(
 
   private def request(path: String): Request[Unit] =
     Request(Request.Method.Get, PathAndQuery.fromString(path), Nil, None, ())
+
+  /** Run the entire HTTP render, including both checks around the document. */
+  def renderHttp(): Future[HttpResponse[Future]] = {
+    val http = new ServerSideRenderingService(sessions, sessions.pageService, config)
+    val request: HttpRequest[Future] = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, Stream.empty)
+    val response = http.serverSideRenderedPage(request)
+    worker.drain()
+    response
+  }
 
   /** A render of `page`, as a browser loads it before it connects. */
   def rendering(page: Qsid): Future[Int] = {

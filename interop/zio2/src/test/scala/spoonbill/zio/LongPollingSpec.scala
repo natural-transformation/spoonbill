@@ -66,7 +66,16 @@ class LongPollingSpec extends AnyFlatSpec {
   }
 
   "A render that takes the id of a guarded page" should "write its state and its record also when it is cancelled" in {
-    GuardedPageChecks.cancelledReplacement[Task](interruptible)
+    GuardedPageChecks.cancelledReplacement[Task] { effect =>
+      Unsafe.unsafe { implicit unsafe =>
+        val fiber = Runtime.default.unsafe.fork(effect)
+        () => {
+          // Send the interruption now and observe the exit after the write resumes.
+          Runtime.default.unsafe.run(fiber.interruptFork).getOrThrowFiberFailure()
+          Runtime.default.unsafe.runToFuture(fiber.await.map(_.isInterrupted))
+        }
+      }
+    }
   }
 
   "A guarded page whose state has expired" should "be told to reload under an error type that wraps every error" in {
