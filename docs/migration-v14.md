@@ -1,7 +1,9 @@
 # Migrating to Spoonbill 14.0
 
-The release version is `14.0.0`. Upgrade all Spoonbill artifacts together and
-recompile the application and its adapters. Deployments on 12.x first follow
+Upgrade all Spoonbill artifacts together to `14.0.1` and recompile the
+application and its adapters. If you already use 14.0.0, see the
+[14.0.1 patch notes](../CHANGELOG.md#1401--unreleased), including the
+correction for custom ZIO errors. Deployments on 12.x first follow
 the [13.0.0 changelog](../CHANGELOG.md#1300--2026-12-03): `spoonbill-pekko`
 moves to Pekko 2. Deployments older than 12 apply the
 [12.0 migration guide](migration-v12.md) first.
