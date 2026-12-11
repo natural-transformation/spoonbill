@@ -4,6 +4,9 @@
 
 ### Fixes
 
+- **Development mode.** If the new state cannot be serialized, the last
+  saved state now survives a restart. If the first write fails during
+  serialization, creating the same session again can save its initial state.
 - **A reconnect while a repository deletes the state.** When a view retires,
   `StateStorage.fromRepository` starts `removeRepository` and does not wait for
   it. A page whose WebSocket reconnected before that deletion had ended got a
@@ -41,6 +44,16 @@
   `bootstrapStorage` of your own, since other services can use it too, or for a
   page that `SessionAccessControl.prepareHttp` has registered, since its view
   can be on another server.
+
+### Documentation
+
+- **Custom ZIO errors.** If you copied the earlier `zioEffectInstance`
+  example for ZIO 1 or 2, update both conversions. Wrapping exceptions in
+  both directions can break recovery wherever Spoonbill matches an exception
+  by class, including guarded page reloads, access denials and bad requests.
+  It can also change an application error that Spoonbill raises again after
+  cleanup. The corrected examples preserve both kinds of errors. The adapters
+  are unchanged.
 
 ## 14.0.0 — 2026-12-10
 
