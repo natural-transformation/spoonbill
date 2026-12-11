@@ -20,7 +20,7 @@ function selection(name, all) {
 }
 const engines = selection('SPOONBILL_F2_ENGINES', ['chromium', 'webkit']);
 const idModes = selection('SPOONBILL_F2_ID_MODES', ['plain', 'preset']);
-const cases = selection('SPOONBILL_F2_SCENARIOS', Object.keys(scenarios));
+const cases = selection('SPOONBILL_F2_SCENARIOS', [...Object.keys(scenarios), 'bootstrap']);
 const fault = selection('SPOONBILL_F2_FAULT', ['none', 'truncate-names'])[0];
 
 async function control(context, command, timeout = 10000) {
@@ -114,6 +114,49 @@ function checkNodes(actual, descriptors, ids, label) {
   });
 }
 
+async function checkBootstrap(page, ids) {
+  const scripts = [], sockets = [], bridge = [];
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname;
+    if (request.resourceType() === 'script') scripts.push(path);
+    if (path.includes('/bridge/')) bridge.push(path);
+  });
+  page.on('websocket', socket => sockets.push(new URL(socket.url()).pathname));
+  const response = await page.goto(origin + '/a&b/');
+  assert.equal(response.status(), 200);
+  await page.waitForFunction(() => window.Spoonbill?.ready === true);
+  assert.equal(await page.evaluate(() => window.kfg.r), '/a&b/');
+  await page.click('#submit');
+  await page.waitForFunction(() => document.querySelector('#stage').textContent === '2');
+  await page.click('#advance');
+  await page.waitForFunction(() => document.querySelector('#stage').textContent === '1');
+  assert.deepEqual(scripts, ['/a&b/static/spoonbill-client.min.js']);
+  assert.equal(sockets.length, 1);
+  assert.match(sockets[0], /^\/a&b\/bridge\/web-socket\/[^/]+$/);
+  assert.ok(bridge.every(path => path.startsWith('/a&b/bridge/')));
+
+  // Use the client's own decoder and the browser's parser, including raw text.
+  await page.evaluate(() => window.Spoonbill.disconnect());
+  await page.locator('#notice').waitFor();
+  assert.equal(await page.locator('#notice').getAttribute('k'), ids === 'preset' ? '1' : null);
+  const data = `<b>It's "A&B"</b>\\path`;
+  assert.equal(await page.locator('#message').textContent(), data + '\n&lt; &amp; &#039;\u2028next\u2029line');
+  assert.equal(await page.locator('#message').getAttribute('title'), data);
+  assert.equal(await page.locator('#raw').textContent(), data);
+  assert.equal(await page.locator('#decoded').textContent(), data);
+  assert.equal(await page.locator('#decoded').inputValue(), data);
+  assert.equal(await page.locator('#plain').textContent(), "Can't reconnect");
+  assert.equal(await page.locator('#literal').textContent(), "Can\\'t reconnect");
+  const colour = scope => page.locator(`#${scope} > span`).evaluate(span => getComputedStyle(span).color);
+  const styled = 'rgb(9, 81, 137)';
+  for (const scope of ['normal', 'panel', 'sibling', 'upper', 'svg', 'single'])
+    assert.equal(await colour(scope), styled, `CSS selector in ${scope}`);
+  assert.notEqual(await colour('double'), styled, 'Remove the extra backslash once used for JavaScript');
+  // Known limitation: the widget decoder still interprets literal &lt; in CSS strings.
+  assert.equal(await page.locator('#entity > span').getAttribute('data-k'), '&lt;');
+  assert.notEqual(await colour('entity'), styled);
+}
+
 async function exercise(browser, engine, scenario, ids) {
   const context = await browser.newContext();
   const errors = [], frames = [], sockets = [];
@@ -121,11 +164,18 @@ async function exercise(browser, engine, scenario, ids) {
   try {
     const run = await control(context, `start/${scenario}/${ids}/${fault}`);
     assert.equal(run.witnessesCollide, true);
-    const spec = scenarios[scenario](run.names);
     const page = await context.newPage();
     page.setDefaultTimeout(10000);
     page.setDefaultNavigationTimeout(10000);
     page.on('pageerror', error => errors.push(`pageerror ${clip(error.message)}`));
+    if (scenario === 'bootstrap') {
+      phase = 'mounted-bootstrap';
+      await checkBootstrap(page, ids);
+      assert.deepEqual(errors, []);
+      console.log(JSON.stringify({engine, scenario, ids, result: 'pass'}));
+      return;
+    }
+    const spec = scenarios[scenario](run.names);
     page.on('console', message => { if (message.type() === 'error') errors.push(`console ${clip(message.text())}`); });
     page.on('websocket', socket => {
       sockets.push(socket);

@@ -5,17 +5,18 @@ import spoonbill.Context.Binding
 import spoonbill.Qsid
 import spoonbill.effect.Effect
 import spoonbill.server.SpoonbillServiceConfig
-import spoonbill.server.internal.Html5RenderContext
+import spoonbill.server.internal.NoticeRenderContext
 import spoonbill.server.internal.services.PageService.UpgradeHeadRenderContextProxy
 
 final class PageService[F[_]: Effect, S, M](config: SpoonbillServiceConfig[F, S, M]) {
 
   type B = Binding[F, S, M]
 
+  private val mount = PageService.scriptString((config.rootPath / "").mkString, escapeHtml = true)
   private val clw = {
-    val rc = new Html5RenderContext[F, S, M](config.presetIds)
+    val rc = new NoticeRenderContext[F, S, M](config.presetIds)
     config.connectionLostWidget(rc)
-    rc.mkString
+    PageService.scriptString(rc.forWidgetDecoder, escapeHtml = false)
   }
 
   def appendScripts(rc: RenderContext[_], qsid: Qsid): Unit = {
@@ -41,7 +42,7 @@ final class PageService[F[_]: Effect, S, M](config: SpoonbillServiceConfig[F, S,
     // poll this long and a margin before it counts it as failed.
     val pollWait = s",lpw:${PollAdmissionMachine.pollWaitMillis(config.longPollingWait.toMillis, config.sessionIdleTimeout.toMillis)}"
     val kfg =
-      s"window['kfg']={sid:'${qsid.sessionId.value}',r:'${(rp / "").mkString}',clw:'$clw',heartbeat:$heartbeat$presetIds$wsFlag$wsProtocolsFlag$wsCompressionFlag$authFlag$replacementFlag$pollWait}"
+      s"window['kfg']={sid:'${qsid.sessionId.value}',r:'$mount',clw:'$clw',heartbeat:$heartbeat$presetIds$wsFlag$wsProtocolsFlag$wsCompressionFlag$authFlag$replacementFlag$pollWait}"
 
     rc.openNode(XmlNs.html, "script")
     rc.addTextNode(kfg)
@@ -74,6 +75,27 @@ final class PageService[F[_]: Effect, S, M](config: SpoonbillServiceConfig[F, S,
 }
 
 object PageService {
+
+  // Both values are single-quoted JavaScript strings. Only the notice has a
+  // client-side HTML decoder. For the mount, hide the four characters that
+  // the outer text renderer would otherwise turn into entity references.
+  private def scriptString(value: String, escapeHtml: Boolean): String = {
+    val out = new StringBuilder(value.length)
+    value.foreach {
+      case '\\'              => out.append("\\\\")
+      case '\''              => out.append("\\'")
+      case '\n'              => out.append("\\n")
+      case '\r'              => out.append("\\r")
+      case '\u2028'          => out.append("\\u2028")
+      case '\u2029'          => out.append("\\u2029")
+      case '<' if escapeHtml => out.append("\\x3c")
+      case '>' if escapeHtml => out.append("\\x3e")
+      case '&' if escapeHtml => out.append("\\x26")
+      case '"' if escapeHtml => out.append("\\x22")
+      case c                 => out.append(c)
+    }
+    out.result()
+  }
 
   trait RenderContextProxy[-M] extends RenderContext[M] {
     def underlyingRenderContext: RenderContext[M]

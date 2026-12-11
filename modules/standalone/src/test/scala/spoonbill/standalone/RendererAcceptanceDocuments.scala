@@ -21,7 +21,7 @@ import spoonbill.state.javaSerialization.*
 object RendererAcceptanceDocuments {
 
   val scenarios: Set[String] =
-    Set("long-names", "collisions", "encoding", "first-patch", "resume", "resume-heartbeat", "resume-long", "resume-unicode", "resume-unicode-query")
+    Set("long-names", "collisions", "encoding", "first-patch", "bootstrap", "resume", "resume-heartbeat", "resume-long", "resume-unicode", "resume-unicode-query")
 
   /** Handler invocations observed by the service; read through the status control. */
   final class Counters {
@@ -108,6 +108,40 @@ object RendererAcceptanceDocuments {
 
   private val context = Context[Future, Int, Any]
   import context.*
+
+  /** One notice shown by the assembled client after the mounted page disconnects. */
+  def bootstrapNotice: Node = {
+    val data   = """<b>It's "A&B"</b>\path"""
+    val colour = "rgb(9, 81, 137)"
+    // Scope the rules separately so one working stylesheet cannot mask a broken one.
+    def rule(scope: String) = s"#$scope > span { color: $colour }"
+    div(
+      id := "notice",
+      p(id := "message", title := data, data + "\n&lt; &amp; &#039;\u2028next\u2029line"),
+      p(id := "literal", """Can\'t reconnect"""),
+      p(id := "plain", "Can't reconnect"),
+      TagDef("script")(id := "raw", AttrDef("type") := "text/plain", data),
+      TagDef("textarea")(id := "decoded", data),
+      div(id := "normal", style(rule("normal")), span("normal")),
+      TagDef("style-panel")(id := "panel", style(rule("panel")), span("panel")),
+      div(id := "sibling", TagDef("styles-x")("x"), style(rule("sibling")), span("sibling")),
+      div(id := "upper", TagDef("STYLE")(rule("upper")), span("upper")),
+      div(id := "svg", avocet.dsl.svg.Svg(avocet.dsl.svg.style(rule("svg"))), span("svg")),
+      style(s"#single .a\\:b { color: $colour }"),
+      style(s"#double .a\\\\:b { color: $colour }"),
+      div(id := "single", span(clazz := "a:b", "single")),
+      div(id := "double", span(clazz := "a:b", "double")),
+      style(s"""#entity span[data-k="&lt;"] { color: $colour }"""),
+      div(id := "entity", span(AttrDef("data-k") := "&lt;", "entity"))
+    )
+  }
+
+  private def bootstrap(stage: Int): Node =
+    form(
+      p(id := "stage", stage.toString),
+      button(id := "submit", AttrDef("type") := "submit", "Submit"),
+      event("submit")(access => access.transition(_ + 2))
+    )
 
   private def frame(counters: Counters, stage: Int, scenario: Node): Node =
     Html(
@@ -257,6 +291,7 @@ object RendererAcceptanceDocuments {
       case "collisions"  => collisions(stage)
       case "encoding"    => encoding(stage)
       case "first-patch" => firstPatch(stage)
+      case "bootstrap"   => bootstrap(stage)
       case "resume"      => resume(run, stage)
       // The same page, with a short heartbeat (see the fixture).
       case "resume-heartbeat" => resume(run, stage)

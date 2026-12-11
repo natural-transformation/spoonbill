@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Next major release
+
+- **Mount paths and connection-lost notices.** Spoonbill now escapes both
+  values in the page's configuration script. An apostrophe or line break in
+  a notice no longer prevents startup, and a mount such as `/a&b/` reaches
+  the client intact. The default configuration keeps its original bytes.
+  Remove any JavaScript escaping you added to `connectionLostWidget`, even
+  with Content Security Policy disabled. Supply the actual text and keep
+  escapes required by CSS. For example, as characters passed to the renderer,
+  `Can't reconnect` now displays as written, while `Can\'t reconnect` displays
+  the backslash too. Use an actual line break for a new line. The two
+  characters `\n` now appear literally. To match class `a:b`, use `.a\:b`
+  in the stylesheet. The old workaround `.a\\:b` no longer matches.
+  The widget decoder still interprets literal character references such as
+  `&lt;` inside CSS strings.
+
 ### Fixes
 
 - **A reconnect while a repository deletes the state.** When a view retires,
