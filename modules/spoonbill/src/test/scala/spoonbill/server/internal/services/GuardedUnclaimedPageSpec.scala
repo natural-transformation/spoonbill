@@ -44,7 +44,8 @@ class GuardedUnclaimedPageSpec extends AnyFlatSpec with Matchers {
     val last = f.render()
     pages.map(storage.holds) shouldBe Vector(false, false, false)
     storage.holds(last) shouldBe true
-    // For good: past the cache of the states whose views have retired.
+    // Each was stored once, and is gone for good: past the cache of the states whose views have retired.
+    storage.created.values.toSet shouldBe Set(1)
     storage.removed shouldBe empty
     f.opened.get() shouldBe 0
   }
