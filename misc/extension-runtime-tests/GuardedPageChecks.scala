@@ -13,7 +13,7 @@ import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.effect.{AsyncTable, Effect, Queue, Reporter}
 import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.server.*
-import spoonbill.state.{StateManager, StateStorage}
+import spoonbill.state.StateStorage
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.{PathAndQuery, Request}
 
@@ -45,7 +45,7 @@ object GuardedPageChecks {
    * @param storage
    *   the storage that the service makes for the guard, when a check holds it
    */
-  private final class Server[F[_]: Effect](opening: () => F[Unit], storage: Option[StateStorage[F, String]] = None)(
+  private final class Server[F[_]: Effect](opening: () => F[Unit], storage: Option[StateStorage.DefaultStateStorage[F, String]] = None)(
     implicit ec: ExecutionContext
   ) {
     private val F     = Effect[F]
@@ -124,26 +124,21 @@ object GuardedPageChecks {
 
   /**
    * A render under the id of a page is cancelled while it writes its state.
-   * The page takes the id and the state in one step that no cancel splits: the
-   * new state is there with its record, and it expires as any other. A render
-   * stopped half way would leave a state without a record, which no expiry
-   * finds, or no state at all.
+   * The page takes the id, the state and the record in one step that no cancel
+   * splits: the new state is there with its record, and it expires as any
+   * other. A render stopped half way would leave a state without a record,
+   * which no expiry finds, or no state at all.
    */
   def cancelledReplacement[F[_]: Effect](start: F[Unit] => () => Unit)(implicit ec: ExecutionContext): Unit = {
     val F       = Effect[F]
-    val gate    = AsyncTable.unsafeCreateEmpty[F, Unit, Unit]
+    val release = new CountDownLatch(1)
     val entered = new CountDownLatch(1)
     @volatile var holding = false
-    val storage = new StateStorage[F, String] {
-      private val underlying                                            = StateStorage.ephemeral[F, String]()
-      override private[spoonbill] def localToProcess: Boolean           = true
-      override private[spoonbill] def drop(device: DeviceId, session: SessionId): Unit = underlying.drop(device, session)
-      def exists(device: DeviceId, session: SessionId): F[Boolean]      = underlying.exists(device, session)
-      def get(device: DeviceId, session: SessionId): F[StateManager[F]] = underlying.get(device, session)
-      def remove(device: DeviceId, session: SessionId): Unit            = underlying.remove(device, session)
-      def create(device: DeviceId, session: SessionId, state: String): F[StateManager[F]] =
-        if (!holding) underlying.create(device, session, state)
-        else F.flatMap(F.delay(entered.countDown()))(_ => F.flatMap(gate.get(()))(_ => underlying.create(device, session, state)))
+    val storage = new StateStorage.DefaultStateStorage[F, String](5000, allowDevMode = false) {
+      override private[spoonbill] def putAtOnce(device: DeviceId, session: SessionId, state: String): Unit = {
+        if (holding) { entered.countDown(); release.await(10, TimeUnit.SECONDS) }
+        super.putAtOnce(device, session, state)
+      }
     }
     val server = new Server[F](() => F.unit, Some(storage))
     def stored(page: Qsid): Boolean = run(storage.exists(page.deviceId, page.sessionId))
@@ -153,7 +148,7 @@ object GuardedPageChecks {
       val cancel = start(F.map(server.rendering(page))(_ => ()))
       assert(entered.await(10, TimeUnit.SECONDS), "The render never wrote")
       val cancelling = Future(cancel())
-      run(gate.putEither((), Right(()), silent = true))
+      release.countDown()
       Await.result(cancelling, 10.seconds)
       holding = false
       assert(stored(page) && server.sessions.freshPageRecords == 1,
@@ -162,7 +157,7 @@ object GuardedPageChecks {
       server.render()
       assert(!stored(page), "The state of the page stayed after its lifetime")
     } finally {
-      Try(run(gate.putEither((), Right(()), silent = true)))
+      release.countDown()
       ()
     }
   }

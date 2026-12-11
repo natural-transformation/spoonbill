@@ -31,8 +31,8 @@ object SessionMode {
    *
    * In the store that the service allocates, a page loses its state at a later
    * page render once it has waited for the idle timeout of a session, since it
-   * was rendered or since its guard last refused to open it. If it connects
-   * after that, it reloads. The service remembers the newest 5000 such pages; an older one
+   * was rendered or since an attach of it last ended without its state, as when
+   * its guard refuses to open it. If it connects after that, it reloads. The service remembers the newest 5000 such pages; an older one
    * goes to `SessionAccessControl.resume`, as after a restart. A page that
    * `SessionAccessControl.prepareHttp` has registered keeps its state, since
    * its view can be on another server. So does every page in a store that is

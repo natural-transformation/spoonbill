@@ -126,7 +126,7 @@ class GuardedUnclaimedPageSpec extends AnyFlatSpec with Matchers {
   it should "leave no record when its state could not be stored" in {
     val c = new Case()
     import c.*
-    storage.storing = () => Future.failed(new IllegalStateException("not stored"))
+    storage.putting = () => throw new IllegalStateException("not stored")
     for (n <- 1 to 3) f.rendering(Qsid.of("guarded-page", s"page-$n")).value.exists(_.isFailure) shouldBe true
     f.sessions.freshPageRecords shouldBe 0
   }

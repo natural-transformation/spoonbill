@@ -28,8 +28,9 @@
   page stayed in memory for good when the page never connected, as with a
   crawler, or when its guard refused to open it. Now it expires, as the state of
   an unguarded page does since 11.0.0: once the page has waited for
-  `sessionIdleTimeout` since it was rendered, or since its guard last refused to
-  open it, a later page render removes the state. A page that connects after
+  `sessionIdleTimeout` since it was rendered, or since a connection of it last
+  ended without its state, as when its guard refuses to open it, a later page
+  render removes the state. A page that connects after
   that reloads. So `sessionIdleTimeout` is now also the time that a guarded page
   has for its first connection. The server remembers the newest 5000 pages whose
   state it removed. An older one goes to `SessionAccessControl.resume`, as after

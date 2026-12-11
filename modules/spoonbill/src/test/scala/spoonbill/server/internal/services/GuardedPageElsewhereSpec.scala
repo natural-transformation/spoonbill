@@ -166,4 +166,41 @@ class GuardedPageElsewhereSpec extends AnyFlatSpec with Matchers {
       storage.holds(page) shouldBe true
       outcome(f.attach(page)) shouldBe "view"
     }
+
+  for (registeredLast <- List(true, false))
+    "Two renders of one id that overlap" should s"leave the state and the record of the one that writes last (registered last=$registeredLast)" in {
+      val storage = new Memory()
+      val f       = new GuardedPageFixture(Some(storage))
+      val page    = Qsid.of("guarded-page", "page")
+      val writing = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      @volatile var holds = true
+      // The write of the first render waits until the second has started.
+      storage.putting = () => if (holds) { holds = false; writing.countDown(); release.await(10, TimeUnit.SECONDS); () }
+      val results = new java.util.concurrent.ConcurrentHashMap[String, String]()
+      def thread(name: String)(work: => Any): Thread =
+        new Thread(() => { results.put(name, scala.util.Try(work).fold(_.toString, _ => "done")); () })
+      f.registering = Option.when(!registeredLast)(() => Future.unit)
+      val first  = thread("first")(await(f.rendering(page)))
+      val second = thread("second")(await(f.rendering(page)))
+      first.start()
+      try {
+        writing.await(10, TimeUnit.SECONDS) shouldBe true
+        f.registering = Option.when(registeredLast)(() => Future.unit)
+        second.start()
+        // The second render waits for the step of the first.
+        second.join(300)
+        second.isAlive shouldBe true
+      } finally {
+        release.countDown()
+        List(first, second).foreach(_.join(10000))
+      }
+      (results.get("first"), results.get("second")) shouldBe ("done", "done")
+      f.registering = None
+      f.sessions.freshPageRecords shouldBe (if (registeredLast) 0 else 1)
+      f.advance(if (registeredLast) 1.hour else 11.seconds)
+      f.render()
+      storage.holds(page) shouldBe registeredLast
+      outcome(f.attach(page)) shouldBe (if (registeredLast) "view" else "reload")
+    }
 }

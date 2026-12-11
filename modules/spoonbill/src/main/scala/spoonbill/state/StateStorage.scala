@@ -65,7 +65,7 @@ abstract class StateStorage[F[_]: Effect, S] extends PresentationStore[F, S] {
 
 object StateStorage {
 
-  private[spoonbill] final class DefaultStateStorage[F[_]: Effect, S: StateSerializer](
+  private[spoonbill] class DefaultStateStorage[F[_]: Effect, S: StateSerializer](
     forDeletionCacheCapacity: Int, allowDevMode: Boolean = true)
       extends StateStorage[F, S] {
 
@@ -150,6 +150,19 @@ object StateStorage {
           forDeletionCache.put(key, sm)
         }
       }
+    }
+
+    /**
+     * Stores a state in memory at once, without an effect, as `create` does
+     * outside development mode. Only the service that made this storage for a
+     * custom guard calls it, in the step in which it also makes the record of
+     * the page. That storage never uses development mode.
+     */
+    private[spoonbill] def putAtOnce(deviceId: DeviceId, sessionId: SessionId, state: S): Unit = {
+      val sm = new SimpleInMemoryStateManager[F]()
+      sm.cache.put(Id.TopLevel, state)
+      cache.put(mkKey(deviceId, sessionId), sm)
+      ()
     }
 
     // Past the for-deletion cache. In development mode the files stay, as after `remove`.

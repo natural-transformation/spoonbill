@@ -17,11 +17,12 @@ import scala.collection.immutable.TreeMap
  * record whose state is being removed refuses every claim.
  *
  * A page of a custom guard has a record too, if the service made its storage
- * itself. Its attach does not take the record but holds it, until it ends:
- * with the state, and then the record ends, or without, and then the record
- * waits again. A guard may refuse a page now and open it a moment later. A
- * record belongs to the newest page under its id: a new render replaces it,
- * whatever it is, and an attach of the page before then holds nothing.
+ * itself. Its render stores the state and makes the record in one step. Its
+ * attach does not take the record but holds it, until it ends: with the state,
+ * and then the record ends, or without, and then the record waits again. A
+ * guard may refuse a page now and open it a moment later. A record belongs to
+ * the newest page under its id: a new render replaces it, also a held one, and
+ * an attach of the page before then holds nothing.
  */
 private[spoonbill] object SessionRegistryMachine {
 
@@ -301,12 +302,16 @@ private[spoonbill] object SessionRegistryMachine {
       case _ => state
     }
 
-  /** The state of a page is stored, and the page gets no record: the host has registered it. */
-  def storedWithout[K, C, P](state: State[K, C, P], key: K): State[K, C, P] =
-    slot(state, key).fresh match {
-      case Some(FreshPage.Storing) => withoutFresh(state, key)
-      case _                       => state
-    }
+  /**
+   * A page of a custom guard takes the id, and its state is stored in the same
+   * step: its record waits from `now`, or there is none. Whatever record the
+   * id had ends, also a held one. The interpreter takes this step only while
+   * no removal of a state runs.
+   */
+  def replaced[K, C, P](state: State[K, C, P], key: K, now: Option[Long]): State[K, C, P] = {
+    val ended = withoutFresh(state, key)
+    now.fold(ended)(at => withFresh(ended.copy(freshOrder = ended.freshOrder.last(key)), key, Some(FreshPage.Waiting(at))))
+  }
 
   /** The removal failed. The record is back, and a later expiry gives it out again. */
   def freshRemovalFailed[K, C, P](state: State[K, C, P], key: K): State[K, C, P] =

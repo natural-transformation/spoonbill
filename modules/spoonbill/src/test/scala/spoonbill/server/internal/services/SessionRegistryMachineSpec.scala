@@ -186,14 +186,18 @@ class SessionRegistryMachineSpec extends AnyFlatSpec with Matchers {
 
   it should "belong to the newest page of its id: a new render replaces it, and the attach of the page before ends nothing" in {
     val held = holdFresh(renderedAt("p" -> 100L), "p", 105L, lifetime)._1
-    val replaced = rendered(storing(held, "p"), "p", 300L)
-    freshReturned(replaced, "p", 400L, acquired = false) shouldBe replaced
-    freshReturned(replaced, "p", 400L, acquired = true) shouldBe replaced
+    val renewed = SessionRegistryMachine.replaced(held, "p", Some(300L))
+    record(renewed, "p") shouldBe Some(FreshPage.Waiting(300L))
+    renewed.freshOrder.keys.toVector shouldBe Vector("p")
+    freshReturned(renewed, "p", 400L, acquired = false) shouldBe renewed
+    freshReturned(renewed, "p", 400L, acquired = true) shouldBe renewed
     // A registered page gets no record, and the attach before cannot make one.
-    val registered = storedWithout(storing(held, "p"), "p")
+    val registered = SessionRegistryMachine.replaced(held, "p", None)
     registered shouldBe State[String, Long, String]()
     freshReturned(registered, "p", 400L, acquired = false) shouldBe registered
-    storedWithout(renderedAt("q" -> 1L), "q") shouldBe renderedAt("q" -> 1L)
+    // A page that replaces a gone one is no longer gone.
+    val gone = freshReleased(expireFresh(renderedAt("q" -> 1L), 500L, lifetime, 100, removes = true)._1, "q", 1)
+    SessionRegistryMachine.replaced(gone, "q", None) shouldBe State[String, Long, String]()
   }
 
   it should "leave the other fields of its session alone" in {

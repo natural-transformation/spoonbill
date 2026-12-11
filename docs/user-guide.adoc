@@ -1060,7 +1060,8 @@ it reloads. In development mode an unguarded page can still find its state in a
 file.
 
 With a custom guard, the same holds for a page that the guard refuses to open;
-its time starts again at each refusal. The server remembers the newest 5000
+its time starts again whenever a connection of the page ends without its state,
+as at each refusal. The server remembers the newest 5000
 pages whose state it has removed. An older one is treated as after a restart of
 the server: the guard's `resume` decides, if it has one, and a page that it
 refuses keeps trying to connect until the user reloads it. Without a `resume`

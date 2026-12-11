@@ -52,26 +52,31 @@ private[services] final class FreshPageRegistry[F[_]: Effect, S](
    * neither. On failure or cancellation, end the reservation and drop any
    * process-local state. The write stays inside the finalizer's scope even if
    * the storage throws before returning its effect.
-   *
-   * The reservation replaces whatever record the id had: the page is the
-   * newest one under it. It waits for an expiry that runs, so that a removal
-   * of the state of the page before cannot take the state of this one.
-   *
-   * @param record
-   *   whether the page gets a record once its state is stored. A page that
-   *   the host has registered gets none.
    */
-  def store(qsid: Qsid, state: S, record: Boolean = true): F[Unit] =
+  def store(qsid: Qsid, state: S): F[Unit] =
     Effect[F].guarantee(
-      Effect[F].delay(expiryMonitor.synchronized(updateMetadata(SessionRegistryMachine.storing(_, qsid))))
+      Effect[F].delay(updateMetadata(SessionRegistryMachine.storing(_, qsid)))
         .flatMap(_ => Effect[F].delayAsync(storage.create(qsid.deviceId, qsid.sessionId, state)))
-        .flatMap(_ =>
-          Effect[F].delay(updateMetadata(metadata =>
-            if (record) SessionRegistryMachine.rendered(metadata, qsid, nanoTime())
-            else SessionRegistryMachine.storedWithout(metadata, qsid)
-          ))
-        )
+        .flatMap(_ => Effect[F].delay(updateMetadata(SessionRegistryMachine.rendered(_, qsid, nanoTime()))))
     )(Effect[F].delay(endReservation(qsid))).flatMap(_ => expire())
+
+  /**
+   * A page of a custom guard takes its id: its state is written and its record
+   * made, in one step that no attach, expiry or other render of the id comes
+   * between, and after any removal under the id has ended. The record waits
+   * from now on, or the page gets none: the host has registered it. Whatever
+   * record the id had ends.
+   *
+   * @param write
+   *   writes the state at once, in memory
+   */
+  def renderAtOnce(qsid: Qsid, record: Boolean)(write: => Unit): F[Unit] =
+    Effect[F].delay {
+      expiryMonitor.synchronized(registryMonitor.synchronized {
+        write
+        metadata = SessionRegistryMachine.replaced(metadata, qsid, Option.when(record)(nanoTime()))
+      })
+    }.flatMap(_ => expire())
 
   /** A render ends the records that have expired. */
   private def expire(): F[Unit] =

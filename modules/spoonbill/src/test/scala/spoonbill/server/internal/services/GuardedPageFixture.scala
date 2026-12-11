@@ -34,7 +34,7 @@ import spoonbill.web.{PathAndQuery, Request}
  *   what `resume` of the guard answers for a page without a local state
  */
 private[services] final class GuardedPageFixture(
-  storage: Option[StateStorage[Future, Int]],
+  storage: Option[StateStorage.DefaultStateStorage[Future, Int]],
   lifetime: FiniteDuration = 10.seconds,
   resume: Option[() => Future[Unit]] = None,
   brought: Option[StateStorage[Future, Int]] = None
@@ -173,41 +173,46 @@ private[services] object GuardedPageFixture {
 
   /**
    * The storage that a custom guard gets by default, with a record of what the
-   * service asks of it. A case can hold a read, or run code in a removal.
+   * service asks of it. A case can hold a read, or run code in a write or a
+   * removal.
    */
-  final class Memory(capacity: Int = 5000)(using Effect[Future]) extends StateStorage[Future, Int] {
-    private val underlying = new StateStorage.DefaultStateStorage[Future, Int](capacity, allowDevMode = false)
-    val reads              = new AtomicInteger()
+  final class Memory(capacity: Int = 5000)(using Effect[Future])
+      extends StateStorage.DefaultStateStorage[Future, Int](capacity, allowDevMode = false) {
+    val reads                                       = new AtomicInteger()
     val created, removed, dropped                   = TrieMap.empty[String, Int]
-    @volatile var dropping: () => Unit              = () => ()
-    @volatile var storing, reading: () => Future[Unit] = () => Future.unit
-    override private[spoonbill] def localToProcess: Boolean = true
+    @volatile var dropping, putting: () => Unit     = () => ()
+    @volatile var reading: () => Future[Unit]       = () => Future.unit
     private def count(table: TrieMap[String, Int], session: SessionId): Unit = {
       table.updateWith(session.value)(n => Some(n.getOrElse(0) + 1))
       ()
     }
-    def exists(device: DeviceId, session: SessionId): Future[Boolean] = {
+    override def exists(device: DeviceId, session: SessionId): Future[Boolean] = {
       reads.incrementAndGet()
-      reading().flatMap(_ => underlying.exists(device, session))(ExecutionContext.parasitic)
+      reading().flatMap(_ => super.exists(device, session))(ExecutionContext.parasitic)
     }
-    def get(device: DeviceId, session: SessionId): Future[StateManager[Future]] = {
+    override def get(device: DeviceId, session: SessionId): Future[StateManager[Future]] = {
       reads.incrementAndGet()
-      underlying.get(device, session)
+      super.get(device, session)
     }
-    def create(device: DeviceId, session: SessionId, state: Int): Future[StateManager[Future]] = {
+    override def create(device: DeviceId, session: SessionId, state: Int): Future[StateManager[Future]] = {
       count(created, session)
-      storing().flatMap(_ => underlying.create(device, session, state))(ExecutionContext.parasitic)
+      super.create(device, session, state)
     }
-    def remove(device: DeviceId, session: SessionId): Unit = {
+    override private[spoonbill] def putAtOnce(device: DeviceId, session: SessionId, state: Int): Unit = {
+      putting()
+      count(created, session)
+      super.putAtOnce(device, session, state)
+    }
+    override def remove(device: DeviceId, session: SessionId): Unit = {
       count(removed, session)
-      underlying.remove(device, session)
+      super.remove(device, session)
     }
     override private[spoonbill] def drop(device: DeviceId, session: SessionId): Unit = {
       dropping()
       count(dropped, session)
-      underlying.drop(device, session)
+      super.drop(device, session)
     }
     /** Whether the storage has the state of `page`. */
-    def holds(page: Qsid): Boolean = await(underlying.exists(page.deviceId, page.sessionId))
+    def holds(page: Qsid): Boolean = await(super.exists(page.deviceId, page.sessionId))
   }
 }
