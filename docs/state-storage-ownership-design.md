@@ -52,6 +52,21 @@ the store for a lease identified by `(InstanceId, Epoch)`. The store issues
 a new, never-reused epoch on each successful registration. It refuses to
 replace a live epoch for the same instance id.
 
+By default each service generates a fresh random `InstanceId` at startup,
+even if it shares a process with another service. A restart can register
+immediately, subject to store availability and capacity. It gains no rights
+over the previous instance's views. Their tokens remain tied to the old
+epoch until release or expiry.
+
+An operator who needs to exclude overlapping registrations of a named service
+can configure a stable id. While its previous epoch is live, registration
+returns `AlreadyActive` and the replacement cannot claim views. After a
+crash, the wait is the remainder of the lease measured by the store from
+the last successful registration or renewal. No sweep is required. If the
+old service keeps renewing, the wait can be indefinite. Resolve a lost
+registration reply with the same operation id. After a definitive
+`AlreadyActive`, a later registration attempt uses a new operation id.
+
 Each new claim or recovery gets a fresh **owner token** binding that
 instance and epoch to a unique acquisition id. Even a second acquisition
 of the same generation by the same instance needs a different token. A
@@ -96,7 +111,7 @@ epoch. A retained deadline runs from epoch expiry, even if the sweep is
 late. Keep the expiry evidence until all referencing rows are settled.
 Recovery can take only a still-retained row, never an expired owner directly.
 
-All deadlines use the store's authoritative time, checked inside the atomic
+Store deadlines use the store's authoritative time, checked inside the atomic
 transition. Equality with a deadline means expired. A memory store uses a
 monotonic clock. A repository must provide a consistent expiration authority
 across processes and fail closed when it cannot. Caller wall clocks do not
@@ -118,20 +133,38 @@ Neither retry nor reply restarts the budget. Before it runs out, stop
 admission and delivery and invalidate all managers of that epoch unless
 a valid renewal has been confirmed. Check the budget before resuming
 after a process pause. A late reply cannot revive a stopped instance.
-On shutdown stop new claims, drain and release views, then stop renewal
-within a bounded time.
+On shutdown stop new claims, initiate view retirement and stop renewal
+within a bounded time even if application teardown is still running.
 
 A healthy instance could otherwise keep an abandoned view owned forever.
 Before submitting a claim or recovery, the service records the operation
 and reserves capacity to finish or undo it. Refuse new acquisitions if
 that capacity is full. Track each obligation independently of its request
 through setup, live use and confirmed release or loss of ownership.
-On cancellation, a lost reply or failed teardown, resolve the original
-operation and release any acquired token, even if no new attach arrives.
-Before each renewal, check the earliest outstanding setup or cleanup
-deadline. If it has passed, stop serving that epoch and stop renewing
-it. Its other views also lose service. The store then reclaims abandoned
-rows under their recorded policies.
+
+### What can stop renewal
+
+The service supervises two storage operations with finite, configured
+time budgets on a local monotonic clock.
+
+- **Acquisition** runs from first submission of `claim` or `recover` until
+  the outcome is known, even if the request is cancelled. Release any
+  token acquired after cancellation immediately. Once acquired, retire
+  the view if application setup fails or exceeds its own time limit.
+- **Release** starts at the decision to retire an owned view, before
+  any teardown effects. Close admission to new writes and delivery.
+  Start `release` independently of the manager's write queue, outstanding
+  write replies, the local drain and application callbacks. Finish when
+  the store confirms release or establishes that this exact token has
+  lost ownership. A lost release reply still requires resolution.
+
+Retries never extend either budget. If storage ownership is unresolved
+at either deadline, stop serving and renewing the epoch. Check deadlines
+before accepting replies, renewing or resuming after a pause. A late
+reply cannot restart the epoch. Other views on it lose service and the store
+applies their crash policies at expiry. For example, a stuck database
+transaction may block the release itself. An application callback that
+outlasts a confirmed storage release cannot stop renewal.
 
 These checks cannot retract a frame already sent or prevent arbitrary
 external effects started by the application.
@@ -147,8 +180,14 @@ Instance renewal requires 0.1 updates per second. This example excludes ordinary
 receipts and cleanup. It sets no production default. The shared approach
 adds an epoch check on each owned operation and can concentrate contention
 on the instance record. Losing the lease can disconnect all those pages.
-Choose per-view renewal if a stalled view must expire without disrupting
-its neighbors, or if views need independent transfer between processes.
+Choose per-view renewal if a blocked storage release must affect only
+its own view, or if views need independent transfer between processes.
+
+**Storage release or whole teardown.** Bound the storage operation alone.
+Waiting for all admitted writes before release would let a hung write
+stop the entire instance at the deadline. Waiting indefinitely could
+keep an abandoned row owned forever. Independent release lets other
+views continue, but a retiring view can lose its last uncommitted edit.
 
 **Generation in the page or only in the store.** Keep `PageRef` in the
 HTML and first attach. If key K is reused, an old tab presenting only K
@@ -260,10 +299,10 @@ ownership and returns `Snapshot(revision, bytes)`, `Unchanged(revision)`
 or `Lost`. `Unchanged` is valid only for the exact revision supplied.
 No separate `exists` check grants a manager.
 
-The adapter constructs write operation ids
-and serializes mutations through each owned manager cell. `StateManager.write`
-and `delete` retain effectful signatures. They complete only after commit is
-known. `snapshot` returns an immutable copy as of its read. An already returned
+The adapter constructs write operation ids and serializes node mutations
+through each owned manager cell. `StateManager.write` and `delete` retain
+effectful signatures. They report success only after commit is known.
+`snapshot` returns an immutable copy as of its read. An already returned
 snapshot is historical data, not a live ownership handle. Guarded delivery must
 continue its own authorization checks.
 
@@ -290,9 +329,10 @@ outcomes and refuse new work. Never reuse generations, epochs or owner
 tokens, even after payload deletion or restart.
 
 An unknown or expired receipt cannot prove that a command failed. If a
-call times out, is cancelled, or reports an error after it may have committed,
-the cell becomes **uncertain**. Block subsequent mutations and authoritative
-reads through that cell while resolving the operation. Resolve or retry the
+node mutation times out, is cancelled, or reports an error after it may
+have committed, the cell becomes **uncertain**. Block further node
+mutations and authoritative reads through that cell. The service can
+still release the owner directly at the store. Resolve or retry the
 same conditional command. Never repeat it with a new operation id. If outcome
 resolution cannot complete, report the failure, retire the handle and
 keep its cleanup obligation until release or epoch loss. A permitted
@@ -300,11 +340,14 @@ new owner loads from the repository.
 
 On Cats Effect 2 and Monix, running a finalizer does not prove a repository
 write has stopped. A delayed write must satisfy its original generation,
-owner, live epoch, revision and deadline at commit. If a write wins a
-race with release, the release must include that revision. If release
-wins, the store rejects the write. Cancellation
-must not require making arbitrary application effects globally uncancelable or
-moving them to a context-free worker.
+owner, live epoch, revision and deadline at commit. Release checks the
+exact generation, owned phase, token and live epoch, then acts on the
+store's current revision in the same transaction. It needs no revision
+from the draining manager. If a write committed first, `KeepFor` includes
+that edit even if the reply was lost. If release commits first, the store
+rejects the late write and the retained state omits that edit. This
+ordering requires no global cancellation mask on application effects or
+move to a context-free worker.
 
 Within one storage instance, all handles for the same live ownership refer to
 one cell. Reads across wrappers or separate instances validate against the
@@ -343,13 +386,24 @@ reconstruction uses the application address and its existing authorization and
 whole-document protocol. A future unguarded whole-document feature can use
 `recover`. It is not implicitly enabled here.
 
-Register cleanup before a guarded setup can acquire state. Cancellation
-or failed authorization can then leave a pending acquisition to resolve.
-`GuardedStateManager` still closes admission and drains admitted writes. Cleanup
-releases the exact view token even if the outer guard wrapper was never constructed.
-This covers the existing gap where restoring a manager can promote state before
-the lifecycle remembers that acquisition. An unsuccessful guarded setup does not
-restore a prior state by an unfenced key-only write.
+### Guarded retirement
+
+In 14.x [GuardedSessionLifecycle](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/GuardedSessionLifecycle.scala)
+waits for admitted writes, application destruction, guard close and
+extension destruction before removing storage. Its ten-second drain
+warning is diagnostic. The drain has no timeout.
+
+In 15.0 the proposed exception to the teardown order in
+[ADR 0003](adr/0003-session-and-security-ownership.md) applies only to
+storage ownership. The service releases the exact token while local cleanup is
+pending, even if setup never constructed the guard wrapper. The local
+drain and callbacks keep their order. A warning, a storage release or
+epoch loss cannot complete the drain, free the local attachment early
+or authorize a replacement. A stuck callback can still delay that
+view's local teardown. A failed setup never restores by key alone.
+
+The storage transaction governs only this store. It cannot undo a
+separate snapshot save or an external effect that already ran.
 
 `BrowserAuth` already has provider ownership and `BoundedPresentationStore`
 leases. Its coordinator must still check provider authority independently
@@ -394,12 +448,18 @@ unbounded identities, not just the bounded traces below.
 | Reserve A at key K → reserve B at K → B's cleanup runs | B conflicts and has no token capable of changing A. A can publish and attach. |
 | G1 expires → G2 publishes at the same key → an old tab tries to claim G1 | The tab reloads. G2 stays fresh for its own page. |
 | Release G1 starts → G1 becomes absent → publish G2 → delayed physical delete of G1 | G2 remains. Both logical and physical deletes are generation-scoped. |
+| Instance A crashes → replacement starts with fresh id B while A's epoch is live | B can register and claim new pages immediately. It cannot take A's owned views. |
+| Restart with stable id A before E1 expires → register again at expiry | The first attempt returns `AlreadyActive`. A new registration can obtain E2 at expiry without waiting for a sweep. |
 | Epoch E1 expires with two owned views → E2 registers under the same instance id → late E1 renewal and write before sweep | Both commands fail. E2 cannot revive either E1 owner. Each row follows its recorded crash policy. |
 | E1 expires → G becomes retained → authorized recovery under E2 → late E1 release or sweep | G keeps its new owner. Neither the old token nor the old expiry candidate can remove it. |
 | Release O1 to retained → recover as O2 within the same epoch → late O1 write | The epoch is valid but the acquisition id differs. The write fails. |
 | Renewal commits → reply is lost → local budget runs out → retry returns the original success | The service stays stopped. The late reply cannot restore its managers. |
 | One view retires → its instance renews → another view writes | The retired token stays invalid. The second view can write with its original owner token and expected page revision. |
-| Claim commits → caller cancels before reply → other views continue working | The service resolves the claim and releases that token without waiting for another attach. If cleanup stalls past its bound, renewal stops for the whole epoch. |
+| Claim commits → caller cancels before reply → other views continue working | The service resolves the claim and releases that token without waiting for another attach. |
+| Guarded view retires with an admitted write stalled → drain warning fires → `KeepFor` release is confirmed within budget → write attempts commit | The store rejects the write. The retained state excludes it. The epoch keeps renewing and other views continue. |
+| Write commits → reply stalls → `KeepFor` release commits | The retained state includes the committed edit. Its late reply cannot reopen the manager. |
+| Application destruction hangs → storage release is confirmed → release deadline passes | Local cleanup still holds the attachment. Another view on the same epoch can write and the instance can renew. |
+| Claim or release outcome stays unknown at its storage deadline → success reply arrives late | The service has stopped serving and renewing the epoch. Late success cannot revive it. |
 | Read revision 1 starts → write revision 2 commits → read reply 1 arrives | The reply cannot downgrade the cell. Subsequent reads see revision 2 or later. |
 | Write commits → reply fails/caller cancels → operation resolves | No old value is served as authoritative. Resolution records the committed revision exactly once. |
 | Publish is cancelled while pending → abort wins → late publish | Publish is rejected. If publish and claim won first, abort cannot delete the owner. |
@@ -443,7 +503,11 @@ metadata and atomic publication too. Legacy files are not ownership records.
    session state after old writers stop. Applications needing durable recovery
    must explicitly convert permitted presentation data through their established
    recovery path. Retain application authority in its existing provider.
-5. Document repeated-id conflicts, bounded retention, lost-owner errors, lease
+5. Generate a fresh id on every service start by default. If operators
+   configure a stable id, budget for the previous lease's remaining
+   lifetime before the replacement can accept claims. A prior instance
+   that keeps renewing will block that restart.
+6. Document repeated-id conflicts, bounded retention, lost-owner errors, lease
    renewal/outage behavior, and the remaining cross-server routing requirement.
    Publish storage metrics for expiration, stale operations, uncertain outcomes,
    renewal failure, capacity refusal, and pending cleanup without session ids or
@@ -463,6 +527,13 @@ logical deletion and blob collection, deadline boundaries, unchanged page
 revisions on renewal, and receipt expiry. Existing missing/unreadable-state behavior must stay
 covered. Use controllable promises/clocks, not wall-clock sleeps. Run real adapter
 transactions from two processes. An in-memory fake alone cannot prove fencing.
+
+Extend [SessionLifetimeSpec](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/SessionLifetimeSpec.scala)
+to hold a write before commit, withhold its reply after commit, and
+stall a destroy callback independently. Check the retained snapshot,
+the local attachment and a second view's ability to write across renewal.
+Separately block storage release until its deadline and verify that the
+instance stops. Exercise both restart id policies at the lease boundary.
 
 Run cancellation cases on Cats Effect 2, Cats Effect 3, Monix, and ZIO 2, including
 request context preservation. In Chromium and WebKit, test both transports for
