@@ -22,9 +22,8 @@ their own; unguarded views had none.
 
 ## Decision
 
-For an unguarded view that says that it confirms navigations (point 1), on
-both transports. Guarded views are not changed: their pages already wait for
-a navigation signal of their own, whose timing is investigated separately.
+These rules apply to an unguarded view that says it confirms navigations
+(point 1), on both transports. The guarded case is described below.
 
 1. **Capability.** The first frame of the view, `ResetEventCounters`, carries
    `true` (`[17,true]`): the view confirms navigations. A page that gets `[17]`
@@ -102,6 +101,23 @@ The tests that pin the rule:
 - The `history-*` cases of
   [`misc/long-polling-native-tests.cjs`](../../misc/long-polling-native-tests.cjs),
   in Chromium and WebKit.
+
+## Guarded navigation
+
+With a delayed render, Chromium and WebKit both ran the handler of the
+previous route against the new state after Back. The server had confirmed
+navigation when the state write completed, before publishing the patch.
+
+Guarded views now also confirm only after publishing the route and its
+handlers. They keep the authorized URL frame and clear sensitive content
+before confirmation. A path with no state update needs no render. A failed
+render closes the guarded view without confirming. Existing revision checks
+continue to apply to queued actions.
+
+The render runs outside the guarded action queue. So do browser replies,
+which can finish an earlier action while Back waits in the queue.
+[The browser check](../browser-tests.md#guarded-navigation) exercises both
+orders with actual clicks and an outstanding browser call.
 
 ## Alternatives and consequences
 
