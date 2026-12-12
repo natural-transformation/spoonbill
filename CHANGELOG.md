@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Unguarded WebSocket reconnects.** Newly rendered pages resume their
+  live view after a short break and receive any missed frames in order.
+  If the view has expired or a reconnect reaches another server during a
+  rolling restart, the page reloads even when a shared repository still
+  holds its state. A reload can lose unsent edits. Route the initial render
+  and reconnects to the same service instance to preserve continuity.
+  Guarded pages and older clients keep their existing behavior.
+
 ## 14.0.1 — 2026-12-12
 
 This patch fixes session cleanup and storage and corrects the ZIO error

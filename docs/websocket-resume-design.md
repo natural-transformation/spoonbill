@@ -53,14 +53,28 @@ If the page had applied 12 as well, it would reconnect with `seen=12`.
 
 ## Ownership and bounds
 
+[ADR 0006](adr/0006-legacy-attach-needs-stored-state.md#resumable-websockets)
+records when the browser must reload.
+[PollAdmissionMachine](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/PollAdmissionMachine.scala)
+checks whether a handshake can claim a render or join a matching entry.
 [WebSocketSessions](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/WebSocketSessions.scala)
-uses the same fresh-render admission and revisioned frontend as long
-polling. The two transports have separate delivery entries. An old client
+lets only the request that installed the entry start the view. Concurrent
+reconnects for that page wait for the outcome of that one attempt.
+The two transports have separate delivery entries. An old client
 without the query keeps the previous socket protocol and its limitations.
 A guarded connection keeps its own authorization, baseline and teardown.
 The initial fallback to long polling still requires a fresh render.
 
+[WebSocketDeliveryMachine](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/WebSocketDeliveryMachine.scala)
+shares the cursor interval, DOM revision and command expiry rules with long
+polling. A poll can share one retained frame with other waiting polls.
+A socket needs its own send cursor and an ordered window of several frames.
+Selecting a frame reserves the socket's demand. Only the handoff after the
+command liveness check advances the send cursor. A replacement can still
+fence the selected action while that check runs.
+
 [WebSocketDelivery](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/WebSocketDelivery.scala)
+keeps the payloads and callbacks alongside the machine state. The window
 retains up to 32 unconfirmed frames. It stops asking the view for another
 frame once retained messages reach 1,048,576 UTF-16 code units. The last
 frame can take the total over that threshold. This bounds pull-ahead
@@ -81,7 +95,10 @@ The browser stamps events with the document id and displayed revision.
 The existing handler selection drops obsolete input. A socket break during
 an unconfirmed navigation still reloads at the browser URL, as does a
 navigation missed while paused. The browser cannot infer whether a history
-message reached the server. See [ADR 0007](adr/0007-navigation-confirmation.md).
+message reached the server. Each replacement waits for its own cursor echo
+before resuming. A navigation missed while the attempt is scheduled or
+connecting still requires a reload, even at the same URL.
+See [ADR 0007](adr/0007-navigation-confirmation.md).
 
 ## Verification
 
