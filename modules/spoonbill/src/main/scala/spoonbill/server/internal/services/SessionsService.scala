@@ -99,6 +99,11 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
   private[services] def recordRemovalFailure(qsid: Qsid): Unit =
     updateMetadata(state => SessionRegistryMachine.removalFailed(state, qsid))
 
+  // Cleanup runs only once. A failed report must not prevent the remaining
+  // steps from releasing the view and its attachment.
+  private[services] def reportCleanupFailure(message: String, error: Throwable): Unit =
+    try config.reporter.error(message, error)
+    catch { case scala.util.control.NonFatal(_) => () }
 
   private def checkedApplicationPath(raw: String): PathAndQuery = {
     if (
