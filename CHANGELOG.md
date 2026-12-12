@@ -26,6 +26,11 @@
 - **A repository callback that throws.** A `repositoryExists`, `loadSnapshot`
   or `createSnapshot` that throws before it returns an effect now fails the
   effect of the call, where the call itself threw before.
+- **Session cleanup.** A reporter that threw while reporting a cleanup
+  failure could leave a guarded page unable to reconnect until the server
+  restarted. Guarded and legacy sessions now continue cleanup if reporting
+  throws a nonfatal exception. A failed guarded storage removal still has
+  to succeed on retry before another guard can open.
 - **The state of a guarded page that never connects.** With
   `SessionMode.CustomGuard` and no `bootstrapStorage`, the stored state of a
   page stayed in memory for good when the page never connected, as with a
