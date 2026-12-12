@@ -1,9 +1,9 @@
 # State storage ownership for Spoonbill 15.0.0
 
-**Implementation status.** The internal repository contract, reference
-model and deterministic conformance cases are [available for review](#repository-contract).
-The running service still uses the existing `StateStorage` API. No deployment
-or schema changes apply yet.
+**Implementation status.** The [repository contract](#repository-contract)
+now has an [in-memory implementation](#in-memory-repository) and
+owner-bound state managers. The running service still uses the existing
+`StateStorage` API. No deployment or schema changes apply yet.
 
 **Proposal.** Give each rendered page a unique generation and
 each view a distinct owner token. Renew one lease per service instance
@@ -315,8 +315,8 @@ same limits. Rendering and fresh pages share one capacity, owned and
 retained views share another, so retaining a view never needs a new slot.
 Live instances count toward the instance limit. At registration the model
 keeps expired epochs only while unswept owners still refer to them.
-It scans bounded maps to express these rules. Production storage will
-need indexed operations and measurements before choosing defaults.
+Limits are explicit inputs. Measure the costs of each implementation
+before choosing deployment defaults.
 
 At commit, the store checks the preconditions and changes metadata and
 payload in one repository transaction. Claim and recovery require a live
@@ -394,6 +394,44 @@ replace a cell already advanced to a newer revision or owner. Publish bytes into
 the cell only after acknowledged commit. Failed/ambiguous operations invalidate
 its authority, and an absent row never installs an empty live manager. Managers
 from a prior generation stay invalid.
+
+## In-memory repository
+
+Each [in-memory repository](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/InMemoryStateRepository.scala)
+creates its own store id and monotonic clock. Services sharing that repository
+obtain separate clients. One monitor protects the clock sample, ownership
+checks, changes to the immutable rows and indexes, and operation receipts.
+It serializes decisions across keys. Different stores have independent
+monitors. An expired lease loses access immediately, even before a sweep.
+
+All manager handles for an owner use the same row. A read takes an immutable
+snapshot under the monitor, then gives the decoder a fresh array. The snapshot
+remains readable after retirement. A manager must still have a live owner
+to take another one. Writes check ownership before calling the serializer
+and check it again when committing the resulting bytes. A stalled codec
+cannot block release. After recovery its late write fails with `Lost`.
+
+The local manager admits an edit when the bytes are ready. It reads the
+current revision and commits the edit in one synchronous step. Overlapping
+edits take effect in commit order, so a slower serializer may finish last.
+The manager has no additional cache or independently retryable command.
+A repository client that previously queued a write against the old revision
+gets `Stale`. The two-step receipt protocol still applies to every command
+submitted through `StateRepository`.
+
+Rendering, fresh and retained rows have individual deadline entries. Owned
+rows share one deadline entry per lease. Renewing a lease moves that entry
+once and leaves the page revisions unchanged. A local `sweep(limit)` processes
+at most that many due pages and can run even when all receipt slots are
+occupied. It returns the number of rows retired or removed. Receipt deadlines
+advance separately in admission order. After a long pause the next operation
+may process all elapsed receipts, bounded by the configured receipt capacity.
+Registration still examines the bounded epoch records.
+
+The service must supervise renewal, acquisition, release and periodic sweeps
+before using this store by default. It must also bind the browser's page
+generation at first attach. Substituting a current generation based only
+on the session key would let an old tab claim a new render.
 
 ## Runtime integration and observable outcomes
 
@@ -553,8 +591,15 @@ metadata and atomic publication too. Legacy files are not ownership records.
 ## Verification and delivery plan
 
 The [repository conformance cases](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/StorageConformance.scala)
-use two clients and a controlled store clock. They currently run against
-the [reference interpreter](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/StorageMachineSpec.scala).
+use two clients and a controlled store clock. They run against both
+the [reference interpreter](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/StorageMachineSpec.scala)
+and [in-memory clients](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/InMemoryStateRepositorySpec.scala).
+The [index tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/StorageIndexSpec.scala)
+compare expiry results with full scans and receipt history. The
+[manager tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/InMemoryStateManagerSpec.scala)
+cover a blocked serializer, immutable reads, ownership loss and cleanup.
+The [Cats Effect test](../interop/ce3/src/test/scala/spoonbill/state/ownership/InMemoryStateRepositoryIOSpec.scala)
+shares receipts with a Future client and checks a deferred edit at expiry.
 The [Lean proofs](../modules/core/formal/SpoonbillCore/StorageFence.lean)
 cover generation and deadline decisions for a fresh row within the selected
 store and key. The generated tables check the matching Scala predicates.
