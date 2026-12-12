@@ -30,8 +30,8 @@ final class ZioHttpRequestBodyLifetimeSpec extends AnyFlatSpec with Matchers {
     val stream = new AtomicReference[Stream[AppTask, Bytes]]()
   }
 
-  // This marker observes the converted stream's scope. It does not claim to
-  // measure Netty buffer bytes; the untouched-body cases control for wrapping.
+  // Use the same scope marker for native and converted readers. The
+  // untouched-body cases control for any effect of wrapping the stream.
   private def tracked(body: Body, seen: Observed): ZStream[Any, Throwable, Byte] =
     ZStream.unwrapScoped {
       ZIO.acquireRelease(ZIO.succeed { seen.acquired.incrementAndGet(); () })(_ =>
@@ -93,6 +93,12 @@ final class ZioHttpRequestBodyLifetimeSpec extends AnyFlatSpec with Matchers {
     }
     def postHead(size: Int): Task[Unit] =
       send(s"POST /probe HTTP/1.1\r\nHost: localhost\r\nContent-Length: $size\r\n\r\n")
+    // In a staged upload the handler must respond before the rest is sent.
+    def post(size: Int, staged: Boolean): Task[Int] =
+      postHead(size) *> send(Array.fill[Byte](if (staged) small else size)(65)) *> response()
+    def sendRemainder(): Task[Unit] = send(Array.fill[Byte](large - small)(65))
+    def checkReuse(): Task[Either[Throwable, Int]] =
+      send("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n") *> response(500).either
     private def line(): String = {
       val out = new ByteArrayOutputStream()
       var previous = -1
@@ -140,14 +146,11 @@ final class ZioHttpRequestBodyLifetimeSpec extends AnyFlatSpec with Matchers {
           result <- withServer(routes(mode, seen, instrument, finished), streaming) { port =>
             for {
               wire <- open(port)
-              _ <- wire.postHead(size)
               staged = streaming && size == large && mode != "drain"
-              _ <- wire.send(Array.fill[Byte](if (staged) small else size)(65))
-              status <- wire.response()
+              status <- wire.post(size, staged)
               beforeCancel = (seen.acquired.get(), seen.released.get(), seen.consumed.get())
-              _ <- ZIO.when(staged)(wire.send(Array.fill[Byte](size - small)(65)))
-              _ <- wire.send("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
-              health <- wire.response(500).either
+              _ <- ZIO.when(staged)(wire.sendRemainder())
+              health <- wire.checkReuse()
               held = seen.released.get()
               resumed <- health match {
                 case Left(_: SocketTimeoutException) =>
@@ -185,6 +188,53 @@ final class ZioHttpRequestBodyLifetimeSpec extends AnyFlatSpec with Matchers {
           if (instrument) before._2 shouldBe 1
         }
         health.left.foreach(error => error shouldBe a[SocketTimeoutException])
+      }
+  }
+
+  for (mode <- List("unread", "partial", "drain"); instrument <- List(false, true)) {
+    s"A native streaming $large-byte request ($mode, observed=$instrument)" should
+      "check reuse without converting the body to a Spoonbill stream" in {
+        val seen = new Observed
+        val app = Routes.singleton(Handler.fromFunctionZIO[(Path, Request)] { case (_, request) =>
+          if (request.method == zio.http.Method.POST) {
+            def bytes = if (instrument) tracked(request.body, seen) else request.body.asStream
+            val read = mode match {
+              case "unread"  => ZIO.succeed(0L)
+              case "partial" => bytes.take(small.toLong).runCount
+              case "drain"   => bytes.runCount
+            }
+            read.map { count =>
+              seen.consumed.set(count)
+              Response.text("ok")
+            }.orDie
+          } else ZIO.succeed(Response.text("ok"))
+        })
+        val staged = mode != "drain"
+        val (status, consumed, acquired, released, health) = run(withServer(app, streaming = true) { port =>
+          for {
+            wire <- open(port)
+            status <- wire.post(large, staged)
+            // Sample before sending more bytes, closing the socket or stopping the server.
+            consumed = seen.consumed.get()
+            acquired = seen.acquired.get()
+            released = seen.released.get()
+            _ <- ZIO.when(staged)(wire.sendRemainder())
+            health <- wire.checkReuse()
+          } yield (status, consumed, acquired, released, health)
+        })
+        val reuse = health.fold(_.getClass.getSimpleName, _.toString)
+        println(s"NATIVE-BODY mode=$mode instrument=$instrument status=$status consumed=$consumed acquired=$acquired released=$released reuse=$reuse")
+        status shouldBe 200
+        consumed shouldBe (mode match {
+          case "unread"  => 0L
+          case "partial" => small.toLong
+          case "drain"   => large.toLong
+        })
+        val acquisitions = if (instrument && mode != "unread") 1 else 0
+        acquired shouldBe acquisitions
+        released shouldBe acquisitions
+        if (staged) health.left.toOption.get shouldBe a[SocketTimeoutException]
+        else health shouldBe Right(200)
       }
   }
 
@@ -226,13 +276,10 @@ final class ZioHttpRequestBodyLifetimeSpec extends AnyFlatSpec with Matchers {
         result <- withServer(routes(mode, seen, instrument, finished), streaming = true) { port =>
           for {
             wire <- open(port)
-            _ <- wire.postHead(large)
-            _ <- wire.send(Array.fill[Byte](small)(65))
-            status <- wire.response()
-            _ <- wire.send(Array.fill[Byte](large - small)(65))
+            status <- wire.post(large, staged = true)
+            _ <- wire.sendRemainder()
             _ <- seen.stream.get().cancel()
-            _ <- wire.send("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            health <- wire.response(500).either
+            health <- wire.checkReuse()
           } yield (status, health)
         }
       } yield result)

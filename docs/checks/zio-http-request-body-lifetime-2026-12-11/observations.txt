@@ -22,6 +22,12 @@ BODY streaming=true size=262144 mode=partial instrument=false kind=AsyncBody sta
 BODY streaming=true size=262144 mode=partial instrument=true kind=AsyncBody status=200 acquired=1 released=0 consumed=16 reuse=SocketTimeoutException releasedBeforeCleanup=0 afterDrain=Some(200) releasedAfterCleanup=1
 BODY streaming=true size=262144 mode=drain instrument=false kind=AsyncBody status=200 acquired=0 released=0 consumed=262144 reuse=200 releasedBeforeCleanup=0 afterDrain=None releasedAfterCleanup=0
 BODY streaming=true size=262144 mode=drain instrument=true kind=AsyncBody status=200 acquired=1 released=1 consumed=262144 reuse=200 releasedBeforeCleanup=1 afterDrain=None releasedAfterCleanup=1
+NATIVE-BODY mode=unread instrument=false status=200 consumed=0 acquired=0 released=0 reuse=SocketTimeoutException
+NATIVE-BODY mode=unread instrument=true status=200 consumed=0 acquired=0 released=0 reuse=SocketTimeoutException
+NATIVE-BODY mode=partial instrument=false status=200 consumed=16 acquired=0 released=0 reuse=SocketTimeoutException
+NATIVE-BODY mode=partial instrument=true status=200 consumed=16 acquired=1 released=1 reuse=SocketTimeoutException
+NATIVE-BODY mode=drain instrument=false status=200 consumed=262144 acquired=0 released=0 reuse=200
+NATIVE-BODY mode=drain instrument=true status=200 consumed=262144 acquired=1 released=1 reuse=200
 DISCONNECT instrument=false consumed=16 acquired=0 released=0 interrupted=true failures=List() releasedAfterCancel=0
 DISCONNECT instrument=true consumed=16 acquired=1 released=0 interrupted=true failures=List() releasedAfterCancel=1
 CANCEL mode=unread instrument=false status=200 consumed=0 acquired=0 released=0 reuse=SocketTimeoutException
@@ -29,7 +35,7 @@ CANCEL mode=unread instrument=true status=200 consumed=0 acquired=0 released=0 r
 CANCEL mode=partial instrument=false status=200 consumed=16 acquired=0 released=0 reuse=SocketTimeoutException
 CANCEL mode=partial instrument=true status=200 consumed=16 acquired=1 released=1 reuse=SocketTimeoutException
 NATIVE consumed=16 acquired=1 released=1 interrupted=true
-[info] Total number of tests run: 45
-[info] Tests: succeeded 45, failed 0, canceled 0, ignored 0, pending 0
+[info] Total number of tests run: 51
+[info] Tests: succeeded 51, failed 0, canceled 0, ignored 0, pending 0
 [info] passed: total 2, failed 0, errors 0, passed 2, cached 0
-[success] elapsed time: 75 s (0:01:15.0), cache 91%, 55 disk cache hits, 5 onsite tasks
+[success] elapsed time: 91 s (0:01:31.0), cache 91%, 55 disk cache hits, 5 onsite tasks
