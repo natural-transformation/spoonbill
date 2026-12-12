@@ -32,12 +32,14 @@ database adapter is shipped.
 
 ```scala
 // build.sbt
-libraryDependencies += "com.natural-transformation" %% "spoonbill" % "14.0.0"
+libraryDependencies += "com.natural-transformation" %% "spoonbill" % "14.0.1"
 ```
 
-The latest release is [Spoonbill 14.0.0](https://github.com/natural-transformation/spoonbill/releases/tag/v14.0.0),
-published for Scala 3. Upgrade every Spoonbill module together and recompile
-consumers. Version 14 makes the core's ids, keys, names and records check
+[Spoonbill 14.0.1](https://github.com/natural-transformation/spoonbill/releases/tag/v14.0.1)
+targets Scala 3. See the [patch notes](CHANGELOG.md#1401--2026-12-12)
+for session and storage fixes and the corrected ZIO error mapping.
+Upgrade every Spoonbill module together and recompile consumers.
+Version 14 makes the core's ids, keys, names and records check
 themselves and holds the browser settings in one checked policy; follow the
 [14.0 migration guide](docs/migration-v14.md), which also says which states
 that 13.x stored to remove before 14.0 starts, and see the
