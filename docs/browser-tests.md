@@ -63,6 +63,20 @@ departure fixture also destroys its loopback sockets and closes its server.
 Interrupting the runner signals only its active test process group. It does not
 stop unrelated browsers or services.
 
+## Guarded navigation
+
+```bash
+env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop . --no-write-lock-file --command \
+  bash scripts/test-guarded-navigation.sh
+```
+
+In Chromium and WebKit, navigate from stage 0 to stage 1 and go Back.
+The fixture delays the render for two seconds. A click while the old
+screen is visible must reach neither handler. The server must publish
+the new patch before confirming navigation, and the next click must run
+the stage 0 handler. A second case holds a real `evalJs` response across
+Back to check that the reply can still release the guarded action queue.
+
 ## Sensitive acknowledgement against the Scala service
 
 Spoonbill 7.0.0's explicit `NoUpdate` behavior and 8.0.1's handling of obsolete

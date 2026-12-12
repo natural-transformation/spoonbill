@@ -1,0 +1,133 @@
+// Back must block events from the previous route until the new handlers are published.
+// Real guarded Scala service, assembled client and native clicks; synthetic counters only.
+const assert = require('node:assert/strict');
+const {setTimeout: pause} = require('node:timers/promises');
+assert.ok(process.env.PLAYWRIGHT_DRIVER_PATH, 'Use the repository Nix browser shell');
+const {chromium, webkit} = require(process.env.PLAYWRIGHT_DRIVER_PATH);
+const origin = new URL(process.env.SPOONBILL_GUARDED_NAVIGATION_ORIGIN).origin;
+assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
+const engines = (process.env.SPOONBILL_GUARDED_NAVIGATION_ENGINES ?? 'chromium,webkit').split(',');
+assert.ok(engines.length && new Set(engines).size === engines.length && engines.every(name => ['chromium', 'webkit'].includes(name)));
+const rounds = Number(process.env.SPOONBILL_GUARDED_NAVIGATION_ROUNDS ?? '1');
+assert.ok(Number.isInteger(rounds) && rounds >= 1 && rounds <= 5);
+
+async function control(context, command) {
+  const response = await context.request.post(`${origin}/fixture/${command}`, {timeout: 10000});
+  assert.equal(response.status(), 200, command);
+  const body = await response.text();
+  return body === 'ready' ? null : JSON.parse(body);
+}
+async function until(test, message) {
+  const deadline = Date.now() + 10000;
+  while (!(await test())) {
+    assert.ok(Date.now() < deadline, message);
+    await pause(20);
+  }
+}
+async function exercise(browser, engine, scenario, round) {
+  const context = await browser.newContext();
+  const errors = [], sockets = [];
+  let phase = 'start';
+  try {
+    await control(context, 'start');
+    const page = await context.newPage();
+    page.setDefaultTimeout(10000);
+    page.setDefaultNavigationTimeout(10000);
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('websocket', socket => {
+      const observed = {received: [], closed: false};
+      sockets.push(observed);
+      socket.on('framereceived', event => {
+        const frame = JSON.parse(Buffer.isBuffer(event.payload) ? event.payload.toString('utf8') : event.payload);
+        assert.ok(observed.received.length < 100, 'Fixture frame bound exceeded');
+        observed.received.push(frame[0]);
+      });
+      socket.on('close', () => { observed.closed = true; });
+    });
+    await page.goto(`${origin}/stage/0`);
+    await page.waitForFunction(() => window.Spoonbill?.ready === true);
+    await until(() => sockets.length === 1 && sockets[0].received.includes(21), 'The custom guarded view must become ready');
+    assert.equal(await page.locator('#stage').textContent(), '0');
+    phase = 'stage-one';
+    await page.getByRole('button', {name: 'Next', exact: true}).click();
+    await page.waitForFunction(() => document.querySelector('#stage')?.textContent === '1');
+    await page.waitForURL(`${origin}/stage/1`);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
+    await control(context, 'arm');
+    const socket = sockets[0];
+    const start = socket.received.length;
+    if (scenario === 'rpc-progress') {
+      phase = 'rpc-held';
+      await page.getByRole('button', {name: 'Wait for browser', exact: true}).click();
+      await control(context, 'await-rpc-start');
+      await page.waitForFunction(() => typeof window.fixtureResolveRpc === 'function');
+    }
+    phase = 'back';
+    await page.goBack();
+    await until(async () => (await control(context, 'status')).events.some(event => event.kind === 'history-input'),
+      'The server must receive the history event from Back');
+    if (scenario === 'rpc-progress') {
+      // A real RPC remains unresolved while Back is queued. Its normal response
+      // must get through and let the guarded queue complete both operations.
+      assert.equal((await control(context, 'status')).confirms, 0);
+      await page.evaluate(() => window.fixtureResolveRpc());
+      await control(context, 'await-rpc');
+    }
+    await until(async () => (await control(context, 'status')).events.some(event => event.kind === 'route'),
+      'The router must see Back');
+    phase = 'old-handler';
+    assert.equal(await page.locator('#stage').textContent(), '1', 'Back still displays the previous route');
+    await page.getByRole('button', {name: 'Record stage', exact: true}).click();
+    const early = await control(context, 'status');
+    assert.equal(early.renders, 0, 'The click must precede the delayed render');
+    assert.equal(early.confirms, 0, 'Navigation must not complete on the state write');
+    assert.equal(early.events.some(event => event.kind === 'handler'), false);
+
+    phase = 'render-progress';
+    await until(() => socket.received.slice(start).includes(24), 'Navigation must complete');
+    const frames = socket.received.slice(start);
+    assert.ok(frames.includes(20) && frames.indexOf(20) < frames.indexOf(24), 'The patch must precede confirmation');
+    await page.waitForFunction(() => document.querySelector('#stage')?.textContent === '0');
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
+    await page.getByRole('button', {name: 'Record stage', exact: true}).click();
+    const completed = await control(context, 'await-click');
+    const kinds = completed.events.map(event => event.kind);
+    assert.equal(completed.confirms, 1);
+    assert.ok(kinds.indexOf('render') < kinds.indexOf('patch'));
+    assert.ok(kinds.indexOf('patch') < kinds.indexOf('confirmation'));
+    assert.ok(kinds.indexOf('confirmation') < kinds.indexOf('handler'));
+    assert.deepEqual(completed.events.filter(event => event.kind === 'handler'), [
+      {kind: 'handler', renderedStage: 0, currentStage: 0, renders: 1, patches: 1},
+    ], 'Only the click on the published route should run a handler');
+    if (scenario === 'rpc-progress') assert.ok(kinds.indexOf('rpc-completed') < kinds.indexOf('route'));
+    assert.equal(completed.closed, false);
+    assert.equal(sockets.length, 1, 'No replacement connection may stand in for progress');
+    assert.equal(socket.closed, false);
+    assert.deepEqual(errors, []);
+    console.log(JSON.stringify({engine, scenario, round, confirmed: true, events: completed.events}));
+  } catch (error) {
+    console.error(JSON.stringify({engine, scenario, round, phase, failure: error.message, sockets, status: await control(context, 'status').catch(() => null)}));
+    throw error;
+  } finally {
+    try { await control(context, 'release'); }
+    finally { await context.close(); }
+  }
+}
+(async () => {
+  for (const engine of engines) {
+    const env = {...process.env};
+    if (engine === 'webkit' && process.platform === 'linux') {
+      assert.ok(env.SPOONBILL_PLAYWRIGHT_EGL_VENDOR);
+      env.__EGL_VENDOR_LIBRARY_FILENAMES = env.SPOONBILL_PLAYWRIGHT_EGL_VENDOR;
+      env.LIBGL_ALWAYS_SOFTWARE = 'true';
+    }
+    let browser;
+    try {
+      browser = await ({chromium, webkit})[engine].launch({headless: true, timeout: 15000, env});
+      for (let round = 1; round <= rounds; round++) {
+        for (const scenario of ['delayed-render', 'rpc-progress']) await exercise(browser, engine, scenario, round);
+      }
+    } finally { if (browser) await browser.close(); }
+  }
+  console.log('PASS: guarded navigation blocks clicks until publication, including after a queued RPC');
+})().catch(error => { console.error(error.message); process.exitCode = 1; });
