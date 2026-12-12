@@ -1,6 +1,7 @@
 import SpoonbillCore.Prelude
 import SpoonbillCore.Versions
 import SpoonbillCore.Deadlines
+import SpoonbillCore.StorageFence
 import SpoonbillCore.BrowserSlot
 import SpoonbillCore.BrowserSlot.Decisions
 import SpoonbillCore.BrowserSlot.Invariants

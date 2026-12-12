@@ -32,6 +32,7 @@ object CheckCoreModels {
   private def tables: Vector[ModelTable] = Vector(
     BasicsModel.versions,
     BasicsModel.deadlines,
+    BasicsModel.storageFence,
     BrowserSlotModel.table,
     ViewOwnershipModel.table,
     GrantModel.invocationDecision,

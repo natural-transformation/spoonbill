@@ -68,6 +68,7 @@ here.
 | --- | --- | --- |
 | [Versions](SpoonbillCore/Versions.lean) | `Versions` in [Identifiers.scala](../src/main/scala/spoonbill/core/security/Identifiers.scala) | `versions` |
 | [Deadlines](SpoonbillCore/Deadlines.lean) | [Deadlines.scala](../src/main/scala/spoonbill/core/security/Deadlines.scala) | `deadlines` |
+| [StorageFence](SpoonbillCore/StorageFence.lean) | [StorageFence.scala](../src/main/scala/spoonbill/core/security/StorageFence.scala) | `storage-fence` |
 | [InvocationDecision](SpoonbillCore/InvocationDecision.lean) | [InvocationDecisionMachine.scala](../src/main/scala/spoonbill/core/security/InvocationDecisionMachine.scala) | `invocation-decision` |
 | [OperationAuthorization](SpoonbillCore/OperationAuthorization.lean) | [OperationAuthorization.scala](../src/main/scala/spoonbill/core/security/OperationAuthorization.scala) | `operation-authorization` |
 | [ViewKey](SpoonbillCore/ViewKey.lean) | [ViewKey.scala](../src/main/scala/spoonbill/core/security/ViewKey.scala) | `view-key` |
@@ -259,6 +260,13 @@ exists.
 | N5 | The text of a digest is the same for every digest: it shows none of the bytes. | `Sha256Digest.render_constant` |
 | N6 | `ofUtf8` refuses a missing text, whatever `MessageDigest` would return. For a text that is present it builds a digest exactly when the bytes that `MessageDigest` returned are 32, and the digest holds those bytes. | `Sha256Digest.ofUtf8_missing`, `Sha256Digest.ofUtf8_present`, `Sha256Digest.ofUtf8_content` |
 
+### O. Fresh page storage
+
+| Id | Invariant | Theorems |
+| --- | --- | --- |
+| O1 | Both decisions require the same positive generation, a nonnegative store time and a positive deadline. A stale generation can neither claim nor expire a page. | `StorageFence.claim_iff`, `StorageFence.expire_iff`, `StorageFence.stale_generation` |
+| O2 | At one store time, an eligible fresh page admits exactly one decision. Claim succeeds before the deadline. Expiry succeeds at the deadline and stays possible at every later time while the row remains fresh and unchanged. | `StorageFence.claim_iff`, `StorageFence.expire_iff`, `StorageFence.exclusive`, `StorageFence.at_deadline`, `StorageFence.expiry_persists` |
+
 ## What is not verified
 
 - **The Scala code itself.** Lean proves the models. The Scala code is compared
@@ -288,7 +296,9 @@ exists.
   exchange the answers of a branch: the listed defects do that for some.
 - **Atomicity and concurrency.** The core decides on one record at a time. A
   provider must read, decide and write atomically, as the Scala sources say.
-  No model here has two writers.
+  No model here has two writers. O1 and O2 assume the repository selected
+  the fresh row for the requested key. They do not prove generation
+  allocation, lease handling or transaction isolation.
 - **The clock.** Every time is the caller's, and no model assumes that it moves
   forward. A later time stays expired (B2). A caller whose clock goes back is
   answered as before the deadline again: an available grant, a ceremony, a

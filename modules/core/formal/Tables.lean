@@ -21,7 +21,8 @@ directory given as the only argument:
 open SpoonbillCore.Tables
 
 def tables : List (String × Array String) :=
-  [("versions", versions), ("deadlines", deadlines), ("browser-slot", browserSlot),
+  [("versions", versions), ("deadlines", deadlines), ("storage-fence", storageFence),
+    ("browser-slot", browserSlot),
     ("view-ownership", viewOwnership), ("invocation-decision", invocationDecision),
     ("operation-authorization", operationAuthorization), ("browser-ceremony", browserCeremony),
     ("sensitive-presentation", sensitivePresentation), ("view-key", viewKey),
