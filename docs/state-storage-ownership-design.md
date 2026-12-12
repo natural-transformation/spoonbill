@@ -1,10 +1,10 @@
 # State storage ownership for Spoonbill 15.0.0
 
-**Proposal for review.** Each rendered page gets a unique generation, and
-each live view gets a lease. The store checks both before it accepts a
-write or deletion. A late cleanup can then release only the state it owns.
-This document proposes a breaking change for 15.0.0. It changes no runtime
-behavior.
+**Proposal for review.** Give each rendered page a unique generation and
+each view a distinct owner token. Renew one lease per service instance
+using the store. At commit the store checks the instance lease and the
+specific view's ownership. A late cleanup can release only its own state.
+This is a breaking design for 15.0.0. It changes no runtime behavior.
 
 ## Outcome and scope
 
@@ -28,14 +28,15 @@ The following observations refer to commit `8d715f97`.
 | Page expiry | `FreshPageRegistry` holds service-local records and sweeps on renders. Unguarded pages expire only when `localToProcess` is true. Custom-guard pages expire only in the default storage made by their service. A supplied custom-guard storage is left alone. |
 | Repository managers | Each manager has a snapshot copy. Overlapping loads or creates, and writes that commit before reporting an error, can leave copies inconsistent with the repository. A missing row can produce an empty manager. |
 | Shared default store | A page claimed through service B does not update service A's fresh-page record. A can later remove the page state. Wrappers make service-counting insufficient. |
-| Repeated ids | Concurrent unguarded renders can share one reservation. One finalizer can remove another successful render's state. Default session ids do not intentionally repeat. |
+| Repeated ids | When a custom `IdGenerator` repeats a key, one unguarded render's finalizer can remove another successful render's state. See the local report *Two renders of one unguarded page id at once can leave no state* (2026-12-11). In 15.0 the first render gets its own reservation token and a competing `reserve` returns `Conflict` without a token. |
 | Missing state | An unguarded attach reloads. It never creates state from a bridge URL. A codec result of `None` also reloads. Storage and deserialization exceptions remain errors. |
 
-At that commit, a WebSocket close retires the view. This proposal assumes
-the 14.1 resume protocol for unguarded pages. A transport break releases
-only that attachment. The view retains its state until its actual retirement.
-A page that reconnects within that lifetime must demonstrate which frames
-it has applied.
+At that commit, a WebSocket close retires the view. The 14.1
+[WebSocket resume protocol](websocket-resume-design.md) merged in
+`007fafba` changes that for newly rendered unguarded pages. As with long
+polling, the first attach requires a fresh render on that service. A break
+releases only the transport attachment. A reconnect must reach the live
+view and demonstrate which frames it has applied.
 
 The controlling compatibility rules are in [ADR 0006](adr/0006-legacy-attach-needs-stored-state.md).
 The current implementation is in [StateStorage](../modules/spoonbill/src/main/scala/spoonbill/state/StateStorage.scala),
@@ -44,25 +45,38 @@ and [LegacySessionLifecycle](../modules/spoonbill/src/main/scala/spoonbill/serve
 
 ## Proposed identities and state transitions
 
-Store each logical `ViewKey` with an opaque, never-reused **generation** identifying
-one rendered page, an increasing **revision**, its lifecycle phase, deadlines,
-and its node snapshot. Every acquisition of ownership receives a fresh **owner
-token**, distinct from the generation and from a socket or poll connection id.
-Storage tokens are not authentication credentials. Guarded operations still
-require their existing access checks.
+Store each logical `ViewKey` with an opaque, never-reused **generation**
+identifying one rendered page, an increasing **revision**, its lifecycle
+phase, deadlines and its node snapshot. A service instance registers with
+the store for a lease identified by `(InstanceId, Epoch)`. The store issues
+a new, never-reused epoch on each successful registration. It refuses to
+replace a live epoch for the same instance id.
+
+Each new claim or recovery gets a fresh **owner token** binding that
+instance and epoch to a unique acquisition id. Even a second acquisition
+of the same generation by the same instance needs a different token. A
+socket or poll borrows the view's ownership. Storage tokens grant no
+application access. Guarded operations still require authorization.
 
 ### Lifecycle at the store
 
 ```text
-absent -> rendering -> fresh -> owned -> retained -> absent
-              |          |        |
-              +----------+--------+-> absent
+absent    -> rendering    reserve
+rendering -> fresh        publish
+fresh     -> owned        first claim
+owned     -> retained     release or instance expiry with retention
+retained  -> owned        recover, only where the session mode allows it
+retained  -> absent       retention deadline
+owned     -> absent       release or instance expiry with discard
+rendering -> absent       abort or setup deadline
+fresh     -> absent       fresh deadline
 ```
 
 - In `rendering`, the store reserves the key until a setup deadline.
-  The service renders the HTML before publication. State plus the `fresh` record are
-  committed atomically when the response is ready, before any response bytes
-  are released. The fresh deadline starts at that commit, not at render start.
+  The reservation supplies the generation for the HTML. When the response
+  is ready, the service atomically publishes the state and `fresh` record
+  before releasing any response bytes. The fresh deadline starts at that
+  commit.
 - In `fresh`, the exact state used for that HTML is available for one first claim.
   Claim and expiry are mutually exclusive atomic transitions at the store.
 - In `owned`, one view owns the state, including while its transport is detached.
@@ -74,9 +88,13 @@ absent -> rendering -> fresh -> owned -> retained -> absent
 - In `absent`, no payload remains. Delayed commands naming an old generation or
   owner cannot affect a later generation.
 
-The store records the crash-retention policy when ownership is acquired. Lease
-expiry atomically applies that policy. The store can enter `retained` with a bounded deadline
-or delete the payload. A later recovery cannot claim an expired owner directly.
+The store records the crash-retention policy when ownership is acquired.
+Instance expiry invalidates all its owners immediately. The store can
+apply the policy to individual rows lazily in bounded batches. Each
+transition rechecks the exact generation, owner, revision and expired
+epoch. A retained deadline runs from epoch expiry, even if the sweep is
+late. Keep the expiry evidence until all referencing rows are settled.
+Recovery can take only a still-retained row, never an expired owner directly.
 
 All deadlines use the store's authoritative time, checked inside the atomic
 transition. Equality with a deadline means expired. A memory store uses a
@@ -85,15 +103,88 @@ across processes and fail closed when it cannot. Caller wall clocks do not
 prove expiry. A sweep identifies candidates. The deletion transaction checks
 phase, generation, owner where applicable, and the current deadline again.
 
-The owner lease is a crash-recovery mechanism, separate from the view's idle
-policy. A live view renews within a configured lease duration even during a short
-transport break. Renewal must stop when the view retires. Reconnect traffic alone
-must not keep an otherwise idle view alive. Before its conservative local lease
-budget expires, a runtime unable to renew stops admitting events and delivery
-and closes its manager. At the store, every operation independently checks lease
-validity. A lost lease cannot be renewed or silently reacquired by an old manager.
-This does not make an already emitted frame retractable or fence arbitrary
-application-side external effects.
+### Renewal and retirement
+
+The service renews its epoch while running, including during transport
+breaks. Renewal extends the instance deadline without advancing page
+revisions. Neither renewal nor a transport reconnect alone resets a
+view's idle timer. An idle view releases its own token while the
+instance continues serving other views.
+
+Renewal must serialize with expiry and can extend only the current,
+unexpired epoch. Measure the conservative local budget from the first
+submission of each registration or renewal, accounting for clock drift.
+Neither retry nor reply restarts the budget. Before it runs out, stop
+admission and delivery and invalidate all managers of that epoch unless
+a valid renewal has been confirmed. Check the budget before resuming
+after a process pause. A late reply cannot revive a stopped instance.
+On shutdown stop new claims, drain and release views, then stop renewal
+within a bounded time.
+
+A healthy instance could otherwise keep an abandoned view owned forever.
+Before submitting a claim or recovery, the service records the operation
+and reserves capacity to finish or undo it. Refuse new acquisitions if
+that capacity is full. Track each obligation independently of its request
+through setup, live use and confirmed release or loss of ownership.
+On cancellation, a lost reply or failed teardown, resolve the original
+operation and release any acquired token, even if no new attach arrives.
+Before each renewal, check the earliest outstanding setup or cleanup
+deadline. If it has passed, stop serving that epoch and stop renewing
+it. Its other views also lose service. The store then reclaims abandoned
+rows under their recorded policies.
+
+These checks cannot retract a frame already sent or prevent arbitrary
+external effects started by the application.
+
+## Alternatives and when each is needed
+
+**Lease per service instance or per view.** Prefer one lease per
+independently supervised service using a given store, usually one per
+process. Two services in one JVM that can stop separately need separate
+leases. With 1,000 live views on one instance and a renewal every 10 seconds,
+per-view renewal requires 100 logical updates per second on average.
+Instance renewal requires 0.1 updates per second. This example excludes ordinary writes,
+receipts and cleanup. It sets no production default. The shared approach
+adds an epoch check on each owned operation and can concentrate contention
+on the instance record. Losing the lease can disconnect all those pages.
+Choose per-view renewal if a stalled view must expire without disrupting
+its neighbors, or if views need independent transfer between processes.
+
+**Generation in the page or only in the store.** Keep `PageRef` in the
+HTML and first attach. If key K is reused, an old tab presenting only K
+could claim the new render's fresh record. Checking the current generation
+in the store cannot distinguish those tabs. A key-only client is safe
+only if keys cannot be reused while any old request could arrive, or an
+existing binding already identifies the exact generation. With custom id
+generators we cannot assume that. Older pages reaching 15.0 reload.
+
+**New namespace or in-place conversion.** Prefer a new namespace so
+14.x writers cannot modify 15.0 rows. Old tabs can finish on a draining
+14.x service. On switching to 15.0 they reload and may lose unsaved work.
+If preserving eligible presentation data matters, an offline conversion
+can first exclude every old writer, validate the snapshots, then assign
+fresh generations and bounded `retained` deadlines with no owner. Only an
+authorized 15.0 reconstruction can use those rows. Old tabs still reload
+because the snapshots lack their frame history.
+
+**Receipts or conditional updates alone.** Keep bounded operation receipts
+where callers must learn the original outcome. After a lost write reply,
+a later revision or deletion can make success and failure indistinguishable.
+Retrying a conditional update prevents a second write but cannot tell the
+user whether the first edit was saved. Omit a separate receipt if the row
+itself proves the outcome for the full retry window, or if all possible
+outcomes are equivalent to the caller. For example, a sweep only needs to
+know that the obsolete generation is gone. It can safely recheck that fact.
+
+**Reserve then publish or publish once.** Prefer two store calls so the
+renderer gets a stable generation for the HTML and exclusive use of the
+key before work begins. An occupied key fails early. This costs an extra round
+trip on the response path for a remote store. A single conditional insert
+is sufficient if rendering can finish privately with a unique generation
+and no external work relies on the reservation. It must atomically check
+absence and capacity and install the exact snapshot and fresh deadline.
+A conflict discards the buffered response. The user may then wait through
+a full render before seeing the failure.
 
 ## API sketch
 
@@ -104,35 +195,44 @@ remain failed effects.
 
 ```scala
 trait StateStorage[F[_], S] {
+  def register(instance: InstanceId, operation: OperationId): F[RegistrationResult[F]]
   def reserve(key: ViewKey, operation: OperationId): F[ReserveResult]
   def publish(render: RenderToken, state: S,
               freshFor: FiniteDuration, operation: OperationId): F[PublishResult]
   def abort(render: RenderToken, operation: OperationId): F[ReleaseResult]
 
-  def claim(page: PageRef, owner: OwnerId,
-            operation: OperationId): F[ClaimResult[F]]
-  def recover(page: PageRef, owner: OwnerId,
-              operation: OperationId): F[ClaimResult[F]]
   def expire(limit: Int): F[ExpiryResult]
 }
 
-// PageRef = (ViewKey, Generation); RenderToken additionally binds the reservation.
+trait InstanceLease[F[_]] {
+  def instance: InstanceId
+  def epoch: Epoch
+  def renew(operation: OperationId): F[RenewResult]
+  def claim(page: PageRef, onCrash: Retention,
+            operation: OperationId): F[ClaimResult[F]]
+  def recover(page: PageRef, onCrash: Retention,
+              operation: OperationId): F[ClaimResult[F]]
+}
+
+// register: Registered(instanceLease, leaseBudget) | AlreadyActive | Capacity
+// renew: Renewed(leaseBudget) | Lost
+// PageRef = (ViewKey, Generation). RenderToken.page is the PageRef to publish.
+// OwnerToken = (InstanceId, Epoch, AcquisitionId)
 // reserve: Reserved(token) | Conflict | Capacity
 // publish: Published(PageRef) | Stale | Expired
-// claim: Claimed(lease) | Missing | Expired | AlreadyOwned | NotFresh
-// recover: Claimed(lease) | Missing | Expired | AlreadyOwned | NotRetained
+// claim: Claimed(view) | Missing | Expired | AlreadyOwned | NotFresh | Lost | Capacity
+// recover: Claimed(view) | Missing | Expired | AlreadyOwned | NotRetained | Lost | Capacity
 // release/abort: Released | AlreadyReleased | Stale
 
-trait StateLease[F[_]] {
+trait OwnedView[F[_]] {
   def page: PageRef
+  def owner: OwnerToken
   def manager: StateManager[F]
-  def renew(operation: OperationId): F[RenewResult]
   def release(retention: Retention,
               operation: OperationId): F[ReleaseResult]
 }
 
 // Retention = Discard | KeepFor(validatedDuration)
-// renew: Renewed(leaseBudget) | Lost
 // operation resolution: Pending | Applied(result) | Rejected(reason) | Expired
 trait StateRepository[F[_]] {
   def read(check: OwnershipCheck,
@@ -143,14 +243,22 @@ trait StateRepository[F[_]] {
 }
 ```
 
-`ConditionalCommand` is a closed command family for reserve, publish, abort,
-claim, recover, renew, node write/delete, release, and expire. It includes the
-operation id and the expected generation, owner, phase and revision appropriate
-to the operation. `transact` checks the precondition and changes metadata and
-payload in one repository transaction. A node mutation cannot create a missing
-row. `read` atomically validates ownership and returns `Snapshot(revision,
-bytes)`, `Unchanged(revision)`, or `Lost`. `Unchanged` is valid only for the exact
-revision supplied. No separate `exists` check grants a manager.
+`ConditionalCommand` covers register, renew, reserve, publish, abort, claim,
+recover, node write/delete, release and expire. Each command names its
+operation id and the expected generation, owner, phase and revision where
+applicable. For claim and recovery the adapter binds a new acquisition id
+to the command before first submission. Retries reuse it.
+
+At commit, `transact` checks the preconditions and changes metadata and
+payload in one repository transaction. Claim and recovery require a live
+instance epoch. Owned writes, deletes and releases must also match the
+exact owner token and generation. Reading a lease and later updating a
+page without rechecking the epoch at commit is unsafe. Expiring an owned
+row requires evidence of loss for that exact epoch. A node mutation cannot
+create a missing row. `read` atomically validates the live epoch and view
+ownership and returns `Snapshot(revision, bytes)`, `Unchanged(revision)`
+or `Lost`. `Unchanged` is valid only for the exact revision supplied.
+No separate `exists` check grants a manager.
 
 The adapter constructs write operation ids
 and serializes mutations through each owned manager cell. `StateManager.write`
@@ -160,8 +268,8 @@ snapshot is historical data, not a live ownership handle. Guarded delivery must
 continue its own authorization checks.
 
 This replaces the six independent `fromRepository` callbacks. An SQL adapter
-can implement the contract with a metadata row and conditional updates inside a
-transaction. A multi-row snapshot needs the same transaction or generation-
+must serialize the lease check and conditional page update with changes
+to the instance record. A multi-row snapshot needs the same transaction or generation-
 scoped immutable blobs plus an atomic metadata pointer. A separate read of a
 generation followed by an unconditional delete is not an implementation of this
 contract. Physical garbage collection deletes only blobs named by the obsolete
@@ -169,33 +277,32 @@ generation, never a shared path that a successor can reuse.
 
 ### Retry, failure, cancellation, and cache rules
 
-One operation id binds one immutable command. Repeating it returns its original
-outcome, not a second mutation. A repository must retain enough outcome history
-to resolve ambiguous commits. Its contract must also enforce a maximum command
-admission deadline. Retain receipts and cancellation markers until no command
-with that identity can still execute. After that deadline, an old command is
-rejected, never replayed as new. Do not garbage-collect receipts while their
-commands could still arrive. New generations and owner tokens are never reused,
-including after payload deletion or restart.
+One operation id binds one immutable command. A retry within its window
+returns the original outcome or establishes the same postcondition for
+an idempotent sweep. A past success conveys no current authority. Check
+the epoch and token again before using a resolved claim or recovery.
 
-The admission window is fixed by the repository protocol before the first
-submission and cannot be extended by a retry. An unknown operation is not proof
-that it failed. The adapter must resolve its original command or wait until the
-repository can establish its final outcome. Pending receipt capacity is bounded.
-At capacity the repository preserves pending outcomes and rejects new work.
+The repository fixes the admission deadline before first submission.
+Reject commits at or after that deadline even if work began earlier. Retain
+receipts and cancellation markers for the full retry window and at least
+until the command can no longer commit. At capacity, preserve pending
+outcomes and refuse new work. Never reuse generations, epochs or owner
+tokens, even after payload deletion or restart.
 
-If a call times out, is cancelled, or reports an error after it may have committed,
+An unknown or expired receipt cannot prove that a command failed. If a
+call times out, is cancelled, or reports an error after it may have committed,
 the cell becomes **uncertain**. Block subsequent mutations and authoritative
 reads through that cell while resolving the operation. Resolve or retry the
 same conditional command. Never repeat it with a new operation id. If outcome
-resolution cannot complete, report the failure and retire the handle. Once uncertainty expires with the lease,
-the old owner is fenced. A permitted new owner loads from the repository.
+resolution cannot complete, report the failure, retire the handle and
+keep its cleanup obligation until release or epoch loss. A permitted
+new owner loads from the repository.
 
-On Cats Effect 2 and Monix, running a finalizer
-does not prove a repository write has stopped. A delayed write must satisfy its
-original generation, owner, revision, and deadline at commit. Release and an
-in-flight write can race in the repository. Either the write commits first and
-release includes it, or release wins and the write is rejected. Cancellation
+On Cats Effect 2 and Monix, running a finalizer does not prove a repository
+write has stopped. A delayed write must satisfy its original generation,
+owner, live epoch, revision and deadline at commit. If a write wins a
+race with release, the release must include that revision. If release
+wins, the store rejects the write. Cancellation
 must not require making arbitrary application effects globally uncancelable or
 moving them to a context-free worker.
 
@@ -215,18 +322,20 @@ is not an authorization token, but it binds the server-rendered page to its stat
 A client from an older protocol that omits it reloads. It must not attach to
 whatever happens to occupy the same key. Default ids stay random. If a custom id
 generator repeats an occupied key, the second reservation returns `Conflict`.
-The service fails the render without changing the existing page. Each finalizer receives its own reservation
-token. It cannot cancel a different render, even when keys match.
+The service fails the render without changing the existing page. Only the
+successful reservation supplies a token to its finalizer. An abort must
+match that token and the `rendering` phase, even when keys match.
 
 For shared stores, the store's claim replaces service-local evidence of whether
 a page was claimed. Service A may sweep a page that service B rendered or claimed,
 but the atomic expiry predicate protects B's owner. Merely loading a snapshot is
 not a claim. Repeated claims with the same operation are idempotent. Another
-owner gets `AlreadyOwned`. Deployment routing must forward requests
-on the wrong server to the existing view or the server must refuse the request or tell the page to reload. This proposal does not
-introduce distributed frame replay or live view transfer.
+owner gets `AlreadyOwned`. Route reconnects to the existing view.
+If the receiving server cannot reach that view, it refuses the request
+or tells the page to reload. Distributed replay and live view transfer
+are outside this proposal.
 
-After the planned 14.1 change, both WebSocket and long polling resume the same
+Under the 14.1 protocol, both WebSocket and long polling resume the same
 live view using their existing frame/cursor rules. Resume does not release or
 reclaim storage ownership. If the view is gone, finding a retained snapshot is
 insufficient to resume an unguarded browser. Reload under ADR 0006. A guarded
@@ -234,19 +343,18 @@ reconstruction uses the application address and its existing authorization and
 whole-document protocol. A future unguarded whole-document feature can use
 `recover`. It is not implicitly enabled here.
 
-Storage acquisition during guarded setup is registered for cleanup immediately,
-before another cancellation boundary or authorization failure can abandon it.
+Register cleanup before a guarded setup can acquire state. Cancellation
+or failed authorization can then leave a pending acquisition to resolve.
 `GuardedStateManager` still closes admission and drains admitted writes. Cleanup
-releases its exact lease even if the outer guard wrapper was never constructed.
+releases the exact view token even if the outer guard wrapper was never constructed.
 This covers the existing gap where restoring a manager can promote state before
 the lifecycle remembers that acquisition. An unsuccessful guarded setup does not
 restore a prior state by an unfenced key-only write.
 
 `BrowserAuth` already has provider ownership and `BoundedPresentationStore`
-leases. Provider authority remains mandatory. A
-storage lease does not substitute for it. Adapt its coordinator explicitly to
-any common interface change. Do not stack an independent lease that can outlive
-provider authority. See [BoundedPresentationStore](../modules/spoonbill/src/main/scala/spoonbill/state/BoundedPresentationStore.scala)
+leases. Its coordinator must still check provider authority independently
+of storage. A renewed instance lease cannot extend that authority. See
+[BoundedPresentationStore](../modules/spoonbill/src/main/scala/spoonbill/state/BoundedPresentationStore.scala)
 and [GuardedStateManager](../modules/spoonbill/src/main/scala/spoonbill/state/GuardedStateManager.scala).
 
 ## Invariants and representative model traces
@@ -255,8 +363,9 @@ The following properties must hold for arbitrary interleavings.
 
 1. A published generation has exactly the snapshot rendered for its page. No
    attach synthesizes an unguarded initial state from a bridge request.
-2. A generation has at most one valid owner. Claim and unclaimed expiry cannot
-   both succeed, and detached transport does not imply absent ownership.
+2. A generation has at most one valid owner, whose instance epoch must
+   be live. Claim and unclaimed expiry cannot both succeed. A detached
+   transport leaves ownership intact.
 3. An operation on generation G or owner O cannot mutate another generation or
    owner. Every deletion, node write, restore, abort, and cleanup retry is covered.
 4. A failed, cancelled, or stale operation cannot publish an authoritative stale
@@ -270,9 +379,10 @@ The following properties must hold for arbitrary interleavings.
    abandoned generations eventually lose their payload after their deadlines.
    Availability during a store outage is not promised.
 
-Use a pure transition model with two services, two storage instances, at least
-two generations, two owners, revisions, deadlines, and queued commands whose
-commit and reply are separate events. Include cancellation before commit and
+Use a pure transition model with two services, two storage instances,
+two views on one instance, successive epochs, generations, owners,
+revisions, deadlines and queued commands whose commit and reply are
+separate events. Include cancellation before commit and
 reply loss after commit. Compare the Scala transition decisions with generated
 tables. Prove stale-generation exclusion and claim/expiry exclusivity over
 unbounded identities, not just the bounded traces below.
@@ -282,12 +392,18 @@ unbounded identities, not just the bounded traces below.
 | A publishes G → B claims G → A expires its old candidate | B's state survives. Expiry is stale. |
 | Publish G → expiry commits → claim G | Claim is expired/missing. Page reloads. Reverse the last two events and expiry cannot delete. |
 | Reserve A at key K → reserve B at K → B's cleanup runs | B conflicts and has no token capable of changing A. A can publish and attach. |
+| G1 expires → G2 publishes at the same key → an old tab tries to claim G1 | The tab reloads. G2 stays fresh for its own page. |
 | Release G1 starts → G1 becomes absent → publish G2 → delayed physical delete of G1 | G2 remains. Both logical and physical deletes are generation-scoped. |
-| Owner O1 expires → O2 recovers retained G → late write/release/renew from O1 | All old-owner operations are rejected. O2 remains current. |
+| Epoch E1 expires with two owned views → E2 registers under the same instance id → late E1 renewal and write before sweep | Both commands fail. E2 cannot revive either E1 owner. Each row follows its recorded crash policy. |
+| E1 expires → G becomes retained → authorized recovery under E2 → late E1 release or sweep | G keeps its new owner. Neither the old token nor the old expiry candidate can remove it. |
+| Release O1 to retained → recover as O2 within the same epoch → late O1 write | The epoch is valid but the acquisition id differs. The write fails. |
+| Renewal commits → reply is lost → local budget runs out → retry returns the original success | The service stays stopped. The late reply cannot restore its managers. |
+| One view retires → its instance renews → another view writes | The retired token stays invalid. The second view can write with its original owner token and expected page revision. |
+| Claim commits → caller cancels before reply → other views continue working | The service resolves the claim and releases that token without waiting for another attach. If cleanup stalls past its bound, renewal stops for the whole epoch. |
 | Read revision 1 starts → write revision 2 commits → read reply 1 arrives | The reply cannot downgrade the cell. Subsequent reads see revision 2 or later. |
 | Write commits → reply fails/caller cancels → operation resolves | No old value is served as authoritative. Resolution records the committed revision exactly once. |
 | Publish is cancelled while pending → abort wins → late publish | Publish is rejected. If publish and claim won first, abort cannot delete the owner. |
-| Socket closes → same view renews → socket resumes with cursor | Same owner and generation. Replay rules apply. No storage release. |
+| Socket closes → instance renews → socket resumes with cursor | Same owner, generation and page revision. Replay rules apply. No storage release. |
 | View retires → unguarded reconnect finds retained state | Reload, even though storage can read the state. |
 
 The existing [formal verification guide](../modules/core/formal/README.md)
@@ -297,10 +413,10 @@ crash/retry behavior of actual repositories.
 
 ## Retention and migration
 
-Replace implicit retention with explicit limits for rendering reservations,
-fresh pages, active ownership, retained payloads, and retry receipts, plus maximum
-node count and bytes. Use bounded sweep batches and a service-owned periodic
-maintenance job so cleanup also progresses when no new pages arrive. Shared
+Set explicit limits for rendering reservations, fresh pages, instance
+epochs, outstanding cleanup, active ownership, retained payloads and
+retry receipts, plus maximum node count and bytes. A periodic service
+job sweeps bounded batches even when no new pages arrive. Shared
 repositories must have a documented maintenance owner. Multiple sweepers are
 safe. Stop the job with the service. Repository TTL alone is not safe unless it
 checks the same phase and ownership predicates atomically.
@@ -320,8 +436,8 @@ metadata and atomic publication too. Legacy files are not ownership records.
    shared-store adapter that fabricates fencing from local locks. An explicitly
    isolated compatibility facility would need its own reviewed contract.
 3. Put 15.0 rows in a new namespace/schema with generation, owner, revision,
-   lifecycle/deadline, and operation-receipt metadata. Do not share that namespace
-   with 14.x writers. Drain old views or let them age out on the old deployment.
+   phase, deadlines, instance epochs and operation receipts. Exclude 14.x
+   writers. Drain old views or let them age out on the old deployment.
    Serve 15.0 pages and clients together. Old pages that reach 15.0 reload.
 4. Do not infer ownership for old rows. Default migration discards old ephemeral
    session state after old writers stop. Applications needing durable recovery
@@ -343,8 +459,8 @@ an adapter that lacks receiver-side conditional mutations.
 Extend the existing repository ordering/copy/deletion specs and unclaimed-page
 specs with every trace above. Test both direct sharing and wrapper sharing, two
 independent adapters over one backend, response loss after commit, a crash between
-logical deletion and blob collection, deadline boundaries, revision changes on
-renewal, and receipt expiry. Existing missing/unreadable-state behavior must stay
+logical deletion and blob collection, deadline boundaries, unchanged page
+revisions on renewal, and receipt expiry. Existing missing/unreadable-state behavior must stay
 covered. Use controllable promises/clocks, not wall-clock sleeps. Run real adapter
 transactions from two processes. An in-memory fake alone cannot prove fencing.
 
@@ -352,8 +468,11 @@ Run cancellation cases on Cats Effect 2, Cats Effect 3, Monix, and ZIO 2, includ
 request context preservation. In Chromium and WebKit, test both transports for
 first claim, expired page reload, conflicting generation, short reconnect replay,
 idle retirement, restart, and a wrong-server attach. A disconnect must not call
-release. A final retirement must eventually do so. Measure added store round trips
-and lease-renewal load before selecting production defaults.
+release. A final retirement must eventually release ownership or lose it
+through epoch expiry. Before selecting defaults, measure render latency
+and renewal write rate as view and instance counts vary independently.
+Measure contention between renewal and concurrent writes, and the time
+to reclaim all rows after one instance expires.
 
 ### Implementation validation in the repository Nix shell
 
