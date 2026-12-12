@@ -54,6 +54,33 @@ class PollAdmissionMachineSpec extends AnyFlatSpec with Matchers {
     for ((request, entry, expected) <- rows) withClue((request, entry))(route(request, entry) shouldBe expected)
   }
 
+  "A resumable WebSocket" should "require a cursor and a positive, canonical attempt number" in {
+    def request(attempt: Option[String]) = socketRequest(Some(pageText), Some("0"), attempt)
+    request(Some(maxCursor.toString)) shouldBe Some(SocketRequest(Cursor(page, 0L), maxCursor))
+    for (attempt <- List(None, Some("0"), Some("01"), Some("-1"), Some((maxCursor + 1L).toString)))
+      withClue(attempt)(request(attempt) shouldBe None)
+    socketRequest(None, Some("0"), Some("1")) shouldBe None
+    socketRequest(Some(pageText), None, Some("1")) shouldBe None
+    socketRequest(Some(pageText), Some("01"), Some("1")) shouldBe None
+  }
+
+  it should "claim a render only on its first attempt and join only its own entry" in {
+    val rows = List(
+      // attempt, seen, page of the entry, admission before delivery checks the cursor
+      (1L, 0L, None, Route.FirstAttach),
+      (1L, 1L, None, Route.Reload),
+      (2L, 0L, None, Route.Reload),
+      (2L, 1L, None, Route.Reload),
+      (1L, 0L, Some(page), Route.Deliver),
+      (1L, 0L, Some(other), Route.Reload),
+      (2L, 0L, Some(page), Route.Deliver),
+      (2L, 9L, Some(page), Route.Deliver),
+      (2L, 9L, Some(other), Route.Reload)
+    )
+    for ((attempt, applied, entry, expected) <- rows)
+      withClue((attempt, applied, entry))(SocketRequest(Cursor(page, applied), attempt).route(entry) shouldBe expected)
+  }
+
   "A message" should "go to the entry of its own page only" in {
     accepts(Some(Cursor(page, 0L)), Some(page)) shouldBe true
     accepts(Some(Cursor(page, 9L)), Some(page)) shouldBe true

@@ -60,7 +60,8 @@ object RendererAcceptanceBrowserFixture {
   /** Shortens each long name in a DOM patch frame, as the removed fixed-size headers did. */
   private def truncateNames(bytes: Bytes): Bytes = {
     val text = bytes.asUtf8String
-    if (!text.startsWith("[4,")) bytes
+    val payload = text.indexOf(':', text.indexOf(':') + 1) + 1
+    if (!text.startsWith("[4,") && !text.startsWith("[4,", payload)) bytes
     else {
       val shortened = RendererAcceptanceDocuments.Names.truncatable.foldLeft(text) { case (frame, (name, limit)) =>
         frame.replace(s""""$name"""", s""""${name.take(limit)}"""")
@@ -77,6 +78,9 @@ object RendererAcceptanceBrowserFixture {
    * no state, as the Java codec answers for a stream whose serial version changed.
    */
   final class ForgettingStorage extends StateStorage[Future, Int] {
+    val existsCalls = new AtomicInteger()
+    val gets        = new AtomicInteger()
+    val removals    = new AtomicInteger()
     private val underlying                                  = StateStorage[Future, Int]()
     private val forgotten                                   = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
     private val spoiled                                     = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
@@ -86,12 +90,16 @@ object RendererAcceptanceBrowserFixture {
     // The set holds texts, and its `contains` and `remove` take any object: a
     // session id, which equals no text, would never be found. So it asks for
     // the id's text.
-    def exists(device: DeviceId, session: SessionId): Future[Boolean] =
+    def exists(device: DeviceId, session: SessionId): Future[Boolean] = {
+      existsCalls.incrementAndGet()
       if (forgotten.contains(session.value)) Future.successful(false) else underlying.exists(device, session)
-    def get(device: DeviceId, session: SessionId): Future[StateManager[Future]] =
+    }
+    def get(device: DeviceId, session: SessionId): Future[StateManager[Future]] = {
+      gets.incrementAndGet()
       if (forgotten.contains(session.value)) Future.failed(new NoSuchElementException("Forgotten by the fixture"))
       else if (spoiled.contains(session.value)) underlying.get(device, session).map(unreadable)(ExecutionContext.parasitic)
       else underlying.get(device, session)
+    }
     private def unreadable(manager: StateManager[Future]): StateManager[Future] = new StateManager[Future] {
       def snapshot: Future[StateManager.Snapshot]                             = manager.snapshot
       def read[T: spoonbill.state.StateDeserializer](nodeId: avocet.Id): Future[Option[T]] = Future.successful(None)
@@ -102,7 +110,11 @@ object RendererAcceptanceBrowserFixture {
       forgotten.remove(session.value)
       underlying.create(device, session, state)
     }
-    def remove(device: DeviceId, session: SessionId): Unit = underlying.remove(device, session)
+    def remove(device: DeviceId, session: SessionId): Unit = {
+      underlying.remove(device, session)
+      removals.incrementAndGet()
+      ()
+    }
   }
 
   /**
@@ -224,7 +236,7 @@ object RendererAcceptanceBrowserFixture {
     def output(source: Stream[Future, Bytes]): Stream[Future, Bytes] =
       if (fault == "truncate-names") source.map(truncateNames) else source
     def metadata: String =
-      s"""{"scenario":"$scenario","presetIds":$presetIds,"fault":"$fault","witnessesCollide":true,${counters.json},"routeWaits":${routeHold.waiting},"names":${RendererAcceptanceDocuments.Names.json}}"""
+      s"""{"scenario":"$scenario","presetIds":$presetIds,"fault":"$fault","witnessesCollide":true,${counters.json},"routeWaits":${routeHold.waiting},"storageExists":${storage.existsCalls.get()},"storageGets":${storage.gets.get()},"storageRemovals":${storage.removals.get()},"names":${RendererAcceptanceDocuments.Names.json}}"""
   }
 
   def main(args: Array[String]): Unit = {

@@ -33,6 +33,7 @@ final class PageService[F[_]: Effect, S, M](config: SpoonbillServiceConfig[F, S,
     }
     val presetIds         = if (config.presetIds) ",kid:true" else ""
     val wsFlag            = if (config.webSocketEnabled) "" else ",ws:false"
+    val wsResume          = if (config.webSocketEnabled && config.sessionMode.accessControl.isEmpty) ",wsr:true" else ""
     val wsProtocolsFlag   = if (config.webSocketProtocolsEnabled) "" else ",wsp:false"
     val wsCompressionFlag = if (config.webSocketCompressionEnabled) ",wsc:true" else ""
     val authFlag          = if (config.sessionMode.accessControl.nonEmpty) ",auth:true" else ""
@@ -42,7 +43,7 @@ final class PageService[F[_]: Effect, S, M](config: SpoonbillServiceConfig[F, S,
     // poll this long and a margin before it counts it as failed.
     val pollWait = s",lpw:${PollAdmissionMachine.pollWaitMillis(config.longPollingWait.toMillis, config.sessionIdleTimeout.toMillis)}"
     val kfg =
-      s"window['kfg']={sid:'${qsid.sessionId.value}',r:'$mount',clw:'$clw',heartbeat:$heartbeat$presetIds$wsFlag$wsProtocolsFlag$wsCompressionFlag$authFlag$replacementFlag$pollWait}"
+      s"window['kfg']={sid:'${qsid.sessionId.value}',r:'$mount',clw:'$clw',heartbeat:$heartbeat$presetIds$wsFlag$wsResume$wsProtocolsFlag$wsCompressionFlag$authFlag$replacementFlag$pollWait}"
 
     rc.openNode(XmlNs.html, "script")
     nonce.foreach(n => rc.setAttr(XmlNs.html, "nonce", n.value))

@@ -18,7 +18,7 @@
 - **Mount paths and connection-lost notices.** Spoonbill now escapes both
   values in the page's configuration script. An apostrophe or line break in
   a notice no longer prevents startup, and a mount such as `/a&b/` reaches
-  the client intact. The default configuration keeps its original bytes.
+  the client intact. Encoding leaves the default mount and notice unchanged.
   Markup characters in notice text now display as typed. For example,
   `<b>Offline</b>` shows the tags. To make the word bold, build a `b`
   element in `connectionLostWidget`.
@@ -31,6 +31,16 @@
   in the stylesheet. The old workaround `.a\\:b` no longer matches.
   The widget decoder still interprets literal character references such as
   `&lt;` inside CSS strings.
+
+### Fixes
+
+- **Unguarded WebSocket reconnects.** Newly rendered pages resume their
+  live view after a short break and receive any missed frames in order.
+  If the view has expired or a reconnect reaches another server during a
+  rolling restart, the page reloads even when a shared repository still
+  holds its state. A reload can lose unsent edits. Route the initial render
+  and reconnects to the same service instance to preserve continuity.
+  Guarded pages and older clients keep their existing behavior.
 
 ## 14.0.1 — 2026-12-12
 

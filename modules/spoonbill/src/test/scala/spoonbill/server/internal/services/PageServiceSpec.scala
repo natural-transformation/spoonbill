@@ -28,7 +28,7 @@ class PageServiceSpec extends AnyFlatSpec with Matchers {
     rc.mkString shouldBe
       "<script>window['kfg']={sid:'session',r:'/',clw:'&lt;div style=&quot;position:fixed;top:0;left:0;right:0;" +
         "background-color:lightyellow;border-bottom:1px solid black;padding:10px;&quot;&gt;Connection lost. " +
-        "Waiting to resume.&lt;/div&gt;',heartbeat:{interval:5000,limit:2},lpw:15000}</script>" +
+        "Waiting to resume.&lt;/div&gt;',heartbeat:{interval:5000,limit:2},wsr:true,lpw:15000}</script>" +
         """<script src="/static/spoonbill-client.min.js" defer=""></script>"""
   }
 

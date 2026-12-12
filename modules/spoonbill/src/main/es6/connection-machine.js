@@ -27,7 +27,7 @@ export function initialConnection() {
     // The close handler of the WebSocket has started and has not ended: it
     // waits for the last frame to decode before it tears the bridge down.
     closing: false,
-    // Long polling that resumes. The page id names this document for its whole
+    // Resumable transports. The page id names this document for its whole
     // life; `seen` is the last frame that it applied, `dom` the DOM frames among
     // them, and `failures` the polls that failed in a row.
     page: null,
@@ -64,6 +64,10 @@ export function initialConnection() {
     // For the note "start with long polling": this document tried a WebSocket,
     // or it started with long polling because of the note.
     triedWebSocket: false,
+    socketAttempt: 0,
+    // Each resumable socket waits for its own cursor echo. The bridge and
+    // cursor outlive the socket, including the pause between attempts.
+    socketSync: null,
     fromNote: false
   };
 }
@@ -71,6 +75,7 @@ export function initialConnection() {
 export const connectionOpened = state => state.phase === 'opened' || state.phase === 'ready';
 export const connectionReady = state => state.phase === 'ready' || state.phase === 'ready-before-open';
 export const currentTransport = (state, epoch) => state.epoch === epoch;
+export const resumingSocket = state => state.socketSync !== null;
 export const currentSchedule = (state, epoch) => state.scheduleEpoch === epoch;
 export const authenticationPending = state => state.authentication !== null;
 /** No poll failed since the last answer. */
@@ -117,6 +122,23 @@ export function pollAnswer(state, status, frameHeader, domHeader, kind) {
   return 'apply';
 }
 
+/** A resumed socket first echoes the cursor. Every following frame carries
+ * the next sequence number and the DOM revision after application. Keep the
+ * body as text so the bridge sees the original JSON, including number spellings.
+ */
+export function socketFrame(state, data) {
+  if (state.socketSync === 'waiting')
+    return data === '@' + state.seen ? {action: 'sync'} : {action: 'reload'};
+  if (state.socketSync !== 'synced') return {action: 'reload'};
+  const first = data.indexOf(':'), second = data.indexOf(':', first + 1);
+  if (first < 1 || second <= first + 1) return {action: 'reload'};
+  const body = data.slice(second + 1);
+  const kind = frameKind(body);
+  if (!body.startsWith('[') || pollAnswer(state, 200, data.slice(0, first), data.slice(first + 1, second), kind) !== 'apply')
+    return {action: 'reload'};
+  return {action: 'apply', body, domFrame: kind === 'dom'};
+}
+
 /**
  * A request that did not reach the server, or that it asks to repeat later:
  * no answer (status 0), a `5xx`, `408` and `429`. A poll so answered fails and
@@ -157,16 +179,20 @@ export const resumes = (state, location) =>
 
 /**
  * What becomes of a message of the bridge: 'send' it, on long polling 'post' a
- * history message or let it wait in the 'queue', or, while long polling is
- * paused, 'keep' a reply to a request of the server for the transport that
- * resumes the page, note a 'missed' navigation, or 'drop' it. The server
+ * history message or let it wait in the 'queue', or, while paused, 'keep'
+ * a reply for the transport that resumes the page, note a 'missed' or
+ * 'unresolved' navigation, or 'drop' it. The server
  * waits for a reply until its RPC timeout, so a short pause must not lose one
  * (the review of PR 39 at 17fd8ee0, finding 3); a user event is dropped as
  * before. `kind` is 'reply', 'history' or 'other' (messageKind of the bridge
- * machine), and `kept` the number of replies that the page keeps already.
+ * machine), `kept` the number of replies already kept and `socket` the
+ * observed socket state (socketState), or 'none' without a socket.
  */
-export function outgoingMessage(state, kind, kept) {
-  if (!state.paused) {
+export function outgoingMessage(state, kind, kept, socket) {
+  // An RPC can finish after the socket starts closing but before the last
+  // frame finishes decoding and the close handler pauses the bridge.
+  const unavailable = resumingSocket(state) && (socket !== 'open' || state.socketSync !== 'synced');
+  if (!state.paused && !unavailable) {
     // On long polling every message is a POST of its own, and two of them can
     // arrive in either order. A history message is posted only when the one
     // before it has its answer ('post'); until then it waits ('queue'). So the
@@ -176,7 +202,10 @@ export function outgoingMessage(state, kind, kept) {
     return 'send';
   }
   if (kind === 'reply') return kept < MAX_KEPT_REPLIES ? 'keep' : 'drop';
-  return kind === 'history' ? 'missed' : 'drop';
+  if (kind !== 'history') return 'drop';
+  // Before the pause, connect() must reload. Once paused, connect() may
+  // already have run, so the scheduled attempt and its echo check resumes().
+  return state.paused ? 'missed' : 'unresolved';
 }
 
 /**
@@ -311,6 +340,17 @@ export function connectionStep(state, event) {
   switch (event.type) {
     case 'clear-delivery':
       return {...state, deliveredEpoch: null};
+    case 'socket-attempt':
+      return {...state, socketAttempt: state.socketAttempt + 1};
+    case 'socket-interrupted':
+      // Only a bridge that already opened can survive a socket break.
+      if (!currentTransport(state, event.epoch) || !resumingSocket(state) || !connectionOpened(state)) return state;
+      return {...state, epoch: null, socketSync: 'interrupted', closing: false, paused: true,
+        pausedAt: state.paused ? state.pausedAt : event.location};
+    case 'socket-synced':
+      if (!currentTransport(state, event.epoch) || state.socketSync !== 'waiting') return state;
+      return {...state, socketSync: 'synced', paused: false, pausedAt: null, reconnectDelay: MIN_RECONNECT_TIMEOUT,
+        resumeCount: state.paused ? state.resumeCount + 1 : state.resumeCount};
     case 'install':
       // A page that reloads takes no new transport.
       if (state.reloading !== null) return state;
@@ -321,9 +361,10 @@ export function connectionStep(state, event) {
       // review of PR 39 at f55be0f2).
       return event.transport === ConnectionType.LONG_POLLING ?
         {...state, transport: event.transport, epoch: event.epoch, replaced: false, paused: false, pausedAt: null,
-          missedNavigation: false, closing: false, resumeCount: state.paused ? state.resumeCount + 1 : state.resumeCount} :
+          socketSync: null, missedNavigation: false, closing: false, resumeCount: state.paused ? state.resumeCount + 1 : state.resumeCount} :
         {...state, transport: event.transport, epoch: event.epoch, deliveredEpoch: null, triedWebSocket: true,
-          paused: false, pausedAt: null, missedNavigation: false, closing: false};
+          paused: Boolean(event.resuming && state.paused), pausedAt: event.resuming ? state.pausedAt : null,
+          socketSync: event.resuming ? 'waiting' : null, missedNavigation: false, closing: false};
     case 'open':
       if (!currentTransport(state, event.epoch) || connectionOpened(state)) return state;
       return {...state, phase: connectionReady(state) ? 'ready' : 'opened',
@@ -335,7 +376,7 @@ export function connectionStep(state, event) {
     case 'close-started':
       return currentTransport(state, event.epoch) ? {...state, closing: true} : state;
     case 'close':
-      return currentTransport(state, event.epoch) ? {...state, phase: 'dormant', closing: false} : state;
+      return currentTransport(state, event.epoch) ? {...state, phase: 'dormant', socketSync: null, closing: false} : state;
     case 'disconnect':
       // Long polling has no socket whose close ends it: the disconnect ends
       // its transport here, so nothing of it is current any more, and it

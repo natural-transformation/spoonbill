@@ -1,3 +1,11 @@
+## WebSocket delivery
+
+On an unguarded page with `wsr:true`, the server confirms the reconnect
+cursor with `@seen` and prefixes each procedure array with `number:dom:`.
+The client acknowledges applied frames with `@number`. Guarded sockets
+and older clients keep the plain procedure arrays. See
+[WebSocket resume](../../../../docs/websocket-resume-design.md).
+
 ## Procedure codes
 
 From server to the client
