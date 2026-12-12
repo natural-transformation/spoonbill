@@ -1,6 +1,6 @@
 # Changelog
 
-## 14.0.1 — Unreleased
+## 14.0.1 — 2026-12-12
 
 This patch fixes session cleanup and storage and corrects the ZIO error
 mapping examples. Upgrade all Spoonbill modules together. Upgrading from

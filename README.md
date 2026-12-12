@@ -36,7 +36,7 @@ libraryDependencies += "com.natural-transformation" %% "spoonbill" % "14.0.1"
 ```
 
 [Spoonbill 14.0.1](https://github.com/natural-transformation/spoonbill/releases/tag/v14.0.1)
-targets Scala 3. See the [patch notes](CHANGELOG.md#1401--unreleased)
+targets Scala 3. See the [patch notes](CHANGELOG.md#1401--2026-12-12)
 for session and storage fixes and the corrected ZIO error mapping.
 Upgrade every Spoonbill module together and recompile consumers.
 Version 14 makes the core's ids, keys, names and records check

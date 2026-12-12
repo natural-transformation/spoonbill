@@ -2,7 +2,7 @@
 
 Upgrade all Spoonbill artifacts together to `14.0.1` and recompile the
 application and its adapters. If you already use 14.0.0, see the
-[14.0.1 patch notes](../CHANGELOG.md#1401--unreleased), including the
+[14.0.1 patch notes](../CHANGELOG.md#1401--2026-12-12), including the
 correction for custom ZIO errors. Deployments on 12.x first follow
 the [13.0.0 changelog](../CHANGELOG.md#1300--2026-12-03): `spoonbill-pekko`
 moves to Pekko 2. Deployments older than 12 apply the

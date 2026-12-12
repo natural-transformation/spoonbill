@@ -41,7 +41,7 @@ key or a name, or all of them if you are not sure: see
 link:migration-v14.md#states-that-13x-stored[States that 13.x stored]. Upgrade
 every Spoonbill module together and recompile consumers. See
 link:migration-v14.md[the 14.0 migration guide] and
-link:../CHANGELOG.md#1401--unreleased[the 14.0.1 patch notes].
+link:../CHANGELOG.md#1401--2026-12-12[the 14.0.1 patch notes].
 
 Version 13 moves `spoonbill-pekko` to Pekko 2.0.0 and Pekko HTTP 2.0.1, which
 are not binary compatible with Pekko 1, and builds with Scala 3.3.9. Move Pekko
