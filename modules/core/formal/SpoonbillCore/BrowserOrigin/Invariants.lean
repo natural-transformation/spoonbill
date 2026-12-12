@@ -264,7 +264,7 @@ theorem hexGroup_some_iff {group : Str} {value : Nat} :
     · intro h; cases h
     · rintro ⟨empty, long, digits, _⟩; exact absurd ⟨empty, long, digits⟩ fails
 
-/-- The text between the brackets is the shortest form of the eight groups that it reads as. -/
+/-- The text between the brackets must match the canonical spelling of the eight groups it represents. -/
 theorem ipv6_iff (text : Str) :
     IsIpv6 text ↔ ∃ groups, ipv6Groups text = some groups ∧ canonical groups = text := by
   unfold IsIpv6
@@ -308,8 +308,8 @@ theorem ipv6Groups_examples :
       ipv6Groups [49, 58, 50, 58, 51, 58, 52, 58, 53, 58, 54, 58, 58, 55] = some [1, 2, 3, 4, 5, 6, 0, 7] := by decide
 
 /--
-The shortest form: no run of one zero group is shortened, the longest run is,
-and of two longest runs the first.
+The writer leaves isolated zeros as `0` and compresses the longest run of
+two or more zero groups, choosing the first run in a tie.
 -/
 theorem canonical_examples :
     canonical [0, 0, 0, 0, 0, 0, 0, 0] = [58, 58] ∧ canonical [0, 0, 0, 0, 0, 0, 0, 1] = [58, 58, 49] ∧
