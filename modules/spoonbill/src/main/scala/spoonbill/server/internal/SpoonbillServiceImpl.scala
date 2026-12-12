@@ -32,7 +32,8 @@ private[spoonbill] final class SpoonbillServiceImpl[F[_]: Effect](
   postService: PostService[F],
   ssrService: ServerSideRenderingService[F, _, _],
   authenticationService: Option[AuthenticationCompletionService[F]] = None,
-  guardedSessions: Boolean = false
+  guardedSessions: Boolean = false,
+  contentSecurityPolicy: Option[ScriptNonce => ContentSecurityPolicy] = None
 ) extends SpoonbillService[F] {
 
   def http(request: HttpRequest[F]): F[HttpResponse[F]] =
@@ -77,13 +78,22 @@ private[spoonbill] final class SpoonbillServiceImpl[F[_]: Effect](
       // Server side rendering
       case (_, path) if path == Root || ssrService.canBeRendered(request.pq) =>
         for {
+          // Build before preparing any cookies or session state. Both HTML
+          // branches use this response's nonce and the same callback result.
+          policy <- Effect[F].delay {
+                      contentSecurityPolicy.map { build =>
+                        val nonce = ScriptNonce.random()
+                        nonce -> build(nonce).headers
+                      }
+                    }
+          nonce = policy.map(_._1)
           initial <- authenticationService
                        .fold(Effect[F].pure(request -> Seq.empty[(String, String)]))(_.prepareInitial(request))
           bootstrap <- authenticationService.fold(Effect[F].pure(Option.empty[HttpResponse[F]]))(
-                         _.replacementBootstrap(initial._1)
+                         _.replacementBootstrap(initial._1, nonce)
                        )
-          response <- bootstrap.fold(ssrService.serverSideRenderedPage(initial._1))(Effect[F].pure)
-        } yield response.copy(headers = response.headers ++ initial._2)
+          response <- bootstrap.fold(ssrService.serverSideRenderedPage(initial._1, nonce))(Effect[F].pure)
+        } yield response.copy(headers = response.headers ++ initial._2 ++ policy.fold(Seq.empty[(String, String)])(_._2))
 
       // Not found
       case _ => http.applyOrElse(request, (_: HttpRequest[F]) => commonService.notFoundResponseF)

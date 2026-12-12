@@ -21,7 +21,11 @@ import spoonbill.state.javaSerialization.*
 object RendererAcceptanceDocuments {
 
   val scenarios: Set[String] =
-    Set("long-names", "collisions", "encoding", "first-patch", "resume", "resume-heartbeat", "resume-long", "resume-unicode", "resume-unicode-query")
+    Set(
+      "long-names", "collisions", "encoding", "first-patch", "bootstrap",
+      "csp", "csp-polling", "csp-report", "csp-eval", "csp-live", "csp-live-strict",
+      "resume", "resume-heartbeat", "resume-long", "resume-unicode", "resume-unicode-query"
+    )
 
   /** Handler invocations observed by the service; read through the status control. */
   final class Counters {
@@ -31,7 +35,7 @@ object RendererAcceptanceDocuments {
     val component = new AtomicInteger()
     // The stages whose `resume-act` handler ran, in order.
     val clicks = new java.util.concurrent.ConcurrentLinkedQueue[Integer]()
-    // The results of the `resume-eval` command, in order: the result, or `failed`.
+    // The results of evalJs commands, in order: the result, or `failed`.
     val evals = new java.util.concurrent.ConcurrentLinkedQueue[String]()
     def json: String = {
       val ran     = clicks.toArray.mkString(",")
@@ -108,6 +112,52 @@ object RendererAcceptanceDocuments {
 
   private val context = Context[Future, Int, Any]
   import context.*
+
+  /** One notice shown by the assembled client after the mounted page disconnects. */
+  def bootstrapNotice: Node = {
+    val data   = """<b>It's "A&B"</b>\path"""
+    val colour = "rgb(9, 81, 137)"
+    // Scope the rules separately so one working stylesheet cannot mask a broken one.
+    def rule(scope: String) = s"#$scope > span { color: $colour }"
+    div(
+      id := "notice",
+      p(id := "message", title := data, data + "\n&lt; &amp; &#039;\u2028next\u2029line"),
+      p(id := "literal", """Can\'t reconnect"""),
+      p(id := "plain", "Can't reconnect"),
+      TagDef("script")(id := "raw", AttrDef("type") := "text/plain", data),
+      TagDef("textarea")(id := "decoded", data),
+      div(id := "normal", style(rule("normal")), span("normal")),
+      TagDef("style-panel")(id := "panel", style(rule("panel")), span("panel")),
+      div(id := "sibling", TagDef("styles-x")("x"), style(rule("sibling")), span("sibling")),
+      div(id := "upper", TagDef("STYLE")(rule("upper")), span("upper")),
+      div(id := "svg", avocet.dsl.svg.Svg(avocet.dsl.svg.style(rule("svg"))), span("svg")),
+      style(s"#single .a\\:b { color: $colour }"),
+      style(s"#double .a\\\\:b { color: $colour }"),
+      div(id := "single", span(clazz := "a:b", "single")),
+      div(id := "double", span(clazz := "a:b", "double")),
+      style(s"""#entity span[data-k="&lt;"] { color: $colour }"""),
+      div(id := "entity", span(AttrDef("data-k") := "&lt;", "entity"))
+    )
+  }
+
+  private def bootstrap(stage: Int): Node =
+    form(
+      p(id := "stage", stage.toString),
+      button(id := "submit", AttrDef("type") := "submit", "Submit"),
+      event("submit")(access => access.transition(_ + 2))
+    )
+
+  private def evalButton(counters: Counters, name: String, code: String): Node =
+    button(
+      id := name,
+      "Eval",
+      event("click") { access =>
+        access.evalJs(code).transform { result =>
+          counters.evals.add(result.fold(_ => "failed", identity))
+          scala.util.Success(())
+        }(scala.concurrent.ExecutionContext.parasitic)
+      }
+    )
 
   private def frame(counters: Counters, stage: Int, scenario: Node): Node =
     Html(
@@ -236,18 +286,7 @@ object RendererAcceptanceDocuments {
       ),
       // A command whose code pauses long polling: its result must still reach
       // the server, once (the review of PR 39 at 17fd8ee0, finding 3).
-      button(
-        id := "resume-eval",
-        "Eval",
-        event("click") { access =>
-          access
-            .evalJs("window.Spoonbill.disconnect(); 42")
-            .transform { result =>
-              counters.evals.add(result.fold(_ => "failed", identity))
-              scala.util.Success(())
-            }(scala.concurrent.ExecutionContext.parasitic)
-        }
-      )
+      evalButton(counters, "resume-eval", "window.Spoonbill.disconnect(); 42")
     )
 
   def document(scenario: String, run: Counters)(stage: Int): Node = {
@@ -257,6 +296,22 @@ object RendererAcceptanceDocuments {
       case "collisions"  => collisions(stage)
       case "encoding"    => encoding(stage)
       case "first-patch" => firstPatch(stage)
+      case "bootstrap"   => bootstrap(stage)
+      case "csp" | "csp-polling" | "csp-report" | "csp-eval" =>
+        div(
+          script("window.__f2Marker=true"),
+          p(id := "stage", stage.toString),
+          evalButton(run, "eval", "40 + 2")
+        )
+      // The parser loads the first pair. A click makes the real client insert the second pair.
+      case "csp-live" | "csp-live-strict" =>
+        div(
+          script("window.__f2Runs.push('initial-inline')"),
+          script(src := "/static/f2-initial.js"),
+          p(id := "stage", stage.toString),
+          when(stage > 0)(script("window.__f2Runs.push('live-inline')")),
+          when(stage > 0)(script(src := "/static/f2-live.js"))
+        )
       case "resume"      => resume(run, stage)
       // The same page, with a short heartbeat (see the fixture).
       case "resume-heartbeat" => resume(run, stage)

@@ -61,4 +61,38 @@ class Html5RenderContextSpec extends AnyFlatSpec with Matchers {
 
     rc.mkString shouldBe "<div style=\"color:blue;\" title=\"plain\"></div>"
   }
+
+  "A notice" should "preserve raw text inside a component and resume escaping after it" in {
+    val component = new Component[Future, Unit, Unit, Unit](()) {
+      def render(parameters: Unit, state: Unit): context.Node = Document.Node { target =>
+        target.openNode(XmlNs.html, "STYLE")
+        target.addTextNode("div > span")
+        target.addTextNode("""[title="A&B"] { color: red }""")
+        target.closeNode("STYLE")
+      }
+    }
+    val rc = new NoticeRenderContext[Future, Unit, Unit](presetIds = true)
+    rc.openNode(XmlNs.html, "div")
+    rc.addMisc(Context.ComponentEntry[Future, Unit, Unit, Unit, Unit, Unit](component, (), (_, _) => Future.unit))
+    rc.openNode(XmlNs.html, "span")
+    rc.addTextNode("<b>")
+    rc.closeNode("span")
+    rc.closeNode("div")
+
+    rc.forWidgetDecoder shouldBe
+      """<div k="1"><STYLE k="1">div > span[title="A&B"] { color: red }</STYLE><span k="2">&#60;b&#62;</span></div>"""
+  }
+
+  it should "classify raw text by HTML name and namespace" in {
+    def render(ns: XmlNs, tag: String): String = {
+      val rc = new NoticeRenderContext[Future, Unit, Unit](presetIds = false)
+      rc.openNode(ns, tag)
+      rc.addTextNode("<&lt;>")
+      rc.closeNode(tag)
+      rc.forWidgetDecoder
+    }
+    for (tag <- Seq("style", "script", "xmp", "iframe", "noembed", "noframes", "noscript", "plaintext"))
+      render(XmlNs.html, tag) shouldBe s"<$tag><&lt;></$tag>"
+    render(XmlNs.svg, "style") shouldBe "<style>&#60;&amp;lt;&#62;</style>"
+  }
 }
