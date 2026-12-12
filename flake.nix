@@ -51,10 +51,10 @@
         };
         # Lean checks the models and proofs of the pure core in
         # modules/core/formal. The check also runs the Scala code against the
-        # models, so this shell has sbt and the JDK too. Lean stays out of the
-        # default shell: no other job needs its closure.
+        # models. The probes use Node and the same Lean as the check.
         devShells.formal = newPkgs.mkShell {
-          nativeBuildInputs = with newPkgs; [ sbt jdk lean4 ];
+          nativeBuildInputs = with newPkgs; [ sbt jdk lean4 nodejs_24 ];
+          SPOONBILL_FORMAL_LEAN_BIN = "${newPkgs.lean4}/bin";
           SBT_OPTS = config.devShells.default.SBT_OPTS;
         };
         # Minimal profiling shell supplying Playwright and GNU time for

@@ -66,20 +66,20 @@ jobs:
 
     - name: Check that every part of an input decides a row of the tables
       # It reads the tables alone: no sbt, and a few seconds.
-      run: nix develop --no-write-lock-file --command node misc/core-formal-probes/table-parts.mjs
+      run: nix develop .#formal --no-write-lock-file --command node misc/core-formal-probes/table-parts.mjs
 
     - name: Check that a browser sends every accepted origin as written
       # It asks the URL engine of Node about each origin that the printed table accepts.
-      run: nix develop --no-write-lock-file --command node misc/core-formal-probes/origin-soundness.mjs
+      run: nix develop .#formal --no-write-lock-file --command node misc/core-formal-probes/origin-soundness.mjs
 
     - name: Plant each listed defect in the Scala sources
-      run: nix develop --no-write-lock-file --command node misc/core-formal-probes/scala-mutants.mjs
+      run: nix develop .#formal --no-write-lock-file --command node misc/core-formal-probes/scala-mutants.mjs
 
     - name: Move every bound of the Scala sources by one step
-      run: nix develop --no-write-lock-file --command node misc/core-formal-probes/boundary-sweep.mjs
+      run: nix develop .#formal --no-write-lock-file --command node misc/core-formal-probes/boundary-sweep.mjs
 
     - name: Drop every condition of the Scala sources
-      run: nix develop --no-write-lock-file --command node misc/core-formal-probes/condition-sweep.mjs
+      run: nix develop .#formal --no-write-lock-file --command node misc/core-formal-probes/condition-sweep.mjs
 
   # The theorems and the script: do they see a change of a model, and a fault?
   # These probes build the Lean library only, so they need no table and no sbt.
@@ -102,12 +102,12 @@ jobs:
       run: nix develop .#formal --no-write-lock-file --command bash misc/core-formal-probes/check-the-checks.sh
 
     - name: Plant each listed defect in a copy of the Lean models
-      run: nix develop --no-write-lock-file --command node misc/core-formal-probes/lean-mutants.mjs
+      run: nix develop .#formal --no-write-lock-file --command node misc/core-formal-probes/lean-mutants.mjs
 
     - name: Drop every condition and move every bound of the Lean models
       # Two parts side by side, each in a copy of its own. Both are waited for, and both are shown.
       run: |
-        nix develop --no-write-lock-file --command bash -c '
+        nix develop .#formal --no-write-lock-file --command bash -c '
           node misc/core-formal-probes/model-sweep.mjs --shard 0/2 >model-sweep-0.log 2>&1 &
           first=$!
           node misc/core-formal-probes/model-sweep.mjs --shard 1/2 >model-sweep-1.log 2>&1 &
