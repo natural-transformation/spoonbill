@@ -3,7 +3,7 @@ package spoonbill.server.internal.services
 import java.util.UUID
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import scala.concurrent.Future
+import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Queue}
@@ -13,8 +13,7 @@ import spoonbill.web.{PathAndQuery, Request}
 class WebSocketResumeSpec extends AnyFlatSpec with Matchers {
   private given Effect[Future] = Effect.futureEffect
 
-  private final class Server {
-    val f    = new LongPollingFixture()
+  private final class Server(val f: LongPollingFixture = new LongPollingFixture()) {
     val page = f.render()
 
     def run[A](value: Future[A]): A = {
@@ -26,7 +25,9 @@ class WebSocketResumeSpec extends AnyFlatSpec with Matchers {
       val input = Queue[Future, Bytes]()
       private val path = PathAndQuery.fromString(s"/bridge/web-socket/x?resume=$attempt&page=$id&seen=$seen")
       private val request = Request(Request.Method.Get, path, Nil, None, ())
-      val response = run(f.messaging.webSocketMessaging(page.qsid, request, input.stream, Seq("json")))
+      val opening = f.messaging.webSocketMessaging(page.qsid, request, input.stream, Seq("json"))
+      f.worker.drain()
+      lazy val response = run(opening)
       def send(text: String): Unit = run(input.enqueue(Bytes.wrap(text.getBytes("UTF-8"))))
       def pull(): String = run(response.output.pull()).getOrElse(fail("Socket ended unexpectedly")).asUtf8String
       def release(): Unit = run(response.release())
@@ -40,7 +41,7 @@ class WebSocketResumeSpec extends AnyFlatSpec with Matchers {
   }
 
   "An unguarded WebSocket" should "continue the same view and replay only its unconfirmed suffix" in {
-    val server = new Server
+    val server = new Server()
     import server.*
     val first = new Socket(1, 0)
     val view = f.view(page)
@@ -66,7 +67,7 @@ class WebSocketResumeSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "keep a replacement alive when an old socket arrives late or closes" in {
-    val server = new Server
+    val server = new Server()
     import server.*
     val first = new Socket(1, 0)
     first.pull() shouldBe "@0"
@@ -87,7 +88,7 @@ class WebSocketResumeSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "never let a reconnect or an invalid first cursor claim a fresh page" in {
-    val server = new Server
+    val server = new Server()
     import server.*
     new Socket(2, 0).reload()
     new Socket(1, 1).reload()
@@ -98,5 +99,44 @@ class WebSocketResumeSpec extends AnyFlatSpec with Matchers {
     socket.release()
     f.advance(11.seconds)
     f.hasView(page) shouldBe false
+  }
+
+  it should "share one pending read with its own reconnect and publish its result to both sockets" in {
+    for (outcome <- List("ready", "missing", "failed")) withClue(outcome) {
+      val storage = new GuardedPageFixture.Memory()
+      val gate = Promise[Unit]()
+      storage.reading = () => gate.future
+      val server = new Server(new LongPollingFixture(storage = Some(storage)))
+      import server.*
+
+      val first = new Socket(1, 0)
+      val next = new Socket(2, 0)
+      new Socket(1, 0, UUID.randomUUID()).reload()
+      first.opening.isCompleted shouldBe false
+      next.opening.isCompleted shouldBe false
+      storage.reads.get() shouldBe 1
+
+      outcome match {
+        case "ready" =>
+          gate.success(())
+          first.release()
+          next.pull() shouldBe "@0"
+          next.pull() should startWith("1:0:[17,")
+          next.release()
+          f.advance(11.seconds)
+        case "missing" =>
+          storage.drop(page.qsid.deviceId, page.qsid.sessionId)
+          gate.success(())
+          first.reload()
+          next.reload()
+        case "failed" =>
+          val failure = new IllegalStateException("Storage unavailable")
+          gate.failure(failure)
+          server.run(first.opening.failed) should be theSameInstanceAs failure
+          server.run(next.opening.failed) should be theSameInstanceAs failure
+      }
+      f.hasView(page) shouldBe false
+      new Socket(3, 0).reload()
+    }
   }
 }

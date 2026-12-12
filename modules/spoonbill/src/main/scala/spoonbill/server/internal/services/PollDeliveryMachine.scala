@@ -37,7 +37,18 @@ private[spoonbill] object PollDeliveryMachine {
 
     /** Any other frame. */
     case Other
+
+    def domAfter(previous: Long): Long = if (this == Dom) previous + 1L else previous
+
+    /** An expired command still occupies its frame number on either transport. */
+    def keepAlive(awaited: Boolean): Boolean = this == Command && !awaited
   }
+
+  /** Both resumable transports accept the same inclusive cursor interval. */
+  enum Cursor { case Stale, Valid, Ahead }
+
+  def cursor(confirmed: Long, handed: Long, seen: Long): Cursor =
+    if (seen < confirmed) Cursor.Stale else if (seen > handed) Cursor.Ahead else Cursor.Valid
 
   /**
    * @param confirmed
@@ -73,7 +84,7 @@ private[spoonbill] object PollDeliveryMachine {
 
   /** The DOM revision after the kept frame, or after the confirmed ones when nothing is kept. */
   private def domAfter[I](state: State[I]): Long =
-    if (state.kept.contains(Kind.Dom)) state.dom + 1L else state.dom
+    state.kept.fold(state.dom)(_.domAfter(state.dom))
 
   enum Event[I] {
 
@@ -144,25 +155,25 @@ private[spoonbill] object PollDeliveryMachine {
   }
 
   def step[I](state: State[I], event: Event[I]): (State[I], Result[I]) = event match {
-    case Event.Poll(id, seen, keptAwaited) =>
-      if (state.ended) (state, Result.Reload())
-      else if (seen < state.confirmed) (state, Result.Stale())
-      else if (seen > handed(state)) (state, Result.Reload())
-      else {
+    case Event.Poll(_, _, _) if state.ended => (state, Result.Reload())
+    case Event.Poll(id, seen, keptAwaited) => cursor(state.confirmed, handed(state), seen) match {
+      case Cursor.Stale => (state, Result.Stale())
+      case Cursor.Ahead => (state, Result.Reload())
+      case Cursor.Valid =>
         // A cursor one ahead of the confirmed frames confirms the kept one.
         val current =
           if (seen == state.confirmed + 1L) state.copy(confirmed = seen, dom = domAfter(state), kept = None)
           else state
         current.kept match {
           case Some(kind) =>
-            (current, Result.Answer(current.confirmed + 1L, domAfter(current), kind == Kind.Command && !keptAwaited))
+            (current, Result.Answer(current.confirmed + 1L, domAfter(current), kind.keepAlive(keptAwaited)))
           case None =>
             val waiting = if (current.waiting.contains(id)) current.waiting else current.waiting :+ id
             // Before the entry owns its view, the poll only waits.
             if (current.pulling || !current.owned) (current.copy(waiting = waiting), Result.Wait(pull = false))
             else (current.copy(waiting = waiting, pulling = true), Result.Wait(pull = true))
         }
-      }
+    }
     case Event.Pulled(kind) if state.pulling && !state.ended =>
       val next = state.copy(kept = Some(kind), pulling = false, waiting = Vector.empty[I])
       (next, Result.Answered(state.waiting, next.confirmed + 1L, domAfter(next)))

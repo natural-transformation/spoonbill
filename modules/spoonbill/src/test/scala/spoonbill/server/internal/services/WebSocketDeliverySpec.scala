@@ -252,6 +252,24 @@ class WebSocketDeliverySpec extends AnyFlatSpec with Matchers {
     f.delivery.isCurrent(3L) shouldBe true
   }
 
+  it should "refuse to confirm a new command while its delivery is still reserved" in {
+    val f = new Fixture
+    val first = f.fresh()
+    val pending = first.pull()
+    var acknowledged = false
+    var replaced = false
+    f.source.emit(frame("command", Frontend.FrameKind.Command, () => {
+      acknowledged = await(f.delivery.acknowledge(1L, 1L))
+      replaced = await(f.delivery.attach(2L, 1L)).nonEmpty
+      true
+    }))
+    acknowledged shouldBe false
+    replaced shouldBe false
+    await(pending) shouldBe Some("1:0:command")
+    await(f.delivery.acknowledge(1L, 1L)) shouldBe true
+    f.fresh(2L, 1L)
+  }
+
   it should "reject concurrent pulls without starting another upstream pull" in {
     val f = new Fixture
     val output = f.fresh()
