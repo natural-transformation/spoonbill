@@ -38,6 +38,7 @@ private[services] final class FreshPageRegistry[F[_]: Effect, S](
   reporter: Reporter,
   keepGone: Int = 0
 ) {
+  private val reports = SessionReporter(reporter)
   private type Metadata = SessionRegistryMachine.State[Qsid, ConnectionId, PathAndQuery]
   private val registryMonitor = new Object
   // One expiry at a time. Who has this lock finds no record releasing.
@@ -105,8 +106,7 @@ private[services] final class FreshPageRegistry[F[_]: Effect, S](
       try storage.drop(qsid.deviceId, qsid.sessionId)
       catch {
         case scala.util.control.NonFatal(error) =>
-          try reporter.error(s"Unable to drop the state of a render that was not stored $qsid", error)
-          catch { case scala.util.control.NonFatal(_) => () }
+          reports.error(s"Unable to drop the state of a render that was not stored $qsid", error)
       }
   }
 
@@ -130,9 +130,7 @@ private[services] final class FreshPageRegistry[F[_]: Effect, S](
       val dropped = scala.util.Try(storage.drop(qsid.deviceId, qsid.sessionId))
       try
         dropped.failed.foreach { error =>
-          // A report that throws stops nothing: it has a try of its own.
-          try reporter.error(s"Unable to remove the state of an unclaimed page $qsid", error)
-          catch { case scala.util.control.NonFatal(_) => () }
+          reports.error(s"Unable to remove the state of an unclaimed page $qsid", error)
         }
       finally
         // Every key that was given out leaves its releasing step, released or

@@ -40,15 +40,15 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
   stateStorage: StateStorage[F, S],
   freshPages: FreshPageRegistry[F, S]
 ) {
-  import service.{App, Extensions, apps, config, extensionBound, pageService, scheduleIdle, scheduler}
+  import service.{App, Extensions, apps, config, extensionBound, pageService, reporter, scheduleIdle, scheduler}
   import config.executionContext
-  import config.reporter.Implicit
+  import reporter.Implicit
 
   private val (incomingConsumed, managedIncomingStream) = incomingStream.handleConsumed
   private val incomingHub: Hub[F, String]               = Hub(managedIncomingStream)
 
   private def attempt(operation: => F[Unit]): F[Unit] = Effect[F].delayAsync(operation).recover { case error =>
-    service.reportCleanupFailure("Legacy session cleanup failed", error)
+    reporter.error("Legacy session cleanup failed", error)
   }
 
   /**
@@ -142,8 +142,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
       def invokeOnce(reason: String): Either[Throwable, Unit] => Unit = (x: Either[Throwable, Unit]) =>
         if (invoked.compareAndSet(false, true)) {
           // Only the winner can complete the close signal.
-          try config.reporter.debug(s"Session $qsid closed due $reason")
-          catch { case scala.util.control.NonFatal(_) => () }
+          reporter.debug(s"Session $qsid closed due $reason")
           cb(x)
         }
 
@@ -158,10 +157,10 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
         def watch[A](in: Stream[F, A]): F[Unit] =
           for {
             initialTimeout <- createTimeout(in)
-            _               = config.reporter.debug(s"Create idle timeout for $qsid")
+            _               = reporter.debug(s"Create idle timeout for $qsid")
             schedulerVar    = Var[F, Scheduler.JobHandler[F, Unit]](initialTimeout)
             _ <- in.foreach { _ =>
-                   config.reporter.debug(s"Reset idle timeout for $qsid")
+                   reporter.debug(s"Reset idle timeout for $qsid")
                    for {
                      currentTimer <- schedulerVar.get
                      _            <- currentTimer.cancel()
@@ -187,7 +186,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
     consumed
       .recover {
         case _: CancellationException => ()
-        case error => service.reportCleanupFailure("Legacy connection closed with an error", error)
+        case error => reporter.error("Legacy connection closed with an error", error)
       }
       .flatMap(_ => Effect[F].delay(transition(LegacySessionMachine.Event.ConnectionClosed)))
       // Retire only when this attach has registered the view or rolled it
@@ -198,7 +197,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
   }
 
   private def create(): F[RegisteredView[App]] = {
-    config.reporter.debug(s"Create session $qsid")
+    reporter.debug(s"Create session $qsid")
     for {
       stateManager      <- stateStorage.get(qsid.deviceId, qsid.sessionId)
       maybeInitialState <- stateManager.read[S](avocet.Id.TopLevel)
@@ -230,7 +229,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
       // One runtime owns the extensions of this view, as in a guarded
       // session. A legacy session has no checks before a delivery.
       extensions = Option.when(config.extensions.nonEmpty) {
-                     new ExtensionRuntime[F, S, M](config.extensions, config.reporter, extensionBound, None)
+                     new ExtensionRuntime[F, S, M](config.extensions, reporter, extensionBound, None)
                    }
       app <- Effect[F].delay(new ApplicationInstance[F, S, M](
               qsid,
@@ -242,7 +241,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
               config.router,
               createMiscProxy = (rc, k) => pageService.setupStatefulProxy(rc, qsid, k),
               scheduler,
-              config.reporter,
+              reporter,
               config.recovery,
               config.delayedRender,
               timerSettings = config.timerSettings,
@@ -262,7 +261,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
       // failed setup fails the attach. So does a connection that closes
       // during setup: the remaining extensions are not set up.
       _ <- extensions.fold(Effect[F].unit) { runtime =>
-             config.reporter.debug("Extensions init")
+             reporter.debug("Extensions init")
              runtime
                .setup(
                  app.topLevelComponentInstance.browserAccess,
@@ -333,9 +332,9 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
         // As for a missing state (ADR 0006), also for every attach that waited
         // for this one. A read that fails stays an error. A warning, with no
         // ids: a state type that never reads back reloads every page.
-        reload(config.reporter.warning("A stored state cannot be read; the page is told to reload"))
+        reload(reporter.warning("A stored state cannot be read; the page is told to reload"))
     }.recoverF { case error: DevMode.InvalidSavedRenderContext =>
-      reload(config.reporter.error(error.getMessage, error))
+      reload(reporter.error(error.getMessage, error))
     }
 
   // The fill has ended, and every attach that waited for it has its error or
@@ -358,8 +357,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
   private def reload(report: => Unit): F[SessionStart[F]] =
     Effect[F].delay(report).recover { case _ => () } *>
       Effect[F].delayAsync(incomingStream.cancel()).recover { case error =>
-        try config.reporter.error(s"Unable to close session $qsid that is told to reload", error)
-        catch { case scala.util.control.NonFatal(_) => () }
+        reporter.error(s"Unable to close session $qsid that is told to reload", error)
       }.map(_ => SessionStart.Reload[F](): SessionStart[F])
 
   private def withRecord(attach: => F[SessionStart[F]]): F[SessionStart[F]] =
@@ -368,7 +366,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
       // A poll goes on only for a page that this server rendered and that
       // nothing has claimed in its lifetime. A record whose state is being
       // removed refuses every attach.
-      reload(config.reporter.debug(s"No fresh page for $qsid; the page is told to reload"))
+      reload(reporter.debug(s"No fresh page for $qsid; the page is told to reload"))
 
   def start(): F[SessionStart[F]] = {
     // The claim of the record, the look into the storage and the attach are
@@ -391,7 +389,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
         // revisit it.
         reload {
           Metrics.MissingStateReloads.update(_ + 1)
-          config.reporter.debug(s"State is missing for $qsid; the page is told to reload")
+          reporter.debug(s"State is missing for $qsid; the page is told to reload")
         }
     })))
   }

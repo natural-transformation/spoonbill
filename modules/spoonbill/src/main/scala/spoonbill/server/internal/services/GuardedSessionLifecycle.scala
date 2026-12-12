@@ -41,10 +41,11 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
   freshPages: Option[FreshPageRegistry[F, S]]
 ) {
   import service.{App, Extensions, applicationRequest, apps, claimAttachment, config, extensionBound, pageService,
-    recordRemovalFailure, releaseAttachment, required, retryStorageRemoval, scheduler, scheduleDrainWarning, unsafeScheduleIdle}
+    recordRemovalFailure, releaseAttachment, reporter, required, retryStorageRemoval, scheduler, scheduleDrainWarning,
+    unsafeScheduleIdle}
   import SessionsService.MissingLocalView
   import config.executionContext
-  import config.reporter.Implicit
+  import reporter.Implicit
 
   private val connectionId      = ConnectionId.fromUuid(UUID.randomUUID())
   private val lifecycle = new AtomicReference(GuardedSessionMachine.State())
@@ -116,7 +117,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
     def cancel(): F[Unit] = incoming.cancel().recover { case _ => () }.flatMap(_ => signal())
   }
   private def attempt(operation: => F[Unit]): F[Unit] = Effect[F].delayAsync(operation).recover { case error =>
-    service.reportCleanupFailure("Guarded session cleanup failed", error)
+    reporter.error("Guarded session cleanup failed", error)
   }
   private def deny(error: Throwable): F[Unit] =
     Effect[F]
@@ -194,7 +195,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
     scheduleDrainWarning {
       Effect[F].delay {
         if (settledOrReported.compareAndSet(false, true))
-          config.reporter.warning("event=guarded_cleanup_stalled stage=DrainWrites threshold_ms=10000 attachment_fenced=true")
+          reporter.warning("event=guarded_cleanup_stalled stage=DrainWrites threshold_ms=10000 attachment_fenced=true")
       }
     }.map(Some(_)).recover { case scala.util.control.NonFatal(_) => None }.flatMap { timer =>
       Effect[F].guarantee(Effect[F].delayAsync(manager.closeAndDrain()))(
@@ -232,7 +233,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
           }) *> cleanupStorage.filter(_ => GuardedSessionMachine.ownsStorage(lifecycle.get())).fold(Effect[F].unit) { storage =>
             Effect[F].delay(storage.remove(qsid.deviceId, qsid.sessionId)).recover { case error =>
               recordRemovalFailure(qsid)
-              service.reportCleanupFailure("Guarded storage cleanup failed; retry required before restoration", error)
+              reporter.error("Guarded storage cleanup failed; retry required before restoration", error)
             }
           }
         case Stage.RemoveApplication => attempt(apps.remove(qsid))
@@ -410,7 +411,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
     extensions = Option.when(config.extensions.nonEmpty) {
                    new ExtensionRuntime[F, S, M](
                      config.extensions,
-                     config.reporter,
+                     reporter,
                      extensionBound,
                      // These checks guard extension callbacks only.
                      Some(new ExtensionRuntime.Checks[F, S, M] {
@@ -441,7 +442,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
         config.router,
         (rc, k) => pageService.setupStatefulProxy(rc, qsid, k),
         scheduler,
-        config.reporter,
+        reporter,
         config.recovery,
         config.delayedRender,
         Some(() => ready.get(())),
@@ -520,12 +521,10 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
                 case snapshot: spoonbill.snapshot.ViewSnapshotException =>
                   // Report only the closed error code, never a caller-supplied
                   // cause, suppressed exception, view identity or projection.
-                  try
-                    config.reporter.error(
-                      "Guarded view snapshot setup rejected",
-                      new spoonbill.snapshot.ViewSnapshotException(snapshot.error)
-                    )
-                  catch { case scala.util.control.NonFatal(_) => () }
+                  reporter.error(
+                    "Guarded view snapshot setup rejected",
+                    new spoonbill.snapshot.ViewSnapshotException(snapshot.error)
+                  )
                 case _ => ()
               }
             } *> Effect[F].fail(error)

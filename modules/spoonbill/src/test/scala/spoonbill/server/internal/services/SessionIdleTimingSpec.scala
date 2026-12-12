@@ -2,13 +2,14 @@ package spoonbill.server.internal.services
 
 import avocet.dsl.*
 import avocet.dsl.html.*
+import java.util.UUID
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.collection.mutable
 import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.{Extension, Qsid}
-import spoonbill.effect.{Effect, Queue, Scheduler}
+import spoonbill.effect.{Effect, Queue, Reporter, Scheduler}
 import spoonbill.internal.TimerTestSupport.Reports
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.{
@@ -59,9 +60,8 @@ private[services] object SessionIdleTestSupport {
       Effect[Future].delay(unsafeScheduleOnce(delay)(job))
   }
 
-  final class Fixture(val guarded: Boolean) {
+  final class Fixture(val guarded: Boolean, reporter: Reporter = new Reports) {
     val timing       = new Timing
-    val reports      = new Reports
     var destroyed    = 0
     var guardsClosed = 0
     val control = new SessionAccessControl[Future, Int] {
@@ -78,7 +78,7 @@ private[services] object SessionIdleTestSupport {
     val config = SpoonbillServiceConfig[Future, Int, Unit](
       stateLoader = StateLoader.default(0),
       document = value => Html(body(div(value.toString))),
-      reporter = reports,
+      reporter = reporter,
       sessionIdleTimeout = 5.seconds,
       sessionMode = if (guarded) SessionMode.CustomGuard(control)
                     else SessionMode.Legacy(Some(StateStorage.ephemeral[Future, Int]())),
@@ -101,6 +101,73 @@ private[services] object SessionIdleTestSupport {
 class SessionIdleTimingSpec extends AnyFlatSpec with Matchers {
   import SessionIdleTestSupport.*
   import SessionIdleTestSupport.given
+
+  private def checkRearming(f: Fixture, activity: => Future[Unit]): Unit = {
+    await(activity)
+    await(activity)
+    f.timing.jobs.map(_.cancellations).toList shouldBe List(1, 1, 0)
+    await(f.service.getApp(f.qsid)) shouldBe defined
+    f.destroyed shouldBe 0
+    await(f.timing.jobs.last.fire())
+    await(f.service.getApp(f.qsid)) shouldBe None
+    f.destroyed shouldBe 1
+  }
+
+  for (message <- List("Create idle timeout", "Reset idle timeout")) {
+    s"Legacy idle rearming when logging '$message' throws" should "keep watching WebSocket heartbeats" in {
+      val reporter = new StoredStateFixture.Recording(_.startsWith(message))
+      val f        = new Fixture(guarded = false, reporter = reporter)
+      val incoming = Queue[Future, String]()
+      val attached = f.attach(incoming)
+      try {
+        checkRearming(f, incoming.enqueue("[6]"))
+        reporter.debugs.exists(_.startsWith(message)) shouldBe true
+      } finally await(attached.release())
+    }
+
+    it should "keep watching delivery progress for long polling and resumable WebSockets" in {
+      val reporter = new StoredStateFixture.Recording(_.startsWith(message))
+      val f        = new Fixture(guarded = false, reporter = reporter)
+      val incoming = Queue[Future, String]()
+      val progress = Queue[Future, Unit]()
+      await(f.service.initAppState(f.qsid, f.request))
+      val start = f.service.createAppIfNeeded(
+        f.qsid,
+        f.request,
+        incoming.stream,
+        PollAdmissionMachine.Transport.Poll,
+        Some(UUID.randomUUID()),
+        Some(progress.stream)
+      )
+      val owned = await(start).asInstanceOf[SessionStart.Owned[Future]]
+      try {
+        await(incoming.enqueue("[6]"))
+        f.timing.jobs.size shouldBe 1
+        checkRearming(f, progress.enqueue(()))
+        reporter.debugs.exists(_.startsWith(message)) shouldBe true
+      } finally await(owned.release())
+    }
+  }
+
+  "Legacy session logging" should "allow a view to start, stay active and retire when every report throws" in {
+    val reporter = new StoredStateFixture.Recording(_ => true)
+    val f        = new Fixture(guarded = false, reporter = reporter)
+    val incoming = Queue[Future, String]()
+    val attached = f.attach(incoming)
+    try {
+      checkRearming(f, incoming.enqueue("[6]"))
+      reporter.creates shouldBe 1
+      reporter.debugs.count(_.startsWith("Reset idle timeout")) shouldBe 2
+      reporter.debugs.count(_.contains("closed due")) shouldBe 1
+    } finally await(attached.release())
+  }
+
+  it should "propagate fatal reporter failures" in {
+    val failure  = new LinkageError("broken reporter")
+    val reporter = new StoredStateFixture.Recording(_ => throw failure)
+    val f        = new Fixture(guarded = false, reporter = reporter)
+    intercept[LinkageError](f.service.reporter.debug("test")) should be theSameInstanceAs failure
+  }
 
   for (guarded <- List(true, false)) {
     val mode = if (guarded) "Guarded" else "Legacy"

@@ -48,14 +48,15 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
   ownStorage: Option[StateStorage.DefaultStateStorage[F, S]] = None
 ) {
 
-  import config.reporter.Implicit
+  private[services] val reporter = SessionReporter(config.reporter)
+  import reporter.Implicit
 
   type App        = ApplicationInstance[F, S, M]
   type Extensions = ExtensionRuntime[F, S, M]
 
   private sealed trait SessionStores
   private final case class LegacyStore(storage: StateStorage[F, S]) extends SessionStores {
-    val freshPages = new FreshPageRegistry(storage, config.sessionIdleTimeout.toNanos, nanoTime, config.reporter)
+    val freshPages = new FreshPageRegistry(storage, config.sessionIdleTimeout.toNanos, nanoTime, reporter)
   }
   private final case class GuardedStore(
     access: SessionAccessControl[F, S],
@@ -77,7 +78,7 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
       // As StateStorage.ephemeral makes it: in memory, also in development mode.
       val storage = ownStorage.getOrElse(new StateStorage.DefaultStateStorage[F, S](5000, allowDevMode = false))
       val pages =
-        new FreshPageRegistry(storage, config.sessionIdleTimeout.toNanos, nanoTime, config.reporter, keepGone = 5000)
+        new FreshPageRegistry(storage, config.sessionIdleTimeout.toNanos, nanoTime, reporter, keepGone = 5000)
       GuardedStore(access, storage, Some(storage), Some(OwnStorage(storage, pages)))
     case SessionMode.BrowserAuth(bundle) => GuardedStore(bundle.access, bundle.presentationStore, None)
   }
@@ -98,12 +99,6 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
     updateMetadata(state => SessionRegistryMachine.release(state, qsid, connection))
   private[services] def recordRemovalFailure(qsid: Qsid): Unit =
     updateMetadata(state => SessionRegistryMachine.removalFailed(state, qsid))
-
-  // Cleanup runs only once. A failed report must not prevent the remaining
-  // steps from releasing the view and its attachment.
-  private[services] def reportCleanupFailure(message: String, error: Throwable): Unit =
-    try config.reporter.error(message, error)
-    catch { case scala.util.control.NonFatal(_) => () }
 
   private def checkedApplicationPath(raw: String): PathAndQuery = {
     if (
