@@ -1,6 +1,11 @@
 # State storage ownership for Spoonbill 15.0.0
 
-**Proposal for review.** Give each rendered page a unique generation and
+**Implementation status.** The internal repository contract, reference
+model and deterministic conformance cases are [available for review](#repository-contract).
+The running service still uses the existing `StateStorage` API. No deployment
+or schema changes apply yet.
+
+**Proposal.** Give each rendered page a unique generation and
 each view a distinct owner token. Renew one lease per service instance
 using the store. At commit the store checks the instance lease and the
 specific view's ownership. A late cleanup can release only its own state.
@@ -18,7 +23,7 @@ a new repository adapter contract. It does not replace session authorization,
 browser-auth ownership, typed recovery snapshots, or the delivery protocol.
 Persistent state is not evidence that the browser displays that state.
 
-## Existing behavior and the 14.1 dependency
+## Existing behavior and WebSocket resume
 
 The following observations refer to commit `8d715f97`.
 
@@ -31,7 +36,7 @@ The following observations refer to commit `8d715f97`.
 | Repeated ids | When a custom `IdGenerator` repeats a key, one unguarded render's finalizer can remove another successful render's state. See the local report *Two renders of one unguarded page id at once can leave no state* (2026-12-11). In 15.0 the first render gets its own reservation token and a competing `reserve` returns `Conflict` without a token. |
 | Missing state | An unguarded attach reloads. It never creates state from a bridge URL. A codec result of `None` also reloads. Storage and deserialization exceptions remain errors. |
 
-At that commit, a WebSocket close retires the view. The 14.1
+At that commit, a WebSocket close retires the view. The
 [WebSocket resume protocol](websocket-resume-design.md) merged in
 `007fafba` changes that for newly rendered unguarded pages. As with long
 polling, the first attach requires a fresh render on that service. A break
@@ -51,6 +56,12 @@ phase, deadlines and its node snapshot. A service instance registers with
 the store for a lease identified by `(InstanceId, Epoch)`. The store issues
 a new, never-reused epoch on each successful registration. It refuses to
 replace a live epoch for the same instance id.
+
+Every page reference, lease and operation id includes a `StoreId`. Two
+independent stores may both issue generation 1 for the same key. A tab
+from one must never claim the other's page. Persist the store id together
+with its counters. A new empty store or a restore that cannot preserve
+the counters must use a new namespace and invalidate the old handles.
 
 By default each service generates a fresh random `InstanceId` at startup,
 even if it shares a process with another service. A restart can register
@@ -215,30 +226,32 @@ itself proves the outcome for the full retry window, or if all possible
 outcomes are equivalent to the caller. For example, a sweep only needs to
 know that the obsolete generation is gone. It can safely recheck that fact.
 
-**Reserve then publish or publish once.** Prefer two store calls so the
+**Reserve then publish or publish once.** Prefer two store operations so the
 renderer gets a stable generation for the HTML and exclusive use of the
-key before work begins. An occupied key fails early. This costs an extra round
-trip on the response path for a remote store. A single conditional insert
+key before work begins. An occupied key fails early. This adds a transaction
+on the response path for a remote store. A single conditional insert
 is sufficient if rendering can finish privately with a unique generation
 and no external work relies on the reservation. It must atomically check
 absence and capacity and install the exact snapshot and fresh deadline.
 A conflict discards the buffered response. The user may then wait through
 a full render before seeing the failure.
 
-## API sketch
+## Service API sketch
 
-This Scala sketch omits the result definitions and validation code.
+This Scala sketch describes the future service integration. It omits the
+result definitions and validation code. A service tracks its request before
+admission and records the store-issued operation id before requesting commit.
 Tokens have checked, opaque constructors. Durations and capacity limits must be
 positive and bounded. Ordinary contention is a result value. Backend failures
 remain failed effects.
 
 ```scala
 trait StateStorage[F[_], S] {
-  def register(instance: InstanceId, operation: OperationId): F[RegistrationResult[F]]
-  def reserve(key: ViewKey, operation: OperationId): F[ReserveResult]
+  def register(instance: InstanceId, request: RequestId): F[RegistrationResult[F]]
+  def reserve(key: ViewKey, request: RequestId): F[ReserveResult]
   def publish(render: RenderToken, state: S,
-              freshFor: FiniteDuration, operation: OperationId): F[PublishResult]
-  def abort(render: RenderToken, operation: OperationId): F[ReleaseResult]
+              freshFor: FiniteDuration, request: RequestId): F[PublishResult]
+  def abort(render: RenderToken, request: RequestId): F[ReleaseResult]
 
   def expire(limit: Int): F[ExpiryResult]
 }
@@ -246,17 +259,17 @@ trait StateStorage[F[_], S] {
 trait InstanceLease[F[_]] {
   def instance: InstanceId
   def epoch: Epoch
-  def renew(operation: OperationId): F[RenewResult]
+  def renew(request: RequestId): F[RenewResult]
   def claim(page: PageRef, onCrash: Retention,
-            operation: OperationId): F[ClaimResult[F]]
+            request: RequestId): F[ClaimResult[F]]
   def recover(page: PageRef, onCrash: Retention,
-              operation: OperationId): F[ClaimResult[F]]
+              request: RequestId): F[ClaimResult[F]]
 }
 
 // register: Registered(instanceLease, leaseBudget) | AlreadyActive | Capacity
 // renew: Renewed(leaseBudget) | Lost
-// PageRef = (ViewKey, Generation). RenderToken.page is the PageRef to publish.
-// OwnerToken = (InstanceId, Epoch, AcquisitionId)
+// PageRef = (StoreId, ViewKey, Generation). RenderToken.page is the PageRef to publish.
+// OwnerToken = (PageRef, Lease, AcquisitionId)
 // reserve: Reserved(token) | Conflict | Capacity
 // publish: Published(PageRef) | Stale | Expired
 // claim: Claimed(view) | Missing | Expired | AlreadyOwned | NotFresh | Lost | Capacity
@@ -268,27 +281,44 @@ trait OwnedView[F[_]] {
   def owner: OwnerToken
   def manager: StateManager[F]
   def release(retention: Retention,
-              operation: OperationId): F[ReleaseResult]
-}
-
-// Retention = Discard | KeepFor(validatedDuration)
-// operation resolution: Pending | Applied(result) | Rejected(reason) | Expired
-trait StateRepository[F[_]] {
-  def read(check: OwnershipCheck,
-           cachedRevision: Option[Revision]): F[ReadResult]
-  def transact(command: ConditionalCommand): F[CommandResult]
-  def resolve(operation: OperationId): F[OperationResult]
-  def expiredCandidates(limit: Int): F[List[ExpiryCandidate]]
+              request: RequestId): F[ReleaseResult]
 }
 ```
 
-`ConditionalCommand` covers register, renew, reserve, publish, abort, claim,
-recover, node write/delete, release and expire. Each command names its
-operation id and the expected generation, owner, phase and revision where
-applicable. For claim and recovery the adapter binds a new acquisition id
-to the command before first submission. Retries reuse it.
+## Repository contract
 
-At commit, `transact` checks the preconditions and changes metadata and
+The [repository API and command types](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/StateRepository.scala)
+are internal while the service API is under development. The
+[pure Scala model](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/StorageMachine.scala)
+defines the observable outcomes. For example, when a write and a release
+overlap, the order in which the store commits them decides whether the
+retained snapshot includes that write. The order of replies has no effect.
+
+1. `admit(command)` reserves a bounded slot, binds the immutable command
+   to an operation id and fixes its commit deadline. A lost admission
+   reply can leave a pending slot, but no page change. Only the holder
+   of the id submits the commit. The admission sequence also supplies
+   the unique epoch for a registration or acquisition id for a view.
+2. `commit(id)` applies a pending command at most once. The result and
+   all lease, page and payload changes commit together. At the deadline
+   a still pending command becomes `Rejected(Expired)`. A `cancel(id)`
+   that wins first records `Rejected(Cancelled)`. If commit wins, cancel
+   returns its result and the caller remains responsible for cleanup.
+3. `resolve(id)` reports a pending or final result. The store keeps the
+   outcome through the commit window and the following retry window.
+   At the end of that time all three operations return `Unknown`. A
+   forgotten id can never admit a second command.
+
+Separate admission and commit can add a round trip. The store can drop
+the pending bytes as soon as the outcome is final. All clients share the
+same limits. Rendering and fresh pages share one capacity, owned and
+retained views share another, so retaining a view never needs a new slot.
+Live instances count toward the instance limit. At registration the model
+keeps expired epochs only while unswept owners still refer to them.
+It scans bounded maps to express these rules. Production storage will
+need indexed operations and measurements before choosing defaults.
+
+At commit, the store checks the preconditions and changes metadata and
 payload in one repository transaction. Claim and recovery require a live
 instance epoch. Owned writes, deletes and releases must also match the
 exact owner token and generation. Reading a lease and later updating a
@@ -299,7 +329,12 @@ ownership and returns `Snapshot(revision, bytes)`, `Unchanged(revision)`
 or `Lost`. `Unchanged` is valid only for the exact revision supplied.
 No separate `exists` check grants a manager.
 
-The adapter constructs write operation ids and serializes node mutations
+Recovery binds the retained revision at admission. Recovery advances
+that revision even without an edit, so a delayed second recovery cannot
+acquire a later retirement of the same generation. Renewal leaves
+page revisions unchanged.
+
+The adapter records write operation ids and serializes node mutations
 through each owned manager cell. `StateManager.write` and `delete` retain
 effectful signatures. They report success only after commit is known.
 `snapshot` returns an immutable copy as of its read. An already returned
@@ -378,7 +413,7 @@ If the receiving server cannot reach that view, it refuses the request
 or tells the page to reload. Distributed replay and live view transfer
 are outside this proposal.
 
-Under the 14.1 protocol, both WebSocket and long polling resume the same
+With resumable delivery, both WebSocket and long polling resume the same
 live view using their existing frame/cursor rules. Resume does not release or
 reclaim storage ownership. If the view is gone, finding a retained snapshot is
 insufficient to resume an unguarded browser. Reload under ADR 0006. A guarded
@@ -515,8 +550,19 @@ metadata and atomic publication too. Legacy files are not ownership records.
 
 ## Verification and delivery plan
 
-First implement the pure model, API and conformance suite. Then integrate
-the default store with the service lifecycle. Follow with the repository
+The [repository conformance cases](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/StorageConformance.scala)
+use two clients and a controlled store clock. They currently run against
+the [reference interpreter](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/StorageMachineSpec.scala).
+The [Lean proofs](../modules/core/formal/SpoonbillCore/StorageFence.lean)
+cover generation and deadline decisions for a fresh row within the selected
+store and key. The generated tables check the matching Scala predicates.
+The tests and proofs do not establish database isolation, service shutdown
+or behavior on a network failure.
+
+Next integrate the default store with the service lifecycle. Amend
+[ADR 0003](adr/0003-session-and-security-ownership.md) in that change to
+record that storage release proceeds independently of the write drain
+while the local attachment still waits. Follow with the repository
 adapter, then client generation binding and migration examples. Do not publish a 15.0 runtime with
 an adapter that lacks receiver-side conditional mutations.
 
