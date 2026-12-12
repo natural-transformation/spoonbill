@@ -48,8 +48,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
   private val incomingHub: Hub[F, String]               = Hub(managedIncomingStream)
 
   private def attempt(operation: => F[Unit]): F[Unit] = Effect[F].delayAsync(operation).recover { case error =>
-    config.reporter.error("Legacy session cleanup failed", error)
-    ()
+    service.reportCleanupFailure("Legacy session cleanup failed", error)
   }
 
   /**

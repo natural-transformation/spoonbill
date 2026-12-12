@@ -923,6 +923,14 @@ construction and flattens the result. With Future these operations still run
 eagerly and do not introduce a scheduling barrier. These distinctions matter for
 callbacks and resource ownership.
 
+For a custom ZIO error type, the same rules apply to `zioEffectInstance`
+and to the constructors of `Zio2Effect` (ZIO 2) and `ZioEffect` (ZIO 1).
+Reserve one exception type for carrying application errors. When
+`unliftError` uses that wrapper, `liftError` must recover the application
+error so it survives cleanup and rethrow. For every other exception,
+`unliftError(liftError(e))` must return `e` itself. Spoonbill matches
+exceptions such as `java.util.concurrent.TimeoutException` by class.
+
 Sources and examples:
 {code}interop/ce3/src/main/scala/spoonbill/cats/IO3Effect.scala[IO adapter],
 {code}examples/cats/src/main/scala/CatsIOExample.scala[IO application],

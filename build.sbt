@@ -446,6 +446,7 @@ lazy val zio = project
   .settings(commonSettings*)
   .settings(
     normalizedName                   := "spoonbill-zio",
+    Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "zio-error-mapping-tests",
     libraryDependencies += "dev.zio" %% "zio" % zioVersion
   )
   .dependsOn(effect)
@@ -456,6 +457,7 @@ lazy val zio2 = project
   .settings(commonSettings*)
   .settings(
     normalizedName := "spoonbill-zio2",
+    Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "zio-error-mapping-tests",
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "render-timers-tests",
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "extension-runtime-tests",
     libraryDependencies ++= Seq(
