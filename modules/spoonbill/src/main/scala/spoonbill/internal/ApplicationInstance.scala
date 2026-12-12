@@ -180,9 +180,9 @@ final class ApplicationInstance[
     else Effect[F].unit
 
   private def onState(maybeRenderCallback: Seq[Effect.Promise[Unit]]): F[Unit] = {
-    // The navigations whose turns this render completes (an unguarded view's
-    // history events). The render sends its own URL with the number of the
-    // last of them, and confirms each once its patch is published and the
+    // Both kinds of view confirm navigation after publication. An unguarded
+    // render sends its own URL with the number of the last navigation.
+    // Each navigation is confirmed once the patch is published and the
     // render is done, so a URL and a confirmation always belong to the display
     // that this render publishes (the third review of 2026-11-24).
     val navigations = maybeRenderCallback.collect { case turn: ComponentInstance.NavigationTurn => turn.navigation }.sorted
@@ -271,30 +271,29 @@ final class ApplicationInstance[
       .fold(Effect[F].delay(Option.empty[S]))(_(current).map(Some(_)))
 
   private def onHistory(message: Frontend.BrowserHistoryMessage): F[Unit] =
-    message.confirmedNavigation match {
+    message.confirmedNavigation.orElse(message.sensitiveNavigation) match {
       case Some(counter) => frontend.runUserAction(confirmedHistory(message, counter), message.renderRevision)
       case None =>
         frontend.runUserAction(
-          beforeAdmittedInteraction
-            .flatMap(_ => topLevelComponentInstance.updateFromHistory(routed(message.path)))
-            .flatMap(_ => message.sensitiveNavigation.fold(Effect[F].unit)(frontend.completeSensitiveNavigation)),
+          beforeAdmittedInteraction.flatMap(_ => topLevelComponentInstance.updateFromHistory(routed(message.path))),
           message.renderRevision
         )
     }
 
   /**
-   * The history event of an unguarded view. Its page drops user events until
-   * the view confirms the navigation, and the view confirms it only once the
-   * render of the route has published its patch and its handlers. So a click
+   * A page drops user events until the view confirms the navigation, once
+   * the render of the route has published its patch and its handlers. So a click
    * that the user made on the display that they left never meets the handlers
-   * of either route. The render that publishes the route sends its URL with
+   * of either route. An unguarded render sends its URL with
    * the number of the navigation, and the page gives that URL to the entry
    * that the user chose; that render confirms the navigation once it has
    * published its patch (`onState`). A path that the router does not route changes nothing,
    * so no render confirms it: the view confirms it at once, and the entry
    * keeps its URL.
    *
-   * A route that fails, or whose render fails, retires the view: its routes,
+   * A guarded view keeps its authorized URL and sensitive cleanup. A failed
+   * navigation closes it without reopening input. An unguarded route that
+   * fails, or whose render fails, retires the view: its routes,
    * handlers, callbacks, timers and renders start no more, also not the
    * history events that wait behind this one. Its page reloads at the URL
    * that it shows: a long-polling view closes, and its next poll is told to
@@ -309,6 +308,7 @@ final class ApplicationInstance[
       .flatMap(rendered => if (rendered) Effect[F].unit else frontend.confirmNavigation(counter))
       .recoverF {
         case _: spoonbill.server.SessionAccessDenied if tearingDown => Effect[F].unit
+        case error if frontend.guarded => frontend.close().flatMap(_ => Effect[F].fail(error))
         case error =>
           reporter.error("Unable to route a history event", error)
           Effect[F]

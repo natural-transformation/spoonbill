@@ -260,6 +260,14 @@ class SessionsServiceSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "retire a legacy session and reconnect after component cleanup and extension failures" in {
+    checkLegacyRetirement(throwOnError = false)
+  }
+
+  it should "finish retiring a legacy session when reporting cleanup failures throws" in {
+    checkLegacyRetirement(throwOnError = true)
+  }
+
+  private def checkLegacyRetirement(throwOnError: Boolean): Unit = {
     val worker                        = new Worker
     val reports                       = new Reports
     val deleteFailure                 = new IllegalStateException("Synthetic component delete failure")
@@ -322,6 +330,7 @@ class SessionsServiceSpec extends AnyFlatSpec with Matchers {
     await(old.topLevelComponentInstance.browserAccess.transition(_ => 1))
     worker.drain()
     reports.errors.map(_._2) should contain(deleteFailure)
+    reports.failing = throwOnError
     await(first.release())
     worker.drain()
     // Reverse setup order. The failing extension does not stop the other one.

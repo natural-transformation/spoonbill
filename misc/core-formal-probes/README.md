@@ -30,6 +30,9 @@ parts from the tables, so a new field of a record is a new part.
 
 ## Running them
 
+The formal shell supplies Node 24, Lean, sbt and the JDK for all the checks
+below. No PostgreSQL instance is needed.
+
 Print the tables first. The probe of the tables and the probes of the Scala
 sources read them from `target/core-formal/tables`. The verification script
 clears `target/core-formal`, so it refuses to start while a probe uses that
@@ -62,13 +65,13 @@ nix develop .#formal --no-write-lock-file --command bash scripts/verify-core-for
 ```
 
 ```sh
-nix develop --no-write-lock-file --command node misc/core-formal-probes/table-parts.mjs
-nix develop --no-write-lock-file --command node misc/core-formal-probes/origin-soundness.mjs
-nix develop --no-write-lock-file --command node misc/core-formal-probes/scala-mutants.mjs
-nix develop --no-write-lock-file --command node misc/core-formal-probes/boundary-sweep.mjs
-nix develop --no-write-lock-file --command node misc/core-formal-probes/condition-sweep.mjs
-nix develop --no-write-lock-file --command node misc/core-formal-probes/model-sweep.mjs
-nix develop --no-write-lock-file --command node misc/core-formal-probes/lean-mutants.mjs
+nix develop .#formal --no-write-lock-file --command node misc/core-formal-probes/table-parts.mjs
+nix develop .#formal --no-write-lock-file --command node misc/core-formal-probes/origin-soundness.mjs
+nix develop .#formal --no-write-lock-file --command node misc/core-formal-probes/scala-mutants.mjs
+nix develop .#formal --no-write-lock-file --command node misc/core-formal-probes/boundary-sweep.mjs
+nix develop .#formal --no-write-lock-file --command node misc/core-formal-probes/condition-sweep.mjs
+nix develop .#formal --no-write-lock-file --command node misc/core-formal-probes/model-sweep.mjs
+nix develop .#formal --no-write-lock-file --command node misc/core-formal-probes/lean-mutants.mjs
 nix develop .#formal --no-write-lock-file --command bash misc/core-formal-probes/check-the-checks.sh
 ```
 
