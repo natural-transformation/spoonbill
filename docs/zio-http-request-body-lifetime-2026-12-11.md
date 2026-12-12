@@ -5,11 +5,13 @@ both a native handler and a Spoonbill handler answered a 256-KiB POST
 early with 200. Neither answered the next GET on that socket within 500 ms.
 Both served the GET when they read the POST to the end first.
 
-**Spoonbill resource cleanup.** After a partial read, the converted stream
-kept its acquired scope open when the handler returned. The same happened
-when a client disconnect interrupted the reader. Explicit `cancel()`
-released the scope. The native reader released its resources as it unwound.
-Releasing the scope alone did not restore connection reuse in the test window.
+**Stream cleanup.** In the partial-read test, the native handler completed
+the stream produced by `take(16)` and released its scope. Spoonbill's handler
+pulled one chunk, leaving the converted stream open for further reads. The
+adapter did not close it when the response ended. In a separate test, a
+client disconnect interrupted both readers. The native reader released its
+scope as it unwound. The converted stream kept its scope until the probe
+called `cancel()`.
 
 ## Real-server checks
 
@@ -44,11 +46,14 @@ bytes and a GET on the same connection.
 | Streaming enabled | 256 KiB | Spoonbill, unread / 16 bytes | 200 | Timed out at 500 ms, then 200 after draining the retained body |
 | Streaming enabled | 256 KiB | Native and Spoonbill, EOF | 200 | 200 |
 
-With or without the marker, the connection results were the same. In the
-partial-read case, the native handler had already released the marker at
-the POST response (one acquisition, one release). The converted stream
-still held it (one acquisition, zero releases). **Both GETs timed out.**
-The native route reproduced the stall even after releasing its scope.
+With or without the marker, the connection results were the same. Both
+partial reads consumed 16 bytes, but the handlers stopped in different ways.
+The native handler ran `bytes.take(16).runCount` to completion, releasing
+the marker without reading the rest of the POST. The Spoonbill handler
+returned after one nonempty `pull()`, and the probe retained the stream
+without cancelling it. At the POST response, the native case recorded one
+acquisition and one release. Spoonbill recorded one acquisition and no release.
+**Both GETs timed out**, even though the native stream's scope had closed.
 
 ## What the converted body owns
 
