@@ -1,5 +1,5 @@
 import {ConnectionType, initialConnection, connectionStep, connectionOpened, connectionReady,
-  currentTransport, currentSchedule, authenticationPending, nextTransport, socketSenderStep,
+  currentTransport, currentSchedule, authenticationPending, nextTransport, socketSenderStep, resumingSocket,
   linkUp, noticeShown, pollDelay, pollAnswer, reloadWait, transportNote, frameKind, afterFrame,
   reloadStarted, messageSent, repollsAfterMessage, resumes, connectStarts, socketState, outgoingMessage,
   pollDeadline, nextHistory, navigationRecovery, historyAccepted, connectReloads, socketFrame} from './connection-machine.js';
@@ -316,17 +316,15 @@ export class Connection {
       if (isCurrent()) this._onError();
     });
 
-    let synced = false;
     const receive = data => {
       if (!isCurrent()) return;
       if (!this._resumeSocket) return this._onMessage(data);
-      const frame = socketFrame(this._lifecycle, data, synced);
+      const frame = socketFrame(this._lifecycle, data);
       if (frame.action === 'reload') return this.reloadPage();
       if (frame.action === 'sync') {
         if (!resumes(this._lifecycle, this._locationKey())) return this.reloadPage();
-        synced = true;
         const paused = this._lifecycle.paused;
-        this._lifecycle = connectionStep(this._lifecycle, {type: 'socket-synced'});
+        this._lifecycle = connectionStep(this._lifecycle, {type: 'socket-synced', epoch});
         this._onOpen();
         if (paused) this._dispatcher.dispatchEvent(this._createEvent('resume'));
         if (canSend()) for (const reply of this._kept.splice(0)) this._send(reply);
@@ -632,7 +630,7 @@ export class Connection {
   get longPolling() { return this._lifecycle.transport === ConnectionType.LONG_POLLING; }
 
   /** Whether the bridge must tag browser events with a page and DOM revision. */
-  get resumingSocket() { return this._resumeSocket && !this.longPolling; }
+  get resumingSocket() { return resumingSocket(this._lifecycle); }
 
   /** @return {boolean} No poll failed since the last answer. */
   get linkUp() { return linkUp(this._lifecycle); }
@@ -760,9 +758,11 @@ export class Connection {
 
     // The logical view and its bridge survive the physical socket. Wait for
     // all decoded frames before advertising the cursor on the next attempt.
-    if (this._resumeSocket && connectionOpened(this._lifecycle)) {
+    const interrupted = connectionStep(this._lifecycle,
+      {type: 'socket-interrupted', epoch: disconnectedEpoch, location: this._locationKey()});
+    if (interrupted !== this._lifecycle) {
       const paused = this._lifecycle.paused;
-      this._lifecycle = connectionStep(this._lifecycle, {type: 'socket-interrupted', location: this._locationKey()});
+      this._lifecycle = interrupted;
       if (!paused) this._dispatcher.dispatchEvent(this._createEvent('interrupt'));
       if (this._lifecycle.reconnect) this.connect();
       return;
@@ -841,18 +841,16 @@ export class Connection {
    */
   send(data, onAnswer, kind = 'other') {
     if (authenticationPending(this._lifecycle) || !this._send) return false;
-    // An RPC can finish while the last frame is still decoding after close.
-    // Use the pause rules now, before the close handler can finish its wait.
-    const closing = this.resumingSocket && this._webSocket.readyState !== WebSocket.OPEN;
-    const state = closing ? {...this._lifecycle, paused: true} : this._lifecycle;
-    switch (outgoingMessage(state, kind, this._kept.length)) {
+    switch (outgoingMessage(this._lifecycle, kind, this._kept.length, this._socketState())) {
       case 'keep':
         // A reply waits for the transport that resumes the page.
         this._kept.push(data);
         return true;
       case 'missed':
-        if (closing) this.navigationUnresolved();
-        else this._lifecycle = connectionStep(this._lifecycle, {type: 'navigation-missed'});
+        this._lifecycle = connectionStep(this._lifecycle, {type: 'navigation-missed'});
+        return false;
+      case 'unresolved':
+        this.navigationUnresolved();
         return false;
       case 'drop':
         return false;

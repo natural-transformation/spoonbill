@@ -222,6 +222,50 @@ test('a reply produced as a resumable socket closes waits for synchronization', 
   assert.deepEqual(await Promise.all(second.sent.map(blob => blob.text())), ['rpc']);
 }));
 
+for (const when of ['closing', 'scheduled', 'connecting', 'awaiting echo'])
+  test(`history missed while a resumable socket is ${when} reloads before resuming`, () => environment(async env => {
+    const connection = env.create({wsr: true});
+    let resumes = 0;
+    connection.dispatcher.addEventListener('resume', () => resumes++);
+    connection.connect(); env.nextTimer();
+    const first = env.sockets[0];
+    first.open(); first.message('@0');
+    await env.flush();
+    first.lingers = true;
+    first.close();
+    if (when !== 'closing') first.finishClose();
+    if (when === 'connecting' || when === 'awaiting echo') env.nextTimer();
+    const second = env.sockets[1];
+    if (when === 'awaiting echo') second.open();
+    // Even at the same URL, the server never heard about this history entry.
+    assert.equal(connection.send('back', undefined, 'history'), false);
+    if (when === 'closing') first.finishClose();
+    if (when === 'scheduled') env.nextTimer();
+    if (second) {
+      if (when === 'connecting') second.open();
+      second.message('@0');
+      await env.flush();
+      assert.equal(second.sent.length, 0);
+    }
+    assert.equal(env.reloads.count, 1);
+    assert.equal(resumes, 0);
+  }));
+
+test('a socket lost before its first cursor echo falls back to long polling', () => environment(async env => {
+  const connection = env.create({wsr: true});
+  connection.connect(); env.nextTimer();
+  const first = env.sockets[0];
+  first.open(); first.close();
+  await env.flush();
+  env.nextTimer();
+  assert.equal(env.polls().length, 1);
+  first.message('@0');
+  await env.flush();
+  assert.equal(connection.send('back', undefined, 'history'), true);
+  assert.equal(env.requests.at(-1).method, 'POST');
+  assert.equal(env.reloads.count, 0);
+}));
+
 test('a failed WebSocket DOM patch is never acknowledged or played again', () => environment(async env => {
   const connection = env.create({wsr: true});
   connection.dispatcher.addEventListener('message', event => { event.applied = false; });

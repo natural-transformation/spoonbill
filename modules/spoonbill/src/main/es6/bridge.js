@@ -4,7 +4,7 @@ import { Connection } from './connection.js';
 import { SensitiveRegions } from './sensitive.js';
 import {initialBridge, bridgeStep, callbackAdmission, validBaseline, patchDecision, validReadiness,
   acceptsSensitiveView, validBarrier, heartbeatTick, heartbeatAnswer, heartbeatRefused,
-  messageKind, navigationAnswer, navigationConfirmed, navigationDeadline, pageUrlEntry} from './bridge-machine.js';
+  messageKind, navigationAnswer, navigationConfirmed, navigationDeadline, navigationInterrupted, pageUrlEntry} from './bridge-machine.js';
 
 const ProtocolDebugEnabledKey = "$bridge.protocolDebugEnabled";
 
@@ -39,9 +39,7 @@ export class Bridge {
 
     connection.dispatcher.addEventListener("message", this._messageHandler);
     this._interrupted = () => {
-      // The socket may have lost the history event itself. Never replay it.
-      if (connection.resumingSocket && this._lifecycle.navigation.pending !== null)
-        connection.navigationUnresolved();
+      if (navigationInterrupted(this._lifecycle, connection.resumingSocket)) connection.navigationUnresolved();
     };
     connection.dispatcher.addEventListener('interrupt', this._interrupted);
 
