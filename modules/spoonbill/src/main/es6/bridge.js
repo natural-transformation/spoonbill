@@ -4,7 +4,7 @@ import { Connection } from './connection.js';
 import { SensitiveRegions } from './sensitive.js';
 import {initialBridge, bridgeStep, callbackAdmission, validBaseline, patchDecision, validReadiness,
   acceptsSensitiveView, validBarrier, heartbeatTick, heartbeatAnswer, heartbeatRefused,
-  messageKind, navigationAnswer, navigationConfirmed, navigationDeadline, pageUrlEntry} from './bridge-machine.js';
+  messageKind, navigationAnswer, navigationConfirmed, navigationDeadline, navigationInterrupted, pageUrlEntry} from './bridge-machine.js';
 
 const ProtocolDebugEnabledKey = "$bridge.protocolDebugEnabled";
 
@@ -19,9 +19,9 @@ export class Bridge {
     this._spoonbill = new Spoonbill(config, this._onCallback.bind(this));
     this._spoonbill.registerRoot(document.children[0]);
     this._connection = connection;
-    // A long-polling bridge starts with the view of its page: its user events
+    // A resumable bridge starts with the view of its page. Its user events
     // carry the page id and the DOM revision that the page shows.
-    this._lifecycle = initialBridge(config['auth'] === true, connection.longPolling ? connection.page : null);
+    this._lifecycle = initialBridge(config['auth'] === true, connection.longPolling || connection.resumingSocket ? connection.page : null);
     this._guarded = config['auth'] === true;
     // The timer of the wait for the confirmation of a navigation: a handle
     // only (navigationDeadline decides). A bridge that was destroyed takes no
@@ -38,6 +38,10 @@ export class Bridge {
       });
 
     connection.dispatcher.addEventListener("message", this._messageHandler);
+    this._interrupted = () => {
+      if (navigationInterrupted(this._lifecycle, connection.resumingSocket)) connection.navigationUnresolved();
+    };
+    connection.dispatcher.addEventListener('interrupt', this._interrupted);
 
     let interval = parseInt(config['heartbeat']['interval'], 10);
 
@@ -413,6 +417,7 @@ export class Bridge {
     clearTimeout(this._navigationTimer);
     this._navigationTimer = null;
     this._connection.dispatcher.removeEventListener("message", this._messageHandler);
+    this._connection.dispatcher.removeEventListener('interrupt', this._interrupted);
     this._spoonbill.destroy();
   }
 }

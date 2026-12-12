@@ -14,7 +14,14 @@ import spoonbill.core.auth.{BrowserChallenge, BrowserConfiguration, BrowserProvi
 import spoonbill.security.transaction.{OperationError, OperationProtocolException}
 import spoonbill.sensitive.{SensitiveAccess, SensitivePayload}
 import spoonbill.core.sensitive.{Audience, DisclosureOutcome, Purpose, RegionId}
-import spoonbill.server.{HttpResponse, SessionAccessDenied, SessionMode, SpoonbillServiceConfig, StateLoader}
+import spoonbill.server.{
+  ContentSecurityPolicy,
+  HttpResponse,
+  SessionAccessDenied,
+  SessionMode,
+  SpoonbillServiceConfig,
+  StateLoader
+}
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.PathAndQuery.{/, Root}
 import zio.ZIO
@@ -337,7 +344,12 @@ object ZioHttpBrowserAuthFixture {
             case Left(_)      => ZIO.fail(new SessionAccessDenied)
           }
       },
-      reporter = ZioHttpKeepAliveFixture.silentReporter
+      reporter = ZioHttpKeepAliveFixture.silentReporter,
+      contentSecurityPolicy = Some { nonce =>
+        ContentSecurityPolicy.enforced(
+          s"script-src 'self' ${nonce.source}; object-src 'none'; base-uri 'self'"
+        )
+      }
     )
   }
 

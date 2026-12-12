@@ -294,8 +294,8 @@ final class Frontend[F[_]: Effect](
     sensitiveRuntime.clearRegion(region)
 
   /**
-   * Called only after the serialized history action has completed. A generic
-   * DOM patch cannot reopen a client navigation fence.
+   * Clear any remaining disclosure before reopening input. A generic DOM
+   * patch cannot reopen a client navigation fence.
    */
   private[spoonbill] def completeSensitiveNavigation(counter: Long): F[Unit] =
     sensitiveRuntime
@@ -304,15 +304,15 @@ final class Frontend[F[_]: Effect](
       .recoverF { case error => close().flatMap(_ => Effect[F].fail(error)) }
 
   /**
-   * Confirms navigation `counter` of an unguarded view to its page, with the
-   * procedure that completes a guarded navigation (24). Called only once the
+   * Confirms navigation `counter` to its page (procedure 24). Called once the
    * route of that history event has been rendered and published, so the
    * page has applied the route's patch when it reads this. The page drops
    * its user events from the history event until then, and with them every
    * click on the display that the user left.
    */
   private[spoonbill] def confirmNavigation(counter: Long): F[Unit] =
-    send(Procedure.SensitiveNavigationComplete.code, counter)
+    if (guarded) completeSensitiveNavigation(counter)
+    else send(Procedure.SensitiveNavigationComplete.code, counter)
 
   /**
    * The URL of the render that publishes the route of navigation `counter` of
@@ -685,9 +685,8 @@ final class Frontend[F[_]: Effect](
     rawBrowserHistoryChanges.mapAsync { case Incoming(_, args, revision, _) =>
       Effect[F].delay {
         // Every view numbers its history events, in the order in which they
-        // arrive. A guarded view confirms one at once, after its route state
-        // is written; an unguarded view confirms one after its route is
-        // published (`confirmedNavigation`).
+        // arrive. Both confirm after publication. A guarded view must also
+        // clear sensitive presentations before confirming.
         val counter = advanceConnection(Connection.navigate).navigation
         if (counter > 9007199254740991L) throw new SessionAccessDenied
         BrowserHistoryMessage(
@@ -1431,7 +1430,7 @@ object Frontend {
   /**
    * @param sensitiveNavigation
    *   the number of the navigation in a guarded view, confirmed after its
-   *   route state is written
+   *   route is published and sensitive presentations are cleared
    * @param confirmedNavigation
    *   the number of the navigation in an unguarded view, confirmed after its
    *   route is published

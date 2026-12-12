@@ -51,6 +51,8 @@ private[spoonbill] final class MessagingService[F[_]: Effect](
 
   import MessagingService._
 
+  private val resumableSockets = new WebSocketSessions[F](sessionsService, reporter)
+
   /**
    * The long-polling entry of a session: its page, the input of its view, and
    * the delivery of the view's frames. Only a first attach makes an entry; a
@@ -258,7 +260,11 @@ private[spoonbill] final class MessagingService[F[_]: Effect](
       }
     }
     val incoming = incomingMessages.mapAsync(decoder)
-    sessionsService.createAppIfNeeded(qsid, rh, incoming) flatMap {
+    val session =
+      if (sessionsService.config.sessionMode.accessControl.isEmpty && rh.param("resume").isDefined)
+        resumableSockets.attach(qsid, rh, incoming)
+      else sessionsService.createAppIfNeeded(qsid, rh, incoming)
+    session.flatMap {
       case SessionStart.Attached(outgoing, releaseSession) =>
         val output = outgoing.mapAsync(encoder)
         // The session owns its output. mapAsync adds no resource to dispose,

@@ -4,8 +4,8 @@ import java.util.UUID
 import spoonbill.web.PathAndQuery
 
 /**
- * Which long-polling request may build a view, and who may have the output of
- * a view.
+ * Which poll or resumable WebSocket may build a view, and who may have its
+ * output.
  *
  * A page names itself with a page id, a UUID that it makes when it starts, and
  * every request says which frame the page has applied: its cursor. A session
@@ -13,7 +13,8 @@ import spoonbill.web.PathAndQuery
  * page. A poll builds a view only for a page that was just rendered and has
  * applied nothing. Everything else that does not fit ends in a reload.
  *
- * Pure: the interpreters are the messaging service and the session service.
+ * Pure: the interpreters are the messaging service, the session service and
+ * [[WebSocketSessions]].
  */
 private[spoonbill] object PollAdmissionMachine {
 
@@ -72,6 +73,24 @@ private[spoonbill] object PollAdmissionMachine {
   }
 
   /**
+   * A socket follows the poll's page and cursor rules, but even a page that
+   * has seen nothing needs its original entry after the first attempt.
+   * Delivery checks the attempt and cursor against that entry's history.
+   */
+  final case class SocketRequest(cursor: Cursor, attempt: Long) {
+    def route(entry: Option[UUID]): Route = PollAdmissionMachine.route(Some(cursor), entry) match {
+      case Route.FirstAttach if attempt != 1L => Route.Reload
+      case result                             => result
+    }
+  }
+
+  def socketRequest(page: Option[String], seen: Option[String], resume: Option[String]): Option[SocketRequest] =
+    for {
+      request <- cursor(page, seen)
+      attempt <- resume.flatMap(this.seen) if attempt > 0L
+    } yield SocketRequest(request, attempt)
+
+  /**
    * Whether a message may go to the topic entry of its session: the entry must
    * be this page's. A message never makes an entry, so without one it is gone.
    */
@@ -80,7 +99,9 @@ private[spoonbill] object PollAdmissionMachine {
     case _                           => false
   }
 
-  /** The transport of an attach. */
+  /** Resumable sockets share Poll's fresh-render claim and exclusive output.
+   * WebSocket here is the original socket protocol without a cursor.
+   */
   enum Transport { case Poll, WebSocket }
 
   /**

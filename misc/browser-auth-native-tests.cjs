@@ -2,6 +2,7 @@
 // No client authentication implementation, fabricated frames, or performance sampling.
 const assert = require('node:assert/strict');
 const {createCompletionLoss, createCookieDeliveryLoss, createRequestDeliveryLoss} = require('./browser-auth-completion-loss.cjs');
+const {checkPagePolicy} = require('./browser-page-policy.cjs');
 
 assert.ok(process.env.PLAYWRIGHT_DRIVER_PATH, 'Use nix develop .#browser');
 assert.ok(process.env.SPOONBILL_AUTH_ORIGIN, 'Start the public example through scripts/test-browser-auth.sh');
@@ -9,6 +10,8 @@ assert.equal(process.env.SPOONBILL_AUTH_DELIVERY_LIMIT, '1', 'Run the final-deli
 const {chromium, webkit} = require(process.env.PLAYWRIGHT_DRIVER_PATH);
 const origin = new URL(process.env.SPOONBILL_AUTH_ORIGIN).origin;
 const provider = process.env.SPOONBILL_AUTH_PROVIDER ?? 'memory';
+const policy = process.argv[2] ?? 'off';
+assert.ok(['off', 'strict'].includes(policy));
 assert.match(origin, /^http:\/\/(localhost|127\.0\.0\.1):\d+$/);
 assert.ok(['memory', 'jdbc', 'io'].includes(provider), 'Unknown example provider');
 const engines = (process.env.SPOONBILL_AUTH_ENGINES ?? 'chromium,webkit').split(',').map(value => value.trim());
@@ -50,14 +53,42 @@ function pageErrorInfo(error, phase) {
     locations: [...String(error.stack ?? '').matchAll(/([A-Za-z0-9_.-]+\.js:\d+:\d+)/g)].slice(0, 6).map(match => match[1])};
 }
 
+// Installed before the parser reaches either framework script. Keep the
+// actual WebSocket so a cut exercises the client's automatic reconnect.
+function observeBootstrap() {
+  window.starts = {kfg: 0, Spoonbill: 0};
+  for (const name of Object.keys(window.starts)) {
+    let current;
+    Object.defineProperty(window, name, {
+      configurable: true, get: () => current, set: value => { window.starts[name]++; current = value; },
+    });
+  }
+  window.WebSocket = class extends window.WebSocket {
+    constructor(...args) { super(...args); window.currentSocket = this; }
+  };
+}
+
+async function checkReset(page, socket) {
+  assert.ok(socket.codes.includes(19), 'Expected a reset frame on this connection');
+  const reset = await page.evaluate(() => {
+    const replaced = window.previousHead && !window.previousHead.isConnected;
+    window.previousHead = document.head;
+    return {replaced, starts: window.starts, scripts: [...document.scripts].map(script => !!script.nonce)};
+  });
+  assert.deepEqual(reset, {replaced: true, starts: {kfg: 1, Spoonbill: 1}, scripts: [false, false]},
+    'The reset must replace the head in this document without restarting either script');
+}
+
 async function exercise(browser, engine, username, factor) {
   const context = await browser.newContext();
+  const checkReconnect = policy === 'strict' && !factor;
   let phase = 'create-page';
   let page;
   const errors = [], sockets = [], responses = [];
     const publicPaths = new Set(['/', '/protected', '/auth/complete', '/auth/recover', '/auth/activate', '/auth/logout', '/no-http-proof-submission']);
   try {
     page = await context.newPage();
+    if (checkReconnect) await page.addInitScript(observeBootstrap);
     page.setDefaultTimeout(25000);
     page.setDefaultNavigationTimeout(25000);
     page.on('pageerror', error => errors.push(pageErrorInfo(error, phase)));
@@ -116,9 +147,10 @@ async function exercise(browser, engine, username, factor) {
     }
     const firstSocket = nextSocket();
     phase = 'initial-http';
-    assert.equal((await page.goto(origin + '/')).status(), 200);
+    await checkPagePolicy(await page.goto(origin + '/'), policy);
     await firstSocket;
     phase = 'initial-ready'; await ready();
+    if (checkReconnect) await page.evaluate(() => { window.previousHead = document.head; });
     const firstView = new URL(sockets[0].url).pathname;
     const binding = (await context.cookies()).find(cookie => cookie.name === 'spoonbill_binding');
     assert.ok(binding?.httpOnly, 'Binding must remain HttpOnly');
@@ -173,11 +205,33 @@ async function exercise(browser, engine, username, factor) {
     assert.ok(session?.httpOnly, 'Session must remain HttpOnly');
     assert.equal(session.sameSite, 'Lax');
     assert.ok(!(await page.content()).includes(session.value), 'Session credential must not enter presentation');
+    if (checkReconnect) {
+      phase = 'authenticated-reset';
+      await checkReset(page, sockets.at(-1));
+      phase = 'cut-and-reconnect';
+      const reconnect = nextSocket();
+      await page.evaluate(() => window.currentSocket.close(4001, 'Synthetic network loss'));
+      await reconnect;
+      await ready();
+      assert.equal(new URL(sockets.at(-1).url).pathname, firstView, 'Reconnection must preserve the logical view');
+      await checkReset(page, sockets.at(-1));
+    }
     phase = 'protected-action';
     await page.getByRole('button', {name: 'Protected increment', exact: true}).click();
     await page.getByText('Protected increment committed.', {exact: true}).waitFor({state: 'visible'});
     const counter = await page.getByText(/This view's last confirmed increment: \d+/).textContent();
     assert.ok(Number(counter.match(/(\d+)$/)[1]) > 0);
+    if (checkReconnect) {
+      // The counters must be independent and each must detect a second start.
+      const controls = await page.evaluate(() => {
+        const before = {...window.starts};
+        window.kfg = window.kfg;
+        const config = {...window.starts};
+        window.Spoonbill = window.Spoonbill;
+        return [before, config, window.starts];
+      });
+      assert.deepEqual(controls, [{kfg: 1, Spoonbill: 1}, {kfg: 2, Spoonbill: 1}, {kfg: 2, Spoonbill: 2}]);
+    }
     phase = 'proof-fallback-rejection';
     assert.equal((await context.request.post(origin + '/no-http-proof-submission', {
       data: 'username=synthetic&password=unused', headers: {'Origin': origin}, timeout: 10000,
@@ -185,14 +239,14 @@ async function exercise(browser, engine, username, factor) {
 
     const protectedSocket = nextSocket();
     phase = 'protected-http';
-    assert.equal((await page.goto(origin + '/protected')).status(), 200);
+    await checkPagePolicy(await page.goto(origin + '/protected'), policy);
     await protectedSocket;
     phase = 'protected-ready'; await ready();
     await page.getByRole('heading', {name: 'Protected page', exact: true}).waitFor({state: 'visible'});
     await page.getByText(`Authenticated account: ${username}`, {exact: true}).waitFor({state: 'visible'});
     const reloadSocket = nextSocket();
     phase = 'protected-reload-http';
-    assert.equal((await page.reload()).status(), 200);
+    await checkPagePolicy(await page.reload(), policy);
     await reloadSocket;
     phase = 'protected-reload-ready'; await ready();
     await page.getByText(`Authenticated account: ${username}`, {exact: true}).waitFor({state: 'visible'});
@@ -243,7 +297,7 @@ async function exercise(browser, engine, username, factor) {
     assert.equal((await page.goto(origin + '/protected')).status(), 403, 'A logged-out cookie must stay fenced');
     await page.getByRole('heading', {name: 'Authentication required', exact: true}).waitFor({state: 'visible'});
     assert.deepEqual(errors, [], `${engine}: browser runtime errors`);
-    console.log(JSON.stringify({provider, engine, flow: factor ? 'factor' : 'password',
+    console.log(JSON.stringify({provider, engine, policy, checkReconnect, flow: factor ? 'factor' : 'password',
       realCookieDelivery: true, sameViewActivation: true, protectedAction: true,
       protectedHttpAndReload: true, replacementSameView: true, replacementDeliveryPath, predecessorDenied: true,
       successorDisclosureOnce: true, logout: true, staleCookieDenied: true, foreignOriginDenied: true}));
@@ -307,6 +361,49 @@ function checkpoint(label, timeout = 25000) {
   promise.finally(() => clearTimeout(timer)).catch(() => {});
   promise.catch(() => {});
   return {promise, resolve, reject, cancel: () => clearTimeout(timer)};
+}
+
+// Pending recovery can be observed more than once without consuming it. In
+// an isolated page keep the first response's strict policy but remove the
+// script nonce. The browser must block it before any recovery attempt.
+async function checkRecoveryControl(browser, response) {
+  const {html, nonce} = await checkPagePolicy(response, 'strict', true);
+  const control = await browser.newPage();
+  try {
+    let attempts = 0;
+    control.on('request', request => { if (request.method() === 'POST') attempts++; });
+    control.on('websocket', () => { attempts++; });
+    await control.addInitScript(() => {
+      document.addEventListener('securitypolicyviolation', event => {
+        if (event.effectiveDirective.startsWith('script-src')) window.recoveryBlocked = true;
+      });
+    });
+    await control.route(response.url(), route => route.fulfill({
+      contentType: 'text/html; charset=utf-8',
+      headers: {'Content-Security-Policy': response.headers()['content-security-policy']},
+      body: html.replace(` nonce="${nonce}"`, ''),
+    }), {times: 1});
+    await control.goto(response.url());
+    await control.waitForFunction(() => window.recoveryBlocked === true, undefined, {timeout: 5000});
+    assert.equal(attempts, 0, 'A recovery script without its nonce must not start');
+  } finally { await control.close(); }
+}
+
+async function checkSecondTab(browser, page) {
+  const url = origin + '/protected';
+  if (policy === 'strict') await checkRecoveryControl(browser, await page.context().request.get(url));
+  // Hold the real POST until the raw navigation response has been inspected.
+  // Otherwise the script may already have activated the session and reloaded.
+  const checked = Promise.withResolvers();
+  await page.route(origin + '/auth/recover', async route => {
+    await checked.promise;
+    await route.continue();
+  }, {times: 1});
+  try {
+    await checkPagePolicy(await page.goto(url), policy, true);
+  } finally { checked.resolve(); }
+  const restored = await page.waitForResponse(response => response.url() === url && response.request().isNavigationRequest());
+  await checkPagePolicy(restored, policy);
 }
 
 async function replacementRecovery(browser, engine, scenario, username) {
@@ -492,7 +589,7 @@ async function replacementRecovery(browser, engine, scenario, username) {
     };
     await page.route(origin + '/auth/complete', faultHttpDelivery);
     await page.route(origin + '/auth/recover', faultHttpDelivery);
-    await page.goto(origin + '/');
+    await checkPagePolicy(await page.goto(origin + '/'), policy);
     await page.waitForFunction(() => window.Spoonbill?.ready === true);
     await page.getByRole('button', {name: 'Begin sign-in', exact: true}).click();
     await page.locator('input[name="username"]').fill(username);
@@ -500,7 +597,7 @@ async function replacementRecovery(browser, engine, scenario, username) {
     await page.getByRole('button', {name: 'Sign in', exact: true}).click();
     await page.getByText(`Authenticated account: ${username}`, {exact: true}).waitFor({state: 'visible'});
     await page.waitForFunction(() => window.Spoonbill?.ready === true);
-    await page.goto(origin + '/protected');
+    await checkPagePolicy(await page.goto(origin + '/protected'), policy);
     await page.waitForFunction(() => window.Spoonbill?.ready === true);
     await page.getByText(`Authenticated account: ${username}`, {exact: true}).waitFor({state: 'visible'});
     if (routed) {
@@ -515,7 +612,7 @@ async function replacementRecovery(browser, engine, scenario, username) {
       try {
         await installFaultRoute(routedReady);
         routingActive = true;
-        assert.equal((await page.goto(origin + '/protected')).status(), 200);
+        await checkPagePolicy(await page.goto(origin + '/protected'), policy);
         await routedReady.promise;
         await page.waitForFunction(() => window.Spoonbill?.ready === true);
         assert.ok(paths.length > previousSockets, 'A real routed transport must be ready before arming');
@@ -584,7 +681,8 @@ async function replacementRecovery(browser, engine, scenario, username) {
       recovered = await context.newPage();
       recovered.setDefaultTimeout(25000);
       observe(recovered);
-      assert.equal((await recovered.goto(origin + '/protected')).status(), scenario === 'unaccepted-cookie-loss' ? 403 : 200);
+      if (scenario === 'second-tab') await checkSecondTab(browser, recovered);
+      else assert.equal((await recovered.goto(origin + '/protected')).status(), scenario === 'unaccepted-cookie-loss' ? 403 : 200);
     }
     if (scenario === 'unaccepted-cookie-loss') {
       phase = 'committed-unavailable';
@@ -652,7 +750,7 @@ async function replacementRecovery(browser, engine, scenario, username) {
     assert.equal(httpFaultFailure, false, 'Late HTTP fault failures must not be swallowed by an already settled checkpoint');
     assert.deepEqual(errors, []);
     assert.deepEqual(routeErrors, []);
-    console.log(JSON.stringify({provider, engine, scenario, predecessorDenied: true,
+    console.log(JSON.stringify({provider, engine, policy, scenario, predecessorDenied: true,
       transportFault: routed ? completionLoss.snapshot() : undefined,
       cookieFault: cookieLoss ? {...cookieDeliveryLoss.snapshot(), predecessorClosed: httpLossPredecessorClosed} : undefined,
       requestFault: requestLoss ? {...requestDeliveryLoss.snapshot(), predecessorClosed: httpLossPredecessorClosed} : undefined,
@@ -707,5 +805,5 @@ async function replacementRecovery(browser, engine, scenario, username) {
       })()]);
     } finally { clearTimeout(timer); if (browser) await browser.close(); }
   }
-  console.log(`PASS: public ${provider} example in ${engines.join(', ')}; flows: ${flows.join(', ')}`);
+  console.log(`PASS: public ${provider} example with CSP ${policy} in ${engines.join(', ')}; flows: ${flows.join(', ')}`);
 })().catch(error => { console.error(error.message); process.exitCode = 1; });

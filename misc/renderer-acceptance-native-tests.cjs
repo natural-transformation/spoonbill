@@ -6,6 +6,7 @@
 const assert = require('node:assert/strict');
 const {setTimeout: pause} = require('node:timers/promises');
 const {scenarios, decodeOps, sortOps} = require('./renderer-acceptance-cases.cjs');
+const {checkPagePolicy} = require('./browser-page-policy.cjs');
 assert.ok(process.env.PLAYWRIGHT_DRIVER_PATH, 'Use nix develop .#browser');
 assert.ok(process.env.SPOONBILL_F2_ORIGIN, 'Start through scripts/test-renderer-acceptance.sh');
 const {chromium, webkit} = require(process.env.PLAYWRIGHT_DRIVER_PATH);
@@ -20,7 +21,11 @@ function selection(name, all) {
 }
 const engines = selection('SPOONBILL_F2_ENGINES', ['chromium', 'webkit']);
 const idModes = selection('SPOONBILL_F2_ID_MODES', ['plain', 'preset']);
-const cases = selection('SPOONBILL_F2_SCENARIOS', Object.keys(scenarios));
+const policies = {
+  'csp': 'example', 'csp-polling': 'example', 'csp-report': 'report-only', 'csp-eval': 'eval',
+  'csp-live': 'example', 'csp-live-strict': 'strict'
+};
+const cases = selection('SPOONBILL_F2_SCENARIOS', [...Object.keys(scenarios), 'bootstrap', ...Object.keys(policies)]);
 const fault = selection('SPOONBILL_F2_FAULT', ['none', 'truncate-names'])[0];
 
 async function control(context, command, timeout = 10000) {
@@ -114,6 +119,127 @@ function checkNodes(actual, descriptors, ids, label) {
   });
 }
 
+async function checkBootstrap(page, ids) {
+  const scripts = [], sockets = [], bridge = [];
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname;
+    if (request.resourceType() === 'script') scripts.push(path);
+    if (path.includes('/bridge/')) bridge.push(path);
+  });
+  page.on('websocket', socket => sockets.push(new URL(socket.url()).pathname));
+  const response = await page.goto(origin + '/a&b/');
+  assert.equal(response.status(), 200);
+  await page.waitForFunction(() => window.Spoonbill?.ready === true);
+  assert.equal(await page.evaluate(() => window.kfg.r), '/a&b/');
+  await page.click('#submit');
+  await page.waitForFunction(() => document.querySelector('#stage').textContent === '2');
+  await page.click('#advance');
+  await page.waitForFunction(() => document.querySelector('#stage').textContent === '1');
+  assert.deepEqual(scripts, ['/a&b/static/spoonbill-client.min.js']);
+  assert.equal(sockets.length, 1);
+  assert.match(sockets[0], /^\/a&b\/bridge\/web-socket\/[^/]+$/);
+  assert.ok(bridge.every(path => path.startsWith('/a&b/bridge/')));
+
+  // Use the client's own decoder and the browser's parser, including raw text.
+  await page.evaluate(() => window.Spoonbill.disconnect());
+  await page.locator('#notice').waitFor();
+  assert.equal(await page.locator('#notice').getAttribute('k'), ids === 'preset' ? '1' : null);
+  const data = `<b>It's "A&B"</b>\\path`;
+  assert.equal(await page.locator('#message').textContent(), data + '\n&lt; &amp; &#039;\u2028next\u2029line');
+  assert.equal(await page.locator('#message').getAttribute('title'), data);
+  assert.equal(await page.locator('#raw').textContent(), data);
+  assert.equal(await page.locator('#decoded').textContent(), data);
+  assert.equal(await page.locator('#decoded').inputValue(), data);
+  assert.equal(await page.locator('#plain').textContent(), "Can't reconnect");
+  assert.equal(await page.locator('#literal').textContent(), "Can\\'t reconnect");
+  const colour = scope => page.locator(`#${scope} > span`).evaluate(span => getComputedStyle(span).color);
+  const styled = 'rgb(9, 81, 137)';
+  for (const scope of ['normal', 'panel', 'sibling', 'upper', 'svg', 'single'])
+    assert.equal(await colour(scope), styled, `CSS selector in ${scope}`);
+  assert.notEqual(await colour('double'), styled, 'Remove the extra backslash once used for JavaScript');
+  // Known limitation: the widget decoder still interprets literal &lt; in CSS strings.
+  assert.equal(await page.locator('#entity > span').getAttribute('data-k'), '&lt;');
+  assert.notEqual(await colour('entity'), styled);
+}
+
+async function checkApplicationScripts(page, mode, updated) {
+  // The parser finishes the initial pair before load. The live inline script
+  // is inserted synchronously before the client requests the new file.
+  if (updated) await page.waitForFunction(() => window.__f2Runs.includes('live-file'));
+  const actual = await page.evaluate(() => {
+    const scripts = [...document.querySelectorAll('body script')];
+    return {
+      scripts: scripts.map(script => script.getAttribute('src') ?? script.textContent),
+      hasNonce: scripts.some(script => script.hasAttribute('nonce') || script.nonce),
+      runs: window.__f2Runs
+    };
+  });
+  const scripts = ["window.__f2Runs.push('initial-inline')", '/static/f2-initial.js'];
+  const runs = mode === 'example' ? ['initial-file'] : [];
+  if (updated) {
+    scripts.push("window.__f2Runs.push('live-inline')", '/static/f2-live.js');
+    if (mode === 'strict') runs.push('live-inline');
+    runs.push('live-file');
+  }
+  assert.deepEqual(actual, {scripts, hasNonce: false, runs});
+}
+
+async function checkPolicy(page, scenario) {
+  const mode = policies[scenario];
+  const polling = scenario === 'csp-polling';
+  const live = scenario.startsWith('csp-live');
+  let sockets = 0, polls = 0, posts = 0, loads = 0;
+  // The first poll can signal ready before a later LISTEN_EVENT frame
+  // installs the click handler. Observe the actual registration on each load.
+  await page.addInitScript(() => {
+    window.__f2Runs = [];
+    const add = document.addEventListener;
+    document.addEventListener = function (...args) {
+      add.apply(this, args);
+      if (args[0] === 'click') {
+        window.__f2Listening = true;
+        delete document.addEventListener;
+      }
+    };
+  });
+  page.on('load', () => loads++);
+  page.on('websocket', () => sockets++);
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname;
+    if (/^\/bridge\/long-polling\/[^/]+\/subscribe$/.test(path)) polls++;
+    if (/^\/bridge\/long-polling\/[^/]+\/publish$/.test(path)) posts++;
+  });
+
+  async function checkDocument(response) {
+    const {html} = await checkPagePolicy(response, mode, false, live ? 2 : 1);
+    await page.waitForFunction(() => window.Spoonbill?.ready === true && window.__f2Listening === true);
+    assert.equal(await page.evaluate(() => window.kfg.wsr === true), !polling,
+      'CSP pages must advertise WebSocket resume only when WebSockets are enabled');
+    if (live) return checkApplicationScripts(page, mode, false);
+    assert.ok(/<script\b[^>]*>window\.__f2Marker=true<\/script>/.test(html), 'Missing application marker');
+    assert.equal(await page.evaluate(() => window.__f2Marker === true), mode === 'report-only');
+  }
+
+  await checkDocument(await page.goto(origin));
+  await page.click('#advance');
+  await waitStatus(page.context(), status => status.advance === 1, 'The advance handler must run');
+  await page.waitForFunction(() => document.querySelector('#stage').textContent === '1');
+  assert.equal(sockets, polling ? 0 : 1);
+  assert.equal(polls > 0, polling);
+  assert.equal(posts > 0, polling);
+  if (live) {
+    await checkApplicationScripts(page, mode, true);
+    assert.equal(loads, 1, 'The same document must receive the live update');
+    return;
+  }
+
+  await page.click('#eval');
+  const status = await waitStatus(page.context(), s => s.evals.length > 0, 'evalJs must return promptly');
+  assert.deepEqual(status.evals, [mode === 'example' ? 'failed' : '42']);
+  // The shared response check rejects reuse, including on a reload with the same device cookie.
+  await checkDocument(await page.reload());
+}
+
 async function exercise(browser, engine, scenario, ids) {
   const context = await browser.newContext();
   const errors = [], frames = [], sockets = [];
@@ -121,16 +247,28 @@ async function exercise(browser, engine, scenario, ids) {
   try {
     const run = await control(context, `start/${scenario}/${ids}/${fault}`);
     assert.equal(run.witnessesCollide, true);
-    const spec = scenarios[scenario](run.names);
     const page = await context.newPage();
     page.setDefaultTimeout(10000);
     page.setDefaultNavigationTimeout(10000);
     page.on('pageerror', error => errors.push(`pageerror ${clip(error.message)}`));
+    if (scenario === 'bootstrap' || policies[scenario]) {
+      phase = scenario;
+      if (scenario === 'bootstrap') await checkBootstrap(page, ids);
+      else await checkPolicy(page, scenario);
+      assert.deepEqual(errors, []);
+      console.log(JSON.stringify({engine, scenario, ids, result: 'pass'}));
+      return;
+    }
+    const spec = scenarios[scenario](run.names);
     page.on('console', message => { if (message.type() === 'error') errors.push(`console ${clip(message.text())}`); });
     page.on('websocket', socket => {
       sockets.push(socket);
       socket.on('framereceived', event => {
-        frames.push(JSON.parse(Buffer.isBuffer(event.payload) ? event.payload.toString('utf8') : event.payload));
+        const text = Buffer.isBuffer(event.payload) ? event.payload.toString('utf8') : event.payload;
+        if (/^@\d+$/.test(text)) return; // Resume synchronization, not a UI procedure.
+        const numbered = /^\d+:\d+:(\[[\s\S]*)$/.exec(text);
+        assert.ok(numbered || text === '[1]', 'UI frames must be numbered, except an initial reload');
+        frames.push(JSON.parse(numbered ? numbered[1] : text));
       });
     });
 
@@ -138,6 +276,7 @@ async function exercise(browser, engine, scenario, ids) {
     const response = await page.goto(origin);
     assert.equal(response.status(), 200);
     const html = await response.text();
+    assert.match(html, /wsr:true/, 'The unguarded page advertises WebSocket resume');
     const doctype = '<!DOCTYPE html>\n';
     assert.ok(html.startsWith(ids === "preset" ? `${doctype}<html k="1">` : `${doctype}<html>`), "Actual HTML5 response");
     assert.ok(!/>\s+</.test(html.slice(doctype.length)), 'SSR is not pretty-printed');

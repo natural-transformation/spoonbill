@@ -2,8 +2,45 @@
 
 ## Unreleased
 
+### 15.0 development
+
+- **Content Security Policy.** Set `SpoonbillServiceConfig.contentSecurityPolicy`
+  to build enforced or report-only headers, or both, with a fresh nonce per
+  HTML response. Spoonbill gives it only to its own startup and recovery
+  scripts. Check application scripts and `evalJs` before enforcing a policy.
+  See [Content Security Policy in the user guide](docs/user-guide.adoc#content-security-policy).
+- **Upgrade all Spoonbill modules together and recompile.** Even with the
+  default `None`, the new final parameter changes the JVM signatures of the
+  `SpoonbillServiceConfig` constructor, `apply` and `copy`. Old binaries can
+  fail with `NoSuchMethodError`. Ordinary construction still works after
+  recompilation. Add a 24th field to positional pattern matches and update
+  code that expects `productArity` to be 23.
+- **Mount paths and connection-lost notices.** Spoonbill now escapes both
+  values in the page's configuration script. An apostrophe or line break in
+  a notice no longer prevents startup, and a mount such as `/a&b/` reaches
+  the client intact. Encoding leaves the default mount and notice unchanged.
+  Markup characters in notice text now display as typed. For example,
+  `<b>Offline</b>` shows the tags. To make the word bold, build a `b`
+  element in `connectionLostWidget`.
+  Remove any JavaScript escaping you added to `connectionLostWidget`, even
+  with Content Security Policy disabled. Supply the actual text and keep
+  escapes required by CSS. For example, as characters passed to the renderer,
+  `Can't reconnect` now displays as written, while `Can\'t reconnect` displays
+  the backslash too. Use an actual line break for a new line. The two
+  characters `\n` now appear literally. To match class `a:b`, use `.a\:b`
+  in the stylesheet. The old workaround `.a\\:b` no longer matches.
+  The widget decoder still interprets literal character references such as
+  `&lt;` inside CSS strings.
+
 ### Fixes
 
+- **Unguarded WebSocket reconnects.** Newly rendered pages resume their
+  live view after a short break and receive any missed frames in order.
+  If the view has expired or a reconnect reaches another server during a
+  rolling restart, the page reloads even when a shared repository still
+  holds its state. A reload can lose unsent edits. Route the initial render
+  and reconnects to the same service instance to preserve continuity.
+  Guarded pages and older clients keep their existing behavior.
 - **Legacy disconnects.** In 14.0.1, a reconnect could attach to a stale
   view if the reporter threw while logging a disconnect or reporting a
   connection error. Spoonbill now retires the view even if either report

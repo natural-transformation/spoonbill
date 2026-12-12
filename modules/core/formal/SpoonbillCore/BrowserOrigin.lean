@@ -219,13 +219,13 @@ def zeroRuns (groups : List Nat) : List (Nat × Nat) :=
 def longestRun (runs : List (Nat × Nat)) : Option (Nat × Nat) :=
   runs.foldl (fun found run => if 2 ≤ run.2 ∧ found.all (·.2 < run.2) then some run else found) none
 
-/-- `canonicalIpv6`: the shortest form of the URL Standard. -/
+/-- `canonicalIpv6` writes the groups as specified by the URL Standard. -/
 def canonical (groups : List Nat) : Str :=
   match longestRun (zeroRuns groups) with
   | none => written groups
   | some (start, length) => written (groups.take start) ++ [colon, colon] ++ written (groups.drop (start + length))
 
-/-- `ipv6`: the text between the brackets is the shortest form of eight groups. -/
+/-- `ipv6` accepts the canonical spelling of eight groups between the brackets. -/
 def IsIpv6 (text : Str) : Prop :=
   match ipv6Groups text with
   | some groups => canonical groups = text

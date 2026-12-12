@@ -1,4 +1,4 @@
-// Long polling that resumes, against the actual Scala service, in Chromium
+// Long polling and WebSockets that resume, against the actual Scala service, in Chromium
 // and WebKit. A page that loses a poll keeps its bridge and its view, gets the
 // frame that it missed, and a click made on an older display runs no handler.
 // Runs through scripts/test-renderer-acceptance.sh, on that script's fixture
@@ -31,16 +31,53 @@ async function waitFor(condition, message, limit = 10000) {
 // Whether the page is ready. A page that is being reloaded is not.
 const ready = page => page.evaluate(() => window.Spoonbill && window.Spoonbill.ready === true).catch(() => false);
 
+const socketText = data => Buffer.isBuffer(data) ? data.toString('utf8') : String(data);
+function socketFrame(data) {
+  const text = socketText(data), numbered = /^(\d+):\d+:(\[[\s\S]*)$/.exec(text);
+  return numbered ? {frame: Number(numbered[1]), body: numbered[2]} : {frame: null, body: text};
+}
+function socketOpened(state, url) {
+  const query = new URL(url).searchParams;
+  const connection = {page: query.get('page'), seen: Number(query.get('seen')), resume: query.get('resume'),
+    frames: [], numbered: [], sent: [], acks: [], sync: null, closed: false};
+  state.connections.push(connection);
+  state.sockets.push(connection.frames);
+  return connection;
+}
+function socketReceived(connection, data) {
+  const text = socketText(data);
+  if (/^@\d+$/.test(text)) { connection.sync = Number(text.slice(1)); return; }
+  const frame = socketFrame(text);
+  connection.frames.push(frame.body);
+  if (frame.frame !== null) connection.numbered.push(frame);
+}
+function socketSent(connection, data) {
+  const text = socketText(data);
+  connection.sent.push(text);
+  if (/^@\d+$/.test(text)) connection.acks.push(Number(text.slice(1)));
+}
+// The retained bridge may have installed a listener on an earlier socket.
+// Only the proxy sees outgoing Blob payloads reliably. On an unproxied
+// socket use incoming frames, as the original history tests did.
+function socketApplied(state, predicate) {
+  const latest = state.connections.at(-1);
+  if (!latest || latest.closed || latest.sync === null) return false;
+  const samePage = state.connections.filter(connection => connection.page === latest.page);
+  const seen = Math.max(...samePage.flatMap(connection => [connection.seen, ...connection.acks]));
+  return samePage.some(connection => connection.numbered.some(frame =>
+    (!state.routedSockets || frame.frame <= seen) && predicate(frame.body, frame.frame)));
+}
+
 /**
  * Whether the page listens for clicks. On long polling `Spoonbill.ready` turns
  * true with the first answer, and the frame that makes the client listen for
  * clicks comes in a later one; a click before that frame is applied is never
  * sent. On long polling the frame counts as applied once a later poll of the
- * same page names it; on a WebSocket once it reached the newest socket.
+ * same page names it; on a WebSocket once the page acknowledges it.
  */
 function listening(state, polling) {
   const listen = body => body.startsWith('[2,"click"');
-  if (!polling) return (state.sockets.at(-1) || []).some(listen);
+  if (!polling) return socketApplied(state, listen);
   const last = state.polled.at(-1);
   return last !== undefined && state.answers.some(answer => answer.page === last.page && listen(answer.body) &&
     state.polled.some(poll => poll.page === last.page && poll.seen >= Number(answer.frame)));
@@ -55,11 +92,11 @@ async function usable(page, state, polling, message) {
  * Whether the page has applied the completion of a navigation (procedure 24),
  * of navigation `number` if given, which reopens its input: on long polling
  * once a later poll of the same page names its frame, on a WebSocket once it
- * reached the newest socket.
+ * was acknowledged by the page.
  */
 function completed(state, polling, number) {
   const done = body => number === undefined ? body.startsWith('[24,') : new RegExp(`^\\[24,${number}\\s*\\]$`).test(body);
-  if (!polling) return (state.sockets.at(-1) || []).some(done);
+  if (!polling) return socketApplied(state, done);
   const last = state.polled.at(-1);
   return last !== undefined && state.answers.some(answer => answer.page === last.page && done(answer.body) &&
     state.polled.some(poll => poll.page === last.page && poll.seen >= Number(answer.frame)));
@@ -85,7 +122,8 @@ async function open(browser, path, {polling = true, beforeLoad, scenario = 'resu
   const page = await context.newPage();
   page.setDefaultTimeout(15000);
   // `polled` holds the page and the cursor of every poll: the last frame that
-  // the page had applied. `sockets` holds the frames of every WebSocket.
+  // the page had applied. `sockets` holds decoded UI frames; `connections`
+  // also records WebSocket cursors, synchronization and acknowledgements.
   // `log` has every poll and message in the order that they left the page.
   // `holdReplies` holds the answers that carry a heartbeat reply.
   // `holdHistory` holds a history event before it reaches the server, and
@@ -93,7 +131,8 @@ async function open(browser, path, {polling = true, beforeLoad, scenario = 'resu
   // `onHistory`, if set, handles the request of every history event.
   // `holdFirst` holds the first answer of the server, which has the first
   // frame of the view.
-  const state = {errors: [], answers: [], published: [], polled: [], sockets: [], loads: 0, dropNextDom: false,
+  const state = {errors: [], answers: [], published: [], polled: [], sockets: [], connections: [], routedSockets: false,
+    loads: 0, dropNextDom: false,
     dropped: false, hold: null, held: false, heldFrame: null, block: false, hang: null, finished: false,
     log: [], holdReplies: null, holdHistory: null, historyHeld: false, publishAnswers: [], onHistory: null,
     holdFirst: null, firstHeld: false};
@@ -109,9 +148,10 @@ async function open(browser, path, {polling = true, beforeLoad, scenario = 'resu
       state.publishAnswers.push({body: response.request().postData(), status: response.status()});
   });
   page.on('websocket', socket => {
-    const frames = [];
-    state.sockets.push(frames);
-    socket.on('framereceived', event => frames.push(String(event.payload)));
+    if (state.routedSockets) return;
+    const connection = socketOpened(state, socket.url());
+    socket.on('framereceived', event => socketReceived(connection, event.payload));
+    socket.on('close', () => { connection.closed = true; });
   });
   await page.addInitScript(longPolling => {
     window.__ready = 0;
@@ -240,6 +280,128 @@ async function keptInput(browser) {
     assert.equal(state.dropped, true);
     assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id), 'resume-input');
     assert.equal(await page.inputValue('#resume-input'), 'draft');
+  } finally { state.finished = true; await context.close(); }
+  return state;
+}
+
+/** Forward real sockets, but lose one DOM frame at a physical connection break. */
+async function socketLoss(page, context, state) {
+  state.routedSockets = true;
+  await page.routeWebSocket('**/bridge/web-socket/**', socket => {
+    const connection = socketOpened(state, socket.url());
+    const server = socket.connectToServer();
+    let stopped = false, held = false;
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      connection.closed = true;
+      const report = error => { if (!state.finished) state.errors.push(`socket close ${clip(error.message)}`); };
+      server.close({code: 4001, reason: 'Synthetic DOM frame loss'}).catch(report);
+      socket.close({code: 4001, reason: 'Synthetic DOM frame loss'}).catch(report);
+    };
+    socket.onClose(stop);
+    server.onClose(stop);
+    socket.onMessage(message => {
+      socketSent(connection, message);
+      if (!stopped) server.send(message);
+    });
+    server.onMessage(message => {
+      if (stopped || held) return;
+      const frame = socketFrame(message);
+      if (state.socketFault && frame.body.startsWith('[4,')) {
+        state.droppedFrame = frame;
+        state.dropped = true;
+        state.breakSocket = stop;
+        held = state.socketFault === 'hold';
+        state.socketFault = null;
+        if (!held) stop();
+        return;
+      }
+      socketReceived(connection, message);
+      socket.send(message);
+    });
+  });
+}
+
+/** The retained view replays a lost patch; stale input never runs a newer handler. */
+async function webSocketReplay(browser, stale = false) {
+  const {context, page, state} = await open(browser, '/orders/0', {polling: false, beforeLoad: socketLoss});
+  try {
+    const before = await status(context);
+    for (const key of ['storageExists', 'storageGets', 'storageRemovals'])
+      assert.equal(typeof before[key], 'number', `Fixture status needs ${key}`);
+    await page.fill('#resume-input', 'draft');
+    await page.focus('#resume-input');
+    await page.evaluate(() => {
+      window.__resumeInput = document.querySelector('#resume-input');
+      window.__resumeInput.setSelectionRange(1, 4);
+    });
+    state.socketFault = stale ? 'hold' : 'drop';
+    await page.evaluate(() => document.querySelector('#resume-next').click());
+    await waitFor(() => state.dropped, 'No DOM frame was intercepted');
+    assert.ok(Number.isSafeInteger(state.droppedFrame.frame), 'The lost patch must have a frame number');
+    if (stale) {
+      assert.equal(await stage(page), 'stage 0', 'The stale display changed before its click');
+      const first = state.connections[0], sent = first.sent.length;
+      await page.evaluate(() => document.querySelector('#resume-act').click());
+      await waitFor(() => first.sent.slice(sent).some(body => !/^@\d+$/.test(body)), 'The stale click was not sent');
+      await pause(500);
+      assert.deepEqual((await status(context)).clicks, [], 'A stale click ran a handler before reconnect');
+      state.breakSocket();
+    }
+    await waitFor(() => state.connections.length === 2, 'The physical WebSocket did not reconnect');
+    await waitFor(async () => (await stage(page)) === 'stage 1', 'The lost DOM frame was not replayed');
+    await usable(page, state, false, 'The resumed page did not become usable');
+    await waitFor(() => socketApplied(state, (body, frame) => frame > state.droppedFrame.frame && body.startsWith('[0,')),
+      'The event counter after the lost patch was not applied');
+    const [first, second] = state.connections;
+    assert.match(first.page, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);
+    assert.equal(first.closed, true, 'The first transport was not closed');
+    assert.equal(second.page, first.page, 'Reconnect changed the page identity');
+    assert.equal(first.resume, '1');
+    assert.equal(second.resume, '2');
+    assert.ok(second.seen < state.droppedFrame.frame, 'Reconnect acknowledged the lost patch');
+    assert.ok(second.numbered.some(frame => frame.frame === state.droppedFrame.frame && frame.body === state.droppedFrame.body),
+      'Reconnect did not replay the exact lost frame');
+    assert.ok(second.acks.includes(state.droppedFrame.frame), 'The replayed patch was not acknowledged');
+    assert.equal(await page.evaluate(() => window.__ready), 1, 'Reconnect rebuilt the bridge');
+    assert.equal(state.loads, 1, 'Reconnect reloaded the page');
+    assert.equal(state.polled.length, 0, 'Reconnect fell back to long polling');
+    assert.deepEqual(await page.evaluate(() => {
+      const input = document.querySelector('#resume-input');
+      return [input === window.__resumeInput, document.activeElement === input, input.value, input.selectionStart, input.selectionEnd];
+    }), [true, true, 'draft', 1, 4], 'Replay discarded browser-local input, identity, focus or selection');
+    const resumed = await status(context);
+    for (const key of ['storageExists', 'storageGets', 'storageRemovals'])
+      assert.equal(resumed[key], before[key], `A short reconnect changed ${key}`);
+    assert.deepEqual(resumed.clicks, [], 'A stale click ran late');
+    await page.click('#resume-act');
+    await waitFor(async () => (await status(context)).clicks.length === 1, 'The current display ran no handler');
+    await pause(500);
+    assert.deepEqual((await status(context)).clicks, [1], 'The click ran an old handler or ran twice');
+  } finally { state.finished = true; await context.close(); }
+  return state;
+}
+
+/** A deliberate pause ends the retained view; reconnect must request a reload. */
+async function webSocketViewEnds(browser) {
+  const {context, page, state} = await open(browser, '/orders/0', {polling: false, beforeLoad: keepSockets});
+  try {
+    const removed = (await status(context)).storageRemovals;
+    assert.equal(typeof removed, 'number', 'Fixture status needs storageRemovals');
+    await page.evaluate(() => window.Spoonbill.disconnect());
+    await waitFor(() => state.connections[0].closed, 'The socket did not close');
+    await waitFor(async () => (await status(context)).storageRemovals > removed, 'The idle view did not retire', 15000);
+    assert.equal(state.loads, 1, 'The paused page reloaded before connect()');
+    assert.equal(state.connections.length, 1, 'The paused page opened another socket');
+    await page.evaluate(() => window.Spoonbill.connect());
+    await waitFor(() => state.loads === 2, 'The retired view did not reload', 15000);
+    await usable(page, state, false, 'The reloaded page was not usable');
+    assert.ok(state.sockets[1].includes('[1]'), 'The first reconnect did not request a reload');
+    await page.click('#resume-act');
+    await waitFor(async () => (await status(context)).clicks.length === 1, 'The reloaded view ran no handler');
+    assert.deepEqual((await status(context)).clicks, [0]);
+    assert.equal(state.loads, 2);
   } finally { state.finished = true; await context.close(); }
   return state;
 }
@@ -399,8 +561,8 @@ async function webSocketConnect(browser) {
  * to decode (the review of PR 39 at 17fd8ee0, finding 1). The socket was
  * CLOSED, so a second one opened; the close handler then found it and left
  * the old bridge, which took the listeners of the new view as well, and a
- * click went out twice. connect() waits for the close, the bridge is built
- * again, and a click goes out once.
+ * click went out twice. connect() waits for the close, keeps the bridge,
+ * and a click goes out once.
  */
 async function webSocketConnectWhileDecoding(browser) {
   const {context, page, state} = await open(browser, '/orders/0', {polling: false, beforeLoad: async page => {
@@ -415,7 +577,14 @@ async function webSocketConnectWhileDecoding(browser) {
       // The frames that the page sends, and the socket of the last one.
       const send = WebSocket.prototype.send;
       window.__sent = 0;
-      WebSocket.prototype.send = function (data) { window.__sent++; window.__socket = this; return send.call(this, data); };
+      WebSocket.prototype.send = function (data) {
+        if (data instanceof Blob) data.arrayBuffer().then(buffer => {
+          if (new Uint8Array(buffer)[0] !== 64) window.__sent++;
+        });
+        else if (!/^@\d+$/.test(String(data))) window.__sent++;
+        window.__socket = this;
+        return send.call(this, data);
+      };
     });
   }});
   try {
@@ -433,7 +602,7 @@ async function webSocketConnectWhileDecoding(browser) {
     await page.evaluate(() => { window.__hold = false; for (const go of window.__held.splice(0)) go(); });
     await waitFor(() => state.sockets.length === 2, 'The page did not connect after the close');
     await usable(page, state, false, 'The new socket never became ready');
-    assert.equal(await page.evaluate(() => window.__ready), 2, 'The bridge was not built again');
+    assert.equal(await page.evaluate(() => window.__ready), 1, 'The bridge was built again');
     const sent = await page.evaluate(() => window.__sent);
     await page.click('#resume-act');
     await waitFor(async () => (await status(context)).clicks.length === 2, 'The second click ran no handler');
@@ -1323,8 +1492,15 @@ async function unreadableReconnect(browser) {
   }});
   try {
     await waitFor(() => typeof sid === 'string', 'The session of the page is not known');
+    const removed = (await status(context)).storageRemovals;
+    assert.equal(typeof removed, 'number', 'Fixture status needs storageRemovals');
+    // A short break retains the view and must not consult storage at all.
+    // Let the six-second idle period retire it before testing a failed resume.
+    await page.evaluate(() => window.Spoonbill.disconnect());
+    await waitFor(() => state.connections[0].closed, 'The original socket did not close');
+    await waitFor(async () => (await status(context)).storageRemovals > removed, 'The idle view did not retire', 15000);
     await control(context, `unreadable/${sid}`);
-    await page.evaluate(() => window.__sockets.at(-1).close());
+    await page.evaluate(() => window.Spoonbill.connect());
     await waitFor(() => state.loads === 2, 'The page was not told to reload', 15000);
     await usable(page, state, false, 'The reloaded page never became ready to take a click');
     assert.equal(await stage(page), 'stage 42');
@@ -1342,6 +1518,9 @@ async function unreadableReconnect(browser) {
 
 const all = [
   ['lost-frame', 'a lost frame arrives again, and the bridge stays', lostFrame],
+  ['lost-frame-ws', 'a physical WebSocket reconnect replays the lost DOM frame and preserves local state and handlers', browser => webSocketReplay(browser)],
+  ['stale-held-ws', 'a stale click runs no handler, then a physical reconnect replays the missing DOM frame', browser => webSocketReplay(browser, true)],
+  ['view-ends-ws', 'a WebSocket page whose idle view retired reloads once on connect()', webSocketViewEnds],
   ['stale-dropped', 'a click on a display whose patch was lost runs no handler', browser => staleClick(browser, false)],
   ['stale-held', 'a click on a display whose patch is held runs no handler', browser => staleClick(browser, true)],
   ['kept-input', 'a field that was not touched keeps its focus and its input', keptInput],
@@ -1410,5 +1589,5 @@ const cases = all.filter(([key]) => picked.includes(key));
       }
     } finally { await browser.close(); }
   }
-  console.log(`PASS: long polling that resumes in ${engines.join(', ')} (${cases.length} cases, ${rounds} round(s))`);
+  console.log(`PASS: resumable transports in ${engines.join(', ')} (${cases.length} cases, ${rounds} round(s))`);
 })().catch(error => { console.error(error); process.exit(1); });

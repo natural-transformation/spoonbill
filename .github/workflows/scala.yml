@@ -60,9 +60,9 @@ jobs:
           'zioHttpRuntime/packageBin' 'zioHttpRuntime/packageSrc' 'zioHttpRuntime/makePom' \
           'zioHttp/Runtime/printClasspath'
         nix develop --no-write-lock-file --command node misc/check-zio-http-runtime.mjs \
-          --jar target/out/jvm/scala-3.3.9/spoonbill-zio-http-runtime/spoonbill-zio-http-runtime_3-14.0.1-SNAPSHOT.jar \
-          --pom target/out/jvm/scala-3.3.9/spoonbill-zio-http-runtime/spoonbill-zio-http-runtime_3-14.0.1-SNAPSHOT.pom \
-          --sources target/out/jvm/scala-3.3.9/spoonbill-zio-http-runtime/spoonbill-zio-http-runtime_3-14.0.1-SNAPSHOT-sources.jar \
+          --jar target/out/jvm/scala-3.3.9/spoonbill-zio-http-runtime/spoonbill-zio-http-runtime_3-15.0.0-SNAPSHOT.jar \
+          --pom target/out/jvm/scala-3.3.9/spoonbill-zio-http-runtime/spoonbill-zio-http-runtime_3-15.0.0-SNAPSHOT.pom \
+          --sources target/out/jvm/scala-3.3.9/spoonbill-zio-http-runtime/spoonbill-zio-http-runtime_3-15.0.0-SNAPSHOT-sources.jar \
           --classpath-file target/out/jvm/scala-3.3.9/spoonbill-zio-http/runtime-classpath.txt
 
     - name: Test browser clients and reference correctness
@@ -99,7 +99,7 @@ jobs:
           'http/publishLocal' 'web/publishLocal' 'webDsl/publishLocal' \
           'spoonbill/publishLocal' 'pekko/publishLocal' 'pekko/makePom'
         nix develop --no-write-lock-file --command node misc/pekko-native-consumer/check-pom.mjs \
-          target/out/jvm/scala-3.3.9/spoonbill-pekko/spoonbill-pekko_3-14.0.1-SNAPSHOT.pom
+          target/out/jvm/scala-3.3.9/spoonbill-pekko/spoonbill-pekko_3-15.0.0-SNAPSHOT.pom
         env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --command \
           bash -c 'cd misc/pekko-native-consumer && sbt --batch --supershell=false -Dsbt.server.autostart=false verifyNativeGraph compile run'
 
@@ -164,6 +164,11 @@ jobs:
       run: |
         env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop . --no-write-lock-file --command \
           bash scripts/test-sensitive-acknowledgement.sh
+
+    - name: Test guarded navigation with a delayed render and a pending browser call
+      run: |
+        env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop . --no-write-lock-file --command \
+          bash scripts/test-guarded-navigation.sh
 
     - name: Test renderer acceptance against the standalone Scala service
       run: |

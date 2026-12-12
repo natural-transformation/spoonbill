@@ -9,12 +9,13 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
-import spoonbill.Router
+import spoonbill.{Context, Router}
 import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Reporter, Stream}
 import spoonbill.http.io.ServerSocket
 import spoonbill.server.{
+  ContentSecurityPolicy,
   HttpRequest,
   HttpResponse,
   spoonbillService,
@@ -59,7 +60,8 @@ object RendererAcceptanceBrowserFixture {
   /** Shortens each long name in a DOM patch frame, as the removed fixed-size headers did. */
   private def truncateNames(bytes: Bytes): Bytes = {
     val text = bytes.asUtf8String
-    if (!text.startsWith("[4,")) bytes
+    val payload = text.indexOf(':', text.indexOf(':') + 1) + 1
+    if (!text.startsWith("[4,") && !text.startsWith("[4,", payload)) bytes
     else {
       val shortened = RendererAcceptanceDocuments.Names.truncatable.foldLeft(text) { case (frame, (name, limit)) =>
         frame.replace(s""""$name"""", s""""${name.take(limit)}"""")
@@ -76,6 +78,9 @@ object RendererAcceptanceBrowserFixture {
    * no state, as the Java codec answers for a stream whose serial version changed.
    */
   final class ForgettingStorage extends StateStorage[Future, Int] {
+    val existsCalls = new AtomicInteger()
+    val gets        = new AtomicInteger()
+    val removals    = new AtomicInteger()
     private val underlying                                  = StateStorage[Future, Int]()
     private val forgotten                                   = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
     private val spoiled                                     = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
@@ -85,12 +90,16 @@ object RendererAcceptanceBrowserFixture {
     // The set holds texts, and its `contains` and `remove` take any object: a
     // session id, which equals no text, would never be found. So it asks for
     // the id's text.
-    def exists(device: DeviceId, session: SessionId): Future[Boolean] =
+    def exists(device: DeviceId, session: SessionId): Future[Boolean] = {
+      existsCalls.incrementAndGet()
       if (forgotten.contains(session.value)) Future.successful(false) else underlying.exists(device, session)
-    def get(device: DeviceId, session: SessionId): Future[StateManager[Future]] =
+    }
+    def get(device: DeviceId, session: SessionId): Future[StateManager[Future]] = {
+      gets.incrementAndGet()
       if (forgotten.contains(session.value)) Future.failed(new NoSuchElementException("Forgotten by the fixture"))
       else if (spoiled.contains(session.value)) underlying.get(device, session).map(unreadable)(ExecutionContext.parasitic)
       else underlying.get(device, session)
+    }
     private def unreadable(manager: StateManager[Future]): StateManager[Future] = new StateManager[Future] {
       def snapshot: Future[StateManager.Snapshot]                             = manager.snapshot
       def read[T: spoonbill.state.StateDeserializer](nodeId: avocet.Id): Future[Option[T]] = Future.successful(None)
@@ -101,7 +110,11 @@ object RendererAcceptanceBrowserFixture {
       forgotten.remove(session.value)
       underlying.create(device, session, state)
     }
-    def remove(device: DeviceId, session: SessionId): Unit = underlying.remove(device, session)
+    def remove(device: DeviceId, session: SessionId): Unit = {
+      underlying.remove(device, session)
+      removals.incrementAndGet()
+      ()
+    }
   }
 
   /**
@@ -168,10 +181,36 @@ object RendererAcceptanceBrowserFixture {
     val routeHold = new RouteHold
     private val unicode = scenario == "resume-unicode" || scenario == "resume-unicode-query"
     private val resume  = scenario == "resume" || scenario == "resume-heartbeat" || scenario == "resume-long" || unicode
+    private val mounted = scenario == "bootstrap"
+    private val root    = if (mounted) PathAndQuery.Root / "a&b" else PathAndQuery.Root
+
+    // Like a reverse proxy, strip the public prefix once, for both HTTP and upgrades.
+    def local(request: HttpRequest[Future]): HttpRequest[Future] =
+      if (mounted && request.pq.startsWith("a&b"))
+        request.copy(pq = PathAndQuery.fromString(request.pq.mkString.stripPrefix(root.mkString)))
+      else request
+
     val service = spoonbillService(
       SpoonbillServiceConfig[Future, Int, Any](
         stateLoader = StateLoader.default(0),
         document = RendererAcceptanceDocuments.document(scenario, counters),
+        webSocketEnabled = scenario != "csp-polling",
+        contentSecurityPolicy = scenario match {
+          case "csp" | "csp-polling" | "csp-report" | "csp-eval" | "csp-live" =>
+            Some { nonce =>
+              val eval = if (scenario == "csp-eval") " 'unsafe-eval'" else ""
+              val policy = s"script-src 'self' ${nonce.source}$eval; object-src 'none'; base-uri 'self'"
+              if (scenario == "csp-report") ContentSecurityPolicy.reportOnly(policy)
+              else ContentSecurityPolicy.enforced(policy)
+            }
+          case "csp-live-strict" =>
+            Some(nonce => ContentSecurityPolicy.enforced(s"script-src ${nonce.source} 'strict-dynamic'"))
+          case _ => None
+        },
+        rootPath = root,
+        connectionLostWidget =
+          if (mounted) RendererAcceptanceDocuments.bootstrapNotice
+          else SpoonbillServiceConfig.defaultConnectionLostWidget[Context.Binding[Future, Int, Any]],
         router =
           if (scenario == "resume-unicode-query") unicodeQueryRouter(routeHold)
           else if (scenario == "resume-unicode") unicodeRouter(routeHold)
@@ -197,7 +236,7 @@ object RendererAcceptanceBrowserFixture {
     def output(source: Stream[Future, Bytes]): Stream[Future, Bytes] =
       if (fault == "truncate-names") source.map(truncateNames) else source
     def metadata: String =
-      s"""{"scenario":"$scenario","presetIds":$presetIds,"fault":"$fault","witnessesCollide":true,${counters.json},"routeWaits":${routeHold.waiting},"names":${RendererAcceptanceDocuments.Names.json}}"""
+      s"""{"scenario":"$scenario","presetIds":$presetIds,"fault":"$fault","witnessesCollide":true,${counters.json},"routeWaits":${routeHold.waiting},"storageExists":${storage.existsCalls.get()},"storageGets":${storage.gets.get()},"storageRemovals":${storage.removals.get()},"names":${RendererAcceptanceDocuments.Names.json}}"""
   }
 
   def main(args: Array[String]): Unit = {
@@ -240,11 +279,14 @@ object RendererAcceptanceBrowserFixture {
         } else if (path == "/fixture/release-route" && request.method == Request.Method.Post) {
           active.routeHold.release()
           HttpResponse.ok[Future]("released")
-        } else active.service.http(request)
+        } else {
+          val run = active
+          run.service.http(run.local(request))
+        }
       }
       def ws(request: WebSocketRequest[Future]): Future[WebSocketResponse[Future]] = {
         val run = active
-        run.service.ws(request).map(_.mapOutput(run.output))
+        run.service.ws(request.copy(httpRequest = run.local(request.httpRequest))).map(_.mapOutput(run.output))
       }
     }
     val server  = new AtomicReference[Option[ServerSocket.ServerSocketHandler[Future]]](None)

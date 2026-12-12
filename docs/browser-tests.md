@@ -63,6 +63,20 @@ departure fixture also destroys its loopback sockets and closes its server.
 Interrupting the runner signals only its active test process group. It does not
 stop unrelated browsers or services.
 
+## Guarded navigation
+
+```bash
+env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop . --no-write-lock-file --command \
+  bash scripts/test-guarded-navigation.sh
+```
+
+In Chromium and WebKit, navigate from stage 0 to stage 1 and go Back.
+The fixture delays the render for two seconds. A click while the old
+screen is visible must reach neither handler. The server must publish
+the new patch before confirming navigation, and the next click must run
+the stage 0 handler. A second case holds a real `evalJs` response across
+Back to check that the reply can still release the guarded action queue.
+
 ## Sensitive acknowledgement against the Scala service
 
 Spoonbill 7.0.0's explicit `NoUpdate` behavior and 8.0.1's handling of obsolete
@@ -155,11 +169,12 @@ test a WebSocket. In Chromium and WebKit:
 | `view-ends` | Every poll fails for longer than the idle timeout: the page reloads once and works |
 | `lost-state-lp`, `lost-state-ws` | The stored state of a page at `/orders/42` is gone before it connects, by long polling and by WebSocket: the page reloads once, shows its route, and a click runs its handler |
 | `unreadable-state-lp`, `unreadable-state-ws` | The stored state of a page at `/orders/42` is there before it connects, but reads as no state, as the Java codec answers for a stream whose serial version changed: the one poll of the page is told to reload, and a WebSocket page is told so over its first socket, never polls, and has a WebSocket again after its reload. The page reloads once, shows its route, and a click runs its handler |
-| `unreadable-reconnect-ws` | A WebSocket page at `/orders/42` works, its stored state then reads as no state, and its socket closes: the page reconnects by WebSocket, is told to reload over the first new socket, reloads once, never polls, shows its route, and a click runs its handler |
+| `lost-frame-ws`, `stale-held-ws` | Lose a DOM patch, reconnect and replay the missing frame, keeping the bridge, focus, selection and typed input. A click on the stale display runs no handler. A short break performs no new storage access. |
+| `view-ends-ws`, `unreadable-reconnect-ws` | After idle retirement, even if a stored row remains, the first reconnect reloads once by WebSocket and the page works at its route. |
 | `pause-heartbeat` | With the heartbeat on and its replies held, the page polls again at the limit, the next heartbeat is taken, and the page calls `Spoonbill.disconnect()`: it does not reload, keeps what the user typed, and works again after `Spoonbill.connect()` |
 | `back-pause` | Back is pressed while long polling is paused: `Spoonbill.connect()` reloads the page at the URL that Back went to, and a click runs the handler of that route |
 | `ws-connect` | `Spoonbill.connect()` on an open WebSocket: no second socket opens, the bridge is not built again, and a click runs one handler |
-| `ws-connect-decoding` | `Spoonbill.connect()` while the close of a WebSocket waits for its last frame to decode: no socket opens until the close has run, the bridge is built again, and a click goes out once |
+| `ws-connect-decoding` | A reconnect waits for the last frame to decode, reuses the bridge, and sends a click once |
 | `back-listener-pause` | Back is pressed and the application's own `popstate` listener, which runs first, calls `Spoonbill.disconnect()`: `Spoonbill.connect()` reloads the page at the URL that Back went to, and a click runs the handler of that route |
 | `eval-pause` | A command whose code calls `Spoonbill.disconnect()` returns its result during the pause: after `Spoonbill.connect()` the server gets the result once, well before its RPC timeout, and the page keeps what the user typed |
 | `history-click`, `history-click-pause` | Back is pressed, and its history event is held before it reaches the server. With `-pause`, the application's own `popstate` listener, which runs after Spoonbill's, calls `Spoonbill.disconnect()`, and the page calls `Spoonbill.connect()`: the history event is healthy, so the page resumes. A click on the old display runs no handler, also once the history event has arrived. The page reaches the route of Back, and once it has applied the completion of the navigation a click there runs its handler once. The page does not reload and keeps what the user typed |
@@ -249,6 +264,20 @@ env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --comm
   bash scripts/test-browser-auth.sh
 ```
 
+The memory suite runs twice, first with the default configuration, then with
+`--strict-csp` on the example's `Main`. The latter sets
+`script-src 'nonce-…' 'strict-dynamic'`. The password flow counts assignments to
+`window.kfg` and `window.Spoonbill` from before the first script. Sign-in and a
+cut WebSocket must each replace the head in the same document, leave both
+counts at one and allow a protected action after reconnect.
+
+The second-tab flow checks the policy and script tags in the actual recovery
+document before releasing the recovery POST. With the strict policy it also
+requests a separate recovery document and serves it in an isolated browser
+context with just the script nonce removed. The browser must block the script
+before it attempts recovery. Each original document, including the two
+recovery responses, must have a distinct nonce.
+
 Replacement delivery can use `/auth/complete` or checked `/auth/recover` when
 the predecessor closes before sending its completion control. Cookie-loss
 injection therefore captures one real 204/new HttpOnly cookie on either path.
@@ -279,6 +308,10 @@ it from the default shell; it starts the `.#browser` shell itself:
 env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --command \
   bash scripts/test-zio-http-browser-auth.sh
 ```
+
+The fixture enforces the user guide's example policy. The runner matches
+the initial navigation's header nonce to both scripts in that response body
+before looking at the live view, where a reset replaces the scripts.
 
 The fixture submits an invalid password before the valid one, inserting an error
 banner before the setup controls. It checks that the authentication reconnect
