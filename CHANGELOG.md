@@ -45,6 +45,10 @@
   view if the reporter threw while logging a disconnect or reporting a
   connection error. Spoonbill now retires the view even if either report
   throws a nonfatal exception.
+- **Idle timeouts.** A custom reporter throwing a nonfatal exception while
+  logging timer creation or reset could close an active unguarded page at
+  its original idle deadline. WebSocket activity and long-polling progress
+  now keep the view alive even when logging fails.
 
 ## 14.0.1 — 2026-12-12
 
