@@ -1,6 +1,6 @@
 package spoonbill
 
-import java.io.File
+import java.io.{File, NotSerializableException}
 import java.nio.file.Files
 import java.util.UUID
 import org.scalatest.flatspec.AnyFlatSpec
@@ -43,6 +43,28 @@ class DevModeFileNamesSpec extends AnyFlatSpec with Matchers {
         await(await(read.get(id.deviceId, id.sessionId)).read[String](Id.TopLevel)) shouldBe Some(id.sessionId.value)
       }
     finally ids.foreach(id => deleteSessionDirectory(id))
+  }
+
+  it should "keep the last saved state when the next state cannot be serialized" in withDevMode {
+    val id      = views("failed-update").head
+    val storage = new StateStorage.DefaultStateStorage[Future, String](10)
+    try {
+      val manager = await(storage.create(id.deviceId, id.sessionId, "saved"))
+      intercept[NotSerializableException](await(manager.write(Id.TopLevel, new Object)))
+      val restarted = new StateStorage.DefaultStateStorage[Future, String](10)
+      val restored  = await(restarted.get(id.deviceId, id.sessionId))
+      await(restored.read[String](Id.TopLevel)) shouldBe Some("saved")
+    } finally deleteSessionDirectory(id)
+  }
+
+  it should "allow a retry when the first state cannot be serialized" in withDevMode {
+    val id      = views("failed-create").head
+    val storage = new StateStorage.DefaultStateStorage[Future, AnyRef](10)
+    try {
+      intercept[NotSerializableException](await(storage.create(id.deviceId, id.sessionId, new Object)))
+      val retried = await(storage.create(id.deviceId, id.sessionId, "saved"))
+      await(retried.read[String](Id.TopLevel)) shouldBe Some("saved")
+    } finally deleteSessionDirectory(id)
   }
 
   it should "keep the render files of views whose ids differ only in case or a final period apart" in withDevMode {

@@ -116,8 +116,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
     def cancel(): F[Unit] = incoming.cancel().recover { case _ => () }.flatMap(_ => signal())
   }
   private def attempt(operation: => F[Unit]): F[Unit] = Effect[F].delayAsync(operation).recover { case error =>
-    config.reporter.error("Guarded session cleanup failed", error)
-    ()
+    service.reportCleanupFailure("Guarded session cleanup failed", error)
   }
   private def deny(error: Throwable): F[Unit] =
     Effect[F]
@@ -233,8 +232,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
           }) *> cleanupStorage.filter(_ => GuardedSessionMachine.ownsStorage(lifecycle.get())).fold(Effect[F].unit) { storage =>
             Effect[F].delay(storage.remove(qsid.deviceId, qsid.sessionId)).recover { case error =>
               recordRemovalFailure(qsid)
-              config.reporter.error("Guarded storage cleanup failed; retry required before restoration", error)
-              ()
+              service.reportCleanupFailure("Guarded storage cleanup failed; retry required before restoration", error)
             }
           }
         case Stage.RemoveApplication => attempt(apps.remove(qsid))
