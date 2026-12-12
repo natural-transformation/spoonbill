@@ -41,6 +41,10 @@
   holds its state. A reload can lose unsent edits. Route the initial render
   and reconnects to the same service instance to preserve continuity.
   Guarded pages and older clients keep their existing behavior.
+- **Legacy disconnects.** In 14.0.1, a reconnect could attach to a stale
+  view if the reporter threw while logging a disconnect or reporting a
+  connection error. Spoonbill now retires the view even if either report
+  throws a nonfatal exception.
 
 ## 14.0.1 — 2026-12-12
 

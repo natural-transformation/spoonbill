@@ -141,7 +141,9 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
       val invoked = new AtomicBoolean(false)
       def invokeOnce(reason: String): Either[Throwable, Unit] => Unit = (x: Either[Throwable, Unit]) =>
         if (invoked.compareAndSet(false, true)) {
-          config.reporter.debug(s"Session $qsid closed due $reason")
+          // Only the winner can complete the close signal.
+          try config.reporter.debug(s"Session $qsid closed due $reason")
+          catch { case scala.util.control.NonFatal(_) => () }
           cb(x)
         }
 
@@ -185,9 +187,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
     consumed
       .recover {
         case _: CancellationException => ()
-        case error =>
-          config.reporter.error("Legacy connection closed with an error", error)
-          ()
+        case error => service.reportCleanupFailure("Legacy connection closed with an error", error)
       }
       .flatMap(_ => Effect[F].delay(transition(LegacySessionMachine.Event.ConnectionClosed)))
       // Retire only when this attach has registered the view or rolled it
