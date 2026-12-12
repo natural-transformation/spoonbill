@@ -267,6 +267,38 @@ class SessionsServiceSpec extends AnyFlatSpec with Matchers {
     checkLegacyRetirement(throwOnError = true)
   }
 
+  it should "retire a legacy view when reporting the connection failure throws" in {
+    val message  = "Legacy connection closed with an error"
+    val reporter = new StoredStateFixture.Recording(_ == message)
+    checkLegacyDisconnect(reporter, _.failUnsafe(new IllegalStateException("Synthetic transport failure")))
+    reporter.errors should contain(message)
+  }
+
+  it should "retire a legacy view when logging the close signal throws" in {
+    val reporter = new StoredStateFixture.Recording(_.contains("closed due"))
+    checkLegacyDisconnect(reporter, input => await(input.stop()))
+    reporter.debugs.count(_.contains("closed due")) shouldBe 1
+  }
+
+  private def checkLegacyDisconnect(
+    reporter: StoredStateFixture.Recording,
+    disconnect: Queue[Future, String] => Unit
+  ): Unit = {
+    val repository = new StoredStateFixture.Repository
+    val fixture    = new StoredStateFixture.Fixture(Some(repository.storage), reporter = reporter)
+    val incoming   = Queue[Future, String]()
+    fixture.render("/orders/42")
+    await(fixture.attach(incoming.stream)) shouldBe a[SessionStart.Attached[?]]
+    fixture.registered shouldBe true
+    repository.rows should not be empty
+
+    disconnect(incoming)
+    fixture.worker.drain()
+    fixture.registered shouldBe false
+    repository.rows shouldBe empty
+    await(fixture.attach()) shouldBe SessionStart.Reload()
+  }
+
   private def checkLegacyRetirement(throwOnError: Boolean): Unit = {
     val worker                        = new Worker
     val reports                       = new Reports
