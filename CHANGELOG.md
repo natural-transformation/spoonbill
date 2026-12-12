@@ -31,6 +31,13 @@
   The widget decoder still interprets literal character references such as
   `&lt;` inside CSS strings.
 
+## 14.0.1 — 2026-12-12
+
+This patch fixes session cleanup and storage and corrects the ZIO error
+mapping examples. Upgrade all Spoonbill modules together. Upgrading from
+14.0.0 requires no database changes. If you copied the custom ZIO mapping,
+update both conversions as described below.
+
 ### Fixes
 
 - **Development mode.** If the new state cannot be serialized, the last

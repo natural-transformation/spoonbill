@@ -15,7 +15,7 @@ not deployment defaults.
 For multiple live web nodes and rolling handoff, use the explicit
 [shared PostgreSQL mode and presentation projection](clustered-browser-authentication.md).
 Explicit exclusive mode retains its single-owner deployment contract.
-The installation below targets Spoonbill **14.0.0**.
+The installation below targets Spoonbill **14.0.1**.
 Use matching versions for all Spoonbill modules and recompile application
 integrations when upgrading.
 

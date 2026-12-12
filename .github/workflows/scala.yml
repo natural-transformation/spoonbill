@@ -165,6 +165,11 @@ jobs:
         env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop . --no-write-lock-file --command \
           bash scripts/test-sensitive-acknowledgement.sh
 
+    - name: Test guarded navigation with a delayed render and a pending browser call
+      run: |
+        env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop . --no-write-lock-file --command \
+          bash scripts/test-guarded-navigation.sh
+
     - name: Test renderer acceptance against the standalone Scala service
       run: |
         env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop . --no-write-lock-file --command \
