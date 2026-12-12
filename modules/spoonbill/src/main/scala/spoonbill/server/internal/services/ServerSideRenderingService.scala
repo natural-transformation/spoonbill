@@ -19,7 +19,7 @@ package spoonbill.server.internal.services
 import spoonbill.Qsid
 import spoonbill.effect.Effect
 import spoonbill.effect.syntax._
-import spoonbill.server.{HttpRequest, HttpResponse, SpoonbillServiceConfig}
+import spoonbill.server.{HttpRequest, HttpResponse, ScriptNonce, SpoonbillServiceConfig}
 import spoonbill.server.internal.{Cookies, Html5RenderContext}
 import spoonbill.web.{Headers, PathAndQuery}
 import spoonbill.web.Response.Status
@@ -33,17 +33,22 @@ private[spoonbill] final class ServerSideRenderingService[F[_]: Effect, S, M](
   def canBeRendered(pq: PathAndQuery): Boolean =
     config.router.toState.isDefinedAt(pq)
 
-  def serverSideRenderedPage(request: HttpRequest[F]): F[HttpResponse[F]] =
+  def serverSideRenderedPage(request: HttpRequest[F], nonce: Option[ScriptNonce] = None): F[HttpResponse[F]] =
     sessionsService.initSession(request).flatMap { qsid =>
-      sessionsService.renderPage(qsid, request)(state => renderResponse(qsid, request, state))
+      sessionsService.renderPage(qsid, request)(state => renderResponse(qsid, request, state, nonce))
     }
 
-  private def renderResponse(qsid: Qsid, request: HttpRequest[F], state: S): F[HttpResponse[F]] =
+  private def renderResponse(
+    qsid: Qsid,
+    request: HttpRequest[F],
+    state: S,
+    nonce: Option[ScriptNonce]
+  ): F[HttpResponse[F]] =
     for {
       // Check access before constructing or rendering the document.
       _ <- config.sessionMode.accessControl.fold(Effect[F].unit)(_.authorizeHttp(request, state))
       rc     = new Html5RenderContext[F, S, M](config.presetIds)
-      proxy  = pageService.setupStatelessProxy(rc, qsid)
+      proxy  = pageService.setupStatelessProxy(rc, qsid, nonce)
       _      = rc.builder.append("<!DOCTYPE html>\n")
       _      = config.document(state)(proxy)
       rendered = rc.mkString

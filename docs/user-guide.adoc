@@ -22,7 +22,8 @@ This guide describes *Spoonbill {version}*, built with Scala {scala-version}.
 The repository's Nix environment supplies JDK 21. Maven coordinates use the
 organization `com.natural-transformation` and Scala 3 artifacts. Scala packages
 and source directories are named `spoonbill`. Source links below are pinned to
-the release tag.
+the release tag. The section on <<content-security-policy,Content Security Policy>>
+describes the upcoming 15.0 release.
 
 Presentation state is distinct from domain storage and authentication authority.
 The browser remains an untrusted input source. For account-bearing applications,
@@ -882,8 +883,11 @@ Web Components can provide custom browser behavior while Scala owns application
 state. Preserve the boundaries of renderer-managed nodes and custom-element-owned
 DOM. See {code}examples/web-component/src/main/scala/WebComponentExample.scala[the Web Component example].
 
-`access.evalJs(code)` evaluates client JavaScript and returns its JSON result;
-Promise results are awaited. The `js` interpolator can refer to framework
+`access.evalJs(code)` evaluates a JavaScript string in the browser and returns
+its JSON result, awaiting Promises. Each enforced Content Security Policy
+that restricts evaluation through `script-src`, or its `default-src` fallback,
+must allow `'unsafe-eval'` for this call to work. A script nonce alone cannot
+grant that permission. The `js` interpolator can refer to framework
 `ElementId` values. Treat evaluated code as trusted application code, validate
 returned values, and do not concatenate untrusted input into executable strings.
 
@@ -1106,6 +1110,105 @@ equality or an empty DOM diff to bypass publication of changed handlers.
 Classpath resources under `static` are served beneath the service's static path,
 such as `/static/` at the root mount. Use appropriate external hosting for large
 assets. See {code}modules/spoonbill/src/main/scala/spoonbill/server/SpoonbillServiceConfig.scala[service settings].
+
+[[content-security-policy]]
+=== Content Security Policy
+
+Starting with Spoonbill 15.0, you can drop `'unsafe-inline'` from your script
+policy and still start the client. Import `spoonbill.server.ContentSecurityPolicy`
+and pass this argument to `SpoonbillServiceConfig` after upgrading all modules
+and recompiling.
+
+[source,scala]
+----
+contentSecurityPolicy = Some { nonce =>
+  ContentSecurityPolicy.enforced(
+    s"script-src 'self' ${nonce.source}; object-src 'none'; base-uri 'self'")
+}
+----
+
+The default is `None`. When enabled, Spoonbill calls the function once per HTML
+response with a fresh `ScriptNonce`. Its `source` includes the quotes required
+by the policy. Spoonbill puts the corresponding `value` on the inline
+configuration and client bundle, or on the single script in a session recovery
+page. Static assets, bridge requests and your own `http` responses bypass this
+option. A history change through `changePageUrl` keeps the document's policy.
+A reload gets a new nonce and policy.
+
+Use `ContentSecurityPolicy.enforced(text)` for `Content-Security-Policy`,
+`reportOnly(text)` for `Content-Security-Policy-Report-Only`, or
+`both(enforced, reportOnly)` to send one of each with the same nonce.
+The factories require nonblank printable ASCII header values. Your
+application is responsible for directive names and meaning. If the builder
+throws, the request fails before session preparation. You can exercise the
+builder with `ScriptNonce.random()` in application tests.
+
+==== Which scripts run
+
+The browser uses `script-src-elem`, falling back to `script-src` and then
+`default-src`. Put the nonce source in the effective directive.
+`script-src-elem 'none'` blocks startup even if `script-src` includes the
+nonce. Each enforced policy must allow startup independently. A proxy adding
+`object-src 'none'` leaves scripts alone, while a second `script-src 'self'`
+blocks the inline configuration. An additional policy cannot relax the first.
+See the https://www.w3.org/TR/CSP3/[Content Security Policy specification].
+
+Spoonbill supplies no nonce to application markup or live frames. The example
+allows same-origin script files and blocks application inline scripts both on
+page load and during live updates. Move inline code to a same-origin file
+where appropriate.
+
+With `script-src 'nonce-…' 'strict-dynamic'`, the tested Chromium and WebKit
+builds blocked both inline application scripts and same-origin application
+files in the initial HTML. When the trusted Spoonbill client created new
+script elements during a live update, both the inline script and the
+same-origin file ran without a nonce. Review the script contents and URLs
+your views can create before enabling `'strict-dynamic'`. A full view reset
+builds inert copies of HTML script elements, so it does not run them again.
+
+The example blocks event-handler attributes and `javascript:` URLs. Neither
+can use a script element's nonce. The separate `script-src-attr` directive
+can govern handler attributes. For `evalJs`, the browser checks each enforced
+policy's `script-src` or, if absent, `default-src`. When either applies,
+string evaluation needs `'unsafe-eval'`. Under the example policy the server
+receives a prompt failure. A policy with only `script-src-elem` or a report-only
+policy by itself leaves evaluation available.
+
+==== Connections and styles
+
+Check that each enforced policy allows the bridge. In the tested Chromium
+and WebKit builds on loopback HTTP, `connect-src 'self'` allowed both
+WebSocket and long polling. A second policy of `connect-src 'none'` let both
+scripts start but prevented either transport from connecting. Test the
+actual origins and protocols used by your deployment.
+
+For session recovery, allow the page to POST to `auth/recover` and open a
+WebSocket to `auth/activate` under the application's mount path. Both use
+the page's own host and are subject to `connect-src` or its `default-src`
+fallback. The *Sign in again* button submits a form to `auth/logout`.
+If you set `form-action`, allow that same-origin POST. With `form-action 'none'`
+the button cannot submit. This directive has no `default-src` fallback.
+
+The example leaves styles unrestricted. For style attributes in the rendered
+page and connection-lost notice the browser checks `style-src-attr`, then
+`style-src`, then `default-src`. With `default-src 'self'`, the tested browsers
+allowed these attributes with `style-src-attr 'unsafe-inline'`. Later updates
+through the DOM style object still worked with attributes blocked. A stylesheet
+element uses `style-src-elem`, then `style-src`, then `default-src`.
+
+==== Reporting
+
+Try a report-only policy before enforcing it. In Chromium and WebKit tests,
+both an application inline script without a nonce and string evaluation ran
+under report-only. Both browsers raised a violation event for the script.
+Only Chromium raised one for evaluation.
+
+Your application chooses the reporting destination. For `report-to`, supply
+`Reporting-Endpoints` through your HTTP layer. In loopback HTTP trials both
+browsers sent reports to `report-uri`. For `report-to`, WebKit delivered a
+report and none arrived from Chromium within six seconds. Delivery can vary
+with the browser and deployment. Treat reports as sensitive because they can
+include the original policy and the response nonce.
 
 === Connections and operations
 

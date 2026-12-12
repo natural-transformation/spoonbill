@@ -11,6 +11,7 @@
 | History events of an unguarded view, their confirmation, or the URL that a render sends | [0007 — An unguarded view confirms a navigation once its route is published](0007-navigation-confirmation.md) |
 | Browser authority models, provider conformance, JDBC lock order or the V8 schema | [0008 — Browser authority and provider boundaries](0008-domain-context-map.md) |
 | A decision of the pure core, its invariants, its Lean model or the check of the Scala code against the models | [0009 — Formal verification of the pure core (proposed)](0009-formal-verification-of-the-core.md) |
+| Page policy, startup scripts or session recovery scripts | [0010 — Only Spoonbill's scripts receive the page nonce](0010-page-script-nonces.md) |
 
 For application code migrating from `FutureEffect`, see the
 [Future instance guide](../effect-future-instances.md).

@@ -127,7 +127,8 @@ package object server {
       postService,
       ssrService,
       authenticationService,
-      config.sessionMode.accessControl.nonEmpty
+      config.sessionMode.accessControl.nonEmpty,
+      config.contentSecurityPolicy
     )
   }
 

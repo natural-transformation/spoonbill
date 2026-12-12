@@ -9,12 +9,13 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
-import spoonbill.Router
+import spoonbill.{Context, Router}
 import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Reporter, Stream}
 import spoonbill.http.io.ServerSocket
 import spoonbill.server.{
+  ContentSecurityPolicy,
   HttpRequest,
   HttpResponse,
   spoonbillService,
@@ -180,10 +181,36 @@ object RendererAcceptanceBrowserFixture {
     val routeHold = new RouteHold
     private val unicode = scenario == "resume-unicode" || scenario == "resume-unicode-query"
     private val resume  = scenario == "resume" || scenario == "resume-heartbeat" || scenario == "resume-long" || unicode
+    private val mounted = scenario == "bootstrap"
+    private val root    = if (mounted) PathAndQuery.Root / "a&b" else PathAndQuery.Root
+
+    // Like a reverse proxy, strip the public prefix once, for both HTTP and upgrades.
+    def local(request: HttpRequest[Future]): HttpRequest[Future] =
+      if (mounted && request.pq.startsWith("a&b"))
+        request.copy(pq = PathAndQuery.fromString(request.pq.mkString.stripPrefix(root.mkString)))
+      else request
+
     val service = spoonbillService(
       SpoonbillServiceConfig[Future, Int, Any](
         stateLoader = StateLoader.default(0),
         document = RendererAcceptanceDocuments.document(scenario, counters),
+        webSocketEnabled = scenario != "csp-polling",
+        contentSecurityPolicy = scenario match {
+          case "csp" | "csp-polling" | "csp-report" | "csp-eval" | "csp-live" =>
+            Some { nonce =>
+              val eval = if (scenario == "csp-eval") " 'unsafe-eval'" else ""
+              val policy = s"script-src 'self' ${nonce.source}$eval; object-src 'none'; base-uri 'self'"
+              if (scenario == "csp-report") ContentSecurityPolicy.reportOnly(policy)
+              else ContentSecurityPolicy.enforced(policy)
+            }
+          case "csp-live-strict" =>
+            Some(nonce => ContentSecurityPolicy.enforced(s"script-src ${nonce.source} 'strict-dynamic'"))
+          case _ => None
+        },
+        rootPath = root,
+        connectionLostWidget =
+          if (mounted) RendererAcceptanceDocuments.bootstrapNotice
+          else SpoonbillServiceConfig.defaultConnectionLostWidget[Context.Binding[Future, Int, Any]],
         router =
           if (scenario == "resume-unicode-query") unicodeQueryRouter(routeHold)
           else if (scenario == "resume-unicode") unicodeRouter(routeHold)
@@ -252,11 +279,14 @@ object RendererAcceptanceBrowserFixture {
         } else if (path == "/fixture/release-route" && request.method == Request.Method.Post) {
           active.routeHold.release()
           HttpResponse.ok[Future]("released")
-        } else active.service.http(request)
+        } else {
+          val run = active
+          run.service.http(run.local(request))
+        }
       }
       def ws(request: WebSocketRequest[Future]): Future[WebSocketResponse[Future]] = {
         val run = active
-        run.service.ws(request).map(_.mapOutput(run.output))
+        run.service.ws(request.copy(httpRequest = run.local(request.httpRequest))).map(_.mapOutput(run.output))
       }
     }
     val server  = new AtomicReference[Option[ServerSocket.ServerSocketHandler[Future]]](None)

@@ -4,6 +4,7 @@
 // The raw-socket ZioHttpKeepAliveSpec is the strict same-connection proof;
 // browsers may choose different connections.
 const assert = require('node:assert/strict');
+const {checkPagePolicy} = require('./browser-page-policy.cjs');
 
 assert.ok(process.env.PLAYWRIGHT_DRIVER_PATH, 'Use nix develop .#browser');
 assert.ok(process.env.SPOONBILL_AUTH_ORIGIN, 'Start the fixture through scripts/test-zio-http-browser-auth.sh');
@@ -126,7 +127,7 @@ async function exercise(browser, engine, first) {
 
     const firstSocket = nextSocket();
     phase = 'initial-http';
-    assert.equal((await page.goto(origin + '/')).status(), 200);
+    await checkPagePolicy(await page.goto(origin + '/'), 'example');
     await firstSocket;
     phase = 'initial-ready'; await ready();
     const firstView = new URL(sockets[0].url).pathname;

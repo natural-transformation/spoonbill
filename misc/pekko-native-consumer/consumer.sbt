@@ -1,6 +1,6 @@
 scalaVersion := sys.props.getOrElse("spoonbill.scala.version", "3.3.9")
 
-val spoonbillVersion = sys.props.getOrElse("spoonbill.version", "14.0.1-SNAPSHOT")
+val spoonbillVersion = sys.props.getOrElse("spoonbill.version", "15.0.0-SNAPSHOT")
 val pekkoVersion = sys.props.getOrElse("pekko.version", "2.0.0")
 val pekkoHttpVersion = sys.props.getOrElse("pekko.http.version", "2.0.1")
 
