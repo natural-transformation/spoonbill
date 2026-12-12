@@ -70,7 +70,7 @@ def originSamples : List OriginSample :=
     "https://127.1", "https://256.1.1.1", "https://1.2.3", "https://app.123",
     -- A last label that starts with a digit and is no number: a browser sends it as written.
     "https://host.3com", "https://host.0a", "https://host.1a", "https://3com",
-    -- IPv6 addresses that are not in the shortest form, with a zone or an IPv4 part.
+    -- Canonical IPv6 addresses and other inputs, including a zone or an IPv4 part.
     "https://[0:0:0:0:0:0:0:1]", "https://[::01]", "https://[2001:DB8::1]", "https://[::ffff:1.2.3.4]",
     "https://[fe80::1%25eth0]", "https://[2001:db8::1]", "https://[::]", "https://[1::2::3]", "https://[]",
     "https://[::1", "https://[::1]x", "https://[::1]:",
@@ -85,7 +85,7 @@ def originLabels : List String :=
     "0x10", "0xg", "xn--a", "xn--bcher-kva", String.mk (List.replicate 63 'a'), String.mk (List.replicate 64 'a'),
     "A", "a_b", "-a", ""]
 
-/-- IPv6 hosts: shortest forms, other spellings of the same groups, and texts that read as no groups. -/
+/-- IPv6 hosts include canonical forms, other spellings of the same groups and invalid inputs. -/
 def ipv6Hosts : List String :=
   ["[::]", "[::1]", "[1::]", "[1::2]", "[1:0:0:2::3]", "[1::2:0:0:3]", "[1:2:3:4:5:6:7:8]", "[1:0:2:0:3:0:4:0]",
     "[ffff::]", "[2001:db8::1]", "[1:0:2:3:4:5:6:7]", "[1::2:3:4:5:6:7]", "[1:0:0:2:0:0:0:3]", "[0:0:0:0:0:0:0:1]",
