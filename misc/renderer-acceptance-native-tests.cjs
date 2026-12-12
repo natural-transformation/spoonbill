@@ -21,7 +21,10 @@ function selection(name, all) {
 }
 const engines = selection('SPOONBILL_F2_ENGINES', ['chromium', 'webkit']);
 const idModes = selection('SPOONBILL_F2_ID_MODES', ['plain', 'preset']);
-const policies = {'csp': 'example', 'csp-polling': 'example', 'csp-report': 'report-only', 'csp-eval': 'eval'};
+const policies = {
+  'csp': 'example', 'csp-polling': 'example', 'csp-report': 'report-only', 'csp-eval': 'eval',
+  'csp-live': 'example', 'csp-live-strict': 'strict'
+};
 const cases = selection('SPOONBILL_F2_SCENARIOS', [...Object.keys(scenarios), 'bootstrap', ...Object.keys(policies)]);
 const fault = selection('SPOONBILL_F2_FAULT', ['none', 'truncate-names'])[0];
 
@@ -159,13 +162,37 @@ async function checkBootstrap(page, ids) {
   assert.notEqual(await colour('entity'), styled);
 }
 
+async function checkApplicationScripts(page, mode, updated) {
+  // The parser finishes the initial pair before load. The live inline script
+  // is inserted synchronously before the client requests the new file.
+  if (updated) await page.waitForFunction(() => window.__f2Runs.includes('live-file'));
+  const actual = await page.evaluate(() => {
+    const scripts = [...document.querySelectorAll('body script')];
+    return {
+      scripts: scripts.map(script => script.getAttribute('src') ?? script.textContent),
+      hasNonce: scripts.some(script => script.hasAttribute('nonce') || script.nonce),
+      runs: window.__f2Runs
+    };
+  });
+  const scripts = ["window.__f2Runs.push('initial-inline')", '/static/f2-initial.js'];
+  const runs = mode === 'example' ? ['initial-file'] : [];
+  if (updated) {
+    scripts.push("window.__f2Runs.push('live-inline')", '/static/f2-live.js');
+    if (mode === 'strict') runs.push('live-inline');
+    runs.push('live-file');
+  }
+  assert.deepEqual(actual, {scripts, hasNonce: false, runs});
+}
+
 async function checkPolicy(page, scenario) {
   const mode = policies[scenario];
   const polling = scenario === 'csp-polling';
-  let sockets = 0, polls = 0, posts = 0;
+  const live = scenario.startsWith('csp-live');
+  let sockets = 0, polls = 0, posts = 0, loads = 0;
   // The first poll can signal ready before a later LISTEN_EVENT frame
   // installs the click handler. Observe the actual registration on each load.
   await page.addInitScript(() => {
+    window.__f2Runs = [];
     const add = document.addEventListener;
     document.addEventListener = function (...args) {
       add.apply(this, args);
@@ -175,6 +202,7 @@ async function checkPolicy(page, scenario) {
       }
     };
   });
+  page.on('load', () => loads++);
   page.on('websocket', () => sockets++);
   page.on('request', request => {
     const path = new URL(request.url()).pathname;
@@ -183,8 +211,10 @@ async function checkPolicy(page, scenario) {
   });
 
   async function checkDocument(response) {
-    await checkPagePolicy(response, mode, false, 'window.__f2Marker=true');
+    const {html} = await checkPagePolicy(response, mode, false, live ? 2 : 1);
     await page.waitForFunction(() => window.Spoonbill?.ready === true && window.__f2Listening === true);
+    if (live) return checkApplicationScripts(page, mode, false);
+    assert.ok(/<script\b[^>]*>window\.__f2Marker=true<\/script>/.test(html), 'Missing application marker');
     assert.equal(await page.evaluate(() => window.__f2Marker === true), mode === 'report-only');
   }
 
@@ -195,6 +225,11 @@ async function checkPolicy(page, scenario) {
   assert.equal(sockets, polling ? 0 : 1);
   assert.equal(polls > 0, polling);
   assert.equal(posts > 0, polling);
+  if (live) {
+    await checkApplicationScripts(page, mode, true);
+    assert.equal(loads, 1, 'The same document must receive the live update');
+    return;
+  }
 
   await page.click('#eval');
   const status = await waitStatus(page.context(), s => s.evals.length > 0, 'evalJs must return promptly');

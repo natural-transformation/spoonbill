@@ -23,7 +23,7 @@ object RendererAcceptanceDocuments {
   val scenarios: Set[String] =
     Set(
       "long-names", "collisions", "encoding", "first-patch", "bootstrap",
-      "csp", "csp-polling", "csp-report", "csp-eval",
+      "csp", "csp-polling", "csp-report", "csp-eval", "csp-live", "csp-live-strict",
       "resume", "resume-heartbeat", "resume-long", "resume-unicode", "resume-unicode-query"
     )
 
@@ -302,6 +302,15 @@ object RendererAcceptanceDocuments {
           script("window.__f2Marker=true"),
           p(id := "stage", stage.toString),
           evalButton(run, "eval", "40 + 2")
+        )
+      // The parser loads the first pair. A click makes the real client insert the second pair.
+      case "csp-live" | "csp-live-strict" =>
+        div(
+          script("window.__f2Runs.push('initial-inline')"),
+          script(src := "/static/f2-initial.js"),
+          p(id := "stage", stage.toString),
+          when(stage > 0)(script("window.__f2Runs.push('live-inline')")),
+          when(stage > 0)(script(src := "/static/f2-live.js"))
         )
       case "resume"      => resume(run, stage)
       // The same page, with a short heartbeat (see the fixture).

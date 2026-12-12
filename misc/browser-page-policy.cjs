@@ -23,7 +23,7 @@ async function checkPolicyHeader(response, mode) {
 }
 
 const seen = new Set();
-async function checkPagePolicy(response, mode, recovery = false, marker) {
+async function checkPagePolicy(response, mode, recovery = false, applicationScriptCount = 0) {
   assert.equal(response.status(), 200);
   assert.match(response.headers()['cache-control'], /(?:^|,\s*)no-store(?:,|$)/);
   const nonce = await checkPolicyHeader(response, mode);
@@ -33,12 +33,10 @@ async function checkPagePolicy(response, mode, recovery = false, marker) {
   }
   const html = await response.text();
   const scripts = html.match(/<script\b[^>]*>/gi) ?? [];
-  if (marker !== undefined) {
-    const application = scripts.pop();
-    assert.ok(application && html.includes(application + marker + '</script>'), 'Missing application marker');
-    assert.ok(!/\snonce\b/i.test(application), 'Application scripts must not inherit the framework nonce');
-  }
-  assert.equal(scripts.length, recovery ? 1 : 2);
+  const frameworkCount = recovery ? 1 : 2;
+  assert.equal(scripts.length, frameworkCount + applicationScriptCount);
+  for (const tag of scripts.splice(frameworkCount))
+    assert.ok(!/\snonce\b/i.test(tag), 'Application scripts must not inherit the framework nonce');
   const file = recovery ? '/auth/replacement-bootstrap.js' : '/static/spoonbill-client.min.js';
   assert.ok(scripts.at(-1).includes(` src="${file}"`), 'Missing framework script');
   if (!recovery) assert.ok(html.includes(scripts[0] + "window['kfg']="), 'Missing configuration script');

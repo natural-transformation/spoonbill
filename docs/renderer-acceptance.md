@@ -92,6 +92,11 @@ These scenarios also run in both engines and with both id modes.
 - `csp-report` uses that policy in report-only mode. The marker runs and
   `evalJs` succeeds. In `csp-eval` the enforced policy additionally allows
   `'unsafe-eval'`. The marker remains blocked and `evalJs` succeeds.
+- `csp-live` and `csp-live-strict` check application scripts in the original
+  HTML and in a live update triggered by a click. No application script gets
+  the nonce. With the example policy, only the same-origin files run. With
+  `script-src 'nonce-…' 'strict-dynamic'`, the browser blocks both original
+  scripts and runs both the inline script and the file added by the update.
 
 ## Discovered defect: preset ids and text after an element (fixed)
 

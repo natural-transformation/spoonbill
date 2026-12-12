@@ -14,13 +14,14 @@
   `SpoonbillServiceConfig` constructor, `apply` and `copy`. Old binaries can
   fail with `NoSuchMethodError`. Ordinary construction still works after
   recompilation. Add a 24th field to positional pattern matches and update
-  code that expects `productArity` to be 23. Both this change and the notice
-  migration below are for 15.0 and are excluded from 14.0.1.
-
+  code that expects `productArity` to be 23.
 - **Mount paths and connection-lost notices.** Spoonbill now escapes both
   values in the page's configuration script. An apostrophe or line break in
   a notice no longer prevents startup, and a mount such as `/a&b/` reaches
   the client intact. The default configuration keeps its original bytes.
+  Markup characters in notice text now display as typed. For example,
+  `<b>Offline</b>` shows the tags. To make the word bold, build a `b`
+  element in `connectionLostWidget`.
   Remove any JavaScript escaping you added to `connectionLostWidget`, even
   with Content Security Policy disabled. Supply the actual text and keep
   escapes required by CSS. For example, as characters passed to the renderer,

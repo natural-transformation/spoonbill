@@ -1154,13 +1154,18 @@ nonce. Each enforced policy must allow startup independently. A proxy adding
 blocks the inline configuration. An additional policy cannot relax the first.
 See the https://www.w3.org/TR/CSP3/[Content Security Policy specification].
 
-The example allows same-origin script files and blocks application inline
-scripts in the original document and in live updates. Move inline code to a
-same-origin file where appropriate. Under `script-src 'nonce-…' 'strict-dynamic'`,
-even application files loaded by the HTML parser need explicit authorization.
-A trusted script can load further scripts at runtime. Spoonbill supplies no
-nonce to application markup or live frames. A view reset creates inert copies
-of the startup scripts and does not run them again.
+Spoonbill supplies no nonce to application markup or live frames. The example
+allows same-origin script files and blocks application inline scripts both on
+page load and during live updates. Move inline code to a same-origin file
+where appropriate.
+
+With `script-src 'nonce-…' 'strict-dynamic'`, the tested Chromium and WebKit
+builds blocked both inline application scripts and same-origin application
+files in the initial HTML. When the trusted Spoonbill client created new
+script elements during a live update, both the inline script and the
+same-origin file ran without a nonce. Review the script contents and URLs
+your views can create before enabling `'strict-dynamic'`. A full view reset
+builds inert copies of HTML script elements, so it does not run them again.
 
 The example blocks event-handler attributes and `javascript:` URLs. Neither
 can use a script element's nonce. The separate `script-src-attr` directive
@@ -1177,6 +1182,13 @@ and WebKit builds on loopback HTTP, `connect-src 'self'` allowed both
 WebSocket and long polling. A second policy of `connect-src 'none'` let both
 scripts start but prevented either transport from connecting. Test the
 actual origins and protocols used by your deployment.
+
+For session recovery, allow the page to POST to `auth/recover` and open a
+WebSocket to `auth/activate` under the application's mount path. Both use
+the page's own host and are subject to `connect-src` or its `default-src`
+fallback. The *Sign in again* button submits a form to `auth/logout`.
+If you set `form-action`, allow that same-origin POST. With `form-action 'none'`
+the button cannot submit. This directive has no `default-src` fallback.
 
 The example leaves styles unrestricted. For style attributes in the rendered
 page and connection-lost notice the browser checks `style-src-attr`, then

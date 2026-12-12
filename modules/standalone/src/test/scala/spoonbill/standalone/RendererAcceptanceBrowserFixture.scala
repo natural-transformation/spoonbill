@@ -184,13 +184,15 @@ object RendererAcceptanceBrowserFixture {
         document = RendererAcceptanceDocuments.document(scenario, counters),
         webSocketEnabled = scenario != "csp-polling",
         contentSecurityPolicy = scenario match {
-          case "csp" | "csp-polling" | "csp-report" | "csp-eval" =>
+          case "csp" | "csp-polling" | "csp-report" | "csp-eval" | "csp-live" =>
             Some { nonce =>
               val eval = if (scenario == "csp-eval") " 'unsafe-eval'" else ""
               val policy = s"script-src 'self' ${nonce.source}$eval; object-src 'none'; base-uri 'self'"
               if (scenario == "csp-report") ContentSecurityPolicy.reportOnly(policy)
               else ContentSecurityPolicy.enforced(policy)
             }
+          case "csp-live-strict" =>
+            Some(nonce => ContentSecurityPolicy.enforced(s"script-src ${nonce.source} 'strict-dynamic'"))
           case _ => None
         },
         rootPath = root,

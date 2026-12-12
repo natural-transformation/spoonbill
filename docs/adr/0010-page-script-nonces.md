@@ -1,4 +1,4 @@
-# ADR 0010 — A page nonce authorizes only Spoonbill's scripts
+# ADR 0010 — Only Spoonbill's scripts receive the page nonce
 
 Implemented for the 15.0 development line.
 
@@ -35,9 +35,16 @@ of the startup scripts. A full navigation gets a new document and nonce.
 The [example policy](../user-guide.adoc#content-security-policy) allows
 same-origin script files. Application inline scripts can silently stop
 working, including during live updates. Move them to same-origin files
-where appropriate. Under the tested `'strict-dynamic'` policy, even an
-application file loaded by the HTML parser needs explicit authorization.
-Trusted scripts can load further scripts at runtime.
+where appropriate.
+
+With `script-src 'nonce-…' 'strict-dynamic'`, Chromium and WebKit blocked
+application inline scripts and same-origin script files in the initial HTML.
+Both ran without a nonce when the trusted [Spoonbill client](../../modules/spoonbill/src/main/es6/spoonbill.js)
+created their elements during an ordinary live update. The
+[renderer tests](../renderer-acceptance.md#page-startup-cases) cover both
+policies. We leave script execution during ordinary updates to the browser.
+Making all script elements inert during updates would also stop same-origin
+files that applications can use under the example policy.
 
 Stamping every script in rendered markup would remove the application's
 ability to distinguish trusted scripts. Passing a nonce through state would
@@ -49,8 +56,8 @@ cover application inline and external scripts. The
 ## When to revisit, and what a redesign has to keep
 
 Revisit when an application needs inline scripts in its views or its own
-document scripts under a strict policy. Require the application to opt in
-each trusted script individually. Keep the nonce local to its document and
-out of application state, stores and live frames. For live updates the
-client could read the nonce at startup, before a reset replaces the
-original script elements.
+document scripts under a strict policy. Any future API for granting the
+nonce to application scripts must require an explicit choice for each
+script. Keep the nonce local to its document and out of application state,
+stores and live frames. For live updates the client could read the nonce
+at startup, before a reset replaces the original script elements.
