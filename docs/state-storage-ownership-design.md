@@ -363,8 +363,10 @@ until the command can no longer commit. At capacity, preserve pending
 outcomes and refuse new work. Never reuse generations, epochs or owner
 tokens, even after payload deletion or restart.
 
-An unknown or expired receipt cannot prove that a command failed. If a
-node mutation times out, is cancelled, or reports an error after it may
+An `Unknown` result leaves the outcome unresolved. A receipt that says
+`Rejected(Expired)` or `Rejected(Cancelled)` proves the command never
+applied. Cancelling the caller alone gives no such guarantee. If a node
+mutation times out, is interrupted, or reports an error after it may
 have committed, the cell becomes **uncertain**. Block further node
 mutations and authoritative reads through that cell. The service can
 still release the owner directly at the store. Resolve or retry the

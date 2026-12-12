@@ -265,7 +265,7 @@ exists.
 | Id | Invariant | Theorems |
 | --- | --- | --- |
 | O1 | Both decisions require the same positive generation, a nonnegative store time and a positive deadline. A stale generation can neither claim nor expire a page. | `StorageFence.claim_iff`, `StorageFence.expire_iff`, `StorageFence.stale_generation` |
-| O2 | At one store time, an eligible fresh page admits exactly one decision. Claim succeeds before the deadline. Expiry succeeds at the deadline and stays possible at every later time while the row remains fresh and unchanged. | `StorageFence.claim_iff`, `StorageFence.expire_iff`, `StorageFence.exclusive`, `StorageFence.at_deadline`, `StorageFence.expiry_persists` |
+| O2 | At one store time, an eligible fresh page admits exactly one decision. Claim succeeds before the deadline. Expiry succeeds at the deadline and stays possible at every later time while the row remains fresh and unchanged. | `StorageFence.claim_iff`, `StorageFence.expire_iff`, `StorageFence.exclusive`, `StorageFence.exhaustive`, `StorageFence.at_deadline`, `StorageFence.expiry_persists` |
 
 ## What is not verified
 

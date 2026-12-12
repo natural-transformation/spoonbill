@@ -38,6 +38,11 @@ theorem exclusive (claim : canClaim current requested now deadline = true)
     (expiry : canExpire current requested now deadline = true) : False :=
   (Int.not_lt_of_ge (expire_iff.mp expiry).2) (claim_iff.mp claim).2
 
+theorem exhaustive (valid : eligible current requested now deadline = true) :
+    canClaim current requested now deadline = true ∨ canExpire current requested now deadline = true := by
+  simp only [canClaim, canExpire, decide_eq_true_eq, valid, true_and]
+  omega
+
 theorem at_deadline (gen : 0 < current) (positive : 0 < deadline) :
     canClaim current current deadline deadline = false ∧
     canExpire current current deadline deadline = true := by

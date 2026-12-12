@@ -149,6 +149,36 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
     db.second.read(owner, None) shouldBe ReadResult.Snapshot(revision, Map(Id.TopLevel -> initial))
   }
 
+  it should "let the next render publish despite a delayed abort for the same key" in {
+    val db    = open(limits)
+    val old   = db.first.reserve()
+    val abort = db.first.queue(Abort(old))
+    db.second.send(Abort(old)) shouldBe Released
+    val next = db.second.reserve()
+    db.first.commit(abort) shouldBe Rejected(Rejection.Stale)
+    db.second.send(Publish(next, initial, Millis(4))) shouldBe Published(next.page)
+  }
+
+  it should "reject a claim before publication and a recovery while the page is fresh" in {
+    val db     = open(limits)
+    val lease  = db.second.register()
+    val render = db.first.reserve()
+    db.second.send(Claim(lease, render.page, Discard)) shouldBe Rejected(Rejection.NotFresh)
+    db.first.send(Publish(render, initial, Millis(4))) shouldBe Published(render.page)
+    db.second.send(Recover(lease, render.page, Discard)) shouldBe Rejected(Rejection.NotRetained)
+    claimed(db.second.send(Claim(lease, render.page, Discard)))._1.page shouldBe render.page
+  }
+
+  it should "reject expiry for a replaced reservation even when both deadlines match" in {
+    val db  = open(limits)
+    val old = db.first.reserve()
+    db.first.send(Abort(old)) shouldBe Released
+    val next = db.second.reserve()
+    db.at(5)
+    db.first.send(Expire(ExpiryCandidate.Rendering(old, 5))) shouldBe Rejected(Rejection.Stale)
+    db.second.send(Expire(ExpiryCandidate.Rendering(next, 5))) shouldBe Released
+  }
+
   "Fresh expiry" should "win at equality and reject old tabs and duplicate sweeps after key reuse" in {
     val db    = open(limits)
     val lease = db.second.register()
@@ -190,7 +220,37 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
     db.first.reserve().page should not be render.page
   }
 
-  "An instance lease" should "exclude a stable restart until expiry and a different instance from the live view" in {
+  "An instance lease" should "reject claims and recoveries that commit at lease expiry before any sweep" in {
+    val db    = open(limits)
+    val lease = db.first.register()
+    val (owner, _) = claimed(db.first.send(Claim(lease, db.first.publish(), Discard)))
+    db.at(9)
+    db.first.send(Release(owner, keep)) shouldBe Released
+    val fresh   = db.first.publish(other)
+    val claim   = db.first.queue(Claim(lease, fresh, Discard))
+    val recover = db.first.queue(Recover(lease, owner.page, Discard))
+    db.at(10) // Both pages remain available until 13.
+    db.first.commit(claim) shouldBe Rejected(Rejection.Lost)
+    db.first.commit(recover) shouldBe Rejected(Rejection.Lost)
+    val next = db.second.register()
+    claimed(db.second.send(Claim(next, fresh, Discard)))._1.lease shouldBe next
+    claimed(db.second.send(Recover(next, owner.page, Discard)))._1.lease shouldBe next
+  }
+
+  it should "reject a delayed discard at lease expiry and apply the crash policy" in {
+    val db    = open(limits)
+    val lease = db.first.register()
+    val page  = db.first.publish()
+    val (owner, _) = claimed(db.first.send(Claim(lease, page, keep)))
+    val discard = db.first.queue(Release(owner, Discard))
+    db.at(10)
+    db.first.commit(discard) shouldBe Rejected(Rejection.Lost)
+    db.second.send(Expire(db.second.expiredCandidates(1).head)) shouldBe Released
+    val (recovered, revision) = claimed(db.second.send(Recover(db.second.register(), page, Discard)))
+    db.second.read(recovered, None) shouldBe ReadResult.Snapshot(revision, Map(Id.TopLevel -> initial))
+  }
+
+  it should "exclude a stable restart until expiry and a different instance from the live view" in {
     val db    = open(limits)
     val lease = db.first.register()
     val page  = db.first.publish()
@@ -230,6 +290,23 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
     db.second.send(Expire(db.second.expiredCandidates(1).head)) shouldBe Released
     db.at(14)
     db.second.send(Recover(next, page, Discard)) shouldBe Rejected(Rejection.Expired)
+  }
+
+  it should "reject a sweep for the previous owner even when the new lease has expired" in {
+    val db    = open(limits)
+    val lease = db.first.register()
+    val page  = db.first.publish()
+    claimed(db.first.send(Claim(lease, page, keep)))
+    db.at(10)
+    val expiry = Expire(db.first.expiredCandidates(1).head)
+    val late   = db.first.queue(expiry)
+    db.second.send(expiry) shouldBe Released
+    claimed(db.second.send(Recover(db.second.register(), page, keep)))
+    db.at(20)
+    db.first.commit(late) shouldBe Rejected(Rejection.Stale)
+    db.second.send(Expire(db.second.expiredCandidates(1).head)) shouldBe Released
+    db.at(23) // The second owner's snapshot survives until 24.
+    claimed(db.second.send(Recover(db.second.register(), page, Discard)))._1.page shouldBe page
   }
 
   it should "renew other views without changing their revisions or renewing again on a lost reply" in {
@@ -276,7 +353,7 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
     val db    = open(limits)
     val lease = db.first.register()
     val page  = db.first.publish()
-    val (first, _) = claimed(db.first.send(Claim(lease, page, keep)))
+    val (first, revision) = claimed(db.first.send(Claim(lease, page, keep)))
     db.first.send(Release(first, keep)) shouldBe Released
     val late = db.first.queue(Recover(lease, page, keep))
     val (second, _) = claimed(db.second.send(Recover(lease, page, keep)))
@@ -285,6 +362,8 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
     val (third, _) = claimed(db.second.send(Recover(lease, page, keep)))
     db.second.send(Release(third, keep)) shouldBe Released
     db.at(4)
+    // Same page and deadline as the first retirement, but a different retained revision.
+    db.first.send(Expire(ExpiryCandidate.Retained(page, revision, 4))) shouldBe Rejected(Rejection.Stale)
     db.first.send(Expire(db.first.expiredCandidates(1).head)) shouldBe Released
     db.second.send(Recover(lease, page, keep)) shouldBe Rejected(Rejection.Missing)
   }
