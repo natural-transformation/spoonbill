@@ -3,7 +3,7 @@ Aleksey Fomkin <a@fomkin.org>
 :source-highlighter: highlight.js
 :sectnums:
 :toc:
-:version: 14.0.0
+:version: 14.0.1
 :scala-version: 3.3.9
 :code: https://github.com/natural-transformation/spoonbill/blob/v{version}/
 // The {code} links follow the release tag. When :version: changes, check that every
@@ -41,7 +41,7 @@ key or a name, or all of them if you are not sure: see
 link:migration-v14.md#states-that-13x-stored[States that 13.x stored]. Upgrade
 every Spoonbill module together and recompile consumers. See
 link:migration-v14.md[the 14.0 migration guide] and
-link:../CHANGELOG.md#1400--2026-12-10[the 14.0.0 changelog].
+link:../CHANGELOG.md#1401--2026-12-12[the 14.0.1 patch notes].
 
 Version 13 moves `spoonbill-pekko` to Pekko 2.0.0 and Pekko HTTP 2.0.1, which
 are not binary compatible with Pekko 1, and builds with Scala 3.3.9. Move Pekko
@@ -923,6 +923,14 @@ construction and flattens the result. With Future these operations still run
 eagerly and do not introduce a scheduling barrier. These distinctions matter for
 callbacks and resource ownership.
 
+For a custom ZIO error type, the same rules apply to `zioEffectInstance`
+and to the constructors of `Zio2Effect` (ZIO 2) and `ZioEffect` (ZIO 1).
+Reserve one exception type for carrying application errors. When
+`unliftError` uses that wrapper, `liftError` must recover the application
+error so it survives cleanup and rethrow. For every other exception,
+`unliftError(liftError(e))` must return `e` itself. Spoonbill matches
+exceptions such as `java.util.concurrent.TimeoutException` by class.
+
 Sources and examples:
 {code}interop/ce3/src/main/scala/spoonbill/cats/IO3Effect.scala[IO adapter],
 {code}examples/cats/src/main/scala/CatsIOExample.scala[IO application],
@@ -1031,10 +1039,9 @@ bundle and explicit snapshot projection; do not replace it with a generic
 repository adapter. See
 {code}modules/spoonbill/src/main/scala/spoonbill/state/StateStorage.scala[state storage].
 
-When the view of a page retires, for example because its WebSocket has closed, a
-storage over a repository starts `removeRepository` and does not wait for it. A
-page whose WebSocket reconnects while that deletion runs waits until it has
-ended. Then it reloads, like any page whose stored state is gone. If the
+When a view retires, a storage over a repository starts `removeRepository`
+and does not wait for it. A new attach that needs to read the same key
+waits for that deletion. If the state is gone, the page reloads. If the
 deletion fails while the first connection of the page waits, and the state is
 still there, the page gets its view instead. The storage sets no limit to this
 wait, but a server ends a WebSocket handshake that takes too long. The page then
@@ -1115,13 +1122,17 @@ replies, while the client continues sending heartbeats. Client connection loss
 can lead to reconnect or reload. A recovered guarded view must reauthorize and
 establish its baseline before user events are admitted.
 
-On a WebSocket, a page whose connection breaks while a frame that changes the
-DOM is on its way reconnects without that frame. The new view takes the page
-as it is, so the page can show an older state than the server holds, while a
-click runs the server's handler for the newer state. This holds for unguarded
-sessions and for a guarded view that is not recovered; a recovered guarded view
-starts from the whole document instead. A reload brings such a page back in
-line. A long-polling page asks again for the frames it missed.
+With a matching client and server, an unguarded WebSocket page keeps its
+bridge and view across a short disconnect. The server replays missed frames
+and ignores clicks on an obsolete display. Reconnection to the same live
+view leaves the state store alone. Route reconnects to the same service.
+After the view's idle timeout, a restart, or a break during an unconfirmed
+navigation, the page reloads. See link:websocket-resume-design.md[WebSocket resume]
+for the protocol, bounds and mixed-version behavior.
+
+An older client and a guarded view without a recovery baseline can still
+miss a patch on disconnect. A recovered guarded view starts from the whole
+document. Long polling keeps its existing replay protocol.
 
 Configure proxies for WebSocket upgrades, the correct mount path, and idle/drain
 timeouts consistent with your service. Test rolling shutdown and reconnects

@@ -2,7 +2,8 @@
 
 Status: accepted on 2026-11-22 as an interim rule with a known cost. Extended
 on 2026-12-09 to a stored state that reads as no state, and on 2026-12-10 to a
-state that a repository still deletes. To be revisited; see the last section. The
+state that a repository still deletes. Updated on 2026-12-12 for
+[resumable WebSockets](#resumable-websockets). The
 [design of long polling that resumes](../long-polling-resume-design.md), which
 came with this decision, has the full reasoning.
 
@@ -23,12 +24,12 @@ of the default route, and a click ran a handler of a page that the browser did
 not show. Two attaches could also build at the same time, and the slower one
 replaced the stored state under the view of the faster one.
 
-How often the state is missing depends on the storage:
+Before resumable WebSockets, how often state went missing depended on the storage.
 
 | Storage | The state is missing |
 | --- | --- |
 | The built-in default storage | After a restart of the server. And for a state that was removed, once 5,000 later removals have pushed it out of the for-deletion cache |
-| `StateStorage.fromRepository` | At every attach after a view has retired. Retirement removes the row, and when the connection of a legacy view closes, its watcher retires the view. So every reconnect after a closed WebSocket found no state |
+| `StateStorage.fromRepository` | Retirement removes the row. The original socket protocol retired the view on close, so every reconnect after a closed WebSocket found no state |
 | Any | When an attach reaches a server that has neither the state nor a shared repository |
 
 Run on `main` at `82aa5dbd` on 2026-11-22, one run each. A router maps
@@ -75,11 +76,11 @@ error: an effect may wrap an error, and a runtime may print one.
 
 A read that throws stays an error: from a storage that is down, for a class
 that is gone (`ClassNotFoundException`), or for a stream that its class
-refuses (`InvalidObjectException`). A page whose WebSocket had opened before
-then attaches again once the read works. A page whose first WebSocket
-handshake fails goes on with long polling, and that page, like any
-long-polling page, is told to reload at its next poll: the failed attach
-used up its fresh-page record.
+refuses (`InvalidObjectException`). With the original WebSocket protocol a
+page that had connected before attaches again once the read works. If
+the first WebSocket handshake fails, the page tries long polling. When
+the failed attach consumed its fresh-page record, the next poll tells the
+page to reload.
 
 The server counts the reloads for a missing state in
 [`Metrics.MissingStateReloads`](../../modules/spoonbill/src/main/scala/spoonbill/Metrics.scala)
@@ -143,6 +144,31 @@ and the tests that pin the rule:
   WebSocket page that has worked and reconnects to a state that reads as no
   state ([`misc/long-polling-native-tests.cjs`](../../misc/long-polling-native-tests.cjs)).
 
+### Resumable WebSockets
+
+Since 2026-12-12 a newly rendered unguarded page with `wsr:true` follows
+the same rule as long polling. Its first connection needs both the fresh
+render record on this service and the stored state. Only attempt 1 with
+cursor 0 can claim that record. A socket closing leaves the view alive
+until its idle timeout or teardown.
+
+A reconnect needs the same live view, the same page id and a valid cursor.
+The view can replay the frames the browser missed. A stored row alone
+cannot tell the server which patches the document applied. Rebuilding the
+view from that row could run a new handler against an old document.
+
+After idle retirement, a restart or a move to a different service instance,
+the page reloads even if the row survives in a shared repository. Route the
+render and reconnects to the same instance where possible. A rolling
+restart can still force a reload and lose edits held only in the browser.
+The decision to reload for a missing view precedes any storage lookup, so
+it does not increment `missing-state-reloads`.
+
+Older clients without a resume request retain the stored-state reconnect
+described above. Guarded connections keep their own recovery protocol.
+See the [protocol and limits](../websocket-resume-design.md) and
+[`WebSocketResumeSpec`](../../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/WebSocketResumeSpec.scala).
+
 ## Alternatives and consequences
 
 **What is gained.** After an attach the page and its view agree, or the page
@@ -154,8 +180,8 @@ used to go on in silence with a view that might not match:
 
 - With the default storage: after a restart of the server, and for a state
   that has left the for-deletion cache.
-- With a repository: at every reconnect after a closed connection, and after
-  an idle retirement.
+- With a repository, after idle retirement. A WebSocket without resume
+  support also loses its view on every closed connection.
 - With several servers that share no repository and have no sticky routing:
   until the render of a page and its attach meet on one server. Such a
   deployment worked before only because every server built a state of its
@@ -192,14 +218,12 @@ the page and its view agree.
 Revisit this rule when one of these holds:
 
 - A deployment with a repository, or one that restarts often, finds the
-  reloads too costly. The counter `missing-state-reloads` says how often a
-  deployment pays for this rule where the storage is asked: at a WebSocket
-  attach, and at the first poll of a page that this server rendered. A
-  long-polling page after a restart, or on another server, is told to reload
-  before that, for its missing fresh-page record, and is not counted. Nor is
-  a page whose state reads as no state: it shows only as a warning.
-- The WebSocket transport gets the delivery rules that long polling has since
-  this change.
+  reloads too costly. The counter `missing-state-reloads` counts missing
+  state when the server consults storage. This happens on an original
+  WebSocket attach or on the first attach of a resumable page that this
+  server rendered. A missing fresh-page record or live view triggers a
+  reload before that lookup. A state that reads as no state produces only
+  a warning.
 - A legacy view can send a whole document.
 - The storage contract can say who owns a state.
 
@@ -208,22 +232,17 @@ A redesign may remove the reload. It has to keep three things:
 1. No view starts from a state that was built for a bridge request.
 2. When a view starts, the page shows the state that the view starts from, or
    the view sends the whole document. A state that is merely found does not
-   prove it, because a page can have missed frames. A legacy WebSocket
-   reconnect that finds its state still has this gap.
+   prove it, because a page can have missed frames. Older WebSocket clients
+   that reconnect from stored state still have this gap.
 3. A state is deleted from a storage that other servers may share only under
    a fence at that storage: an owner or a generation that the deletion
    checks. Not by a timer, and not because one server knows of no view.
 
 Directions, the one that the user of a page notices least first:
 
-1. **A closed WebSocket is not the end of a view.** Long polling works like
-   this since this change: the view lives until its idle timeout, the page
-   says which frame it has applied, and the view sends what is missing. With
-   the same rules behind a WebSocket, a reconnect within the idle timeout
-   finds its view, with every storage, and nothing reloads. The storage is
-   not involved, because the view has not retired. This also closes the gap
-   of point 2 for a short break. Today a closed connection retires a legacy
-   view at once.
+1. **Keep the view across a socket break.** Adopted for
+   [resumable WebSockets](#resumable-websockets). As with long polling, a
+   short break can be repaired from the live view without reading storage.
 2. **A whole document for a legacy view.** For a break longer than the idle
    timeout, and after a restart: the page reports its address, the server
    builds a state for it and sends the whole document, as a guarded view

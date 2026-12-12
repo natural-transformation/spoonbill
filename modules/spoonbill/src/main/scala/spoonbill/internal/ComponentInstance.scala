@@ -589,9 +589,9 @@ final class ComponentInstance[
     }
 
   /**
-   * As [[updateFromHistory]], for navigation `navigation` of an unguarded
-   * view. The render of the new state sends its URL with the number of the
-   * navigation, and confirms the navigation once it has published its DOM
+   * As [[updateFromHistory]], for a numbered navigation. An unguarded
+   * render tags its URL with the navigation number. Both kinds of view
+   * confirm the navigation once the render has published its DOM
    * patch and its handlers, also when the patch is empty: then this completes
    * with `true`. An update that keeps the state renders nothing and
    * completes at once with `false`: the caller confirms. It fails when the
@@ -744,9 +744,9 @@ private[spoonbill] object ComponentInstance {
 
   /**
    * The completion of the turn of a navigation (`updateFromHistoryRendered`),
-   * a handle that the render queue carries. The render that takes it sends
-   * its URL with the number of `navigation`, confirms the navigation once its
-   * patch is published, and then calls `rendered`. A turn that keeps the state,
+   * a handle that the render queue carries. The render that takes it confirms
+   * the navigation once its patch is published, and then calls `rendered`.
+   * A turn that keeps the state,
    * or that fails, completes it as any render promise.
    */
   final class NavigationTurn(val navigation: Long, done: Effect.Promise[Boolean])

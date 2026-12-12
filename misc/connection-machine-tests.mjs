@@ -7,7 +7,7 @@ const {ConnectionType, initialConnection, connectionStep: step, connectionOpened
   currentTransport, currentSchedule, authenticationPending, nextTransport, socketSenderStep,
   linkUp, noticeShown, pollDelay, headerCount, pollAnswer, reloadWait, transportNote,
   frameKind, afterFrame, reloadStarted, messageSent, repollsAfterMessage, resumes, connectStarts, socketState, outgoingMessage, pollDeadline, RELOAD_WINDOW, MAX_KEPT_REPLIES, MIN_RECONNECT_TIMEOUT, MAX_RECONNECT_TIMEOUT,
-  nextHistory, navigationRecovery, historyAccepted, connectReloads} =
+  nextHistory, navigationRecovery, historyAccepted, connectReloads, socketFrame} =
   await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
 
 test('transport epochs reject stale closure while preserving the selected transport', () => {
@@ -23,6 +23,49 @@ test('transport epochs reject stale closure while preserving the selected transp
   assert.equal(nextTransport(step(replacement, {type: 'close', epoch: second}), false), ConnectionType.WEB_SOCKET);
   assert.equal(initial.epoch, null);
   assert.equal(initial.phase, 'dormant');
+});
+
+test('only the current socket can confirm its cursor and start sending the next frame', () => {
+  const first = {}, second = {};
+  const install = epoch => ({type: 'install', transport: ConnectionType.WEB_SOCKET, epoch, resuming: true});
+  const waiting = step(initialConnection(), install(first));
+  assert.equal(socketFrame(waiting, '1:1:[4]').action, 'reload');
+  assert.equal(socketFrame(waiting, '@0').action, 'sync');
+  const synced = step(waiting, {type: 'socket-synced', epoch: first});
+  assert.equal(socketFrame(synced, '@0').action, 'reload');
+  assert.equal(socketFrame(synced, '1:1:[4]').action, 'apply');
+  const opened = step(synced, {type: 'open', epoch: first});
+  const applied = afterFrame(opened, true, true).state;
+  const paused = step(applied, {type: 'socket-interrupted', epoch: first, location: '/'});
+  const replacement = step(paused, install(second));
+  for (const type of ['socket-synced', 'socket-interrupted'])
+    assert.equal(step(replacement, {type, epoch: first}), replacement);
+  assert.equal(socketFrame(replacement, '2:1:[16]').action, 'reload');
+  assert.equal(socketFrame(replacement, '@0').action, 'reload');
+  assert.equal(socketFrame(replacement, '@1').action, 'sync');
+  const resumed = step(replacement, {type: 'socket-synced', epoch: second});
+  assert.equal(socketFrame(resumed, '2:1:[16]').action, 'apply');
+  assert.equal(resumed.resumeCount, 1);
+});
+
+test('a closing socket holds replies before the pause and only a synced socket can send again', () => {
+  const epoch = {};
+  const install = {type: 'install', transport: ConnectionType.WEB_SOCKET, epoch, resuming: true};
+  const synced = step(step(initialConnection(), install), {type: 'socket-synced', epoch});
+  const opened = step(synced, {type: 'open', epoch});
+  const paused = step(opened, {type: 'socket-interrupted', epoch, location: '/'});
+  const waiting = step(paused, {...install, epoch: {}});
+  for (const [state, socket, history] of [
+    [opened, 'closing', 'unresolved'], [opened, 'closed', 'unresolved'],
+    [paused, 'closed', 'missed'], [waiting, 'connecting', 'missed'], [waiting, 'open', 'missed']
+  ]) {
+    assert.equal(outgoingMessage(state, 'reply', 0, socket), 'keep');
+    assert.equal(outgoingMessage(state, 'reply', MAX_KEPT_REPLIES, socket), 'drop');
+    assert.equal(outgoingMessage(state, 'other', 0, socket), 'drop');
+    assert.equal(outgoingMessage(state, 'history', 0, socket), history);
+  }
+  for (const kind of ['reply', 'other', 'history'])
+    assert.equal(outgoingMessage(opened, kind, 0, 'open'), 'send');
 });
 
 test('open and readiness keep their independent notification order', () => {

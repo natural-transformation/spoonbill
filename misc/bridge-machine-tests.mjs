@@ -7,7 +7,7 @@ const {initialBridge, bridgeStep, callbackAdmission, validBaseline, patchDecisio
   initialSensitive, sensitiveStep, departurePending, navigationPending, sensitiveTerminal,
   sensitiveBlocked, validSensitiveBinding, sensitivePresentationAllowed, regionCapacityAvailable,
   heartbeatTick, heartbeatAnswer, heartbeatRefused, messageKind, navigationAnswer, navigationConfirmed,
-  navigationDeadline, pageUrlEntry} =
+  navigationDeadline, navigationInterrupted, pageUrlEntry} =
   await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
 const {CallbackType} = await import('data:text/javascript;base64,' +
   readFileSync(new URL('../modules/spoonbill/src/main/es6/protocol.js', import.meta.url)).toString('base64'));
@@ -340,6 +340,13 @@ test('only the confirmation of the latest navigation reopens the input', () => {
   assert.equal(navigationConfirmed(forward.state, 3).action, 'recover');
   // A view whose state is not known yet confirms nothing.
   assert.equal(navigationConfirmed(sent(initialBridge(false)), 1).action, 'none');
+});
+
+test('a socket break loses a pending navigation, while a failed poll leaves the POST alive', () => {
+  const waiting = bridgeStep(confirming(), {type: 'navigation-sent', posted: false});
+  assert.equal(navigationInterrupted(waiting, true), true);
+  assert.equal(navigationInterrupted(navigationConfirmed(waiting, 1).state, true), false);
+  assert.equal(navigationInterrupted(sent(confirming()), false), false);
 });
 
 test('a confirmation that does not come in time recovers; only a pause and a resume give it more time', () => {

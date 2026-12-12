@@ -438,5 +438,20 @@
     "file": "ViewKey.lean",
     "from": "def sameId (left right : Str) : Bool := left == right",
     "to": "def sameId (left right : Str) : Bool := left.length == right.length"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "def hexText (value : Nat) : Str := (Nat.toDigits 16 value).map Char.toNat",
+    "to": "def hexText (value : Nat) : Str := if value = 11 then [66] else (Nat.toDigits 16 value).map Char.toNat"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "def hexText (value : Nat) : Str := (Nat.toDigits 16 value).map Char.toNat",
+    "to": "def hexText (value : Nat) : Str := if value = 12 then [49, 48, 48, 48, 48] else (Nat.toDigits 16 value).map Char.toNat"
+  },
+  {
+    "file": "BrowserOrigin.lean",
+    "from": "def hexText (value : Nat) : Str := (Nat.toDigits 16 value).map Char.toNat",
+    "to": "def hexText (value : Nat) : Str := if value = 13 then [100, 58, 58, 100] else (Nat.toDigits 16 value).map Char.toNat"
   }
 ]

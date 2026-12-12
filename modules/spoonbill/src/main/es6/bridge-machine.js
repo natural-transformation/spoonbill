@@ -188,6 +188,12 @@ export function navigationConfirmed(state, counter) {
   return {state: {...state, navigation: {...navigation, pending: null, waitsFor: null}}, action: 'open'};
 }
 
+/** A broken socket may have lost the history event itself. A poll's POST
+ * has its own answer and can still confirm delivery during an interruption.
+ */
+export const navigationInterrupted = (state, resumingSocket) =>
+  resumingSocket && state.navigation.pending !== null;
+
 /**
  * The confirmation of navigation `counter` did not come within its bound. A
  * page that is paused waits once more, and so does one that resumed after a

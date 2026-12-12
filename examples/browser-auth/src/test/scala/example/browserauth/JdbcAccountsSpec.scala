@@ -34,11 +34,15 @@ class JdbcAccountsSpec extends AnyFlatSpec with Matchers {
   private given ExecutionContext            = ExecutionContext.global
   private val bindingText                   = "b" * 43
   private val binding                       = BrowserBindingSecret.fromString(bindingText).toOption.get
-  private def await[A](value: Future[A]): A = Await.result(value, 15.seconds)
+  private def await[A](operation: String)(value: Future[A]): A = {
+    try Await.ready(value, 15.seconds)
+    catch { case error: java.util.concurrent.TimeoutException => fail(s"Timed out waiting to $operation", error) }
+    value.value.get.get
+  }
   private def accepted[E, A](value: Either[E, A]): A =
     value.fold(error => fail(s"Unexpected host rejection: $error"), identity)
   private def withFixture[A](body: Fixture => A): A = Using.resource(new Fixture) { db =>
-    await(db.initialized)
+    await("initialize JDBC fixture")(db.initialized)
     body(db)
   }
 
@@ -140,7 +144,7 @@ class JdbcAccountsSpec extends AnyFlatSpec with Matchers {
     val initialized          = accounts.initialize()
     private lazy val service = spoonbillService(new Application[Future](accounts).config)
 
-    def cookie(completion: UUID): BrowserSessionToken = await {
+    def cookie(completion: UUID): BrowserSessionToken = await("deliver completion cookie") {
       Stream(Bytes.wrap(completion.toString.getBytes("UTF-8")))
         .mat[Future]()
         .flatMap { body =>
@@ -166,40 +170,40 @@ class JdbcAccountsSpec extends AnyFlatSpec with Matchers {
     }
     def login(username: String = "alice"): BrowserView[Principal] = {
       val provider = accounts.persistence
-      val captured = accepted(await(provider.capture(binding, None, activate = false)))
+      val captured = accepted(await("capture anonymous session")(provider.capture(binding, None, activate = false)))
       val qsid     = Qsid.of("jdbc-example-device", UUID.randomUUID().toString)
       val anonymous = accepted(
-        await(provider.claim(captured, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = false))
+        await("claim anonymous view")(provider.claim(captured, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = false))
       )
-      val ceremony = accepted(await(provider.begin(anonymous, "sign-in")))
-      val receipt = await(accounts.signIn(ceremony, username, "password")) match {
+      val ceremony = accepted(await("begin sign-in")(provider.begin(anonymous, "sign-in")))
+      val receipt = await("sign in")(accounts.signIn(ceremony, username, "password")) match {
         case SignIn.Completed(value) => value
         case _: SignIn.Challenge =>
-          val resumed = accepted(await(provider.resume(anonymous, ceremony.id, "sign-in")))
-          await(accounts.factor(resumed, "123456")) match {
+          val resumed = accepted(await("resume sign-in")(provider.resume(anonymous, ceremony.id, "sign-in")))
+          await("verify factor")(accounts.factor(resumed, "123456")) match {
             case SignIn.Completed(value) => value
             case _                       => fail("Synthetic factor did not complete")
           }
         case _ => fail("Synthetic sign-in did not complete")
       }
-      val active = accepted(await(provider.capture(binding, Some(cookie(receipt.completionId)), activate = true)))
-      accepted(await(provider.claim(active, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true)))
+      val active = accepted(await("activate signed-in session")(provider.capture(binding, Some(cookie(receipt.completionId)), activate = true)))
+      accepted(await("claim signed-in view")(provider.claim(active, qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true)))
     }
     def replace(
       view: BrowserView[Principal],
       change: SecurityChange = SecurityChange.RegenerateRecovery
     ): (BrowserView[Principal], CommittedReplacement) = {
       val provider = accounts.persistence
-      val ceremony = accepted(await(provider.beginReplacement(view, change.purpose)))
-      val receipt = await(accounts.replace(ceremony, MemoryReplacementTestAccess.invocation(view), "password")) match {
+      val ceremony = accepted(await("begin account replacement")(provider.beginReplacement(view, change.purpose)))
+      val receipt = await("replace account credentials")(accounts.replace(ceremony, MemoryReplacementTestAccess.invocation(view), "password")) match {
         case SessionReplacement.Completed(value) => value
         case _                                   => fail("Synthetic replacement did not complete")
       }
       val token = cookie(receipt.completionId)
-      await(provider.capture(binding, Some(token), activate = false)).isLeft shouldBe true
-      val active = accepted(await(provider.capture(binding, Some(token), activate = true)))
+      await("check inactive token")(provider.capture(binding, Some(token), activate = false)).isLeft shouldBe true
+      val active = accepted(await("activate replacement session")(provider.capture(binding, Some(token), activate = true)))
       accepted(
-        await(provider.claim(active, view.qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true))
+        await("claim replacement view")(provider.claim(active, view.qsid, ConnectionId.fromUuid(UUID.randomUUID()), existingOnly = true))
       ) -> receipt
     }
     def resultCount: Int = Using.resource(raw()) { connection =>
@@ -264,23 +268,23 @@ class JdbcAccountsSpec extends AnyFlatSpec with Matchers {
         }
       }
     }
-    def close(): Unit = await(cleanup)
+    def close(): Unit = await("close JDBC fixture")(cleanup)
   }
 
   "The JDBC host example" should "consume only the activated successor result and retain no reusable ciphertext after presentation ownership transfer" in
     withFixture { db =>
       val predecessor          = db.login()
       val (successor, receipt) = db.replace(predecessor)
-      await(db.consume(predecessor)).isLeft shouldBe true
+      await("check predecessor rejection")(db.consume(predecessor)).isLeft shouldBe true
       val invocation = MemoryReplacementTestAccess.invocation(successor)
       val request    = db.accounts.consumeRecovery(successor, invocation)
-      val consumed   = accepted(await(request)).get
+      val consumed   = accepted(await("consume recovery result")(request)).get
       consumed.completionId should not be receipt.completionId
       consumed.sessionId shouldBe successor.identity.sessionId.get
       consumed.claim(MemoryReplacementTestAccess.invocation(successor), db.clock.get()) shouldBe None
       consumed.claim(invocation, db.clock.get()).nonEmpty shouldBe true
-      accepted(await(request)).get.claim(invocation, db.clock.get()) shouldBe None
-      accepted(await(db.consume(successor))) shouldBe None
+      accepted(await("repeat consumption request")(request)).get.claim(invocation, db.clock.get()) shouldBe None
+      accepted(await("check successor after consumption")(db.consume(successor))) shouldBe None
       db.resultCount shouldBe 0
     }
 
@@ -288,10 +292,10 @@ class JdbcAccountsSpec extends AnyFlatSpec with Matchers {
     withFixture { db =>
       val (successor, _) = db.replace(db.login())
       db.loseConsumptionCommit.set(true)
-      await(db.consume(successor)) shouldBe Left(TransactionFailure.CommitUnknown)
+      await("consume with lost commit acknowledgement")(db.consume(successor)) shouldBe Left(TransactionFailure.CommitUnknown)
       db.loseConsumptionCommit.get() shouldBe false
       db.resultCount shouldBe 0
-      accepted(await(db.consume(successor))) shouldBe None
+      accepted(await("check successor after lost acknowledgement")(db.consume(successor))) shouldBe None
     }
 
   it should "roll back account, session, proof and recovery writes when the final audit insert is refused" in withFixture {
@@ -303,40 +307,40 @@ class JdbcAccountsSpec extends AnyFlatSpec with Matchers {
       before("example_recovery_code").size shouldBe 4
       before("example_recovery_result").size shouldBe 1
       val ceremony =
-        accepted(await(db.accounts.persistence.beginReplacement(predecessor, SecurityChange.ReplaceFactor.purpose)))
+        accepted(await("begin factor replacement")(db.accounts.persistence.beginReplacement(predecessor, SecurityChange.ReplaceFactor.purpose)))
       db.rejectNextAudit.set(true)
-      await(db.accounts.replace(ceremony, MemoryReplacementTestAccess.invocation(predecessor), "password")) shouldBe
+      await("replace factor")(db.accounts.replace(ceremony, MemoryReplacementTestAccess.invocation(predecessor), "password")) shouldBe
         a[SessionReplacement.Rejected]
       // The audit is inserted after all account, session, proof and recovery writes in the same transaction.
       db.rejectNextAudit.get() shouldBe false
       db.durableSecurityState(subject) shouldBe before
       accepted(
-        await(db.accounts.persistence.authorize(predecessor))
+        await("authorize after rollback")(db.accounts.persistence.authorize(predecessor))
       ).authorityStamp shouldBe predecessor.identity.authorityStamp
-      accepted(await(db.accounts.increment(predecessor))) shouldBe 1
-      accepted(await(db.consume(predecessor))).nonEmpty shouldBe true
-      accepted(await(db.consume(predecessor))) shouldBe None
+      accepted(await("increment after rollback")(db.accounts.increment(predecessor))) shouldBe 1
+      accepted(await("consume after rollback")(db.consume(predecessor))).nonEmpty shouldBe true
+      accepted(await("check second consumption after rollback")(db.consume(predecessor))) shouldBe None
   }
 
   it should "retire expired encrypted results through host maintenance" in withFixture { db =>
     val (successor, _) = db.replace(db.login())
     db.resultCount shouldBe 1
     db.clock.set(db.clock.get().plusSeconds(RecoveryResults.lifetimeSeconds))
-    await(db.accounts.maintenance())
+    await("retire expired results")(db.accounts.maintenance())
     db.resultCount shouldBe 0
-    accepted(await(db.consume(successor))) shouldBe None
+    accepted(await("check expired result")(db.consume(successor))) shouldBe None
   }
 
   it should "recheck result expiry after waiting for its locked row" in withFixture { db =>
     val (successor, _) = db.replace(db.login())
     val consuming = db.withLockedResult {
       val pending = db.consume(successor)
-      db.consumptionQueryStarted.await(5, TimeUnit.SECONDS) shouldBe true
+      assert(db.consumptionQueryStarted.await(5, TimeUnit.SECONDS), "Timed out waiting for the consumption query to start")
       db.clock.set(db.clock.get().plusSeconds(RecoveryResults.lifetimeSeconds))
       pending
     }
-    await(consuming) shouldBe Left(TransactionFailure.Rejected(OperationError.Expired))
-    await(db.accounts.maintenance())
+    await("finish blocked consumption")(consuming) shouldBe Left(TransactionFailure.Rejected(OperationError.Expired))
+    await("retire results after blocked consumption")(db.accounts.maintenance())
     db.resultCount shouldBe 0
   }
 
@@ -346,8 +350,8 @@ class JdbcAccountsSpec extends AnyFlatSpec with Matchers {
         withFixture { db =>
           val predecessor    = db.login(if (operation == SecurityChange.EnableFactor) "alice" else "bob")
           val (successor, _) = db.replace(predecessor, operation)
-          await(db.accounts.persistence.authorize(predecessor)).isLeft shouldBe true
-          accepted(await(db.consume(successor))).nonEmpty shouldBe (operation != SecurityChange.DisableFactor)
+          await("check predecessor authorization")(db.accounts.persistence.authorize(predecessor)).isLeft shouldBe true
+          accepted(await("consume successor result")(db.consume(successor))).nonEmpty shouldBe (operation != SecurityChange.DisableFactor)
         }
     }
   }

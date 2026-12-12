@@ -7,7 +7,8 @@ import org.scalatest.matchers.should.Matchers
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.{Future, Promise}
 import spoonbill.Qsid
-import spoonbill.effect.{Effect, Queue}
+import spoonbill.effect.{Effect, Queue, Reporter}
+import spoonbill.internal.TimerTestSupport.Reports
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.{
   ApplicationStateInitialization,
@@ -52,10 +53,15 @@ class GuardedRestoreCleanupSpec extends AsyncFlatSpec with Matchers {
     }
   }
 
-  private def service(storage: StateStorage[Future, String], control: SessionAccessControl[Future, String]) = {
+  private def service(
+    storage: StateStorage[Future, String],
+    control: SessionAccessControl[Future, String],
+    reporter: Reporter = Reporter.PrintReporter
+  ) = {
     val config = SpoonbillServiceConfig[Future, String, Any](
       stateLoader = StateLoader.default[Future, String]("public"),
-      sessionMode = SessionMode.CustomGuard(control, bootstrapStorage = Some(storage))
+      sessionMode = SessionMode.CustomGuard(control, bootstrapStorage = Some(storage)),
+      reporter = reporter
     )(executionContext)
     new SessionsService[Future, String, Any](config, new PageService[Future, String, Any](config))
   }
@@ -112,7 +118,13 @@ class GuardedRestoreCleanupSpec extends AsyncFlatSpec with Matchers {
       }
   }
 
-  private def deniedRestoration(storage: StateStorage[Future, String], opened: AtomicInteger, closed: AtomicInteger) = {
+  private def deniedRestoration(
+    storage: StateStorage[Future, String],
+    opened: AtomicInteger,
+    closed: AtomicInteger,
+    reporter: Reporter = Reporter.PrintReporter,
+    closeFailure: Option[Throwable] = None
+  ) = {
     val control = new SessionAccessControl[Future, String] {
       def authorizeHttp(request: Request.Head, state: String): Future[Unit] = Future.unit
       def open(qsid: Qsid, request: Request.Head, connectionId: ConnectionId): Future[SessionGuard[Future, String]] = {
@@ -121,11 +133,39 @@ class GuardedRestoreCleanupSpec extends AsyncFlatSpec with Matchers {
           val applicationStateInitialization = ApplicationStateInitialization.Retained[Future]()
           def authorize(state: String): Future[Unit] = Future.failed(new SessionAccessDenied)
           def connected(state: String): Future[String] = Future.failed(new SessionAccessDenied)
-          def close(): Future[Unit] = effect.delay { closed.incrementAndGet(); () }
+          def close(): Future[Unit] = effect.delay {
+            closed.incrementAndGet()
+            closeFailure.foreach(error => throw error)
+          }
         })
       }
     }
-    service(storage, control)
+    service(storage, control, reporter)
+  }
+
+  it should "release the attachment when both guard close and its error report fail" in {
+    val storage = new PromotingStorage
+    val opened  = new AtomicInteger(0)
+    val closed  = new AtomicInteger(0)
+    val reports = new Reports
+    reports.failing = true
+    val failure  = new IllegalStateException("Guard close failed")
+    val sessions = deniedRestoration(storage, opened, closed, reports, Some(failure))
+    def deniedAttempt(): Future[Throwable] =
+      sessions.createAppIfNeeded(qsid, request, Queue[Future, String]().stream).failed
+
+    for {
+      first  <- deniedAttempt()
+      second <- deniedAttempt()
+    } yield {
+      first shouldBe a[SessionAccessDenied]
+      second shouldBe a[SessionAccessDenied]
+      opened.get() shouldBe 2
+      closed.get() shouldBe 2
+      storage.removed.get() shouldBe 2
+      storage.active.get() shouldBe 0
+      reports.errors.map(_._2) shouldBe Vector(failure, failure)
+    }
   }
 
   it should "release local attachment and retry storage cleanup that threw after releasing its resource" in {
@@ -162,16 +202,27 @@ class GuardedRestoreCleanupSpec extends AsyncFlatSpec with Matchers {
   }
 
   it should "retry an unreleased storage resource before opening a replacement guard" in {
+    checkRemovalRetry(throwOnError = false)
+  }
+
+  it should "still require a successful removal retry when reporting the failure throws" in {
+    checkRemovalRetry(throwOnError = true)
+  }
+
+  private def checkRemovalRetry(throwOnError: Boolean) = {
     val unavailable = new AtomicBoolean(true)
+    val failure     = new IllegalStateException("Storage retirement unavailable")
     val storage = new PromotingStorage {
       override def remove(deviceId: DeviceId, sessionId: SessionId): Unit = {
-        if (unavailable.get()) throw new IllegalStateException("Storage retirement unavailable")
+        if (unavailable.get()) throw failure
         super.remove(deviceId, sessionId)
       }
     }
     val opened = new AtomicInteger(0)
     val closed = new AtomicInteger(0)
-    val sessions = deniedRestoration(storage, opened, closed)
+    val reports = new Reports
+    reports.failing = throwOnError
+    val sessions = deniedRestoration(storage, opened, closed, reports)
     def deniedAttempt(): Future[Throwable] =
       sessions.createAppIfNeeded(qsid, request, Queue[Future, String]().stream).failed
 
@@ -183,7 +234,8 @@ class GuardedRestoreCleanupSpec extends AsyncFlatSpec with Matchers {
       }
       failedRetry <- deniedAttempt()
       _ = {
-        failedRetry shouldBe a[IllegalStateException]
+        failedRetry should be theSameInstanceAs failure
+        reports.errors.map(_._2) shouldBe Vector(failure)
         opened.get() shouldBe 1 // The storage failure must not allow a replacement to open yet.
         storage.acquired.get() shouldBe 1
         unavailable.set(false)

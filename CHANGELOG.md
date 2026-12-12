@@ -4,6 +4,26 @@
 
 ### Fixes
 
+- **Unguarded WebSocket reconnects.** Newly rendered pages resume their
+  live view after a short break and receive any missed frames in order.
+  If the view has expired or a reconnect reaches another server during a
+  rolling restart, the page reloads even when a shared repository still
+  holds its state. A reload can lose unsent edits. Route the initial render
+  and reconnects to the same service instance to preserve continuity.
+  Guarded pages and older clients keep their existing behavior.
+
+## 14.0.1 — 2026-12-12
+
+This patch fixes session cleanup and storage and corrects the ZIO error
+mapping examples. Upgrade all Spoonbill modules together. Upgrading from
+14.0.0 requires no database changes. If you copied the custom ZIO mapping,
+update both conversions as described below.
+
+### Fixes
+
+- **Development mode.** If the new state cannot be serialized, the last
+  saved state now survives a restart. If the first write fails during
+  serialization, creating the same session again can save its initial state.
 - **A reconnect while a repository deletes the state.** When a view retires,
   `StateStorage.fromRepository` starts `removeRepository` and does not wait for
   it. A page whose WebSocket reconnected before that deletion had ended got a
@@ -23,6 +43,11 @@
 - **A repository callback that throws.** A `repositoryExists`, `loadSnapshot`
   or `createSnapshot` that throws before it returns an effect now fails the
   effect of the call, where the call itself threw before.
+- **Session cleanup.** A reporter that threw while reporting a cleanup
+  failure could leave a guarded page unable to reconnect until the server
+  restarted. Guarded and legacy sessions now continue cleanup if reporting
+  throws a nonfatal exception. A failed guarded storage removal still has
+  to succeed on retry before another guard can open.
 - **The state of a guarded page that never connects.** With
   `SessionMode.CustomGuard` and no `bootstrapStorage`, the stored state of a
   page stayed in memory for good when the page never connected, as with a
@@ -36,6 +61,16 @@
   `bootstrapStorage` of your own, since other services can use it too, or for a
   page that `SessionAccessControl.prepareHttp` has registered, since its view
   can be on another server.
+
+### Documentation
+
+- **Custom ZIO errors.** If you copied the earlier `zioEffectInstance`
+  example for ZIO 1 or 2, update both conversions. Wrapping exceptions in
+  both directions can break recovery wherever Spoonbill matches an exception
+  by class, including guarded page reloads, access denials and bad requests.
+  It can also change an application error that Spoonbill raises again after
+  cleanup. The corrected examples preserve both kinds of errors. The adapters
+  are unchanged.
 
 ## 14.0.0 — 2026-12-10
 

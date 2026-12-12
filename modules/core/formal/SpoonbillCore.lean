@@ -29,6 +29,7 @@ import SpoonbillCore.Capacity.Construction
 import SpoonbillCore.BrowserOrigin
 import SpoonbillCore.BrowserOrigin.Invariants
 import SpoonbillCore.BrowserOrigin.Reading
+import SpoonbillCore.BrowserOrigin.Ipv6
 import SpoonbillCore.BrowserOrigin.Converse
 import SpoonbillCore.BrowserPolicy
 import SpoonbillCore.BrowserPolicy.Configuration
