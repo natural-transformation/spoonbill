@@ -13,10 +13,12 @@ import {lastLines, plain} from './sbt-session.mjs';
 const here = dirname(fileURLToPath(import.meta.url));
 
 /**
- * Where the formal shell finds its programs. Nix is asked once, and every
- * build of the run then uses the same Lean.
+ * Use the pinned Lean directly in the formal shell. A probe started in the
+ * default shell still asks Nix once for the formal shell's path.
  */
 function formalPath() {
+  const bin = process.env.SPOONBILL_FORMAL_LEAN_BIN;
+  if (bin) return `${bin}:${process.env.PATH}`;
   const run = spawnSync('nix',
     ['develop', `${root}#formal`, '--no-write-lock-file', '--command', 'bash', '-c', 'printf %s "$PATH"'],
     {encoding: 'utf8', maxBuffer: 1 << 24});

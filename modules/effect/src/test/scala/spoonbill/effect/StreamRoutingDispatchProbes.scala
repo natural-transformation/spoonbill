@@ -49,7 +49,11 @@ private[effect] object StreamRoutingDispatchProbes {
    * Holds each read until it is published; counts the reads that entered.
    * `entering` runs inside each read, with the number of that read.
    */
-  final class Gated(exclusion: Exclusion = new Exclusion, entering: Int => Unit = _ => ())(using Effect[Future])
+  final class Gated(
+    exclusion: Exclusion = new Exclusion,
+    entering: Int => Unit = _ => (),
+    diagnostics: () => String = () => ""
+  )(using Effect[Future])
       extends Stream[Future, Int] {
     private val pending = new AtomicReference[Promise[Option[Int]]]()
     val reads           = new Semaphore(0)
@@ -65,7 +69,7 @@ private[effect] object StreamRoutingDispatchProbes {
     }
     def cancel(): Future[Unit] = { cancellations.incrementAndGet(); canceled.trySuccess(()); Future.unit }
     def publish(value: Option[Int]): Unit = {
-      require(reads.tryAcquire(10, TimeUnit.SECONDS), "No upstream read to publish")
+      require(reads.tryAcquire(10, TimeUnit.SECONDS), s"Timed out waiting for an upstream read to publish $value${diagnostics()}")
       pending.getAndSet(null).success(value)
     }
   }
