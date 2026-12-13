@@ -13,7 +13,7 @@ import scala.concurrent.{Await, ExecutionContext, Promise}
 import scala.concurrent.duration.*
 import spoonbill.Qsid
 import spoonbill.cats.IO3Effect
-import spoonbill.effect.{Effect, Queue, Scheduler}
+import spoonbill.effect.{Effect, Queue, Reporter, Scheduler}
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.{
   ApplicationStateInitialization,
@@ -25,6 +25,8 @@ import spoonbill.server.{
   StateLoader
 }
 import spoonbill.state.javaSerialization.*
+import spoonbill.state.ownership.{InMemoryLease, InMemoryPageStore, InMemoryStateRepository}
+import spoonbill.state.ownership.StorageProtocol.{Limits, Millis, Rejection, Retention}
 import spoonbill.web.{PathAndQuery, Request}
 
 class GuardedOpenCancellationSpec extends AnyFlatSpec with Matchers {
@@ -39,8 +41,103 @@ class GuardedOpenCancellationSpec extends AnyFlatSpec with Matchers {
     lateGuard(resume = true, timeout = false)
   }
 
+  it should "leave a fresh page for a peer and close a guard that opens after cancellation" in {
+    cancelPageAttach(afterClaim = false)
+  }
+
+  it should "release the page for recovery when canceled during authorization before manager installation" in {
+    cancelPageAttach(afterClaim = true)
+  }
+
   "An expired guarded attach" should "release its late guard exactly once after timeout cleanup" in {
     lateGuard(resume = false, timeout = true)
+  }
+
+  private final class Deadlines extends SessionsService.RequiredTiming[IO] {
+    val fire    = new AtomicReference[() => IO[Unit]]()
+    val settled = new AtomicReference[Promise[Unit]]()
+    def scheduleOnce(delay: FiniteDuration)(job: => IO[Unit]): IO[Scheduler.JobHandler[IO, Unit]] = IO {
+      val canceled = Promise[Unit]()
+      fire.set(() => job)
+      settled.set(canceled)
+      new Scheduler.JobHandler[IO, Unit] {
+        def unsafeCancel(): Unit = { canceled.trySuccess(()); () }
+        def cancel(): IO[Unit]   = IO(unsafeCancel())
+        def result: IO[Unit]     = IO.unit
+      }
+    }
+  }
+
+  private def cancelPageAttach(afterClaim: Boolean): Unit = {
+    val store = InMemoryStateRepository(
+      Limits(Millis(120000), Millis(30000), Millis(1000), Millis(5000), 2, 1, 1, 16, 8, 4096)
+    )
+    val timer = new InMemoryLease.Timer {
+      def every(period: Millis)(tick: () => Unit): () => Unit = () => ()
+    }
+    def openPages() = InMemoryPageStore.open[IO](store, InMemoryLease.Settings(Millis(5000), 4), timer,
+      reporter = Reporter.PrintReporter).toOption.get
+    val entered = Promise[String]()
+    val resume  = Promise[Unit]()
+    val closed  = Promise[Unit]()
+    val closes  = new AtomicInteger()
+    def suspend(at: String): IO[Unit] = IO(entered.success(at)) *> IO.fromFuture(IO.pure(resume.future))
+    val guard = new SessionGuard[IO, String] {
+      val applicationStateInitialization: ApplicationStateInitialization[IO] =
+        ApplicationStateInitialization.Retained[IO]()
+      def authorize(state: String): IO[Unit]   = suspend(state)
+      def connected(state: String): IO[String] = IO.pure(state)
+      def close(): IO[Unit]                    = IO { closes.incrementAndGet(); closed.trySuccess(()); () }
+    }
+    val control = new SessionAccessControl[IO, String] {
+      def authorizeHttp(request: Request.Head, state: String): IO[Unit] = IO.unit
+      def open(qsid: Qsid, request: Request.Head, connection: ConnectionId): IO[SessionGuard[IO, String]] =
+        (if (afterClaim) IO.unit else suspend("open")).as(guard)
+    }
+    val config = SpoonbillServiceConfig[IO, String, String](
+      stateLoader = StateLoader.default("unused"),
+      document = state => Html(body(div(state))),
+      sessionMode = SessionMode.CustomGuard(control)
+    )
+    val timing   = new Deadlines
+    val qsid     = Qsid.of("guarded-page", UUID.randomUUID().toString)
+    val request  = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
+    val incoming = Queue[IO, String]()
+    val pages    = openPages()
+    val peer     = openPages()
+    try {
+      val ref = pages.render(qsid.viewKey, "rendered", Millis(30000))(page => IO.pure(page)).unsafeRunSync().toOption.get
+      val store = new ManagedPageService.GuardedPages(pages, Retention.KeepFor(Millis(30000)))
+      val service = new SessionsService(config, new PageService(config), Some(timing), guardedPages = Some(store))
+      val attach = service.createAppIfNeeded(qsid, request, incoming.stream, reference = Some(ref))
+      val cancel = attach.void.unsafeRunCancelable()
+      Await.result(entered.future, 5.seconds) shouldBe (if (afterClaim) "rendered" else "open")
+      val pending = timing.settled.get().future
+      if (afterClaim)
+        peer.claim(ref, Retention.Discard)(_ => IO.unit).unsafeRunSync() shouldBe Left(Rejection.AlreadyOwned)
+      Await.result(cancel(), 5.seconds)
+      Await.result(incoming.cancelSignal.unsafeToFuture(), 2.seconds)
+      closes.get() shouldBe (if (afterClaim) 1 else 0)
+      service.getApp(qsid).unsafeRunSync() shouldBe None
+
+      // Neither the local fence nor the stored page waits for the detached guard call.
+      val next = ConnectionId.fromUuid(UUID.randomUUID())
+      service.claimAttachment(qsid, next) shouldBe true
+      service.releaseAttachment(qsid, next)
+      val read =
+        if (afterClaim) peer.recover(ref, Retention.Discard)(_.manager.read[String](avocet.Id.TopLevel))
+        else peer.claim(ref, Retention.Discard)(_.manager.read[String](avocet.Id.TopLevel))
+      read.unsafeRunSync() shouldBe Right(Some("rendered"))
+      resume.success(())
+      Await.result(pending, 2.seconds)
+      Await.result(closed.future, 2.seconds)
+      closes.get() shouldBe 1
+    } finally {
+      resume.trySuccess(())
+      incoming.close().unsafeRunSync()
+      peer.close()
+      pages.close()
+    }
   }
 
   private def lateGuard(resume: Boolean, timeout: Boolean): Unit = {
@@ -48,17 +145,7 @@ class GuardedOpenCancellationSpec extends AnyFlatSpec with Matchers {
     val delivered = Promise[SessionGuard[IO, String]]()
     val closed    = Promise[Unit]()
     val closes    = new AtomicInteger()
-    val deadline  = new AtomicReference[() => IO[Unit]]()
-    val timing = new SessionsService.RequiredTiming[IO] {
-      def scheduleOnce(delay: FiniteDuration)(job: => IO[Unit]): IO[Scheduler.JobHandler[IO, Unit]] = IO {
-        deadline.set(() => job)
-        new Scheduler.JobHandler[IO, Unit] {
-          def unsafeCancel(): Unit = ()
-          def cancel(): IO[Unit]   = IO.unit
-          def result: IO[Unit]     = IO.unit
-        }
-      }
-    }
+    val timing    = new Deadlines
     val guard = new SessionGuard[IO, String] {
       val applicationStateInitialization: ApplicationStateInitialization[IO] =
         ApplicationStateInitialization.Retained[IO]()
@@ -92,7 +179,7 @@ class GuardedOpenCancellationSpec extends AnyFlatSpec with Matchers {
       if (timeout) {
         val result = attach.attempt.unsafeToFuture()
         opening.await(5, TimeUnit.SECONDS) shouldBe true
-        deadline.get()().unsafeRunSync()
+        timing.fire.get()().unsafeRunSync()
         Await.result(result, 5.seconds).left.toOption.get shouldBe a[SessionAccessDenied]
       } else {
         val cancel = attach.unsafeRunCancelable()

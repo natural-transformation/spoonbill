@@ -326,8 +326,9 @@ private[spoonbill] final class MessagingService[F[_]: Effect](
           case Some(socket) => duplex(socket.output, socket.release)
           case None         => reload
         }
-      case Some(target) if target.reference.isEmpty =>
-        sessionsService.createAppIfNeeded(qsid, rh, incoming).flatMap {
+      case Some(target) if target.reference.isEmpty ||
+          (sessionsService.config.sessionMode.accessControl.nonEmpty && rh.param("resume").isEmpty) =>
+        sessionsService.createAppIfNeeded(qsid, rh, incoming, reference = target.reference).flatMap {
           case SessionStart.Attached(outgoing, release) => duplex(outgoing.mapAsync(encoder), release)
           case _                                       => reload
         }

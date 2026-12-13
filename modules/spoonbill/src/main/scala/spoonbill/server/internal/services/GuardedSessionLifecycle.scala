@@ -28,6 +28,7 @@ import spoonbill.effect.{AsyncTable, Effect, LateHandleMachine, Scheduler, Strea
 import spoonbill.internal.{ApplicationInstance, ExtensionRuntime, Frontend, SensitiveAuthorization}
 import spoonbill.server.{ApplicationStateInitialization, SessionAccessControl, SessionAccessDenied, SessionGuard}
 import spoonbill.state.{GuardedStateManager, PresentationStore, StateDeserializer, StateManager, StateSerializer, StateStorage}
+import spoonbill.state.ownership.{GuardedPage, InMemoryPageStore}
 
 /** Owns the handles and state-machine interpreter for a single guarded attachment. */
 private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSerializer: StateDeserializer, M](
@@ -36,16 +37,20 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
   rh: Head,
   incoming: Stream[F, String],
   access: SessionAccessControl[F, S],
-  presentation: PresentationStore[F, S],
+  storage: Either[PresentationStore[F, S], GuardedPage[F]],
   cleanupStorage: Option[StateStorage[F, S]],
-  freshPages: Option[FreshPageRegistry[F, S]]
+  freshPages: Option[FreshPageRegistry[F, S]],
+  host: Option[InMemoryPageStore[F]] = None
 ) {
   import service.{App, Extensions, applicationRequest, apps, claimAttachment, config, extensionBound, pageService,
     recordRemovalFailure, releaseAttachment, reporter, required, retryStorageRemoval, scheduler, scheduleDrainWarning,
     unsafeScheduleIdle}
   import SessionsService.MissingLocalView
-  import config.executionContext
   import reporter.Implicit
+
+  private given scala.concurrent.ExecutionContext = service.viewExecutionContext
+  private val page = storage.toOption
+  require(page.forall(p => p.page.key == qsid.viewKey && cleanupStorage.isEmpty && freshPages.isEmpty))
 
   private val connectionId      = ConnectionId.fromUuid(UUID.randomUUID())
   private val lifecycle = new AtomicReference(GuardedSessionMachine.State())
@@ -89,12 +94,30 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
     else takeGuard()
   }
 
-  private def requireLive(): F[Unit] = Effect[F].delay(if (!GuardedSessionMachine.live(lifecycle.get())) throw new SessionAccessDenied)
-  private def signal(): F[Unit] =
-    Effect[F].delay(transition(GuardedSessionMachine.Event.Signal)).flatMap {
-      case GuardedSessionMachine.Command.Signal => terminal.put((), ())
+  private def requireLive(): F[Unit] = {
+    def check = Effect[F].delay(if (!GuardedSessionMachine.live(lifecycle.get())) throw new SessionAccessDenied)
+    page.fold(check)(owner => owner.live.flatMap(live => if (live) check else Effect[F].fail(new SessionAccessDenied)))
+  }
+
+  // The slot belongs to the attach before it owns any state. Seal it even
+  // when a timeout or cancellation precedes construction of the manager.
+  private def releasePage(): F[Unit] = page.fold(Effect[F].unit)(owner => attempt(owner.release()))
+  private val shutdown: () => Unit = () => signal().runAsyncForget
+  private def stopExtensions(): F[Unit] = attempt(Effect[F].delay(extensionsRef.get().foreach(_.stop())))
+  private def stopComponents(): F[Unit] = attempt(Effect[F].delay(appRef.get().foreach(_.closeAdmission())))
+
+  private def signal(event: GuardedSessionMachine.Event = GuardedSessionMachine.Event.Signal): F[Unit] = {
+    def notifyOwner = Effect[F].delay(transition(event)).flatMap {
+      case GuardedSessionMachine.Command.Signal =>
+        // A setup in progress has no terminal watcher yet. Fence it now,
+        // leaving ordered local cleanup with the attaching fiber.
+        if (page.isEmpty) terminal.put((), ())
+        else stopExtensions() *> stopComponents() *>
+          Effect[F].delay(transition(GuardedSessionMachine.Event.Deny)) *> releasePage() *> terminal.put((), ())
       case _ => Effect[F].unit
     }
+    if (page.nonEmpty) Effect[F].uncancelable(notifyOwner) else notifyOwner
+  }
   private def touch(): F[Unit] = Effect[F].delay {
     if (GuardedSessionMachine.live(lifecycle.get())) {
       val timer = unsafeScheduleIdle(signal())
@@ -111,10 +134,12 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
       .pull()
       .flatMap {
         case None => signal().as(None)
-        case some => touch().as(some)
+        case some => page.fold(touch())(_ => requireLive() *> touch()).as(some)
       }
       .recoverF { case error => signal().flatMap(_ => Effect[F].fail(error)) }
-    def cancel(): F[Unit] = incoming.cancel().recover { case _ => () }.flatMap(_ => signal())
+    def cancel(): F[Unit] =
+      if (page.isEmpty) incoming.cancel().recover { case _ => () }.flatMap(_ => signal())
+      else signal() *> Effect[F].delayAsync(incoming.cancel()).recover { case _ => () }
   }
   private def attempt(operation: => F[Unit]): F[Unit] = Effect[F].delayAsync(operation).recover { case error =>
     reporter.error("Guarded session cleanup failed", error)
@@ -122,6 +147,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
   private def deny(error: Throwable): F[Unit] =
     Effect[F]
       .delay(transition(GuardedSessionMachine.Event.Deny))
+      .flatMap(_ => if (page.nonEmpty) signal() else Effect[F].unit)
       .flatMap(_ => frontendRef.get().fold(monitored.cancel())(_.close()))
       .flatMap(_ => signal())
       .flatMap(_ => Effect[F].fail(error))
@@ -187,7 +213,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
     }
   }
 
-  /** Warn once while an admitted write holds retirement, but keep its owner and attachment fenced.
+  /** Warn once while an admitted write holds the local attachment.
     * Timer cancellation prevents a settled drain from retaining the lifecycle until the deadline.
     */
   private def drainWrites(manager: GuardedStateManager[F, S]): F[Unit] = Effect[F].delayAsync {
@@ -212,12 +238,17 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
     case GuardedSessionMachine.Command.Run(stage) =>
       import GuardedSessionMachine.Stage
       val operation: F[Unit] = stage match {
-        case Stage.StopExtensions => attempt(Effect[F].delay(extensionsRef.get().foreach(_.stop())))
-        case Stage.StopComponents => attempt(Effect[F].delay(appRef.get().foreach(_.closeAdmission())))
-        case Stage.DenyAndStopIdle => Effect[F].delay {
-          transition(GuardedSessionMachine.Event.Deny)
-          idleTimer.getAndSet(None).foreach(_.unsafeCancel())
-        }
+        case Stage.StopExtensions => stopExtensions()
+        case Stage.StopComponents => stopComponents()
+        case Stage.DenyAndStopIdle =>
+          def denyAndCancel = Effect[F].delay {
+            transition(GuardedSessionMachine.Event.Deny)
+            idleTimer.getAndSet(None).foreach(_.unsafeCancel())
+          }
+          // A failed timer cancellation must not strand a store owner.
+          if (page.isDefined) attempt(denyAndCancel) else denyAndCancel
+        case Stage.ReleasePage =>
+          releasePage() *> Effect[F].delay(host.foreach(_.removeShutdownListener(shutdown)))
         case Stage.RejectReady => attempt(ready.putEither((), Left(new SessionAccessDenied), silent = true))
         case Stage.CloseFrontend => attempt(frontendRef.get().fold(monitored.cancel())(_.close()))
         case Stage.DrainWrites => managerRef.get().fold(Effect[F].unit)(drainWrites)
@@ -243,7 +274,8 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
     case _ => Effect[F].unit
   }
 
-  private def restore(guard: SessionGuard[F, S], snapshots: Option[spoonbill.snapshot.ViewSnapshotSession[F, S]],
+  private def restore(presentation: PresentationStore[F, S], guard: SessionGuard[F, S],
+    snapshots: Option[spoonbill.snapshot.ViewSnapshotSession[F, S]],
     initialization: ApplicationStateInitialization[F], attachMode: GuardedSessionMachine.AttachMode): F[StateManager[F]] = for {
     restoredManager <- if (GuardedSessionMachine.initializeBeforeRender(attachMode)) {
                          // Restore only presentation onto fresh authority. A prior process's
@@ -370,12 +402,29 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
   private def create(guard: SessionGuard[F, S], localExists: Boolean): F[SessionStart[F]] = for {
     snapshots     <- Effect[F].delay(guard.viewSnapshots)
     initialization = guard.applicationStateInitialization
+    recoveryEpoch  = if (page.exists(_.recovering)) guard.ownershipEpoch else None
     attachMode = GuardedSessionMachine.attachMode(snapshots.nonEmpty, initialization match {
                    case ApplicationStateInitialization.Retained() => false
                    case ApplicationStateInitialization.Reconstructed(_) => true
                  })
-    _ <- if (snapshots.nonEmpty && localExists) Effect[F].delay { transition(GuardedSessionMachine.Event.AcquireStorage); () } else Effect[F].unit
-    rawManager <- restore(guard, snapshots, initialization, attachMode)
+    rawManager <- storage match {
+      case Left(presentation) =>
+        val acquired = if (snapshots.nonEmpty && localExists)
+          Effect[F].delay { transition(GuardedSessionMachine.Event.AcquireStorage); () }
+        else Effect[F].unit
+        acquired *> restore(presentation, guard, snapshots, initialization, attachMode)
+      case Right(owner) =>
+        // A retained projection cannot reconstruct a browser baseline on
+        // its own. Only the guard can supply a whole-document recovery epoch.
+        if (attachMode != GuardedSessionMachine.AttachMode.ReuseLocal)
+          Effect[F].fail[StateManager[F]](new SessionAccessDenied)
+        else if (owner.recovering && recoveryEpoch.isEmpty)
+          Effect[F].fail[StateManager[F]](MissingLocalView)
+        else owner.acquire().flatMap {
+          case Right(manager) => requireLive().as(manager)
+          case Left(_)        => Effect[F].fail[StateManager[F]](MissingLocalView)
+        }
+    }
     initial <- rawManager.read[S](avocet.Id.TopLevel).flatMap {
                  case Some(state) => Effect[F].pure(state)
                  case None        => Effect[F].fail[S](new SessionAccessDenied)
@@ -398,7 +447,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
                  Some(output.authorizeCurrent),
                  Some(() => ready.get(())),
                  Some(output.captureProducer),
-                 viewRecoveryEpoch = guard.ownershipEpoch.orElse(snapshots.map(_.ownerEpoch)),
+                 viewRecoveryEpoch = recoveryEpoch.orElse(guard.ownershipEpoch).orElse(snapshots.map(_.ownerEpoch)),
                  captureSensitiveAuthorization = output.captureSensitive,
                  expectedActionAuthority = guard.actionAuthority,
                  outputAdmission = output.outputAuthorization.flatMap(_.admission),
@@ -428,7 +477,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
                        }
                        def message(message: M): F[Unit] = failClosed(output.authorizeCurrent())
                      })
-                   )
+                   )(using Effect[F], config.executionContext)
                  }
     _ <- Effect[F].delay(extensionsRef.set(extensions))
     app =
@@ -440,7 +489,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
         config.document,
         config.rootPath,
         config.router,
-        (rc, k) => pageService.setupStatefulProxy(rc, qsid, k),
+        (rc, k) => pageService.setupStatefulProxy(rc, qsid, k, page.map(_.page)),
         scheduler,
         reporter,
         config.recovery,
@@ -465,7 +514,12 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
     _ <- touch()
     // cleanup is idempotent. The thunk stays lazy so constructing the result
     // does not release a session that is about to be attached.
-  } yield SessionStart.Attached(frontend.outgoingMessages, () => cleanup())
+  } yield {
+    val outgoing = page.fold(frontend.outgoingMessages) { _ =>
+      frontend.outgoingMessages.mapAsync(message => requireLive().as(message))
+    }
+    SessionStart.Attached(outgoing, () => cleanup())
+  }
 
   private final case class OpenedPage(guard: SessionGuard[F, S], localExists: Boolean)
 
@@ -475,22 +529,30 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
    * a resume hook both paths return None so a typed error mapping cannot
    * turn the reload into a failed connection.
    */
-  private def openPage(): F[Option[OpenedPage]] =
-    Effect[F].delay(freshPages.forall(_.hold(qsid) != SessionRegistryMachine.FreshClaim.Releasing)).flatMap {
-      case false => Effect[F].pure(None)
-      case true =>
-        presentation.exists(qsid.deviceId, qsid.sessionId).flatMap { localExists =>
-          required[Option[OpenedPage]] {
-            val opening =
-              if (localExists) Some(access.open(qsid, rh, connectionId))
-              else access.resume(qsid, rh, connectionId)
-            opening match {
-              case None       => Effect[F].pure(None)
-              case Some(task) => task.flatMap(registerGuard).map(guard => Some(OpenedPage(guard, localExists)))
-            }
-          }
+  private def openPage(): F[Option[OpenedPage]] = {
+    def open(localExists: Boolean) = required[Option[OpenedPage]] {
+      // The child may have waited in the application executor until after
+      // the request was cancelled or the overall setup deadline fired.
+      val opening =
+        if (page.nonEmpty && !GuardedSessionMachine.settingUp(lifecycle.get())) None
+        else if (localExists) Some(access.open(qsid, rh, connectionId))
+        else access.resume(qsid, rh, connectionId)
+      opening match {
+        case None       => Effect[F].pure(None)
+        case Some(task) => task.flatMap(registerGuard).map(guard => Some(OpenedPage(guard, localExists)))
+      }
+    }
+    storage match {
+      case Right(owner) if owner.recovering =>
+        Effect[F].delay(applicationRequest(qsid, rh)) *> open(localExists = false)
+      case Right(_) => open(localExists = true)
+      case Left(presentation) =>
+        Effect[F].delay(freshPages.forall(_.hold(qsid) != SessionRegistryMachine.FreshClaim.Releasing)).flatMap {
+          case false => Effect[F].pure(None)
+          case true  => presentation.exists(qsid.deviceId, qsid.sessionId).flatMap(open)
         }
     }
+  }
 
   def start(): F[SessionStart[F]] = {
     // Whether this attach holds the attachment of the view, and whether it has
@@ -501,34 +563,46 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
         throw new SessionAccessDenied
       transition(GuardedSessionMachine.Event.Claim)
     }.flatMap { _ =>
-      cleanupStorage.fold(Effect[F].unit)(retryStorageRemoval(qsid, _))
+      def setup = cleanupStorage.fold(Effect[F].unit)(retryStorageRemoval(qsid, _))
         .flatMap(_ => openPage())
         .flatMap[SessionStart[F]] {
-          case Some(page) =>
-            create(page.guard, page.localExists).map { started =>
-              transition(GuardedSessionMachine.Event.Attach)
-              started
-            }
+          case Some(opened) => create(opened.guard, opened.localExists)
           case None => cleanup().map(_ => SessionStart.Reload())
         }
-        .recoverF[SessionStart[F]] {
-          // A missing baseline can be discovered after the guard is acquired.
-          // Cleanup still closes that guard; the successful recovery result is reload.
-          case MissingLocalView => cleanup().map(_ => SessionStart.Reload(): SessionStart[F])
-          case error =>
-            cleanup() *> Effect[F].delay {
-              error match {
-                case snapshot: spoonbill.snapshot.ViewSnapshotException =>
-                  // Report only the closed error code, never a caller-supplied
-                  // cause, suppressed exception, view identity or projection.
-                  reporter.error(
-                    "Guarded view snapshot setup rejected",
-                    new spoonbill.snapshot.ViewSnapshotException(snapshot.error)
-                  )
-                case _ => ()
-              }
-            } *> Effect[F].fail(error)
+      val start: F[SessionStart[F]] =
+        if (page.isEmpty) setup
+        else if (!host.forall(_.onShutdown(shutdown))) cleanup().as(SessionStart.Reload[F](): SessionStart[F])
+        else service.scheduleRequired(signal(GuardedSessionMachine.Event.SetupExpired)).flatMap { timer =>
+          Effect[F].guarantee(Effect[F].delayAsync(setup))(attempt(timer.cancel()))
         }
+      start.flatMap {
+        case started: SessionStart.Attached[F] =>
+          val check = if (page.nonEmpty) requireLive() else Effect[F].unit
+          check.map[SessionStart[F]] { _ =>
+            if (page.isEmpty) transition(GuardedSessionMachine.Event.Attach)
+            else if (transition(GuardedSessionMachine.Event.PublishPage) != GuardedSessionMachine.Command.Published)
+              throw new SessionAccessDenied
+            started
+          }
+        case other => Effect[F].pure(other)
+      }.recoverF[SessionStart[F]] {
+        // A missing baseline can be discovered after the guard is acquired.
+        // Cleanup still closes that guard; the successful recovery result is reload.
+        case MissingLocalView => cleanup().map(_ => SessionStart.Reload(): SessionStart[F])
+        case error =>
+          cleanup() *> Effect[F].delay {
+            error match {
+              case snapshot: spoonbill.snapshot.ViewSnapshotException =>
+                // Report only the closed error code, never a caller-supplied
+                // cause, suppressed exception, view identity or projection.
+                reporter.error(
+                  "Guarded view snapshot setup rejected",
+                  new spoonbill.snapshot.ViewSnapshotException(snapshot.error)
+                )
+              case _ => ()
+            }
+          } *> Effect[F].fail(error)
+      }
     }
 
     // A cancelled attach has no caller left to clean up after it, and its close

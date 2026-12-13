@@ -97,7 +97,8 @@ package object server {
     config: SpoonbillServiceConfig[F, S, M],
     pageStore: Option[InMemoryPageStore[F]],
     idleTiming: Option[SessionsService.IdleTiming[F]] = None,
-    requiredTiming: Option[SessionsService.RequiredTiming[F]] = None
+    requiredTiming: Option[SessionsService.RequiredTiming[F]] = None,
+    guardedPages: Option[ManagedPageService.GuardedPages[F]] = None
   ): SpoonbillService[F] = {
 
     require(
@@ -111,7 +112,8 @@ package object server {
     val filesService    = new FilesService[F](commonService, config.staticResourceLimits)
     val pageService     = new PageService[F, S, M](config)
     val sessionsService =
-      new SessionsService[F, S, M](config, pageService, requiredTiming, idleTiming, pageStore = pageStore)
+      new SessionsService[F, S, M](config, pageService, requiredTiming, idleTiming,
+        pageStore = pageStore, guardedPages = guardedPages)
     val messagingService =
       new MessagingService[F](
         config.reporter,

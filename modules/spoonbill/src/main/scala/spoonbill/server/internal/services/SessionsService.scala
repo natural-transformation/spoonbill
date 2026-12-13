@@ -36,7 +36,7 @@ import spoonbill.server.{
 import spoonbill.server.internal.Cookies
 import spoonbill.state.{PresentationStore, StateDeserializer, StateSerializer, StateStorage}
 import spoonbill.state.ownership.{InMemoryPageStore, InMemoryStateRepository}
-import spoonbill.state.ownership.StorageProtocol.{Millis, PageRef}
+import spoonbill.state.ownership.StorageProtocol.{Millis, PageRef, Retention}
 import spoonbill.web.{PathAndQuery, Request}
 import spoonbill.web.Request.Head
 
@@ -51,16 +51,18 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
   drainTiming: Option[SessionsService.RequiredTiming[F]] = None,
   // The storage that the service makes for a custom guard that brings none. Only tests pass it.
   ownStorage: Option[StateStorage.DefaultStateStorage[F, S]] = None,
-  pageStore: Option[InMemoryPageStore[F]] = None
+  pageStore: Option[InMemoryPageStore[F]] = None,
+  guardedPages: Option[ManagedPageService.GuardedPages[F]] = None
 ) {
 
   private[services] val reporter = SessionReporter(config.reporter)
   import reporter.Implicit
+  private val ownsPages = pageStore.nonEmpty || guardedPages.nonEmpty
 
   // The owner fiber, component drain and bounded cleanup must all be able
   // to resume when the application executor has stopped accepting tasks.
   private[services] lazy val viewExecutionContext: ExecutionContext =
-    if (pageStore.isEmpty) config.executionContext
+    if (!ownsPages) config.executionContext
     else new ExecutionContext {
       def execute(task: Runnable): Unit =
         try config.executionContext.execute(task)
@@ -72,7 +74,11 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
   type Extensions = ExtensionRuntime[F, S, M]
 
   private sealed trait SessionStores
-  private final case class OwnedStore(pages: InMemoryPageStore[F], freshFor: Millis) extends SessionStores
+  private final case class OwnedStore(
+    pages: InMemoryPageStore[F],
+    freshFor: Millis,
+    guard: Option[(SessionAccessControl[F, S], Retention)] = None
+  ) extends SessionStores
   private final case class LegacyStore(storage: StateStorage[F, S]) extends SessionStores {
     val freshPages = new FreshPageRegistry(storage, config.sessionIdleTimeout.toNanos, nanoTime, reporter)
   }
@@ -87,13 +93,20 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
   // The storage that the service made for a custom guard, and the records of its pages.
   private final case class OwnStorage(storage: StateStorage.DefaultStateStorage[F, S], pages: FreshPageRegistry[F, S])
 
-  private val stores: SessionStores = pageStore match {
-    case Some(pages) =>
+  private val stores: SessionStores = (pageStore, guardedPages) match {
+    case (None, Some(guarded)) => config.sessionMode match {
+      case SessionMode.CustomGuard(access, _, None) =>
+        require(!DevMode.isActive, "Development render files are still keyed by session")
+        OwnedStore(guarded.pages, Millis(config.sessionIdleTimeout.toMillis), Some(access -> guarded.retention))
+      case _ => throw new IllegalArgumentException("Guarded pages require a custom guard without separate bootstrap storage")
+    }
+    case (Some(pages), None) =>
       require(pages != null && config.sessionMode == SessionMode.Legacy[F, S](),
         "Page ownership requires an unguarded service without a separate state storage")
       require(!DevMode.isActive, "Development render files are still keyed by session")
       OwnedStore(pages, Millis(config.sessionIdleTimeout.toMillis))
-    case None => configuredStores()
+    case (None, None) => configuredStores()
+    case _ => throw new IllegalArgumentException("Only one page store may serve an application")
   }
 
   private def configuredStores(): SessionStores = config.sessionMode match {
@@ -117,8 +130,8 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
 
   def transportPage(qsid: Qsid, head: Head): Option[SessionPage] =
     RenderReference.read(qsid, head.pq) match {
-      case RenderReference.Unbound if pageStore.isEmpty     => Some(SessionPage(qsid, None))
-      case RenderReference.Bound(ref) if pageStore.nonEmpty => Some(SessionPage(qsid, Some(ref)))
+      case RenderReference.Unbound if !ownsPages   => Some(SessionPage(qsid, None))
+      case RenderReference.Bound(ref) if ownsPages => Some(SessionPage(qsid, Some(ref)))
       case _ => None
     }
 
@@ -230,8 +243,18 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
     }
 
   private[services] def renderPage[A](qsid: Qsid, rh: Head)(render: (S, Option[PageRef]) => F[A]): F[A] = stores match {
-    case OwnedStore(pages, freshFor) =>
-      pages.renderLoaded(qsid.viewKey, freshFor)(loadState(qsid, rh)) { (ref, state) =>
+    case OwnedStore(pages, freshFor, guard) =>
+      def load = guard match {
+        case None => loadState(qsid, rh)
+        case Some((access, _)) =>
+          for {
+            _     <- Effect[F].delay(checkedApplicationPath(rh.pq))
+            state <- loadState(qsid, rh)
+            _     <- required(access.authorizeHttp(rh, state))
+            _     <- access.prepareHttp(qsid, rh, state).fold(Effect[F].unit)(required(_))
+          } yield state
+      }
+      pages.renderLoaded(qsid.viewKey, freshFor)(load) { (ref, state) =>
         render(state, Some(ref))
       }.flatMap {
         case Right(response) => Effect[F].pure(response)
@@ -317,7 +340,18 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
     reference: Option[PageRef] = None
   ): F[SessionStart[F]] =
     stores match {
-      case OwnedStore(pages, _) =>
+      case OwnedStore(pages, _, Some((access, retention))) =>
+        reference match {
+          case Some(ref) if ref.key == qsid.viewKey && transport == PollAdmissionMachine.Transport.WebSocket =>
+            pages.guarded(ref, retention).flatMap {
+              case Some(owner) =>
+                new GuardedSessionLifecycle(this, qsid, rh, incomingStream, access, Right(owner), None, None,
+                  Some(pages)).start()
+              case None => Effect[F].pure[SessionStart[F]](SessionStart.Reload())
+            }
+          case _ => Effect[F].pure[SessionStart[F]](SessionStart.Reload())
+        }
+      case OwnedStore(pages, _, None) =>
         reference match {
           case Some(ref) if ref.key == qsid.viewKey && transport == PollAdmissionMachine.Transport.Poll &&
               page.nonEmpty && activity.nonEmpty =>
@@ -330,7 +364,7 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
       case _: GuardedStore if transport == PollAdmissionMachine.Transport.Poll =>
         incomingStream.cancel().recover { case _ => () }.map(_ => SessionStart.Reload[F](): SessionStart[F])
       case guarded: GuardedStore =>
-        new GuardedSessionLifecycle(this, qsid, rh, incomingStream, guarded.access, guarded.presentation, guarded.cleanup,
+        new GuardedSessionLifecycle(this, qsid, rh, incomingStream, guarded.access, Left(guarded.presentation), guarded.cleanup,
           guarded.own.map(_.pages)).start()
       case legacy: LegacyStore =>
         new LegacySessionLifecycle(this, qsid, incomingStream, transport, page, activity)
@@ -385,7 +419,7 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
               callback(result)
             } else result.toOption.foreach(value => late.foreach(release => release(value).runAsyncForget))
 
-          if (pageStore.isEmpty) Effect[F].delay(Effect[F].runAsync(Effect[F].delayAsync(operation))(finish))
+          if (!ownsPages) Effect[F].delay(Effect[F].runAsync(Effect[F].delayAsync(operation))(finish))
           else {
             // Start from the owning fiber so setup inherits the request's
             // effect-local context. The deadline must not wait for the child.
@@ -413,7 +447,7 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
 
   // An owned service can be replaced while its last extension still has a
   // deadline. Borrow the runtime scheduler instead of leaving a thread per host.
-  private[services] val scheduler = if (pageStore.isDefined) Scheduler[F] else new Scheduler[F]()
+  private[services] val scheduler = if (ownsPages) Scheduler[F] else new Scheduler[F]()
 }
 
 private[spoonbill] object SessionsService {

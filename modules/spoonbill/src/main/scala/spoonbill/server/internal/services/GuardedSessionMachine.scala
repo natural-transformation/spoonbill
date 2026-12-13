@@ -4,7 +4,8 @@ package spoonbill.server.internal.services
  * Guarded attachment admission and ordered retirement. Physical resources,
  * errors and effects belong to the interpreter. Cleanup ownership is once-only;
  * a second request does not join the first. An unfinished drain cannot advance
- * to resource release or free the local attachment.
+ * to application destruction or free the local attachment. A store that
+ * checks the exact owner at commit can release it before the drain.
  */
 private[spoonbill] object GuardedSessionMachine {
   enum AttachMode { case ReuseLocal, ReconstructLocal, RestoreSnapshot }
@@ -20,7 +21,7 @@ private[spoonbill] object GuardedSessionMachine {
   enum Terminal   { case Pending, Signalled             }
   enum Storage    { case Unacquired, Acquired           }
   enum Stage {
-    case StopExtensions, StopComponents, DenyAndStopIdle, RejectReady, CloseFrontend
+    case StopExtensions, StopComponents, DenyAndStopIdle, ReleasePage, RejectReady, CloseFrontend
     case DrainWrites, DestroyApplication, CloseGuard, DestroyExtensions
     case RemoveStorage, RemoveApplication, ReleaseAttachment
   }
@@ -37,11 +38,11 @@ private[spoonbill] object GuardedSessionMachine {
     cleanup: Cleanup = Cleanup.Idle
   )
   enum Event {
-    case Claim, Attach, Deny, Signal, AcquireStorage, BeginCleanup, CleanupFailed
+    case Claim, Attach, PublishPage, Deny, Signal, SetupExpired, AcquireStorage, BeginCleanup, CleanupFailed
     case Finished(stage: Stage)
   }
   enum Command {
-    case None, Signal
+    case None, Signal, Published
     case Run(stage: Stage)
   }
 
@@ -49,11 +50,14 @@ private[spoonbill] object GuardedSessionMachine {
   def signalled(state: State): Boolean     = state.terminal == Terminal.Signalled
   def ownsStorage(state: State): Boolean   = state.storage == Storage.Acquired
   def needsRollback(state: State): Boolean = state.attachment == Attachment.Acquiring
+  def settingUp(state: State): Boolean =
+    needsRollback(state) && live(state) && !signalled(state) && state.cleanup == Cleanup.Idle
 
   private def after(stage: Stage): Option[Stage] = stage match {
     case Stage.StopExtensions     => Some(Stage.StopComponents)
     case Stage.StopComponents     => Some(Stage.DenyAndStopIdle)
-    case Stage.DenyAndStopIdle    => Some(Stage.RejectReady)
+    case Stage.DenyAndStopIdle    => Some(Stage.ReleasePage)
+    case Stage.ReleasePage        => Some(Stage.RejectReady)
     case Stage.RejectReady        => Some(Stage.CloseFrontend)
     case Stage.CloseFrontend      => Some(Stage.DrainWrites)
     case Stage.DrainWrites        => Some(Stage.DestroyApplication)
@@ -69,9 +73,13 @@ private[spoonbill] object GuardedSessionMachine {
     case Event.Claim if state.attachment == Attachment.Unclaimed =>
       (state.copy(attachment = Attachment.Acquiring), Command.None)
     case Event.Attach => (state.copy(attachment = Attachment.Attached), Command.None)
+    case Event.PublishPage if settingUp(state) =>
+      (state.copy(attachment = Attachment.Attached), Command.Published)
     case Event.Deny   => (state.copy(admission = Admission.Denied), Command.None)
     case Event.Signal if state.terminal == Terminal.Pending =>
       (state.copy(terminal = Terminal.Signalled), Command.Signal)
+    case Event.SetupExpired if state.attachment == Attachment.Acquiring && state.cleanup == Cleanup.Idle =>
+      step(state, Event.Signal)
     case Event.AcquireStorage => (state.copy(storage = Storage.Acquired), Command.None)
     case Event.BeginCleanup if state.cleanup == Cleanup.Idle =>
       (state.copy(cleanup = Cleanup.Running(Stage.StopExtensions)), Command.Run(Stage.StopExtensions))
