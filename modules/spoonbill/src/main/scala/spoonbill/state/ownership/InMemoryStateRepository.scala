@@ -35,7 +35,7 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
   clockMillis: () => Long
 ) {
   import InMemoryStateRepository.*
-  import StorageMachine.State
+  import StorageMachine.{GuardedSource, State}
 
   private val monitor = new Object
   private var state   = State(StoreId(UUID.randomUUID()), limits)
@@ -71,6 +71,23 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
       }
       if (allowed) submit(before, command) else (before, Result.Rejected(Rejection.Lost))
     }
+
+  private[ownership] def guardedSource(lease: Lease, page: PageRef): Option[GuardedSource] =
+    query(_.guardedSource(lease, page))
+
+  /** Recheck the observation and acquire under the same store lock. A new
+    * retention of this generation must go through its own guard opening.
+    */
+  private[ownership] def acquireGuarded(
+    lease: Lease, page: PageRef, retention: Retention, expected: GuardedSource
+  ): Result = transaction { before =>
+    if (!before.live(lease)) (before, Result.Rejected(Rejection.Lost))
+    else if (!before.guardedSource(lease, page).contains(expected)) (before, Result.Rejected(Rejection.Stale))
+    else expected match {
+      case GuardedSource.Initial     => submit(before, Command.Claim(lease, page, retention))
+      case GuardedSource.Recovery(_) => submit(before, Command.Recover(lease, page, retention))
+    }
+  }
 
   // Both ends of a render must see the same live epoch. Neither a late
   // publish nor a cleanup may infer a reservation from the view key.

@@ -114,6 +114,116 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
     error.getSuppressed.toList shouldBe List(cleanup)
   }
 
+  "A guarded page" should "observe without taking a claim and seal a cancelled attach before acquisition" in {
+    // Registration and rendering leave just one receipt for the successful claim.
+    val f = new Fixture(limits.copy(operations = 3))
+    val page = await(f.render()).toOption.get
+    val cancelled = await(f.service.guarded(page, keep)).get
+    cancelled.page shouldBe page
+    cancelled.recovering shouldBe false
+    await(cancelled.live) shouldBe false
+    val next = await(f.service.guarded(page, keep)).get
+    await(cancelled.release())
+    await(cancelled.acquire()) shouldBe Left(Rejection.Lost)
+    val manager = await(next.acquire()).toOption.get
+    await(next.live) shouldBe true
+    await(next.acquire()) shouldBe Left(Rejection.Lost)
+    await(cancelled.release())
+    await(manager.read[Byte](Id.TopLevel)) shouldBe Some(1.toByte)
+    await(next.release())
+    await(next.release())
+    await(next.live) shouldBe false
+    intercept[InMemoryStateRepository.Rejected](await(manager.read[Byte](Id.TopLevel))).reason shouldBe Rejection.Lost
+    await(f.service.guarded(page, keep)) shouldBe None // No room to acquire the retained row.
+    f.service.close()
+  }
+
+  it should "require a new guard after both first claim and an intervening recovery without edits" in {
+    val f = new Fixture
+    val peer = f.peer()
+    val page = await(f.render()).toOption.get
+    val freshAttach = await(f.service.guarded(page, keep)).get
+    await(peer.claim(page, keep) { _ =>
+      await(f.service.guarded(page, keep)) shouldBe None
+      Future.unit
+    }) shouldBe Right(())
+    await(freshAttach.acquire()) shouldBe Left(Rejection.Stale)
+    val prior = await(f.service.guarded(page, keep)).get
+    prior.recovering shouldBe true
+    await(peer.recover(page, keep)(_ => Future.unit)) shouldBe Right(())
+    await(prior.acquire()) shouldBe Left(Rejection.Stale)
+    val next = await(f.service.guarded(page, keep)).get
+    val manager = await(next.acquire()).toOption.get
+    await(freshAttach.release())
+    await(prior.release())
+    await(manager.write(Id.TopLevel, Array[Byte](2)))
+    await(next.release())
+    await(peer.recover(page, Discard)(_.manager.read[Byte](Id.TopLevel))) shouldBe Right(Some(2.toByte))
+    await(f.service.guarded(page, keep)) shouldBe None
+    peer.close()
+    f.service.close()
+  }
+
+  it should "refuse an expired page before sweep and never switch to a replacement generation" in {
+    val f = new Fixture
+    val page = await(f.render()).toOption.get
+    await(f.service.guarded(page.copy(store = StoreId(new UUID(0, 0))), keep)) shouldBe None
+    val expired = await(f.service.guarded(page, keep)).get
+    val stale = await(f.service.guarded(page, keep)).get
+    f.now.set(fresh.value)
+    await(f.service.guarded(page, keep)) shouldBe None
+    await(expired.acquire()) shouldBe Left(Rejection.Stale)
+    f.timer.fire()
+    val next = await(f.render(2)).toOption.get
+    await(f.service.guarded(page, keep)) shouldBe None
+    await(stale.acquire()) shouldBe Left(Rejection.Stale)
+    await(f.service.claim(next, keep)(_.manager.read[Byte](Id.TopLevel))) shouldBe Right(Some(2.toByte))
+    val retained = await(f.service.guarded(next, keep)).get
+    f.now.set(9)
+    await(f.service.guarded(next, keep)) shouldBe None
+    await(retained.acquire()) shouldBe Left(Rejection.Stale)
+    f.service.close()
+  }
+
+  it should "bind a pending guard to the observed lease across replacement and host shutdown" in {
+    val f = new Fixture
+    val page = await(f.service.render(pageKey, Array[Byte](1), Millis(50))(Future.successful)).toOption.get
+    val old = await(f.service.guarded(page, keep)).get
+    f.now.set(10)
+    await(f.service.guarded(page, keep)) shouldBe None
+    f.timer.fire()
+    await(f.service.active) shouldBe true
+    await(old.acquire()) shouldBe Left(Rejection.Lost)
+    val pending = await(f.service.guarded(page, keep)).get
+    f.service.close()
+    await(f.service.guarded(page, keep)) shouldBe None
+    await(pending.acquire()) shouldBe Left(Rejection.Lost)
+    val peer = f.peer()
+    await(peer.claim(page, Discard)(_ => Future.unit)) shouldBe Right(())
+    peer.close()
+  }
+
+  it should "fence the epoch if releasing a guarded owner fails" in {
+    val f = new Fixture
+    val page = await(f.render()).toOption.get
+    val held = await(f.service.guarded(page, keep)).get
+    val manager = await(held.acquire()).toOption.get
+    val error = new IllegalStateException("clock failed")
+    f.beforeSample = () => { f.beforeSample = () => (); throw error }
+    intercept[IllegalStateException](await(held.release())) should be theSameInstanceAs error
+    await(f.service.active) shouldBe false
+    await(held.live) shouldBe false
+    f.timer.fire()
+    val next = await(f.service.guarded(page, Discard)).get
+    next.recovering shouldBe true
+    await(next.acquire()).isRight shouldBe true
+    await(held.release())
+    intercept[InMemoryStateRepository.Rejected](await(manager.write(Id.TopLevel, Array[Byte](2)))).reason shouldBe Rejection.Lost
+    await(next.live) shouldBe true
+    await(next.release())
+    f.service.close()
+  }
+
   "A page render" should "publish the reserved generation only after building the response" in {
     val f       = new Fixture
     val peer    = f.peer()
