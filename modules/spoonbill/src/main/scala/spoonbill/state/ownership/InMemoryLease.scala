@@ -46,6 +46,17 @@ private[spoonbill] object InMemoryLease {
       if (service.start(timer)) Right(service) else Left(Rejection.Lost)
     }
 
+  private[ownership] def validateRegistration(
+    store: InMemoryStateRepository,
+    settings: Settings,
+    instance: InstanceId,
+    reporter: Reporter
+  ): Unit = {
+    require(store != null && settings != null && instance != null)
+    require(reporter != null, "A lease needs the service reporter")
+    require(settings.period.value < store.limits.leaseFor.value, "Renew before the lease expires")
+  }
+
   /** The page store supplies one maintenance task across successive epochs. */
   private[ownership] def register[F[_]: Effect](
     store: InMemoryStateRepository,
@@ -53,14 +64,17 @@ private[spoonbill] object InMemoryLease {
     instance: InstanceId,
     reporter: Reporter
   ): Either[Rejection, InMemoryLease[F]] = {
-    require(reporter != null, "A lease needs the service reporter")
-    require(settings.period.value < store.limits.leaseFor.value, "Renew before the lease expires")
+    validateRegistration(store, settings, instance, reporter)
     store.acquire(Command.Register(instance)) match {
       case Result.Registered(lease) => Right(new InMemoryLease[F](store, lease, settings, reporter))
       case Result.Rejected(reason) => Left(reason)
       case _                       => throw new IllegalStateException("Unexpected local registration result")
     }
   }
+
+  private[ownership] def cleanupAfter(error: Throwable)(cleanup: => Unit): Unit =
+    try cleanup
+    catch { case NonFatal(other) => if (other ne error) error.addSuppressed(other) }
 }
 
 /**
@@ -126,8 +140,7 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
     try operation
     catch {
       case NonFatal(error) =>
-        try close()
-        catch { case NonFatal(cleanup) => if (cleanup ne error) error.addSuppressed(cleanup) }
+        InMemoryLease.cleanupAfter(error)(close())
         throw error
     }
 

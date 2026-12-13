@@ -472,9 +472,12 @@ commit. The local attachment still waits for teardown under
 ### Local page lifecycle
 
 [InMemoryPageStore](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/InMemoryPageStore.scala)
-belongs to one service. It installs its fixed-delay task before registering.
-An early tick has nothing to renew. Initial registration failure cancels
-the task and returns the failure to the caller. The instance id is generated
+belongs to one service. It validates its arguments before scheduling a
+task or sampling the store clock. It then installs its fixed-delay task
+before registering, so executor rejection leaves the registration available.
+An early tick has nothing to renew. If registration throws, the caller
+receives that error with any nonfatal cancellation failure suppressed.
+An initial refusal also cancels the task. The instance id is generated
 once at startup unless supplied by the host.
 
 On lease loss the old epoch stays closed. Until replacement, renders,

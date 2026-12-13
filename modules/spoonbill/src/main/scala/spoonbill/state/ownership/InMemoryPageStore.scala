@@ -21,6 +21,8 @@ private[spoonbill] object InMemoryPageStore {
     instance: InstanceId = InstanceId(UUID.randomUUID()),
     reporter: Reporter
   ): Either[Rejection, InMemoryPageStore[F]] = {
+    require(timer != null, "A page store needs a maintenance timer")
+    InMemoryLease.validateRegistration(store, settings, instance, reporter)
     val service = new InMemoryPageStore[F](store, settings, timer, instance, reporter)
     service.start()
   }
@@ -46,11 +48,22 @@ private[spoonbill] final class InMemoryPageStore[F[_]] private (
 
   private def register() = InMemoryLease.register[F](store, settings, instance, reporter)
 
-  private def start(): Either[Rejection, InMemoryPageStore[F]] =
-    try register().map { lease =>
-      current.set(Some(lease))
-      this
-    } finally if (current.get().isEmpty) unschedule()
+  private def start(): Either[Rejection, InMemoryPageStore[F]] = {
+    val result = try register()
+    catch {
+      case error: Throwable =>
+        InMemoryLease.cleanupAfter(error)(unschedule())
+        throw error
+    }
+    result match {
+      case Left(reason) =>
+        unschedule()
+        Left(reason)
+      case Right(lease) =>
+        current.set(Some(lease))
+        Right(this)
+    }
+  }
 
   private def report(send: => Unit): Unit =
     try send

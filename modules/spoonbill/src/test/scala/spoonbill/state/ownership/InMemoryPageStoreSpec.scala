@@ -2,14 +2,14 @@ package spoonbill.state.ownership
 
 import avocet.Id
 import java.util.UUID
-import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.{CountDownLatch, Executors, RejectedExecutionException, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.Qsid
-import spoonbill.effect.Effect
+import spoonbill.effect.{Effect, Reporter}
 import spoonbill.internal.TimerTestSupport.Reports
 import spoonbill.state.{StateDeserializer, StateSerializer}
 import StorageProtocol.*
@@ -57,6 +57,59 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
     def render(value: Byte = 1): Future[Either[Rejection, PageRef]] =
       service.render(pageKey, Array(value), fresh)(Future.successful)
     def read(page: PageRef) = service.claim(page, Discard)(_.manager.read[Byte](Id.TopLevel))
+  }
+
+  "Page store startup" should "reject invalid arguments without scheduling a task or sampling the clock" in {
+    val store   = new InMemoryStateRepository(limits, () => fail("sampled the store clock"))
+    val reports = new Reports
+    val timer   = new Timer
+    def invalid(
+      repository: InMemoryStateRepository = store,
+      policy: InMemoryLease.Settings = settings,
+      clock: InMemoryLease.Timer = timer,
+      instance: InstanceId = stable,
+      reporter: Reporter = reports
+    ): Unit = {
+      intercept[IllegalArgumentException] {
+        InMemoryPageStore.open[Future](repository, policy, clock, instance, reporter)
+      }
+      timer.installs shouldBe 0
+    }
+    invalid(repository = null)
+    invalid(policy = null)
+    invalid(clock = null)
+    invalid(instance = null)
+    invalid(reporter = null)
+    invalid(policy = settings.copy(period = limits.leaseFor))
+  }
+
+  it should "validate before executor rejection and leave the registration available" in {
+    val store    = new InMemoryStateRepository(limits.copy(operations = 1), () => 0L)
+    val reports  = new Reports
+    val executor = Executors.newSingleThreadScheduledExecutor()
+    executor.shutdown()
+    val timer = InMemoryLease.timer(executor)
+    intercept[IllegalArgumentException] {
+      InMemoryPageStore.open[Future](store, settings.copy(period = limits.leaseFor), timer, stable, reports)
+    }
+    intercept[RejectedExecutionException] {
+      InMemoryPageStore.open[Future](store, settings, timer, stable, reports)
+    }
+    InMemoryPageStore.open[Future](store, settings, new Timer, stable, reports).toOption.get.close()
+  }
+
+  it should "keep a registration error primary when cancelling the task also fails" in {
+    val problem = new IllegalArgumentException("clock failed")
+    val cleanup = new IllegalStateException("cancellation failed")
+    val store   = new InMemoryStateRepository(limits, () => throw problem)
+    val timer   = new InMemoryLease.Timer {
+      def every(period: Millis)(tick: () => Unit): () => Unit = () => throw cleanup
+    }
+    val error = intercept[IllegalArgumentException] {
+      InMemoryPageStore.open[Future](store, settings, timer, stable, new Reports)
+    }
+    error should be theSameInstanceAs problem
+    error.getSuppressed.toList shouldBe List(cleanup)
   }
 
   "A page render" should "publish the reserved generation only after building the response" in {
@@ -197,6 +250,38 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "skip the codec if the service closes between reservation and its continuation" in {
+    val f     = new Fixture
+    val armed = new AtomicBoolean()
+    var close: () => Unit = () => fail("not registered")
+    val effect = Effect.future(Effect.FutureInstrumentation(continuation = Some(() =>
+      if (armed.compareAndSet(true, false)) close()
+    )))
+    val peer = InMemoryPageStore.open[Future](f.store, settings, new Timer, reporter = f.reports)(using effect)
+      .toOption.get
+    close = () => peer.close()
+    f.beforeSample = () => { f.beforeSample = () => (); armed.set(true) }
+    val result = peer.render(pageKey, "state", fresh)(_ => fail("late render"))(using (_: String) => fail("late codec"))
+    await(result) shouldBe Left(Rejection.Lost)
+    await(f.render()).isRight shouldBe true
+    f.service.close()
+  }
+
+  it should "finish a published render without going back to storage" in {
+    val f = new Fixture
+    val result = f.service.render(pageKey, Array[Byte](1), fresh) { page =>
+      // Publication gets a good clock sample. Any cleanup transaction would fail.
+      f.beforeSample = () => { f.beforeSample = () => f.now.set(-1L) }
+      Future.successful(page)
+    }
+    val page = await(result).toOption.get
+    f.beforeSample = () => ()
+    f.reports.errors shouldBe empty
+    await(f.service.active) shouldBe true
+    await(f.read(page)) shouldBe Right(Some(1.toByte))
+    f.service.close()
+  }
+
   it should "check the epoch and reservation again after serialization before calling the renderer" in {
     for (stop <- List(true, false)) {
       val f = new Fixture
@@ -231,7 +316,28 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
     attempts(1, Long.MaxValue / 4) shouldBe List(1, 2, 4, 8, 16)
   }
 
-  "Lease replacement" should "refuse work before a late tick and never revive old managers or finalizers" in {
+  it should "reject a missing interval or one that leaves no time for renewal" in {
+    def invalid(period: Millis, lifetime: Millis): Unit = {
+      intercept[IllegalArgumentException] {
+        LeaseRetryMachine.failed(LeaseRetryMachine.ready, period, lifetime)
+      }
+    }
+    invalid(null, limits.leaseFor)
+    invalid(settings.period, null)
+    invalid(limits.leaseFor, limits.leaseFor)
+    invalid(limits.leaseFor, settings.period)
+  }
+
+  "Lease replacement" should "keep the final receipt for restart when an expired service tries to render" in {
+    val f = new Fixture(limits.copy(operations = 2))
+    f.now.set(10)
+    await(f.render()) shouldBe Left(Rejection.Lost)
+    f.timer.fire()
+    await(f.service.active) shouldBe true
+    f.service.close()
+  }
+
+  it should "refuse work before a late tick and never revive old managers or finalizers" in {
     val f       = new Fixture
     val page    = await(f.render()).toOption.get
     val started = Promise[f.service.View]()
@@ -313,15 +419,20 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
     f.now.set(-1)
     f.timer.fire() // Maintenance and replacement both fail.
     f.reports.errors.size shouldBe 2
+    f.timer.fire() // A second registration throws. The interval increases to two ticks.
+    f.reports.errors.size shouldBe 3
     f.now.set(40)
+    f.timer.fire()
+    await(f.service.active) shouldBe false
     f.timer.fire()
     await(f.service.active) shouldBe true
     f.service.close()
   }
 
   it should "permit only one registration and close a late result if shutdown wins" in {
-    val f = new Fixture
-    f.now.set(10)
+    // Only one period fits, so backoff cannot skip the overlapping tick.
+    val f = new Fixture(limits.copy(leaseFor = Millis(5)))
+    f.now.set(5)
     val peer = f.open(new Timer).toOption.get
     f.timer.fire() // Retire the expired epoch, but the peer holds the stable id.
     peer.close()
