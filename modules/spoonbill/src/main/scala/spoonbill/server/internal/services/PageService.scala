@@ -7,6 +7,7 @@ import spoonbill.effect.Effect
 import spoonbill.server.{ScriptNonce, SpoonbillServiceConfig}
 import spoonbill.server.internal.NoticeRenderContext
 import spoonbill.server.internal.services.PageService.UpgradeHeadRenderContextProxy
+import spoonbill.state.ownership.StorageProtocol.PageRef
 
 final class PageService[F[_]: Effect, S, M](config: SpoonbillServiceConfig[F, S, M]) {
 
@@ -19,7 +20,15 @@ final class PageService[F[_]: Effect, S, M](config: SpoonbillServiceConfig[F, S,
     PageService.scriptString(rc.forWidgetDecoder, escapeHtml = false)
   }
 
-  def appendScripts(rc: RenderContext[_], qsid: Qsid, nonce: Option[ScriptNonce] = None): Unit = {
+  def appendScripts(rc: RenderContext[_], qsid: Qsid, nonce: Option[ScriptNonce] = None): Unit =
+    appendScripts(rc, qsid, nonce, None)
+
+  private def appendScripts(
+    rc: RenderContext[_],
+    qsid: Qsid,
+    nonce: Option[ScriptNonce],
+    page: Option[PageRef]
+  ): Unit = {
     val rp = config.rootPath
     val heartbeat: String = {
       val interval = config.heartbeatInterval.toMillis
@@ -42,8 +51,11 @@ final class PageService[F[_]: Effect, S, M](config: SpoonbillServiceConfig[F, S,
     // How long a long poll waits at most, in milliseconds. The client gives a
     // poll this long and a margin before it counts it as failed.
     val pollWait = s",lpw:${PollAdmissionMachine.pollWaitMillis(config.longPollingWait.toMillis, config.sessionIdleTimeout.toMillis)}"
+    // Keep the generation as text even beyond JavaScript's safe integer range.
+    val render = page.fold("")(ref => s",render:'${RenderReference.encode(qsid, ref)}'")
     val kfg =
-      s"window['kfg']={sid:'${qsid.sessionId.value}',r:'$mount',clw:'$clw',heartbeat:$heartbeat$presetIds$wsFlag$wsResume$wsProtocolsFlag$wsCompressionFlag$authFlag$replacementFlag$pollWait}"
+      s"window['kfg']={sid:'${qsid.sessionId.value}',r:'$mount',clw:'$clw',heartbeat:$heartbeat" +
+        s"$presetIds$wsFlag$wsResume$wsProtocolsFlag$wsCompressionFlag$authFlag$replacementFlag$pollWait$render}"
 
     rc.openNode(XmlNs.html, "script")
     nonce.foreach(n => rc.setAttr(XmlNs.html, "nonce", n.value))
@@ -60,10 +72,17 @@ final class PageService[F[_]: Effect, S, M](config: SpoonbillServiceConfig[F, S,
     rc: StatefulRenderContext[B],
     qsid: Qsid,
     k: (StatefulRenderContext[B], B) => Unit
+  ): StatefulRenderContext[Binding[F, S, M]] = setupStatefulProxy(rc, qsid, k, None)
+
+  private[services] def setupStatefulProxy(
+    rc: StatefulRenderContext[B],
+    qsid: Qsid,
+    k: (StatefulRenderContext[B], B) => Unit,
+    page: Option[PageRef]
   ): StatefulRenderContext[Binding[F, S, M]] =
     new StatefulRenderContext[B] with UpgradeHeadRenderContextProxy[B] { proxy =>
       val underlyingRenderContext: RenderContext[B] = rc
-      def upgradeHead(): Unit                       = appendScripts(rc, qsid)
+      def upgradeHead(): Unit                       = appendScripts(rc, qsid, None, page)
       def subsequentId: Id                          = rc.subsequentId
       def currentId: Id                             = rc.currentId
       def currentContainerId: Id                    = rc.currentContainerId
@@ -74,10 +93,17 @@ final class PageService[F[_]: Effect, S, M](config: SpoonbillServiceConfig[F, S,
     rc: RenderContext[B],
     qsid: Qsid,
     nonce: Option[ScriptNonce] = None
+  ): RenderContext[Binding[F, S, M]] = setupStatelessProxy(rc, qsid, nonce, None)
+
+  private[services] def setupStatelessProxy(
+    rc: RenderContext[B],
+    qsid: Qsid,
+    nonce: Option[ScriptNonce],
+    page: Option[PageRef]
   ): RenderContext[Binding[F, S, M]] =
     new UpgradeHeadRenderContextProxy[B] { proxy =>
       val underlyingRenderContext: RenderContext[B] = rc
-      def upgradeHead(): Unit                       = appendScripts(rc, qsid, nonce)
+      def upgradeHead(): Unit                       = appendScripts(rc, qsid, nonce, page)
     }
 }
 

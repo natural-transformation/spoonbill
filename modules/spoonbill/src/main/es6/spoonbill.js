@@ -1,4 +1,4 @@
-import { encodeRFC5987ValueChars } from './utils.js';
+import { renderQuery } from './utils.js';
 
 import { CallbackType, PropertyType, ModifyDomProcedure } from './protocol.js';
 
@@ -11,10 +11,12 @@ export class Spoonbill {
   /**
    * @param {Object} config
    * @param {function(CallbackType, string)} callback
+   * @param {string=} render
    */
-  constructor(config, callback) {
+  constructor(config, callback, render = renderQuery(config)) {
     /** @type {Object} */
     this.config = config;
+    this._renderQuery = render ? '?' + render : '';
     /** @type {HTMLElement} */
     this.root = document.children[0];
     /** @type {Object<?Node>} */
@@ -494,7 +496,7 @@ export class Spoonbill {
       '/' + self.config['sid'] +
       '/form-data' +
       '/' + descriptor;
-    request.open("POST", uri, true);
+    request.open("POST", uri + self._renderQuery, true);
 //    request.upload.onprogress = function(event) {
 //      var arg = [descriptor, event.loaded, event.total].join(':');
 //      self.callback(CallbackType.FORM_DATA_PROGRESS, arg);
@@ -520,7 +522,7 @@ export class Spoonbill {
     }
     // Send first request with information about files
     let request = new XMLHttpRequest();
-    request.open('POST', uri + "/info", true);
+    request.open('POST', uri + "/info" + self._renderQuery, true);
     request.send(files.map((f) => `${f.name}/${f.size}`).join('\n'));
   }
 
@@ -547,7 +549,7 @@ export class Spoonbill {
 
     if(file) {
       let request = new XMLHttpRequest();
-      request.open('POST', uri, true);
+      request.open('POST', uri + self._renderQuery, true);
       request.send(file);
     } else {
       console.error(`Can't find file with name ${fileName}`);
@@ -560,12 +562,14 @@ export class Spoonbill {
     document.body.appendChild(a);
     a.style.display = 'none';
     a.download = name;
+    // The descriptor selects the download. A name such as '..' or 'info'
+    // in the path could change the route before the reference is checked.
     a.href = self.config['r'] +
       'bridge' +
       '/' + self.config['sid'] +
       '/file' +
       '/' + descriptor +
-      '/' + name;
+      '/' + (self._renderQuery ? 'download' : name) + self._renderQuery;
     a.click();
     document.body.removeChild(a);
   }

@@ -9,6 +9,7 @@ const directory = mkdtempSync(join(tmpdir(), 'spoonbill-connection-lifecycle-'))
 const moduleFile = join(directory, 'connection.mjs');
 writeFileSync(join(directory, 'package.json'), '{"type":"module"}');
 writeFileSync(join(directory, 'connection-machine.js'), readFileSync(new URL('../modules/spoonbill/src/main/es6/connection-machine.js', import.meta.url)));
+writeFileSync(join(directory, 'utils.js'), readFileSync(new URL('../modules/spoonbill/src/main/es6/utils.js', import.meta.url)));
 writeFileSync(moduleFile, readFileSync(new URL('../modules/spoonbill/src/main/es6/connection.js', import.meta.url)));
 const {Connection, ConnectionType} = await import(pathToFileURL(moduleFile));
 after(() => rmSync(directory, {recursive: true, force: true}));
@@ -94,6 +95,7 @@ async function environment(check, {session = new Map()} = {}) {
 }
 
 const PAGE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const RENDER = '34b15d4d-a152-44b2-a0db-be6b4b1f0042.9223372036854775807';
 const query = url => Object.fromEntries(new URL(url).searchParams);
 /** The pending timer with this delay, run. */
 const runTimer = (env, delay) => {
@@ -154,6 +156,39 @@ test('websocket reopening emits a fresh open and ready lifecycle without private
   assert.equal(env.nextTimer(), 200);
   env.sockets[1].open();
   assert.deepEqual(events, ['open', 'ready', 'first', 'close', 'open', 'ready']);
+}));
+
+test('an inherited render does not bind an unbound page', () => environment(async env => {
+  const connection = env.create(Object.create({render: RENDER}));
+  connection.connect(); env.nextTimer();
+  assert.equal(new URL(env.sockets[0].url).search, '');
+}));
+
+test('a configured render always occupies exactly one query field on plain sockets', () => environment(async env => {
+  for (const render of [RENDER, '', null, 0, 'bad&seen=2#fragment', '\ud800']) {
+    const connection = env.create({render});
+    connection.connect(); env.nextTimer();
+    const url = new URL(env.sockets.at(-1).url);
+    const expected = render === RENDER ? RENDER : '';
+    assert.deepEqual([...url.searchParams], [['__spoonbill_render', expected]]);
+    assert.equal(url.hash, '');
+    await connection.disconnect(false);
+  }
+}));
+
+test('a socket retry preserves the original render independently of its cursor', () => environment(async env => {
+  const config = {wsr: true, render: RENDER};
+  const connection = env.create(config);
+  connection.connect(); env.nextTimer();
+  const first = env.sockets[0];
+  assert.deepEqual(query(first.url), {resume: '1', page: connection.page, seen: '0', __spoonbill_render: RENDER});
+  first.open(); first.message('@0'); first.message('1:0:[17,true]');
+  await env.flush();
+  delete config.render;
+  first.close(); await env.flush();
+  env.nextTimer();
+  assert.deepEqual(query(env.sockets[1].url),
+    {resume: '2', page: connection.page, seen: '1', __spoonbill_render: RENDER});
 }));
 
 test('a resumed WebSocket keeps its bridge, confirms applied frames and rejects late callbacks', () => environment(async env => {
@@ -251,18 +286,22 @@ for (const when of ['closing', 'scheduled', 'connecting', 'awaiting echo'])
     assert.equal(resumes, 0);
   }));
 
-test('a socket lost before its first cursor echo falls back to long polling', () => environment(async env => {
-  const connection = env.create({wsr: true});
+test('a socket lost before its first cursor echo keeps the render on fallback, repoll and publish', () => environment(async env => {
+  const connection = env.create({wsr: true, render: RENDER});
   connection.connect(); env.nextTimer();
   const first = env.sockets[0];
   first.open(); first.close();
   await env.flush();
   env.nextTimer();
   assert.equal(env.polls().length, 1);
+  assert.deepEqual(query(env.polls()[0].url), {page: connection.page, seen: '0', __spoonbill_render: RENDER});
+  env.polls()[0].frame(1, 0, '["frame"]');
+  assert.deepEqual(query(env.polls()[1].url), {page: connection.page, seen: '1', __spoonbill_render: RENDER});
   first.message('@0');
   await env.flush();
   assert.equal(connection.send('back', undefined, 'history'), true);
   assert.equal(env.requests.at(-1).method, 'POST');
+  assert.deepEqual(query(env.requests.at(-1).url), {page: connection.page, seen: '1', __spoonbill_render: RENDER});
   assert.equal(env.reloads.count, 0);
 }));
 

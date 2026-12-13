@@ -4,14 +4,15 @@
 now has an [in-memory implementation](#in-memory-repository), owner-bound
 state managers, [local lease supervision](#local-lease-supervision)
 and a [page store](#local-page-lifecycle) that replaces lost leases.
-The running service still uses the existing
-`StateStorage` API. No deployment or schema changes apply yet.
+The [browser protocol](#render-reference-on-the-wire) can carry a page
+reference. The running service still uses the existing `StateStorage`
+API and emits the original HTML. No deployment or schema changes apply yet.
 
 **Proposal.** Give each rendered page a unique generation and
 each view a distinct owner token. Renew one lease per service instance
 using the store. At commit the store checks the instance lease and the
 specific view's ownership. A late cleanup can release only its own state.
-This is a breaking design for 15.0.0. It changes no runtime behavior.
+This is a breaking design for 15.0.0.
 
 ## Outcome and scope
 
@@ -514,6 +515,42 @@ page generation at first attach, check liveness at delivery and connect
 lease shutdown to the host lifecycle. Substituting a current generation
 based only on the session key would let an old tab claim a new render.
 
+### Render reference on the wire
+
+The [page renderer](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/PageService.scala)
+can write a reserved page's reference into `window['kfg'].render` in the
+initial document and in a reset of the same view. For example, the string
+`34b15d4d-a152-44b2-a0db-be6b4b1f0042.9223372036854775807` contains a
+lowercase store UUID, a dot and a positive decimal generation. JavaScript
+keeps the generation as text to preserve every bit. The device cookie
+and session path supply the two parts of the view key. The server checks
+that key against the reservation before writing the reference.
+
+The [connection](../modules/spoonbill/src/main/es6/connection.js) captures
+the field once. It sends one `__spoonbill_render` query parameter on each
+WebSocket handshake, poll, publish and [form or file request](../modules/spoonbill/src/main/es6/spoonbill.js).
+The reference stays fixed through a reconnect or transport change.
+The browser's random `page` UUID, replay cursor `seen`, socket attempt
+`resume` and guarded application location have separate meanings.
+A guarded route can itself contain a parameter of the same name inside
+`__spoonbill_location`. Authentication endpoints keep their own protocol.
+
+The [decoder](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/RenderReference.scala)
+distinguishes an omitted field from an invalid one. Empty, repeated,
+noncanonical and out-of-range values are invalid. The ZIO HTTP adapter
+preserves repeated values for this bridge field. The store must validate
+the full decoded reference at first claim. Each later request needs the
+same reference as the live view. A reference grants no access on its own.
+
+**Rollout.** The current service accepts only requests without this field.
+It cannot verify a generation by session key. A present field causes a
+reload on socket or poll and HTTP 410 on publish or transfer. Existing
+guard and origin checks still run first. This prevents a different
+document from joining a live view or consuming an unclaimed page.
+When the page store is integrated, require a valid reference on that
+path and reload older clients. Keep pre-upgrade servers that ignore
+the field out of the route for new documents.
+
 ## Runtime integration and observable outcomes
 
 The HTML configuration and every first attach carry `PageRef`. The generation
@@ -696,8 +733,12 @@ store and key. The generated tables check the matching Scala predicates.
 The tests and proofs do not establish database isolation, host shutdown
 or behavior on a network failure.
 
-Next carry the page generation from the HTML through both transports.
-Connect the page store to server rendering, first attach, live delivery
+The [render reference tests](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/RenderReferenceSpec.scala)
+carry a reservation through HTML and decoding to a second store client.
+Separate browser tests check the request URLs. The key-only service tests
+verify that a reference cannot steal a fresh page or join an existing view.
+
+Next connect the page store to server rendering, first attach, live delivery
 and host shutdown before enabling the new default. Test a pause through
 expiry and replacement through the running service.
 Follow with the repository adapter and migration examples. Do not publish a 15.0 runtime with

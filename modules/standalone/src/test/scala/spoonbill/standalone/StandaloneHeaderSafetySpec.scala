@@ -67,14 +67,15 @@ final class StandaloneHeaderSafetySpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  private def rawHeaders(address: SocketAddress, cookieFields: Seq[String]): String = {
+  private def rawHeaders(address: SocketAddress, cookieFields: Seq[String], request: String = "GET /"): String = {
     val socket = new Socket()
     try {
       socket.connect(address, 3000)
       socket.setSoTimeout(5000)
       val cookies = cookieFields.map(value => s"Cookie: $value\r\n").mkString
+      val length = if (request.startsWith("POST ")) "Content-Length: 0\r\n" else ""
       socket.getOutputStream.write(
-        (s"GET / HTTP/1.1\r\nHost: localhost\r\n${cookies}\r\n").getBytes(StandardCharsets.US_ASCII)
+        s"$request HTTP/1.1\r\nHost: localhost\r\n$cookies$length\r\n".getBytes(StandardCharsets.US_ASCII)
       )
       socket.getOutputStream.flush()
       val result = new StringBuilder
@@ -85,6 +86,25 @@ final class StandaloneHeaderSafetySpec extends AnyFlatSpec with Matchers {
       }
       result.toString
     } finally socket.close()
+  }
+
+  "A refused render-bound transfer" should "send a complete empty 410 response over HTTP/1.1" in {
+    val config = SpoonbillServiceConfig[Future, String, Any](stateLoader = StateLoader.default("public"))
+    val handler = Await.result(
+      buildServer[Future, Array[Byte]](
+        spoonbillService(config), new InetSocketAddress("127.0.0.1", 0), gracefulShutdown = false
+      ),
+      10.seconds
+    )
+    try {
+      val query = "?__spoonbill_render=34b15d4d-a152-44b2-a0db-be6b4b1f0042.1"
+      for (route <- Seq("POST /bridge/session/form-data/1", "GET /bridge/session/file/4/download")) {
+        val raw = rawHeaders(handler.localAddress, Seq("deviceId=device"), route + query)
+        raw should startWith("HTTP/1.1 410 Gone\r\n")
+        raw should include("\r\nContent-Length: 0\r\n")
+        raw should endWith("\r\n\r\n")
+      }
+    } finally Await.result(handler.stopServingRequests(), 10.seconds)
   }
 
   Seq(false, true).foreach { guarded =>

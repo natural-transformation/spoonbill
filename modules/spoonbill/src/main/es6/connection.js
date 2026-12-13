@@ -1,3 +1,4 @@
+import {renderQuery} from './utils.js';
 import {ConnectionType, initialConnection, connectionStep, connectionOpened, connectionReady,
   currentTransport, currentSchedule, authenticationPending, nextTransport, socketSenderStep, resumingSocket,
   linkUp, noticeShown, pollDelay, pollAnswer, reloadWait, transportNote, frameKind, afterFrame,
@@ -71,6 +72,7 @@ export class Connection {
     this._historyQueue = [];
     this._sessionId = sessionId;
     this._serverRootPath = serverRootPath;
+    this._renderQuery = renderQuery(options);
 
     this._hostPort = location.host;
     this._useSSL = location.protocol === "https:";
@@ -150,6 +152,7 @@ export class Connection {
 
   get dispatcher() { return this._dispatcher }
   get authenticationPending() { return authenticationPending(this._lifecycle) }
+  get renderQuery() { return this._renderQuery; }
 
   /**
    * @param {string} type
@@ -226,6 +229,7 @@ export class Connection {
       this._lifecycle = connectionStep(this._lifecycle, {type: 'socket-attempt'});
       uri += `?resume=${this._lifecycle.socketAttempt}&page=${this._lifecycle.page}&seen=${this._lifecycle.seen}`;
     }
+    if (this._renderQuery) uri += (this._guarded || this._resumeSocket ? '&' : '?') + this._renderQuery;
 
     let protocols = null;
 
@@ -420,7 +424,8 @@ export class Connection {
     let url = (this._useSSL ? "https://" : "http://") + this._hostPort;
     let path = this._serverRootPath + `bridge/long-polling/${this._sessionId}/`;
     let uriPrefix = url + path;
-    const cursor = () => `page=${this._lifecycle.page}&seen=${this._lifecycle.seen}`;
+    const render = this._renderQuery ? '&' + this._renderQuery : '';
+    const cursor = () => `page=${this._lifecycle.page}&seen=${this._lifecycle.seen}${render}`;
 
     // The poll that this transport waits for and its deadline, the timer of a
     // poll that waits out its back-off, and the request of the heartbeat in

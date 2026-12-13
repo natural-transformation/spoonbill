@@ -1,3 +1,13 @@
+/** Keep the server's generation as text. Only an absent reference selects the old protocol. */
+export function renderQuery(config) {
+  if (!config || !Object.prototype.hasOwnProperty.call(config, 'render')) return '';
+  const render = config['render'];
+  // Forward the opaque ASCII token. Keep the field present even when the
+  // configured value cannot safely be part of a URL.
+  const safe = typeof render === 'string' && !/[^0-9a-f.-]/.test(render);
+  return '__spoonbill_render=' + (safe ? render : '');
+}
+
 export class ConnectionLostWidget {
 
   /** @param {string} template */

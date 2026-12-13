@@ -16,7 +16,8 @@ export class Bridge {
    * @param {Connection} connection
    */
   constructor(config, connection) {
-    this._spoonbill = new Spoonbill(config, this._onCallback.bind(this));
+    // A bridge can be rebuilt after a reconnect. Keep transfers on the original render.
+    this._spoonbill = new Spoonbill(config, this._onCallback.bind(this), connection.renderQuery);
     this._spoonbill.registerRoot(document.children[0]);
     this._connection = connection;
     // A resumable bridge starts with the view of its page. Its user events
