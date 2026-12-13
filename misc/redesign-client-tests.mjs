@@ -151,7 +151,7 @@ test('redesign client regressions against real source modules', { timeout: 10000
     }
     browser(); // bridge.js reads localStorage when its module is initialized.
     const { Spoonbill } = await import(pathToFileURL(join(directory, 'spoonbill.js')));
-    const { CallbackType } = await import(pathToFileURL(join(directory, 'protocol.js')));
+    const { CallbackType, Procedure } = await import(pathToFileURL(join(directory, 'protocol.js')));
     const { Bridge, setProtocolDebugEnabled } = await import(pathToFileURL(join(directory, 'bridge.js')));
     const { Connection, ConnectionType } = await import(pathToFileURL(join(directory, 'connection.js')));
     const { ConnectionLostWidget } = await import(pathToFileURL(join(directory, 'utils.js')));
@@ -240,6 +240,54 @@ test('redesign client regressions against real source modules', { timeout: 10000
       client.destroy();
     });
 
+    const render = '34b15d4d-a152-44b2-a0db-be6b4b1f0042.9223372036854775807';
+    await t.test('view transfers use the original render and preserve unbound URLs', () => {
+      const saved = {FormData: globalThis.FormData, XMLHttpRequest: globalThis.XMLHttpRequest};
+      try {
+        for (const bound of [true, false]) {
+          const form = new FormFake([], {});
+          form.files = [{name: 'input.txt', size: 2}];
+          const {document, window} = browser(form);
+          const requests = [];
+          globalThis.FormData = class {};
+          globalThis.XMLHttpRequest = class {
+            open(method, url) { requests.push([method, url]); }
+            send() {}
+          };
+          document.body = {appendChild() {}, removeChild() {}};
+          document.createElement = () => ({style: {}, click() { requests.push(['GET', this.href, this.download]); }});
+          const config = {r: '/app/', sid: 'view', heartbeat: {interval: '0'}};
+          if (bound) config.render = render;
+          const connection = new Connection(config.sid, config.r, window.location, config);
+          delete config.render; // The connection's reference survives construction of a later bridge.
+          const bridge = new Bridge(config, connection);
+          const deliver = (...args) => connection.dispatcher.dispatchEvent({type: 'message', data: JSON.stringify(args)});
+          try {
+            deliver(Procedure.UPLOAD_FORM, '1_1', '1');
+            deliver(Procedure.LIST_FILES, '1_1', '2');
+            deliver(Procedure.UPLOAD_FILE, '1_1', '3', 'input.txt');
+            const suffix = bound ? '?__spoonbill_render=' + render : '';
+            assert.deepEqual(requests, [
+              ['POST', '/app/bridge/view/form-data/1' + suffix],
+              ['POST', '/app/bridge/view/file/2/info' + suffix],
+              ['POST', '/app/bridge/view/file/3' + suffix],
+            ]);
+            for (const name of ['info', '..', '', 'a?b#c']) {
+              deliver(Procedure.DOWNLOAD_FILE, '4', name);
+              const [method, href, download] = requests.pop();
+              assert.equal(method, 'GET');
+              assert.equal(download, name);
+              if (bound) {
+                const url = new URL(href, 'https://example.test');
+                assert.equal(url.pathname, '/app/bridge/view/file/4/download');
+                assert.deepEqual([...url.searchParams], [['__spoonbill_render', render]]);
+              } else assert.equal(href, '/app/bridge/view/file/4/' + name);
+            }
+          } finally { bridge.destroy(); }
+        }
+      } finally { Object.assign(globalThis, saved); }
+    });
+
     await t.test('guarded reconnect carries the current mounted application route without logging query values', () => {
       browser();
       const location = {host: 'example.invalid', protocol: 'https:', pathname: '/app/invoices/42',
@@ -248,17 +296,20 @@ test('redesign client regressions against real source modules', { timeout: 10000
       const log = console.log;
       console.log = (...args) => logs.push(args.join(' '));
       try {
-        const connection = new Connection('view', '/app/', location, {auth: true});
+        const connection = new Connection('view', '/app/', location, {auth: true, render});
         connection._connectUsingWebSocket();
         const first = new URL(WebSocketFake.instances.at(-1).url);
         assert.equal(first.pathname, '/app/bridge/web-socket/view');
+        assert.deepEqual(first.searchParams.getAll('__spoonbill_render'), [render]);
         assert.equal(first.searchParams.get('__spoonbill_location'), '/invoices/42?tab=details&marker=synthetic-private-query');
         location.pathname = '/app/invoices/43';
         location.search = '?tab=summary';
         connection._connectUsingWebSocket();
         const second = new URL(WebSocketFake.instances.at(-1).url);
+        assert.deepEqual(second.searchParams.getAll('__spoonbill_render'), [render]);
         assert.equal(second.searchParams.get('__spoonbill_location'), '/invoices/43?tab=summary');
         assert.equal(logs.some(line => line.includes('synthetic-private-query')), false);
+        assert.equal(logs.some(line => line.includes(render)), false);
       } finally { console.log = log; }
     });
 

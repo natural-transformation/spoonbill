@@ -14,6 +14,7 @@ import spoonbill.server.{
   WebSocketResponse
 }
 import spoonbill.server.internal.Cookies
+import spoonbill.server.internal.services.RenderReference
 import spoonbill.state.{StateDeserializer, StateSerializer}
 import spoonbill.web.{PathAndQuery as PQ, Request as SpoonbillRequest, Response as SpoonbillResponse}
 import spoonbill.web.WebSocketLimits
@@ -370,9 +371,19 @@ class ZioHttpSpoonbill[R] {
 
   private def mkSpoonbillRequest[B](request: Request, path: String, body: B): SpoonbillRequest[B] = {
     val cookies = request.headers.toList.filter(_.headerName.equalsIgnoreCase("cookie")).map(_.renderedValue)
-    val params  = request.url.queryParams.map.collect { case (k, v) if v.nonEmpty => (k, v.head) }
+    val target  = PQ.fromString(path)
+    val bridge  = target.startsWith("bridge")
+    // Keep ZIO's first-value convention except where the bridge must
+    // distinguish an absent render reference from an empty or repeated one.
+    val pq = request.url.queryParams.map.foldLeft(target) {
+      case (current, (name, values)) if bridge && name == RenderReference.Parameter =>
+        if (values.isEmpty) current.withParam(name, "")
+        else values.foldLeft(current)((next, value) => next.withParam(name, value))
+      case (current, (name, values)) =>
+        if (values.isEmpty) current else current.withParam(name, values.head)
+    }
     SpoonbillRequest(
-      pq = PQ.fromString(path).withParams(params),
+      pq = pq,
       method = SpoonbillRequest.Method.fromString(request.method.name),
       renderedCookie = Option.when(cookies.nonEmpty)(cookies.mkString("; ")),
       contentLength = request.header(Header.ContentLength).map(_.length),

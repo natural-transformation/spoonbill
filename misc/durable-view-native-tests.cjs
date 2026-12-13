@@ -10,6 +10,7 @@ assert.ok(process.env.PLAYWRIGHT_DRIVER_PATH, 'Use the Nix environment providing
 const {chromium, webkit} = require(process.env.PLAYWRIGHT_DRIVER_PATH);
 const sourceRoot = path.resolve(__dirname, '../modules/spoonbill/src/main/es6');
 const origin = 'http://127.0.0.1:18987';
+const render = '34b15d4d-a152-44b2-a0db-be6b4b1f0042.9223372036854775807';
 
 (async () => {
   const modules = new Map(await Promise.all(['bridge.js', 'bridge-machine.js', 'spoonbill.js', 'connection.js', 'connection-machine.js', 'utils.js', 'sensitive.js', 'protocol.js'].map(async name =>
@@ -113,7 +114,7 @@ const origin = 'http://127.0.0.1:18987';
             oldController, beforeReady, afterReady};
         } finally { bridge.destroy(); window.removeEventListener('error', onError); }
       });
-      const mountCases = await page.evaluate(async () => {
+      const {mountCases, boundSockets} = await page.evaluate(async render => {
         const {Connection} = await import('/connection.js');
         const originalSocket = window.WebSocket;
         const captures = [];
@@ -156,13 +157,18 @@ const origin = 'http://127.0.0.1:18987';
           attempt('/café/', '/caf%c3%a9/invoices/42?tab=details', true, true, '/invoices/42?tab=details');
           attempt('/caf%c3%a9/', '/caf%C3%A9/invoices/42?tab=details', true, true, '/invoices/42?tab=details');
           attempt('/app/', '/app%2fother/invoices/42', true, false, null);
-          return cases;
+          // A route parameter with the same name stays inside the guarded location.
+          history.replaceState(null, '', '/caf%C3%A9/invoices/42?tab=details&__spoonbill_render=route');
+          const start = captures.length;
+          new Connection('view', '/café/', window.location, {auth: true, render})._connectUsingWebSocket();
+          new Connection('view', '/café/', window.location, {wsr: true, render})._connectUsingWebSocket();
+          return {mountCases: cases, boundSockets: captures.slice(start)};
         } finally {
           window.WebSocket = originalSocket;
           history.replaceState(null, '', '/');
         }
-      });
-      results.push({engine, pageErrors, mountCases, ...result});
+      }, render);
+      results.push({engine, pageErrors, mountCases, boundSockets, ...result});
       console.log(JSON.stringify({engine, pageErrors, mountCases, ...result}));
     } finally { await browser.close(); }
   }
@@ -181,6 +187,17 @@ const origin = 'http://127.0.0.1:18987';
     assert.deepEqual(result.beforeReady, controlFrames, `${result.engine}: replacement admitted an unready callback`);
     assert.deepEqual(result.afterReady, controlFrames, `${result.engine}: replacement replayed a dropped callback`);
     assert.deepEqual(result.sent, [...controlFrames, [7, `${replacementId}:0:1:counter:after-rebind`]]);
+    assert.equal(result.boundSockets.length, 2, result.engine);
+    const [guarded, resumable] = result.boundSockets.map(url => new URL(url));
+    for (const socket of [guarded, resumable]) {
+      assert.equal(socket.pathname, '/caf%C3%A9/bridge/web-socket/view', result.engine);
+      assert.deepEqual(socket.searchParams.getAll('__spoonbill_render'), [render], result.engine);
+    }
+    assert.deepEqual(guarded.searchParams.getAll('__spoonbill_location'),
+      ['/invoices/42?tab=details&__spoonbill_render=route'], result.engine);
+    assert.equal(resumable.searchParams.has('__spoonbill_location'), false, result.engine);
+    assert.equal(resumable.searchParams.get('resume'), '1', result.engine);
+    assert.equal(resumable.searchParams.get('seen'), '0', result.engine);
     assert.equal(result.mountCases.length, 26);
     for (const mountCase of result.mountCases) {
       const label = `${result.engine}: ${mountCase.mount} at ${mountCase.pathname}, guarded=${mountCase.guarded}`;

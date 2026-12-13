@@ -7,6 +7,7 @@ import spoonbill.data.Bytes
 import spoonbill.effect.{Queue, Reporter}
 import spoonbill.server.{SpoonbillServiceConfig, StateLoader}
 import spoonbill.server.internal.Cookies
+import spoonbill.server.internal.services.RenderReference
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.PathAndQuery
 import spoonbill.zio.Zio2Effect
@@ -117,6 +118,25 @@ final class ZioHttpSpoonbillSpec extends AnyFlatSpec with Matchers {
       case Exit.Failure(cause) =>
         fail(s"Request failed: $cause")
     }
+  }
+
+  it should "preserve empty and repeated render references only on bridge requests" in {
+    val config = simpleConfig.copy(http = {
+      case request => spoonbill.server.HttpResponse.ok[AppTask](request.pq.mkString)
+    })
+    val handler = new ZioHttpSpoonbill[Any].service(config).toHandler
+    def forwarded(path: String, query: QueryParams): String = {
+      val request = Request.get(URL(Path.decode(path), queryParams = query))
+      val program = ZIO.scoped(handler.runZIO(request).flatMap(_.body.asString))
+      Unsafe.unsafe(implicit unsafe => runtime.unsafe.run(program).getOrThrowFiberFailure())
+    }
+
+    val name = RenderReference.Parameter
+    val repeated = QueryParams.decode(s"$name=one&$name=&$name=two")
+    forwarded("/bridge/check", repeated) shouldBe s"/bridge/check?$name=one&$name&$name=two"
+    forwarded("/bridge/check", QueryParams(name -> "")) shouldBe s"/bridge/check?$name"
+    forwarded("/bridge/check", QueryParams.decode("other=one&other=two")) shouldBe "/bridge/check?other=one"
+    forwarded("/app/bridge", repeated) shouldBe s"/app/bridge?$name=one"
   }
 
   it should "handle POST requests to bridge/long-polling without error" in {

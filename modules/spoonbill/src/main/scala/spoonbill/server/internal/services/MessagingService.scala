@@ -74,16 +74,19 @@ private[spoonbill] final class MessagingService[F[_]: Effect](
       .dropWhile(_ == '[')
       .takeWhile(ch => ch != ',' && ch != ']' && !ch.isWhitespace)
 
-  /** The page id and the cursor that a long-polling request names. */
-  private def cursor(rh: Head): Option[PollAdmissionMachine.Cursor] =
-    PollAdmissionMachine.cursor(rh.param("page"), rh.param("seen"))
+  // The key-only service cannot verify a storage generation. A request
+  // carrying one must never join a live entry or claim a fresh page by key.
+  private def cursor(qsid: Qsid, rh: Head): Option[PollAdmissionMachine.Cursor] =
+    if (RenderReference.read(qsid, rh.pq) == RenderReference.Unbound)
+      PollAdmissionMachine.cursor(rh.param("page"), rh.param("seen"))
+    else None
 
   /**
    * One poll. The page names itself and the last frame that it applied, and
    * the delivery answers with the frame after it. Everything that does not fit
    * is told to reload. See [[PollAdmissionMachine.route]].
    */
-  def longPollingSubscribe(qsid: Qsid, rh: Head): F[HttpResponse[F]] = poll(qsid, rh, cursor(rh))
+  def longPollingSubscribe(qsid: Qsid, rh: Head): F[HttpResponse[F]] = poll(qsid, rh, cursor(qsid, rh))
 
   private def poll(qsid: Qsid, rh: Head, request: Option[PollAdmissionMachine.Cursor]): F[HttpResponse[F]] = {
     val entry = longPollingTopics.get(qsid)
@@ -159,7 +162,7 @@ private[spoonbill] final class MessagingService[F[_]: Effect](
    * closed, or it claims more frames than the view has handed out.
    */
   def longPollingPublish(qsid: Qsid, rh: Head, data: Stream[F, Bytes]): F[HttpResponse[F]] =
-    (cursor(rh), longPollingTopics.get(qsid)) match {
+    (cursor(qsid, rh), longPollingTopics.get(qsid)) match {
       case (Some(request), Some(entry)) if PollAdmissionMachine.accepts(Some(request), Some(entry.page)) =>
         for {
           message <- data.fold(Bytes.empty)(_ ++ _).map(_.asUtf8String)
@@ -261,7 +264,9 @@ private[spoonbill] final class MessagingService[F[_]: Effect](
     }
     val incoming = incomingMessages.mapAsync(decoder)
     val session =
-      if (sessionsService.config.sessionMode.accessControl.isEmpty && rh.param("resume").isDefined)
+      if (RenderReference.read(qsid, rh.pq) != RenderReference.Unbound)
+        Effect[F].pure[SessionStart[F]](SessionStart.Reload())
+      else if (sessionsService.config.sessionMode.accessControl.isEmpty && rh.param("resume").isDefined)
         resumableSockets.attach(qsid, rh, incoming)
       else sessionsService.createAppIfNeeded(qsid, rh, incoming)
     session.flatMap {
