@@ -15,6 +15,7 @@ import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Reporter, Stream}
 import spoonbill.http.io.ServerSocket
 import spoonbill.server.{
+  buildSpoonbillService,
   ContentSecurityPolicy,
   HttpRequest,
   HttpResponse,
@@ -28,6 +29,8 @@ import spoonbill.server.{
 }
 import spoonbill.state.{StateManager, StateStorage}
 import spoonbill.state.javaSerialization.*
+import spoonbill.state.ownership.{InMemoryLease, InMemoryPageStore, InMemoryStateRepository}
+import spoonbill.state.ownership.StorageProtocol.{Limits, Millis}
 import spoonbill.web.{PathAndQuery, Request}
 
 /**
@@ -175,7 +178,9 @@ object RendererAcceptanceBrowserFixture {
     }
   )
 
-  final class Run(val scenario: String, val presetIds: Boolean, val fault: String)(implicit ec: ExecutionContext) {
+  final class Run(val scenario: String, val presetIds: Boolean, val fault: String, timer: Option[InMemoryLease.Timer])(
+    implicit ec: ExecutionContext
+  ) {
     val counters  = new RendererAcceptanceDocuments.Counters
     val storage   = new ForgettingStorage
     val routeHold = new RouteHold
@@ -190,7 +195,7 @@ object RendererAcceptanceBrowserFixture {
         request.copy(pq = PathAndQuery.fromString(request.pq.mkString.stripPrefix(root.mkString)))
       else request
 
-    val service = spoonbillService(
+    private val config =
       SpoonbillServiceConfig[Future, Int, Any](
         stateLoader = StateLoader.default(0),
         document = RendererAcceptanceDocuments.document(scenario, counters),
@@ -229,10 +234,18 @@ object RendererAcceptanceBrowserFixture {
           if (scenario == "resume-long" || unicode) 30.seconds
           else if (resume) 6.seconds
           else 60.seconds,
-        sessionMode = SessionMode.Legacy(Some(storage)),
+        sessionMode = SessionMode.Legacy(Option.when(timer.isEmpty)(storage)),
         reporter = silentReporter
       )
-    )
+    private val pages = timer.map { clock =>
+      val store = InMemoryStateRepository(
+        Limits(Millis(60000), Millis(30000), Millis(5000), Millis(5000), 1, 16, 16, 256, 32, 65536)
+      )
+      InMemoryPageStore.open[Future](store, InMemoryLease.Settings(Millis(5000), 8), clock, reporter = silentReporter)
+        .toOption.get
+    }
+    val service = if (pages.isDefined) buildSpoonbillService(config, pages) else spoonbillService(config)
+    def close(): Unit = pages.foreach(_.close())
     def output(source: Stream[Future, Bytes]): Stream[Future, Bytes] =
       if (fault == "truncate-names") source.map(truncateNames) else source
     def metadata: String =
@@ -244,6 +257,7 @@ object RendererAcceptanceBrowserFixture {
     // Refuse to start when a witness no longer collides in the resolved avocet-core JAR.
     RendererCollisionWitnesses.requireStillCollide()
     val executor                      = Executors.newFixedThreadPool(6)
+    val maintenance                   = Executors.newSingleThreadScheduledExecutor()
     implicit val ec: ExecutionContext = ExecutionContext.fromExecutor(executor)
     val group                         = AsynchronousChannelGroup.withFixedThreadPool(4, Executors.defaultThreadFactory())
     val current = new AtomicReference[Option[Run]](None)
@@ -258,8 +272,9 @@ object RendererAcceptanceBrowserFixture {
             case scenario :: ids :: fault :: Nil
                 if RendererAcceptanceDocuments.scenarios(scenario) && idModes.contains(ids) && faults(fault) &&
                   request.method == Request.Method.Post =>
-              val run = new Run(scenario, idModes(ids), fault)
-              current.set(Some(run))
+              val timer = Option.when(request.param("owned").contains("1"))(InMemoryLease.timer(maintenance))
+              val run = new Run(scenario, idModes(ids), fault, timer)
+              current.getAndSet(Some(run)).foreach(_.close())
               HttpResponse.ok[Future](run.metadata)
             case _ => Future.failed(new IllegalArgumentException("Unknown fixture run"))
           }
@@ -293,7 +308,12 @@ object RendererAcceptanceBrowserFixture {
     val stopped = new AtomicBoolean()
     def cleanup(): Unit = if (stopped.compareAndSet(false, true)) {
       try Await.result(server.get().fold(Future.unit)(_.stopServingRequests()), 10.seconds)
-      finally { group.shutdownNow(); executor.shutdownNow() }
+      finally {
+        current.get().foreach(_.close())
+        maintenance.shutdownNow()
+        group.shutdownNow()
+        executor.shutdownNow()
+      }
     }
     Runtime.getRuntime.addShutdownHook(new Thread(() => cleanup(), "renderer-fixture-cleanup"))
     try {
