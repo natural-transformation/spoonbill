@@ -123,7 +123,12 @@ private[spoonbill] final class InMemoryPageStore[F[_]] private (
    */
   def render[S: StateSerializer, A](key: ViewKey, state: S, freshFor: Millis)(
     build: PageRef => F[A]
-  ): F[Either[Rejection, A]] = use(_.render(key, state, freshFor)(build))
+  ): F[Either[Rejection, A]] = renderLoaded(key, freshFor)(F.pure(state))((page, _) => build(page))
+
+  /** Reserve before evaluating the application loader and router. */
+  def renderLoaded[S: StateSerializer, A](key: ViewKey, freshFor: Millis)(load: => F[S])(
+    build: (PageRef, S) => F[A]
+  ): F[Either[Rejection, A]] = use(_.renderLoaded(key, freshFor)(load)(build))
 
   def claim[A](page: PageRef, onCrash: Retention)(run: View => F[A]): F[Either[Rejection, A]] =
     use(_.claim(page, onCrash)(run))

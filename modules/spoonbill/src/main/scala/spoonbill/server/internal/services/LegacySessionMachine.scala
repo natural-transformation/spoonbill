@@ -11,6 +11,36 @@ package spoonbill.server.internal.services
  * registry has given it to the attaches that waited.
  */
 private[spoonbill] object LegacySessionMachine {
+  /** A bound attach can time out before dispatch, after claiming or after
+    * publication. Only the first two outcomes may stop its setup.
+    */
+  enum Setup[+A] {
+    case Waiting
+    case Building(owner: A)
+    case Finished
+  }
+  enum Timeout[+A] {
+    case Reload
+    case Release(owner: A)
+    case Ignore
+  }
+
+  def claimed[A](state: Setup[A], owner: A): (Setup[A], Boolean) = state match {
+    case Setup.Waiting => (Setup.Building(owner), true)
+    case _             => (state, false)
+  }
+
+  def publish[A](state: Setup[A]): (Setup[A], Boolean) = state match {
+    case Setup.Building(_) => (Setup.Finished, true)
+    case _                 => (state, false)
+  }
+
+  def timeout[A](state: Setup[A]): (Setup[A], Timeout[A]) = state match {
+    case Setup.Waiting         => (Setup.Finished, Timeout.Reload)
+    case Setup.Building(owner) => (Setup.Finished, Timeout.Release(owner))
+    case Setup.Finished        => (state, Timeout.Ignore)
+  }
+
   enum Connection { case Open, Closed            }
   enum Cause      { case Disconnected, Abandoned }
   enum Stage {

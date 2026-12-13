@@ -11,6 +11,21 @@ import spoonbill.server.SessionAccessDenied
 final class FrontendCloseSpec extends AsyncFlatSpec with Matchers {
   private given Reporter = Reporter.PrintReporter
 
+  "An unguarded page" should "recheck retirement after a suspended owner check" in {
+    given Effect[Future] = Effect.futureEffect
+    val permit = Promise[Unit]()
+    val browser = new Frontend[Future](Stream.endless, None, resumes = true,
+      beforeUserCallback = Some(() => permit.future))
+    val result = browser.runUserAction(Future.failed[Unit](new AssertionError("late action")))
+    result.isCompleted shouldBe false
+    browser.retire()
+    permit.success(())
+    for {
+      error <- result.failed
+      _     <- browser.close()
+    } yield error shouldBe a[SessionAccessDenied]
+  }
+
   "Frontend close" should "finish later cleanup when a user-action callback throws" in {
     val expected = new IllegalStateException("Completion callback failed")
     val failCallback = new AtomicBoolean(true)
