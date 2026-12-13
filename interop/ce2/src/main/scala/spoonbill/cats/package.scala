@@ -20,7 +20,6 @@ import _root_.cats.Traverse
 import _root_.cats.effect._
 import _root_.cats.instances.list._
 import spoonbill.effect.{Effect => KEffect}
-import scala.collection.concurrent.TrieMap
 import scala.concurrent.{blocking => futureBlocking, ExecutionContext, Future}
 import scala.util.Try
 
@@ -33,8 +32,6 @@ package object cats {
    * of `guarantee` can run before its task settles; see `Effect.guarantee`.
    */
   implicit object IOEffect extends KEffect[IO] {
-
-    private val cs = TrieMap.empty[ExecutionContext, ContextShift[IO]]
 
     def pure[A](value: A): IO[A] =
       IO.pure(value)
@@ -50,8 +47,10 @@ package object cats {
 
     def fail[A](e: Throwable): IO[A] = IO.raiseError(e)
 
+    // A view's execution context can retain its entire service. Resolve
+    // shifts per call so a stopped host is neither retained nor reused.
     def fork[A](m: => IO[A])(implicit ec: ExecutionContext): IO[A] =
-      cs.getOrElseUpdate(ec, IO.contextShift(ec)).shift *> m
+      IO.contextShift(ec).shift *> m
 
     def blocking[A](f: => A)(implicit ec: ExecutionContext): IO[A] =
       IO.fromFuture(IO.pure(Future(futureBlocking(f))))(IO.contextShift(ec))
@@ -66,7 +65,7 @@ package object cats {
       IO.fromTry(value)
 
     def start[A](m: => IO[A])(implicit ec: ExecutionContext): IO[KEffect.Fiber[IO, A]] =
-      m.start(cs.getOrElseUpdate(ec, IO.contextShift(ec))).map { fiber =>
+      m.start(IO.contextShift(ec)).map { fiber =>
         new KEffect.Fiber[IO, A] {
           def join(): IO[A] = fiber.join
         }
