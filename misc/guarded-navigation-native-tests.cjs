@@ -29,18 +29,20 @@ async function exercise(browser, engine, scenario, round) {
   const errors = [], sockets = [];
   let phase = 'start';
   try {
-    await control(context, 'start');
+    const owned = scenario === 'owned-recovery';
+    await control(context, owned ? 'start?owned=1' : 'start');
     const page = await context.newPage();
     page.setDefaultTimeout(10000);
     page.setDefaultNavigationTimeout(10000);
     page.on('pageerror', error => errors.push(error.message));
     page.on('websocket', socket => {
-      const observed = {received: [], closed: false};
+      const observed = {received: [], closed: false, epochs: [], render: new URL(socket.url()).searchParams.get('__spoonbill_render')};
       sockets.push(observed);
       socket.on('framereceived', event => {
         const frame = JSON.parse(Buffer.isBuffer(event.payload) ? event.payload.toString('utf8') : event.payload);
         assert.ok(observed.received.length < 100, 'Fixture frame bound exceeded');
         observed.received.push(frame[0]);
+        if (frame[0] === 19) observed.epochs.push(frame[1]);
       });
       socket.on('close', () => { observed.closed = true; });
     });
@@ -54,6 +56,31 @@ async function exercise(browser, engine, scenario, round) {
     await page.waitForURL(`${origin}/stage/1`);
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
     await control(context, 'arm');
+    if (owned) {
+      phase = 'owned-recovery';
+      const ref = await page.evaluate(() => {
+        window.fixtureDocument = true;
+        window.Spoonbill.disconnect();
+        return window.kfg.render;
+      });
+      assert.match(ref, /^[0-9a-f-]{36}\.[1-9][0-9]*$/);
+      await until(async () => sockets[0].closed && (await control(context, 'status')).closed,
+        'The original connection did not retire');
+      await page.evaluate(() => window.Spoonbill.connect());
+      await until(() => sockets.length === 2 && sockets[1].received.includes(21), 'The recovered view never became ready');
+      await page.waitForFunction(() => window.Spoonbill.ready && document.querySelector('#stage')?.textContent === '1');
+      assert.equal(await page.evaluate(() => window.fixtureDocument), true, 'Recovery reloaded the page');
+      assert.deepEqual(sockets.map(socket => socket.render), [ref, ref]);
+      assert.deepEqual(sockets.map(socket => socket.epochs), [['0'], ['1']]);
+      assert.equal(page.url(), origin + '/stage/1');
+      await page.getByRole('button', {name: 'Record stage', exact: true}).click();
+      const status = await control(context, 'await-click');
+      const handlers = status.events.filter(event => event.kind === 'handler');
+      assert.deepEqual(handlers.map(event => [event.renderedStage, event.currentStage]), [[1, 1]]);
+      assert.deepEqual(errors, []);
+      console.log(JSON.stringify({engine, scenario, round, recovered: true}));
+      return;
+    }
     const socket = sockets[0];
     const start = socket.received.length;
     if (scenario === 'rpc-progress') {
@@ -125,7 +152,7 @@ async function exercise(browser, engine, scenario, round) {
     try {
       browser = await ({chromium, webkit})[engine].launch({headless: true, timeout: 15000, env});
       for (let round = 1; round <= rounds; round++) {
-        for (const scenario of ['delayed-render', 'rpc-progress']) await exercise(browser, engine, scenario, round);
+        for (const scenario of ['delayed-render', 'rpc-progress', 'owned-recovery']) await exercise(browser, engine, scenario, round);
       }
     } finally { if (browser) await browser.close(); }
   }

@@ -37,6 +37,10 @@ can be retained. A write that arrives later fails the ownership check.
 Neither storage release nor lease loss completes a drain, frees the local
 attachment or authorizes another connection. The existing key-based
 storage path keeps its current order until the service switches to leases.
+The internal [guarded page path](../state-storage-ownership-design.md#guarded-retirement)
+implements this exception. A fresh page needs a successful guard opening
+before claim. Recovery of a retained page needs an independent resume
+decision and a guard epoch for the full document reset.
 
 Legacy retirement remains a separate protocol: disconnection is not retirement,
 and rollback and disconnected-watcher retirement have different restoration

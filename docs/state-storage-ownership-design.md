@@ -6,7 +6,8 @@ state managers, [local lease supervision](#local-lease-supervision)
 and a [page store](#local-page-lifecycle) that replaces lost leases.
 The [internal unguarded service](#unguarded-service-integration) uses
 the [browser reference](#render-reference-on-the-wire) from render to
-retirement. The public factory still uses the existing `StateStorage` API
+retirement. The internal [custom guard path](#guarded-retirement) releases
+the exact owner while local writes drain. The public factory still uses the existing `StateStorage` API
 and emits the original HTML. No deployment or schema changes apply yet.
 
 **Proposal.** Give each rendered page a unique generation and
@@ -635,7 +636,7 @@ executor. It closes the handle once it stops serving that application,
 before taking down the executors or effect runtime. Stopping an individual
 listener need not mean that the application is stopping.
 
-Each first attach registers a shutdown callback before dispatch, including
+Each unguarded first attach registers a shutdown callback before dispatch, including
 while it is waiting to claim a page. A failed or timed-out attach drops the
 callback. A published view keeps it across transport breaks until retirement.
 The registry spans lease replacements so that old local views also get the
@@ -662,19 +663,51 @@ for the managed path before that path can become the default.
 
 ### Guarded retirement
 
-In 14.x [GuardedSessionLifecycle](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/GuardedSessionLifecycle.scala)
-waits for admitted writes, application destruction, guard close and
-extension destruction before removing storage. Its ten-second drain
-warning is diagnostic. The drain has no timeout.
+The internal [ManagedPageService.GuardedRepository](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/ManagedPageService.scala)
+creates a separate storage namespace. Share one such object only between
+hosts of the same application, codec and authority. An unguarded service
+cannot open a client on it. The host chooses `Discard` or a bounded
+`KeepFor` at construction. This path accepts a custom guard with no
+separate bootstrap storage and a retained application state. It refuses
+development files, routed reconstruction and projected snapshot sessions.
+Those modes still use their existing public paths.
 
-In 15.0 the proposed exception to the teardown order in
-[ADR 0003](adr/0003-session-and-security-ownership.md) applies only to
-storage ownership. The service releases the exact token while local cleanup is
-pending, even if setup never constructed the guard wrapper. The local
-drain and callbacks keep their order. A warning, a storage release or
-epoch loss cannot complete the drain, free the local attachment early
-or authorize a replacement. A stuck callback can still delay that
-view's local teardown. A failed setup never restores by key alone.
+The HTTP service reserves before loading state, checks the application
+path and HTTP authority, runs any registration hook and rechecks access
+around rendering. Only a published page can attach. Guarded connections
+still require an allowed origin and an uncompressed WebSocket. A poll,
+an unguarded replay attempt or a missing render reference cannot claim
+the page.
+
+Before calling a guard, the store checks the exact render, expiry, capacity
+and service lease. The resulting [attachment handle](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/GuardedPage.scala)
+has no payload. For a fresh render the service takes the local attachment
+and calls `open`. For a retained page it checks the reported application
+address and calls `resume`. Recovery requires a fresh guard with an
+ownership epoch to reset the whole document. Without the hook or epoch
+the page reloads. A refused opening never takes the stored state.
+The store rechecks the original lease, page and phase at acquisition.
+For recovery it also matches the observed revision. An intervening
+recovery changes that revision even if the other view made no edit.
+No failed claim falls back to a lookup by session id.
+
+[GuardedSessionLifecycle](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/GuardedSessionLifecycle.scala)
+registers shutdown and arms a ten-second setup deadline before dispatch.
+The guard must authorize the initial state before the application starts.
+Storage liveness and guard authority are checked independently throughout
+the view. Cancellation or timeout seals the acquisition slot, including
+when the manager wrapper never reached the caller. A guard returned to
+an abandoned waiter is closed by the existing late-guard protocol.
+
+Under [ADR 0003](adr/0003-session-and-security-ownership.md), retirement
+stops extension and component admission and denies access before releasing
+the store owner. The release does not wait for frontend cancellation,
+admitted writes or application callbacks. A write committed before release
+can survive in the retained row even if its reply is still pending. A
+later commit fails. The local drain still has no timeout. Its ten-second
+warning is diagnostic. Neither release nor lease loss frees the local
+attachment before teardown finishes. The key-only service continues
+to remove its storage after guard and extension destruction.
 
 The storage transaction governs only this store. It cannot undo a
 separate snapshot save or an external effect that already ran.
@@ -829,7 +862,13 @@ after a dropped DOM frame. Replacing the service with a poll waiting or
 a socket open must reload the current route once with a new render reference
 and a working click handler.
 
-Next integrate guarded retirement while keeping authorization independent.
+The [guarded service cases](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/GuardedPageServiceSpec.scala)
+exercise initial authorization, peer recovery, shutdown and a delayed guard
+opening. [Native cancellation cases](../interop/ce3/src/test/scala/spoonbill/server/internal/services/GuardedOpenCancellationSpec.scala)
+cancel before acquisition and during the first state check. The
+[guarded browser test](../misc/guarded-navigation-native-tests.cjs)
+recovers the same document under a new guard epoch and checks a real click.
+
 Resolve development-mode storage and qualify the serialized state path.
 Follow with the repository adapter and migration examples. Do not publish a 15.0 runtime with
 an adapter that lacks receiver-side conditional mutations.
@@ -842,12 +881,13 @@ revisions on renewal, and receipt expiry. Existing missing/unreadable-state beha
 covered. Use controllable promises/clocks, not wall-clock sleeps. Run real adapter
 transactions from two processes. An in-memory fake alone cannot prove fencing.
 
-Extend [SessionLifetimeSpec](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/SessionLifetimeSpec.scala)
-to hold a write before commit, withhold its reply after commit, and
-stall a destroy callback independently. Check the retained snapshot,
-the local attachment and a second view's ability to write across renewal.
-Separately block storage release until its deadline and verify that the
-instance stops. Exercise both restart id policies at the lease boundary.
+[SessionLifetimeSpec](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/SessionLifetimeSpec.scala)
+holds a write before commit or withholds its reply after commit. It also
+stalls guard close and extension destruction independently. It checks the
+retained snapshot, the local attachment and a second view's ability to
+write across renewal. A remote adapter must separately block storage
+release until its deadline and verify that the instance stops. Exercise
+both restart id policies at the lease boundary.
 
 Run cancellation cases on Cats Effect 2, Cats Effect 3, Monix, and ZIO 2, including
 request context preservation. In Chromium and WebKit, test both transports for

@@ -17,7 +17,10 @@ import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Stream}
 import spoonbill.http.io.ServerSocket
 import spoonbill.server.*
+import spoonbill.server.internal.services.ManagedPageService
 import spoonbill.state.javaSerialization.*
+import spoonbill.state.ownership.InMemoryLease
+import spoonbill.state.ownership.StorageProtocol.{Limits, Millis, Retention}
 import spoonbill.web.{PathAndQuery, Request}
 
 /** A synthetic loopback page: an old handler only records the stage it belongs to.
@@ -31,6 +34,7 @@ object GuardedNavigationBrowserFixture {
     val executor = Executors.newFixedThreadPool(6)
     implicit val ec: ExecutionContext = ExecutionContext.fromExecutor(executor)
     val timer = Executors.newSingleThreadScheduledExecutor()
+    val maintenance = InMemoryLease.timer(timer)
     val group = AsynchronousChannelGroup.withFixedThreadPool(4, Executors.defaultThreadFactory())
     val origin = new AtomicReference("")
     def bounded[A](future: Future[A]): Future[A] = {
@@ -42,7 +46,7 @@ object GuardedNavigationBrowserFixture {
       result.future
     }
 
-    final class Run {
+    final class Run(owned: Boolean) {
       val armed = new AtomicBoolean()
       val closed = Promise[Unit]()
       val release = new AtomicReference[Option[() => Future[Unit]]](None)
@@ -63,10 +67,13 @@ object GuardedNavigationBrowserFixture {
       }
       private val control = new SessionAccessControl[Future, Int] {
         def authorizeHttp(request: Request.Head, state: Int): Future[Unit] = Future.unit
-        def open(qsid: Qsid, request: Request.Head, connection: ConnectionId) =
+        def open(qsid: Qsid, request: Request.Head, connection: ConnectionId) = guard(ViewOwnershipEpoch.initial)
+        override def resume(qsid: Qsid, request: Request.Head, connection: ConnectionId) =
+          Option.when(owned && closed.isCompleted)(guard(ViewOwnershipEpoch.initial.next.toOption.get))
+        private def guard(epoch: ViewOwnershipEpoch): Future[SessionGuard[Future, Int]] =
           Future.successful(new SessionGuard[Future, Int] {
             val applicationStateInitialization = ApplicationStateInitialization.Retained[Future]()
-            override val ownershipEpoch = Some(ViewOwnershipEpoch.initial)
+            override val ownershipEpoch = Some(epoch)
             def authorize(state: Int): Future[Unit] = Future.unit
             def connected(state: Int): Future[Int] = Future.successful(state)
             def close(): Future[Unit] = { closed.trySuccess(()); Future.unit }
@@ -74,7 +81,7 @@ object GuardedNavigationBrowserFixture {
       }
       private val context = Context[Future, Int, Any]
       import context.*
-      val service = spoonbillService(SpoonbillServiceConfig[Future, Int, Any](
+      private val config = SpoonbillServiceConfig[Future, Int, Any](
         stateLoader = StateLoader.default(0),
         delayedRender = 2.seconds,
         router = Router[Future, Int](
@@ -116,7 +123,13 @@ object GuardedNavigationBrowserFixture {
         ))),
         heartbeatInterval = 1.minute,
         sessionIdleTimeout = 1.minute
-      ))
+      )
+      private val managed = Option.when(owned) {
+        val limits = Limits(Millis(60000), Millis(30000), Millis(5000), Millis(5000), 1, 4, 4, 64, 32, 65536)
+        val repo = new ManagedPageService.GuardedRepository(limits, Retention.KeepFor(Millis(30000)))
+        repo.open(config, InMemoryLease.Settings(Millis(5000), 4), maintenance)
+      }
+      val service = managed.fold(spoonbillService(config))(_.service)
       def observeInput(bytes: Bytes): Bytes = {
         if (armed.get() && bytes.asUtf8String.startsWith("[7,") && bytes.asUtf8String.split(":", 4).lift(2).contains("3")) record("""{"kind":"history-input"}""")
         bytes
@@ -129,7 +142,10 @@ object GuardedNavigationBrowserFixture {
         }
         bytes
       }
-      def close(): Future[Unit] = release.get().fold(Future.unit)(_().flatMap(_ => closed.future))
+      def close(): Future[Unit] = {
+        managed.foreach(_.close())
+        release.get().fold(Future.unit)(_().flatMap(_ => closed.future))
+      }
     }
 
     val current = new AtomicReference[Option[Run]](None)
@@ -140,7 +156,7 @@ object GuardedNavigationBrowserFixture {
         else if (path == "/fixture/start") {
           require(request.method == Request.Method.Post)
           bounded(current.get().fold(Future.unit)(_.close())).flatMap { _ =>
-            current.set(Some(new Run))
+            current.set(Some(new Run(request.param("owned").contains("1"))))
             HttpResponse.ok[Future]("ready")
           }
         } else if (path.startsWith("/fixture/")) {
