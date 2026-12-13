@@ -67,7 +67,8 @@ final class ApplicationInstance[
   timerClock: () => Long = () => System.nanoTime(),
   // Receives every top-level state write and every published message from the
   // creation of this instance. Nothing is recorded or buffered without it.
-  observer: Option[ApplicationInstance.Observer[S, M]] = None
+  observer: Option[ApplicationInstance.Observer[S, M]] = None,
+  allowSessionRenderFiles: Boolean = true
 )(implicit ec: ExecutionContext) { application =>
 
   import reporter.Implicit
@@ -75,7 +76,10 @@ final class ApplicationInstance[
   private def outputAuthorization(state: S): () => F[Unit] =
     captureProducedAuthorization.fold(() => authorizeProduced.fold(frontend.authorizeInteraction())(check => check(state)))(_(state))
 
-  private val devMode       = new DevMode.ForRenderContext(sessionId)
+  // A saved render is keyed only by session. Neither a guarded view nor
+  // an owned page can use it, even if development mode changes at runtime.
+  private val renderFiles =
+    Option.when(allowSessionRenderFiles && !frontend.guarded)(new DevMode.ForRenderContext(sessionId))
   private val lifecycle = new StateCell(ApplicationLifecycleMachine.initial)
   private val initialized = scala.concurrent.Promise[Unit]()
 
@@ -106,9 +110,9 @@ final class ApplicationInstance[
     timerSettings
   )
 
-  private val renderContext = {
-    if (frontend.guarded) DiffRenderContext[Binding[F, S, M]]()
-    else devMode.restoreRenderContext[Binding[F, S, M]]()
+  private val renderContext = renderFiles match {
+    case Some(files) => files.restoreRenderContext[Binding[F, S, M]]()
+    case None        => DiffRenderContext[Binding[F, S, M]]()
   }
   // The current candidate becomes the next baseline only after the frontend
   // accepts it. Failed rendering or publication must keep the previous DOM.
@@ -172,12 +176,10 @@ final class ApplicationInstance[
     componentInstance
   }
 
-  /**
-   * If dev mode is enabled save render context
-   */
-  private def saveRenderContextIfNecessary(): F[Unit] =
-    if (devMode.isActive && !frontend.guarded) Effect[F].delay(devMode.saveRenderContext(renderContext))
-    else Effect[F].unit
+  private def saveRenderContextIfNecessary(): F[Unit] = renderFiles match {
+    case Some(files) if files.isActive => Effect[F].delay(files.saveRenderContext(renderContext))
+    case _                             => Effect[F].unit
+  }
 
   private def onState(maybeRenderCallback: Seq[Effect.Promise[Unit]]): F[Unit] = {
     // Both kinds of view confirm navigation after publication. An unguarded
@@ -452,7 +454,7 @@ final class ApplicationInstance[
     // If dev mode is enabled and active
     // CSS should be reloaded
     def reloadCssIfNecessary() =
-      if (devMode.isActive) frontend.reloadCss()
+      if (DevMode.isActive) frontend.reloadCss()
       else Effect[F].unit
 
     // Render current state using 'performDiff'.
@@ -518,7 +520,7 @@ final class ApplicationInstance[
         _ <- saveRenderContextIfNecessary()
       } yield ()
 
-    def start(): F[Unit] = if (devMode.saved && !frontend.guarded) {
+    def start(): F[Unit] = if (renderFiles.exists(_.saved)) {
 
       // Initialize with
       // 1. Old page in users browser

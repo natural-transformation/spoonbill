@@ -579,9 +579,8 @@ whole-document protocol. A future unguarded whole-document feature can use
 
 The private [service builder](../modules/spoonbill/src/main/scala/spoonbill/server/package.scala)
 accepts a page store owned by the host. This path requires an unguarded
-service with no separately configured storage. It refuses development
-mode because saved render contexts still use the session key alone.
-The public factory retains the old path.
+service with no separately configured storage. In [development mode](#development-mode-and-serialized-state)
+it uses the same in-memory page store. The public factory retains the old path.
 
 [SessionsService](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/SessionsService.scala)
 uses the configured session idle timeout for the fresh page lifetime.
@@ -668,9 +667,9 @@ creates a separate storage namespace. Share one such object only between
 hosts of the same application, codec and authority. An unguarded service
 cannot open a client on it. The host chooses `Discard` or a bounded
 `KeepFor` at construction. This path accepts a custom guard with no
-separate bootstrap storage and a retained application state. It refuses
-development files, routed reconstruction and projected snapshot sessions.
-Those modes still use their existing public paths.
+separate bootstrap storage and a retained application state. It never uses
+development files. Routed reconstruction and projected snapshot sessions
+still use their existing public paths.
 
 The HTTP service reserves before loading state, checks the application
 path and HTTP authority, runs any registration hook and rechecks access
@@ -790,8 +789,37 @@ checks the same phase and ownership predicates atomically.
 
 The default memory store can retain retired payloads for reconnect/recovery as
 configured, but no stale manager becomes valid again. Unclaimed pages do not
-consume the retained-view allowance. Development-mode files need generation
-metadata and atomic publication too. Legacy files are not ownership records.
+consume the retained-view allowance.
+
+### Development mode and serialized state
+
+The internal page stores keep state in memory even when `spoonbill.dev=true`.
+The flag still refreshes stylesheets on attachment. A saved render indexed
+by session cannot identify a store, generation or acknowledged browser
+revision. Using that render could install handlers for a different document.
+An owned view therefore never reads, quarantines or writes a session render
+file. [ApplicationInstance](../modules/spoonbill/src/main/scala/spoonbill/internal/ApplicationInstance.scala)
+makes that choice once per view, independently of later changes to the JVM
+flag. Guarded views also skip the file lookup entirely.
+
+Leave the old `sessions` and `render-contexts` directories, including
+`.invalid` markers, to the key-only service. The public default still uses
+its file-backed development behavior. There is no automatic conversion.
+With a new in-memory repository, old tabs reload and unsaved edits may be
+lost. With the same repository, recovery still requires the live replay
+window or the [guarded recovery protocol](#guarded-retirement). Any future
+file-backed store must publish the payload and generation metadata atomically
+and check ownership on every change.
+
+The page store serializes the root before returning HTML and serializes
+each node update before commit in both modes. Applications moving from the
+public in-memory default should test the round trip of populated state,
+including child components and fields filled only after a user action.
+Keep live request objects, streams and mutable buffers out of page state.
+The [form example](../examples/form-data/src/main/scala/FormDataExample.scala)
+copies the names and text it displays into an immutable vector. Its
+[round-trip test](../examples/form-data/src/test/scala/FormDataExampleSpec.scala)
+checks repeated field names, UTF-8 text and changes to the original buffer.
 
 ### Migrating a deployment
 
@@ -869,8 +897,11 @@ cancel before acquisition and during the first state check. The
 [guarded browser test](../misc/guarded-navigation-native-tests.cjs)
 recovers the same document under a new guard epoch and checks a real click.
 
-Resolve development-mode storage and qualify the serialized state path.
-Follow with the repository adapter and migration examples. Do not publish a 15.0 runtime with
+[Development-mode tests](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/OwnedDevelopmentModeSpec.scala)
+check legacy file isolation before attach and during edits, repeated keys
+and a fresh repository after restart. Continue qualifying serialized state
+and application codecs before changing the default. Follow with the
+repository adapter and migration examples. Do not publish a 15.0 runtime with
 an adapter that lacks receiver-side conditional mutations.
 
 Extend the existing repository ordering/copy/deletion specs and unclaimed-page

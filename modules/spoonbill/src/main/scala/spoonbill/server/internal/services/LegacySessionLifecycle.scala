@@ -281,7 +281,8 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
               config.recovery,
               config.delayedRender,
               timerSettings = config.timerSettings,
-              observer = extensions
+              observer = extensions,
+              allowSessionRenderFiles = owner.isEmpty
             )).recoverF { case error: DevMode.InvalidSavedRenderContext =>
               frontend.close().recover { case cleanupError => error.addSuppressed(cleanupError); () }
                 .flatMap(_ => Effect[F].fail(error))
