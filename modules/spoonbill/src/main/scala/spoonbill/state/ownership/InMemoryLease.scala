@@ -3,8 +3,9 @@ package spoonbill.state.ownership
 import java.util.UUID
 import java.util.concurrent.{ScheduledExecutorService, TimeUnit}
 import scala.util.control.NonFatal
+import spoonbill.core.security.ViewKey
 import spoonbill.effect.{Effect, LateHandleMachine, Reporter}
-import spoonbill.state.StateManager
+import spoonbill.state.{StateManager, StateSerializer}
 import StorageProtocol.*
 
 private[spoonbill] object InMemoryLease {
@@ -40,13 +41,22 @@ private[spoonbill] object InMemoryLease {
     timer: Timer,
     instance: InstanceId = InstanceId(UUID.randomUUID()),
     reporter: Reporter
+  ): Either[Rejection, InMemoryLease[F]] =
+    register[F](store, settings, instance, reporter).flatMap { service =>
+      if (service.start(timer)) Right(service) else Left(Rejection.Lost)
+    }
+
+  /** The page store supplies one maintenance task across successive epochs. */
+  private[ownership] def register[F[_]: Effect](
+    store: InMemoryStateRepository,
+    settings: Settings,
+    instance: InstanceId,
+    reporter: Reporter
   ): Either[Rejection, InMemoryLease[F]] = {
     require(reporter != null, "A lease needs the service reporter")
     require(settings.period.value < store.limits.leaseFor.value, "Renew before the lease expires")
     store.acquire(Command.Register(instance)) match {
-      case Result.Registered(lease) =>
-        val service = new InMemoryLease[F](store, lease, settings, reporter)
-        if (service.start(timer)) Right(service) else Left(Rejection.Lost)
+      case Result.Registered(lease) => Right(new InMemoryLease[F](store, lease, settings, reporter))
       case Result.Rejected(reason) => Left(reason)
       case _                       => throw new IllegalStateException("Unexpected local registration result")
     }
@@ -93,10 +103,12 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
     else true
   }
 
-  private def maintain(): Unit =
+  private[ownership] def maintain(): Boolean = {
     if (running) background {
       if (!store.maintain(lease, settings.sweepLimit)) finish(expired = true)
     }
+    running
+  }
 
   private def report(send: => Unit): Unit =
     try send
@@ -143,6 +155,78 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
   }
 
   def active: F[Boolean] = F.delay(running && store.active(lease))
+
+  // The finalizer can run before reserve or while rendering. Serialize
+  // only the store decisions and cleanup, never a codec or application.
+  private final class Reservation {
+    private var closed = false
+    private var held   = Option.empty[RenderToken]
+
+    def take(key: ViewKey): Either[Rejection, PageRef] = synchronized {
+      if (closed || !running) Left(Rejection.Lost)
+      else store.reserve(lease, key) match {
+        case Result.Reserved(token) =>
+          held = Some(token)
+          Right(token.page)
+        case Result.Rejected(reason) => Left(reason)
+        case _                       => throw new IllegalStateException("Unexpected local reservation result")
+      }
+    }
+
+    def rejection: Option[Rejection] = synchronized {
+      held match {
+        case None        => Some(Rejection.Lost)
+        case Some(token) => store.renderRejection(lease, token)
+      }
+    }
+
+    def publish(bytes: Vector[Byte], freshFor: Millis): Either[Rejection, Unit] = synchronized {
+      held match {
+        case None => Left(Rejection.Lost)
+        case Some(token) => store.publish(lease, token, bytes, freshFor) match {
+          case Result.Published(_) =>
+            held = None
+            Right(())
+          case Result.Rejected(reason) => Left(reason)
+          case _                       => throw new IllegalStateException("Unexpected local publication result")
+        }
+      }
+    }
+
+    def finish(): Unit = synchronized {
+      // Revoke the local permission to publish even if abort itself fails.
+      val pending = held
+      closed = true
+      held = None
+      pending.foreach(store.abort)
+    }
+  }
+
+  /** Return the completed response only once its exact generation is claimable. */
+  private[ownership] def render[S: StateSerializer, A](key: ViewKey, state: S, freshFor: Millis)(
+    build: PageRef => F[A]
+  ): F[Either[Rejection, A]] = F.delayAsync {
+    require(freshFor != null)
+    val slot = new Reservation
+    def reject(reason: Rejection): F[Either[Rejection, A]] = F.pure(Left(reason))
+    def prepare(page: PageRef): F[Either[Rejection, A]] = F.delayAsync {
+      slot.rejection.fold {
+        val encoded = summon[StateSerializer[S]].serialize(state)
+        if (encoded.length > store.limits.bytesPerPage) reject(Rejection.Capacity)
+        else {
+          val bytes = encoded.toVector
+          // A codec may have outlived the reservation or even the epoch.
+          slot.rejection.fold {
+            F.flatMap(build(page))(response => F.delay(slot.publish(bytes, freshFor).map(_ => response)))
+          }(reject)
+        }
+      }(reject)
+    }
+
+    F.guarantee(
+      F.flatMap(F.delay(slot.take(key)))(_.fold(reject, prepare))
+    )(F.delay(background(slot.finish())))
+  }
 
   final class View private[InMemoryLease] (owner: Owner, slot: Acquisition) {
     val manager: StateManager[F] = store.manager[F](owner)

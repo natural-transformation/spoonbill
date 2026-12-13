@@ -1,0 +1,120 @@
+package spoonbill.state.ownership
+
+import java.util.UUID
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import scala.util.control.NonFatal
+import spoonbill.core.security.ViewKey
+import spoonbill.effect.{Effect, Reporter}
+import spoonbill.state.StateSerializer
+import StorageProtocol.*
+
+private[spoonbill] object InMemoryPageStore {
+  /**
+   * Own one fixed-delay task, even across a loss of storage authority.
+   * Initial registration fails back to the caller. Only an established
+   * service retries, always with its original identity.
+   */
+  def open[F[_]: Effect](
+    store: InMemoryStateRepository,
+    settings: InMemoryLease.Settings,
+    timer: InMemoryLease.Timer,
+    instance: InstanceId = InstanceId(UUID.randomUUID()),
+    reporter: Reporter
+  ): Either[Rejection, InMemoryPageStore[F]] = {
+    val service = new InMemoryPageStore[F](store, settings, timer, instance, reporter)
+    service.start()
+  }
+}
+
+/** Service lifetime for the local store. A request never drives registration. */
+private[spoonbill] final class InMemoryPageStore[F[_]] private (
+  store: InMemoryStateRepository,
+  settings: InMemoryLease.Settings,
+  timer: InMemoryLease.Timer,
+  instance: InstanceId,
+  reporter: Reporter
+)(using F: Effect[F]) extends AutoCloseable {
+  type View = InMemoryLease[F]#View
+
+  // Before startup and after shutdown even an already dispatched tick is inert.
+  // During replacement the old, terminal lease continues to refuse all work.
+  private val current = new AtomicReference(Option.empty[InMemoryLease[F]])
+  private val ticking = new AtomicBoolean()
+  private var retry   = LeaseRetryMachine.ready
+
+  private val unschedule = timer.every(settings.period)(() => tick())
+
+  private def register() = InMemoryLease.register[F](store, settings, instance, reporter)
+
+  private def start(): Either[Rejection, InMemoryPageStore[F]] =
+    try register().map { lease =>
+      current.set(Some(lease))
+      this
+    } finally if (current.get().isEmpty) unschedule()
+
+  private def report(send: => Unit): Unit =
+    try send
+    catch { case NonFatal(_) => () }
+
+  // The fixed-delay executor serializes ticks. Also exclude reentrant or
+  // overlapping callbacks from a host timer. Never hold a lock across registration.
+  private def tick(): Unit =
+    if (ticking.compareAndSet(false, true)) {
+      try {
+        val prior = current.get()
+        prior.foreach { lease =>
+          LeaseRetryMachine.tick(retry) match {
+            case Some(waiting) => retry = waiting
+            case None          => if (!lease.maintain() && (current.get() eq prior)) replace(prior)
+          }
+        }
+      } catch {
+        case NonFatal(error) => report(reporter.error("Local storage lease replacement failed", error))
+      } finally ticking.set(false)
+    }
+
+  private def replace(prior: Option[InMemoryLease[F]]): Unit = {
+    // Retry after 1, 2, 4, ... periods, capped at one lease lifetime.
+    // Charge even an attempt that throws. A success resets the next sequence.
+    retry = LeaseRetryMachine.failed(retry, settings.period, store.limits.leaseFor)
+    register() match {
+      case Left(reason) =>
+        if (current.get() eq prior)
+          report(reporter.warning(s"Local storage lease replacement refused ($reason). Will retry."))
+      case Right(next) =>
+        if (current.compareAndSet(prior, Some(next))) retry = LeaseRetryMachine.ready
+        else next.close()
+    }
+  }
+
+  def close(): Unit = current.getAndSet(None).foreach { lease =>
+    try lease.close()
+    finally unschedule()
+  }
+
+  def active: F[Boolean] = F.delayAsync(current.get().fold(F.pure(false))(_.active))
+
+  // Select an epoch on each evaluation. The lease checks it inside the
+  // actual storage transaction. No in-flight operation follows a replacement.
+  private def use[A](run: InMemoryLease[F] => F[Either[Rejection, A]]): F[Either[Rejection, A]] =
+    F.delayAsync {
+      current.get() match {
+        case Some(lease) => run(lease)
+        case None        => F.pure[Either[Rejection, A]](Left(Rejection.Lost))
+      }
+    }
+
+  /**
+   * Build from the same immutable state passed for encoding. Buffer the
+   * response until Right so no bytes can escape before publication.
+   */
+  def render[S: StateSerializer, A](key: ViewKey, state: S, freshFor: Millis)(
+    build: PageRef => F[A]
+  ): F[Either[Rejection, A]] = use(_.render(key, state, freshFor)(build))
+
+  def claim[A](page: PageRef, onCrash: Retention)(run: View => F[A]): F[Either[Rejection, A]] =
+    use(_.claim(page, onCrash)(run))
+
+  def recover[A](page: PageRef, onCrash: Retention)(run: View => F[A]): F[Either[Rejection, A]] =
+    use(_.recover(page, onCrash)(run))
+}

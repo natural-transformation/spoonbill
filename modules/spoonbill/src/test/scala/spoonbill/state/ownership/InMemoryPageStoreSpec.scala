@@ -1,0 +1,380 @@
+package spoonbill.state.ownership
+
+import avocet.Id
+import java.util.UUID
+import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
+import java.util.concurrent.atomic.AtomicLong
+import org.scalatest.flatspec.AnyFlatSpec
+import org.scalatest.matchers.should.Matchers
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
+import scala.concurrent.duration.*
+import spoonbill.Qsid
+import spoonbill.effect.Effect
+import spoonbill.internal.TimerTestSupport.Reports
+import spoonbill.state.{StateDeserializer, StateSerializer}
+import StorageProtocol.*
+import StorageProtocol.Retention.*
+
+class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
+  private given Effect[Future]               = Effect.futureEffect
+  private given StateSerializer[Array[Byte]] = bytes => bytes
+  private given StateDeserializer[Byte]      = _.headOption
+
+  private val limits = Limits(
+    leaseFor = Millis(10), renderFor = Millis(5), commitWithin = Millis(8), retryFor = Millis(12),
+    instances = 2, unclaimed = 4, views = 4, operations = 40, nodesPerPage = 2, bytesPerPage = 4
+  )
+  private val settings = InMemoryLease.Settings(Millis(3), sweepLimit = 1)
+  private val stable   = InstanceId(new UUID(0, 1))
+  private val pageKey  = Qsid.of("device", "page").viewKey
+  private val fresh    = Millis(4)
+  private val keep     = KeepFor(Millis(5))
+  private def await[A](future: Future[A]): A = Await.result(future, 5.seconds)
+
+  private final class Timer extends InMemoryLease.Timer {
+    var fire: () => Unit = () => fail("No scheduled task")
+    var installs         = 0
+    var cancellations    = 0
+    def every(period: Millis)(tick: () => Unit): () => Unit = {
+      period shouldBe settings.period
+      installs += 1
+      fire = tick
+      tick() // A callback dispatched before the scheduler returns the handle.
+      () => cancellations += 1
+    }
+  }
+
+  private final class Fixture(policy: Limits = limits) {
+    val now     = new AtomicLong()
+    val timer   = new Timer
+    val reports = new Reports
+    @volatile var beforeSample: () => Unit = () => ()
+    val store   = new InMemoryStateRepository(policy, () => { beforeSample(); now.get() })
+    val service = open(timer).toOption.get
+
+    def open(clock: Timer) = InMemoryPageStore.open[Future](store, settings, clock, stable, reports)
+    def peer() = InMemoryPageStore.open[Future](store, settings, new Timer, reporter = reports).toOption.get
+    def render(value: Byte = 1): Future[Either[Rejection, PageRef]] =
+      service.render(pageKey, Array(value), fresh)(Future.successful)
+    def read(page: PageRef) = service.claim(page, Discard)(_.manager.read[Byte](Id.TopLevel))
+  }
+
+  "A page render" should "publish the reserved generation only after building the response" in {
+    val f       = new Fixture
+    val peer    = f.peer()
+    val input   = Array[Byte](1)
+    val started = Promise[PageRef]()
+    val ready   = Promise[String]()
+    val result  = f.service.render(pageKey, input, fresh) { ref =>
+      started.success(ref)
+      ready.future
+    }
+    val page = await(started.future)
+    input(0) = 2
+    result.isCompleted shouldBe false
+    await(peer.claim(page, Discard)(_ => fail("premature claim"))) shouldBe Left(Rejection.NotFresh)
+    await(peer.render(pageKey, input, fresh)(_ => fail("conflicting render"))) shouldBe Left(Rejection.Conflict)
+    f.now.set(4)
+    ready.success("response")
+    await(result) shouldBe Right("response")
+    f.now.set(7) // The fresh lifetime began at publication.
+    f.timer.fire()
+    await(peer.claim(page, Discard)(_.manager.read[Byte](Id.TopLevel))) shouldBe Right(Some(1.toByte))
+    await(f.read(page)) shouldBe Left(Rejection.Missing)
+    f.service.close()
+    peer.close()
+  }
+
+  it should "keep a later reservation when the old render publishes or aborts after a sweep" in {
+    for (success <- List(true, false)) {
+      val f       = new Fixture
+      val prior   = Promise[PageRef]()
+      val done    = Promise[Unit]()
+      val request = f.service.render(pageKey, Array[Byte](1), fresh) { page =>
+        prior.success(page)
+        done.future
+      }
+      val old = await(prior.future)
+      f.now.set(5)
+      f.timer.fire()
+      val current = Promise[PageRef]()
+      val ready   = Promise[Unit]()
+      val next    = f.service.render(pageKey, Array[Byte](2), fresh) { page =>
+        current.success(page)
+        ready.future
+      }
+      val page = await(current.future)
+      page.generation should be > old.generation
+      if (success) {
+        done.success(())
+        await(request) shouldBe Left(Rejection.Stale)
+      } else {
+        val error = new IllegalArgumentException("late failure")
+        done.failure(error)
+        await(request.failed) should be theSameInstanceAs error
+      }
+      ready.success(())
+      await(next) shouldBe Right(())
+      await(f.read(old)) shouldBe Left(Rejection.Stale)
+      await(f.read(page)) shouldBe Right(Some(2.toByte))
+      f.service.close()
+    }
+  }
+
+  it should "release the key on codec and setup errors, excess bytes and expiry at the deadline" in {
+    val f = new Fixture
+    val error = new IllegalArgumentException("failed")
+    val bad = f.service.render(pageKey, "state", fresh)(_ => Future.unit)(using (_: String) => throw error)
+    await(bad.failed) should be theSameInstanceAs error
+    await(f.service.render(pageKey, Array[Byte](1), fresh)(_ => throw error).failed) should be theSameInstanceAs error
+    await(f.service.render(pageKey, Array.fill[Byte](5)(1), fresh)(_ => fail("oversized"))) shouldBe
+      Left(Rejection.Capacity)
+    await(f.service.render(pageKey, Array[Byte](1), fresh) { _ =>
+      f.now.set(5)
+      Future.unit
+    }) shouldBe Left(Rejection.Expired)
+    await(f.read(await(f.render()).toOption.get)) shouldBe Right(Some(1.toByte))
+    f.service.close()
+  }
+
+  it should "publish or abort even if the reservation used the last receipt" in {
+    for (publish <- List(true, false)) {
+      val f     = new Fixture(limits.copy(operations = 2))
+      val error = new IllegalArgumentException("render failed")
+      val result = f.service.render(pageKey, Array[Byte](1), fresh) { _ =>
+        if (publish) Future.unit else Future.failed(error)
+      }
+      if (publish) await(result) shouldBe Right(())
+      else await(result.failed) should be theSameInstanceAs error
+      f.now.set(if (publish) 4 else 5)
+      val due = await(f.store.client[Future].expiredCandidates(4))
+      if (publish) due.collect { case ExpiryCandidate.Fresh(page, 4L) => page.key } shouldBe List(pageKey)
+      else due shouldBe empty
+      f.service.close()
+    }
+  }
+
+  it should "preserve the render failure and retire the epoch if abort fails" in {
+    val f = new Fixture
+    val error = new IllegalArgumentException("render failed")
+    val result = f.service.render(pageKey, Array[Byte](1), fresh) { _ =>
+      f.reports.failing = true
+      f.now.set(-1)
+      Future.failed[Unit](error)
+    }
+    await(result.failed) should be theSameInstanceAs error
+    f.reports.errors.size shouldBe 1
+    f.now.set(5)
+    await(f.service.active) shouldBe false
+    f.timer.fire() // Register a replacement.
+    f.timer.fire() // Sweep the abandoned reservation.
+    await(f.read(await(f.render()).toOption.get)) shouldBe Right(Some(1.toByte))
+    f.service.close()
+  }
+
+  it should "refuse late publication across replacement or shutdown and let a peer reuse the key" in {
+    for (replace <- List(true, false)) {
+      val f       = new Fixture
+      val started = Promise[Unit]()
+      val ready   = Promise[Unit]()
+      f.now.set(9)
+      val response = f.service.render(pageKey, Array[Byte](1), fresh) { _ =>
+        started.success(())
+        ready.future
+      }
+      await(started.future)
+      if (replace) {
+        f.now.set(10)
+        f.timer.fire()
+        await(f.service.active) shouldBe true
+      } else f.service.close()
+      ready.success(())
+      await(response) shouldBe Left(Rejection.Lost)
+      val other = f.peer()
+      await(other.render(pageKey, Array[Byte](2), fresh)(_ => Future.unit)) shouldBe Right(())
+      other.close()
+      f.service.close()
+    }
+  }
+
+  it should "check the epoch and reservation again after serialization before calling the renderer" in {
+    for (stop <- List(true, false)) {
+      val f = new Fixture
+      val result = f.service.render(pageKey, "state", fresh)(_ => fail("stale render"))(using (_: String) => {
+        if (stop) f.service.close() else f.now.set(5)
+        Array[Byte](1)
+      })
+      await(result) shouldBe Left(if (stop) Rejection.Lost else Rejection.Expired)
+      val peer = f.peer()
+      await(peer.render(pageKey, Array[Byte](2), fresh)(_ => Future.unit)) shouldBe Right(())
+      peer.close()
+      f.service.close()
+    }
+  }
+
+  "Lease retry" should "double the interval up to the number of whole ticks in a lifetime" in {
+    def attempts(period: Long, lifetime: Long): List[Int] = {
+      var state = LeaseRetryMachine.ready
+      (1 to 21).filter { tick =>
+        LeaseRetryMachine.tick(state) match {
+          case Some(waiting) =>
+            state = waiting
+            false
+          case None =>
+            state = LeaseRetryMachine.failed(state, Millis(period), Millis(lifetime))
+            true
+        }
+      }.toList
+    }
+    attempts(3, 17) shouldBe List(1, 2, 4, 8, 13, 18)
+    attempts(6, 10) shouldBe (1 to 21).toList
+    attempts(1, Long.MaxValue / 4) shouldBe List(1, 2, 4, 8, 16)
+  }
+
+  "Lease replacement" should "refuse work before a late tick and never revive old managers or finalizers" in {
+    val f       = new Fixture
+    val page    = await(f.render()).toOption.get
+    val started = Promise[f.service.View]()
+    val done    = Promise[Unit]()
+    val first   = f.service.claim(page, keep) { view =>
+      started.success(view)
+      done.future
+    }
+    val old = await(started.future)
+    await(old.manager.write(Id.TopLevel, Array[Byte](2)))
+    f.now.set(10)
+    await(old.live) shouldBe false
+    await(f.service.active) shouldBe false
+    await(f.service.render(pageKey, Array[Byte](9), fresh)(_ => fail("late render"))) shouldBe Left(Rejection.Lost)
+    await(f.read(page)) shouldBe Left(Rejection.Lost)
+    await(f.service.recover(page, Discard)(_ => fail("late recovery"))) shouldBe Left(Rejection.Lost)
+    f.timer.fire()
+    f.reports.warnings.size shouldBe 1
+    await(f.service.active) shouldBe true
+    await(f.read(page)) shouldBe Left(Rejection.NotFresh)
+    await(f.service.recover(page, Discard) { next =>
+      done.success(())
+      await(first) shouldBe Right(())
+      await(old.live) shouldBe false
+      intercept[InMemoryStateRepository.Rejected] {
+        await(old.manager.write(Id.TopLevel, Array[Byte](3)))
+      }.reason shouldBe Rejection.Lost
+      f.now.set(19)
+      f.timer.fire()
+      f.now.set(20)
+      await(next.live) shouldBe true
+      next.manager.read[Byte](Id.TopLevel)
+    }) shouldBe Right(Some(2.toByte))
+    await(f.read(await(f.render(4)).toOption.get)) shouldBe Right(Some(4.toByte))
+    f.timer.installs shouldBe 1
+    f.service.close()
+    f.timer.cancellations shouldBe 1
+  }
+
+  it should "keep the instance id and back off by one, two, then at most three periods without traffic" in {
+    val f = new Fixture
+    val duplicate = new Timer
+    f.open(duplicate) shouldBe Left(Rejection.AlreadyActive)
+    duplicate.cancellations shouldBe 1
+    f.now.set(10)
+    val peer = f.open(new Timer).toOption.get
+    f.timer.fire()
+    await(f.service.active) shouldBe false
+    await(f.render()) shouldBe Left(Rejection.Lost)
+    await(peer.active) shouldBe true
+    f.timer.fire()
+    f.timer.fire()
+    f.timer.fire()
+    f.reports.warnings.count(_.contains("AlreadyActive")) shouldBe 3
+    peer.close()
+    f.timer.fire()
+    f.timer.fire()
+    await(f.service.active) shouldBe false
+    f.timer.fire()
+    await(f.service.active) shouldBe true
+    f.now.set(20)
+    val other = f.open(new Timer).toOption.get
+    f.timer.fire()
+    other.close()
+    f.timer.fire() // The previous success reset the backoff.
+    await(f.service.active) shouldBe true
+    f.service.close()
+  }
+
+  it should "retry when receipt capacity returns and survive a failing clock and reporter" in {
+    val f = new Fixture(limits.copy(operations = 1))
+    f.now.set(10)
+    f.timer.fire()
+    f.reports.warnings.last should include("Capacity")
+    f.now.set(20)
+    f.timer.fire()
+    await(f.service.active) shouldBe true
+    f.reports.failing = true
+    f.now.set(-1)
+    f.timer.fire() // Maintenance and replacement both fail.
+    f.reports.errors.size shouldBe 2
+    f.now.set(40)
+    f.timer.fire()
+    await(f.service.active) shouldBe true
+    f.service.close()
+  }
+
+  it should "permit only one registration and close a late result if shutdown wins" in {
+    val f = new Fixture
+    f.now.set(10)
+    val peer = f.open(new Timer).toOption.get
+    f.timer.fire() // Retire the expired epoch, but the peer holds the stable id.
+    peer.close()
+    val entered = new CountDownLatch(1)
+    val ready   = new CountDownLatch(1)
+    val pool    = Executors.newSingleThreadExecutor()
+    try {
+      f.beforeSample = () => {
+        f.beforeSample = () => ()
+        entered.countDown()
+        if (!ready.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("Registration stalled")
+      }
+      val pending = Future(f.timer.fire())(using ExecutionContext.fromExecutor(pool))
+      entered.await(5, TimeUnit.SECONDS) shouldBe true
+      f.timer.fire() // No second attempt and no wait on the store.
+      await(f.render()) shouldBe Left(Rejection.Lost)
+      f.service.close()
+      ready.countDown()
+      await(pending)
+      f.reports.errors shouldBe empty
+      f.timer.fire()
+      await(f.service.active) shouldBe false
+      await(f.render()) shouldBe Left(Rejection.Lost)
+      f.timer.cancellations shouldBe 1
+      f.open(new Timer).toOption.get.close()
+    } finally {
+      ready.countDown()
+      pool.shutdown()
+      pool.awaitTermination(5, TimeUnit.SECONDS) shouldBe true
+    }
+  }
+
+  it should "never register again if shutdown wins during renewal" in {
+    val f = new Fixture(limits.copy(operations = 2))
+    f.beforeSample = () => { f.beforeSample = () => (); f.service.close() }
+    f.timer.fire()
+    f.service.close()
+    f.timer.fire()
+    f.timer.cancellations shouldBe 1
+    f.reports.warnings shouldBe empty
+    f.open(new Timer).toOption.get.close() // The final receipt was never spent.
+  }
+
+  it should "stay silent if an outstanding registration is refused after shutdown" in {
+    val f = new Fixture
+    f.now.set(10)
+    val peer = f.open(new Timer).toOption.get
+    f.timer.fire()
+    val reported = f.reports.warnings
+    f.beforeSample = () => { f.beforeSample = () => (); f.service.close() }
+    f.timer.fire() // The peer still owns this instance id.
+    f.reports.warnings shouldBe reported
+    await(peer.active) shouldBe true
+    peer.close()
+  }
+}

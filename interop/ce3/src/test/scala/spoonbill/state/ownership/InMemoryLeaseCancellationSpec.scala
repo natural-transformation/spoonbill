@@ -23,26 +23,40 @@ class InMemoryLeaseCancellationSpec extends AnyFlatSpec with Matchers {
 
   private final class Fixture {
     val limits = Limits(Millis(10), Millis(5), Millis(20), Millis(30), 2, 1, 1, 16, 1, 16)
-    val store  = new InMemoryStateRepository(limits, () => 0L)
+    @volatile var now = 0L
+    var fire: () => Unit = () => fail("No scheduled task")
+    val store  = new InMemoryStateRepository(limits, () => now)
     val timer  = new InMemoryLease.Timer {
-      def every(period: Millis)(tick: () => Unit): () => Unit = () => ()
+      def every(period: Millis)(tick: () => Unit): () => Unit = {
+        fire = tick
+        () => ()
+      }
     }
     val client = store.client[IO]
     def send(command: Command): Result =
       client.admit(command).flatMap(id => client.commit(id.toOption.get)).unsafeRunSync()
-    val token = send(Reserve(Qsid.of("io", "page").viewKey)).asInstanceOf[Reserved].render
-    send(Publish(token, Vector[Byte](1), Millis(5))) shouldBe Published(token.page)
+    val key = Qsid.of("io", "page").viewKey
+    lazy val token: RenderToken = {
+      val render = send(Reserve(key)).asInstanceOf[Reserved].render
+      send(Publish(render, Vector[Byte](1), Millis(5))) shouldBe Published(render.page)
+      render
+    }
     def open(effect: Effect[IO]): InMemoryLease[IO] =
       InMemoryLease.open[IO](store, InMemoryLease.Settings(Millis(3), 4), timer, reporter = Reporter.PrintReporter)(
         using effect
       ).toOption.get
+    def pages(effect: Effect[IO]): InMemoryPageStore[IO] =
+      InMemoryPageStore.open[IO](store, InMemoryLease.Settings(Millis(3), 4), timer, reporter = Reporter.PrintReporter)(
+        using effect
+      ).toOption.get
+  }
+
+  // Force the ordering possible on Cats Effect 2 and Monix with a lazy task.
+  private def early: Effect[IO] = new IO3Effect(global) {
+    override def guarantee[A](task: IO[A])(finalizer: => IO[Unit]): IO[A] = finalizer *> task
   }
 
   "A cancelled request" should "leave the page fresh when its finalizer runs before acquisition" in {
-    // Force the ordering possible on Cats Effect 2 and Monix with a lazy task.
-    val early = new IO3Effect(global) {
-      override def guarantee[A](task: IO[A])(finalizer: => IO[Unit]): IO[A] = finalizer *> task
-    }
     val f       = new Fixture
     val first   = f.open(early)
     val next    = f.open(summon[Effect[IO]])
@@ -55,6 +69,60 @@ class InMemoryLeaseCancellationSpec extends AnyFlatSpec with Matchers {
       first.close()
       next.close()
     }
+  }
+
+  it should "leave the key free when its finalizer runs before reservation" in {
+    val f     = new Fixture
+    val first = f.pages(early)
+    val next  = f.pages(summon[Effect[IO]])
+    try {
+      val cancelled = first.render(f.key, 1.toByte, Millis(5)) { _ =>
+        IO.raiseError[Unit](new AssertionError("late render"))
+      }
+      cancelled.unsafeRunSync() shouldBe Left(Rejection.Lost)
+      next.render(f.key, 2.toByte, Millis(5))(_ => IO.unit).unsafeRunSync() shouldBe Right(())
+    } finally {
+      first.close()
+      next.close()
+    }
+  }
+
+  it should "release a suspended render and use the replacement lease when the same effect runs again" in {
+    val f       = new Fixture
+    val service = f.pages(summon[Effect[IO]])
+    try {
+      val checked = for {
+        local   <- IOLocal("default")
+        entered <- Deferred[IO, (PageRef, String)]
+        render = service.render(f.key, 7.toByte, Millis(5)) { page =>
+          local.get.flatMap { context =>
+            entered.complete(page -> context).flatMap {
+              case true  => IO.never[(PageRef, String)]
+              case false => IO.pure(page -> context)
+            }
+          }
+        }
+        _       <- local.set("first")
+        request <- render.start
+        prior   <- entered.get.guarantee(request.cancel)
+        outcome <- request.join
+        _       <- IO { f.now = 10L }
+        due     <- f.client.expiredCandidates(1)
+        _       <- IO(f.fire())
+        _       <- local.set("second")
+        next    <- render
+        current  = next.toOption.get
+        value   <- service.claim(current._1, Discard)(_.manager.read[Byte](Id.TopLevel))
+      } yield {
+        outcome.isCanceled shouldBe true
+        due shouldBe empty
+        prior._2 shouldBe "first"
+        current._2 shouldBe "second"
+        current._1.generation should be > prior._1.generation
+        value shouldBe Right(Some(7.toByte))
+      }
+      Await.result(checked.timeout(5.seconds).unsafeToFuture(), 6.seconds)
+    } finally service.close()
   }
 
   it should "release its retained view for immediate recovery on the same lease" in {
