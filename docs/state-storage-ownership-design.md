@@ -2,7 +2,8 @@
 
 **Implementation status.** The [repository contract](#repository-contract)
 now has an [in-memory implementation](#in-memory-repository), owner-bound
-state managers and [local lease supervision](#local-lease-supervision).
+state managers, [local lease supervision](#local-lease-supervision)
+and a [page store](#local-page-lifecycle) that replaces lost leases.
 The running service still uses the existing
 `StateStorage` API. No deployment or schema changes apply yet.
 
@@ -432,13 +433,13 @@ Registration still examines the bounded epoch records.
 ### Local lease supervision
 
 [InMemoryLease](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/InMemoryLease.scala)
-owns one registration and one periodic task for a service. Construction
-is synchronous. Each service starts with a new random id unless given a
-stable one. The caller must pass a reporter. The service integration will
-pass its protected session reporter. The host supplies the timer and must
-close the lease before shutting down its executor. Timer installation
-failure releases the registration. A handle returned after shutdown is
-cancelled immediately.
+owns one registration. When opened directly it schedules its own periodic
+task. A timer installation failure releases the registration. A handle
+returned after shutdown is cancelled immediately. When the page store
+manages the lease, the store schedules one task for its entire lifetime.
+The host supplies the timer and closes the owner of the task before
+shutting down its executor. Both entry points require a reporter. The
+service integration will pass its protected session reporter.
 
 Each successful tick renews the lease and sweeps up to `sweepLimit` due
 pages, even if no new page renders. The period must be shorter than the
@@ -447,29 +448,14 @@ access. If renewal or timer installation discovers expiry, the lease
 closes and issues one warning without session or instance identifiers.
 Explicit shutdown is silent. Both paths settle the remaining owners of
 that epoch under the store monitor, bounded by the view limit, and cancel
-the periodic task. Other epochs remain live.
+any task owned by that lease. Other epochs remain live.
 Retention starts at the earlier of shutdown or lease expiry. If even the
 shutdown clock sample fails, the last good sample supplies the start.
 
-**Replacement policy for service integration.** A lost lease stays closed.
-When the service detects loss, it must stop delivery for that epoch and
-suspend new renders and attaches until it opens a replacement lease on
-the same store. The service owns one registration attempt at a time,
-with bounded backoff on failure. It must check that the host is still
-running and the lost lease is still the one being replaced before
-installing the new epoch. If shutdown wins, close the late replacement.
-Deliberate shutdown never starts a replacement.
-
-The new epoch can serve new pages. It cannot revive a manager from the
-lost epoch. Unguarded views that lost their live state reload under
-[ADR 0006](adr/0006-legacy-attach-needs-stored-state.md). Guarded recovery
-still requires fresh authorization. Lease replacement belongs to the
-future service integration. The current `InMemoryLease` only manages
-one epoch.
-
-Local registration, claim and recovery allocate an identity and its receipt
-in one store transaction. Renewal and release need no new identity, so a
-full receipt window cannot prevent cleanup. These operations have no
+Local registration, reservation, claim and recovery allocate an identity
+and its receipt in one store transaction. Renewal, publication, abort and
+release need no new identity, so a full receipt window cannot prevent
+completion of an admitted render or cleanup. These operations have no
 separate network reply. Remote supervision still needs the independent
 [operation budgets](#what-can-stop-renewal) and receipt resolution.
 
@@ -482,6 +468,46 @@ Retirement can explicitly release storage while an admitted write or
 application callback is still pending. The old manager can no longer
 commit. The local attachment still waits for teardown under
 [ADR 0003](adr/0003-session-and-security-ownership.md).
+
+### Local page lifecycle
+
+[InMemoryPageStore](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/InMemoryPageStore.scala)
+belongs to one service. It validates its arguments before scheduling a
+task or sampling the store clock. It then installs its fixed-delay task
+before registering, so executor rejection leaves the registration available.
+An early tick has nothing to renew. If registration throws, the caller
+receives that error with any nonfatal cancellation failure suppressed.
+An initial refusal also cancels the task. The instance id is generated
+once at startup unless supplied by the host.
+
+On lease loss the old epoch stays closed. Until replacement, renders,
+claims and recoveries return `Lost`. Each evaluation selects its lease
+once. An in-flight operation never changes epochs. The tick that detects
+loss attempts one registration on the same store with the same instance
+id. Only one tick may run at a time. Requests cannot start a retry.
+After a refusal or exception, the [retry schedule](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/LeaseRetryMachine.scala)
+waits one period, then two, then four, doubling up to the number of whole
+periods in a lease lifetime. A successful replacement resets this delay.
+The task installs a new epoch only if the lost lease is still current.
+Closing the page store removes the current lease, stops it and cancels
+the task. A registration that finishes after shutdown closes its own
+result. It cannot reopen the service.
+
+For each render the store reserves the key under a live epoch, then copies
+the encoded state outside the store monitor. The renderer gets the exact
+`PageRef` for the HTML. It must use the same immutable state and buffer
+the response. The store checks the epoch, reservation and setup deadline
+before entering the codec, before calling the renderer and when publishing.
+Only a successful publication returns the response. The page is then
+fresh for its full configured interval and any service sharing the store
+may claim it. If the request fails or is cancelled before publication,
+cleanup aborts only its own reservation. Cancellation after publication
+leaves the fresh page subject to its ordinary expiry.
+
+The new epoch cannot revive a manager from the lost epoch. Delivery must
+check the original view's `live` status. Unguarded views that lost their
+live state reload under [ADR 0006](adr/0006-legacy-attach-needs-stored-state.md).
+Guarded recovery still requires fresh authorization.
 
 Before enabling this path by default, the service must bind the browser's
 page generation at first attach, check liveness at delivery and connect
@@ -658,19 +684,22 @@ shares receipts with a Future client and checks a deferred edit at expiry.
 The [lease tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/InMemoryLeaseSpec.scala)
 exercise timer installation, a full receipt window, restart, shutdown and
 a guarded write still draining after release. The
+[page store tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/InMemoryPageStoreSpec.scala)
+cover competing renders, expiry during serialization, shared first claim,
+late finalizers, retry timing and shutdown during replacement. The
 [Cats Effect cancellation](../interop/ce3/src/test/scala/spoonbill/state/ownership/InMemoryLeaseCancellationSpec.scala)
 and [ZIO interruption](../interop/zio2/src/test/scala/spoonbill/state/ownership/InMemoryLeaseInterruptionSpec.scala)
-cases check immediate recovery and request context.
+cases check render cancellation, immediate recovery and request context.
 The [Lean proofs](../modules/core/formal/SpoonbillCore/StorageFence.lean)
 cover generation and deadline decisions for a fresh row within the selected
 store and key. The generated tables check the matching Scala predicates.
 The tests and proofs do not establish database isolation, host shutdown
 or behavior on a network failure.
 
-Next connect the lease to render, attach, delivery, replacement after
-lease loss and service shutdown. Test a pause through expiry, concurrent
-attempts to resume service and shutdown during replacement registration.
-Bind the page generation in the browser before enabling the new default.
+Next carry the page generation from the HTML through both transports.
+Connect the page store to server rendering, first attach, live delivery
+and host shutdown before enabling the new default. Test a pause through
+expiry and replacement through the running service.
 Follow with the repository adapter and migration examples. Do not publish a 15.0 runtime with
 an adapter that lacks receiver-side conditional mutations.
 

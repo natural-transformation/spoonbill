@@ -3,6 +3,7 @@ package spoonbill.state.ownership
 import avocet.Id
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import spoonbill.core.security.ViewKey
 import spoonbill.effect.Effect
 import spoonbill.state.{StateDeserializer, StateManager, StateSerializer}
 import StorageProtocol.*
@@ -52,6 +53,14 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
 
   // The local service can acquire an identity and its receipt in one
   // transaction. No reply can be lost between admission and commit.
+  private def submit(before: State, command: Command): (State, Result) = {
+    val (pending, ticket) = before.admit(command)
+    ticket match {
+      case Left(reason) => (before, Result.Rejected(reason))
+      case Right(id)    => pending.commit(id)
+    }
+  }
+
   private[ownership] def acquire(command: Command.Register | Command.Claim | Command.Recover): Result =
     transaction { before =>
       // An expired service must not consume the last slot a restart needs.
@@ -60,15 +69,29 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
         case Command.Claim(lease, _, _)   => before.live(lease)
         case Command.Recover(lease, _, _) => before.live(lease)
       }
-      if (!allowed) (before, Result.Rejected(Rejection.Lost))
-      else {
-        val (pending, ticket) = before.admit(command)
-        ticket match {
-          case Left(reason) => (before, Result.Rejected(reason))
-          case Right(id)    => pending.commit(id)
-        }
-      }
+      if (allowed) submit(before, command) else (before, Result.Rejected(Rejection.Lost))
     }
+
+  // Both ends of a render must see the same live epoch. Neither a late
+  // publish nor a cleanup may infer a reservation from the view key.
+  private[ownership] def reserve(lease: Lease, key: ViewKey): Result = transaction { before =>
+    if (before.live(lease)) submit(before, Command.Reserve(key))
+    else (before, Result.Rejected(Rejection.Lost))
+  }
+
+  private[ownership] def renderRejection(lease: Lease, token: RenderToken): Option[Rejection] =
+    query(state => if (state.live(lease)) state.renderRejection(token) else Some(Rejection.Lost))
+
+  private[ownership] def publish(lease: Lease, token: RenderToken, bytes: Vector[Byte], freshFor: Millis): Result =
+    transaction { before =>
+      if (before.live(lease)) before.publish(token, bytes, freshFor)
+      else (before, Result.Rejected(Rejection.Lost))
+    }
+
+  private[ownership] def abort(token: RenderToken): Unit = {
+    transaction(_.abort(token))
+    ()
+  }
 
   private[ownership] def active(lease: Lease): Boolean = query(_.live(lease))
   private[ownership] def active(owner: Owner): Boolean = query(_.read(owner, None) != ReadResult.Lost)

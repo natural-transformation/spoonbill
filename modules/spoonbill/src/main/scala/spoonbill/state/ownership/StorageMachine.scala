@@ -192,20 +192,8 @@ private[ownership] object StorageMachine {
           copy(lastGeneration = page.generation).put(key, row, Reserved(render))
         }
 
-      case Publish(render, state, freshFor) =>
-        val page = render.page
-        pages.get(page.key) match {
-          case Some(Rendering(`render`, deadline)) if now < deadline =>
-            put(page.key, Fresh(page, now + freshFor.value, state), Published(page))
-          case Some(Rendering(`render`, _)) => reject(Rejection.Expired)
-          case _                          => reject(Rejection.Stale)
-        }
-
-      case Abort(render) =>
-        pages.get(render.page.key) match {
-          case Some(Rendering(`render`, _)) => remove(render.page.key)
-          case _                          => reject(Rejection.Stale)
-        }
+      case Publish(render, state, freshFor) => publish(render, state, freshFor)
+      case Abort(render)                    => abort(render)
 
       case Claim(lease, page, onCrash) =>
         acquire(id, lease, page, onCrash, recover = false, None)
@@ -218,6 +206,27 @@ private[ownership] object StorageMachine {
       case Release(owner, retention) => release(owner, retention)
       case Expire(candidate) => expire(candidate)
     }
+
+    def renderRejection(render: RenderToken): Option[Rejection] =
+      pages.get(render.page.key) match {
+        case Some(Rendering(`render`, deadline)) => Option.when(now >= deadline)(Rejection.Expired)
+        case _                                   => Some(Rejection.Stale)
+      }
+
+    def publish(render: RenderToken, state: Vector[Byte], freshFor: Millis): (State, Result) =
+      renderRejection(render) match {
+        case Some(reason) => reject(reason)
+        case None if state.size > limits.bytesPerPage => reject(Rejection.Capacity)
+        case None =>
+          val page = render.page
+          put(page.key, Fresh(page, now + freshFor.value, state), Published(page))
+      }
+
+    def abort(render: RenderToken): (State, Result) =
+      pages.get(render.page.key) match {
+        case Some(Rendering(`render`, _)) => remove(render.page.key)
+        case _                          => reject(Rejection.Stale)
+      }
 
     // The local supervisor can renew and retire in a single transaction.
     // Neither operation allocates an identity or needs a free receipt slot.
