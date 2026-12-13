@@ -1,6 +1,8 @@
 package spoonbill.state.ownership
 
 import avocet.Id
+import scala.annotation.tailrec
+import scala.collection.immutable.TreeMap
 import spoonbill.core.security.{StorageFence, ViewKey}
 import StorageProtocol.*
 import StorageProtocol.Command.*
@@ -16,13 +18,61 @@ private[ownership] object StorageMachine {
   sealed trait Row
   final case class Rendering(render: RenderToken, deadline: Long) extends Row
   final case class Fresh(page: PageRef, deadline: Long, state: Vector[Byte]) extends Row
-  final case class Owned(owner: Owner, revision: Long, nodes: Nodes, onCrash: Retention) extends Row
+  final case class Owned(owner: Owner, revision: Long, nodes: Nodes, onCrash: Retention, byteCount: Int) extends Row
   final case class Retained(page: PageRef, revision: Long, nodes: Nodes, deadline: Long) extends Row
 
   // Keep the command only while it can commit. A receipt never needs a copy of the snapshot.
   final case class Submitted(command: Command, recoveryRevision: Option[Long])
   final case class Receipt(deadline: Long, forgetAt: Long, outcome: Either[Submitted, Result]) {
     def finish(result: Result): Receipt = copy(outcome = Right(result))
+  }
+
+  /**
+   * One deadline per unowned page and one per lease with owners. At equal
+   * deadlines, positive generations and negated positive epochs are disjoint.
+   * Renewing one lease moves a single entry regardless of its view count.
+   */
+  final case class Index(
+    unclaimed: Int = 0,
+    owners: Map[Lease, Set[ViewKey]] = Map.empty,
+    deadlines: TreeMap[(Long, Long), Either[ViewKey, Lease]] = TreeMap.empty
+  ) {
+    def update(row: Row, epochs: Map[Lease, Long], adding: Boolean): Index = {
+      def page(ref: PageRef, deadline: Long, countsUnclaimed: Boolean): Index = {
+        val slot  = (deadline, ref.generation)
+        val delta = if (!countsUnclaimed) 0 else if (adding) 1 else -1
+        copy(
+          unclaimed = unclaimed + delta,
+          deadlines = if (adding) deadlines.updated(slot, Left(ref.key)) else deadlines - slot
+        )
+      }
+      row match {
+        case Rendering(render, deadline)  => page(render.page, deadline, countsUnclaimed = true)
+        case Fresh(ref, deadline, _)      => page(ref, deadline, countsUnclaimed = true)
+        case Retained(ref, _, _, deadline) => page(ref, deadline, countsUnclaimed = false)
+        case owned: Owned =>
+          val lease = owned.owner.lease
+          val slot  = (epochs(lease), -lease.epoch)
+          val key   = owned.owner.page.key
+          val prior = owners.getOrElse(lease, Set.empty)
+          val keys  = if (adding) prior + key else prior - key
+          if (keys.isEmpty) copy(owners = owners - lease, deadlines = deadlines - slot)
+          else copy(
+            owners = owners.updated(lease, keys),
+            deadlines = if (prior.isEmpty) deadlines.updated(slot, Right(lease)) else deadlines
+          )
+      }
+    }
+
+    def renew(lease: Lease, before: Long, after: Long): Index =
+      if (before == after || !owners.contains(lease)) this
+      else copy(deadlines = (deadlines - ((before, -lease.epoch))).updated((after, -lease.epoch), Right(lease)))
+
+    def due(now: Long): Iterator[ViewKey] =
+      deadlines.iterator.takeWhile(_._1._1 <= now).flatMap {
+        case (_, Left(key))    => Iterator.single(key)
+        case (_, Right(lease)) => owners(lease).iterator
+      }
   }
 
   final case class State(
@@ -33,7 +83,9 @@ private[ownership] object StorageMachine {
     lastGeneration: Long = 0L,
     receipts: Map[OperationId, Receipt] = Map.empty,
     epochs: Map[Lease, Long] = Map.empty,
-    pages: Map[ViewKey, Row] = Map.empty
+    pages: Map[ViewKey, Row] = Map.empty,
+    index: Index = Index(),
+    deadlineCheckedThrough: Long = 0L
   ) {
     require(store != null && limits != null)
 
@@ -42,12 +94,27 @@ private[ownership] object StorageMachine {
       require(millis >= now && millis <= Long.MaxValue / 2)
       if (millis == now) this
       else {
-        val remaining = receipts.collect {
-          case (id, receipt) if millis < receipt.forgetAt =>
-            val timedOut = millis >= receipt.deadline && receipt.outcome.isLeft
-            id -> (if (timedOut) receipt.finish(Rejected(Rejection.Expired)) else receipt)
-        }
-        copy(now = millis, receipts = remaining)
+        // All operations share the same two windows and ids are consecutive.
+        // Each deadline crosses its cursor once. Replaying a receipt never
+        // changes its place. Check the bound before adding one at Long.MaxValue.
+        type Receipts = Map[OperationId, Receipt]
+        @tailrec def forget(through: Long, entries: Receipts): Receipts =
+          if (through == lastOperation) entries
+          else {
+            val id = OperationId(store, through + 1)
+            if (millis < entries(id).forgetAt) entries else forget(id.value, entries - id)
+          }
+        @tailrec def timeout(through: Long, entries: Receipts): State =
+          if (through == lastOperation) copy(now = millis, receipts = entries, deadlineCheckedThrough = through)
+          else {
+            val id      = OperationId(store, through + 1)
+            val receipt = entries(id)
+            if (millis < receipt.deadline) copy(now = millis, receipts = entries, deadlineCheckedThrough = through)
+            else if (receipt.outcome.isRight) timeout(id.value, entries)
+            else timeout(id.value, entries.updated(id, receipt.finish(Rejected(Rejection.Expired))))
+          }
+        val remaining = forget(lastOperation - receipts.size, receipts)
+        timeout(math.max(deadlineCheckedThrough, lastOperation - remaining.size), remaining)
       }
     }
 
@@ -102,25 +169,32 @@ private[ownership] object StorageMachine {
 
     private def reject(reason: Rejection): (State, Result) = (this, Rejected(reason))
 
-    private def put(key: ViewKey, row: Row, result: Result): (State, Result) =
-      (copy(pages = pages.updated(key, row)), result)
+    private def without(key: ViewKey): Index =
+      pages.get(key).fold(index)(old => index.update(old, epochs, adding = false))
 
-    private def remove(key: ViewKey): (State, Result) = (copy(pages = pages - key), Released)
+    private def put(key: ViewKey, row: Row, result: Result): (State, Result) =
+      (copy(pages = pages.updated(key, row), index = without(key).update(row, epochs, adding = true)), result)
+
+    private def remove(key: ViewKey): (State, Result) =
+      (copy(pages = pages - key, index = without(key)), Released)
 
     private def execute(id: OperationId, submitted: Submitted): (State, Result) = submitted.command match {
       case Register(instance) => register(instance, id)
       case Renew(lease) =>
         if (!live(lease)) reject(Rejection.Lost)
-        else (copy(epochs = epochs.updated(lease, now + limits.leaseFor.value)), Renewed)
+        else {
+          val deadline = now + limits.leaseFor.value
+          (copy(epochs = epochs.updated(lease, deadline), index = index.renew(lease, epochs(lease), deadline)), Renewed)
+        }
 
       case Reserve(key) =>
         if (pages.contains(key)) reject(Rejection.Conflict)
-        else if (lastGeneration == Long.MaxValue || unclaimed >= limits.unclaimed) reject(Rejection.Capacity)
+        else if (lastGeneration == Long.MaxValue || index.unclaimed >= limits.unclaimed) reject(Rejection.Capacity)
         else {
           val page   = PageRef(store, key, lastGeneration + 1)
           val render = RenderToken(page, id)
           val row    = Rendering(render, now + limits.renderFor.value)
-          (copy(lastGeneration = page.generation, pages = pages.updated(key, row)), Reserved(render))
+          copy(lastGeneration = page.generation).put(key, row, Reserved(render))
         }
 
       case Publish(render, state, freshFor) =>
@@ -143,9 +217,9 @@ private[ownership] object StorageMachine {
       case Recover(lease, page, onCrash) =>
         acquire(id, lease, page, onCrash, recover = true, submitted.recoveryRevision)
       case Write(owner, revision, node, bytes) =>
-        mutate(owner, revision)(_.updated(node, bytes))
+        mutate(owner, Some(revision), node, Some(bytes))
       case Delete(owner, revision, node) =>
-        mutate(owner, revision)(_ - node)
+        mutate(owner, Some(revision), node, None)
       case Release(owner, retention) =>
         current(owner) match {
           case None      => reject(Rejection.Lost)
@@ -161,16 +235,10 @@ private[ownership] object StorageMachine {
       else {
         // Preserve the actual crash deadline for each unswept owner. A new
         // registration for the same instance must not overwrite that evidence.
-        val referenced = pages.valuesIterator.collect { case row: Owned => row.owner.lease }.toSet
-        val kept       = epochs.filter { case (lease, _) => active.contains(lease) || referenced.contains(lease) }
-        val lease      = Lease(store, instance, id.value)
+        val kept  = epochs.filter { case (lease, _) => active.contains(lease) || index.owners.contains(lease) }
+        val lease = Lease(store, instance, id.value)
         (copy(epochs = kept.updated(lease, now + limits.leaseFor.value)), Registered(lease))
       }
-    }
-
-    private def unclaimed: Int = pages.valuesIterator.count {
-      case _: Rendering | _: Fresh => true
-      case _                       => false
     }
 
     private def acquire(
@@ -183,7 +251,8 @@ private[ownership] object StorageMachine {
     ): (State, Result) = {
       def own(nodes: Nodes, revision: Long): (State, Result) = {
         val owner = Owner(page, lease, id.value)
-        put(page.key, Owned(owner, revision, nodes, onCrash), Claimed(owner, revision))
+        val size  = nodes.valuesIterator.map(_.size).sum
+        put(page.key, Owned(owner, revision, nodes, onCrash, size), Claimed(owner, revision))
       }
 
       if (!live(lease)) reject(Rejection.Lost)
@@ -194,7 +263,7 @@ private[ownership] object StorageMachine {
           else if (!StorageFence.canClaim(current.generation, page.generation, now, deadline))
             reject(if (current.generation != page.generation) Rejection.Stale else Rejection.Expired)
           else if (recover) reject(Rejection.NotRetained)
-          else if (pages.size - unclaimed >= limits.views) reject(Rejection.Capacity)
+          else if (pages.size - index.unclaimed >= limits.views) reject(Rejection.Capacity)
           else own(Map(Id.TopLevel -> state), 1L)
         case Some(Retained(`page`, revision, nodes, deadline)) =>
           if (!recover) reject(Rejection.NotFresh)
@@ -208,14 +277,28 @@ private[ownership] object StorageMachine {
       }
     }
 
-    private def mutate(owner: Owner, revision: Long)(change: Nodes => Nodes): (State, Result) = current(owner) match {
+    // A local manager captures the current revision and edits it in the same
+    // atomic step. A queued repository command always supplies its earlier revision.
+    def edit(owner: Owner, node: Id, bytes: Option[Vector[Byte]]): (State, Result) =
+      mutate(owner, None, node, bytes)
+
+    private def mutate(
+      owner: Owner,
+      expected: Option[Long],
+      node: Id,
+      bytes: Option[Vector[Byte]]
+    ): (State, Result) = current(owner) match {
       case None => reject(Rejection.Lost)
-      case Some(row) if row.revision != revision => reject(Rejection.Stale)
+      case Some(row) if expected.exists(_ != row.revision) => reject(Rejection.Stale)
       case Some(row) =>
-        val nodes = change(row.nodes)
-        if (revision == Long.MaxValue || nodes.size > limits.nodesPerPage ||
-            nodes.valuesIterator.map(_.size.toLong).sum > limits.bytesPerPage) reject(Rejection.Capacity)
-        else put(owner.page.key, row.copy(revision = revision + 1, nodes = nodes), Changed(revision + 1))
+        val count = row.byteCount.toLong - row.nodes.get(node).fold(0)(_.size) + bytes.fold(0)(_.size)
+        val nodes = bytes.fold(row.nodes - node)(value => row.nodes.updated(node, value))
+        if (row.revision == Long.MaxValue || nodes.size > limits.nodesPerPage || count > limits.bytesPerPage)
+          reject(Rejection.Capacity)
+        else {
+          val next = row.copy(revision = row.revision + 1, nodes = nodes, byteCount = count.toInt)
+          (copy(pages = pages.updated(owner.page.key, next)), Changed(next.revision))
+        }
     }
 
     private def retire(row: Owned, retention: Retention, ended: Long): (State, Result) = {
@@ -232,15 +315,22 @@ private[ownership] object StorageMachine {
       case Fresh(page, deadline, _) if now >= deadline    => Some(ExpiryCandidate.Fresh(page, deadline))
       case Retained(page, revision, _, deadline) if now >= deadline =>
         Some(ExpiryCandidate.Retained(page, revision, deadline))
-      case Owned(owner, revision, _, _) =>
+      case Owned(owner, revision, _, _, _) =>
         epochs.get(owner.lease).filter(now >= _).map(ExpiryCandidate.Owned(owner, revision, _))
       case _ => None
     }
 
     def expiredCandidates(limit: Int): List[ExpiryCandidate] = {
       require(limit > 0)
-      pages.valuesIterator.flatMap(candidate).take(limit).toList
+      index.due(now).take(limit).flatMap(key => candidate(pages(key))).toList
     }
+
+    /** A local sweep has no outstanding command or reply to resolve. */
+    def sweep(limit: Int): (State, Int) =
+      expiredCandidates(limit).foldLeft((this, 0)) { case ((before, count), hint) =>
+        val (after, result) = before.expire(hint)
+        (after, if (result == Released) count + 1 else count)
+      }
 
     private def expire(hint: ExpiryCandidate): (State, Result) =
       (pages.get(hint.key), hint) match {
