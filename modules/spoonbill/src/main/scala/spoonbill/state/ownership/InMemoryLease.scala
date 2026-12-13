@@ -3,7 +3,7 @@ package spoonbill.state.ownership
 import java.util.UUID
 import java.util.concurrent.{ScheduledExecutorService, TimeUnit}
 import scala.util.control.NonFatal
-import spoonbill.effect.{Effect, Reporter}
+import spoonbill.effect.{Effect, LateHandleMachine, Reporter}
 import spoonbill.state.StateManager
 import StorageProtocol.*
 
@@ -31,15 +31,17 @@ private[spoonbill] object InMemoryLease {
 
   /**
    * Synchronous service construction. The caller owns the returned lease
-   * until close. A new service uses a fresh identity unless explicitly named.
+   * until close and supplies its session reporter. A new service uses a
+   * fresh identity unless explicitly named.
    */
   def open[F[_]: Effect](
     store: InMemoryStateRepository,
     settings: Settings,
     timer: Timer,
     instance: InstanceId = InstanceId(UUID.randomUUID()),
-    reporter: Reporter = Reporter.PrintReporter
+    reporter: Reporter
   ): Either[Rejection, InMemoryLease[F]] = {
+    require(reporter != null, "A lease needs the service reporter")
     require(settings.period.value < store.limits.leaseFor.value, "Renew before the lease expires")
     store.acquire(Command.Register(instance)) match {
       case Result.Registered(lease) =>
@@ -62,37 +64,50 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
   settings: InMemoryLease.Settings,
   reporter: Reporter
 )(using F: Effect[F]) {
-  private val monitor = new Object
-  private var stopped = false
-  private var cancel = Option.empty[() => Unit]
+  import LateHandleMachine.{Command as HandleCommand, Event, State}
 
-  private def running: Boolean = monitor.synchronized(!stopped)
+  private val monitor    = new Object
+  private var timerState = State.Waiting
+  private var cancel     = Option.empty[() => Unit]
+
+  private def running: Boolean = monitor.synchronized(timerState != State.Finished)
+
+  // Called under the monitor together with installing or detaching the handle.
+  private def advance(event: Event): HandleCommand = {
+    val (next, command) = LateHandleMachine.step(timerState, event)
+    timerState = next
+    command
+  }
 
   private def start(timer: InMemoryLease.Timer): Boolean = failClosed {
     val unschedule = timer.every(settings.period)(() => maintain())
     // A tick can run before the timer returns its cancellation handle.
     val installed = monitor.synchronized {
-      if (stopped) false
-      else { cancel = Some(unschedule); true }
+      if (advance(Event.Install) == HandleCommand.StoreHandle) {
+        cancel = Some(unschedule)
+        true
+      } else false
     }
     if (!installed) { unschedule(); false }
-    else if (!store.active(lease)) { close(); false }
+    else if (!store.active(lease)) { finish(expired = true); false }
     else true
   }
 
   private def maintain(): Unit =
     if (running) background {
-      if (!store.maintain(lease, settings.sweepLimit)) close()
+      if (!store.maintain(lease, settings.sweepLimit)) finish(expired = true)
     }
+
+  private def report(send: => Unit): Unit =
+    try send
+    catch { case NonFatal(_) => () }
 
   // Timer callbacks have no waiting caller. A cleanup finalizer must
   // preserve the original outcome even if the clock or reporter fails.
   private def background(operation: => Unit): Unit =
     try failClosed(operation)
     catch {
-      case NonFatal(error) =>
-        try reporter.error("Local storage lease stopped", error)
-        catch { case NonFatal(_) => () }
+      case NonFatal(error) => report(reporter.error("Local storage lease stopped", error))
     }
 
   private def failClosed[A](operation: => A): A =
@@ -105,16 +120,26 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
     }
 
   /** Invalidate managers and settle owned rows before cancelling the timer. */
-  def close(): Unit = {
+  def close(): Unit = finish(expired = false)
+
+  private def finish(expired: Boolean): Unit = {
     var unschedule = Option.empty[() => Unit]
+    var warn = false
     try monitor.synchronized {
-      if (!stopped) {
-        stopped = true
-        unschedule = cancel
+      val command = advance(Event.Finish)
+      if (command != HandleCommand.Ignore) {
+        warn = expired
+        if (command == HandleCommand.CancelAndFinish) unschedule = cancel
         cancel = None
         store.stop(lease)
       }
-    } finally unschedule.foreach(_())
+    } finally {
+      // Only the first finish owns the warning. A normal shutdown and a
+      // timer callback that lost the race to shutdown are both silent.
+      try unschedule.foreach(_())
+      finally if (warn)
+        report(reporter.warning("Local storage lease expired before renewal. A new lease is required for new views."))
+    }
   }
 
   def active: F[Boolean] = F.delay(running && store.active(lease))

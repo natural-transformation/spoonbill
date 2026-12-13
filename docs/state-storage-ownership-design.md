@@ -434,18 +434,38 @@ Registration still examines the bounded epoch records.
 [InMemoryLease](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/InMemoryLease.scala)
 owns one registration and one periodic task for a service. Construction
 is synchronous. Each service starts with a new random id unless given a
-stable one. The host supplies the timer and must close the lease before
-shutting down its executor. Timer installation failure releases the
-registration. A handle returned after shutdown is cancelled immediately.
+stable one. The caller must pass a reporter. The service integration will
+pass its protected session reporter. The host supplies the timer and must
+close the lease before shutting down its executor. Timer installation
+failure releases the registration. A handle returned after shutdown is
+cancelled immediately.
 
 Each successful tick renews the lease and sweeps up to `sweepLimit` due
 pages, even if no new page renders. The period must be shorter than the
 lease lifetime. At the deadline the store refuses renewal and all manager
-access. A late tick closes the service's lease. Shutdown settles every
-remaining owner of that epoch under the store monitor, bounded by the
-view limit, and cancels the periodic task. Other epochs remain live.
+access. If renewal or timer installation discovers expiry, the lease
+closes and issues one warning without session or instance identifiers.
+Explicit shutdown is silent. Both paths settle the remaining owners of
+that epoch under the store monitor, bounded by the view limit, and cancel
+the periodic task. Other epochs remain live.
 Retention starts at the earlier of shutdown or lease expiry. If even the
 shutdown clock sample fails, the last good sample supplies the start.
+
+**Replacement policy for service integration.** A lost lease stays closed.
+When the service detects loss, it must stop delivery for that epoch and
+suspend new renders and attaches until it opens a replacement lease on
+the same store. The service owns one registration attempt at a time,
+with bounded backoff on failure. It must check that the host is still
+running and the lost lease is still the one being replaced before
+installing the new epoch. If shutdown wins, close the late replacement.
+Deliberate shutdown never starts a replacement.
+
+The new epoch can serve new pages. It cannot revive a manager from the
+lost epoch. Unguarded views that lost their live state reload under
+[ADR 0006](adr/0006-legacy-attach-needs-stored-state.md). Guarded recovery
+still requires fresh authorization. Lease replacement belongs to the
+future service integration. The current `InMemoryLease` only manages
+one epoch.
 
 Local registration, claim and recovery allocate an identity and its receipt
 in one store transaction. Renewal and release need no new identity, so a
@@ -647,7 +667,9 @@ store and key. The generated tables check the matching Scala predicates.
 The tests and proofs do not establish database isolation, host shutdown
 or behavior on a network failure.
 
-Next connect the lease to render, attach, delivery and service shutdown.
+Next connect the lease to render, attach, delivery, replacement after
+lease loss and service shutdown. Test a pause through expiry, concurrent
+attempts to resume service and shutdown during replacement registration.
 Bind the page generation in the browser before enabling the new default.
 Follow with the repository adapter and migration examples. Do not publish a 15.0 runtime with
 an adapter that lacks receiver-side conditional mutations.

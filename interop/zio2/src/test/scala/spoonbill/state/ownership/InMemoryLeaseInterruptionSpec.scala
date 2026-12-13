@@ -7,7 +7,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.Await
 import scala.concurrent.duration.DurationInt
 import spoonbill.Qsid
-import spoonbill.effect.Effect
+import spoonbill.effect.{Effect, Reporter}
 import spoonbill.state.{StateDeserializer, StateSerializer}
 import spoonbill.zio.taskEffectInstance
 import StorageProtocol.*
@@ -36,7 +36,9 @@ final class InMemoryLeaseInterruptionSpec extends AnyFlatSpec with Matchers {
     val token = send(Reserve(Qsid.of("zio", "page").viewKey)).asInstanceOf[Reserved].render
     send(Publish(token, Vector[Byte](1), Millis(5))) shouldBe Published(token.page)
     val keep    = KeepFor(Millis(5))
-    val service = InMemoryLease.open[Task](store, InMemoryLease.Settings(Millis(3), 4), timer).toOption.get
+    val service = InMemoryLease
+      .open[Task](store, InMemoryLease.Settings(Millis(3), 4), timer, reporter = Reporter.PrintReporter)
+      .toOption.get
     try run(ZIO.scoped {
       for {
         local    <- FiberRef.make("default")

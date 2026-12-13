@@ -9,7 +9,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.Qsid
-import spoonbill.effect.Effect
+import spoonbill.effect.{Effect, Reporter}
 import spoonbill.internal.TimerTestSupport.Reports
 import spoonbill.state.{GuardedStateManager, StateDeserializer, StateSerializer}
 import StorageProtocol.*
@@ -30,6 +30,7 @@ class InMemoryLeaseSpec extends AnyFlatSpec with Matchers {
   private val stable   = InstanceId(new UUID(0, 1))
   private val keep     = KeepFor(Millis(5))
   private val root     = Id.TopLevel
+  private val lostWarning = "Local storage lease expired before renewal. A new lease is required for new views."
   private def await[A](future: Future[A]): A = Await.result(future, 5.seconds)
 
   private final class Timer extends InMemoryLease.Timer {
@@ -101,24 +102,66 @@ class InMemoryLeaseSpec extends AnyFlatSpec with Matchers {
     val f       = new Fixture
     val first   = f.open()
     val retired = new Held(first, f.publish("old"))
-    InMemoryLease.open[Future](f.store, settings, new Timer, stable) shouldBe Left(Rejection.AlreadyActive)
+    InMemoryLease.open[Future](f.store, settings, new Timer, stable, f.reports) shouldBe Left(Rejection.AlreadyActive)
     f.now.set(10)
     val nextTimer = new Timer
     val next      = f.open(nextTimer)
     val current   = new Held(next, f.publish("current"))
     f.timer.fire()
     f.timer.cancellations shouldBe 1
+    f.reports.warnings shouldBe Vector(lostWarning)
     await(first.active) shouldBe false
     await(retired.view.live) shouldBe false
     retired.finish()
     f.now.set(19)
     f.timer.fire() // A cancelled task already dispatched by the executor.
+    f.reports.warnings shouldBe Vector(lostWarning)
     await(current.view.live) shouldBe true
     f.now.set(20)
     await(current.view.live) shouldBe false
     current.finish()
     next.close()
     nextTimer.cancellations shouldBe 1
+  }
+
+  it should "allow a replacement to claim a new page even when the loss warning throws" in {
+    val f = new Fixture
+    val failing = new Reporter {
+      export f.reports.{debug, error, info}
+      def warning(message: String): Unit = {
+        f.reports.warning(message)
+        throw new IllegalStateException("warning failed")
+      }
+      def warning(message: String, cause: Throwable): Unit = warning(message)
+    }
+    val old = InMemoryLease.open[Future](f.store, settings, f.timer, stable, failing).toOption.get
+    f.now.set(11)
+    f.timer.fire()
+    f.timer.fire()
+    f.reports.warnings shouldBe Vector(lostWarning)
+    f.reports.errors shouldBe empty
+    f.timer.cancellations shouldBe 1
+    await(old.active) shouldBe false
+    val page = f.publish("after-pause")
+    await(old.claim(page, Discard)(_ => fail("expired lease"))) shouldBe Left(Rejection.Lost)
+    val next = f.open(new Timer)
+    try await(next.claim(page, Discard)(_.manager.read[Byte](root))) shouldBe Right(Some(1.toByte))
+    finally next.close()
+  }
+
+  it should "stay silent if explicit shutdown wins after the tick has started" in {
+    val timer   = new Timer
+    val reports = new Reports
+    var beforeSample: () => Unit = () => ()
+    val store = new InMemoryStateRepository(limits, () => { beforeSample(); 0L })
+    val service = InMemoryLease.open[Future](store, settings, timer, reporter = reports).toOption.get
+    // The tick has passed its running check but has not yet renewed the epoch.
+    beforeSample = () => { beforeSample = () => (); service.close() }
+    timer.fire()
+    await(service.active) shouldBe false
+    timer.cancellations shouldBe 1
+    reports.warnings shouldBe empty
+    reports.errors shouldBe empty
   }
 
   it should "count a late shutdown's retention from the original expiry" in {
@@ -151,7 +194,7 @@ class InMemoryLeaseSpec extends AnyFlatSpec with Matchers {
   "Lease shutdown" should "retire only its own views, including at time zero, before callers finish" in {
     val f = new Fixture
     val a = f.open()
-    val b = InMemoryLease.open[Future](f.store, settings, new Timer).toOption.get
+    val b = InMemoryLease.open[Future](f.store, settings, new Timer, reporter = f.reports).toOption.get
     val page = f.publish("keep")
     val gone = f.publish("discard")
     val kept = new Held(a, page)
@@ -159,6 +202,8 @@ class InMemoryLeaseSpec extends AnyFlatSpec with Matchers {
     val live = new Held(b, f.publish("other"))
     a.close()
     a.close()
+    f.timer.fire()
+    f.reports.warnings shouldBe empty
     f.timer.cancellations shouldBe 1
     await(a.claim(page, keep)(_ => Future.unit)) shouldBe Left(Rejection.Lost)
     await(kept.view.live) shouldBe false
@@ -184,7 +229,8 @@ class InMemoryLeaseSpec extends AnyFlatSpec with Matchers {
     val effect = Effect.future(Effect.FutureInstrumentation(continuation = Some(() =>
       if (armed.compareAndSet(true, false)) { watch = false; close() }
     )))
-    val service = InMemoryLease.open[Future](store, settings, new Timer)(using effect).toOption.get
+    val reports = new Reports
+    val service = InMemoryLease.open[Future](store, settings, new Timer, reporter = reports)(using effect).toOption.get
     close = () => service.close()
     val client = store.client[Future]
     def send(c: Command): Result = await(client.commit(await(client.admit(c)).toOption.get))
@@ -192,7 +238,7 @@ class InMemoryLeaseSpec extends AnyFlatSpec with Matchers {
     send(Publish(token, Vector[Byte](1), Millis(4))) shouldBe Published(token.page)
     watch = true
     await(service.claim(token.page, keep)(_ => fail("stale setup"))) shouldBe Left(Rejection.Lost)
-    val next = InMemoryLease.open[Future](store, settings, new Timer).toOption.get
+    val next = InMemoryLease.open[Future](store, settings, new Timer, reporter = reports).toOption.get
     await(next.recover(token.page, Discard)(_ => Future.unit)) shouldBe Right(())
     next.close()
   }
@@ -272,9 +318,19 @@ class InMemoryLeaseSpec extends AnyFlatSpec with Matchers {
   "Timer installation" should "cancel a late handle when the first tick already observed expiry" in {
     val f = new Fixture
     f.timer.onInstall = () => { f.now.set(10); f.timer.fire() }
-    InMemoryLease.open[Future](f.store, settings, f.timer, stable) shouldBe Left(Rejection.Lost)
+    InMemoryLease.open[Future](f.store, settings, f.timer, stable, f.reports) shouldBe Left(Rejection.Lost)
     f.timer.cancellations shouldBe 1
+    f.reports.warnings shouldBe Vector(lostWarning)
     f.open(new Timer).close()
+  }
+
+  it should "report expiry during installation even if the first tick has not run" in {
+    val f = new Fixture
+    f.timer.onInstall = () => f.now.set(10)
+    InMemoryLease.open[Future](f.store, settings, f.timer, stable, f.reports) shouldBe Left(Rejection.Lost)
+    f.timer.fire()
+    f.reports.warnings shouldBe Vector(lostWarning)
+    f.timer.cancellations shouldBe 1
   }
 
   it should "sweep without a new render and leave the borrowed executor running on close" in {
@@ -289,7 +345,7 @@ class InMemoryLeaseSpec extends AnyFlatSpec with Matchers {
         def every(period: Millis)(tick: () => Unit): () => Unit =
           InMemoryLease.timer(executor).every(period)(() => { tick(); swept.countDown() })
       }
-      val service = InMemoryLease.open[Future](f.store, settings, timer).toOption.get
+      val service = InMemoryLease.open[Future](f.store, settings, timer, reporter = f.reports).toOption.get
       try {
         swept.await(5, TimeUnit.SECONDS) shouldBe true
         await(f.client.expiredCandidates(1)) shouldBe empty
@@ -305,12 +361,15 @@ class InMemoryLeaseSpec extends AnyFlatSpec with Matchers {
   it should "release the registration on executor rejection and validate the period before registration" in {
     val f = new Fixture
     intercept[IllegalArgumentException] {
-      InMemoryLease.open[Future](f.store, settings.copy(period = limits.leaseFor), f.timer, stable)
+      InMemoryLease.open[Future](f.store, settings, f.timer, stable, reporter = null)
+    }
+    intercept[IllegalArgumentException] {
+      InMemoryLease.open[Future](f.store, settings.copy(period = limits.leaseFor), f.timer, stable, f.reports)
     }
     val executor = new ScheduledThreadPoolExecutor(1)
     executor.shutdown()
     intercept[RejectedExecutionException] {
-      InMemoryLease.open[Future](f.store, settings, InMemoryLease.timer(executor), stable)
+      InMemoryLease.open[Future](f.store, settings, InMemoryLease.timer(executor), stable, f.reports)
     }
     f.open(new Timer).close()
   }

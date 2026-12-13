@@ -9,7 +9,7 @@ import scala.concurrent.Await
 import scala.concurrent.duration.*
 import spoonbill.Qsid
 import spoonbill.cats.IO3Effect
-import spoonbill.effect.Effect
+import spoonbill.effect.{Effect, Reporter}
 import spoonbill.state.{StateDeserializer, StateManager, StateSerializer}
 import StorageProtocol.*
 import StorageProtocol.Command.*
@@ -33,7 +33,9 @@ class InMemoryLeaseCancellationSpec extends AnyFlatSpec with Matchers {
     val token = send(Reserve(Qsid.of("io", "page").viewKey)).asInstanceOf[Reserved].render
     send(Publish(token, Vector[Byte](1), Millis(5))) shouldBe Published(token.page)
     def open(effect: Effect[IO]): InMemoryLease[IO] =
-      InMemoryLease.open[IO](store, InMemoryLease.Settings(Millis(3), 4), timer)(using effect).toOption.get
+      InMemoryLease.open[IO](store, InMemoryLease.Settings(Millis(3), 4), timer, reporter = Reporter.PrintReporter)(
+        using effect
+      ).toOption.get
   }
 
   "A cancelled request" should "leave the page fresh when its finalizer runs before acquisition" in {
