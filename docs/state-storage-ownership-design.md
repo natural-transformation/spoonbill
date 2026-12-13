@@ -339,6 +339,15 @@ that revision even without an edit, so a delayed second recovery cannot
 acquire a later retirement of the same generation. Renewal leaves
 page revisions unchanged.
 
+The recovery command also fixes which nodes the new owner receives.
+`AllNodes` preserves the retained snapshot. `RootOnly` keeps only
+`Id.TopLevel` and frees the previous children's node and byte allowances.
+Select the nodes in the same transaction that checks the retained revision
+and installs the new owner. A refused, cancelled or replayed recovery
+cannot remove a later owner's nodes. The lower-level repository defaults
+to `AllNodes`. The [guarded service](#component-state-on-recovery) requests
+`RootOnly` when it rebuilds a document.
+
 The adapter records write operation ids and serializes node mutations
 through each owned manager cell. `StateManager.write` and `delete` retain
 effectful signatures. They report success only after commit is known.
@@ -415,6 +424,20 @@ remains readable after retirement. A manager must still have a live owner
 to take another one. Writes check ownership before calling the serializer
 and check it again when committing the resulting bytes. A stalled codec
 cannot block release. After recovery its late write fails with `Lost`.
+
+A missing child has no bytes and may run its initializer. If a stored
+child's decoder returns `None`, direct reads and snapshot lookups fail
+with `UnreadableComponentState`. Falling back to an initial value would
+hide the edit. A loader that writes another unreadable value could trigger
+itself on every subsequent render. The failed read leaves the bytes alone,
+so a compatible decoder can still read them. Exceptions from the decoder
+keep their original type. For the root, `None` on the first read still
+selects reload for an unguarded page or denial for a guarded view.
+After a successful bootstrap, the unguarded application uses a manager
+on the same owner and row that requires a readable root. An unreadable
+edit fails the render and subsequent reads instead of silently restoring
+the initial value. The write may already have committed. If the codec can
+read those bytes again, the edit is still there.
 
 The local manager admits an edit when the bytes are ready. It reads the
 current revision and commits the edit in one synchronous step. Overlapping
@@ -717,6 +740,28 @@ of storage. A renewed instance lease cannot extend that authority. See
 [BoundedPresentationStore](../modules/spoonbill/src/main/scala/spoonbill/state/BoundedPresentationStore.scala)
 and [GuardedStateManager](../modules/spoonbill/src/main/scala/spoonbill/state/GuardedStateManager.scala).
 
+### Component state on recovery
+
+A parent edit can commit just before a view retires. The next render
+would have replaced a child and removed its state, but it never ran.
+The retained snapshot now contains the new parent and the previous child.
+For example, the new parent might put a search box where an editor was.
+Both components can use the same address and both can decode a string.
+The search box must never receive the editor's text.
+
+The internal guarded service restores the committed application root and
+starts **every child** from its initial value or loader when it acquires
+a retained page. The stored node address carries no component identity
+across view lifetimes. This also resets edits held only in a child that
+appears unchanged. Keep values that must survive this recovery in the
+authorized root or in application storage. A failed guard opening leaves
+the retained snapshot intact. Once storage recovery commits, a later
+setup failure cannot bring back the discarded children.
+
+This rule applies to a new guarded owner. A short unguarded transport
+break keeps the live component tree and its state. The public factory,
+key-only storage and BrowserAuth snapshot policies remain unchanged.
+
 ## Invariants and representative model traces
 
 The following properties must hold for arbitrary interleavings.
@@ -759,6 +804,7 @@ unbounded identities, not just the bounded traces below.
 | Epoch E1 expires with two owned views → E2 registers under the same instance id → late E1 renewal and write before sweep | Both commands fail. E2 cannot revive either E1 owner. Each row follows its recorded crash policy. |
 | E1 expires → G becomes retained → authorized recovery under E2 → late E1 release or sweep | G keeps its new owner. Neither the old token nor the old expiry candidate can remove it. |
 | Release O1 to retained → recover as O2 within the same epoch → late O1 write | The epoch is valid but the acquisition id differs. The write fails. |
+| Parent replaces child → parent commits → view retires before render → guarded recovery on a peer | The peer keeps the new root and initializes the replacement without reading the old child at the same address. |
 | Renewal commits → reply is lost → local budget runs out → retry returns the original success | The service stays stopped. The late reply cannot restore its managers. |
 | One view retires → its instance renews → another view writes | The retired token stays invalid. The second view can write with its original owner token and expected page revision. |
 | Claim commits → caller cancels before reply → other views continue working | The service resolves the claim and releases that token without waiting for another attach. |
@@ -895,7 +941,10 @@ exercise initial authorization, peer recovery, shutdown and a delayed guard
 opening. [Native cancellation cases](../interop/ce3/src/test/scala/spoonbill/server/internal/services/GuardedOpenCancellationSpec.scala)
 cancel before acquisition and during the first state check. The
 [guarded browser test](../misc/guarded-navigation-native-tests.cjs)
-recovers the same document under a new guard epoch and checks a real click.
+edits an RGB child, recovers the committed route under a new guard epoch,
+and verifies the child resets and accepts another edit. The
+[component loader test](../modules/spoonbill/src/test/scala/spoonbill/internal/ComponentBaselineSpec.scala)
+rejects an unreadable child without starting a second load.
 
 [Development-mode tests](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/OwnedDevelopmentModeSpec.scala)
 check legacy file isolation before attach and during edits, repeated keys

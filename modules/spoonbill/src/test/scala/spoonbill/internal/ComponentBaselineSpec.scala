@@ -8,8 +8,10 @@ import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.*
 import spoonbill.effect.{Effect, Queue, Reporter, Scheduler}
-import spoonbill.state.StateManager
+import spoonbill.state.{StateDeserializer, StateManager}
 import spoonbill.state.javaSerialization.*
+import spoonbill.state.ownership.{InMemoryLease, InMemoryPageStore, InMemoryStateRepository, PageStoreClock}
+import spoonbill.state.ownership.StorageProtocol.{Limits, Millis, Retention}
 
 class ComponentBaselineSpec extends AnyFlatSpec with Matchers {
   import avocet.dsl.*
@@ -80,6 +82,56 @@ class ComponentBaselineSpec extends AnyFlatSpec with Matchers {
       loaded.trySuccess(10)
       f.worker.drain()
       f.close()
+    }
+  }
+
+  it should "keep an unreadable stored child from repeatedly starting its loader" in {
+    import ctx.*
+    val clock = new PageStoreClock(
+      Limits(Millis(10000), Millis(30000), Millis(1000), Millis(5000), 1, 1, 1, 16, 8, 4096)
+    )
+    val pages = InMemoryPageStore.open[Future](clock.store, InMemoryLease.Settings(Millis(5000), 4),
+      new clock.Timer, reporter = new Reports).toOption.get
+    val key = Qsid.of("component", "unreadable").viewKey
+    var readable = false
+    given StateDeserializer[String] = bytes =>
+      if (readable) spoonbill.state.javaSerialization.deserializer[String].deserialize(bytes) else None
+    val loaded = Promise[String]()
+    // A second completed load would immediately request another render.
+    val retry = Promise[String]()
+    var starts = 0
+    var rendered = Vector.empty[String]
+    val child = new Component[Future, String, Int, Unit]((_: Int) => {
+      starts += 1
+      if (starts == 1) loaded.future else retry.future
+    }) {
+      def render(parameters: Int, state: String): context.Node = {
+        rendered :+= state
+        div(state)
+      }
+    }
+    try {
+      val ref = result(pages.render(key, 0, Millis(30000))(Future.successful)).toOption.get
+      result(pages.claim(ref, Retention.Discard) { view =>
+        val f = new App(state => Html(body(child(state))), view.attachedManager)
+        try {
+          f.start()
+          loaded.success("stored")
+          f.worker.drain()
+          starts shouldBe 1
+          rendered shouldBe empty
+          f.reports.errors.map(_._1) shouldBe Vector("Unable to process state update")
+          f.reports.errors.head._2 shouldBe a[InMemoryStateRepository.UnreadableComponentState]
+          readable = true
+          f.change(1)
+          rendered shouldBe Vector("stored")
+          starts shouldBe 1
+          Future.unit
+        } finally f.close()
+      }) shouldBe Right(())
+    } finally {
+      retry.trySuccess("retry")
+      pages.close()
     }
   }
 

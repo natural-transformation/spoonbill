@@ -16,7 +16,7 @@ import spoonbill.internal.TimerTestSupport.{Reports, Worker}
 import spoonbill.server.{
   buildSpoonbillService, SessionMode, SpoonbillService, SpoonbillServiceConfig, WebSocketRequest, WebSocketResponse
 }
-import spoonbill.state.{IdGenerator, StateStorage}
+import spoonbill.state.{IdGenerator, StateDeserializer, StateStorage}
 import spoonbill.state.javaSerialization.*
 import spoonbill.state.ownership.{InMemoryLease, InMemoryPageStore, InMemoryStateRepository, PageStoreClock}
 import spoonbill.state.ownership.StorageProtocol.*
@@ -205,6 +205,25 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
       intercept[IllegalArgumentException] { buildSpoonbillService(invalid, Some(pair.target)) }
     }
   }
+
+  it should "reload on an unreadable first root and never substitute the initial value for an unreadable edit" in
+    withPair { pair =>
+      var acceptEdit = false
+      given StateDeserializer[Int] = bytes =>
+        spoonbill.state.javaSerialization.deserializer[Int].deserialize(bytes).filter(n => n == 7 || acceptEdit)
+      val service = buildSpoonbillService(pair.receiveConfig, Some(pair.target), Some(pair.time.idle), Some(pair.deadlines))
+      val unreadable = pair.run(pair.target.render(qsid.viewKey, 8, Millis(30000))(Future.successful)).toOption.get
+      pair.get(service, pair.pollPath(unreadable)).body shouldBe "[1]"
+      pair.access.isCompleted shouldBe false
+      val page = pair.loadPage()
+      pair.get(service, pair.pollPath(page)).frame shouldBe Some(1L)
+      val access = pair.run(pair.access.future)
+      pair.run(access.state) shouldBe 7
+      intercept[InMemoryStateRepository.UnreadableComponentState](pair.run(access.transitionForce(_ + 1)))
+      intercept[InMemoryStateRepository.UnreadableComponentState](pair.run(access.state))
+      acceptEdit = true
+      pair.run(access.state) shouldBe 8
+    }
 
   it should "cancel the bound when the effect runtime cannot start a child" in withPair { pair =>
     val error = new IllegalStateException("child could not start")

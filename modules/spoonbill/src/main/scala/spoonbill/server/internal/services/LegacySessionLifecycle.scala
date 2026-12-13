@@ -443,7 +443,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
         case Some(state) =>
           for {
             _     <- owner(())
-            app   <- build(owner.view.manager, state, Some(owner), () => F.unit)
+            app   <- build(owner.view.attachedManager, state, Some(owner), () => F.unit)
             start <- attached(app)
             _     <- owner(())
             won   <- F.delay(setup.modify(LegacySessionMachine.publish))

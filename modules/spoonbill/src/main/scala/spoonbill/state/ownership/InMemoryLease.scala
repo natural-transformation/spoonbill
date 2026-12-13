@@ -246,6 +246,8 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
 
   final class View private[InMemoryLease] (owner: Owner, slot: Acquisition) {
     val manager: StateManager[F] = store.manager[F](owner)
+    /** Same owner and row, with the root required after a successful bootstrap read. */
+    def attachedManager: StateManager[F] = store.manager[F](owner, requireRoot = true)
     def live: F[Boolean] = F.delay(store.active(owner))
 
     /** Retirement may release storage before draining or invoking callbacks. */

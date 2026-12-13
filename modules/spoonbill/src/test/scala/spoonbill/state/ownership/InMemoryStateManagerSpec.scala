@@ -89,6 +89,40 @@ class InMemoryStateManagerSpec extends AnyFlatSpec with Matchers {
     await(f.manager.read[Array[Byte]](root)).get.toList shouldBe List(1)
   }
 
+  it should "distinguish an unreadable child from a missing child on reads and historical snapshots" in {
+    val f = new Fixture
+    val unreadable: StateDeserializer[String] = _ => None
+    val broken = new IllegalArgumentException("codec failed")
+    val throwing: StateDeserializer[String] = _ => throw broken
+    val before = await(f.manager.snapshot)
+    await(f.manager.read[String](child)(using unreadable)) shouldBe None
+    await(f.manager.write(child, Array[Byte](2)))
+    val stored = await(f.manager.snapshot)
+    before[String](child)(using unreadable) shouldBe None
+    stored[String](root)(using unreadable) shouldBe None
+    await(f.manager.read[String](child)(using throwing).failed) should be theSameInstanceAs broken
+    intercept[IllegalArgumentException](stored[String](child)(using throwing)) should be theSameInstanceAs broken
+    intercept[InMemoryStateRepository.UnreadableComponentState](await(f.manager.read[String](child)(using unreadable)))
+    await(f.manager.read[Array[Byte]](child)).get.toList shouldBe List(2)
+    await(f.manager.delete(child))
+    await(f.manager.read[String](child)(using unreadable)) shouldBe None
+    intercept[InMemoryStateRepository.UnreadableComponentState](stored[String](child)(using unreadable))
+    stored[Array[Byte]](child).get.toList shouldBe List(2)
+  }
+
+  it should "require the live root without requiring a stored value for every child" in {
+    val f = new Fixture
+    val live = f.store.manager[Future](f.claim.owner, requireRoot = true)
+    val before = await(live.snapshot)
+    await(live.read[Array[Byte]](child)) shouldBe None
+    before[Array[Byte]](child) shouldBe None
+    await(f.manager.delete(root))
+    await(f.manager.read[Array[Byte]](root)) shouldBe None
+    intercept[InMemoryStateRepository.UnreadableComponentState](await(live.read[Array[Byte]](root)))
+    intercept[InMemoryStateRepository.UnreadableComponentState](await(live.snapshot)[Array[Byte]](root))
+    before[Array[Byte]](root).get.toList shouldBe List(1)
+  }
+
   it should "advance the same revision as a repository client and reject a stale queued edit" in {
     val f = new Fixture
     val queued = Write(f.claim.owner, f.claim.revision, root, Vector[Byte](9))
