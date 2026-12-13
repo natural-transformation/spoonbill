@@ -29,6 +29,15 @@ write drain holds its stage and attachment; a timeout must not turn it into
 permission to release resources. Repeat cleanup requests do not join the
 current owner. An unisolated teardown failure is terminal for that cleanup.
 
+The [Spoonbill 15 local lease](../state-storage-ownership-design.md#local-lease-supervision)
+allows one exception for storage that checks ownership at commit. Once
+retirement closes admission, it may release that exact owner independently
+of the write drain and application callbacks. A write that committed first
+can be retained. A write that arrives later fails the ownership check.
+Neither storage release nor lease loss completes a drain, frees the local
+attachment or authorizes another connection. The existing key-based
+storage path keeps its current order until the service switches to leases.
+
 Legacy retirement remains a separate protocol: disconnection is not retirement,
 and rollback and disconnected-watcher retirement have different restoration
 work. Both session paths close the frontend before destroying the application.

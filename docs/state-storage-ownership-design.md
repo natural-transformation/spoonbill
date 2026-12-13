@@ -1,8 +1,9 @@
 # State storage ownership for Spoonbill 15.0.0
 
 **Implementation status.** The [repository contract](#repository-contract)
-now has an [in-memory implementation](#in-memory-repository) and
-owner-bound state managers. The running service still uses the existing
+now has an [in-memory implementation](#in-memory-repository), owner-bound
+state managers and [local lease supervision](#local-lease-supervision).
+The running service still uses the existing
 `StateStorage` API. No deployment or schema changes apply yet.
 
 **Proposal.** Give each rendered page a unique generation and
@@ -428,10 +429,44 @@ advance separately in admission order. After a long pause the next operation
 may process all elapsed receipts, bounded by the configured receipt capacity.
 Registration still examines the bounded epoch records.
 
-The service must supervise renewal, acquisition, release and periodic sweeps
-before using this store by default. It must also bind the browser's page
-generation at first attach. Substituting a current generation based only
-on the session key would let an old tab claim a new render.
+### Local lease supervision
+
+[InMemoryLease](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/InMemoryLease.scala)
+owns one registration and one periodic task for a service. Construction
+is synchronous. Each service starts with a new random id unless given a
+stable one. The host supplies the timer and must close the lease before
+shutting down its executor. Timer installation failure releases the
+registration. A handle returned after shutdown is cancelled immediately.
+
+Each successful tick renews the lease and sweeps up to `sweepLimit` due
+pages, even if no new page renders. The period must be shorter than the
+lease lifetime. At the deadline the store refuses renewal and all manager
+access. A late tick closes the service's lease. Shutdown settles every
+remaining owner of that epoch under the store monitor, bounded by the
+view limit, and cancels the periodic task. Other epochs remain live.
+Retention starts at the earlier of shutdown or lease expiry. If even the
+shutdown clock sample fails, the last good sample supplies the start.
+
+Local registration, claim and recovery allocate an identity and its receipt
+in one store transaction. Renewal and release need no new identity, so a
+full receipt window cannot prevent cleanup. These operations have no
+separate network reply. Remote supervision still needs the independent
+[operation budgets](#what-can-stop-renewal) and receipt resolution.
+
+The `claim` and `recover` callbacks must cover the lifetime of the **view**.
+One transport can disconnect and reconnect within that scope. Each effect
+evaluation tracks the exact owner it acquired and checks it again before
+entering setup. Returning, failing or cancelling releases the owner using
+the selected crash policy unless `view.release` has already settled it.
+Retirement can explicitly release storage while an admitted write or
+application callback is still pending. The old manager can no longer
+commit. The local attachment still waits for teardown under
+[ADR 0003](adr/0003-session-and-security-ownership.md).
+
+Before enabling this path by default, the service must bind the browser's
+page generation at first attach, check liveness at delivery and connect
+lease shutdown to the host lifecycle. Substituting a current generation
+based only on the session key would let an old tab claim a new render.
 
 ## Runtime integration and observable outcomes
 
@@ -600,17 +635,21 @@ compare expiry results with full scans and receipt history. The
 cover a blocked serializer, immutable reads, ownership loss and cleanup.
 The [Cats Effect test](../interop/ce3/src/test/scala/spoonbill/state/ownership/InMemoryStateRepositoryIOSpec.scala)
 shares receipts with a Future client and checks a deferred edit at expiry.
+The [lease tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/InMemoryLeaseSpec.scala)
+exercise timer installation, a full receipt window, restart, shutdown and
+a guarded write still draining after release. The
+[Cats Effect cancellation](../interop/ce3/src/test/scala/spoonbill/state/ownership/InMemoryLeaseCancellationSpec.scala)
+and [ZIO interruption](../interop/zio2/src/test/scala/spoonbill/state/ownership/InMemoryLeaseInterruptionSpec.scala)
+cases check immediate recovery and request context.
 The [Lean proofs](../modules/core/formal/SpoonbillCore/StorageFence.lean)
 cover generation and deadline decisions for a fresh row within the selected
 store and key. The generated tables check the matching Scala predicates.
-The tests and proofs do not establish database isolation, service shutdown
+The tests and proofs do not establish database isolation, host shutdown
 or behavior on a network failure.
 
-Next integrate the default store with the service lifecycle. Amend
-[ADR 0003](adr/0003-session-and-security-ownership.md) in that change to
-record that storage release proceeds independently of the write drain
-while the local attachment still waits. Follow with the repository
-adapter, then client generation binding and migration examples. Do not publish a 15.0 runtime with
+Next connect the lease to render, attach, delivery and service shutdown.
+Bind the page generation in the browser before enabling the new default.
+Follow with the repository adapter and migration examples. Do not publish a 15.0 runtime with
 an adapter that lacks receiver-side conditional mutations.
 
 Extend the existing repository ordering/copy/deletion specs and unclaimed-page
