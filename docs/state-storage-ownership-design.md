@@ -441,7 +441,7 @@ returned after shutdown is cancelled immediately. When the page store
 manages the lease, the store schedules one task for its entire lifetime.
 The host supplies the timer and closes the owner of the task before
 shutting down its executor. Both entry points require a reporter. The
-service integration will pass its protected session reporter.
+managed service passes its protected session reporter.
 
 Each successful tick renews the lease and sweeps up to `sweepLimit` due
 pages, even if no new page renders. The period must be shorter than the
@@ -580,8 +580,7 @@ The private [service builder](../modules/spoonbill/src/main/scala/spoonbill/serv
 accepts a page store owned by the host. This path requires an unguarded
 service with no separately configured storage. It refuses development
 mode because saved render contexts still use the session key alone.
-While the public factory retains the old path, the browser fixture
-opens one store per test service and closes it before its executor.
+The public factory retains the old path.
 
 [SessionsService](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/SessionsService.scala)
 uses the configured session idle timeout for the fresh page lifetime.
@@ -625,6 +624,41 @@ the same live view, including checks after reading a body or producing a
 download chunk. A failed owner check closes the frontend and ends its
 output. Ordinary retirement can still deliver a final reload frame.
 A replacement lease never revives an earlier view.
+
+### Host shutdown
+
+The internal [ManagedPageService](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/ManagedPageService.scala)
+opens one page store and lends its service to the host's listeners.
+If construction fails after registration, it closes the store and keeps
+the construction error primary. The host owns the repository and timer
+executor. It closes the handle once it stops serving that application,
+before taking down the executors or effect runtime. Stopping an individual
+listener need not mean that the application is stopping.
+
+Each first attach registers a shutdown callback before dispatch, including
+while it is waiting to claim a page. A failed or timed-out attach drops the
+callback. A published view keeps it across transport breaks until retirement.
+The registry spans lease replacements so that old local views also get the
+signal. A close refuses new registrations, fences managers and stops renewal
+before submitting the callbacks independently on `ExecutionContext.global`.
+Close is idempotent and can return while application cleanup is still running.
+The host must keep its runtime available for that work. A fresh, unclaimed
+page remains available to other hosts until its normal deadline.
+
+Shutdown cancels the logical input and uses the existing setup decision to
+refuse a queued or suspended attach. A published view follows its usual
+retirement path. The idle watch drops its progress stream and cancels even a
+timer handle that arrives after shutdown. Owned views borrow the runtime
+scheduler so each service replacement need not leave a timer thread behind.
+The [Cats Effect 2 adapter](../interop/ce2/src/main/scala/spoonbill/cats/package.scala)
+resolves each context shift on the supplied executor. Caching shifts by
+executor kept a reference to every retired service and could route work to
+an earlier host with an equal executor.
+
+The [standalone browser fixture](../modules/standalone/src/test/scala/spoonbill/standalone/RendererAcceptanceBrowserFixture.scala)
+closes the old handle on replacement and the final one on shutdown.
+Public adapters still use the existing storage. They need a host lifetime
+for the managed path before that path can become the default.
 
 ### Guarded retirement
 
@@ -777,8 +811,8 @@ cases check render cancellation, immediate recovery and request context.
 The [Lean proofs](../modules/core/formal/SpoonbillCore/StorageFence.lean)
 cover generation and deadline decisions for a fresh row within the selected
 store and key. The generated tables check the matching Scala predicates.
-The tests and proofs do not establish database isolation, host shutdown
-or behavior on a network failure.
+These proofs do not establish database isolation, host shutdown or
+behavior on a network failure.
 
 The [render reference tests](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/RenderReferenceSpec.scala)
 carry a reservation through HTML and decoding to a second store client.
@@ -786,13 +820,16 @@ Separate browser tests check the request URLs. The key-only service tests
 verify that a reference cannot steal a fresh page or join an existing view.
 
 The [unguarded service cases](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/PageStoreServiceSpec.scala)
-exercise two servers, setup timeout, blocked teardown, lease replacement
-and reuse of one session key. The [Cats Effect service cases](../interop/ce3/src/test/scala/spoonbill/server/internal/services/PageStoreCancellationSpec.scala)
-check request context, poll cancellation and teardown after executor rejection. The
-[browser cases](../misc/long-polling-native-tests.cjs) drop a real DOM
-frame on each transport and require replay and a working next click.
+exercise two servers, setup timeout, blocked teardown, lease replacement,
+reuse of one session key and shutdown during setup and delivery.
+The [Cats Effect service cases](../interop/ce3/src/test/scala/spoonbill/server/internal/services/PageStoreCancellationSpec.scala)
+check request context, poll cancellation and teardown after executor rejection.
+The [browser cases](../misc/long-polling-native-tests.cjs) require replay
+after a dropped DOM frame. Replacing the service with a poll waiting or
+a socket open must reload the current route once with a new render reference
+and a working click handler.
 
-Next connect host shutdown and guarded retirement before changing defaults.
+Next integrate guarded retirement while keeping authorization independent.
 Resolve development-mode storage and qualify the serialized state path.
 Follow with the repository adapter and migration examples. Do not publish a 15.0 runtime with
 an adapter that lacks receiver-side conditional mutations.
