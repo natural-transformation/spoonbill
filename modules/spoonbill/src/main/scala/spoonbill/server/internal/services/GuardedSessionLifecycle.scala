@@ -27,6 +27,7 @@ import spoonbill.web.Request.Head
 import spoonbill.effect.{AsyncTable, Effect, LateHandleMachine, Scheduler, Stream}
 import spoonbill.internal.{ApplicationInstance, ExtensionRuntime, Frontend, SensitiveAuthorization}
 import spoonbill.server.{ApplicationStateInitialization, SessionAccessControl, SessionAccessDenied, SessionGuard}
+import spoonbill.snapshot.ViewSnapshotSession
 import spoonbill.state.{GuardedStateManager, PresentationStore, StateDeserializer, StateManager, StateSerializer, StateStorage}
 import spoonbill.state.ownership.{GuardedPage, InMemoryPageStore, InMemoryStateRepository}
 import spoonbill.state.ownership.StorageProtocol.Rejection
@@ -181,7 +182,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
       .flatMap(_ => required(write.observe(current, candidate)))
       .flatMap(receipt => requireLive().as(receipt))
       .recoverF { case error => deny(error).flatMap(_ => Effect[F].fail(error)) }
-      .flatMap(receipt => write.commit(receipt, candidate))
+      .flatMap(receipt => saveSnapshot(write.commit(receipt, candidate)))
 
   private final class OutputAuthorization(raw: StateManager[F], guard: SessionGuard[F, S]) {
     private def current: F[S] = readRoot(raw).flatMap {
@@ -329,7 +330,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
   private def restore(
     presentation: PresentationStore[F, S],
     guard: SessionGuard[F, S],
-    snapshots: Option[spoonbill.snapshot.ViewSnapshotSession[F, S]],
+    snapshots: Option[ViewSnapshotSession[F, S]],
     initialization: ApplicationStateInitialization[F],
     attachMode: GuardedSessionMachine.AttachMode
   ): F[StateManager[F]] =
@@ -443,33 +444,56 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
       }
   }
 
-  private def acquirePage(owner: GuardedPage[F], opened: OpenedPage, mode: GuardedSessionMachine.AttachMode,
-    hasEpoch: Boolean): F[StateManager[F]] = {
+  private def acquirePage(
+    owner: GuardedPage[F],
+    opened: OpenedPage,
+    mode: GuardedSessionMachine.AttachMode,
+    snapshots: Option[ViewSnapshotSession[F, S]],
+    hasEpoch: Boolean
+  ): F[StateManager[F]] = {
     import GuardedSessionMachine.AttachMode
-    def acquire(reconstruct: Boolean) = owner.acquire(reconstruct).flatMap {
+    def claim =
+      if (GuardedSessionMachine.usesLocalStorage(mode)) owner.acquire(reconstruct = mode == AttachMode.ReconstructLocal)
+      else owner.acquireProjected()
+    def acquire() = claim.flatMap {
       case Right(manager) => requireLive().as(manager)
       case Left(_)        => Effect[F].fail[StateManager[F]](MissingLocalView)
     }
 
     // Both recovery and a changed first baseline require a whole-document
     // reset. Validate the location before claiming the page.
-    if (!GuardedSessionMachine.usesLocalStorage(mode)) Effect[F].fail(new SessionAccessDenied)
-    else if (owner.recovering && !hasEpoch) Effect[F].fail(MissingLocalView)
-    else if (mode == AttachMode.ReuseLocal) acquire(reconstruct = false)
+    if (owner.recovering && !hasEpoch) Effect[F].fail(MissingLocalView)
+    else if (mode == AttachMode.ReuseLocal) acquire()
     else if (!hasEpoch) Effect[F].fail(new SessionAccessDenied)
     else for {
       application <- Effect[F].delay(opened.application.getOrElse(applicationRequest(qsid, rh)))
-      manager     <- acquire(reconstruct = true)
+      manager     <- acquire()
       fresh       <- freshRoot(opened.guard, application)
-      _           <- withOwner(manager.write(avocet.Id.TopLevel, fresh))
+      restored    <- snapshots.fold(Effect[F].pure(fresh))(session => whileOwned(session.initialize(fresh)))
+      _           <- withOwner(manager.write(avocet.Id.TopLevel, restored))
     } yield manager
   }
+
+  // A snapshot save belongs to the admitted write drain. Never detach it
+  // behind a setup deadline. A lost page cannot publish a late success.
+  private def saveSnapshot(save: => F[Unit]): F[Unit] =
+    if (page.isEmpty) save else requireLive().flatMap(_ => save).flatMap(_ => requireLive())
 
   private def create(opened: OpenedPage): F[SessionStart[F]] = for {
     snapshots     <- Effect[F].delay(opened.guard.viewSnapshots)
     guard          = opened.guard
     initialization = guard.applicationStateInitialization
-    recoveryEpoch  = if (page.isDefined) guard.ownershipEpoch else None
+    recoveryEpoch <- Effect[F].delay {
+      if (page.isEmpty) None
+      else {
+        // A projected namespace can never fall back to a serialized root.
+        if (service.projectedPages != snapshots.isDefined) throw new SessionAccessDenied
+        val explicit = guard.ownershipEpoch
+        val provider = snapshots.map(_.ownerEpoch)
+        if (explicit.exists(epoch => provider.exists(_ != epoch))) throw new SessionAccessDenied
+        provider.orElse(explicit)
+      }
+    }
     attachMode = GuardedSessionMachine.attachMode(snapshots.nonEmpty, initialization match {
                    case ApplicationStateInitialization.Retained() => false
                    case ApplicationStateInitialization.Reconstructed(_) => true
@@ -480,31 +504,48 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
           Effect[F].delay { transition(GuardedSessionMachine.Event.AcquireStorage); () }
         else Effect[F].unit
         acquired *> restore(presentation, guard, snapshots, initialization, attachMode)
-      case Right(owner) => acquirePage(owner, opened, attachMode, recoveryEpoch.isDefined)
+      case Right(owner) => acquirePage(owner, opened, attachMode, snapshots, recoveryEpoch.isDefined)
     }
     initial <- readRoot(rawManager).flatMap {
                  case Some(state) => Effect[F].pure(state)
                  case None        => Effect[F].fail[S](new SessionAccessDenied)
                }
     _ <- authorize(guard, initial)
-    // Authorize the decoded, committed root before acknowledging it. Until
-    // confirmation wins against release and lease expiry, retirement discards it.
-    _ <- (page, initialization) match {
-      case (Some(owner), ApplicationStateInitialization.Reconstructed(acknowledge)) =>
-        whileOwned(acknowledge()).flatMap(_ => owner.confirmReconstruction()).flatMap { confirmed =>
+    // Both initialization modes restore a projected view onto fresh state.
+    // Retain its marker only after authorization and any required acknowledgement.
+    _ <- page match {
+      case Some(owner) if GuardedSessionMachine.initializeBeforeRender(attachMode) =>
+        val accepted = initialization match {
+          case ApplicationStateInitialization.Retained() => Effect[F].unit
+          case ApplicationStateInitialization.Reconstructed(acknowledge) => whileOwned(acknowledge())
+        }
+        accepted.flatMap(_ => owner.confirmReconstruction()).flatMap { confirmed =>
           if (confirmed) requireLive() else Effect[F].fail[Unit](new SessionAccessDenied)
         }
       case _ => Effect[F].unit
     }
-    manager = new GuardedStateManager[F, S](
-                rawManager,
-                state => authorize(guard, state),
-                snapshots.map(session => (state: S) => session.commit(state)),
-                snapshots.map(_ => (error: Throwable) => deny(error)),
-                Some(states => authorizeAll(guard, states)),
-                guard.observedRootWrite.map(write => (current: S, candidate: S) => observedWrite(write, current, candidate))
-              )
-    _ <- Effect[F].delay(managerRef.set(Some(manager)))
+    manager <- Effect[F].delay {
+      val observed = guard.observedRootWrite
+      def install() = {
+        val value = new GuardedStateManager[F, S](
+          rawManager,
+          state => authorize(guard, state),
+          snapshots.map(session => (state: S) => saveSnapshot(session.commit(state))),
+          snapshots.map(_ => (error: Throwable) => deny(error)),
+          Some(states => authorizeAll(guard, states)),
+          observed.map(write => (current: S, candidate: S) => observedWrite(write, current, candidate))
+        )
+        managerRef.set(Some(value))
+        value
+      }
+      // A projected manager starts a write queue. Register it for draining
+      // before cleanup can pass DrainWrites, even on an early finalizer.
+      if (service.projectedPages) lifecycle.synchronized {
+        if (!GuardedSessionMachine.settingUp(lifecycle.get())) throw new SessionAccessDenied
+        install()
+      }
+      else install()
+    }
     output = new GuardedOutput(rawManager, guard)
     frontend = new Frontend[F](
                  monitored,

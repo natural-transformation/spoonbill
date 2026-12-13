@@ -357,7 +357,7 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
     val slot = await(host.pages.guarded(host.ref, keep)).get
     val acquired = Promise[StateManager[Future]]()
     val observed = new GuardedPage[Future] {
-      export slot.{page, recovering, live, release, confirmReconstruction}
+      export slot.{page, recovering, live, release, acquireProjected, confirmReconstruction}
       def acquire(reconstruct: Boolean) = slot.acquire(reconstruct).map { result =>
         result.foreach(acquired.success)
         result
@@ -771,7 +771,7 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
       import host.*
       val slot = await(pages.guarded(ref, Retention.Discard)).get
       val held = new GuardedPage[Future] {
-        export slot.{page, recovering, live, acquire, confirmReconstruction}
+        export slot.{page, recovering, live, acquire, acquireProjected, confirmReconstruction}
         def release() = slot.release().flatMap(_ => reply.future)(worker)
       }
       val pending = new GuardedSessionLifecycle(service, qsid, request, input.stream, host,

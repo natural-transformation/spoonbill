@@ -142,7 +142,7 @@ class SessionLifetimeSpec extends AnyFlatSpec with Matchers {
           def recovering: Boolean = original.recovering
           def acquire(reconstruct: Boolean): Future[Either[Rejection, StateManager[Future]]] =
             original.acquire(reconstruct).map(_.map(delayed))
-          def confirmReconstruction(): Future[Boolean] = original.confirmReconstruction()
+          export original.{acquireProjected, confirmReconstruction}
           def live: Future[Boolean] = original.live
           def release(): Future[Unit] = original.release()
         }

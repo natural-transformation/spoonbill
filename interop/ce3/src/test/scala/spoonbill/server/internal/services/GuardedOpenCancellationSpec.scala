@@ -25,6 +25,7 @@ import spoonbill.server.{
   SpoonbillServiceConfig,
   StateLoader
 }
+import spoonbill.snapshot.ViewSnapshotSession
 import spoonbill.state.javaSerialization.*
 import spoonbill.state.ownership.{InMemoryLease, InMemoryPageStore, InMemoryStateRepository}
 import spoonbill.state.ownership.StorageProtocol.{Limits, Millis, Rejection, Retention}
@@ -54,15 +55,25 @@ class GuardedOpenCancellationSpec extends AnyFlatSpec with Matchers {
     cancelPageAttach(Pause.Acknowledge)
   }
 
+  it should "discard the projected marker when canceled during snapshot initialization" in {
+    cancelPageAttach(Pause.Initialize)
+  }
+
   "An expired guarded attach" should "release its late guard exactly once after timeout cleanup" in {
     lateGuard(resume = false, timeout = true)
   }
 
+  it should "discard the projected marker before a late snapshot initialization returns" in {
+    cancelPageAttach(Pause.Initialize, expireSetup = true)
+  }
+
   private final class Deadlines extends SessionsService.RequiredTiming[IO] {
+    val first   = new AtomicReference[() => IO[Unit]]()
     val fire    = new AtomicReference[() => IO[Unit]]()
     val settled = new AtomicReference[Promise[Unit]]()
     def scheduleOnce(delay: FiniteDuration)(job: => IO[Unit]): IO[Scheduler.JobHandler[IO, Unit]] = IO {
       val canceled = Promise[Unit]()
+      first.compareAndSet(null, () => job)
       fire.set(() => job)
       settled.set(canceled)
       new Scheduler.JobHandler[IO, Unit] {
@@ -73,11 +84,12 @@ class GuardedOpenCancellationSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  private enum Pause { case Open, Authorize, Acknowledge }
+  private enum Pause { case Open, Authorize, Acknowledge, Initialize }
 
-  private def cancelPageAttach(pause: Pause): Unit = {
-    val afterClaim = pause != Pause.Open
-    val reconstruct = pause == Pause.Acknowledge
+  private def cancelPageAttach(pause: Pause, expireSetup: Boolean = false): Unit = {
+    val afterClaim  = pause != Pause.Open
+    val projected   = pause == Pause.Initialize
+    val reconstruct = pause == Pause.Acknowledge || projected
     val store = InMemoryStateRepository(
       Limits(Millis(120000), Millis(30000), Millis(1000), Millis(5000), 2, 1, 1, 16, 8, 4096)
     )
@@ -90,12 +102,19 @@ class GuardedOpenCancellationSpec extends AnyFlatSpec with Matchers {
     val resume  = Promise[Unit]()
     val closed  = Promise[Unit]()
     val closes  = new AtomicInteger()
+    val acknowledgements = new AtomicInteger()
     def suspend(at: String): IO[Unit] = IO(entered.success(at)) *> IO.fromFuture(IO.pure(resume.future))
     val guard = new SessionGuard[IO, String] {
       val applicationStateInitialization: ApplicationStateInitialization[IO] =
-        if (reconstruct) ApplicationStateInitialization.Reconstructed[IO](() => suspend("acknowledge"))
+        if (reconstruct) ApplicationStateInitialization.Reconstructed[IO](() =>
+          IO(acknowledgements.incrementAndGet()) *> (if (projected) IO.unit else suspend("acknowledge")))
         else ApplicationStateInitialization.Retained[IO]()
       override val ownershipEpoch = Option.when(reconstruct)(ViewOwnershipEpoch.initial)
+      override val viewSnapshots = Option.when(projected)(new ViewSnapshotSession[IO, String] {
+        val ownerEpoch = ViewOwnershipEpoch.initial
+        def initialize(fresh: String): IO[String] = suspend("initialize").as("restored")
+        def commit(candidate: String): IO[Unit]   = IO.raiseError(new AssertionError("Unexpected snapshot write"))
+      })
       def authorize(state: String): IO[Unit]   = if (reconstruct) IO.unit else suspend(state)
       def connected(state: String): IO[String] = IO.pure(state)
       def close(): IO[Unit]                    = IO { closes.incrementAndGet(); closed.trySuccess(()); () }
@@ -117,26 +136,36 @@ class GuardedOpenCancellationSpec extends AnyFlatSpec with Matchers {
     val pages    = openPages()
     val peer     = openPages()
     try {
-      val ref = pages.render(qsid.viewKey, "rendered", Millis(30000))(page => IO.pure(page)).unsafeRunSync().toOption.get
-      val store = new ManagedPageService.GuardedPages(pages, Retention.KeepFor(Millis(30000)))
+      val store = new ManagedPageService.GuardedPages(pages, Retention.KeepFor(Millis(30000)), projected = projected)
       val service = new SessionsService(config, new PageService(config), Some(timing), guardedPages = Some(store))
+      val ref =
+        if (projected) service.renderPage(qsid, request)((_, ref) => IO.pure(ref.get)).unsafeRunSync()
+        else pages.render(qsid.viewKey, "rendered", Millis(30000))(page => IO.pure(page)).unsafeRunSync().toOption.get
+      // The first timer after HTTP rendering bounds setup, including all of its guard calls.
+      timing.first.set(null)
       val attach = service.createAppIfNeeded(qsid, request, incoming.stream, reference = Some(ref))
-      val cancel = attach.void.unsafeRunCancelable()
+      val (result, cancel) = attach.attempt.unsafeToFutureCancelable()
       val expected = pause match {
         case Pause.Open        => "open"
         case Pause.Authorize   => "rendered"
         case Pause.Acknowledge => "acknowledge"
+        case Pause.Initialize  => "initialize"
       }
       Await.result(entered.future, 5.seconds) shouldBe expected
       val pending = timing.settled.get().future
       if (afterClaim)
         peer.claim(ref, Retention.Discard)(_ => IO.unit).unsafeRunSync() shouldBe Left(Rejection.AlreadyOwned)
-      Await.result(cancel(), 5.seconds)
+      if (expireSetup) {
+        timing.first.get()().unsafeRunSync()
+        peer.recover(ref, Retention.Discard)(_ => IO.unit).unsafeRunSync() shouldBe Left(Rejection.Missing)
+        resume.success(())
+        Await.result(result, 5.seconds).left.toOption.get shouldBe a[SessionAccessDenied]
+      } else Await.result(cancel(), 5.seconds)
       Await.result(incoming.cancelSignal.unsafeToFuture(), 2.seconds)
       closes.get() shouldBe (if (afterClaim) 1 else 0)
       service.getApp(qsid).unsafeRunSync() shouldBe None
 
-      // Neither the local fence nor the stored page waits for the detached guard call.
+      // Teardown releases both the local attachment and the stored page.
       val next = ConnectionId.fromUuid(UUID.randomUUID())
       service.claimAttachment(qsid, next) shouldBe true
       service.releaseAttachment(qsid, next)
@@ -145,10 +174,12 @@ class GuardedOpenCancellationSpec extends AnyFlatSpec with Matchers {
         else peer.claim(ref, Retention.Discard)(_.manager.read[String](avocet.Id.TopLevel))
       if (reconstruct) read.unsafeRunSync() shouldBe Left(Rejection.Missing)
       else read.unsafeRunSync() shouldBe Right(Some("rendered"))
-      resume.success(())
+      resume.trySuccess(())
       Await.result(pending, 2.seconds)
       Await.result(closed.future, 2.seconds)
       closes.get() shouldBe 1
+      acknowledgements.get() shouldBe (if (pause == Pause.Acknowledge) 1 else 0)
+      service.getApp(qsid).unsafeRunSync() shouldBe None
       if (reconstruct) peer.guarded(ref, Retention.Discard).unsafeRunSync() shouldBe None
     } finally {
       resume.trySuccess(())

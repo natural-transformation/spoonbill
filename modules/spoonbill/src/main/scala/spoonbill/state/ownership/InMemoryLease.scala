@@ -274,6 +274,10 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
           val onCrash = if (reconstruct) Retention.Discard else retention
           slot.take(store.acquireGuarded(lease, ref, onCrash, source), reconstruct).map(store.manager[F](_))
         }
+        def acquireProjected(): F[Either[Rejection, StateManager[F]]] = F.delay {
+          slot.take(store.acquireGuarded(lease, ref, Retention.Discard, source), reconstruct = true)
+            .map(store.projectedManager[F](_))
+        }
         def confirmReconstruction(): F[Boolean] = F.delay(slot.confirmReconstruction(retention))
         def live: F[Boolean] = F.delay(slot.live)
         def release(): F[Unit] = F.delay(failClosed(slot.finish(retention)))
