@@ -28,7 +28,8 @@ import spoonbill.effect.{AsyncTable, Effect, LateHandleMachine, Scheduler, Strea
 import spoonbill.internal.{ApplicationInstance, ExtensionRuntime, Frontend, SensitiveAuthorization}
 import spoonbill.server.{ApplicationStateInitialization, SessionAccessControl, SessionAccessDenied, SessionGuard}
 import spoonbill.state.{GuardedStateManager, PresentationStore, StateDeserializer, StateManager, StateSerializer, StateStorage}
-import spoonbill.state.ownership.{GuardedPage, InMemoryPageStore}
+import spoonbill.state.ownership.{GuardedPage, InMemoryPageStore, InMemoryStateRepository}
+import spoonbill.state.ownership.StorageProtocol.Rejection
 
 /** Owns the handles and state-machine interpreter for a single guarded attachment. */
 private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSerializer: StateDeserializer, M](
@@ -97,6 +98,17 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
   private def requireLive(): F[Unit] = {
     def check = Effect[F].delay(if (!GuardedSessionMachine.live(lifecycle.get())) throw new SessionAccessDenied)
     page.fold(check)(owner => owner.live.flatMap(live => if (live) check else Effect[F].fail(new SessionAccessDenied)))
+  }
+
+  // The owner can expire between a liveness check and the read itself.
+  // Only loss of this page during a guarded read is an access denial.
+  private def readRoot(manager: StateManager[F]): F[Option[S]] = {
+    def read = manager.read[S](avocet.Id.TopLevel)
+    if (page.isEmpty) read
+    else Effect[F].delayAsync(read).recoverF {
+      case rejected: InMemoryStateRepository.Rejected if rejected.reason == Rejection.Lost =>
+        Effect[F].fail(new SessionAccessDenied)
+    }
   }
 
   // The slot belongs to the attach before it owns any state. Seal it even
@@ -172,7 +184,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
       .flatMap(receipt => write.commit(receipt, candidate))
 
   private final class OutputAuthorization(raw: StateManager[F], guard: SessionGuard[F, S]) {
-    private def current: F[S] = raw.read[S](avocet.Id.TopLevel).flatMap {
+    private def current: F[S] = readRoot(raw).flatMap {
       case Some(value) => Effect[F].pure(value)
       case None        => Effect[F].fail(new SessionAccessDenied)
     }
@@ -323,7 +335,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
   private def initializeApplication(app: App, guard: SessionGuard[F, S], rawManager: StateManager[F],
     initial: S, attachMode: GuardedSessionMachine.AttachMode, extensions: Option[Extensions]): F[Unit] = for {
     _         <- app.initialize()
-    state     <- rawManager.read[S](avocet.Id.TopLevel).map(_.getOrElse(initial))
+    state     <- readRoot(rawManager).map(_.getOrElse(initial))
     connected <- if (GuardedSessionMachine.initializeBeforeRender(attachMode)) Effect[F].pure(state) else required(guard.connected(state))
     _         <- authorize(guard, connected)
     _ <- if (GuardedSessionMachine.initializeBeforeRender(attachMode)) Effect[F].unit
@@ -346,7 +358,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
   /** Output and disclosure callbacks captured for this guard and its presentation. */
   private final class GuardedOutput(rawManager: StateManager[F], guard: SessionGuard[F, S]) {
     val authorizeCurrent = () =>
-        rawManager.read[S](avocet.Id.TopLevel).flatMap {
+        readRoot(rawManager).flatMap {
           case Some(state) => authorize(guard, state)
           case None        => deny(new SessionAccessDenied)
         }
@@ -355,7 +367,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
     // current presentation together with the one that produced the frame.
     val completeOutput = (produced: S) =>
         new Frontend.CompleteOutputAuthorization[F] {
-          def apply(): F[Unit] = rawManager.read[S](avocet.Id.TopLevel).flatMap {
+          def apply(): F[Unit] = readRoot(rawManager).flatMap {
             case Some(current) => authorizeAll(guard, List(current, produced))
             case None          => deny(new SessionAccessDenied)
           }
@@ -364,14 +376,14 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
         outputAuthorization match {
           case Some(output) => output.capture()
           case None =>
-            rawManager.read[S](avocet.Id.TopLevel).flatMap {
+            readRoot(rawManager).flatMap {
               case Some(state) => Effect[F].pure[() => F[Unit]](completeOutput(state))
               case None        => Effect[F].fail[() => F[Unit]](new SessionAccessDenied)
             }
         }
     val captureSensitive = guard.sensitive.map { policy => (purpose: spoonbill.core.sensitive.Purpose) =>
         for {
-          produced <- rawManager.read[S](avocet.Id.TopLevel).flatMap {
+          produced <- readRoot(rawManager).flatMap {
                         case Some(state) => Effect[F].pure(state)
                         case None        => Effect[F].fail[S](new SessionAccessDenied)
                       }
@@ -382,7 +394,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
           () =>
             for {
               _ <- authorize(guard, produced)
-              current <- rawManager.read[S](avocet.Id.TopLevel).flatMap {
+              current <- readRoot(rawManager).flatMap {
                            case Some(state) => Effect[F].pure(state)
                            case None        => Effect[F].fail[S](new SessionAccessDenied)
                          }
@@ -425,7 +437,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
           case Left(_)        => Effect[F].fail[StateManager[F]](MissingLocalView)
         }
     }
-    initial <- rawManager.read[S](avocet.Id.TopLevel).flatMap {
+    initial <- readRoot(rawManager).flatMap {
                  case Some(state) => Effect[F].pure(state)
                  case None        => Effect[F].fail[S](new SessionAccessDenied)
                }
@@ -470,7 +482,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
                          Effect[F].delayAsync(check).recoverF { case error => deny(error) }
                        // One fresh observation for the delivered and the current presentation.
                        def state(changed: S): F[Unit] = failClosed {
-                         rawManager.read[S](avocet.Id.TopLevel).flatMap {
+                         readRoot(rawManager).flatMap {
                            case Some(current) => authorizeAll(guard, List(changed, current))
                            case None          => deny(new SessionAccessDenied)
                          }
@@ -509,7 +521,10 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
     _ <- Effect[F].start(terminal.get(()).flatMap(_ => cleanup()))
     // Delivery starts with the newest state written so far.
     _ <- extensions.fold(Effect[F].unit)(_.start())
-    _ <- ready.put((), ())
+    // Teardown can reject readiness as soon as the watcher starts. Honor
+    // the winner before advertising readiness to the browser.
+    _ <- ready.putEither((), Right(()), silent = true)
+    _ <- ready.get(())
     _ <- frontend.readyForUserEvents()
     _ <- touch()
     // cleanup is idempotent. The thunk stays lazy so constructing the result

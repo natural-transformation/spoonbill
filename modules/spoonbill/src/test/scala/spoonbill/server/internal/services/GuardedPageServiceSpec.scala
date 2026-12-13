@@ -20,9 +20,9 @@ import spoonbill.effect.{Effect, Queue, Scheduler, Stream}
 import spoonbill.internal.TimerTestSupport.{Reports, Worker}
 import spoonbill.server.*
 import spoonbill.server.internal.BadRequestException
-import spoonbill.state.{IdGenerator, StateStorage}
+import spoonbill.state.{IdGenerator, StateDeserializer, StateStorage}
 import spoonbill.state.javaSerialization.*
-import spoonbill.state.ownership.{GuardedPage, InMemoryLease, InMemoryPageStore, InMemoryStateRepository}
+import spoonbill.state.ownership.{GuardedPage, InMemoryLease, InMemoryPageStore, InMemoryStateRepository, PageStoreClock}
 import spoonbill.state.ownership.StorageProtocol.*
 import spoonbill.testExecution.defaultExecutor
 import spoonbill.web.{PathAndQuery, Request}
@@ -43,7 +43,7 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
   private val location = "__spoonbill_location=%2F"
   private def await[A](future: Future[A]): A = Await.result(future, 5.seconds)
 
-  private final class Pair(retention: Retention) extends SessionAccessControl[Future, Int] {
+  private class Access extends SessionAccessControl[Future, Int] {
     val rendered = new ConcurrentLinkedQueue[String]()
     val adopted = new ConcurrentLinkedQueue[Int]()
     val opens, resumes, closes = new AtomicInteger()
@@ -55,6 +55,7 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
     @volatile var epoch = true
     @volatile var reconstruct = false
     @volatile var opening: () => Future[Unit] = () => Future.unit
+    @volatile var connecting: () => Future[Unit] = () => Future.unit
     def authorizeHttp(request: Request.Head, state: Int): Future[Unit] = {
       rendered.add("authorize")
       if (allowHttp) Future.unit else Future.failed(new SessionAccessDenied)
@@ -70,7 +71,7 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
       override val ownershipEpoch = Option.when(recovering && epoch)(ViewOwnershipEpoch.fromLong(42L).toOption.get)
       def authorize(state: Int): Future[Unit] =
         if (allowState) Future.unit else Future.failed(new SessionAccessDenied)
-      def connected(state: Int): Future[Int] = { adopted.add(state); Future.successful(state + 1) }
+      def connected(state: Int): Future[Int] = { adopted.add(state); connecting().map(_ => state + 1) }
       def close(): Future[Unit] = { closes.incrementAndGet(); closed.trySuccess(()); Future.unit }
     }
     def open(id: Qsid, request: Request.Head, connection: ConnectionId): Future[SessionGuard[Future, Int]] = {
@@ -88,12 +89,16 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
       deliver = (_, _) => Future.successful(None),
       logout = (_, _) => Future.unit
     )
+    val reports = new Reports
     val config = SpoonbillServiceConfig[Future, Int, Unit](
-      idGenerator = ids, reporter = new Reports,
+      idGenerator = ids, reporter = reports,
       stateLoader = StateLoader.default(7),
       sessionMode = SessionMode.CustomGuard(this, Some(completion)),
       document = state => { rendered.add("document"); Html(body(p(s"count $state"))) }
     )
+  }
+
+  private final class Pair(retention: Retention) extends Access {
     private val repo = new ManagedPageService.GuardedRepository(limits, retention)
     val source = repo.open(config, settings, timer)
     val peer = repo.open(config, settings, timer)
@@ -137,6 +142,58 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
       try check(pair) finally pair.close()
     }
 
+  /** Advance storage time independently of setup, idle and shutdown work. */
+  private final class ManualHost(
+    extensions: List[Extension[Future, Int, Unit]],
+    idle: Option[SessionsService.IdleTiming[Future]],
+    effect: Effect[Future]
+  ) extends Access {
+    private given Effect[Future] = effect
+    val worker = new Worker
+    val shutdown = new Worker
+    val time = new LongPollingFixture.ManualTime(worker)
+    val clock = new PageStoreClock(limits)
+    private def client() = InMemoryPageStore.open[Future](clock.store, settings, new clock.Timer,
+      reporter = reports, shutdownExecutor = shutdown).toOption.get
+    val pages = client()
+    val peer = client()
+    private val store = new ManagedPageService.GuardedPages(pages, Retention.KeepFor(Millis(30000)))
+    private var first = Option.empty[() => Future[Unit]]
+    private val deadlines = new SessionsService.RequiredTiming[Future] {
+      def scheduleOnce(delay: FiniteDuration)(job: => Future[Unit]): Future[Scheduler.JobHandler[Future, Unit]] = {
+        if (first.isEmpty) first = Some(() => job)
+        time.poll.scheduleOnce(delay)(job)
+      }
+    }
+    private val runtime = config.copy(extensions = extensions)(worker)
+    val service = new SessionsService(runtime, new PageService(runtime), Some(deadlines), idle.orElse(Some(time.idle)),
+      drainTiming = Some(deadlines), guardedPages = Some(store))
+    val ref = await(pages.render(qsid.viewKey, 7, Millis(30000))(Future.successful)).toOption.get
+    val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
+    val input = Queue[Future, String]()
+
+    def drainAndAwait[A](task: Future[A]): A = { worker.drain(); await(task) }
+    def start() = service.createAppIfNeeded(qsid, request, input.stream, reference = Some(ref))
+    def attach(): SessionStart.Attached[Future] = drainAndAwait(start()).asInstanceOf[SessionStart.Attached[Future]]
+    def expireSetup(): Unit = drainAndAwait(first.get())
+    def close(): Unit = {
+      pages.close()
+      peer.close()
+      shutdown.drain()
+      worker.drain()
+    }
+  }
+
+  private def withHost(
+    extensions: List[Extension[Future, Int, Unit]] = Nil,
+    idle: Option[SessionsService.IdleTiming[Future]] = None,
+    effect: Effect[Future] = Effect.futureEffect
+  )(check: ManualHost => Unit): Unit =
+    spoonbill.SystemPropertyFixture.withSystemProperty("spoonbill.dev", "false") {
+      val host = new ManualHost(extensions, idle, effect)
+      try check(host) finally host.close()
+    }
+
   "A guarded page" should "keep HTTP and origin checks ahead of first claim and refuse other protocols" in withPair { pair =>
     import pair.*
     allowHttp = false
@@ -164,6 +221,75 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
     opens.get() shouldBe 2
     closes.get() shouldBe 1
     adopted.asScala.toList shouldBe List(7)
+  }
+
+  for (cleanupFirst <- List(false, true)) {
+    val winner = if (cleanupFirst) "teardown" else "storage shutdown"
+    it should s"deny setup when $winner wins just before readiness" in {
+      var afterStart: () => Unit = () => ()
+      val effect = Effect.future(Effect.FutureInstrumentation(afterStart = _ => afterStart()))
+      withHost(effect = effect) { host =>
+        var stopped = false
+        afterStart = () => {
+          // The first child after local publication is the terminal watcher.
+          // Let shutdown fence storage before the readiness frame is built.
+          if (await(host.service.getApp(qsid)).isDefined) {
+            afterStart = () => ()
+            stopped = true
+            host.pages.close()
+            if (cleanupFirst) {
+              host.shutdown.drain()
+              host.worker.drain()
+              host.closes.get() shouldBe 1
+            }
+          }
+        }
+        val error = host.drainAndAwait(host.start().failed)
+        stopped shouldBe true
+        error shouldBe a[SessionAccessDenied]
+        host.closes.get() shouldBe 1
+        await(host.service.getApp(qsid)) shouldBe None
+      }
+    }
+  }
+
+  it should "retire silently if storage closes before the queued extension check runs" in {
+    var delivered = false
+    val extension = Extension.pure[Future, Int, Unit]("pending")(_ =>
+      Extension.Handlers[Future, Int, Unit](onState = _ => { delivered = true; Future.unit }))
+    withHost(extensions = List(extension)) { host =>
+      val start = host.start()
+      while (!start.isCompleted && host.worker.pending > 0) host.worker.one()
+      await(start) shouldBe a[SessionStart.Attached[?]]
+      host.pages.close()
+      // The extension runs before the host's shutdown signal. Its own
+      // check must detect the lost lease and retire the view.
+      host.shutdown.pending shouldBe 1
+      host.worker.drain()
+      delivered shouldBe false
+      host.closes.get() shouldBe 1
+      host.reports.errors shouldBe empty
+    }
+  }
+
+  it should "preserve a guarded read failure unrelated to lease loss" in withHost() { host =>
+    val failure = new InMemoryStateRepository.Rejected(Rejection.Capacity)
+    given StateDeserializer[Int] = _ => throw failure
+    val slot = await(host.pages.guarded(host.ref, Retention.Discard)).get
+    val attach = new GuardedSessionLifecycle(host.service, qsid, host.request, host.input.stream, host,
+      Right(slot), None, None, Some(host.pages)).start()
+    host.drainAndAwait(attach.failed) should be theSameInstanceAs failure
+    host.closes.get() shouldBe 1
+  }
+
+  it should "cancel input when the service rejects an absent or stale render before opening a guard" in withHost() { host =>
+    for (reference <- List(None, Some(host.ref.copy(generation = host.ref.generation + 1)))) {
+      val input = Queue[Future, String]()
+      val result = host.service.createAppIfNeeded(qsid, host.request, input.stream, reference = reference)
+      host.drainAndAwait(result) shouldBe SessionStart.Reload[Future]()
+      input.cancelSignal.isCompleted shouldBe true
+    }
+    host.opens.get() shouldBe 0
   }
 
   it should "require independent resume authority and reset the whole document for the recovered state" in withPair { pair =>
@@ -248,38 +374,98 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
       }
   }
 
-  it should "skip a queued guard open after setup expires and leave the page fresh" in withPair { pair =>
-    val worker = new Worker
-    val time = new LongPollingFixture.ManualTime(worker)
-    var first = Option.empty[() => Future[Unit]]
-    val deadlines = new SessionsService.RequiredTiming[Future] {
-      def scheduleOnce(delay: FiniteDuration)(job: => Future[Unit]): Future[Scheduler.JobHandler[Future, Unit]] = {
-        if (first.isEmpty) first = Some(() => job)
-        time.poll.scheduleOnce(delay)(job)
-      }
-    }
-    val config = pair.config.copy()(worker)
-    val pages = InMemoryPageStore.open[Future](InMemoryStateRepository(limits), settings, timer,
-      reporter = config.reporter).toOption.get
-    try {
-      val store = new ManagedPageService.GuardedPages(pages, Retention.Discard)
-      val service = new SessionsService(config, new PageService(config), Some(deadlines), guardedPages = Some(store))
-      val ref = await(pages.render(qsid.viewKey, 7, Millis(30000))(Future.successful)).toOption.get
-      val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
-      val pending = service.createAppIfNeeded(qsid, request, Queue[Future, String]().stream, reference = Some(ref))
-      pending.isCompleted shouldBe false
-      worker.pending should be > 0
-      await(first.get())
-      worker.drain()
-      await(pending) shouldBe SessionStart.Reload[Future]()
-      pair.opens.get() shouldBe 0
-      time.activeTimers shouldBe 0
-      await(pages.claim(ref, Retention.Discard)(_ => Future.unit)) shouldBe Right(())
-    } finally pages.close()
+  it should "skip a queued guard open after setup expires and leave the page fresh" in withHost() { host =>
+    import host.*
+    val pending = start()
+    pending.isCompleted shouldBe false
+    worker.pending should be > 0
+    expireSetup()
+    await(pending) shouldBe SessionStart.Reload[Future]()
+    opens.get() shouldBe 0
+    time.activeTimers shouldBe 0
+    await(pages.claim(ref, Retention.Discard)(_ => Future.unit)) shouldBe Right(())
   }
 
-  it should "stop component and extension admission before releasing storage on EOF" in withPair { pair =>
-    val worker = new Worker
+  it should "fence a buffered control frame at lease expiry before any shutdown or cleanup" in withHost() { host =>
+    import host.*
+    val live = attach()
+    // The first frame resets event counters. It has no producer authorization
+    // of its own, so only the transport's final owner check can refuse it.
+    clock.now = limits.leaseFor.value
+    closes.get() shouldBe 0
+    await(service.getApp(qsid)) shouldBe defined
+    intercept[SessionAccessDenied](drainAndAwait(live.outgoing.pull()))
+    drainAndAwait(live.release())
+  }
+
+  it should "retire on an incoming heartbeat at lease expiry without pulling output" in withHost() { host =>
+    import host.*
+    val live = attach()
+    drainAndAwait(live.outgoing.pull()).map(_.replace(" ", "")) shouldBe Some("[17]")
+    // Heartbeats need no state read or user callback and cannot fail a
+    // separate guard check. The same input keeps a live connection open.
+    val heartbeat = """[6,"0"]"""
+    drainAndAwait(input.enqueue(heartbeat))
+    closes.get() shouldBe 0
+    clock.now = limits.leaseFor.value
+    drainAndAwait(input.enqueue(heartbeat))
+    closes.get() shouldBe 1
+    await(service.getApp(qsid)) shouldBe None
+    time.activeTimers shouldBe 0
+  }
+
+  it should "release the page on setup expiry while connected is still waiting" in withHost() { host =>
+    import host.*
+    val gate = Promise[Unit]()
+    connecting = () => gate.future
+    val pending = start()
+    try {
+      worker.drain()
+      adopted.asScala.toList shouldBe List(7)
+      await(peer.guarded(ref, Retention.Discard)) shouldBe None
+      expireSetup() // Leave the connected call's own deadline alone.
+      pending.isCompleted shouldBe false
+      closes.get() shouldBe 0
+      await(peer.recover(ref, Retention.Discard)(_.manager.read[Int](avocet.Id.TopLevel))) shouldBe Right(Some(7))
+    } finally gate.success(())
+    intercept[SessionAccessDenied](drainAndAwait(pending))
+    closes.get() shouldBe 1
+    time.activeTimers shouldBe 0
+  }
+
+  it should "release storage and the attachment when cancelling the idle timer throws" in {
+    val error = new IllegalStateException("Idle timer cancellation failed")
+    val throwing = new SessionsService.IdleTiming[Future] {
+      type Timer = Scheduler.JobHandler[Future, Unit]
+      def unsafeScheduleOnce(delay: FiniteDuration)(job: => Future[Unit]): Timer = new Timer {
+        def unsafeCancel(): Unit = throw error
+        def cancel(): Future[Unit] = Future.failed(error)
+        def result: Future[Unit] = Future.never
+      }
+      def scheduleOnce(delay: FiniteDuration)(job: => Future[Unit]): Future[Timer] =
+        fail("Unexpected asynchronous idle timer")
+    }
+    withHost(idle = Some(throwing)) { host =>
+      import host.*
+      drainAndAwait(attach().release())
+      reports.errors.map(_._2) should contain(error)
+      closes.get() shouldBe 1
+      await(peer.recover(ref, Retention.Discard)(_.manager.read[Int](avocet.Id.TopLevel))) shouldBe Right(Some(8))
+      val next = ConnectionId.fromUuid(UUID.randomUUID())
+      service.claimAttachment(qsid, next) shouldBe true
+      service.releaseAttachment(qsid, next)
+    }
+  }
+
+  it should "detach the shutdown listener when a guarded view retires" in withHost() { host =>
+    import host.*
+    drainAndAwait(attach().release())
+    closes.get() shouldBe 1
+    pages.close()
+    shutdown.pending shouldBe 0
+  }
+
+  it should "stop component and extension admission before releasing storage on EOF" in {
     val first = Promise[Unit]()
     val paused = Promise[Unit]()
     val reply = Promise[Unit]()
@@ -292,13 +478,8 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
         onState = _ => { second = true; Future.unit }
       ))
     )
-    val config = pair.config.copy(extensions = extensions)(worker)
-    val pages = InMemoryPageStore.open[Future](InMemoryStateRepository(limits), settings, timer,
-      reporter = config.reporter).toOption.get
-    try {
-      val store = new ManagedPageService.GuardedPages(pages, Retention.Discard)
-      val service = new SessionsService(config, new PageService(config), guardedPages = Some(store))
-      val ref = await(pages.render(qsid.viewKey, 7, Millis(30000))(Future.successful)).toOption.get
+    withHost(extensions = extensions) { host =>
+      import host.*
       val slot = await(pages.guarded(ref, Retention.Discard)).get
       val held = new GuardedPage[Future] {
         def page = slot.page
@@ -307,32 +488,28 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
         def acquire() = slot.acquire()
         def release() = slot.release().flatMap(_ => reply.future)(worker)
       }
-      val input = Queue[Future, String]()
-      val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
-      val pending = new GuardedSessionLifecycle(service, qsid, request, input.stream, pair,
+      val pending = new GuardedSessionLifecycle(service, qsid, request, input.stream, host,
         Right(held), None, None, Some(pages)).start()
-      worker.drain()
-      await(pending) shouldBe a[SessionStart.Attached[?]]
-      await(first.future)
-      val component = await(service.getApp(qsid)).get.topLevelComponentInstance
-      component.admits shouldBe true
-      await(input.close())
-      worker.drain()
-      await(held.live) shouldBe false
-      component.admits shouldBe false
-      paused.success(())
-      worker.drain()
-      second shouldBe false
-      pair.closes.get() shouldBe 0
-      reply.success(())
-      worker.drain()
-      pair.closes.get() shouldBe 1
-      await(service.getApp(qsid)) shouldBe None
-    } finally {
-      paused.trySuccess(())
-      reply.trySuccess(())
-      worker.drain()
-      pages.close()
+      try {
+        drainAndAwait(pending) shouldBe a[SessionStart.Attached[?]]
+        await(first.future)
+        val component = await(service.getApp(qsid)).get.topLevelComponentInstance
+        component.admits shouldBe true
+        drainAndAwait(input.close())
+        await(held.live) shouldBe false
+        component.admits shouldBe false
+        paused.success(())
+        worker.drain()
+        second shouldBe false
+        closes.get() shouldBe 0
+        reply.success(())
+        worker.drain()
+        closes.get() shouldBe 1
+        await(service.getApp(qsid)) shouldBe None
+      } finally {
+        paused.trySuccess(())
+        reply.trySuccess(())
+      }
     }
   }
 }

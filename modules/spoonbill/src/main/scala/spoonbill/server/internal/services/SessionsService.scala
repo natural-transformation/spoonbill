@@ -319,6 +319,9 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
     case guarded: GuardedStore => guarded.own.fold(0)(_.pages.freshPageRecords)
   }
 
+  private def reload(incoming: Stream[F, String]): F[SessionStart[F]] =
+    Effect[F].delayAsync(incoming.cancel()).recover { case _ => () }.map(_ => SessionStart.Reload[F](): SessionStart[F])
+
   /**
    * @param transport
    *   the transport of the attach. A poll gets the view only when it builds it.
@@ -347,22 +350,21 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
               case Some(owner) =>
                 new GuardedSessionLifecycle(this, qsid, rh, incomingStream, access, Right(owner), None, None,
                   Some(pages)).start()
-              case None => Effect[F].pure[SessionStart[F]](SessionStart.Reload())
+              case None => reload(incomingStream)
             }
-          case _ => Effect[F].pure[SessionStart[F]](SessionStart.Reload())
+          case _ => reload(incomingStream)
         }
       case OwnedStore(pages, _, None) =>
         reference match {
           case Some(ref) if ref.key == qsid.viewKey && transport == PollAdmissionMachine.Transport.Poll &&
               page.nonEmpty && activity.nonEmpty =>
             new LegacySessionLifecycle(this, qsid, incomingStream, transport, page, activity).startOwned(pages, ref)
-          case _ =>
-            incomingStream.cancel().recover { case _ => () }.map(_ => SessionStart.Reload[F](): SessionStart[F])
+          case _ => reload(incomingStream)
         }
       // A poll never builds the view of a guarded page, and leaves its
       // fresh-page record alone.
       case _: GuardedStore if transport == PollAdmissionMachine.Transport.Poll =>
-        incomingStream.cancel().recover { case _ => () }.map(_ => SessionStart.Reload[F](): SessionStart[F])
+        reload(incomingStream)
       case guarded: GuardedStore =>
         new GuardedSessionLifecycle(this, qsid, rh, incomingStream, guarded.access, Left(guarded.presentation), guarded.cleanup,
           guarded.own.map(_.pages)).start()
