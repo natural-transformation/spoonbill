@@ -100,16 +100,16 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
     page.fold(check)(owner => owner.live.flatMap(live => if (live) check else Effect[F].fail(new SessionAccessDenied)))
   }
 
-  // The owner can expire between a liveness check and the read itself.
-  // Only loss of this page during a guarded read is an access denial.
-  private def readRoot(manager: StateManager[F]): F[Option[S]] = {
-    def read = manager.read[S](avocet.Id.TopLevel)
-    if (page.isEmpty) read
-    else Effect[F].delayAsync(read).recoverF {
+  // The owner can expire between a liveness check and the storage operation.
+  private def withOwner[A](operation: => F[A]): F[A] =
+    Effect[F].delayAsync(operation).recoverF {
       case rejected: InMemoryStateRepository.Rejected if rejected.reason == Rejection.Lost =>
         Effect[F].fail(new SessionAccessDenied)
     }
-  }
+
+  private def readRoot(manager: StateManager[F]): F[Option[S]] =
+    if (page.isEmpty) manager.read[S](avocet.Id.TopLevel)
+    else withOwner(manager.read[S](avocet.Id.TopLevel))
 
   // The slot belongs to the attach before it owns any state. Seal it even
   // when a timeout or cancellation precedes construction of the manager.
@@ -220,7 +220,9 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
   // returns late would keep its handlers. So a cancellation waits until the
   // cleanup is done, as it does when a legacy view is retired.
   private def cleanup(): F[Unit] = Effect[F].uncancelable {
-    Effect[F].delay(transition(GuardedSessionMachine.Event.BeginCleanup)).flatMap(teardown).recoverF { case error =>
+    Effect[F].delay {
+      lifecycle.synchronized(transition(GuardedSessionMachine.Event.BeginCleanup))
+    }.flatMap(teardown).recoverF { case error =>
       Effect[F].delay(transition(GuardedSessionMachine.Event.CleanupFailed)).flatMap(_ => Effect[F].fail(error))
     }
   }
@@ -286,51 +288,81 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
     case _ => Effect[F].unit
   }
 
-  private def restore(presentation: PresentationStore[F, S], guard: SessionGuard[F, S],
+  private def acquireStorage(presentation: PresentationStore[F, S]): F[StateManager[F]] = presentation match {
+    case local: StateStorage.DefaultStateStorage[F, S] =>
+      // Some runtimes can start the finalizer while the original work is
+      // still running. Serialize only promotion and registration with BeginCleanup.
+      Effect[F].delay {
+        lifecycle.synchronized {
+          if (!GuardedSessionMachine.settingUp(lifecycle.get())) throw new SessionAccessDenied
+          val manager = local.getAtOnce(qsid.deviceId, qsid.sessionId)
+          transition(GuardedSessionMachine.Event.AcquireStorage)
+          manager
+        }
+      }
+    case _ =>
+      // A repository removal can delete durable data. Never claim cleanup
+      // before a possibly failing read has actually returned a manager.
+      presentation.get(qsid.deviceId, qsid.sessionId).map { manager =>
+        transition(GuardedSessionMachine.Event.AcquireStorage)
+        manager
+      }
+  }
+
+  // An owned reconstruction may wait in the application executor. Check
+  // inside the dispatched work as well as after each asynchronous result.
+  private def whileOwned[A](operation: => F[A]): F[A] =
+    required(requireLive().flatMap(_ => operation)).flatMap(value => requireLive().as(value))
+
+  private def freshRoot(guard: SessionGuard[F, S], application: Head): F[S] = {
+    def load = config.stateLoader(qsid.deviceId, application)
+    def route(state: S) =
+      config.router.toState.lift(application.pq).fold(Effect[F].pure(state))(f => f(state))
+    for {
+      loaded <- if (page.isEmpty) load else whileOwned(load)
+      routed <- if (page.isEmpty) route(loaded) else whileOwned(route(loaded))
+      fresh  <- if (page.isEmpty) required(guard.connected(routed)) else whileOwned(guard.connected(routed))
+      _      <- authorize(guard, fresh)
+    } yield fresh
+  }
+
+  private def restore(
+    presentation: PresentationStore[F, S],
+    guard: SessionGuard[F, S],
     snapshots: Option[spoonbill.snapshot.ViewSnapshotSession[F, S]],
-    initialization: ApplicationStateInitialization[F], attachMode: GuardedSessionMachine.AttachMode): F[StateManager[F]] = for {
-    restoredManager <- if (GuardedSessionMachine.initializeBeforeRender(attachMode)) {
-                         // Restore only presentation onto fresh authority. A prior process's
-                         // arbitrary state/DOM cache is never the durable bootstrap baseline.
-                         for {
-                           application <- Effect[F].delay(applicationRequest(qsid, rh))
-                           loaded      <- config.stateLoader(qsid.deviceId, application)
-                           routed <-
-                             config.router.toState.lift(application.pq).fold(Effect[F].pure(loaded))(f => f(loaded))
-                           fresh <- required(guard.connected(routed))
-                           _     <- authorize(guard, fresh)
-                           restored <-
-                             snapshots.fold(Effect[F].pure(fresh))(session => required(session.initialize(fresh)))
-                           _ <- authorize(guard, restored)
-                           manager <- snapshots match {
-                                        case Some(_) =>
-                                          Effect[F].pure(StateManager.cached[F](Map(avocet.Id.TopLevel -> restored)))
-                                        case None =>
-                                          for {
-                                            local <- presentation.get(qsid.deviceId, qsid.sessionId)
-                                            _     <- Effect[F].delay(transition(GuardedSessionMachine.Event.AcquireStorage))
-                                            _     <- local.write(avocet.Id.TopLevel, restored)
-                                          } yield local
-                                      }
-                           _ <- initialization match {
-                                  case ApplicationStateInitialization.Retained() => Effect[F].unit
-                                  case ApplicationStateInitialization.Reconstructed(acknowledge) =>
-                                    required(acknowledge())
-                                }
-                         } yield manager
-                       } else {
-                         presentation.exists(qsid.deviceId, qsid.sessionId).flatMap {
-                           case true  => presentation.get(qsid.deviceId, qsid.sessionId)
-                           case false => Effect[F].fail(MissingLocalView)
-                         }
-                       }
-    rawManager <- Effect[F].delay {
-                    // get may promote a soft-closed snapshot before restoration is allowed.
-                    // Track that acquisition even when authorization prevents wrapper creation.
-                    if (GuardedSessionMachine.usesLocalStorage(attachMode)) transition(GuardedSessionMachine.Event.AcquireStorage)
-                    restoredManager
-                  }
-  } yield rawManager
+    initialization: ApplicationStateInitialization[F],
+    attachMode: GuardedSessionMachine.AttachMode
+  ): F[StateManager[F]] =
+    if (GuardedSessionMachine.initializeBeforeRender(attachMode)) {
+      // Restore only presentation onto fresh authority. A prior process's
+      // arbitrary state/DOM cache is never the durable bootstrap baseline.
+      for {
+        application <- Effect[F].delay(applicationRequest(qsid, rh))
+        fresh       <- freshRoot(guard, application)
+        restored <-
+          snapshots.fold(Effect[F].pure(fresh))(session => required(session.initialize(fresh)))
+        _ <- authorize(guard, restored)
+        manager <- snapshots match {
+                     case Some(_) =>
+                       Effect[F].pure(StateManager.cached[F](Map(avocet.Id.TopLevel -> restored)))
+                     case None =>
+                       for {
+                         local <- acquireStorage(presentation)
+                         _     <- local.write(avocet.Id.TopLevel, restored)
+                       } yield local
+                   }
+        _ <- initialization match {
+               case ApplicationStateInitialization.Retained() => Effect[F].unit
+               case ApplicationStateInitialization.Reconstructed(acknowledge) =>
+                 required(acknowledge())
+             }
+      } yield manager
+    } else {
+      presentation.exists(qsid.deviceId, qsid.sessionId).flatMap {
+        case true  => acquireStorage(presentation)
+        case false => Effect[F].fail(MissingLocalView)
+      }
+    }
 
   private def initializeApplication(app: App, guard: SessionGuard[F, S], rawManager: StateManager[F],
     initial: S, attachMode: GuardedSessionMachine.AttachMode, extensions: Option[Extensions]): F[Unit] = for {
@@ -411,37 +443,59 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
       }
   }
 
-  private def create(guard: SessionGuard[F, S], localExists: Boolean): F[SessionStart[F]] = for {
-    snapshots     <- Effect[F].delay(guard.viewSnapshots)
+  private def acquirePage(owner: GuardedPage[F], opened: OpenedPage, mode: GuardedSessionMachine.AttachMode,
+    hasEpoch: Boolean): F[StateManager[F]] = {
+    import GuardedSessionMachine.AttachMode
+    def acquire(reconstruct: Boolean) = owner.acquire(reconstruct).flatMap {
+      case Right(manager) => requireLive().as(manager)
+      case Left(_)        => Effect[F].fail[StateManager[F]](MissingLocalView)
+    }
+
+    // Both recovery and a changed first baseline require a whole-document
+    // reset. Validate the location before claiming the page.
+    if (!GuardedSessionMachine.usesLocalStorage(mode)) Effect[F].fail(new SessionAccessDenied)
+    else if (owner.recovering && !hasEpoch) Effect[F].fail(MissingLocalView)
+    else if (mode == AttachMode.ReuseLocal) acquire(reconstruct = false)
+    else if (!hasEpoch) Effect[F].fail(new SessionAccessDenied)
+    else for {
+      application <- Effect[F].delay(opened.application.getOrElse(applicationRequest(qsid, rh)))
+      manager     <- acquire(reconstruct = true)
+      fresh       <- freshRoot(opened.guard, application)
+      _           <- withOwner(manager.write(avocet.Id.TopLevel, fresh))
+    } yield manager
+  }
+
+  private def create(opened: OpenedPage): F[SessionStart[F]] = for {
+    snapshots     <- Effect[F].delay(opened.guard.viewSnapshots)
+    guard          = opened.guard
     initialization = guard.applicationStateInitialization
-    recoveryEpoch  = if (page.exists(_.recovering)) guard.ownershipEpoch else None
+    recoveryEpoch  = if (page.isDefined) guard.ownershipEpoch else None
     attachMode = GuardedSessionMachine.attachMode(snapshots.nonEmpty, initialization match {
                    case ApplicationStateInitialization.Retained() => false
                    case ApplicationStateInitialization.Reconstructed(_) => true
                  })
     rawManager <- storage match {
       case Left(presentation) =>
-        val acquired = if (snapshots.nonEmpty && localExists)
+        val acquired = if (snapshots.nonEmpty && opened.localExists)
           Effect[F].delay { transition(GuardedSessionMachine.Event.AcquireStorage); () }
         else Effect[F].unit
         acquired *> restore(presentation, guard, snapshots, initialization, attachMode)
-      case Right(owner) =>
-        // A retained projection cannot reconstruct a browser baseline on
-        // its own. Only the guard can supply a whole-document recovery epoch.
-        if (attachMode != GuardedSessionMachine.AttachMode.ReuseLocal)
-          Effect[F].fail[StateManager[F]](new SessionAccessDenied)
-        else if (owner.recovering && recoveryEpoch.isEmpty)
-          Effect[F].fail[StateManager[F]](MissingLocalView)
-        else owner.acquire().flatMap {
-          case Right(manager) => requireLive().as(manager)
-          case Left(_)        => Effect[F].fail[StateManager[F]](MissingLocalView)
-        }
+      case Right(owner) => acquirePage(owner, opened, attachMode, recoveryEpoch.isDefined)
     }
     initial <- readRoot(rawManager).flatMap {
                  case Some(state) => Effect[F].pure(state)
                  case None        => Effect[F].fail[S](new SessionAccessDenied)
                }
     _ <- authorize(guard, initial)
+    // Authorize the decoded, committed root before acknowledging it. Until
+    // confirmation wins against release and lease expiry, retirement discards it.
+    _ <- (page, initialization) match {
+      case (Some(owner), ApplicationStateInitialization.Reconstructed(acknowledge)) =>
+        whileOwned(acknowledge()).flatMap(_ => owner.confirmReconstruction()).flatMap { confirmed =>
+          if (confirmed) requireLive() else Effect[F].fail[Unit](new SessionAccessDenied)
+        }
+      case _ => Effect[F].unit
+    }
     manager = new GuardedStateManager[F, S](
                 rawManager,
                 state => authorize(guard, state),
@@ -459,7 +513,8 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
                  Some(output.authorizeCurrent),
                  Some(() => ready.get(())),
                  Some(output.captureProducer),
-                 viewRecoveryEpoch = recoveryEpoch.orElse(guard.ownershipEpoch).orElse(snapshots.map(_.ownerEpoch)),
+                 viewRecoveryEpoch =
+                   if (page.isDefined) recoveryEpoch else guard.ownershipEpoch.orElse(snapshots.map(_.ownerEpoch)),
                  captureSensitiveAuthorization = output.captureSensitive,
                  expectedActionAuthority = guard.actionAuthority,
                  outputAdmission = output.outputAuthorization.flatMap(_.admission),
@@ -536,7 +591,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
     SessionStart.Attached(outgoing, () => cleanup())
   }
 
-  private final case class OpenedPage(guard: SessionGuard[F, S], localExists: Boolean)
+  private final case class OpenedPage(guard: SessionGuard[F, S], localExists: Boolean, application: Option[Head])
 
   /**
    * Hold the record before reading storage. A remembered expiry bypasses the
@@ -545,7 +600,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
    * turn the reload into a failed connection.
    */
   private def openPage(): F[Option[OpenedPage]] = {
-    def open(localExists: Boolean) = required[Option[OpenedPage]] {
+    def open(localExists: Boolean, application: Option[Head] = None) = required[Option[OpenedPage]] {
       // The child may have waited in the application executor until after
       // the request was cancelled or the overall setup deadline fired.
       val opening =
@@ -554,17 +609,19 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
         else access.resume(qsid, rh, connectionId)
       opening match {
         case None       => Effect[F].pure(None)
-        case Some(task) => task.flatMap(registerGuard).map(guard => Some(OpenedPage(guard, localExists)))
+        case Some(task) => task.flatMap(registerGuard).map(guard => Some(OpenedPage(guard, localExists, application)))
       }
     }
     storage match {
       case Right(owner) if owner.recovering =>
-        Effect[F].delay(applicationRequest(qsid, rh)) *> open(localExists = false)
+        Effect[F].delay(applicationRequest(qsid, rh)).flatMap { head =>
+          open(localExists = false, application = Some(head))
+        }
       case Right(_) => open(localExists = true)
       case Left(presentation) =>
         Effect[F].delay(freshPages.forall(_.hold(qsid) != SessionRegistryMachine.FreshClaim.Releasing)).flatMap {
           case false => Effect[F].pure(None)
-          case true  => presentation.exists(qsid.deviceId, qsid.sessionId).flatMap(open)
+          case true  => presentation.exists(qsid.deviceId, qsid.sessionId).flatMap(exists => open(exists))
         }
     }
   }
@@ -581,7 +638,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
       def setup = cleanupStorage.fold(Effect[F].unit)(retryStorageRemoval(qsid, _))
         .flatMap(_ => openPage())
         .flatMap[SessionStart[F]] {
-          case Some(opened) => create(opened.guard, opened.localExists)
+          case Some(opened) => create(opened)
           case None => cleanup().map(_ => SessionStart.Reload())
         }
       val start: F[SessionStart[F]] =

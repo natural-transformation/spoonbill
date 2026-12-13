@@ -77,6 +77,13 @@ the new patch before confirming navigation, and the next click must run
 the stage 0 handler. A second case holds a real `evalJs` response across
 Back to check that the reply can still release the guarded action queue.
 
+Two more cases edit a child component at stage 1 and disconnect the
+guarded socket. Retained recovery must restore stage 1. For reconstruction
+the fixture changes the location to stage 2 and sets a cookie while
+disconnected. The loader must see both, and the guard must acknowledge
+the new root once. Both cases keep the same document, reset the child
+under a new guard epoch and exercise the new click handler.
+
 ## Sensitive acknowledgement against the Scala service
 
 Spoonbill 7.0.0's explicit `NoUpdate` behavior and 8.0.1's handling of obsolete

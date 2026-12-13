@@ -255,6 +255,14 @@ private[ownership] object StorageMachine {
         (copy(epochs = epochs.updated(lease, deadline), index = index.renew(lease, epochs(lease), deadline)), Renewed)
       }
 
+    // A local reconstruction starts with Discard. Only the same live owner
+    // can enable crash retention after its guard acknowledges the new root.
+    def confirmReconstruction(owner: Owner, retention: Retention): (State, Boolean) =
+      current(owner) match {
+        case None      => (this, false)
+        case Some(row) => (copy(pages = pages.updated(owner.page.key, row.copy(onCrash = retention))), true)
+      }
+
     def release(owner: Owner, retention: Retention): (State, Result) =
       current(owner) match {
         case None      => reject(Rejection.Lost)

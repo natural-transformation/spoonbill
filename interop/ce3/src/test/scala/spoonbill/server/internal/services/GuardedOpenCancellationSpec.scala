@@ -15,6 +15,7 @@ import spoonbill.Qsid
 import spoonbill.cats.IO3Effect
 import spoonbill.effect.{Effect, Queue, Reporter, Scheduler}
 import spoonbill.core.security.Identifiers.ConnectionId
+import spoonbill.core.security.Versions.ViewOwnershipEpoch
 import spoonbill.server.{
   ApplicationStateInitialization,
   SessionAccessControl,
@@ -42,11 +43,15 @@ class GuardedOpenCancellationSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "leave a fresh page for a peer and close a guard that opens after cancellation" in {
-    cancelPageAttach(afterClaim = false)
+    cancelPageAttach(Pause.Open)
   }
 
   it should "release the page for recovery when canceled during authorization before manager installation" in {
-    cancelPageAttach(afterClaim = true)
+    cancelPageAttach(Pause.Authorize)
+  }
+
+  it should "discard the provisional page when canceled during reconstruction acknowledgement" in {
+    cancelPageAttach(Pause.Acknowledge)
   }
 
   "An expired guarded attach" should "release its late guard exactly once after timeout cleanup" in {
@@ -68,7 +73,11 @@ class GuardedOpenCancellationSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  private def cancelPageAttach(afterClaim: Boolean): Unit = {
+  private enum Pause { case Open, Authorize, Acknowledge }
+
+  private def cancelPageAttach(pause: Pause): Unit = {
+    val afterClaim = pause != Pause.Open
+    val reconstruct = pause == Pause.Acknowledge
     val store = InMemoryStateRepository(
       Limits(Millis(120000), Millis(30000), Millis(1000), Millis(5000), 2, 1, 1, 16, 8, 4096)
     )
@@ -84,8 +93,10 @@ class GuardedOpenCancellationSpec extends AnyFlatSpec with Matchers {
     def suspend(at: String): IO[Unit] = IO(entered.success(at)) *> IO.fromFuture(IO.pure(resume.future))
     val guard = new SessionGuard[IO, String] {
       val applicationStateInitialization: ApplicationStateInitialization[IO] =
-        ApplicationStateInitialization.Retained[IO]()
-      def authorize(state: String): IO[Unit]   = suspend(state)
+        if (reconstruct) ApplicationStateInitialization.Reconstructed[IO](() => suspend("acknowledge"))
+        else ApplicationStateInitialization.Retained[IO]()
+      override val ownershipEpoch = Option.when(reconstruct)(ViewOwnershipEpoch.initial)
+      def authorize(state: String): IO[Unit]   = if (reconstruct) IO.unit else suspend(state)
       def connected(state: String): IO[String] = IO.pure(state)
       def close(): IO[Unit]                    = IO { closes.incrementAndGet(); closed.trySuccess(()); () }
     }
@@ -111,7 +122,12 @@ class GuardedOpenCancellationSpec extends AnyFlatSpec with Matchers {
       val service = new SessionsService(config, new PageService(config), Some(timing), guardedPages = Some(store))
       val attach = service.createAppIfNeeded(qsid, request, incoming.stream, reference = Some(ref))
       val cancel = attach.void.unsafeRunCancelable()
-      Await.result(entered.future, 5.seconds) shouldBe (if (afterClaim) "rendered" else "open")
+      val expected = pause match {
+        case Pause.Open        => "open"
+        case Pause.Authorize   => "rendered"
+        case Pause.Acknowledge => "acknowledge"
+      }
+      Await.result(entered.future, 5.seconds) shouldBe expected
       val pending = timing.settled.get().future
       if (afterClaim)
         peer.claim(ref, Retention.Discard)(_ => IO.unit).unsafeRunSync() shouldBe Left(Rejection.AlreadyOwned)
@@ -127,11 +143,13 @@ class GuardedOpenCancellationSpec extends AnyFlatSpec with Matchers {
       val read =
         if (afterClaim) peer.recover(ref, Retention.Discard)(_.manager.read[String](avocet.Id.TopLevel))
         else peer.claim(ref, Retention.Discard)(_.manager.read[String](avocet.Id.TopLevel))
-      read.unsafeRunSync() shouldBe Right(Some("rendered"))
+      if (reconstruct) read.unsafeRunSync() shouldBe Left(Rejection.Missing)
+      else read.unsafeRunSync() shouldBe Right(Some("rendered"))
       resume.success(())
       Await.result(pending, 2.seconds)
       Await.result(closed.future, 2.seconds)
       closes.get() shouldBe 1
+      if (reconstruct) peer.guarded(ref, Retention.Discard).unsafeRunSync() shouldBe None
     } finally {
       resume.trySuccess(())
       incoming.close().unsafeRunSync()

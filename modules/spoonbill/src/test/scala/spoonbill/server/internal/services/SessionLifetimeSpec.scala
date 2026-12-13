@@ -140,7 +140,9 @@ class SessionLifetimeSpec extends AnyFlatSpec with Matchers {
         val page = new GuardedPage[Future] {
           def page: PageRef = original.page
           def recovering: Boolean = original.recovering
-          def acquire(): Future[Either[Rejection, StateManager[Future]]] = original.acquire().map(_.map(delayed))
+          def acquire(reconstruct: Boolean): Future[Either[Rejection, StateManager[Future]]] =
+            original.acquire(reconstruct).map(_.map(delayed))
+          def confirmReconstruction(): Future[Boolean] = original.confirmReconstruction()
           def live: Future[Boolean] = original.live
           def release(): Future[Unit] = original.release()
         }
