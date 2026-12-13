@@ -73,6 +73,14 @@ class InMemoryStateManagerSpec extends AnyFlatSpec with Matchers {
     refused(second.snapshot, Rejection.Lost)
   }
 
+  it should "reject invalid retention before changing the crash policy" in {
+    val f = new Fixture
+    for (invalid <- List(null, KeepFor(null)))
+      intercept[IllegalArgumentException](f.store.confirmReconstruction(f.claim.owner, invalid))
+    f.store.stop(f.lease)
+    f.send(Recover(f.register(), f.page, Discard)) shouldBe a[Claimed]
+  }
+
   it should "leave the original revision intact after a codec failure or a capacity refusal" in {
     val f = new Fixture
     val broken = new IllegalArgumentException("codec failed")

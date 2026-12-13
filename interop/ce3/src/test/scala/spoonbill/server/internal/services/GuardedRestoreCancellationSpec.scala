@@ -2,17 +2,20 @@ package spoonbill.server.internal.services
 
 import cats.effect.{IO, Ref}
 import cats.effect.unsafe.implicits.global
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.ExecutionContext
 import scala.concurrent.duration.*
 import spoonbill.Qsid
 import spoonbill.cats.IO3Effect
+import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.effect.{Effect, Queue}
 import spoonbill.server.{
   ApplicationStateInitialization,
   SessionAccessControl,
+  SessionAccessDenied,
   SessionGuard,
   SessionMode,
   SpoonbillServiceConfig,
@@ -64,6 +67,48 @@ final class GuardedRestoreCancellationSpec extends AnyFlatSpec with Matchers {
     } yield {
       kept shouldBe true
       result.left.toOption.get shouldBe a[NoSuchElementException]
+    }
+    checked.timeout(5.seconds).unsafeRunSync()
+  }
+
+  "A retained restore" should "reject a promotion queued before cancellation but run after cleanup" in {
+    val restoring = new AtomicReference[IO[Boolean]]()
+    val queued    = new AtomicReference[IO[Unit]]()
+    given Effect[IO] = new IO3Effect(global) {
+      override def flatMap[A, B](task: IO[A])(next: A => IO[B]): IO[B] =
+        if (task ne restoring.get()) super.flatMap(task)(next)
+        else task.flatMap { exists =>
+          // Model a runtime where teardown can finish ahead of dispatched work.
+          // Keep the actual continuation and cancel through the attach's guarantee.
+          val promotion = next(exists)
+          IO(queued.set(promotion.void)) *> IO.canceled *> IO.never[B]
+        }
+    }
+    val storage = new StateStorage.DefaultStateStorage[IO, String](1, allowDevMode = false) {
+      private val checks = new AtomicInteger()
+      override def exists(device: DeviceId, session: SessionId): IO[Boolean] = {
+        val result = super.exists(device, session)
+        // The first lookup selects open or resume. The second precedes promotion.
+        if (checks.incrementAndGet() == 2) restoring.set(result)
+        result
+      }
+    }
+    val service = sessions(ApplicationStateInitialization.Retained[IO](), own = Some(storage))
+    val checked = for {
+      _       <- storage.create(page.deviceId, page.sessionId, "saved")
+      _       <- IO(storage.remove(page.deviceId, page.sessionId))
+      attach  <- service.createAppIfNeeded(page, request, Queue[IO, String]().stream).start
+      outcome <- attach.join
+      late    <- IO.defer(queued.get()).attempt
+      kept    <- storage.exists(page.deviceId, page.sessionId)
+      _       <- storage.create(another.deviceId, another.sessionId, "other")
+      _       <- IO(storage.remove(another.deviceId, another.sessionId))
+      present <- storage.exists(page.deviceId, page.sessionId)
+    } yield {
+      outcome.isCanceled shouldBe true
+      kept shouldBe true
+      present shouldBe false
+      late.left.toOption.get shouldBe a[SessionAccessDenied]
     }
     checked.timeout(5.seconds).unsafeRunSync()
   }

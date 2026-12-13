@@ -21,7 +21,7 @@ import spoonbill.internal.TimerTestSupport.{Reports, Worker}
 import spoonbill.server.*
 import spoonbill.server.internal.BadRequestException
 import spoonbill.snapshot.ViewSnapshotSession
-import spoonbill.state.{IdGenerator, StateDeserializer, StateManager, StateStorage}
+import spoonbill.state.{IdGenerator, StateDeserializer, StateManager, StateSerializer, StateStorage}
 import spoonbill.state.javaSerialization.*
 import spoonbill.state.ownership.{GuardedPage, InMemoryLease, InMemoryPageStore, InMemoryStateRepository, PageStoreClock}
 import spoonbill.state.ownership.StorageProtocol.*
@@ -176,7 +176,9 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
         time.poll.scheduleOnce(delay)(job)
       }
     }
-    private val runtime = config.copy(extensions = extensions)(worker)
+    var loader = config.stateLoader
+    private val runtime =
+      config.copy(extensions = extensions, stateLoader = (device, head) => loader(device, head))(worker)
     val service = new SessionsService(runtime, new PageService(runtime), Some(deadlines), idle.orElse(Some(time.idle)),
       drainTiming = Some(deadlines), guardedPages = Some(store))
     val ref = await(pages.render(qsid.viewKey, 7, Millis(30000))(Future.successful)).toOption.get
@@ -511,6 +513,56 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
     resumes.get() shouldBe 0
   }
 
+  it should "skip a queued reconstruction loader when setup has already expired" in withHost() { host =>
+    import host.*
+    reconstruct = true
+    var loaded = false
+    loader = (_, _) => { loaded = true; Future.successful(7) }
+    val pending = start()
+    worker.one() // Open the guard and acquire the page, leaving the loader queued.
+    opens.get() shouldBe 1
+    await(peer.guarded(ref, Retention.Discard)) shouldBe None
+    worker.pending should be > 0
+    expireSetup()
+    intercept[SessionAccessDenied](await(pending))
+    loaded shouldBe false
+    closes.get() shouldBe 1
+  }
+
+  it should "cancel input as soon as a reconstruction loader returns after expiry" in withHost() { host =>
+    import host.*
+    reconstruct = true
+    val result = Promise[Int]()
+    loader = (_, _) => result.future
+    val pending = start()
+    worker.drain()
+    expireSetup()
+    val cancelled = input.cancelSignal
+    cancelled.isCompleted shouldBe false
+    // Future continuations run inline. Cleanup must start even if the worker
+    // cannot run the next routing task to check ownership again.
+    result.success(7)
+    cancelled.isCompleted shouldBe true
+    intercept[SessionAccessDenied](drainAndAwait(pending))
+    adopted.isEmpty shouldBe true
+    closes.get() shouldBe 1
+  }
+
+  it should "deny a reconstruction that loses its lease during root serialization" in withHost() { host =>
+    host.reconstruct = true
+    given StateSerializer[Int] = state => {
+      host.clock.now = limits.leaseFor.value
+      serializer[Int].serialize(state)
+    }
+    val slot = await(host.pages.guarded(host.ref, Retention.KeepFor(Millis(30000)))).get
+    val pending = new GuardedSessionLifecycle(host.service, qsid, host.request, host.input.stream, host,
+      Right(slot), None, None, Some(host.pages)).start()
+    intercept[SessionAccessDenied](host.drainAndAwait(pending))
+    host.clock.now shouldBe limits.leaseFor.value
+    host.acknowledgements.get() shouldBe 0
+    await(host.service.getApp(qsid)) shouldBe None
+  }
+
   it should "authorize the decoded root before acknowledging a reconstruction" in withHost() { host =>
     host.reconstruct = true
     // The connected value is approved. Simulate a codec producing a value
@@ -546,6 +598,28 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
     await(peer.guarded(ref, Retention.Discard)) shouldBe None
     closes.get() shouldBe 1
     time.activeTimers shouldBe 0
+  }
+
+  it should "discard the earlier retained root on host loss during reconstruction" in withPair { pair =>
+    import pair.*
+    val ref = render()
+    await(live(peer, ref).release())
+    reconstruct = true
+    val entered = Promise[Unit]()
+    val gate = Promise[Unit]()
+    acknowledging = () => { entered.success(()); gate.future }
+    val pending = attach(source, s"$location&$ref")
+    try {
+      await(entered.future)
+      resumes.get() shouldBe 1
+      source.close()
+      // The peer must find neither the old root nor its unconfirmed replacement.
+      reconstruct = false
+      reload(peer, s"$location&$ref")
+    } finally gate.success(())
+    intercept[SessionAccessDenied](await(pending))
+    reload(peer, s"$location&$ref")
+    resumes.get() shouldBe 1
   }
 
   it should "refuse an open that lost the race to a different host without consuming its retained state" in withPair { pair =>
