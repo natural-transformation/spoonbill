@@ -25,7 +25,7 @@ import scala.concurrent.duration.*
 import spoonbill.Qsid
 import spoonbill.effect.{AsyncTable, Effect, Scheduler, Stream}
 import spoonbill.effect.syntax.*
-import spoonbill.internal.{ApplicationInstance, DevMode, ExtensionRuntime}
+import spoonbill.internal.{ApplicationInstance, ExtensionRuntime}
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.{
   SessionAccessControl,
@@ -96,14 +96,12 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
   private val stores: SessionStores = (pageStore, guardedPages) match {
     case (None, Some(guarded)) => config.sessionMode match {
       case SessionMode.CustomGuard(access, _, None) =>
-        require(!DevMode.isActive, "Development render files are still keyed by session")
         OwnedStore(guarded.pages, Millis(config.sessionIdleTimeout.toMillis), Some(access -> guarded.retention))
       case _ => throw new IllegalArgumentException("Guarded pages require a custom guard without separate bootstrap storage")
     }
     case (Some(pages), None) =>
       require(pages != null && config.sessionMode == SessionMode.Legacy[F, S](),
         "Page ownership requires an unguarded service without a separate state storage")
-      require(!DevMode.isActive, "Development render files are still keyed by session")
       OwnedStore(pages, Millis(config.sessionIdleTimeout.toMillis))
     case (None, None) => configuredStores()
     case _ => throw new IllegalArgumentException("Only one page store may serve an application")

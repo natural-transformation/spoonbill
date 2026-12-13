@@ -14,7 +14,9 @@
   `SpoonbillServiceConfig` constructor, `apply` and `copy`. Old binaries can
   fail with `NoSuchMethodError`. Ordinary construction still works after
   recompilation. Add a 24th field to positional pattern matches and update
-  code that expects `productArity` to be 23.
+  code that expects `productArity` to be 23. Code constructing the internal
+  `ApplicationInstance` directly also needs recompilation for its new
+  `allowSessionRenderFiles` parameter.
 - **Mount paths and connection-lost notices.** Spoonbill now escapes both
   values in the page's configuration script. An apostrophe or line break in
   a notice no longer prevents startup, and a mount such as `/a&b/` reaches
@@ -34,6 +36,9 @@
 
 ### Fixes
 
+- **Form data example.** Submitted fields now survive Java serialization
+  in development mode. The example stores the ordered text fields it displays
+  and releases its reference to the request buffers.
 - **Unguarded WebSocket reconnects.** Newly rendered pages resume their
   live view after a short break and receive any missed frames in order.
   If the view has expired or a reconnect reaches another server during a

@@ -316,6 +316,34 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
     } finally await(recovered.release())
   }
 
+  it should "refresh CSS and recover retained state under a new guard epoch in development mode" in {
+    spoonbill.SystemPropertyFixture.withSystemProperty("spoonbill.dev", "true") {
+      def checkStartup(response: WebSocketResponse[Future]): Unit = {
+        def frame() = await(response.output.pull()).map(_.asUtf8String.replace(" ", ""))
+        frame() shouldBe Some("[17]")
+        frame() shouldBe Some("[8]")
+      }
+      val pair = new Pair(Retention.KeepFor(Millis(30000)))
+      try {
+        val ref = pair.render()
+        val first = pair.live(pair.peer, ref)
+        try checkStartup(first)
+        finally await(first.release())
+
+        val recovered = pair.live(pair.source, ref)
+        try {
+          checkStartup(recovered)
+          val reset = await(recovered.output.pull()).get.asUtf8String
+          reset should startWith("[19,\"42\",")
+          reset should include(ref.split("=").last)
+          pair.opens.get() shouldBe 1
+          pair.resumes.get() shouldBe 1
+          pair.adopted.asScala.toList shouldBe List(7, 8)
+        } finally await(recovered.release())
+      } finally pair.close()
+    }
+  }
+
   it should "leave a fresh render untouched on unsupported reconstruction and close a refused guard" in withPair { pair =>
     import pair.*
     val ref = render()

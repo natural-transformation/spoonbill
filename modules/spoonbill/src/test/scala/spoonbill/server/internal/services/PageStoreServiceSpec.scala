@@ -196,16 +196,13 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
     pair.destroyed shouldBe Vector(7)
   }
 
-  "An owned service" should "refuse development mode, separate state storage and guarded sessions" in withPair { pair =>
+  "An owned service" should "refuse separate state storage and guarded sessions" in withPair { pair =>
     val base = pair.receiveConfig
     val storage = StateStorage.ephemeral[Future, Int]()
     val supplied = base.copy(sessionMode = SessionMode.Legacy(Some(storage)))(base.executionContext)
     val guarded = new GuardedPageFixture(None).sessions.config
     for (invalid <- List(supplied, guarded)) {
       intercept[IllegalArgumentException] { buildSpoonbillService(invalid, Some(pair.target)) }
-    }
-    spoonbill.SystemPropertyFixture.withSystemProperty("spoonbill.dev", "true") {
-      intercept[IllegalArgumentException] { buildSpoonbillService(base, Some(pair.target)) }
     }
   }
 
