@@ -158,6 +158,12 @@ test('websocket reopening emits a fresh open and ready lifecycle without private
   assert.deepEqual(events, ['open', 'ready', 'first', 'close', 'open', 'ready']);
 }));
 
+test('an inherited render does not bind an unbound page', () => environment(async env => {
+  const connection = env.create(Object.create({render: RENDER}));
+  connection.connect(); env.nextTimer();
+  assert.equal(new URL(env.sockets[0].url).search, '');
+}));
+
 test('a configured render always occupies exactly one query field on plain sockets', () => environment(async env => {
   for (const render of [RENDER, '', null, 0, 'bad&seen=2#fragment', '\ud800']) {
     const connection = env.create({render});

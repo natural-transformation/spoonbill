@@ -18,11 +18,13 @@ package spoonbill.server.internal
 
 import spoonbill.Qsid
 import spoonbill.core.security.SessionId
-import spoonbill.effect.Effect
+import spoonbill.data.Bytes
+import spoonbill.effect.{Effect, Stream}
 import spoonbill.effect.syntax.*
 import spoonbill.server._
 import spoonbill.server.internal.services._
 import spoonbill.web.PathAndQuery._
+import spoonbill.web.Response
 import scala.util.control.NonFatal
 
 private[spoonbill] final class SpoonbillServiceImpl[F[_]: Effect](
@@ -107,7 +109,7 @@ private[spoonbill] final class SpoonbillServiceImpl[F[_]: Effect](
   private def transfer(request: HttpRequest[F], qsid: Qsid)(handle: Qsid => F[HttpResponse[F]]): F[HttpResponse[F]] =
     if (RenderReference.read(qsid, request.pq) == RenderReference.Unbound) handle(qsid)
     else Effect[F].delayAsync(request.body.cancel()).recover { case NonFatal(_) => () }
-      .flatMap(_ => HttpResponse[F](spoonbill.web.Response.Status.Gone, Nil))
+      .map(_ => Response(Response.Status.Gone, Stream.empty[F, Bytes], Nil, contentLength = Some(0L)))
 
   def ws(wsRequest: WebSocketRequest[F]): F[WebSocketResponse[F]] =
     if (guardedSessions && !authenticationService.exists(_.acceptsOrigin(wsRequest.httpRequest)))

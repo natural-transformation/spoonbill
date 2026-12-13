@@ -204,11 +204,26 @@ final class RenderReferenceSpec extends AnyFlatSpec with Matchers {
 
   it should "cancel generation-bound transfers before looking up an application by key" in {
     val server = spoonbillService(config)
-    for (route <- List("form-data/1", "file/2/info", "file/3", "file/4/data")) {
+    for (route <- List("form-data/1", "file/2/info", "file/3", "file/4/download")) {
       val data = Queue[Future, Bytes]()
       val path = PathAndQuery.fromString(s"/bridge/session/$route?$parameter=$maximum")
+      val method = if (route.endsWith("/download")) Request.Method.Get else Request.Method.Post
+      val request = Request(method, path, Nil, None, data.stream, Some("deviceId=device"))
+      val response = await(server.http(request))
+      response.status.code shouldBe 410
+      response.contentLength shouldBe Some(0L)
+      await(response.body.pull()) shouldBe None
+      await(data.cancelSignal)
+    }
+  }
+
+  "A guarded server" should "hide HTTP bridge routes before handling the render reference" in {
+    val server = spoonbillService(new GuardedPageFixture(None).sessions.config)
+    for (route <- List("session/form-data/1", "long-polling/session/publish")) {
+      val data = Queue[Future, Bytes]()
+      val path = PathAndQuery.fromString(s"/bridge/$route?$parameter=$maximum")
       val request = Request(Request.Method.Post, path, Nil, None, data.stream, Some("deviceId=device"))
-      await(server.http(request)).status.code shouldBe 410
+      await(server.http(request)).status.code shouldBe 404
       await(data.cancelSignal)
     }
   }
