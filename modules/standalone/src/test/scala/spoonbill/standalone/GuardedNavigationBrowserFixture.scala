@@ -12,12 +12,13 @@ import scala.concurrent.duration.*
 import spoonbill.{Component, Context, Qsid, Router}
 import spoonbill.core.auth.BrowserPolicy
 import spoonbill.core.security.Identifiers.ConnectionId
-import spoonbill.core.security.Versions.ViewOwnershipEpoch
+import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Stream}
 import spoonbill.http.io.ServerSocket
 import spoonbill.server.*
 import spoonbill.server.internal.services.ManagedPageService
+import spoonbill.snapshot.{SnapshotLoad, ViewSnapshotError, ViewSnapshotSession, ViewSnapshotStore}
 import spoonbill.state.javaSerialization.*
 import spoonbill.state.ownership.InMemoryLease
 import spoonbill.state.ownership.StorageProtocol.{Limits, Millis, Retention}
@@ -28,6 +29,7 @@ import spoonbill.web.{PathAndQuery, Request}
   */
 object GuardedNavigationBrowserFixture {
   private implicit val effect: Effect[Future] = Effect.futureEffect
+  private final case class Screen(stage: Int, nextClicks: Int = 0)
 
   def main(args: Array[String]): Unit = {
     require(args.length == 1, "Pass the readiness file path")
@@ -49,6 +51,7 @@ object GuardedNavigationBrowserFixture {
     final class Run(recovery: Option[String]) {
       private val owned = recovery.nonEmpty
       private val reconstruct = recovery.contains("reconstruct")
+      private val projected = recovery.contains("projected")
       val armed = new AtomicBoolean()
       val closed = Promise[Unit]()
       val release = new AtomicReference[Option[() => Future[Unit]]](None)
@@ -67,60 +70,97 @@ object GuardedNavigationBrowserFixture {
       def status: String = synchronized {
         s"""{"renders":${renders.get()},"confirms":${confirms.get()},"patches":${patches.get()},"closed":${closed.isCompleted},"events":[${observations.mkString(",") }]}"""
       }
-      private val control = new SessionAccessControl[Future, Int] {
-        def authorizeHttp(request: Request.Head, state: Int): Future[Unit] = Future.unit
+      // Only the click count survives. The route comes from each new request.
+      private var savedClicks = Option.empty[Int]
+      private var revision = ViewRevision.initial
+      private var activeEpoch = ViewOwnershipEpoch.initial
+      private final class ClickStore(val ownerEpoch: ViewOwnershipEpoch) extends ViewSnapshotStore[Future, Int] {
+        def load() = Run.this.synchronized {
+          val result: SnapshotLoad[Int] = savedClicks match {
+            case None    => SnapshotLoad.Empty(revision)
+            case Some(n) => SnapshotLoad.Restored(revision, n)
+          }
+          Future.successful(Either.cond(activeEpoch == ownerEpoch, result, ViewSnapshotError.StaleOwner))
+        }
+        def save(expected: ViewRevision, value: Int) = Run.this.synchronized {
+          if (activeEpoch != ownerEpoch) Future.successful(Left(ViewSnapshotError.StaleOwner))
+          else if (revision != expected) Future.successful(Left(ViewSnapshotError.RevisionConflict))
+          else Future.successful(expected.next.left.map(_ => ViewSnapshotError.RevisionExhausted).map { next =>
+            savedClicks = Some(value)
+            revision = next
+            next
+          })
+        }
+        def reset(expected: ViewRevision, value: Int) = Future.successful(Left(ViewSnapshotError.ResetNotRequired))
+      }
+
+      private val control = new SessionAccessControl[Future, Screen] {
+        def authorizeHttp(request: Request.Head, state: Screen): Future[Unit] = Future.unit
         def open(qsid: Qsid, request: Request.Head, connection: ConnectionId) = guard(ViewOwnershipEpoch.initial)
-        override def resume(qsid: Qsid, request: Request.Head, connection: ConnectionId) =
-          Option.when(owned && closed.isCompleted)(guard(ViewOwnershipEpoch.initial.next.toOption.get, reconstruct))
-        private def guard(epoch: ViewOwnershipEpoch, rebuild: Boolean = false): Future[SessionGuard[Future, Int]] =
-          Future.successful(new SessionGuard[Future, Int] {
+        override def resume(qsid: Qsid, request: Request.Head, connection: ConnectionId) = Run.this.synchronized {
+          Option.when(owned && closed.isCompleted)(guard(activeEpoch, reconstruct))
+        }
+        private def guard(epoch: ViewOwnershipEpoch, rebuild: Boolean = false): Future[SessionGuard[Future, Screen]] =
+          Future.successful(new SessionGuard[Future, Screen] {
             val applicationStateInitialization =
               if (rebuild) ApplicationStateInitialization.Reconstructed[Future](() => {
                 record("""{"kind":"acknowledged"}""")
                 Future.unit
               })
               else ApplicationStateInitialization.Retained[Future]()
-            override val ownershipEpoch = Some(epoch)
-            def authorize(state: Int): Future[Unit] =
-              if (rebuild && state != 2) Future.failed(new SessionAccessDenied) else Future.unit
-            def connected(state: Int): Future[Int] = Future.successful(state)
-            def close(): Future[Unit] = { closed.trySuccess(()); Future.unit }
+            override val ownershipEpoch = Option.unless(projected)(epoch)
+            override val viewSnapshots = Option.when(projected) {
+              ViewSnapshotSession.projected[Future, Screen, Int](new ClickStore(epoch),
+                _.nextClicks, (fresh, clicks) => fresh.copy(nextClicks = clicks))
+            }
+            def authorize(state: Screen): Future[Unit] =
+              if (rebuild && state.stage != 2) Future.failed(new SessionAccessDenied) else Future.unit
+            def connected(state: Screen): Future[Screen] = Future.successful(state)
+            def close(): Future[Unit] = Run.this.synchronized {
+              if (activeEpoch == epoch) activeEpoch = epoch.next.toOption.get
+              closed.trySuccess(())
+              Future.unit
+            }
           })
       }
-      private val context = Context[Future, Int, Any]
+      private val context = Context[Future, Screen, Any]
       import context.*
       // The RGB state from the component example, with a deterministic edit.
       private val color = Component[Future, (Int, Int, Int), Unit, Unit]((0, 0, 0), "color") { (child, _, rgb) =>
         button(id := "color", rgb.toString, child.event("click")(_.transition(_ => (255, 0, 0))))
       }
-      private val config = SpoonbillServiceConfig[Future, Int, Any](
+      private val config = SpoonbillServiceConfig[Future, Screen, Any](
         stateLoader = (_, request) => {
-          if (reconstruct && closed.isCompleted) {
+          if ((reconstruct || projected) && closed.isCompleted) {
             require(request.pq.mkString == "/stage/2" && request.cookie("fixture-marker").contains("fresh"))
             record("""{"kind":"fresh-load"}""")
           }
-          Future.successful(0)
+          Future.successful(Screen(0))
         },
         delayedRender = 2.seconds,
-        router = Router[Future, Int](
-          { case stage => PathAndQuery.fromString(s"/stage/$stage") },
-          { case path if path.mkString.matches("/stage/[012]") => _ =>
+        router = Router[Future, Screen](
+          { case state => PathAndQuery.fromString(s"/stage/${state.stage}") },
+          { case path if path.mkString.matches("/stage/[012]") => current =>
             val stage = path.mkString.stripPrefix("/stage/").toInt
             if (armed.get()) record(s"""{"kind":"route","stage":$stage}""")
-            Future.successful(stage)
+            Future.successful(current.copy(stage = stage))
           }
         ),
-        document = stage => {
+        document = screen => {
+          val stage = screen.stage
           if (armed.get()) {
             renders.incrementAndGet()
             record(s"""{"kind":"render","stage":$stage}""")
           }
           Html(head(title("Guarded navigation fixture")), body(
             p(id := "stage", stage.toString),
+            Option.when(projected)(p(id := "next-clicks", screen.nextClicks.toString)).toList,
             Option.when(owned)(div(color(()))).toList,
-            button(id := "next", "Next", event("click")(access => access.transition(_ => 1))),
+            button(id := "next", "Next", event("click")(access =>
+              access.transition(s => Screen(1, s.nextClicks + 1)))),
             button(id := "record", "Record stage", event("click")(access => access.state.map { current =>
-              record(s"""{"kind":"handler","renderedStage":$stage,"currentStage":$current,"renders":${renders.get()},"patches":${patches.get()}}""")
+              record(s"""{"kind":"handler","renderedStage":$stage,"currentStage":${current.stage},""" +
+                s""""renders":${renders.get()},"patches":${patches.get()}}""")
               clicked.trySuccess(())
               ()
             })),
@@ -145,7 +185,8 @@ object GuardedNavigationBrowserFixture {
       )
       private val managed = Option.when(owned) {
         val limits = Limits(Millis(60000), Millis(30000), Millis(5000), Millis(5000), 1, 4, 4, 64, 32, 65536)
-        val repo = new ManagedPageService.GuardedRepository(limits, Retention.KeepFor(Millis(30000)))
+        val repo = new ManagedPageService.GuardedRepository(limits, Retention.KeepFor(Millis(30000)),
+          projected = projected)
         repo.open(config, InMemoryLease.Settings(Millis(5000), 4), maintenance)
       }
       val service = managed.fold(spoonbillService(config))(_.service)
