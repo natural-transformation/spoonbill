@@ -21,6 +21,12 @@ private[ownership] object StorageMachine {
   final case class Owned(owner: Owner, revision: Long, nodes: Nodes, onCrash: Retention, byteCount: Int) extends Row
   final case class Retained(page: PageRef, revision: Long, nodes: Nodes, deadline: Long) extends Row
 
+  /** No payload or ownership. Recovery advances the revision even without an edit. */
+  enum GuardedSource {
+    case Initial
+    case Recovery(revision: Long)
+  }
+
   // Keep the command only while it can commit. A receipt never needs a copy of the snapshot.
   final case class Submitted(command: Command, recoveryRevision: Option[Long])
   final case class Receipt(deadline: Long, forgetAt: Long, outcome: Either[Submitted, Result]) {
@@ -118,6 +124,8 @@ private[ownership] object StorageMachine {
       }
     }
 
+    private def canAdmit: Boolean = receipts.size < limits.operations && lastOperation < Long.MaxValue
+
     def admit(command: Command): (State, Either[Rejection, OperationId]) = {
       require(command != null && command.valid)
       val size = command match {
@@ -125,7 +133,7 @@ private[ownership] object StorageMachine {
         case Write(_, _, _, bytes) => bytes.size
         case _                     => 0
       }
-      if (size > limits.bytesPerPage || receipts.size >= limits.operations || lastOperation == Long.MaxValue)
+      if (size > limits.bytesPerPage || !canAdmit)
         (this, Left(Rejection.Capacity))
       else {
         val id       = OperationId(store, lastOperation + 1)
@@ -157,6 +165,16 @@ private[ownership] object StorageMachine {
     }
 
     def live(lease: Lease): Boolean = epochs.get(lease).exists(now < _)
+
+    /** Inspect only the page identity and eligibility before opening a guard. */
+    def guardedSource(lease: Lease, page: PageRef): Option[GuardedSource] =
+      if (!live(lease) || !canAdmit) None
+      else pages.get(page.key).collect {
+        case Fresh(`page`, deadline, _) if now < deadline && pages.size - index.unclaimed < limits.views =>
+          GuardedSource.Initial
+        case Retained(`page`, revision, _, deadline) if now < deadline && revision < Long.MaxValue =>
+          GuardedSource.Recovery(revision)
+      }
 
     private def current(owner: Owner): Option[Owned] =
       pages.get(owner.page.key).collect { case row: Owned if row.owner == owner && live(owner.lease) => row }

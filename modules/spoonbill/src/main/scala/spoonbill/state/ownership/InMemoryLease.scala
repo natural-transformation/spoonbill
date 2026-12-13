@@ -261,6 +261,21 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
   def recover[A](page: PageRef, onCrash: Retention)(use: View => F[A]): F[Either[Rejection, A]] =
     scoped(Command.Recover(lease, page, onCrash), onCrash)(use)
 
+  private[ownership] def guarded(ref: PageRef, retention: Retention): Option[GuardedPage[F]] =
+    if (!running) None
+    else store.guardedSource(lease, ref).map { source =>
+      new GuardedPage[F] {
+        private val slot = new Acquisition
+        val page: PageRef = ref
+        val recovering: Boolean = source != StorageMachine.GuardedSource.Initial
+        def acquire(): F[Either[Rejection, StateManager[F]]] = F.delay {
+          slot.take(store.acquireGuarded(lease, ref, retention, source)).map(store.manager[F](_))
+        }
+        def live: F[Boolean] = F.delay(slot.live)
+        def release(): F[Unit] = F.delay(failClosed(slot.finish(retention)))
+      }
+    }
+
   /**
    * Some effects can run the finalizer before acquisition finishes. Close
    * and acquire under one lock, without running caller code there. An
@@ -268,20 +283,24 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
    */
   private final class Acquisition {
     private var closed = false
+    private var started = false
     private var held   = Option.empty[Owner]
 
-    def take(command: Command.Claim | Command.Recover): Either[Rejection, Owner] = synchronized {
-      if (closed || !running) Left(Rejection.Lost)
-      else store.acquire(command) match {
-        case Result.Claimed(owner, _) =>
-          held = Some(owner)
-          Right(owner)
-        case Result.Rejected(reason) => Left(reason)
-        case _                       => throw new IllegalStateException("Unexpected local acquisition result")
+    def take(acquire: => Result): Either[Rejection, Owner] = synchronized {
+      if (closed || started || !running) Left(Rejection.Lost)
+      else {
+        started = true
+        acquire match {
+          case Result.Claimed(owner, _) =>
+            held = Some(owner)
+            Right(owner)
+          case Result.Rejected(reason) => Left(reason)
+          case _                       => throw new IllegalStateException("Unexpected local acquisition result")
+        }
       }
     }
 
-    def admitted(owner: Owner): Boolean = synchronized(!closed && store.active(owner))
+    def live: Boolean = synchronized(!closed && held.exists(owner => store.active(owner)))
 
     def finish(policy: Retention): Unit = synchronized {
       if (!closed) {
@@ -297,11 +316,11 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
   )(use: View => F[A]): F[Either[Rejection, A]] = F.delayAsync {
     val slot = new Acquisition
     F.guarantee(
-      F.flatMap(F.delay(slot.take(command))) {
+      F.flatMap(F.delay(slot.take(store.acquire(command)))) {
         case Left(reason) => F.pure[Either[Rejection, A]](Left(reason))
         case Right(owner) => F.delayAsync {
           // A continuation can resume after cancellation, shutdown or expiry.
-          if (slot.admitted(owner)) F.map(use(new View(owner, slot)))(value => Right(value): Either[Rejection, A])
+          if (slot.live) F.map(use(new View(owner, slot)))(value => Right(value): Either[Rejection, A])
           else F.pure[Either[Rejection, A]](Left(Rejection.Lost))
         }
       }

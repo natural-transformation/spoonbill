@@ -52,7 +52,9 @@ class GuardedSessionMachineSpec extends AnyFlatSpec with Matchers {
     val admission  = step(components, Event.Finished(Stage.StopComponents))._1
     admission.cleanup shouldBe Cleanup.Running(Stage.DenyAndStopIdle)
     val denied   = step(admission, Event.Deny)._1
-    val ready    = step(denied, Event.Finished(Stage.DenyAndStopIdle))._1
+    val release  = step(denied, Event.Finished(Stage.DenyAndStopIdle))._1
+    release.cleanup shouldBe Cleanup.Running(Stage.ReleasePage)
+    val ready    = step(release, Event.Finished(Stage.ReleasePage))._1
     val frontend = step(ready, Event.Finished(Stage.RejectReady))._1
     val draining = step(frontend, Event.Finished(Stage.CloseFrontend))._1
     draining.cleanup shouldBe Cleanup.Running(Stage.DrainWrites)
@@ -69,6 +71,21 @@ class GuardedSessionMachineSpec extends AnyFlatSpec with Matchers {
     val done = step(attachment, Event.Finished(Stage.ReleaseAttachment))._1
     done.cleanup shouldBe Cleanup.Done
     step(done, Event.BeginCleanup) shouldBe (done, Command.None)
+  }
+
+  it should "let a setup deadline signal once and ignore it after attachment or cleanup" in {
+    val claimed = step(State(), Event.Claim)._1
+    val (expired, command) = step(claimed, Event.SetupExpired)
+    command shouldBe Command.Signal
+    signalled(expired) shouldBe true
+    val (published, accepted) = step(claimed, Event.PublishPage)
+    accepted shouldBe Command.Published
+    for (state <- List(State(), expired, published, step(claimed, Event.BeginCleanup)._1)) {
+      step(state, Event.SetupExpired) shouldBe (state, Command.None)
+      step(state, Event.PublishPage) shouldBe (state, Command.None)
+    }
+    val denied = step(claimed, Event.Deny)._1
+    step(denied, Event.PublishPage) shouldBe (denied, Command.None)
   }
 
   it should "never retry cleanup after an unisolated failure or release the attachment by skipping a stage" in {

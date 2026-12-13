@@ -166,4 +166,12 @@ private[spoonbill] final class InMemoryPageStore[F[_]] private (
 
   def recover[A](page: PageRef, onCrash: Retention)(run: View => F[A]): F[Either[Rejection, A]] =
     use(_.recover(page, onCrash)(run))
+
+  /** Observe the exact eligible page without acquiring it. A guard opened
+    * against this observation cannot follow a replacement epoch.
+    */
+  def guarded(page: PageRef, retention: Retention): F[Option[GuardedPage[F]]] = F.delay {
+    require(page != null && retention != null && retention.valid)
+    current.get().flatMap(_.guarded(page, retention))
+  }
 }

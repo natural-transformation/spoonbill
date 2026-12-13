@@ -25,6 +25,8 @@ import spoonbill.server.{
 }
 import spoonbill.state.{StateDeserializer, StateManager, StateSerializer, StateStorage}
 import spoonbill.state.javaSerialization.*
+import spoonbill.state.ownership.{GuardedPage, InMemoryLease, InMemoryPageStore, InMemoryStateRepository, PageStoreClock}
+import spoonbill.state.ownership.StorageProtocol.{Limits, Millis, PageRef, Rejection, Retention}
 import spoonbill.testExecution.defaultExecutor
 import spoonbill.web.{PathAndQuery, Request}
 
@@ -59,6 +61,155 @@ class SessionLifetimeSpec extends AnyFlatSpec with Matchers {
     def debug(message: String, a: Any): Unit = ()
     def debug(message: String, a: Any, b: Any): Unit = ()
     def debug(message: String, a: Any, b: Any, c: Any): Unit = ()
+  }
+
+  private final class Pause {
+    val entered = Promise[Unit]()
+    private val permit = Promise[Unit]()
+    def hold(): Future[Unit] = {
+      entered.success(())
+      permit.future
+    }
+    def resume(): Unit = { permit.trySuccess(()); () }
+  }
+
+  for (afterCommit <- List(false, true)) {
+    val phase = if (afterCommit) "after" else "before"
+    "Guarded page retirement" should s"release storage while a write waits $phase commit and keep the attachment until teardown" in {
+      val reporter = new RecordingReporter
+      val clock = new PageStoreClock(
+        Limits(Millis(10000), Millis(30000), Millis(1000), Millis(5000), 2, 4, 4, 64, 8, 4096)
+      )
+      val localTimer = new clock.Timer
+      val peerTimer  = new clock.Timer
+      def open(timer: clock.Timer) = InMemoryPageStore.open[Future](
+        clock.store, InMemoryLease.Settings(Millis(5000), 4), timer, reporter = reporter
+      ).toOption.get
+      val pages = open(localTimer)
+      val peer  = open(peerTimer)
+      val keep  = Retention.KeepFor(Millis(30000))
+      val qsid  = Qsid.of("lifetime", phase)
+      def render(id: Qsid) = await(pages.render(id.viewKey, 7, Millis(30000))(Future.successful)).toOption.get
+      val writePause = new Pause
+      val closePause = new Pause
+      val destroyPause = new Pause
+      val armed = new AtomicBoolean()
+      val committed = Promise[Unit]()
+
+      def delayed(manager: StateManager[Future]): StateManager[Future] = new StateManager[Future] {
+        def read[T: StateDeserializer](id: Id): Future[Option[T]] = manager.read[T](id)
+        def delete(id: Id): Future[Unit] = manager.delete(id)
+        def snapshot: Future[StateManager.Snapshot] = manager.snapshot
+        def write[T: StateSerializer](id: Id, value: T): Future[Unit] = {
+          def commit = manager.write(id, value)
+          if (id != Id.TopLevel || !armed.compareAndSet(true, false)) commit
+          else {
+            val result = if (afterCommit) commit else writePause.hold().flatMap(_ => commit)
+            committed.completeWith(result)
+            if (afterCommit) result.flatMap(_ => writePause.hold()) else result
+          }
+        }
+      }
+
+      val control = new SessionAccessControl[Future, Int] {
+        def authorizeHttp(request: Request.Head, state: Int): Future[Unit] = Future.unit
+        def open(qsid: Qsid, request: Request.Head, connection: ConnectionId): Future[SessionGuard[Future, Int]] =
+          Future.successful(new SessionGuard[Future, Int] {
+            val applicationStateInitialization = ApplicationStateInitialization.Retained[Future]()
+            def authorize(state: Int): Future[Unit] = Future.unit
+            def connected(state: Int): Future[Int] = Future.successful(state)
+            def close(): Future[Unit] = closePause.hold()
+          })
+      }
+      val config = SpoonbillServiceConfig[Future, Int, Unit](
+        stateLoader = (_, _) => fail("A fresh page already has a baseline"),
+        reporter = reporter,
+        document = state => Html(body(div(state.toString))),
+        sessionMode = SessionMode.CustomGuard(control),
+        extensions = List(Extension.pure[Future, Int, Unit]("record")(_ =>
+          Extension.Handlers[Future, Int, Unit](onDestroy = _ => destroyPause.hold())))
+      )
+      val drain = new DrainTiming
+      val service = new SessionsService(config, new PageService(config), drainTiming = Some(drain))
+      val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
+      val incoming = Queue[Future, String]()
+      val contender = ConnectionId.fromUuid(new java.util.UUID(0, 1))
+      try {
+        val ref = render(qsid)
+        val original = await(pages.guarded(ref, keep)).get
+        val page = new GuardedPage[Future] {
+          def page: PageRef = original.page
+          def recovering: Boolean = original.recovering
+          def acquire(): Future[Either[Rejection, StateManager[Future]]] = original.acquire().map(_.map(delayed))
+          def live: Future[Boolean] = original.live
+          def release(): Future[Unit] = original.release()
+        }
+        val other = await(pages.guarded(render(Qsid.of("lifetime", "other")), keep)).get
+        val sibling = await(other.acquire()).toOption.get
+        val attached = await(new GuardedSessionLifecycle(service, qsid, request, incoming.stream, control,
+          Right(page), None, None).start()).asInstanceOf[SessionStart.Attached[Future]]
+        val app = await(service.getApp(qsid)).get
+        armed.set(true)
+        val pending = app.topLevelComponentInstance.browserAccess.transitionForce(_ + 1)
+        await(writePause.entered.future)
+        await(page.live) shouldBe true
+        val retiring = attached.release()
+        await(drain.scheduled.future)
+        await(page.live) shouldBe false
+        // Inspect the retained state on the peer before the diagnostic fires.
+        // Storage recovery alone grants neither guard authority nor a local attachment.
+        val recovery = await(peer.guarded(ref, keep)).get
+        recovery.recovering shouldBe true
+        val recovered = await(recovery.acquire()).toOption.get
+        await(recovered.read[Int](Id.TopLevel)) shouldBe Some(if (afterCommit) 8 else 7)
+        await(recovered.write(Id.TopLevel, 99))
+        await(drain.fire())
+        await(drain.fire())
+        reporter.warnings.asScala.toVector shouldBe
+          Vector("event=guarded_cleanup_stalled stage=DrainWrites threshold_ms=10000 attachment_fenced=true")
+        await(attached.release())
+        retiring.isCompleted shouldBe false
+        closePause.entered.isCompleted shouldBe false
+        service.claimAttachment(qsid, contender) shouldBe false
+
+        clock.now = 9000
+        localTimer.fire()
+        peerTimer.fire()
+        clock.now = 10000
+        await(sibling.write(Id.TopLevel, 42))
+        await(sibling.read[Int](Id.TopLevel)) shouldBe Some(42)
+        writePause.resume()
+        if (afterCommit) await(committed.future)
+        else intercept[InMemoryStateRepository.Rejected](await(committed.future)).reason shouldBe Rejection.Lost
+        await(closePause.entered.future)
+        drain.cancelled.get() shouldBe true
+        destroyPause.entered.isCompleted shouldBe false
+        service.claimAttachment(qsid, contender) shouldBe false
+        closePause.resume()
+        await(destroyPause.entered.future)
+        retiring.isCompleted shouldBe false
+        service.claimAttachment(qsid, contender) shouldBe false
+        destroyPause.resume()
+        await(retiring)
+        await(pending.recover {
+          case _: SessionAccessDenied => ()
+          case error: InMemoryStateRepository.Rejected if error.reason == Rejection.Lost => ()
+        })
+        await(service.getApp(qsid)) shouldBe None
+        service.claimAttachment(qsid, contender) shouldBe true
+        service.releaseAttachment(qsid, contender)
+        await(recovered.read[Int](Id.TopLevel)) shouldBe Some(99)
+        await(recovery.release())
+        await(other.release())
+      } finally {
+        writePause.resume()
+        closePause.resume()
+        destroyPause.resume()
+        await(incoming.close())
+        pages.close()
+        peer.close()
+      }
+    }
   }
 
   for ((holdWrite, failWrite) <- List((true, false), (true, true), (false, false))) {
