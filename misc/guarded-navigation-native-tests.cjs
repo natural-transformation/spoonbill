@@ -57,6 +57,13 @@ async function exercise(browser, engine, scenario, round) {
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
     await control(context, 'arm');
     if (owned) {
+      async function editChild() {
+        assert.equal(await page.locator('#color').textContent(), '(0,0,0)');
+        await page.locator('#color').click();
+        await page.waitForFunction(() => document.querySelector('#color')?.textContent === '(255,0,0)');
+      }
+      phase = 'owned-child-edit';
+      await editChild();
       phase = 'owned-recovery';
       const ref = await page.evaluate(() => {
         window.fixtureDocument = true;
@@ -73,6 +80,9 @@ async function exercise(browser, engine, scenario, round) {
       assert.deepEqual(sockets.map(socket => socket.render), [ref, ref]);
       assert.deepEqual(sockets.map(socket => socket.epochs), [['0'], ['1']]);
       assert.equal(page.url(), origin + '/stage/1');
+      // The committed route survives. Children belong to the newly built view.
+      phase = 'recovered-child-edit';
+      await editChild();
       await page.getByRole('button', {name: 'Record stage', exact: true}).click();
       const status = await control(context, 'await-click');
       const handlers = status.events.filter(event => event.kind === 'handler');

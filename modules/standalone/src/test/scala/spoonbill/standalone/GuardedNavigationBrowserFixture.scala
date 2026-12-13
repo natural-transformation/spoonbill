@@ -9,7 +9,7 @@ import java.util.concurrent.{Executors, TimeUnit, TimeoutException}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
-import spoonbill.{Context, Qsid, Router}
+import spoonbill.{Component, Context, Qsid, Router}
 import spoonbill.core.auth.BrowserPolicy
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.core.security.Versions.ViewOwnershipEpoch
@@ -81,6 +81,10 @@ object GuardedNavigationBrowserFixture {
       }
       private val context = Context[Future, Int, Any]
       import context.*
+      // The RGB state from the component example, with a deterministic edit.
+      private val color = Component[Future, (Int, Int, Int), Unit, Unit]((0, 0, 0), "color") { (child, _, rgb) =>
+        button(id := "color", rgb.toString, child.event("click")(_.transition(_ => (255, 0, 0))))
+      }
       private val config = SpoonbillServiceConfig[Future, Int, Any](
         stateLoader = StateLoader.default(0),
         delayedRender = 2.seconds,
@@ -99,6 +103,7 @@ object GuardedNavigationBrowserFixture {
           }
           Html(head(title("Guarded navigation fixture")), body(
             p(id := "stage", stage.toString),
+            Option.when(owned)(div(color(()))).toList,
             button(id := "next", "Next", event("click")(access => access.transition(_ => 1))),
             button(id := "record", "Record stage", event("click")(access => access.state.map { current =>
               record(s"""{"kind":"handler","renderedStage":$stage,"currentStage":$current,"renders":${renders.get()},"patches":${patches.get()}}""")

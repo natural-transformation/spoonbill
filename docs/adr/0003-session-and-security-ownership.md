@@ -41,6 +41,10 @@ The internal [guarded page path](../state-storage-ownership-design.md#guarded-re
 implements this exception. A fresh page needs a successful guard opening
 before claim. Recovery of a retained page needs an independent resume
 decision and a guard epoch for the full document reset.
+That recovery takes the committed root and initializes children afresh.
+The address of a child cannot identify its replacement after a parent edit
+commits ahead of rendering. See [component state on recovery](../state-storage-ownership-design.md#component-state-on-recovery)
+for the effect on edits held only in a child.
 
 Legacy retirement remains a separate protocol: disconnection is not retirement,
 and rollback and disconnected-watcher retirement have different restoration
