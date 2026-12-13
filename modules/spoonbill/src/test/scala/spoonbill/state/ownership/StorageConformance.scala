@@ -349,6 +349,36 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
     db.second.read(next, None) shouldBe ReadResult.Snapshot(current, Map(Id.TopLevel -> initial))
   }
 
+  it should "reset children only at a successful root-only recovery and never on replay" in {
+    val db = open(limits.copy(nodesPerPage = 2, bytesPerPage = 3))
+    val lease = db.first.register()
+    val page = db.first.publish()
+    val child = Id("1_2")
+    val (first, original) = claimed(db.first.send(Claim(lease, page, keep)))
+    db.first.send(Write(first, original, child, edit)) shouldBe Changed(original + 1)
+    db.first.send(Release(first, keep)) shouldBe Released
+    val rootOnly = Recover(lease, page, keep, RecoveryScope.RootOnly)
+    val cancelled = db.first.queue(rootOnly)
+    db.first.cancel(cancelled) shouldBe Rejected(Rejection.Cancelled)
+    val stale = db.first.queue(rootOnly)
+    val (second, full) = claimed(db.second.send(Recover(lease, page, keep)))
+    db.second.send(Release(second, keep)) shouldBe Released
+    db.first.commit(stale) shouldBe Rejected(Rejection.Stale)
+    val (third, retained) = claimed(db.first.send(Recover(lease, page, keep)))
+    retained shouldBe full + 1
+    db.second.read(third, None) shouldBe ReadResult.Snapshot(retained, Map(Id.TopLevel -> initial, child -> edit))
+    db.first.send(Release(third, keep)) shouldBe Released
+
+    val recovery = db.first.queue(rootOnly)
+    val (next, revision) = claimed(db.second.commit(recovery))
+    revision shouldBe retained + 1
+    db.second.read(next, Some(retained)) shouldBe ReadResult.Snapshot(revision, Map(Id.TopLevel -> initial))
+    val replacement = Id("1_3")
+    db.first.send(Write(next, revision, replacement, edit)) shouldBe Changed(revision + 1)
+    db.second.commit(recovery) shouldBe Claimed(next, revision)
+    db.first.read(next, None) shouldBe ReadResult.Snapshot(revision + 1, Map(Id.TopLevel -> initial, replacement -> edit))
+  }
+
   it should "refuse an earlier recovery after a second retirement of the same page with no intervening edit" in {
     val db    = open(limits)
     val lease = db.first.register()

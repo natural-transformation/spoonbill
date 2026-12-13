@@ -117,6 +117,11 @@ private[spoonbill] object StorageProtocol {
     }
   }
 
+  /** Component addresses identify nodes within a live view. A new component
+    * tree can safely adopt only the root unless it can verify child identities.
+    */
+  enum RecoveryScope { case AllNodes, RootOnly }
+
   enum Command {
     case Register(instance: InstanceId)
     case Renew(lease: Lease)
@@ -124,7 +129,7 @@ private[spoonbill] object StorageProtocol {
     case Publish(render: RenderToken, state: Vector[Byte], freshFor: Millis)
     case Abort(render: RenderToken)
     case Claim(lease: Lease, page: PageRef, onCrash: Retention)
-    case Recover(lease: Lease, page: PageRef, onCrash: Retention)
+    case Recover(lease: Lease, page: PageRef, onCrash: Retention, scope: RecoveryScope = RecoveryScope.AllNodes)
     case Write(owner: Owner, expectedRevision: Long, node: Id, bytes: Vector[Byte])
     case Delete(owner: Owner, expectedRevision: Long, node: Id)
     // Retire the current revision, including a write whose reply has not arrived.
@@ -139,7 +144,8 @@ private[spoonbill] object StorageProtocol {
       case Publish(render, state, freshFor) => render != null && state != null && freshFor != null
       case Abort(render)                    => render != null
       case Claim(lease, page, policy)       => lease != null && page != null && policy != null && policy.valid
-      case Recover(lease, page, policy)     => lease != null && page != null && policy != null && policy.valid
+      case Recover(lease, page, policy, scope) =>
+        lease != null && page != null && policy != null && policy.valid && scope != null
       case Write(owner, revision, node, bytes) =>
         owner != null && revision > 0 && node != null && bytes != null
       case Delete(owner, revision, node) => owner != null && revision > 0 && node != null

@@ -45,6 +45,7 @@ class StorageMachineSpec extends StorageConformance {
     intercept[IllegalArgumentException](PageRef(store, viewKey, 0))
     intercept[IllegalArgumentException](Owner(page, lease.copy(store = StoreId(new UUID(2, 0))), 1))
     intercept[IllegalArgumentException](db.first.admit(Command.Claim(lease, page, Retention.KeepFor(null))))
+    intercept[IllegalArgumentException](db.first.admit(Command.Recover(lease, page, Retention.Discard, null)))
     intercept[IllegalArgumentException](settings.copy(operations = 0))
     intercept[IllegalArgumentException](Millis(0))
     intercept[IllegalArgumentException](Millis(Long.MaxValue))

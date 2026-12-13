@@ -10,7 +10,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
-import spoonbill.{Extension, Qsid}
+import spoonbill.{Component, Context, Extension, Qsid}
 import spoonbill.core.auth.BrowserPolicy
 import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.core.security.Identifiers.ConnectionId
@@ -20,7 +20,7 @@ import spoonbill.effect.{Effect, Queue, Scheduler, Stream}
 import spoonbill.internal.TimerTestSupport.{Reports, Worker}
 import spoonbill.server.*
 import spoonbill.server.internal.BadRequestException
-import spoonbill.state.{IdGenerator, StateDeserializer, StateStorage}
+import spoonbill.state.{IdGenerator, StateDeserializer, StateManager, StateStorage}
 import spoonbill.state.javaSerialization.*
 import spoonbill.state.ownership.{GuardedPage, InMemoryLease, InMemoryPageStore, InMemoryStateRepository, PageStoreClock}
 import spoonbill.state.ownership.StorageProtocol.*
@@ -314,6 +314,78 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
       resumes.get() shouldBe 3
       opens.get() shouldBe 1
     } finally await(recovered.release())
+  }
+
+  it should "recover the committed root without giving the old child's state to its replacement" in withHost() { host =>
+    val ctx = Context[Future, Int, Unit]
+    import ctx.*
+    val loaded = Promise[String]()
+    var previous = Vector.empty[String]
+    var replacement = Vector.empty[String]
+    val old = new Component[Future, String, Unit, Unit]((_: Unit) => loaded.future) {
+      def render(parameters: Unit, state: String): context.Node = {
+        previous :+= state
+        div(state)
+      }
+    }
+    val next = Component[Future, String, Unit, Unit]("fresh", "replacement") { (_, _, state) =>
+      replacement :+= state
+      div(state)
+    }
+    val config = host.config.copy(document = root => {
+      val child = if (root < 9) old else next
+      Html(body(child(())))
+    })(host.worker)
+    val keep = Retention.KeepFor(Millis(30000))
+    def sessions(pages: InMemoryPageStore[Future]) =
+      new SessionsService(config, new PageService(config), idleTiming = Some(host.time.idle),
+        guardedPages = Some(new ManagedPageService.GuardedPages(pages, keep)))
+
+    val slot = await(host.pages.guarded(host.ref, keep)).get
+    val acquired = Promise[StateManager[Future]]()
+    val observed = new GuardedPage[Future] {
+      export slot.{page, recovering, live, release}
+      def acquire() = slot.acquire().map { result =>
+        result.foreach(acquired.success)
+        result
+      }
+    }
+    val first = new GuardedSessionLifecycle(sessions(host.pages), qsid, host.request, host.input.stream,
+      host, Right(observed), None, None, Some(host.pages)).start()
+    val attached = host.drainAndAwait(first).asInstanceOf[SessionStart.Attached[Future]]
+    try {
+      loaded.success("old editor")
+      host.worker.drain()
+      previous should contain("old editor")
+      // Commit the parent change without delivering its render notification.
+      // Retirement now precedes removal of the child at the same DOM address.
+      await(await(acquired.future).write(avocet.Id.TopLevel, 9))
+      replacement shouldBe empty
+    } finally host.drainAndAwait(attached.release())
+
+    val request = host.request.withParam("__spoonbill_location", "/")
+    val recovered = host.drainAndAwait(sessions(host.peer).createAppIfNeeded(qsid, request,
+      Queue[Future, String]().stream, reference = Some(host.ref))).asInstanceOf[SessionStart.Attached[Future]]
+    try {
+      host.resumes.get() shouldBe 1
+      host.adopted.asScala.toList shouldBe List(7, 9)
+      replacement.distinct shouldBe Vector("fresh")
+    } finally host.drainAndAwait(recovered.release())
+  }
+
+  it should "deny recovery if the retained root cannot be decoded" in withHost() { host =>
+    host.drainAndAwait(host.attach().release())
+    given StateDeserializer[Int] = _ => None
+    val config = host.config.copy()(host.worker)
+    val pages = new ManagedPageService.GuardedPages(host.peer, Retention.Discard)
+    val service = new SessionsService(config, new PageService(config), guardedPages = Some(pages))
+    val request = host.request.withParam("__spoonbill_location", "/")
+    val attempt = service.createAppIfNeeded(qsid, request, Queue[Future, String]().stream, reference = Some(host.ref))
+    intercept[SessionAccessDenied](host.drainAndAwait(attempt))
+    host.resumes.get() shouldBe 1
+    host.adopted.asScala.toList shouldBe List(7)
+    host.closes.get() shouldBe 2
+    await(service.getApp(qsid)) shouldBe None
   }
 
   it should "refresh CSS and recover retained state under a new guard epoch in development mode" in {

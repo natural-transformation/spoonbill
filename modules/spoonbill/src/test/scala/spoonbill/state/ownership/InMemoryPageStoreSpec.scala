@@ -184,6 +184,33 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
     f.service.close()
   }
 
+  it should "recover the guarded root without exposing the old view's child bytes to a new component" in {
+    val f = new Fixture
+    val peer = f.peer()
+    val child = Id("1_2")
+    try {
+      val page = await(f.render()).toOption.get
+      val first = await(f.service.guarded(page, keep)).get
+      val original = await(first.acquire()).toOption.get
+      await(original.write(child, Array[Byte](2, 3, 4)))
+      await(original.write(Id.TopLevel, Array[Byte](5)))
+      val before = await(original.snapshot)
+      await(first.release())
+      val next = await(peer.guarded(page, keep)).get
+      val recovered = await(next.acquire()).toOption.get
+      await(recovered.read[Byte](Id.TopLevel)) shouldBe Some(5.toByte)
+      await(recovered.read[Byte](child)) shouldBe None
+      await(recovered.snapshot)[Byte](child) shouldBe None
+      before[Byte](child) shouldBe Some(2.toByte)
+      // Reusing the whole child budget must work even at the node and byte limits.
+      await(recovered.write(Id("1_3"), Array[Byte](6, 7, 8)))
+      await(next.release())
+    } finally {
+      peer.close()
+      f.service.close()
+    }
+  }
+
   it should "refuse an expired page before sweep and never switch to a replacement generation" in {
     val f = new Fixture
     val page = await(f.render()).toOption.get

@@ -16,12 +16,22 @@ private[spoonbill] object InMemoryStateRepository {
   }
 
   final class Rejected(val reason: Rejection) extends RuntimeException(s"State operation rejected: $reason")
+  final class UnreadableComponentState extends IllegalStateException("Cannot read stored component state")
 
-  private def decode[T: StateDeserializer](nodes: Nodes, node: Id): Option[T] =
-    nodes.get(node).flatMap(bytes => implicitly[StateDeserializer[T]].deserialize(bytes.toArray))
+  private def decode[T: StateDeserializer](nodes: Nodes, node: Id, requireRoot: Boolean): Option[T] = {
+    val stored = nodes.get(node)
+    val decoded = stored.flatMap(bytes => implicitly[StateDeserializer[T]].deserialize(bytes.toArray))
+    // Only a missing child can use its initializer. An unreadable child
+    // would otherwise restart its loader on every render it requests.
+    // Bootstrap needs root absence to choose reload or denial. Once live,
+    // the application must never substitute the original root for an edit.
+    val required = if (node == Id.TopLevel) requireRoot else stored.isDefined
+    if (required && decoded.isEmpty) throw new UnreadableComponentState
+    decoded
+  }
 
-  private def historical(nodes: Nodes): StateManager.Snapshot = new StateManager.Snapshot {
-    def apply[T: StateDeserializer](node: Id): Option[T] = decode[T](nodes, node)
+  private def historical(nodes: Nodes, requireRoot: Boolean): StateManager.Snapshot = new StateManager.Snapshot {
+    def apply[T: StateDeserializer](node: Id): Option[T] = decode[T](nodes, node, requireRoot)
   }
 }
 
@@ -65,9 +75,9 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
     transaction { before =>
       // An expired service must not consume the last slot a restart needs.
       val allowed = command match {
-        case Command.Register(_)          => true
-        case Command.Claim(lease, _, _)   => before.live(lease)
-        case Command.Recover(lease, _, _) => before.live(lease)
+        case Command.Register(_)             => true
+        case Command.Claim(lease, _, _)      => before.live(lease)
+        case Command.Recover(lease, _, _, _) => before.live(lease)
       }
       if (allowed) submit(before, command) else (before, Result.Rejected(Rejection.Lost))
     }
@@ -85,7 +95,9 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
     else if (!before.guardedSource(lease, page).contains(expected)) (before, Result.Rejected(Rejection.Stale))
     else expected match {
       case GuardedSource.Initial     => submit(before, Command.Claim(lease, page, retention))
-      case GuardedSource.Recovery(_) => submit(before, Command.Recover(lease, page, retention))
+      // The guard authorizes a rebuilt document. A child at the same DOM
+      // address can belong to a different component, even with the same codec.
+      case GuardedSource.Recovery(_) => submit(before, Command.Recover(lease, page, retention, RecoveryScope.RootOnly))
     }
   }
 
@@ -157,16 +169,16 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
    * Overlapping writes take effect in commit order, even when a serializer
    * that started earlier finishes later. Release never waits for a codec.
    */
-  def manager[F[_]](owner: Owner)(using F: Effect[F]): StateManager[F] = new StateManager[F] {
+  def manager[F[_]](owner: Owner, requireRoot: Boolean = false)(using F: Effect[F]): StateManager[F] = new StateManager[F] {
     private def current(): Nodes = query(_.read(owner, None)) match {
       case ReadResult.Snapshot(_, nodes) => nodes
       case ReadResult.Lost               => throw new Rejected(Rejection.Lost)
       case ReadResult.Unchanged(_)       => throw new IllegalStateException("Missing requested snapshot")
     }
 
-    def snapshot: F[StateManager.Snapshot] = F.delay(historical(current()))
+    def snapshot: F[StateManager.Snapshot] = F.delay(historical(current(), requireRoot))
 
-    def read[T: StateDeserializer](node: Id): F[Option[T]] = F.delay(decode[T](current(), node))
+    def read[T: StateDeserializer](node: Id): F[Option[T]] = F.delay(decode[T](current(), node, requireRoot))
 
     private def edit(node: Id, bytes: Option[Vector[Byte]]): Unit = {
       require(node != null)

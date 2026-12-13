@@ -141,8 +141,8 @@ private[ownership] object StorageMachine {
         // A recovery delayed across a second retention of this generation must
         // not claim that later snapshot, even under the same instance lease.
         val expected = command match {
-          case Recover(_, page, _) => pages.get(page.key).collect { case Retained(`page`, rev, _, _) => rev }
-          case _                   => None
+          case Recover(_, page, _, _) => pages.get(page.key).collect { case Retained(`page`, rev, _, _) => rev }
+          case _                      => None
         }
         val ticket = Receipt(deadline, deadline + limits.retryFor.value, Left(Submitted(command, expected)))
         (copy(lastOperation = id.value, receipts = receipts.updated(id, ticket)), Right(id))
@@ -214,9 +214,9 @@ private[ownership] object StorageMachine {
       case Abort(render)                    => abort(render)
 
       case Claim(lease, page, onCrash) =>
-        acquire(id, lease, page, onCrash, recover = false, None)
-      case Recover(lease, page, onCrash) =>
-        acquire(id, lease, page, onCrash, recover = true, submitted.recoveryRevision)
+        acquire(id, lease, page, onCrash, None, None)
+      case Recover(lease, page, onCrash, scope) =>
+        acquire(id, lease, page, onCrash, Some(scope), submitted.recoveryRevision)
       case Write(owner, revision, node, bytes) =>
         mutate(owner, Some(revision), node, Some(bytes))
       case Delete(owner, revision, node) =>
@@ -297,7 +297,7 @@ private[ownership] object StorageMachine {
       lease: Lease,
       page: PageRef,
       onCrash: Retention,
-      recover: Boolean,
+      recovery: Option[RecoveryScope],
       expected: Option[Long]
     ): (State, Result) = {
       def own(nodes: Nodes, revision: Long): (State, Result) = {
@@ -313,15 +313,24 @@ private[ownership] object StorageMachine {
           if (current.store != page.store) reject(Rejection.Stale)
           else if (!StorageFence.canClaim(current.generation, page.generation, now, deadline))
             reject(if (current.generation != page.generation) Rejection.Stale else Rejection.Expired)
-          else if (recover) reject(Rejection.NotRetained)
+          else if (recovery.isDefined) reject(Rejection.NotRetained)
           else if (pages.size - index.unclaimed >= limits.views) reject(Rejection.Capacity)
           else own(Map(Id.TopLevel -> state), 1L)
         case Some(Retained(`page`, revision, nodes, deadline)) =>
-          if (!recover) reject(Rejection.NotFresh)
-          else if (now >= deadline) reject(Rejection.Expired)
-          else if (!expected.contains(revision)) reject(Rejection.Stale)
-          else if (revision == Long.MaxValue) reject(Rejection.Capacity)
-          else own(nodes, revision + 1)
+          recovery match {
+            case None => reject(Rejection.NotFresh)
+            case Some(_) if now >= deadline => reject(Rejection.Expired)
+            case Some(_) if !expected.contains(revision) => reject(Rejection.Stale)
+            case Some(_) if revision == Long.MaxValue => reject(Rejection.Capacity)
+            case Some(scope) =>
+              // Select nodes in the commit that changes owner and revision.
+              // A stale request or replay must never clear new edits.
+              val baseline: Nodes = scope match {
+                case RecoveryScope.AllNodes => nodes
+                case RecoveryScope.RootOnly => nodes.get(Id.TopLevel).map(value => Map(Id.TopLevel -> value)).getOrElse(Map.empty)
+              }
+              own(baseline, revision + 1)
+          }
         case Some(row: Owned) if row.owner.page == page => reject(Rejection.AlreadyOwned)
         case Some(Rendering(render, _)) if render.page == page => reject(Rejection.NotFresh)
         case _ => reject(Rejection.Stale)
