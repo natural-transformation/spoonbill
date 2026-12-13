@@ -157,7 +157,9 @@ final class Frontend[F[_]: Effect](
     if (Connection.closed(connection)) throw new SessionAccessDenied
   }
 
-  private[spoonbill] def authorizeInteraction(): F[Unit] = authorizeWith(authorize)
+  // An unguarded page may still have an owner check. This must not grant
+  // access to any of the guarded frontend operations.
+  private[spoonbill] def authorizeInteraction(): F[Unit] = authorizeWith(authorize.orElse(beforeUserCallback))
 
   /** Whether the view starts application work: false once closed, replaced or retired. */
   private[spoonbill] def interactionIsLive: Boolean = Connection.admitsWork(connection)
@@ -410,21 +412,29 @@ final class Frontend[F[_]: Effect](
     staleResult: () => Option[A],
     obsoleteResult: Option[A] = None
   ): F[A] =
-    if (!guarded) Effect[F].delay(interactionIsLive).flatMap {
-      // A view that was closed or retired starts nothing: a browser callback
-      // is dropped, and a user action is denied (the code review of
-      // 2026-11-24).
-      case false => obsoleteResult.fold(Effect[F].fail[A](new SessionAccessDenied))(Effect[F].pure(_))
-      case true =>
-        obsoleteResult match {
-          // A browser callback of a view that resumes is checked against its
-          // published revision right before it runs, as a DOM event is.
-          case Some(discarded) if Connection.checkedBeforeRun(resumes, browserInput = true) =>
-            checkRenderRevision(expectedRevision, ObsoleteRevision.Discard)
-              .flatMap(_ => Effect[F].delayAsync(operation))
-              .recover { case ObsoleteBrowserEvent => discarded }
-          case _ => Effect[F].delayAsync(operation)
-        }
+    if (!guarded) {
+      // Check the owner before selecting the revision. A newer render or
+      // retirement may win while that effect is suspended.
+      val admitted = beforeUserCallback match {
+        case None        => Effect[F].delay(interactionIsLive)
+        case Some(check) =>
+          Effect[F].delayAsync(check())
+            .recoverF { case error => close().flatMap(_ => Effect[F].fail[Unit](error)) }
+            .flatMap(_ => Effect[F].delay(interactionIsLive))
+      }
+      admitted.flatMap {
+        // A closed or retired view drops a browser callback and denies a user action.
+        case false => obsoleteResult.fold(Effect[F].fail[A](new SessionAccessDenied))(Effect[F].pure(_))
+        case true =>
+          obsoleteResult match {
+            // Check the published revision right before the callback runs.
+            case Some(discarded) if Connection.checkedBeforeRun(resumes, browserInput = true) =>
+              checkRenderRevision(expectedRevision, ObsoleteRevision.Discard)
+                .flatMap(_ => Effect[F].delayAsync(operation))
+                .recover { case ObsoleteBrowserEvent => discarded }
+            case _ => Effect[F].delayAsync(operation)
+          }
+      }
     }
     else
       Effect[F].promise[A] { callback =>

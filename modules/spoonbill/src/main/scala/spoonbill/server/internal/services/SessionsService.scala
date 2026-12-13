@@ -17,12 +17,15 @@
 package spoonbill.server.internal.services
 
 import java.util.UUID
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
+import scala.collection.concurrent.TrieMap
+import scala.concurrent.ExecutionContext
 import scala.concurrent.duration.*
 import spoonbill.Qsid
 import spoonbill.effect.{AsyncTable, Effect, Scheduler, Stream}
 import spoonbill.effect.syntax.*
-import spoonbill.internal.{ApplicationInstance, ExtensionRuntime}
+import spoonbill.internal.{ApplicationInstance, DevMode, ExtensionRuntime}
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.{
   SessionAccessControl,
@@ -32,6 +35,8 @@ import spoonbill.server.{
 }
 import spoonbill.server.internal.Cookies
 import spoonbill.state.{PresentationStore, StateDeserializer, StateSerializer, StateStorage}
+import spoonbill.state.ownership.{InMemoryPageStore, InMemoryStateRepository}
+import spoonbill.state.ownership.StorageProtocol.{Millis, PageRef}
 import spoonbill.web.{PathAndQuery, Request}
 import spoonbill.web.Request.Head
 
@@ -45,16 +50,29 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
   nanoTime: () => Long = () => System.nanoTime(),
   drainTiming: Option[SessionsService.RequiredTiming[F]] = None,
   // The storage that the service makes for a custom guard that brings none. Only tests pass it.
-  ownStorage: Option[StateStorage.DefaultStateStorage[F, S]] = None
+  ownStorage: Option[StateStorage.DefaultStateStorage[F, S]] = None,
+  pageStore: Option[InMemoryPageStore[F]] = None
 ) {
 
   private[services] val reporter = SessionReporter(config.reporter)
   import reporter.Implicit
 
+  // The owner fiber, component drain and bounded cleanup must all be able
+  // to resume when the application executor has stopped accepting tasks.
+  private[services] lazy val viewExecutionContext: ExecutionContext =
+    if (pageStore.isEmpty) config.executionContext
+    else new ExecutionContext {
+      def execute(task: Runnable): Unit =
+        try config.executionContext.execute(task)
+        catch { case _: RejectedExecutionException => ExecutionContext.parasitic.execute(task) }
+      def reportFailure(error: Throwable): Unit = config.executionContext.reportFailure(error)
+    }
+
   type App        = ApplicationInstance[F, S, M]
   type Extensions = ExtensionRuntime[F, S, M]
 
   private sealed trait SessionStores
+  private final case class OwnedStore(pages: InMemoryPageStore[F], freshFor: Millis) extends SessionStores
   private final case class LegacyStore(storage: StateStorage[F, S]) extends SessionStores {
     val freshPages = new FreshPageRegistry(storage, config.sessionIdleTimeout.toNanos, nanoTime, reporter)
   }
@@ -69,7 +87,16 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
   // The storage that the service made for a custom guard, and the records of its pages.
   private final case class OwnStorage(storage: StateStorage.DefaultStateStorage[F, S], pages: FreshPageRegistry[F, S])
 
-  private val stores: SessionStores = config.sessionMode match {
+  private val stores: SessionStores = pageStore match {
+    case Some(pages) =>
+      require(pages != null && config.sessionMode == SessionMode.Legacy[F, S](),
+        "Page ownership requires an unguarded service without a separate state storage")
+      require(!DevMode.isActive, "Development render files are still keyed by session")
+      OwnedStore(pages, Millis(config.sessionIdleTimeout.toMillis))
+    case None => configuredStores()
+  }
+
+  private def configuredStores(): SessionStores = config.sessionMode match {
     case SessionMode.Legacy(storage) => LegacyStore(storage.getOrElse(StateStorage[F, S]()))
     // A storage that the application brings can have other users, which may
     // have a view over a page of this service. So nothing expires in it.
@@ -84,6 +111,35 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
   }
 
   private[services] val apps = AsyncTable.unsafeCreateEmpty[F, Qsid, RegisteredView[App]]
+  // Only a successful store claim can construct a view. Retiring generations
+  // must not share a registry slot with a later render of the same key.
+  private[services] lazy val ownedApps = TrieMap.empty[PageRef, (PageOwner[F], App)]
+
+  def transportPage(qsid: Qsid, head: Head): Option[SessionPage] =
+    RenderReference.read(qsid, head.pq) match {
+      case RenderReference.Unbound if pageStore.isEmpty     => Some(SessionPage(qsid, None))
+      case RenderReference.Bound(ref) if pageStore.nonEmpty => Some(SessionPage(qsid, Some(ref)))
+      case _ => None
+    }
+
+  private def withOwner[A](ref: PageRef)(gone: => F[A])(run: App => F[A]): F[A] =
+    Effect[F].delayAsync {
+      ownedApps.get(ref) match {
+        case Some((owner, app)) => owner.view.live.flatMap(ok => if (ok) run(app) else gone)
+        case None               => gone
+      }
+    }
+
+  def ifLive[A](target: SessionPage)(gone: => F[A])(run: => F[A]): F[A] = target.reference match {
+    case None      => run
+    case Some(ref) => withOwner(ref)(gone)(_ => run)
+  }
+
+  def getApp(target: SessionPage): F[Option[App]] = target.reference match {
+    case None      => getApp(target.qsid)
+    case Some(ref) => withOwner[Option[App]](ref)(Effect[F].pure(None))(app => Effect[F].pure(Some(app)))
+  }
+
   private type Metadata = SessionRegistryMachine.State[Qsid, ConnectionId, PathAndQuery]
   private val registryMonitor = new Object
   private var metadata = SessionRegistryMachine.State[Qsid, ConnectionId, PathAndQuery]()
@@ -166,20 +222,33 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
 
   /** Render just the state when a test does not need an HTTP response. */
   def initAppState(qsid: Qsid, rh: Head): F[S] =
-    renderPage(qsid, rh)(state => Effect[F].pure(state))
+    renderPage(qsid, rh)((state, _) => Effect[F].pure(state))
+
+  private def loadState(qsid: Qsid, rh: Head): F[S] =
+    config.stateLoader(qsid.deviceId, rh).flatMap { state =>
+      config.router.toState.lift(rh.pq).fold(Effect[F].pure(state))(f => f(state))
+    }
+
+  private[services] def renderPage[A](qsid: Qsid, rh: Head)(render: (S, Option[PageRef]) => F[A]): F[A] = stores match {
+    case OwnedStore(pages, freshFor) =>
+      pages.renderLoaded(qsid.viewKey, freshFor)(loadState(qsid, rh)) { (ref, state) =>
+        render(state, Some(ref))
+      }.flatMap {
+        case Right(response) => Effect[F].pure(response)
+        case Left(reason)    => Effect[F].fail[A](new InMemoryStateRepository.Rejected(reason))
+      }
+    case _ => renderByKey(qsid, rh)(state => render(state, None))
+  }
 
   /**
    * A guarded page that can expire gets its full timeout once the HTTP
    * response is ready. Until then a slow render or a final access check can
    * still fail, and another render must not sweep its state.
    */
-  private[services] def renderPage[A](qsid: Qsid, rh: Head)(render: S => F[A]): F[A] =
+  private def renderByKey[A](qsid: Qsid, rh: Head)(render: S => F[A]): F[A] =
     for {
       bootstrapPath <- Effect[F].delay(Option.when(config.sessionMode.accessControl.nonEmpty)(checkedApplicationPath(rh.pq)))
-      defaultState  <- config.stateLoader(qsid.deviceId, rh)
-      state <- config.router.toState
-                 .lift(rh.pq)
-                 .fold(Effect[F].pure(defaultState))(f => f(defaultState))
+      state <- loadState(qsid, rh)
       _ <- config.sessionMode.accessControl.fold(Effect[F].unit)(control => required(control.authorizeHttp(rh, state)))
       registered <- config.sessionMode.accessControl.flatMap(_.prepareHttp(qsid, rh, state))
                       .fold(Effect[F].pure(false))(required(_).map(_ => true))
@@ -194,6 +263,7 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
   private def storePage(qsid: Qsid, state: S, registered: Boolean, bootstrapPath: Option[PathAndQuery]): F[Unit] =
     for {
       _ <- stores match {
+             case _: OwnedStore => Effect[F].fail[Unit](new IllegalStateException("Missing page reservation"))
              case legacy: LegacyStore => legacy.freshPages.store(qsid, state)
              case guarded: GuardedStore =>
                guarded.own match {
@@ -221,7 +291,8 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
     apps.getImmediately(qsid).map(_.collect { case RegisteredView.View(app) => app })
 
   private[services] def freshPageRecords: Int = stores match {
-    case legacy: LegacyStore => legacy.freshPages.freshPageRecords
+    case _: OwnedStore         => 0
+    case legacy: LegacyStore   => legacy.freshPages.freshPageRecords
     case guarded: GuardedStore => guarded.own.fold(0)(_.pages.freshPageRecords)
   }
 
@@ -233,6 +304,8 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
    * @param activity
    *   for a poll, the progress of its delivery: what resets the idle timer of
    *   the view, in place of the incoming messages
+   * @param reference
+   *   the exact server render selected by the request, separate from the browser cursor
    */
   def createAppIfNeeded(
     qsid: Qsid,
@@ -240,9 +313,18 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
     incomingStream: Stream[F, String],
     transport: PollAdmissionMachine.Transport = PollAdmissionMachine.Transport.WebSocket,
     page: Option[UUID] = None,
-    activity: Option[Stream[F, Unit]] = None
+    activity: Option[Stream[F, Unit]] = None,
+    reference: Option[PageRef] = None
   ): F[SessionStart[F]] =
     stores match {
+      case OwnedStore(pages, _) =>
+        reference match {
+          case Some(ref) if ref.key == qsid.viewKey && transport == PollAdmissionMachine.Transport.Poll &&
+              page.nonEmpty && activity.nonEmpty =>
+            new LegacySessionLifecycle(this, qsid, incomingStream, transport, page, activity).startOwned(pages, ref)
+          case _ =>
+            incomingStream.cancel().recover { case _ => () }.map(_ => SessionStart.Reload[F](): SessionStart[F])
+        }
       // A poll never builds the view of a guarded page, and leaves its
       // fresh-page record alone.
       case _: GuardedStore if transport == PollAdmissionMachine.Transport.Poll =>
@@ -251,14 +333,15 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
         new GuardedSessionLifecycle(this, qsid, rh, incomingStream, guarded.access, guarded.presentation, guarded.cleanup,
           guarded.own.map(_.pages)).start()
       case legacy: LegacyStore =>
-        new LegacySessionLifecycle(this, qsid, incomingStream, transport, page, activity, legacy.storage, legacy.freshPages).start()
+        new LegacySessionLifecycle(this, qsid, incomingStream, transport, page, activity)
+          .start(legacy.storage, legacy.freshPages)
     }
 
   /**
    * Mandatory checks have a bounded wait. A late successful open is released;
    * timeout cannot cancel an already-running external database operation.
    */
-  private def scheduleRequired(job: => F[Unit]): F[Scheduler.JobHandler[F, Unit]] = requiredTiming match {
+  private[services] def scheduleRequired(job: => F[Unit]): F[Scheduler.JobHandler[F, Unit]] = requiredTiming match {
     case Some(timing) => timing.scheduleOnce(10.seconds)(job)
     case None        => scheduler.scheduleOnce(10.seconds)(job)
   }
@@ -296,13 +379,23 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
           }
         }
         .flatMap { timer =>
-          Effect[F].delay {
-            Effect[F].runAsync(Effect[F].delayAsync(operation)) { result =>
-              if (completed.compareAndSet(false, true)) {
-                timer.unsafeCancel()
-                callback(result)
-              } else result.toOption.foreach(value => late.foreach(release => release(value).runAsyncForget))
-            }
+          def finish(result: Either[Throwable, A]): Unit =
+            if (completed.compareAndSet(false, true)) {
+              timer.unsafeCancel()
+              callback(result)
+            } else result.toOption.foreach(value => late.foreach(release => release(value).runAsyncForget))
+
+          if (pageStore.isEmpty) Effect[F].delay(Effect[F].runAsync(Effect[F].delayAsync(operation))(finish))
+          else {
+            // Start from the owning fiber so setup inherits the request's
+            // effect-local context. The deadline must not wait for the child.
+            Effect[F].delayAsync {
+              Effect[F].start {
+                Effect[F].delayAsync(operation)
+                  .map[Either[Throwable, A]](Right(_)).recover { case error => Left(error) }
+                  .flatMap(result => Effect[F].delay(finish(result)))
+              }(viewExecutionContext).unit
+            }.recover { case error => finish(Left(error)) }
           }
         }
     }

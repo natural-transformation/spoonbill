@@ -4,9 +4,10 @@
 now has an [in-memory implementation](#in-memory-repository), owner-bound
 state managers, [local lease supervision](#local-lease-supervision)
 and a [page store](#local-page-lifecycle) that replaces lost leases.
-The [browser protocol](#render-reference-on-the-wire) can carry a page
-reference. The running service still uses the existing `StateStorage`
-API and emits the original HTML. No deployment or schema changes apply yet.
+The [internal unguarded service](#unguarded-service-integration) uses
+the [browser reference](#render-reference-on-the-wire) from render to
+retirement. The public factory still uses the existing `StateStorage` API
+and emits the original HTML. No deployment or schema changes apply yet.
 
 **Proposal.** Give each rendered page a unique generation and
 each view a distinct owner token. Renew one lease per service instance
@@ -494,8 +495,9 @@ Closing the page store removes the current lease, stops it and cancels
 the task. A registration that finishes after shutdown closes its own
 result. It cannot reopen the service.
 
-For each render the store reserves the key under a live epoch, then copies
-the encoded state outside the store monitor. The renderer gets the exact
+For each render the store reserves the key under a live epoch before
+loading or routing application state. It copies the encoded state outside
+the store monitor. The renderer gets the exact
 `PageRef` for the HTML. It must use the same immutable state and buffer
 the response. The store checks the epoch, reservation and setup deadline
 before entering the codec, before calling the renderer and when publishing.
@@ -509,11 +511,6 @@ The new epoch cannot revive a manager from the lost epoch. Delivery must
 check the original view's `live` status. Unguarded views that lost their
 live state reload under [ADR 0006](adr/0006-legacy-attach-needs-stored-state.md).
 Guarded recovery still requires fresh authorization.
-
-Before enabling this path by default, the service must bind the browser's
-page generation at first attach, check liveness at delivery and connect
-lease shutdown to the host lifecycle. Substituting a current generation
-based only on the session key would let an old tab claim a new render.
 
 ### Render reference on the wire
 
@@ -542,14 +539,12 @@ preserves repeated values for this bridge field. The store must validate
 the full decoded reference at first claim. Each later request needs the
 same reference as the live view. A reference grants no access on its own.
 
-**Rollout.** The current service accepts only requests without this field.
-It cannot verify a generation by session key. A present field causes a
-reload on socket or poll and HTTP 410 on publish or transfer. Existing
-guard and origin checks still run first. This prevents a different
-document from joining a live view or consuming an unclaimed page.
-When the page store is integrated, require a valid reference on that
-path and reload older clients. Keep pre-upgrade servers that ignore
-the field out of the route for new documents.
+**Rollout.** The public service accepts only requests without this field.
+The internal page store path requires exactly one valid reference. A
+protocol mismatch causes a reload on socket or poll and HTTP 410 on
+publish or transfer. Existing guard and origin checks still run first.
+Keep pre-upgrade servers that ignore the field out of the route for new
+documents.
 
 ## Runtime integration and observable outcomes
 
@@ -578,6 +573,58 @@ insufficient to resume an unguarded browser. Reload under ADR 0006. A guarded
 reconstruction uses the application address and its existing authorization and
 whole-document protocol. A future unguarded whole-document feature can use
 `recover`. It is not implicitly enabled here.
+
+### Unguarded service integration
+
+The private [service builder](../modules/spoonbill/src/main/scala/spoonbill/server/package.scala)
+accepts a page store owned by the host. This path requires an unguarded
+service with no separately configured storage. It refuses development
+mode because saved render contexts still use the session key alone.
+While the public factory retains the old path, the browser fixture
+opens one store per test service and closes it before its executor.
+
+[SessionsService](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/SessionsService.scala)
+uses the configured session idle timeout for the fresh page lifetime.
+The store's render deadline covers loading, routing, encoding and
+building the response. A competing render fails before calling the
+loader. A response started before lease loss cannot publish on the
+replacement epoch.
+
+The first poll or resumable socket starts a
+[view lifetime](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/LegacySessionLifecycle.scala)
+in a child of the attach effect. A plain socket cannot enter this path.
+The service arms its existing ten-second setup deadline before submitting
+the child. A queued child that misses the deadline cannot claim a page.
+After a claim, the deadline can release the exact owner and tell the page
+to reload even while setup is blocked. Only a successful setup can publish
+the view. The [setup decisions](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/LegacySessionMachine.scala)
+prevent an already-dispatched timeout from retiring that published owner.
+
+The request waits for readiness. The child keeps the claim until the
+logical input ends or the view goes idle. Losing one poll or one physical
+socket leaves the view alive. Failed setup, unreadable state and final
+retirement discard that acquisition. There is no restore by key.
+Release precedes application and extension teardown, so an old callback
+can finish after the next generation has started.
+
+The owner fiber, component cleanup and bounded extension calls use the
+application executor. If it rejects a task during shutdown, the owned
+view runs that task on the submitting thread via `ExecutionContext.parasitic`.
+This lets cleanup reach `onDestroy` even if resuming the owner or draining
+components would otherwise stall. The extension runtime retains its own
+dispatch and rejection handling. A failed child start settles the wait
+and cancels its deadline. The host should still close the store before
+shutting down its executors.
+
+The transport and application registries distinguish generations of
+the same key. Requests check the original owner's liveness on input,
+replay, and after waiting for a frame. Socket delivery checks the attempt
+again after encoding. A poll whose headers were already selected fails
+the body pull if the view has since expired. Form and file requests use
+the same live view, including checks after reading a body or producing a
+download chunk. A failed owner check closes the frontend and ends its
+output. Ordinary retirement can still deliver a final reload frame.
+A replacement lease never revives an earlier view.
 
 ### Guarded retirement
 
@@ -738,9 +785,15 @@ carry a reservation through HTML and decoding to a second store client.
 Separate browser tests check the request URLs. The key-only service tests
 verify that a reference cannot steal a fresh page or join an existing view.
 
-Next connect the page store to server rendering, first attach, live delivery
-and host shutdown before enabling the new default. Test a pause through
-expiry and replacement through the running service.
+The [unguarded service cases](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/PageStoreServiceSpec.scala)
+exercise two servers, setup timeout, blocked teardown, lease replacement
+and reuse of one session key. The [Cats Effect service cases](../interop/ce3/src/test/scala/spoonbill/server/internal/services/PageStoreCancellationSpec.scala)
+check request context, poll cancellation and teardown after executor rejection. The
+[browser cases](../misc/long-polling-native-tests.cjs) drop a real DOM
+frame on each transport and require replay and a working next click.
+
+Next connect host shutdown and guarded retirement before changing defaults.
+Resolve development-mode storage and qualify the serialized state path.
 Follow with the repository adapter and migration examples. Do not publish a 15.0 runtime with
 an adapter that lacks receiver-side conditional mutations.
 

@@ -216,13 +216,13 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
   }
 
   /** Return the completed response only once its exact generation is claimable. */
-  private[ownership] def render[S: StateSerializer, A](key: ViewKey, state: S, freshFor: Millis)(
-    build: PageRef => F[A]
+  private[ownership] def renderLoaded[S: StateSerializer, A](key: ViewKey, freshFor: Millis)(load: => F[S])(
+    build: (PageRef, S) => F[A]
   ): F[Either[Rejection, A]] = F.delayAsync {
     require(freshFor != null)
     val slot = new Reservation
     def reject(reason: Rejection): F[Either[Rejection, A]] = F.pure(Left(reason))
-    def prepare(page: PageRef): F[Either[Rejection, A]] = F.delayAsync {
+    def prepare(page: PageRef, state: S): F[Either[Rejection, A]] = F.delayAsync {
       slot.rejection.fold {
         val encoded = summon[StateSerializer[S]].serialize(state)
         if (encoded.length > store.limits.bytesPerPage) reject(Rejection.Capacity)
@@ -230,14 +230,17 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
           val bytes = encoded.toVector
           // A codec may have outlived the reservation or even the epoch.
           slot.rejection.fold {
-            F.flatMap(build(page))(response => F.delay(slot.publish(bytes, freshFor).map(_ => response)))
+            F.flatMap(build(page, state))(response => F.delay(slot.publish(bytes, freshFor).map(_ => response)))
           }(reject)
         }
       }(reject)
     }
 
     F.guarantee(
-      F.flatMap(F.delay(slot.take(key)))(_.fold(reject, prepare))
+      F.flatMap(F.delay(slot.take(key))) {
+        case Left(reason) => reject(reason)
+        case Right(page) => F.delayAsync(slot.rejection.fold(F.flatMap(load)(state => prepare(page, state)))(reject))
+      }
     )(F.delay(background(slot.finish())))
   }
 

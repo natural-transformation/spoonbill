@@ -58,7 +58,18 @@ private[spoonbill] final class MessagingService[F[_]: Effect](
    * the delivery of the view's frames. Only a first attach makes an entry; a
    * message never does.
    */
-  private final case class TopicEntry(page: UUID, incoming: Queue[F, String], delivery: LongPollingDelivery[F])
+  private final class TopicEntry(val target: SessionPage, val page: UUID) {
+    val incoming = Queue[F, String]()
+    val delivery = new LongPollingDelivery[F](pollWait, timing, reporter)
+
+    def leave(): F[Unit] =
+      Effect[F].delay { longPollingTopics.remove(target, this); () } *>
+        delivery.abandon() *>
+        incoming.close()
+
+    def ifLive[A](gone: => F[A])(run: => F[A]): F[A] =
+      sessionsService.ifLive[A](target)(Effect[F].uncancelable(leave()) *> gone)(run)
+  }
 
   private val timing = pollTiming.getOrElse(new LongPollingDelivery.Timing[F] {
     private val scheduler = Scheduler[F]
@@ -74,28 +85,54 @@ private[spoonbill] final class MessagingService[F[_]: Effect](
       .dropWhile(_ == '[')
       .takeWhile(ch => ch != ',' && ch != ']' && !ch.isWhitespace)
 
-  // The key-only service cannot verify a storage generation. A request
-  // carrying one must never join a live entry or claim a fresh page by key.
-  private def cursor(qsid: Qsid, rh: Head): Option[PollAdmissionMachine.Cursor] =
-    if (RenderReference.read(qsid, rh.pq) == RenderReference.Unbound)
-      PollAdmissionMachine.cursor(rh.param("page"), rh.param("seen"))
-    else None
+  private def cursor(rh: Head): Option[PollAdmissionMachine.Cursor] =
+    PollAdmissionMachine.cursor(rh.param("page"), rh.param("seen"))
 
   /**
    * One poll. The page names itself and the last frame that it applied, and
    * the delivery answers with the frame after it. Everything that does not fit
    * is told to reload. See [[PollAdmissionMachine.route]].
    */
-  def longPollingSubscribe(qsid: Qsid, rh: Head): F[HttpResponse[F]] = poll(qsid, rh, cursor(qsid, rh))
-
-  private def poll(qsid: Qsid, rh: Head, request: Option[PollAdmissionMachine.Cursor]): F[HttpResponse[F]] = {
-    val entry = longPollingTopics.get(qsid)
-    (PollAdmissionMachine.route(request, entry.map(_.page)), request, entry) match {
-      case (PollAdmissionMachine.Route.Deliver, Some(value), Some(current)) =>
-        current.delivery.poll(value.seen).flatMap(answer(qsid, _))
-      case (PollAdmissionMachine.Route.FirstAttach, Some(value), _) => firstAttach(qsid, rh, value)
-      case _                                                        => answer(qsid, LongPollingDelivery.PollAnswer.Reload)
+  def longPollingSubscribe(qsid: Qsid, rh: Head): F[HttpResponse[F]] =
+    sessionsService.transportPage(qsid, rh) match {
+      case Some(target) => poll(target, rh, cursor(rh))
+      case None         => answer(qsid, LongPollingDelivery.PollAnswer.Reload)
     }
+
+  private def poll(target: SessionPage, rh: Head, request: Option[PollAdmissionMachine.Cursor]): F[HttpResponse[F]] = {
+    val entry = longPollingTopics.get(target)
+    (PollAdmissionMachine.route(request, entry.map(_.page)), request, entry) match {
+      case (PollAdmissionMachine.Route.Deliver, Some(value), Some(current)) => deliver(current, value.seen)
+      case (PollAdmissionMachine.Route.FirstAttach, Some(value), _)         => firstAttach(target, rh, value)
+      case _ => answer(target.qsid, LongPollingDelivery.PollAnswer.Reload)
+    }
+  }
+
+  private def deliver(entry: TopicEntry, seen: Long): F[HttpResponse[F]] = {
+    import LongPollingDelivery.PollAnswer
+    val qsid = entry.target.qsid
+    def reload = answer(qsid, PollAnswer.Reload)
+    def read = entry.delivery.poll(seen).flatMap { value =>
+      val response = answer(qsid, value)
+      // Recheck after the wait and encoding, even for cached frames. A
+      // joining poll can time out before its entry has acquired a view.
+      if (entry.target.reference.isEmpty || !entry.delivery.ownsView) response
+      else response.flatMap { result =>
+        entry.ifLive(reload) {
+          value match {
+            case PollAnswer.Frame(_, _, _) =>
+              // An adapter may pull after the headers have been selected.
+              // Fail that transfer instead of sending a stale numbered frame.
+              val body = result.body.mapAsync { bytes =>
+                entry.ifLive(Effect[F].fail[Bytes](SessionsService.MissingLocalView))(Effect[F].pure(bytes))
+              }
+              Effect[F].pure(result.copy(body = body))
+            case _ => Effect[F].pure(result)
+          }
+        }
+      }
+    }
+    if (entry.delivery.ownsView) entry.ifLive(reload)(read) else read
   }
 
   /**
@@ -106,38 +143,36 @@ private[spoonbill] final class MessagingService[F[_]: Effect](
    * other outcome takes the entry out again, and the polls that joined it are
    * told to reload.
    */
-  private def firstAttach(qsid: Qsid, rh: Head, request: PollAdmissionMachine.Cursor): F[HttpResponse[F]] = {
-    val created = TopicEntry(request.page, Queue[F, String](), new LongPollingDelivery[F](pollWait, timing, reporter))
-    def leave(): F[Unit] =
-      Effect[F].delay { longPollingTopics.remove(qsid, created); () } *>
-        created.delivery.abandon() *>
-        created.incoming.close()
+  private def firstAttach(target: SessionPage, rh: Head, request: PollAdmissionMachine.Cursor): F[HttpResponse[F]] = {
+    val created = new TopicEntry(target, request.page)
     Effect[F].uncancelable {
-      Effect[F].delay(longPollingTopics.putIfAbsent(qsid, created)).flatMap {
+      Effect[F].delay(longPollingTopics.putIfAbsent(target, created)).flatMap {
         case Some(_) => Effect[F].pure(FirstAttach.Lost)
         case None =>
           // The entry leaves the table when the view cancels its input, as before.
-          created.incoming.cancelSignal.runAsync(_ => longPollingTopics.remove(qsid, created))
+          created.incoming.cancelSignal.runAsync(_ => longPollingTopics.remove(target, created))
           sessionsService
             .createAppIfNeeded(
-              qsid,
+              target.qsid,
               rh,
               created.incoming.stream,
               PollAdmissionMachine.Transport.Poll,
               Some(request.page),
-              Some(created.delivery.progress)
+              Some(created.delivery.progress),
+              target.reference
             )
             .flatMap {
-              case SessionStart.Owned(frames, release) => created.delivery.own(frames, release).map(_ => FirstAttach.Owns)
-              case _                                   => leave().map(_ => FirstAttach.Gone)
+              case SessionStart.Owned(frames, release) =>
+                created.delivery.own(frames, release).as(FirstAttach.Owns)
+              case _ => created.leave().map(_ => FirstAttach.Gone)
             }
-            .recoverF { case error => leave().flatMap(_ => Effect[F].fail[FirstAttach](error)) }
+            .recoverF { case error => created.leave().flatMap(_ => Effect[F].fail[FirstAttach](error)) }
       }
     }.flatMap {
-      case FirstAttach.Owns => created.delivery.poll(request.seen).flatMap(answer(qsid, _))
+      case FirstAttach.Owns => deliver(created, request.seen)
       // The poll that lost the race decides again, with the entry that won.
-      case FirstAttach.Lost => poll(qsid, rh, Some(request))
-      case FirstAttach.Gone => answer(qsid, LongPollingDelivery.PollAnswer.Reload)
+      case FirstAttach.Lost => poll(target, rh, Some(request))
+      case FirstAttach.Gone => answer(target.qsid, LongPollingDelivery.PollAnswer.Reload)
     }
   }
 
@@ -161,23 +196,31 @@ private[spoonbill] final class MessagingService[F[_]: Effect](
    * never makes an entry. `410`: no view of this page can take it, its queue is
    * closed, or it claims more frames than the view has handed out.
    */
-  def longPollingPublish(qsid: Qsid, rh: Head, data: Stream[F, Bytes]): F[HttpResponse[F]] =
-    (cursor(qsid, rh), longPollingTopics.get(qsid)) match {
-      case (Some(request), Some(entry)) if PollAdmissionMachine.accepts(Some(request), Some(entry.page)) =>
-        for {
-          message <- data.fold(Bytes.empty)(_ ++ _).map(_.asUtf8String)
-          _ <- Effect[F].delay {
-                 reporter.debug(
-                   s"Long-polling publish received for $qsid: code=${messageCode(message)} length=${message.length}"
-                 )
-               }
-          taken <- entry.delivery.message(request.seen) match {
-                     case PollDeliveryMachine.Message.Deliver => entry.incoming.offer(message)
-                     case PollDeliveryMachine.Message.Gone    => Effect[F].pure(false)
-                   }
-        } yield if (taken) commonOkResponse else commonGoneResponse
-      case _ => data.cancel().recover { case NonFatal(_) => () }.map(_ => commonGoneResponse)
+  def longPollingPublish(qsid: Qsid, rh: Head, data: Stream[F, Bytes]): F[HttpResponse[F]] = {
+    def reject = Effect[F].delayAsync(data.cancel()).recover { case NonFatal(_) => () }.map(_ => commonGoneResponse)
+    val topic = sessionsService.transportPage(qsid, rh).flatMap(longPollingTopics.get)
+    (cursor(rh), topic) match {
+      case (Some(request), Some(entry)) if PollAdmissionMachine.accepts(Some(request), Some(entry.page)) &&
+          (entry.target.reference.isEmpty || entry.delivery.ownsView) =>
+        entry.ifLive(reject) {
+          for {
+            message <- data.fold(Bytes.empty)(_ ++ _).map(_.asUtf8String)
+            _ <- Effect[F].delay {
+                   reporter.debug(
+                     s"Long-polling publish received for $qsid: code=${messageCode(message)} length=${message.length}"
+                   )
+                 }
+            taken <- entry.ifLive(Effect[F].pure(false)) {
+                       entry.delivery.message(request.seen) match {
+                         case PollDeliveryMachine.Message.Deliver => entry.incoming.offer(message)
+                         case PollDeliveryMachine.Message.Gone    => Effect[F].pure(false)
+                       }
+                     }
+          } yield if (taken) commonOkResponse else commonGoneResponse
+        }
+      case _ => reject
     }
+  }
 
   private lazy val inflaters = ThreadLocal.withInitial(() => new Inflater(true))
   private lazy val deflaters = ThreadLocal.withInitial(() => new Deflater(Deflater.DEFAULT_COMPRESSION, true))
@@ -263,46 +306,32 @@ private[spoonbill] final class MessagingService[F[_]: Effect](
       }
     }
     val incoming = incomingMessages.mapAsync(decoder)
-    val session =
-      if (RenderReference.read(qsid, rh.pq) != RenderReference.Unbound)
-        Effect[F].pure[SessionStart[F]](SessionStart.Reload())
-      else if (sessionsService.config.sessionMode.accessControl.isEmpty && rh.param("resume").isDefined)
-        resumableSockets.attach(qsid, rh, incoming)
-      else sessionsService.createAppIfNeeded(qsid, rh, incoming)
-    session.flatMap {
-      case SessionStart.Attached(outgoing, releaseSession) =>
-        val output = outgoing.mapAsync(encoder)
-        // The session owns its output. mapAsync adds no resource to dispose,
-        // so avoid canceling the same frontend a second time after cleanup.
-        val release = WebSocketResponse.releaseOnce[F](releaseSession)
-        Effect[F].pure(WebSocketResponse.Duplex(output, selectedProtocol, release))
-      case SessionStart.Refused() | SessionStart.Owned(_, _) =>
-        // A poll owns the view of this session. The socket gets the reload
-        // frame and closes; the view goes on. A second document with this
-        // session id so reloads once, into a session of its own, through the
-        // reload guard. The page that moved on to long polling ignores the
-        // frame: that socket is not its transport any more. Decided by the user
-        // on 2026-11-22, after the review of PR 42; it got nothing before, and
-        // a second document whose WebSocket works reconnected every 200 ms.
-        Stream(Frontend.ReloadMessage).mat().map { messages =>
-          val output = messages.mapAsync(encoder)
-          val release = WebSocketResponse.releaseOnce[F](() =>
-            incoming.cancel().recover { case NonFatal(_) => () } *>
-              output.cancel().recover { case NonFatal(_) => () }
-          )
-          WebSocketResponse.SendThenClose(output, selectedProtocol, release)
+    def duplex(output: Stream[F, Bytes], release: () => F[Unit]): F[WebSocketResponse[F]] =
+      Effect[F].pure(WebSocketResponse.Duplex(output, selectedProtocol, WebSocketResponse.releaseOnce[F](release)))
+
+    // A refused socket reloads without disturbing the view that a poll or
+    // another page already owns. The finite reload is independent of its input.
+    def reload: F[WebSocketResponse[F]] = Stream(Frontend.ReloadMessage).mat().map { messages =>
+      val output = messages.mapAsync(encoder)
+      val release = WebSocketResponse.releaseOnce[F](() =>
+        incoming.cancel().recover { case NonFatal(_) => () } *>
+          output.cancel().recover { case NonFatal(_) => () }
+      )
+      WebSocketResponse.SendThenClose(output, selectedProtocol, release)
+    }
+
+    sessionsService.transportPage(qsid, rh) match {
+      case Some(target) if sessionsService.config.sessionMode.accessControl.isEmpty && rh.param("resume").isDefined =>
+        resumableSockets.attach(target, rh, incoming, encoder).flatMap {
+          case Some(socket) => duplex(socket.output, socket.release)
+          case None         => reload
         }
-      case SessionStart.Reload() =>
-        // The view is gone after a restart, or guarded recovery declined it.
-        // The finite reload frame is independent of application input.
-        Stream(Frontend.ReloadMessage).mat().map { messages =>
-          val output = messages.mapAsync(encoder)
-          val release = WebSocketResponse.releaseOnce[F](() =>
-            incoming.cancel().recover { case NonFatal(_) => () } *>
-              output.cancel().recover { case NonFatal(_) => () }
-          )
-          WebSocketResponse.SendThenClose(output, selectedProtocol, release)
+      case Some(target) if target.reference.isEmpty =>
+        sessionsService.createAppIfNeeded(qsid, rh, incoming).flatMap {
+          case SessionStart.Attached(outgoing, release) => duplex(outgoing.mapAsync(encoder), release)
+          case _                                       => reload
         }
+      case _ => reload
     }
   }
 
@@ -310,7 +339,7 @@ private[spoonbill] final class MessagingService[F[_]: Effect](
    * Sessions created via long polling subscription takes messages from topics
    * stored in this table.
    */
-  private val longPollingTopics = TrieMap.empty[Qsid, TopicEntry]
+  private val longPollingTopics = TrieMap.empty[SessionPage, TopicEntry]
 
   /**
    * Same headers in all responses

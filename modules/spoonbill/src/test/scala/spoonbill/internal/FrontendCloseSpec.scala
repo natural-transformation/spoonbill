@@ -5,11 +5,71 @@ import java.util.concurrent.{CountDownLatch, TimeUnit}
 import org.scalatest.flatspec.AsyncFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.concurrent.duration.*
+import spoonbill.core.sensitive.{Purpose, RegionId}
 import spoonbill.effect.{Effect, Reporter, Stream}
+import spoonbill.sensitive.SensitivePayload
 import spoonbill.server.SessionAccessDenied
+import spoonbill.state.ownership.{InMemoryStateRepository, StorageProtocol}
 
 final class FrontendCloseSpec extends AsyncFlatSpec with Matchers {
   private given Reporter = Reporter.PrintReporter
+
+  "An unguarded page" should "recheck retirement after a suspended owner check" in {
+    given Effect[Future] = Effect.futureEffect
+    val permit = Promise[Unit]()
+    val browser = new Frontend[Future](Stream.endless, None, resumes = true,
+      beforeUserCallback = Some(() => permit.future))
+    val result = browser.runUserAction(Future.failed[Unit](new AssertionError("late action")))
+    result.isCompleted shouldBe false
+    browser.retire()
+    permit.success(())
+    for {
+      error <- result.failed
+      _      = browser.outgoingFrames.pull().isCompleted shouldBe false
+      _     <- browser.close()
+    } yield error shouldBe a[SessionAccessDenied]
+  }
+
+  it should "close input and output when the owner check of a queued action fails" in {
+    given Effect[Future] = Effect.futureEffect
+    val lost = new InMemoryStateRepository.Rejected(StorageProtocol.Rejection.Lost)
+    val input = spoonbill.effect.Queue[Future, String]()
+    val browser = new Frontend[Future](input.stream, None, resumes = true,
+      beforeUserCallback = Some(() => Future.failed(lost)))
+    for {
+      error <- browser.runUserAction(Future.failed[Unit](new AssertionError("late action"))).failed
+      _      = error should be theSameInstanceAs lost
+      _      = browser.interactionIsLive shouldBe false
+      _     <- input.cancelSignal
+      next  <- browser.outgoingFrames.pull()
+    } yield next shouldBe None
+  }
+
+  it should "check the owner for interactions and delays without granting guarded operations" in {
+    given Effect[Future] = Effect.futureEffect
+    val checks = new AtomicInteger()
+    val lost = new InMemoryStateRepository.Rejected(StorageProtocol.Rejection.Lost)
+    val browser = new Frontend[Future](Stream.endless, None, resumes = true,
+      beforeUserCallback = Some(() => if (checks.incrementAndGet() == 1) Future.unit else Future.failed(lost)))
+    val region = RegionId.parse("recovery").toOption.get
+    val purpose = Purpose.parse("mfa.recovery").toOption.get
+    val payload = SensitivePayload.textList(Vector("synthetic")).toOption.get
+    for {
+      _       <- browser.authorizeInteraction()
+      _        = checks.get() shouldBe 1
+      binding <- browser.newAuthenticatedActionBinding().failed
+      login   <- browser.completeAuthentication(java.util.UUID.randomUUID()).failed
+      reveal  <- browser.presentSensitive(region, purpose, payload, 1.minute).failed
+      _        = checks.get() shouldBe 1
+      error   <- browser.admitDelay().failed
+    } yield {
+      List(binding, login, reveal).foreach(_ shouldBe a[SessionAccessDenied])
+      error should be theSameInstanceAs lost
+      checks.get() shouldBe 2
+      browser.interactionIsLive shouldBe false
+    }
+  }
 
   "Frontend close" should "finish later cleanup when a user-action callback throws" in {
     val expected = new IllegalStateException("Completion callback failed")

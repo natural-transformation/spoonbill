@@ -213,6 +213,7 @@ private[services] object LongPollingFixture {
     }
     def millis: Long = clock.get()
     def nanos: Long  = clock.get() * 1000000L
+    def activeTimers: Int = tasks.get().count(task => !task.canceled && !task.fired)
 
     val idle: SessionsService.IdleTiming[Future] = new SessionsService.IdleTiming[Future] {
       def unsafeScheduleOnce(delay: FiniteDuration)(job: => Future[Unit]): Scheduler.JobHandler[Future, Unit] =

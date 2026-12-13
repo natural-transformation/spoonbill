@@ -6,6 +6,23 @@ import org.scalatest.matchers.should.Matchers
 class LegacySessionMachineSpec extends AnyFlatSpec with Matchers {
   import LegacySessionMachine.*
 
+  "An owned setup" should "let only timeout or publication take the claim" in {
+    val (expired, reload) = timeout(Setup.Waiting)
+    reload shouldBe Timeout.Reload
+    claimed(expired, "late")._2 shouldBe false
+    val (building, admitted) = claimed(Setup.Waiting, "first")
+    admitted shouldBe true
+    claimed(building, "second") shouldBe (building, false)
+    val (stopped, release) = timeout(building)
+    release shouldBe Timeout.Release("first")
+    publish(stopped)._2 shouldBe false
+    timeout(stopped)._2 shouldBe Timeout.Ignore
+    val (published, live) = publish(building)
+    live shouldBe true
+    publish(published)._2 shouldBe false
+    timeout(published)._2 shouldBe Timeout.Ignore
+  }
+
   "Legacy retirement" should "preserve the first cleanup cause when rollback races a disconnected watcher" in {
     for (first <- Cause.values; second <- Cause.values) {
       val (started, command) = step(State(), Event.Retire(first))

@@ -250,7 +250,7 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  it should "skip the codec if the service closes between reservation and its continuation" in {
+  it should "skip loading if the service closes between reservation and its continuation" in {
     val f     = new Fixture
     val armed = new AtomicBoolean()
     var close: () => Unit = () => fail("not registered")
@@ -261,7 +261,23 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
       .toOption.get
     close = () => peer.close()
     f.beforeSample = () => { f.beforeSample = () => (); armed.set(true) }
-    val result = peer.render(pageKey, "state", fresh)(_ => fail("late render"))(using (_: String) => fail("late codec"))
+    val result = peer.renderLoaded[Array[Byte], Unit](pageKey, fresh)(fail("late loader")) {
+      (_, _) => fail("late render")
+    }
+    await(result) shouldBe Left(Rejection.Lost)
+    await(f.render()).isRight shouldBe true
+    f.service.close()
+  }
+
+  it should "skip encoding when the loader finishes in a later epoch" in {
+    val f = new Fixture
+    val state = Promise[String]()
+    val result = f.service.renderLoaded(pageKey, fresh)(state.future)((_, _) => fail("late render"))(
+      using (_: String) => fail("late codec")
+    )
+    f.now.set(limits.leaseFor.value)
+    f.timer.fire()
+    state.success("old state")
     await(result) shouldBe Left(Rejection.Lost)
     await(f.render()).isRight shouldBe true
     f.service.close()

@@ -20,11 +20,13 @@ import spoonbill.Qsid
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Reporter, Stream}
 import spoonbill.effect.syntax._
+import spoonbill.internal.Frontend
 import spoonbill.internal.Frontend.DownloadFileMeta
-import spoonbill.server.HttpResponse
+import spoonbill.server.{HttpRequest, HttpResponse, SessionAccessDenied, WebSocketResponse}
 import spoonbill.server.internal.FormDataCodec
 import spoonbill.web.{Headers, Response}
 import scala.concurrent.ExecutionContext
+import scala.util.control.NonFatal
 
 private[spoonbill] final class PostService[F[_]: Effect](
   reporter: Reporter,
@@ -33,14 +35,45 @@ private[spoonbill] final class PostService[F[_]: Effect](
   formDataCodec: FormDataCodec
 )(implicit ec: ExecutionContext) {
 
-  def formData(
-    qsid: Qsid,
-    descriptor: String,
-    headers: Seq[(String, String)],
-    data: Stream[F, Bytes]
-  ): F[HttpResponse[F]] = {
+  private def gone(body: Stream[F, Bytes]): F[HttpResponse[F]] =
+    Effect[F].delayAsync(body.cancel()).recover { case NonFatal(_) => () }
+      .map(_ => Response(Response.Status.Gone, Stream.empty[F, Bytes], Nil, contentLength = Some(0L)))
 
-    def extractBoundary() = headers.collectFirst {
+  private def live[A](page: SessionPage)(run: => F[A]): F[A] =
+    sessionsService.ifLive(page)(Effect[F].fail[A](SessionsService.MissingLocalView))(run)
+
+  private def checkedBody(page: SessionPage, body: Stream[F, Bytes]): Stream[F, Bytes] = new Stream[F, Bytes] {
+    // The application cancelling an upload and the HTTP refusal share one cleanup.
+    private val release = WebSocketResponse.releaseOnce[F](() => body.cancel())
+    def cancel(): F[Unit] = release()
+    def pull(): F[Option[Bytes]] = live(page) {
+      body.pull().flatMap(chunk => live(page)(Effect[F].pure(chunk)))
+    }
+  }
+
+  // A transfer can only use an existing view. Keep the frontend selected at
+  // admission even if another render takes the same key while reading the body.
+  private def transfer(qsid: Qsid, request: HttpRequest[F])(
+    run: (SessionPage, Frontend[F], Stream[F, Bytes]) => F[HttpResponse[F]]
+  ): F[HttpResponse[F]] =
+    sessionsService.transportPage(qsid, request) match {
+      case None => gone(request.body)
+      case Some(page) =>
+        sessionsService.getApp(page).flatMap {
+          case None if page.reference.isEmpty      => commonService.badRequest(ErrorSessionNotFound(qsid))
+          case None                                => gone(request.body)
+          case Some(app) if page.reference.isEmpty => run(page, app.frontend, request.body)
+          case Some(app) =>
+            val input = checkedBody(page, request.body)
+            run(page, app.frontend, input).recoverF {
+              case SessionsService.MissingLocalView | _: SessionAccessDenied => gone(input)
+            }
+        }
+    }
+
+  def formData(qsid: Qsid, descriptor: String, request: HttpRequest[F]): F[HttpResponse[F]] = {
+
+    def extractBoundary() = request.headers.collectFirst {
       case (k, v) if k.toLowerCase == "content-type" && v.contains("multipart/form-data") => v
     }.flatMap {
       _.split(';').toList
@@ -61,22 +94,17 @@ private[spoonbill] final class PostService[F[_]: Effect](
       }
     }
 
-    sessionsService.getApp(qsid) flatMap {
-      case Some(app) =>
-        for {
-          formBytes       <- data.fold(Bytes.empty)(_ ++ _)
-          boundary        <- extractBoundary()
-          errorOrFormData <- parseFormData(formBytes, boundary)
-          _               <- app.frontend.resolveFormData(descriptor, errorOrFormData)
-        } yield {
-          commonService.simpleOkResponse
-        }
-      case None =>
-        commonService.badRequest(ErrorSessionNotFound(qsid))
+    transfer(qsid, request) { (page, frontend, data) =>
+      for {
+        formBytes       <- data.fold(Bytes.empty)(_ ++ _)
+        boundary        <- extractBoundary()
+        errorOrFormData <- parseFormData(formBytes, boundary)
+        _               <- live(page)(frontend.resolveFormData(descriptor, errorOrFormData))
+      } yield commonService.simpleOkResponse
     }
   }
 
-  def filesInfo(qsid: Qsid, descriptor: String, body: Stream[F, Bytes]): F[HttpResponse[F]] = {
+  def filesInfo(qsid: Qsid, descriptor: String, request: HttpRequest[F]): F[HttpResponse[F]] = {
     def parseFilesInfo(message: String) = message
       .split("\n")
       .toList
@@ -85,55 +113,38 @@ private[spoonbill] final class PostService[F[_]: Effect](
         (entry.substring(0, slash), entry.substring(slash + 1).toLong)
       }
 
-    sessionsService.getApp(qsid) flatMap {
-      case Some(app) =>
-        for {
-          message <- body.fold(Bytes.empty)(_ ++ _).map(_.asUtf8String) // file_name/size_in_bytes\n
-          sizes = {
-            if (message.isEmpty) List.empty[(String, Long)]
-            else parseFilesInfo(message)
+    transfer(qsid, request) { (page, frontend, body) =>
+      for {
+        message <- body.fold(Bytes.empty)(_ ++ _).map(_.asUtf8String) // file_name/size_in_bytes\n
+        sizes    = if (message.isEmpty) List.empty[(String, Long)] else parseFilesInfo(message)
+        _       <- live(page)(frontend.resolveFileNames(descriptor, sizes))
+      } yield commonService.simpleOkResponse
+    }
+  }
+
+  def downloadFile(qsid: Qsid, descriptor: String, request: HttpRequest[F]): F[HttpResponse[F]] =
+    transfer(qsid, request) { (page, frontend, _) =>
+      frontend.resolveFileDownload(descriptor).flatMap { selected =>
+        live(page) {
+          selected match {
+            case Some(DownloadFileMeta(stream, maybeLength, mimeType)) =>
+              val headers =
+                (Headers.ContentType -> mimeType) ::
+                  ("Accept-Ranges"   -> "none") :: Nil
+              val response = Response(Response.Status.Ok, stream, headers, maybeLength)
+              Effect[F].pure(response)
+            case None => commonService.notFoundResponseF
           }
-          _ <- app.frontend.resolveFileNames(descriptor, sizes)
-        } yield commonService.simpleOkResponse
-      case None =>
-        commonService.badRequest(ErrorSessionNotFound(qsid))
-    }
-  }
-
-  def downloadFile(qsid: Qsid, descriptor: String): F[HttpResponse[F]] =
-    sessionsService.getApp(qsid) flatMap {
-      case Some(app) =>
-        app.frontend.resolveFileDownload(descriptor).flatMap {
-          case Some(DownloadFileMeta(stream, maybeLength, mimeType)) =>
-            val headers =
-              (Headers.ContentType -> mimeType) ::
-                ("Accept-Ranges"   -> "none") :: Nil
-            val response = Response(Response.Status.Ok, stream, headers, maybeLength)
-            Effect[F].pure(response)
-          case None => commonService.notFoundResponseF
         }
-      case None => commonService.badRequest(ErrorSessionNotFound(qsid))
+      }
     }
 
-  def uploadFile(
-    qsid: Qsid,
-    descriptor: String,
-    headers: Seq[(String, String)],
-    body: Stream[F, Bytes]
-  ): F[HttpResponse[F]] = {
-    val (consumed, chunks) = body.handleConsumed
-    sessionsService.getApp(qsid) flatMap {
-      case Some(app) =>
-        for {
-          _ <- app.frontend.resolveFile(descriptor, chunks)
-          // Do not response until chunks are not
-          // consumed inside an application
-          _ <- consumed
-        } yield commonService.simpleOkResponse
-      case None =>
-        commonService.badRequest(ErrorSessionNotFound(qsid))
+  def uploadFile(qsid: Qsid, descriptor: String, request: HttpRequest[F]): F[HttpResponse[F]] =
+    transfer(qsid, request) { (page, frontend, body) =>
+      // Observe the checked stream so a rejected chunk also settles the HTTP request.
+      val (consumed, chunks) = body.handleConsumed
+      live(page)(frontend.resolveFile(descriptor, chunks)) *> consumed.as(commonService.simpleOkResponse)
     }
-  }
 
   private def ErrorSessionNotFound(qsid: Qsid) =
     s"There is no app instance matched to $qsid"

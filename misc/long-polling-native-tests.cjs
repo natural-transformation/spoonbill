@@ -116,9 +116,9 @@ const historyEvent = /^\[7,"[^:]+:\d+:3:/;
  * polling. With `ready` false the case does not wait for the page to take
  * clicks.
  */
-async function open(browser, path, {polling = true, beforeLoad, scenario = 'resume', ready = true} = {}) {
+async function open(browser, path, {polling = true, beforeLoad, scenario = 'resume', ready = true, owned = false} = {}) {
   const context = await browser.newContext();
-  await control(context, `start/${scenario}/plain/none`);
+  await control(context, `start/${scenario}/plain/none${owned ? '?owned=1' : ''}`);
   const page = await context.newPage();
   page.setDefaultTimeout(15000);
   // `polled` holds the page and the cursor of every poll: the last frame that
@@ -200,6 +200,7 @@ async function open(browser, path, {polling = true, beforeLoad, scenario = 'resu
   });
   if (beforeLoad) await beforeLoad(page, context, state);
   await page.goto(origin + path);
+  if (owned) assert.match(await page.evaluate(() => window.kfg.render), /^[0-9a-f-]{36}\.[1-9][0-9]*$/);
   if (ready) await usable(page, state, polling, 'The page never became ready to take a click');
   return {context, page, state};
 }
@@ -221,8 +222,8 @@ async function counterApplied(state, since) {
 }
 
 /** A poll fails: the page stays ready, keeps its bridge, and gets the lost frame and the frames after it. */
-async function lostFrame(browser) {
-  const {context, page, state} = await open(browser, '/orders/0');
+async function lostFrame(browser, owned = false) {
+  const {context, page, state} = await open(browser, '/orders/0', {owned});
   try {
     state.dropNextDom = true;
     const since = state.answers.length;
@@ -324,8 +325,8 @@ async function socketLoss(page, context, state) {
 }
 
 /** The retained view replays a lost patch; stale input never runs a newer handler. */
-async function webSocketReplay(browser, stale = false) {
-  const {context, page, state} = await open(browser, '/orders/0', {polling: false, beforeLoad: socketLoss});
+async function webSocketReplay(browser, stale = false, owned = false) {
+  const {context, page, state} = await open(browser, '/orders/0', {polling: false, beforeLoad: socketLoss, owned});
   try {
     const before = await status(context);
     for (const key of ['storageExists', 'storageGets', 'storageRemovals'])
@@ -1517,6 +1518,8 @@ async function unreadableReconnect(browser) {
 }
 
 const all = [
+  ['owned-lost-frame', 'an owned page replays a lost poll and handles another click', browser => lostFrame(browser, true)],
+  ['owned-lost-frame-ws', 'an owned page retains its claim across a socket break', browser => webSocketReplay(browser, false, true)],
   ['lost-frame', 'a lost frame arrives again, and the bridge stays', lostFrame],
   ['lost-frame-ws', 'a physical WebSocket reconnect replays the lost DOM frame and preserves local state and handlers', browser => webSocketReplay(browser)],
   ['stale-held-ws', 'a stale click runs no handler, then a physical reconnect replays the missing DOM frame', browser => webSocketReplay(browser, true)],
