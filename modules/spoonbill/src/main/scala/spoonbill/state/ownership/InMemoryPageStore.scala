@@ -2,6 +2,7 @@ package spoonbill.state.ownership
 
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import scala.concurrent.ExecutionContext
 import scala.util.control.NonFatal
 import spoonbill.core.security.ViewKey
 import spoonbill.effect.{Effect, Reporter}
@@ -19,11 +20,13 @@ private[spoonbill] object InMemoryPageStore {
     settings: InMemoryLease.Settings,
     timer: InMemoryLease.Timer,
     instance: InstanceId = InstanceId(UUID.randomUUID()),
-    reporter: Reporter
+    reporter: Reporter,
+    shutdownExecutor: ExecutionContext = ExecutionContext.global
   ): Either[Rejection, InMemoryPageStore[F]] = {
     require(timer != null, "A page store needs a maintenance timer")
+    require(shutdownExecutor != null, "A page store needs a shutdown executor")
     InMemoryLease.validateRegistration(store, settings, instance, reporter)
-    val service = new InMemoryPageStore[F](store, settings, timer, instance, reporter)
+    val service = new InMemoryPageStore[F](store, settings, timer, instance, reporter, shutdownExecutor)
     service.start()
   }
 }
@@ -34,7 +37,8 @@ private[spoonbill] final class InMemoryPageStore[F[_]] private (
   settings: InMemoryLease.Settings,
   timer: InMemoryLease.Timer,
   instance: InstanceId,
-  reporter: Reporter
+  reporter: Reporter,
+  shutdownExecutor: ExecutionContext
 )(using F: Effect[F]) extends AutoCloseable {
   type View = InMemoryLease[F]#View
 
@@ -100,9 +104,36 @@ private[spoonbill] final class InMemoryPageStore[F[_]] private (
     }
   }
 
+  // Track each attach before dispatch, including one that has no claim yet.
+  // A replacement epoch must not forget a view from an earlier epoch.
+  private val monitor   = new Object
+  private var listeners = Set.empty[() => Unit]
+
+  def onShutdown(stop: () => Unit): Boolean = monitor.synchronized {
+    if (current.get().isEmpty) false
+    else { listeners += stop; true }
+  }
+
+  def removeShutdownListener(stop: () => Unit): Unit = monitor.synchronized { listeners -= stop }
+
   def close(): Unit = current.getAndSet(None).foreach { lease =>
-    try lease.close()
-    finally unschedule()
+    val pending = monitor.synchronized {
+      val all = listeners
+      listeners = Set.empty
+      all
+    }
+    // Fence every manager and stop renewal before signalling any view.
+    // A strict effect may enter a blocking application callback inline.
+    try {
+      try lease.close()
+      finally unschedule()
+    } finally pending.foreach { stop =>
+      val task: Runnable = () =>
+        try stop()
+        catch { case NonFatal(error) => report(reporter.error("View shutdown failed", error)) }
+      try shutdownExecutor.execute(task)
+      catch { case _: java.util.concurrent.RejectedExecutionException => ExecutionContext.global.execute(task) }
+    }
   }
 
   def active: F[Boolean] = F.delayAsync(current.get().fold(F.pure(false))(_.active))

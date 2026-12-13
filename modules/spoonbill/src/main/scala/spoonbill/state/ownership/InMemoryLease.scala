@@ -72,7 +72,7 @@ private[spoonbill] object InMemoryLease {
     }
   }
 
-  private[ownership] def cleanupAfter(error: Throwable)(cleanup: => Unit): Unit =
+  private[spoonbill] def cleanupAfter(error: Throwable)(cleanup: => Unit): Unit =
     try cleanup
     catch { case NonFatal(other) => if (other ne error) error.addSuppressed(other) }
 }

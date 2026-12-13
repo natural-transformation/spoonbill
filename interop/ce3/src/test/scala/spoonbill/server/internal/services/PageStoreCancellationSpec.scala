@@ -118,34 +118,35 @@ final class PageStoreCancellationSpec extends AnyFlatSpec with Matchers {
     } finally pages.close()
   }
 
-  it should "run the acquired destructor and cancel its deadlines when the application executor shuts down" in {
+  private final class Worker extends ExecutionContext {
     val stopping = new AtomicBoolean()
     val refused  = new AtomicBoolean()
-    val worker = new ExecutionContext {
-      def execute(task: Runnable): Unit = {
-        if (stopping.get()) {
-          refused.set(true)
-          throw new RejectedExecutionException("application executor stopped")
-        }
-        ExecutionContext.global.execute(task)
+    def execute(task: Runnable): Unit = {
+      if (stopping.get()) {
+        refused.set(true)
+        throw new RejectedExecutionException("application executor stopped")
       }
-      def reportFailure(error: Throwable): Unit = ExecutionContext.global.reportFailure(error)
+      ExecutionContext.global.execute(task)
     }
+    def reportFailure(error: Throwable): Unit = ExecutionContext.global.reportFailure(error)
+  }
 
-    // Never fire the ten-second deadlines. Successful teardown must cancel
-    // both the wait for extension delivery and the onDestroy deadline.
-    def deadlines(timers: Queue[IO, IO[Unit]]) = new SessionsService.RequiredTiming[IO] {
-      def scheduleOnce(delay: FiniteDuration)(job: => IO[Unit]): IO[Scheduler.JobHandler[IO, Unit]] = IO.defer {
-        val canceled = Promise[Unit]()
-        val timer = new Scheduler.JobHandler[IO, Unit] {
-          def unsafeCancel(): Unit = { canceled.trySuccess(()); () }
-          def cancel(): IO[Unit]   = IO(unsafeCancel())
-          def result: IO[Unit]     = IO.never
-        }
-        timers.offer(IO.fromFuture(IO.pure(canceled.future))).as(timer)
+  // Never fire the ten-second deadlines. Successful teardown must cancel
+  // both the wait for extension delivery and the onDestroy deadline.
+  private def deadlines(timers: Queue[IO, IO[Unit]]) = new SessionsService.RequiredTiming[IO] {
+    def scheduleOnce(delay: FiniteDuration)(job: => IO[Unit]): IO[Scheduler.JobHandler[IO, Unit]] = IO.defer {
+      val canceled = Promise[Unit]()
+      val timer = new Scheduler.JobHandler[IO, Unit] {
+        def unsafeCancel(): Unit = { canceled.trySuccess(()); () }
+        def cancel(): IO[Unit]   = IO(unsafeCancel())
+        def result: IO[Unit]     = IO.never
       }
+      timers.offer(IO.fromFuture(IO.pure(canceled.future))).as(timer)
     }
+  }
 
+  it should "run the acquired destructor and cancel its deadlines when the application executor shuts down" in {
+    val worker = new Worker
     val pages = openPages()
     try {
       val checked = for {
@@ -176,13 +177,56 @@ final class PageStoreCancellationSpec extends AnyFlatSpec with Matchers {
         _        <- timers.take.flatten *> timers.take.flatten // Claim and extension setup.
         expire   <- arms.take *> arms.take
         _        <- local.set("shutdown")
-        _        <- IO(stopping.set(true))
+        _        <- IO(worker.stopping.set(true))
         result   <- (expire *> destroyed.get <* timers.take.flatten <* timers.take.flatten).timeout(3.seconds)
         after    <- pages.claim(page, Retention.Discard)(_ => IO.unit)
       } yield {
-        refused.get() shouldBe true
+        worker.refused.get() shouldBe true
         result shouldBe ("attach" -> 7)
         after shouldBe Left(Rejection.Missing)
+      }
+      Await.result(checked.timeout(8.seconds).unsafeToFuture(), 9.seconds)
+    } finally pages.close()
+  }
+
+  it should "reload a waiting poll and destroy its view once on host shutdown without an idle timeout" in {
+    val worker = new Worker
+    val pages  = openPages()
+    try {
+      val checked = for {
+        destroyed <- Queue.unbounded[IO, Int]
+        arms      <- Queue.unbounded[IO, IO[Unit]]
+        timers    <- Queue.unbounded[IO, IO[Unit]]
+        config = SpoonbillServiceConfig[IO, Int, Unit](
+          stateLoader = (_, _) => IO.raiseError(new AssertionError("Unexpected reload")),
+          document = state => Html(body(p(s"count $state"))),
+          extensions = List(Extension[IO, Int, Unit]("resource") { _ =>
+            IO.pure(Extension.Handlers[IO, Int, Unit](onDestroy = state => destroyed.offer(state)))
+          })
+        )(worker)
+        service = buildSpoonbillService(config, Some(pages), Some(new Idle(arms)), Some(deadlines(timers)))
+        rendered <- pages.render(qsid.viewKey, 7, Millis(30000))(page => IO.pure(page))
+        page      = rendered.toOption.get
+        first    <- poll(service, page, 0)
+        _        <- first.body.fold(Bytes.empty)(_ ++ _)
+        _        <- timers.take.flatten *> timers.take.flatten
+        _        <- arms.take *> arms.take
+        response <- poll(service, page, 1).start.bracket { pending =>
+                      // The rearm proves the second poll is waiting before shutdown.
+                      arms.take *> IO(worker.stopping.set(true)) *> IO(pages.close()) *> pending.joinWithNever
+                    }(_.cancel)
+        payload  <- response.body.fold(Bytes.empty)(_ ++ _)
+        last     <- destroyed.take
+        _        <- IO(pages.close())
+        _        <- timers.take.flatten *> timers.take.flatten
+        extra    <- destroyed.tryTake
+      } yield {
+        first.header("spoonbill-frame") shouldBe Some("1")
+        response.header("spoonbill-frame") shouldBe None
+        payload.asUtf8String shouldBe "[1]"
+        worker.refused.get() shouldBe true
+        last shouldBe 7
+        extra shouldBe None
       }
       Await.result(checked.timeout(8.seconds).unsafeToFuture(), 9.seconds)
     } finally pages.close()

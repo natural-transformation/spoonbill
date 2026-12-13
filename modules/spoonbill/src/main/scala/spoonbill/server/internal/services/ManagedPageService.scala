@@ -1,0 +1,35 @@
+package spoonbill.server.internal.services
+
+import spoonbill.effect.Effect
+import spoonbill.server.{buildSpoonbillService, SpoonbillService, SpoonbillServiceConfig}
+import spoonbill.state.{StateDeserializer, StateSerializer}
+import spoonbill.state.ownership.{InMemoryLease, InMemoryPageStore, InMemoryStateRepository}
+
+/** One host owns the registration and lends the service to its listeners. */
+private[spoonbill] final class ManagedPageService[F[_]] private (
+  val service: SpoonbillService[F],
+  pages: InMemoryPageStore[F]
+) extends AutoCloseable {
+  /** Stop renewal and initiate retirement. Application teardown can finish later. */
+  def close(): Unit = pages.close()
+}
+
+private[spoonbill] object ManagedPageService {
+  /** The repository and the timer's executor remain the caller's. */
+  def open[F[_]: Effect, S: StateSerializer: StateDeserializer, M](
+    config: SpoonbillServiceConfig[F, S, M],
+    store: InMemoryStateRepository,
+    settings: InMemoryLease.Settings,
+    timer: InMemoryLease.Timer
+  ): ManagedPageService[F] = {
+    require(config.reporter != null, "A page service needs a reporter")
+    val pages = InMemoryPageStore.open[F](store, settings, timer, reporter = SessionReporter(config.reporter))
+      .fold(reason => throw new InMemoryStateRepository.Rejected(reason), identity)
+    try new ManagedPageService(buildSpoonbillService(config, Some(pages)), pages)
+    catch {
+      case error: Throwable =>
+        InMemoryLease.cleanupAfter(error)(pages.close())
+        throw error
+    }
+  }
+}

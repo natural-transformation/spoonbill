@@ -68,10 +68,11 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
       policy: InMemoryLease.Settings = settings,
       clock: InMemoryLease.Timer = timer,
       instance: InstanceId = stable,
-      reporter: Reporter = reports
+      reporter: Reporter = reports,
+      executor: ExecutionContext = ExecutionContext.parasitic
     ): Unit = {
       intercept[IllegalArgumentException] {
-        InMemoryPageStore.open[Future](repository, policy, clock, instance, reporter)
+        InMemoryPageStore.open[Future](repository, policy, clock, instance, reporter, executor)
       }
       timer.installs shouldBe 0
     }
@@ -80,6 +81,7 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
     invalid(clock = null)
     invalid(instance = null)
     invalid(reporter = null)
+    invalid(executor = null)
     invalid(policy = settings.copy(period = limits.leaseFor))
   }
 
@@ -479,6 +481,35 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
       pool.shutdown()
       pool.awaitTermination(5, TimeUnit.SECONDS) shouldBe true
     }
+  }
+
+  it should "signal each remaining listener after fencing even if cancellation and reporting fail" in {
+    val stopped = new IllegalStateException("timer cancellation")
+    val badView = new IllegalStateException("view shutdown")
+    val timer = new InMemoryLease.Timer {
+      def every(period: Millis)(tick: () => Unit): () => Unit = () => throw stopped
+    }
+    val worker = new spoonbill.internal.TimerTestSupport.Worker
+    val reports = new Reports
+    reports.failing = true
+    val store = new InMemoryStateRepository(limits, () => 0L)
+    val pages = InMemoryPageStore.open[Future](store, settings, timer, stable, reports, worker).toOption.get
+    var signals = Vector.empty[Int]
+    val retired = () => signals :+= 0
+    pages.onShutdown(retired) shouldBe true
+    pages.removeShutdownListener(retired)
+    pages.onShutdown(() => throw badView) shouldBe true
+    pages.onShutdown(() => signals :+= 1) shouldBe true
+    pages.onShutdown(() => signals :+= 2) shouldBe true
+    intercept[IllegalStateException](pages.close()) should be theSameInstanceAs stopped
+    pages.close()
+    pages.onShutdown(retired) shouldBe false
+    signals shouldBe empty
+    // The same instance can restart before the first callback even begins.
+    InMemoryPageStore.open[Future](store, settings, new Timer, stable, reports).toOption.get.close()
+    worker.drain()
+    signals.sorted shouldBe Vector(1, 2)
+    reports.errors.map(_._2) shouldBe Vector(badView)
   }
 
   it should "never register again if shutdown wins during renewal" in {

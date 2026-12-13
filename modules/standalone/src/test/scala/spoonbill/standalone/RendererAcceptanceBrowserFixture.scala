@@ -15,7 +15,6 @@ import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Reporter, Stream}
 import spoonbill.http.io.ServerSocket
 import spoonbill.server.{
-  buildSpoonbillService,
   ContentSecurityPolicy,
   HttpRequest,
   HttpResponse,
@@ -27,9 +26,10 @@ import spoonbill.server.{
   WebSocketRequest,
   WebSocketResponse
 }
+import spoonbill.server.internal.services.ManagedPageService
 import spoonbill.state.{StateManager, StateStorage}
 import spoonbill.state.javaSerialization.*
-import spoonbill.state.ownership.{InMemoryLease, InMemoryPageStore, InMemoryStateRepository}
+import spoonbill.state.ownership.{InMemoryLease, InMemoryStateRepository}
 import spoonbill.state.ownership.StorageProtocol.{Limits, Millis}
 import spoonbill.web.{PathAndQuery, Request}
 
@@ -237,19 +237,27 @@ object RendererAcceptanceBrowserFixture {
         sessionMode = SessionMode.Legacy(Option.when(timer.isEmpty)(storage)),
         reporter = silentReporter
       )
-    private val pages = timer.map { clock =>
+    private val pendingPolls = new AtomicInteger()
+    private val managed = timer.map { clock =>
       val store = InMemoryStateRepository(
         Limits(Millis(60000), Millis(30000), Millis(5000), Millis(5000), 1, 16, 16, 256, 32, 65536)
       )
-      InMemoryPageStore.open[Future](store, InMemoryLease.Settings(Millis(5000), 8), clock, reporter = silentReporter)
-        .toOption.get
+      ManagedPageService.open(config, store, InMemoryLease.Settings(Millis(5000), 8), clock)
     }
-    val service = if (pages.isDefined) buildSpoonbillService(config, pages) else spoonbillService(config)
-    def close(): Unit = pages.foreach(_.close())
+    val service = managed.fold(spoonbillService(config))(_.service)
+    def close(): Unit = managed.foreach(_.close())
+    def http(request: HttpRequest[Future]): Future[HttpResponse[Future]] = {
+      val response = service.http(request)
+      if (managed.nonEmpty && request.pq.asPath.mkString.endsWith("/subscribe") && !response.isCompleted) {
+        pendingPolls.incrementAndGet()
+        response.onComplete(_ => pendingPolls.decrementAndGet())(ExecutionContext.parasitic)
+      }
+      response
+    }
     def output(source: Stream[Future, Bytes]): Stream[Future, Bytes] =
       if (fault == "truncate-names") source.map(truncateNames) else source
     def metadata: String =
-      s"""{"scenario":"$scenario","presetIds":$presetIds,"fault":"$fault","witnessesCollide":true,${counters.json},"routeWaits":${routeHold.waiting},"storageExists":${storage.existsCalls.get()},"storageGets":${storage.gets.get()},"storageRemovals":${storage.removals.get()},"names":${RendererAcceptanceDocuments.Names.json}}"""
+      s"""{"scenario":"$scenario","presetIds":$presetIds,"fault":"$fault","witnessesCollide":true,${counters.json},"routeWaits":${routeHold.waiting},"pendingPolls":${pendingPolls.get()},"storageExists":${storage.existsCalls.get()},"storageGets":${storage.gets.get()},"storageRemovals":${storage.removals.get()},"names":${RendererAcceptanceDocuments.Names.json}}"""
   }
 
   def main(args: Array[String]): Unit = {
@@ -261,6 +269,7 @@ object RendererAcceptanceBrowserFixture {
     implicit val ec: ExecutionContext = ExecutionContext.fromExecutor(executor)
     val group                         = AsynchronousChannelGroup.withFixedThreadPool(4, Executors.defaultThreadFactory())
     val current = new AtomicReference[Option[Run]](None)
+    val stopped = new AtomicBoolean()
     def active: Run = current.get().getOrElse(throw new IllegalStateException("Start a run first"))
     val service = new SpoonbillService[Future] {
       def http(request: HttpRequest[Future]): Future[HttpResponse[Future]] = {
@@ -273,9 +282,12 @@ object RendererAcceptanceBrowserFixture {
                 if RendererAcceptanceDocuments.scenarios(scenario) && idModes.contains(ids) && faults(fault) &&
                   request.method == Request.Method.Post =>
               val timer = Option.when(request.param("owned").contains("1"))(InMemoryLease.timer(maintenance))
-              val run = new Run(scenario, idModes(ids), fault, timer)
-              current.getAndSet(Some(run)).foreach(_.close())
-              HttpResponse.ok[Future](run.metadata)
+              current.synchronized {
+                require(!stopped.get(), "Fixture stopped")
+                val run = new Run(scenario, idModes(ids), fault, timer)
+                current.getAndSet(Some(run)).foreach(_.close())
+                HttpResponse.ok[Future](run.metadata)
+              }
             case _ => Future.failed(new IllegalArgumentException("Unknown fixture run"))
           }
         } else if (path == "/fixture/status") HttpResponse.ok[Future](active.metadata)
@@ -296,7 +308,7 @@ object RendererAcceptanceBrowserFixture {
           HttpResponse.ok[Future]("released")
         } else {
           val run = active
-          run.service.http(run.local(request))
+          run.http(run.local(request))
         }
       }
       def ws(request: WebSocketRequest[Future]): Future[WebSocketResponse[Future]] = {
@@ -305,14 +317,15 @@ object RendererAcceptanceBrowserFixture {
       }
     }
     val server  = new AtomicReference[Option[ServerSocket.ServerSocketHandler[Future]]](None)
-    val stopped = new AtomicBoolean()
     def cleanup(): Unit = if (stopped.compareAndSet(false, true)) {
       try Await.result(server.get().fold(Future.unit)(_.stopServingRequests()), 10.seconds)
       finally {
-        current.get().foreach(_.close())
-        maintenance.shutdownNow()
-        group.shutdownNow()
-        executor.shutdownNow()
+        try current.synchronized(current.getAndSet(None)).foreach(_.close())
+        finally {
+          maintenance.shutdownNow()
+          group.shutdownNow()
+          executor.shutdownNow()
+        }
       }
     }
     Runtime.getRuntime.addShutdownHook(new Thread(() => cleanup(), "renderer-fixture-cleanup"))

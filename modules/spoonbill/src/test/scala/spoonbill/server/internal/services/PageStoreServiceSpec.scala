@@ -63,7 +63,8 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
     val renderTimer  = new clock.Timer
     val receiveTimer = new clock.Timer
     private def open(timer: clock.Timer) = InMemoryPageStore.open[Future](
-      clock.store, InMemoryLease.Settings(Millis(5000), 4), timer, reporter = reports
+      clock.store, InMemoryLease.Settings(Millis(5000), 4), timer, reporter = reports,
+      shutdownExecutor = ExecutionContext.parasitic
     ).toOption.get
     private val source = open(renderTimer)
     val target         = open(receiveTimer)
@@ -100,13 +101,13 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
       run(target.active) shouldBe true
     }
 
-    def pollPath(page: PageRef): String =
-      s"/bridge/long-polling/session/subscribe?$cursor&${query(page)}"
+    def pollPath(page: PageRef, seen: Int = 0): String =
+      s"/bridge/long-polling/session/subscribe?page=$browser&seen=$seen&${query(page)}"
 
     def poll(page: PageRef) = get(receiver, pollPath(page))
 
-    def pendingPoll(page: PageRef, drain: Boolean = true) = {
-      val path = PathAndQuery.fromString(pollPath(page))
+    def pendingPoll(page: PageRef, drain: Boolean = true, seen: Int = 0) = {
+      val path = PathAndQuery.fromString(pollPath(page, seen))
       val result = receiver.http(Request(Request.Method.Get, path, Nil, None, Stream.empty, cookie))
       if (drain) worker.drain()
       result
@@ -168,13 +169,12 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
       read(run(server.http(Request(Request.Method.Get, address, Nil, None, Stream.empty, cookie))))
     }
 
-    def close(): Unit = {
-      try time.advance(31.seconds)
+    def close(): Unit =
+      try target.close()
       finally {
-        target.close()
         source.close()
+        worker.drain()
       }
-    }
   }
 
   private def query(ref: PageRef) = s"$field=${RenderReference.encode(qsid, ref)}"
@@ -216,6 +216,178 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
       requiredTiming = Some(pair.deadlines), pageStore = Some(pair.target))
     pair.run(service.required(Future.unit).failed) should be theSameInstanceAs error
     pair.time.activeTimers shouldBe 0
+  }
+
+  it should "close a failed construction and give the next host the only lease slot" in withPair { pair =>
+    val config = pair.receiveConfig
+    val store = InMemoryStateRepository(pair.clock.store.limits.copy(instances = 1))
+    val settings = InMemoryLease.Settings(Millis(5000), 4)
+    val error = new IllegalStateException("timer cancellation failed")
+    var installs = 0
+    var cancellations = 0
+    val timer = new InMemoryLease.Timer {
+      def every(period: Millis)(tick: () => Unit): () => Unit = {
+        installs += 1
+        () => {
+          cancellations += 1
+          if (cancellations == 1) throw error
+        }
+      }
+    }
+    intercept[IllegalArgumentException] {
+      ManagedPageService.open(config.copy(reporter = null)(config.executionContext), store, settings, timer)
+    }
+    installs shouldBe 0
+    val invalid = config.copy(sessionIdleTimeout = Duration.Zero)(config.executionContext)
+    val failure = intercept[IllegalArgumentException](ManagedPageService.open(invalid, store, settings, timer))
+    failure.getSuppressed.toList shouldBe List(error)
+    val host = ManagedPageService.open(config, store, settings, timer)
+    try {
+      intercept[InMemoryStateRepository.Rejected] {
+        ManagedPageService.open(config, store, settings, timer)
+      }.reason shouldBe Rejection.Capacity
+    } finally host.close()
+    host.close()
+    ManagedPageService.open(config, store, settings, timer).close()
+    installs shouldBe 4
+    cancellations shouldBe installs
+  }
+
+  it should "retire a published view if its launch reports failure after dispatch" in withPair { pair =>
+    val page = pair.loadPage()
+    val error = new IllegalStateException("launch failed")
+    var afterLaunch: () => Unit = () => ()
+    given Effect[Future] = Effect.future(Effect.FutureInstrumentation(afterStart = _ => afterLaunch()))
+    val config = pair.receiveConfig
+    val input = Queue[Future, String]()
+    val activity = Queue[Future, Unit]()
+    val service = new SessionsService(config, new PageService(config), Some(pair.deadlines), Some(pair.time.idle),
+      pageStore = Some(pair.target))
+    afterLaunch = () => {
+      afterLaunch = () => ()
+      pair.run(Future.unit)
+      service.ownedApps.contains(page) shouldBe true
+      throw error
+    }
+    val started = service.createAppIfNeeded(qsid, Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ()),
+      input.stream, PollAdmissionMachine.Transport.Poll, Some(UUID.fromString(browser)), Some(activity.stream), Some(page))
+    pair.run(started.failed) should be theSameInstanceAs error
+    pair.run(input.cancelSignal)
+    service.ownedApps shouldBe empty
+    pair.time.activeTimers shouldBe 0
+    pair.loadPage().generation should be > page.generation
+  }
+
+  it should "cancel a late idle handle even if shutdown already destroyed the view" in withPair { pair =>
+    import pair.*
+    type Timer = Scheduler.JobHandler[Future, Unit]
+    val installed = Promise[Timer]()
+    val late = Promise[Timer]()
+    val delayed = new SessionsService.IdleTiming[Future] {
+      def unsafeScheduleOnce(delay: FiniteDuration)(job: => Future[Unit]): Timer = fail("Unexpected synchronous timer")
+      def scheduleOnce(delay: FiniteDuration)(job: => Future[Unit]): Future[Timer] = {
+        installed.completeWith(time.idle.scheduleOnce(delay)(job))
+        late.future
+      }
+    }
+    val server = buildSpoonbillService(receiveConfig, Some(target), Some(delayed), Some(deadlines))
+    get(server, pollPath(loadPage())).frame shouldBe Some(1L)
+    val timer = pair.run(installed.future)
+    target.close()
+    pair.run(Future.unit)
+    destroyed shouldBe Vector(7)
+    time.activeTimers shouldBe 1
+    late.success(timer)
+    pair.run(Future.unit)
+    time.activeTimers shouldBe 0
+  }
+
+  it should "wake a waiting poll, retire without idle time and fence the closed host" in withPair { pair =>
+    import pair.*
+    val old = loadPage()
+    poll(old).frame shouldBe Some(1L)
+    val pending = pendingPoll(old, seen = 1)
+    pending.isCompleted shouldBe false
+    target.close()
+    target.close()
+    receiveTimer.fire()
+    pair.run(target.active) shouldBe false
+    read(pair.run(pending)).body shouldBe "[1]"
+    destroyed shouldBe Vector(7)
+    time.activeTimers shouldBe 0
+    val next = loadPage()
+    poll(next).body shouldBe "[1]"
+    get(renderer, pollPath(next)).frame shouldBe Some(1L)
+    time.advance(31.seconds)
+    destroyed shouldBe Vector(7, 7)
+  }
+
+  it should "end a socket waiting for output before a blocked destructor returns" in withPair { pair =>
+    import pair.*
+    val gate = Promise[Unit]()
+    teardown = () => gate.future
+    socket(receiver, s"$cursor&resume=1&${query(loadPage())}") { live =>
+      pull(live) shouldBe "@0"
+      pull(live) should startWith("1:0:")
+      val pending = live.output.pull()
+      pair.run(Future.unit)
+      pending.isCompleted shouldBe false
+      target.close()
+      pair.run(pending) shouldBe None
+      destroyed shouldBe Vector(7)
+      val fresh = loadPage()
+      gate.success(())
+      get(renderer, pollPath(fresh)).frame shouldBe Some(1L)
+    }
+  }
+
+  it should "refuse a queued claim on shutdown before its worker runs" in withPair { pair =>
+    import pair.*
+    val page = loadPage()
+    val first = pendingPoll(page, drain = false)
+    first.isCompleted shouldBe false
+    target.close()
+    read(await(first)).body shouldBe "[1]"
+    time.activeTimers shouldBe 0
+    get(renderer, pollPath(page)).frame shouldBe Some(1L)
+    states shouldBe Vector(7)
+  }
+
+  it should "refuse a suspended setup and destroy its late result once" in withPair { pair =>
+    import pair.*
+    val gate = Promise[Unit]()
+    setup = () => gate.future
+    val first = pendingPoll(loadPage())
+    access.isCompleted shouldBe true
+    first.isCompleted shouldBe false
+    target.close()
+    read(pair.run(first)).body shouldBe "[1]"
+    val next = loadPage()
+    setup = () => Future.unit
+    val frame = get(renderer, pollPath(next))
+    frame.frame shouldBe Some(1L)
+    gate.success(())
+    get(renderer, pollPath(next)) shouldBe frame
+    states shouldBe Vector(7)
+    destroyed shouldBe Vector(7)
+  }
+
+  it should "retire views of both the lost and current leases even if one teardown stalls" in withPair { pair =>
+    import pair.*
+    val gate = Promise[Unit]()
+    teardown = () => gate.future
+    poll(loadPage()).frame shouldBe Some(1L)
+    replaceLeases()
+    poll(loadPage()).frame shouldBe Some(1L)
+    destroyed shouldBe empty
+    target.close()
+    pair.run(Future.unit)
+    destroyed shouldBe Vector(7, 7)
+    loadPage()
+    gate.success(())
+    time.advance(31.seconds)
+    time.activeTimers shouldBe 0
+    destroyed shouldBe Vector(7, 7)
   }
 
   it should "release the page if the idle watch cannot start" in withPair { pair =>

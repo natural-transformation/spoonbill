@@ -1404,6 +1404,50 @@ async function refusedHistory(browser) {
   return state;
 }
 
+/**
+ * Replace the service with a poll waiting or a socket still open. The browser
+ * gets no input until the replacement is ready. The 10 s bound is shorter
+ * than both the 15 s poll wait and the 30 s idle timeout of resume-long.
+ */
+async function ownedRestart(browser, polling) {
+  const path = '/orders/42', scenario = 'resume-long';
+  const {context, page, state} = await open(browser, path, {scenario, polling, owned: true});
+  try {
+    const render = await page.evaluate(() => window.kfg.render);
+    if (polling)
+      await waitFor(async () => (await status(context)).pendingPolls === 1, 'No poll reached the old service');
+    const attempts = polling ? state.polled : state.connections;
+    const first = attempts.at(-1);
+    if (!polling) assert.equal(first.closed, false);
+    const answered = state.answers.length;
+    await Promise.all([
+      control(context, `start/${scenario}/plain/none?owned=1`),
+      waitFor(() => state.loads === 2, 'Service shutdown did not promptly reload the page')
+    ]);
+    await usable(page, state, polling, 'The replacement service never became ready to take a click');
+    assert.equal(page.url(), origin + path);
+    assert.equal(await stage(page), 'stage 42');
+    const replacement = await page.evaluate(() => window.kfg.render);
+    assert.match(replacement, /^[0-9a-f-]{36}\.[1-9][0-9]*$/);
+    assert.notEqual(replacement, render, 'The new service reused the old render');
+    assert.notEqual(attempts.at(-1).page, first.page, 'The new document reused the old cursor');
+    if (polling) {
+      const {page: id, status: code, body} = state.answers[answered];
+      assert.deepEqual({id, code, body}, {id: first.page, code: 200, body: '[1]'}, 'The waiting poll did not get a reload');
+    } else {
+      assert.equal(first.closed, true, 'Shutdown left the original socket open');
+      assert.ok(state.connections.some(socket => socket.page === first.page && socket.frames.includes('[1]')),
+        'The old page did not receive a reload over WebSocket');
+      assert.equal(state.polled.length, 0, 'The socket fell back to long polling');
+    }
+    await page.click('#resume-act');
+    await waitFor(async () => (await status(context)).clicks.length === 1, 'The new service ran no handler');
+    assert.deepEqual((await status(context)).clicks, [42]);
+    assert.equal(state.loads, 2, 'The page reloaded more than once');
+  } finally { state.finished = true; await context.close(); }
+  return state;
+}
+
 /** The view ends while the polls fail: the page reloads once and works. */
 async function viewEnds(browser) {
   const {context, page, state} = await open(browser, '/orders/0');
@@ -1518,6 +1562,8 @@ async function unreadableReconnect(browser) {
 }
 
 const all = [
+  ['owned-restart', 'service shutdown wakes a waiting poll and reloads the route once', browser => ownedRestart(browser, true)],
+  ['owned-restart-ws', 'service shutdown closes a live WebSocket and reloads the route once', browser => ownedRestart(browser, false)],
   ['owned-lost-frame', 'an owned page replays a lost poll and handles another click', browser => lostFrame(browser, true)],
   ['owned-lost-frame-ws', 'an owned page retains its claim across a socket break', browser => webSocketReplay(browser, false, true)],
   ['lost-frame', 'a lost frame arrives again, and the bridge stays', lostFrame],

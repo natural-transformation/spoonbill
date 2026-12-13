@@ -411,7 +411,9 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
         required(operation, Some(late), () => new ExtensionRuntime.TimedOut)
     }
 
-  private[services] val scheduler = new Scheduler[F]()
+  // An owned service can be replaced while its last extension still has a
+  // deadline. Borrow the runtime scheduler instead of leaving a thread per host.
+  private[services] val scheduler = if (pageStore.isDefined) Scheduler[F] else new Scheduler[F]()
 }
 
 private[spoonbill] object SessionsService {

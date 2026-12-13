@@ -25,7 +25,7 @@ import spoonbill.effect.syntax.*
 
 import java.util.concurrent.CancellationException
 import spoonbill.Metrics
-import spoonbill.effect.{AsyncTable, Effect, Hub, Scheduler, StateCell, Stream, Var}
+import spoonbill.effect.{AsyncTable, Effect, Hub, Scheduler, StateCell, Stream}
 import spoonbill.internal.{ApplicationInstance, DevMode, ExtensionRuntime, Frontend}
 import spoonbill.state.{StateDeserializer, StateManager, StateSerializer, StateStorage}
 import spoonbill.state.ownership.{InMemoryPageStore, InMemoryStateRepository}
@@ -143,6 +143,9 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
   }
 
   private def awaitDisconnect(owned: Boolean): F[Unit] = {
+    val idle = new AtomicReference(Option.empty[Scheduler.JobHandler[F, Unit]])
+    def cancelTimer(): F[Unit] =
+      Effect[F].delayAsync(idle.getAndSet(None).fold(Effect[F].unit)(_.cancel()))
 
     val consumed: F[Unit] = Effect[F].promise[Unit] { cb =>
       val invoked = new AtomicBoolean(false)
@@ -154,26 +157,25 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
         }
 
       def handleCommunicationTimeout(): F[Unit] = {
-        def createTimeout[A](stream: Stream[F, A]): F[Scheduler.JobHandler[F, Unit]] =
+        def createTimeout[A](stream: Stream[F, A]): F[Unit] =
           scheduleIdle {
             invokeOnce("session idle timeout")(Right(()))
-            stream.cancel()
+            if (owned) Effect[F].unit else stream.cancel()
+          }.map { timer =>
+            // Shutdown can win while scheduling the first timer or its replacement.
+            val installed = Some(timer)
+            idle.set(installed)
+            if (owned && invoked.get() && idle.compareAndSet(installed, None)) timer.unsafeCancel()
           }
 
         // Every element of `in` is a sign of life and resets the timer.
         def watch[A](in: Stream[F, A]): F[Unit] =
           for {
-            initialTimeout <- createTimeout(in)
-            _               = reporter.debug(s"Create idle timeout for $qsid")
-            schedulerVar    = Var[F, Scheduler.JobHandler[F, Unit]](initialTimeout)
+            _ <- createTimeout(in)
+            _  = reporter.debug(s"Create idle timeout for $qsid")
             _ <- in.foreach { _ =>
                    reporter.debug(s"Reset idle timeout for $qsid")
-                   for {
-                     currentTimer <- schedulerVar.get
-                     _            <- currentTimer.cancel()
-                     timeout      <- createTimeout(in)
-                     _            <- schedulerVar.set(timeout)
-                   } yield ()
+                   cancelTimer() *> createTimeout(in)
                  }
           } yield ()
 
@@ -200,7 +202,10 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
         case error => reporter.error("Legacy connection closed with an error", error)
       }
       .flatMap(_ => Effect[F].delay(transition(LegacySessionMachine.Event.ConnectionClosed)))
-      .unit
+      .flatMap { _ =>
+        if (owned) attempt(cancelTimer()) *> activity.fold(Effect[F].unit)(in => attempt(in.cancel()))
+        else Effect[F].unit
+      }
   }
 
   private def handleAppOrWsOutgoingCloseOrTimeout(view: View): F[Unit] =
@@ -449,6 +454,12 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
       }
     }
 
+    // The setup deadline cannot retire a published view. Cancelling its
+    // managed input wakes the owner even before it starts waiting for EOF.
+    def stopView = attempt(managedIncomingStream.cancel()) *> timeout
+    val stop = () => stopView.runAsyncForget
+    def forget = F.delay(pages.removeShutdownListener(stop))
+
     // Let the store finalizer settle this exact owner before application
     // teardown. There is no key-based removal or rollback on the owned path.
     def run(): F[Unit] = F.guarantee(
@@ -459,12 +470,22 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
         case error: InMemoryStateRepository.Rejected if error.reason == Rejection.Lost => F.unit
         case error => ready.putEither((), Left(error), silent = true)
       }
-    )(refuse *> attempt(cleanup()))
+    )(forget *> refuse *> attempt(cleanup()))
 
     // Include time queued on the application executor. A dispatched timer
     // that loses to publication can no longer release the view.
-    service.scheduleRequired(timeout).flatMap { timer =>
+    def launch = service.scheduleRequired(timeout).flatMap { timer =>
       F.guarantee(F.delayAsync(F.start(run())).flatMap(_ => ready.get(())))(attempt(timer.cancel()))
+    }
+
+    if (!pages.onShutdown(stop)) F.pure[SessionStart[F]](SessionStart.Reload())
+    else F.delayAsync(launch).flatMap {
+      case live: SessionStart.Owned[F] => F.pure[SessionStart[F]](live)
+      // A timeout may leave a child queued indefinitely.
+      case other => forget.as(other)
+    }.recoverF { case error =>
+      // A runtime can report a failed launch after dispatching the child.
+      forget *> attempt(stopView) *> F.fail(error)
     }
   }
 
