@@ -1,12 +1,12 @@
 package spoonbill.core.formal
 
 import Codec.*
-import spoonbill.core.security.{Deadlines, VersionError}
+import spoonbill.core.security.{Deadlines, StorageFence, VersionError}
 import spoonbill.core.security.Versions.*
 
 /**
- * The counters and `Deadlines.before` against `Versions.lean` and
- * `Deadlines.lean`.
+ * Counters, deadlines and fresh page decisions against `Versions.lean`,
+ * `Deadlines.lean` and `StorageFence.lean`.
  */
 private[formal] object BasicsModel {
 
@@ -59,5 +59,13 @@ private[formal] object BasicsModel {
     Map(
       "before" -> (cells => Deadlines.before(nullable(cells(0))(instant), nullable(cells(1))(instant)).toString)
     )
+  )
+
+  private def fence(check: (Long, Long, Long, Long) => Boolean): Vector[String] => String =
+    cells => check(long(cells(0)), long(cells(1)), long(cells(2)), long(cells(3))).toString
+
+  val storageFence: ModelTable = ModelTable(
+    "storage-fence",
+    Map("canClaim" -> fence(StorageFence.canClaim), "canExpire" -> fence(StorageFence.canExpire))
   )
 }

@@ -1,0 +1,444 @@
+package spoonbill.state.ownership
+
+import avocet.Id
+import java.util.UUID
+import org.scalatest.flatspec.AnyFlatSpec
+import org.scalatest.matchers.should.Matchers
+import spoonbill.Qsid
+import spoonbill.core.security.ViewKey
+import StorageProtocol.*
+import StorageProtocol.Command.*
+import StorageProtocol.Result.*
+import StorageProtocol.Retention.*
+
+private[ownership] object StorageConformance {
+  type Repository = StateRepository[[A] =>> A]
+
+  /** Two independent clients of one empty store. Only the store clock moves, starting at zero. */
+  trait Store {
+    def first: Repository
+    def second: Repository
+    def at(millis: Long): Unit
+  }
+}
+
+/** Observable commit order, independent of how a backend represents its rows and receipts. */
+private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
+  import StorageConformance.*
+  def open(limits: Limits): Store
+
+  private val limits = Limits(
+    leaseFor = Millis(10), renderFor = Millis(5), commitWithin = Millis(30), retryFor = Millis(60),
+    instances = 4, unclaimed = 4, views = 4, operations = 64, nodesPerPage = 4, bytesPerPage = 64
+  )
+  private val pageKey = Qsid.of("device", "page").viewKey
+  private val other   = Qsid.of("device", "other").viewKey
+  private val service = InstanceId(new UUID(0, 1))
+  private val initial = Vector[Byte](1, 2)
+  private val edit    = Vector[Byte](3)
+  private val keep    = KeepFor(Millis(4))
+
+  extension (repo: Repository) {
+    private def queue(command: Command): OperationId =
+      repo.admit(command).fold(reason => fail(s"Admission failed for $command: $reason"), identity)
+    private def send(command: Command): Result = repo.commit(repo.queue(command))
+    private def register(id: InstanceId = service): Lease = repo.send(Register(id)) match {
+      case Registered(lease) => lease
+      case result            => fail(s"Registration failed: $result")
+    }
+    private def reserve(view: ViewKey = pageKey): RenderToken = repo.send(Reserve(view)) match {
+      case Reserved(token) => token
+      case result          => fail(s"Reservation failed: $result")
+    }
+    private def publish(view: ViewKey = pageKey): PageRef = {
+      val token = repo.reserve(view)
+      repo.send(Publish(token, initial, Millis(4))) shouldBe Published(token.page)
+      token.page
+    }
+  }
+
+  private def claimed(result: Result): (Owner, Long) = result match {
+    case Claimed(owner, revision) => owner -> revision
+    case _                        => fail(s"Acquisition failed: $result")
+  }
+
+  "An empty replacement store" should "reject the old store's pages, receipts, leases and expiry hints" in {
+    val old = open(limits)
+    val db  = open(limits)
+    val before = old.first.register()
+    val after  = db.first.register()
+    val past   = old.first.publish()
+    val page   = db.first.publish()
+    val previous = old.first.queue(Claim(before, past, Discard))
+    val current  = db.first.queue(Claim(after, page, Discard))
+    // Both stores followed the same sequence, including the same instance and page keys.
+    db.second.resolve(previous) shouldBe Unknown
+    db.second.commit(previous) shouldBe Unknown
+    db.second.resolve(current) shouldBe Pending
+    db.second.send(Renew(before)) shouldBe Rejected(Rejection.Lost)
+    db.second.send(Claim(after, past, Discard)) shouldBe Rejected(Rejection.Stale)
+    db.at(4)
+    db.second.send(Expire(ExpiryCandidate.Fresh(past, 4))) shouldBe Rejected(Rejection.Stale)
+    db.second.expiredCandidates(1) shouldBe List(ExpiryCandidate.Fresh(page, 4))
+  }
+
+  "Operation receipts" should "preserve outcomes through the retry window without extending the commit deadline" in {
+    val policy = limits.copy(commitWithin = Millis(3), retryFor = Millis(4), operations = 3)
+    val db = open(policy)
+    db.second.limits shouldBe policy
+    val applied   = db.first.queue(Register(service))
+    val cancelled = db.first.queue(Reserve(pageKey))
+    val delayed   = db.first.queue(Reserve(other))
+    val registered = db.first.commit(applied)
+    registered shouldBe a[Registered]
+    db.second.cancel(cancelled) shouldBe Rejected(Rejection.Cancelled)
+    db.at(2)
+    db.second.resolve(delayed) shouldBe Pending
+    db.at(3)
+    db.first.commit(delayed) shouldBe Rejected(Rejection.Expired)
+    db.at(6)
+    db.first.admit(Reserve(other)) shouldBe Left(Rejection.Capacity)
+    db.second.commit(applied) shouldBe registered
+    db.second.commit(cancelled) shouldBe Rejected(Rejection.Cancelled)
+    db.second.cancel(delayed) shouldBe Rejected(Rejection.Expired)
+    db.at(7)
+    db.first.reserve(other)
+    db.first.reserve(pageKey)
+    List(applied, cancelled, delayed).foreach { id =>
+      db.second.resolve(id) shouldBe Unknown
+      db.second.commit(id) shouldBe Unknown
+    }
+    db.first.send(Register(service)) shouldBe Rejected(Rejection.AlreadyActive)
+  }
+
+  it should "preserve a conflict after the conflicting page has disappeared" in {
+    val db = open(limits)
+    val token = db.first.reserve()
+    val conflict = db.second.queue(Reserve(pageKey))
+    db.second.commit(conflict) shouldBe Rejected(Rejection.Conflict)
+    db.first.send(Abort(token)) shouldBe Released
+    db.first.commit(conflict) shouldBe Rejected(Rejection.Conflict)
+    db.second.reserve().page should not be token.page
+  }
+
+  "A render reservation" should "survive contention, late abort and stale expiry after another service claims it" in {
+    val db     = open(limits)
+    val lease  = db.second.register()
+    val render = db.first.reserve()
+    db.second.send(Reserve(pageKey)) shouldBe Rejected(Rejection.Conflict)
+    val abort = db.first.queue(Abort(render))
+    db.at(3)
+    db.first.send(Publish(render, initial, Millis(4))) shouldBe Published(render.page)
+    db.at(6) // Past the setup deadline. Freshness began at publication.
+    val (owner, revision) = claimed(db.second.send(Claim(lease, render.page, Discard)))
+    db.first.commit(abort) shouldBe Rejected(Rejection.Stale)
+    db.at(7)
+    db.first.send(Expire(ExpiryCandidate.Fresh(render.page, 7))) shouldBe Rejected(Rejection.Stale)
+    db.first.read(owner, None) shouldBe ReadResult.Snapshot(revision, Map(Id.TopLevel -> initial))
+  }
+
+  it should "reject a delayed publish if abort won and the same key was rendered again" in {
+    val db      = open(limits)
+    val render  = db.first.reserve()
+    val publish = db.first.queue(Publish(render, edit, Millis(4)))
+    db.second.send(Abort(render)) shouldBe Released
+    val page = db.second.publish()
+    page.generation should not be render.page.generation
+    db.first.commit(publish) shouldBe Rejected(Rejection.Stale)
+    val (owner, revision) = claimed(db.second.send(Claim(db.second.register(), page, Discard)))
+    db.second.read(owner, None) shouldBe ReadResult.Snapshot(revision, Map(Id.TopLevel -> initial))
+  }
+
+  it should "let the next render publish despite a delayed abort for the same key" in {
+    val db    = open(limits)
+    val old   = db.first.reserve()
+    val abort = db.first.queue(Abort(old))
+    db.second.send(Abort(old)) shouldBe Released
+    val next = db.second.reserve()
+    db.first.commit(abort) shouldBe Rejected(Rejection.Stale)
+    db.second.send(Publish(next, initial, Millis(4))) shouldBe Published(next.page)
+  }
+
+  it should "reject a claim before publication and a recovery while the page is fresh" in {
+    val db     = open(limits)
+    val lease  = db.second.register()
+    val render = db.first.reserve()
+    db.second.send(Claim(lease, render.page, Discard)) shouldBe Rejected(Rejection.NotFresh)
+    db.first.send(Publish(render, initial, Millis(4))) shouldBe Published(render.page)
+    db.second.send(Recover(lease, render.page, Discard)) shouldBe Rejected(Rejection.NotRetained)
+    claimed(db.second.send(Claim(lease, render.page, Discard)))._1.page shouldBe render.page
+  }
+
+  it should "reject expiry for a replaced reservation even when both deadlines match" in {
+    val db  = open(limits)
+    val old = db.first.reserve()
+    db.first.send(Abort(old)) shouldBe Released
+    val next = db.second.reserve()
+    db.at(5)
+    db.first.send(Expire(ExpiryCandidate.Rendering(old, 5))) shouldBe Rejected(Rejection.Stale)
+    db.second.send(Expire(ExpiryCandidate.Rendering(next, 5))) shouldBe Released
+  }
+
+  "Fresh expiry" should "win at equality and reject old tabs and duplicate sweeps after key reuse" in {
+    val db    = open(limits)
+    val lease = db.second.register()
+    val page  = db.first.publish()
+    val claim = db.second.queue(Claim(lease, page, Discard))
+    db.at(4)
+    db.second.commit(claim) shouldBe Rejected(Rejection.Expired)
+    val expiry = Expire(db.first.expiredCandidates(1).head)
+    val late   = db.first.queue(expiry)
+    db.second.send(expiry) shouldBe Released
+    val next = db.second.publish()
+    next.generation should not be page.generation
+    db.first.commit(late) shouldBe Rejected(Rejection.Stale)
+    db.first.send(Claim(lease, page, Discard)) shouldBe Rejected(Rejection.Stale)
+    claimed(db.second.send(Claim(lease, next, Discard)))._1.page shouldBe next
+  }
+
+  it should "recheck the generation and deadline of a fresh candidate even when its key is due" in {
+    val db = open(limits)
+    val old = db.first.reserve()
+    db.first.send(Abort(old)) shouldBe Released
+    val page = db.second.publish()
+    db.first.send(Expire(ExpiryCandidate.Fresh(page, 4))) shouldBe Rejected(Rejection.Stale)
+    db.at(4)
+    db.first.send(Expire(ExpiryCandidate.Fresh(old.page, 4))) shouldBe Rejected(Rejection.Stale)
+    db.first.send(Expire(ExpiryCandidate.Fresh(page, 3))) shouldBe Rejected(Rejection.Stale)
+    db.first.send(Expire(ExpiryCandidate.Fresh(page, 4))) shouldBe Released
+  }
+
+  it should "expire a stalled reservation at the setup deadline and bound each batch" in {
+    val db = open(limits)
+    val render = db.first.reserve()
+    db.second.reserve(other)
+    db.at(5)
+    db.first.send(Publish(render, initial, Millis(1))) shouldBe Rejected(Rejection.Expired)
+    db.first.expiredCandidates(1).size shouldBe 1
+    db.first.expiredCandidates(2).foreach(c => db.second.send(Expire(c)) shouldBe Released)
+    db.first.expiredCandidates(2) shouldBe empty
+    db.first.reserve().page should not be render.page
+  }
+
+  "An instance lease" should "reject claims and recoveries that commit at lease expiry before any sweep" in {
+    val db    = open(limits)
+    val lease = db.first.register()
+    val (owner, _) = claimed(db.first.send(Claim(lease, db.first.publish(), Discard)))
+    db.at(9)
+    db.first.send(Release(owner, keep)) shouldBe Released
+    val fresh   = db.first.publish(other)
+    val claim   = db.first.queue(Claim(lease, fresh, Discard))
+    val recover = db.first.queue(Recover(lease, owner.page, Discard))
+    db.at(10) // Both pages remain available until 13.
+    db.first.commit(claim) shouldBe Rejected(Rejection.Lost)
+    db.first.commit(recover) shouldBe Rejected(Rejection.Lost)
+    val next = db.second.register()
+    claimed(db.second.send(Claim(next, fresh, Discard)))._1.lease shouldBe next
+    claimed(db.second.send(Recover(next, owner.page, Discard)))._1.lease shouldBe next
+  }
+
+  it should "reject a delayed discard at lease expiry and apply the crash policy" in {
+    val db    = open(limits)
+    val lease = db.first.register()
+    val page  = db.first.publish()
+    val (owner, _) = claimed(db.first.send(Claim(lease, page, keep)))
+    val discard = db.first.queue(Release(owner, Discard))
+    db.at(10)
+    db.first.commit(discard) shouldBe Rejected(Rejection.Lost)
+    db.second.send(Expire(db.second.expiredCandidates(1).head)) shouldBe Released
+    val (recovered, revision) = claimed(db.second.send(Recover(db.second.register(), page, Discard)))
+    db.second.read(recovered, None) shouldBe ReadResult.Snapshot(revision, Map(Id.TopLevel -> initial))
+  }
+
+  it should "exclude a stable restart until expiry and a different instance from the live view" in {
+    val db    = open(limits)
+    val lease = db.first.register()
+    val page  = db.first.publish()
+    val (owner, revision) = claimed(db.first.send(Claim(lease, page, keep)))
+    val (discarded, _)    = claimed(db.first.send(Claim(lease, db.first.publish(other), Discard)))
+    db.at(9)
+    db.second.send(Register(service)) shouldBe Rejected(Rejection.AlreadyActive)
+    val replacement = db.second.register(InstanceId(new UUID(0, 2)))
+    db.second.send(Claim(replacement, page, Discard)) shouldBe Rejected(Rejection.AlreadyOwned)
+    val independent = db.second.publish(Qsid.of("device", "new").viewKey)
+    claimed(db.second.send(Claim(replacement, independent, Discard)))._1.lease shouldBe replacement
+    val renewal = db.first.queue(Renew(lease))
+    val write   = db.first.queue(Write(owner, revision, Id.TopLevel, edit))
+    db.at(10)
+    val next = db.second.register()
+    next.epoch should not be lease.epoch
+    db.first.commit(renewal) shouldBe Rejected(Rejection.Lost)
+    db.first.commit(write) shouldBe Rejected(Rejection.Lost)
+    db.first.read(owner, Some(revision)) shouldBe ReadResult.Lost
+    val candidates = db.first.expiredCandidates(4)
+    candidates.size shouldBe 2
+    candidates.foreach(c => db.second.send(Expire(c)) shouldBe Released)
+    db.second.send(Recover(next, discarded.page, Discard)) shouldBe Rejected(Rejection.Missing)
+    val (recovered, current) = claimed(db.second.send(Recover(next, page, Discard)))
+    db.first.send(Release(owner, Discard)) shouldBe Rejected(Rejection.Lost)
+    db.first.send(Expire(ExpiryCandidate.Owned(owner, revision, 10))) shouldBe Rejected(Rejection.Stale)
+    db.second.read(recovered, None) shouldBe ReadResult.Snapshot(current, Map(Id.TopLevel -> initial))
+  }
+
+  it should "count crash retention from lease expiry even when a sweep is late" in {
+    val db    = open(limits)
+    val lease = db.first.register()
+    val page  = db.first.publish()
+    claimed(db.first.send(Claim(lease, page, keep)))
+    db.at(13)
+    val next = db.second.register()
+    db.second.send(Expire(db.second.expiredCandidates(1).head)) shouldBe Released
+    db.at(14)
+    db.second.send(Recover(next, page, Discard)) shouldBe Rejected(Rejection.Expired)
+  }
+
+  it should "reject a sweep for the previous owner even when the new lease has expired" in {
+    val db    = open(limits)
+    val lease = db.first.register()
+    val page  = db.first.publish()
+    claimed(db.first.send(Claim(lease, page, keep)))
+    db.at(10)
+    val expiry = Expire(db.first.expiredCandidates(1).head)
+    val late   = db.first.queue(expiry)
+    db.second.send(expiry) shouldBe Released
+    claimed(db.second.send(Recover(db.second.register(), page, keep)))
+    db.at(20)
+    db.first.commit(late) shouldBe Rejected(Rejection.Stale)
+    db.second.send(Expire(db.second.expiredCandidates(1).head)) shouldBe Released
+    db.at(23) // The second owner's snapshot survives until 24.
+    claimed(db.second.send(Recover(db.second.register(), page, Discard)))._1.page shouldBe page
+  }
+
+  it should "renew other views without changing their revisions or renewing again on a lost reply" in {
+    val db    = open(limits)
+    val lease = db.first.register()
+    val claim = db.first.queue(Claim(lease, db.first.publish(), Discard))
+    val (live, revision) = claimed(db.first.send(Claim(lease, db.first.publish(other), Discard)))
+    db.first.commit(claim) // Caller cancels before it receives the committed acquisition.
+    val resolved = db.second.resolve(claim)
+    db.second.cancel(claim) shouldBe resolved
+    val (retired, _) = claimed(resolved)
+    db.second.send(Release(retired, Discard)) shouldBe Released
+    db.at(9)
+    val expiry  = db.second.queue(Expire(ExpiryCandidate.Owned(live, revision, 10)))
+    val renewal = db.first.queue(Renew(lease))
+    db.first.commit(renewal)
+    db.at(10)
+    db.second.commit(renewal) shouldBe Renewed
+    db.second.commit(expiry) shouldBe Rejected(Rejection.Stale)
+    db.first.read(retired, None) shouldBe ReadResult.Lost
+    db.second.read(live, Some(revision)) shouldBe ReadResult.Unchanged(revision)
+    db.first.send(Write(live, revision, Id.TopLevel, edit)) shouldBe Changed(revision + 1)
+    db.at(19)
+    db.second.read(live, None) shouldBe ReadResult.Lost
+  }
+
+  "View ownership" should "fence a stalled write after release and recovery within one epoch" in {
+    val db    = open(limits)
+    val lease = db.first.register()
+    val page  = db.first.publish()
+    val (old, revision) = claimed(db.first.send(Claim(lease, page, Discard)))
+    val pending = db.first.queue(Write(old, revision, Id.TopLevel, edit))
+    db.second.send(Release(old, keep)) shouldBe Released
+    db.first.send(Claim(lease, page, Discard)) shouldBe Rejected(Rejection.NotFresh)
+    val (next, current) = claimed(db.second.send(Recover(lease, page, Discard)))
+    next.acquisition should not be old.acquisition
+    db.first.commit(pending) shouldBe Rejected(Rejection.Lost)
+    db.first.send(Release(old, Discard)) shouldBe Rejected(Rejection.Lost)
+    db.first.read(old, None) shouldBe ReadResult.Lost
+    db.second.read(next, None) shouldBe ReadResult.Snapshot(current, Map(Id.TopLevel -> initial))
+  }
+
+  it should "refuse an earlier recovery after a second retirement of the same page with no intervening edit" in {
+    val db    = open(limits)
+    val lease = db.first.register()
+    val page  = db.first.publish()
+    val (first, revision) = claimed(db.first.send(Claim(lease, page, keep)))
+    db.first.send(Release(first, keep)) shouldBe Released
+    val late = db.first.queue(Recover(lease, page, keep))
+    val (second, _) = claimed(db.second.send(Recover(lease, page, keep)))
+    db.second.send(Release(second, keep)) shouldBe Released
+    db.first.commit(late) shouldBe Rejected(Rejection.Stale)
+    val (third, _) = claimed(db.second.send(Recover(lease, page, keep)))
+    db.second.send(Release(third, keep)) shouldBe Released
+    db.at(4)
+    // Same page and deadline as the first retirement, but a different retained revision.
+    db.first.send(Expire(ExpiryCandidate.Retained(page, revision, 4))) shouldBe Rejected(Rejection.Stale)
+    db.first.send(Expire(db.first.expiredCandidates(1).head)) shouldBe Released
+    db.second.send(Recover(lease, page, keep)) shouldBe Rejected(Rejection.Missing)
+  }
+
+  it should "preserve a new generation across both a late release and a replay of the first release" in {
+    val db    = open(limits)
+    val lease = db.first.register()
+    val (old, _) = claimed(db.first.send(Claim(lease, db.first.publish(), Discard)))
+    val first = db.first.queue(Release(old, Discard))
+    val late  = db.second.queue(Release(old, Discard))
+    db.first.commit(first) shouldBe Released
+    val (next, revision) = claimed(db.second.send(Claim(lease, db.second.publish(), Discard)))
+    next.page.generation should not be old.page.generation
+    db.second.commit(late) shouldBe Rejected(Rejection.Lost)
+    db.second.commit(first) shouldBe Released
+    db.first.read(next, None) shouldBe ReadResult.Snapshot(revision, Map(Id.TopLevel -> initial))
+  }
+
+  it should "retain a committed edit when its reply is lost and release was already submitted" in {
+    val db    = open(limits)
+    val lease = db.first.register()
+    val page  = db.first.publish()
+    val (old, revision) = claimed(db.first.send(Claim(lease, page, Discard)))
+    val write   = db.first.queue(Write(old, revision, Id.TopLevel, edit))
+    val release = db.second.queue(Release(old, keep))
+    db.first.commit(write)
+    db.second.commit(release) shouldBe Released
+    val (next, current) = claimed(db.second.send(Recover(lease, page, Discard)))
+    db.second.resolve(write) shouldBe Changed(revision + 1)
+    db.first.commit(write) shouldBe Changed(revision + 1)
+    db.first.read(old, None) shouldBe ReadResult.Lost
+    db.second.read(next, None) shouldBe ReadResult.Snapshot(current, Map(Id.TopLevel -> edit))
+  }
+
+  it should "reject a stale delete, keep historical reads immutable and distinguish empty from missing" in {
+    val db    = open(limits)
+    val lease = db.first.register()
+    val (owner, revision) = claimed(db.first.send(Claim(lease, db.first.publish(), Discard)))
+    val earlier = db.first.read(owner, None)
+    val delete  = db.first.queue(Delete(owner, revision, Id.TopLevel))
+    db.second.send(Write(owner, revision, Id.TopLevel, edit)) shouldBe Changed(revision + 1)
+    db.first.commit(delete) shouldBe Rejected(Rejection.Stale)
+    earlier shouldBe ReadResult.Snapshot(revision, Map(Id.TopLevel -> initial))
+    db.first.read(owner, Some(revision)) shouldBe ReadResult.Snapshot(revision + 1, Map(Id.TopLevel -> edit))
+    db.first.send(Delete(owner, revision + 1, Id.TopLevel)) shouldBe Changed(revision + 2)
+    db.second.read(owner, None) shouldBe ReadResult.Snapshot(revision + 2, Map.empty)
+    db.first.send(Release(owner, Discard)) shouldBe Released
+    db.second.read(owner, None) shouldBe ReadResult.Lost
+  }
+
+  "Capacity refusal" should "preserve live views and keep unclaimed and retained space separate" in {
+    val db = open(limits.copy(instances = 1, unclaimed = 1, views = 1))
+    val lease = db.first.register()
+    db.second.send(Register(InstanceId(new UUID(0, 2)))) shouldBe Rejected(Rejection.Capacity)
+    val page = db.first.publish()
+    db.second.send(Reserve(other)) shouldBe Rejected(Rejection.Capacity)
+    val (owner, _) = claimed(db.first.send(Claim(lease, page, keep)))
+    val fresh = db.second.publish(other)
+    db.first.send(Release(owner, keep)) shouldBe Released
+    db.second.send(Claim(lease, fresh, Discard)) shouldBe Rejected(Rejection.Capacity)
+    val (recovered, revision) = claimed(db.second.send(Recover(lease, page, keep)))
+    db.first.read(recovered, None) shouldBe ReadResult.Snapshot(revision, Map(Id.TopLevel -> initial))
+    db.first.send(Release(recovered, Discard)) shouldBe Released
+    claimed(db.second.send(Claim(lease, fresh, Discard)))._1.page shouldBe fresh
+  }
+
+  it should "keep the previous snapshot and revision on node or byte overflow" in {
+    val db = open(limits.copy(nodesPerPage = 2, bytesPerPage = 3))
+    val lease = db.first.register()
+    val (owner, rev) = claimed(db.first.send(Claim(lease, db.first.publish(), Discard)))
+    val node = Id("1_2")
+    db.first.admit(Write(owner, rev, node, initial ++ initial)) shouldBe Left(Rejection.Capacity)
+    db.first.send(Write(owner, rev, node, initial)) shouldBe Rejected(Rejection.Capacity)
+    db.second.send(Write(owner, rev, node, edit)) shouldBe Changed(rev + 1)
+    db.first.send(Write(owner, rev + 1, Id("1_3"), Vector.empty)) shouldBe Rejected(Rejection.Capacity)
+    db.first.read(owner, None) shouldBe ReadResult.Snapshot(rev + 1, Map(Id.TopLevel -> initial, node -> edit))
+  }
+}

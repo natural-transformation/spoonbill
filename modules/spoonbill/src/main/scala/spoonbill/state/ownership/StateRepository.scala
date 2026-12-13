@@ -1,0 +1,175 @@
+package spoonbill.state.ownership
+
+import avocet.Id
+import java.util.UUID
+import spoonbill.core.security.ViewKey
+import StorageProtocol.*
+
+/**
+ * The transaction boundary for one storage namespace. All handles on that namespace
+ * share the clock, identity allocator, receipts, capacity limits and page records.
+ * A backend failure fails the effect. Contention has an explicit result.
+ *
+ * Admission binds an immutable command to a new store-issued id and fixes its
+ * deadline. Only commit can apply the command. Losing an admission reply therefore
+ * leaves at most a bounded pending receipt. After submission, use the same id to
+ * commit again, resolve a lost reply or cancel a still pending operation.
+ *
+ * Implementations must serialize each decision with updates to the affected
+ * lease and page. A successful receipt records history, never current authority.
+ */
+private[spoonbill] trait StateRepository[F[_]] {
+  /**
+   * Fixed for the namespace. Measure the local lease budget from the first
+   * submission, allowing for clock drift. Replaying a receipt never extends it.
+   */
+  def limits: Limits
+
+  def admit(command: Command): F[Either[Rejection, OperationId]]
+  def commit(operation: OperationId): F[Result]
+  def cancel(operation: OperationId): F[Result]
+  def resolve(operation: OperationId): F[Result]
+
+  /** Validate ownership and revision in the same transaction as the snapshot read. */
+  def read(owner: Owner, cachedRevision: Option[Long]): F[ReadResult]
+
+  /** Hints only. Expire must check the exact candidate again at commit. */
+  def expiredCandidates(limit: Int): F[List[ExpiryCandidate]]
+}
+
+private[spoonbill] object StorageProtocol {
+  type Nodes = Map[Id, Vector[Byte]]
+
+  /** Store time is monotone, in milliseconds. Leave room for two consecutive deadlines. */
+  final case class Millis(value: Long) {
+    require(value > 0 && value <= Long.MaxValue / 4)
+  }
+
+  /** Unclaimed pages and owned or retained views have separate budgets. */
+  final case class Limits(
+    leaseFor: Millis,
+    renderFor: Millis,
+    commitWithin: Millis,
+    retryFor: Millis,
+    instances: Int,
+    unclaimed: Int,
+    views: Int,
+    operations: Int,
+    nodesPerPage: Int,
+    bytesPerPage: Int
+  ) {
+    require(List(leaseFor, renderFor, commitWithin, retryFor).forall(_ != null))
+    require(List(instances, unclaimed, views, operations, nodesPerPage, bytesPerPage).forall(_ > 0))
+  }
+
+  final case class InstanceId(value: UUID) {
+    require(value != null)
+  }
+
+  /** Persist with the allocator high-water marks. A new empty store needs a new id. */
+  final case class StoreId(value: UUID) {
+    require(value != null)
+  }
+  final case class OperationId private[ownership] (store: StoreId, value: Long) {
+    require(store != null && value > 0)
+  }
+  final case class Lease private[ownership] (store: StoreId, instance: InstanceId, epoch: Long) {
+    require(store != null && instance != null && epoch > 0)
+  }
+  final case class PageRef(store: StoreId, key: ViewKey, generation: Long) {
+    require(store != null && key != null && generation > 0)
+  }
+  final case class RenderToken private[ownership] (page: PageRef, reservation: OperationId) {
+    require(page != null && reservation != null && page.store == reservation.store)
+  }
+  final case class Owner private[ownership] (page: PageRef, lease: Lease, acquisition: Long) {
+    require(page != null && lease != null && page.store == lease.store && acquisition > 0)
+  }
+
+  enum Retention {
+    case Discard
+    case KeepFor(duration: Millis)
+
+    def valid: Boolean = this match {
+      case Discard           => true
+      case KeepFor(duration) => duration != null
+    }
+  }
+
+  enum ExpiryCandidate {
+    case Rendering(render: RenderToken, deadline: Long)
+    case Fresh(page: PageRef, deadline: Long)
+    case Owned(owner: Owner, revision: Long, deadline: Long)
+    case Retained(page: PageRef, revision: Long, deadline: Long)
+
+    def key: ViewKey = this match {
+      case Rendering(render, _) => render.page.key
+      case Fresh(page, _)       => page.key
+      case Owned(owner, _, _)   => owner.page.key
+      case Retained(page, _, _) => page.key
+    }
+
+    def valid: Boolean = this match {
+      case Rendering(render, deadline)        => render != null && deadline > 0
+      case Fresh(page, deadline)              => page != null && deadline > 0
+      case Owned(owner, revision, deadline)   => owner != null && revision > 0 && deadline > 0
+      case Retained(page, revision, deadline) => page != null && revision > 0 && deadline > 0
+    }
+  }
+
+  enum Command {
+    case Register(instance: InstanceId)
+    case Renew(lease: Lease)
+    case Reserve(key: ViewKey)
+    case Publish(render: RenderToken, state: Vector[Byte], freshFor: Millis)
+    case Abort(render: RenderToken)
+    case Claim(lease: Lease, page: PageRef, onCrash: Retention)
+    case Recover(lease: Lease, page: PageRef, onCrash: Retention)
+    case Write(owner: Owner, expectedRevision: Long, node: Id, bytes: Vector[Byte])
+    case Delete(owner: Owner, expectedRevision: Long, node: Id)
+    // Retire the current revision, including a write whose reply has not arrived.
+    case Release(owner: Owner, retention: Retention)
+    case Expire(candidate: ExpiryCandidate)
+
+    /** Reject malformed input before retaining it, especially a crash policy used by later sweeps. */
+    def valid: Boolean = this match {
+      case Register(instance) => instance != null
+      case Renew(lease)       => lease != null
+      case Reserve(key)       => key != null
+      case Publish(render, state, freshFor) => render != null && state != null && freshFor != null
+      case Abort(render)                    => render != null
+      case Claim(lease, page, policy)       => lease != null && page != null && policy != null && policy.valid
+      case Recover(lease, page, policy)     => lease != null && page != null && policy != null && policy.valid
+      case Write(owner, revision, node, bytes) =>
+        owner != null && revision > 0 && node != null && bytes != null
+      case Delete(owner, revision, node) => owner != null && revision > 0 && node != null
+      case Release(owner, policy)        => owner != null && policy != null && policy.valid
+      case Expire(candidate)             => candidate != null && candidate.valid
+    }
+  }
+
+  enum Rejection {
+    case AlreadyActive, Capacity, Lost, Conflict, Stale, Expired
+    case AlreadyOwned, NotFresh, NotRetained, Missing, Cancelled
+  }
+
+  enum Result {
+    case Registered(lease: Lease)
+    case Renewed
+    case Reserved(render: RenderToken)
+    case Published(page: PageRef)
+    case Claimed(owner: Owner, revision: Long)
+    case Changed(revision: Long)
+    case Released
+    case Rejected(reason: Rejection)
+    case Pending
+    // No receipt. The caller cannot infer whether this operation committed.
+    case Unknown
+  }
+
+  enum ReadResult {
+    case Snapshot(revision: Long, nodes: Nodes)
+    case Unchanged(revision: Long)
+    case Lost
+  }
+}

@@ -1,8 +1,9 @@
 import SpoonbillCore.Versions
 import SpoonbillCore.Deadlines
+import SpoonbillCore.StorageFence
 import SpoonbillCore.Tables.Codec
 
-/-! # Tables of the counters and of `Deadlines.before` -/
+/-! # Tables of the counters, deadlines and fresh page decisions -/
 
 namespace SpoonbillCore.Tables
 
@@ -34,6 +35,18 @@ def deadlines : Array String := Id.run do
   for now in instants do
     for deadline in instants do
       out := out.push (row ["before", nullable time now, nullable time deadline, bool (before now deadline)])
+  return out
+
+def storageFence : Array String := Id.run do
+  let values := [minLong, -1, 0, 1, 2, maxLong - 1, maxLong]
+  let mut out := #[]
+  for current in values do
+    for requested in values do
+      for now in values do
+        for deadline in values do
+          let args := [long current, long requested, long now, long deadline]
+          for (name, check) in [("canClaim", StorageFence.canClaim), ("canExpire", StorageFence.canExpire)] do
+            out := out.push (row ([name] ++ args ++ [bool (check current requested now deadline)]))
   return out
 
 end SpoonbillCore.Tables
