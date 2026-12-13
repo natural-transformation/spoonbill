@@ -25,9 +25,11 @@ import spoonbill.effect.syntax.*
 
 import java.util.concurrent.CancellationException
 import spoonbill.Metrics
-import spoonbill.effect.{Effect, Hub, Scheduler, Stream, Var}
+import spoonbill.effect.{AsyncTable, Effect, Hub, Scheduler, StateCell, Stream, Var}
 import spoonbill.internal.{ApplicationInstance, DevMode, ExtensionRuntime, Frontend}
 import spoonbill.state.{StateDeserializer, StateManager, StateSerializer, StateStorage}
+import spoonbill.state.ownership.{InMemoryPageStore, InMemoryStateRepository}
+import spoonbill.state.ownership.StorageProtocol.{PageRef, Rejection, Retention}
 
 /** Interprets admission, construction and retirement for one legacy attachment. */
 private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSerializer: StateDeserializer, M](
@@ -36,9 +38,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
   incomingStream: Stream[F, String],
   transport: PollAdmissionMachine.Transport,
   page: Option[UUID],
-  activity: Option[Stream[F, Unit]],
-  stateStorage: StateStorage[F, S],
-  freshPages: FreshPageRegistry[F, S]
+  activity: Option[Stream[F, Unit]]
 ) {
   import service.{App, Extensions, apps, config, extensionBound, pageService, reporter, scheduleIdle, scheduler}
   import config.executionContext
@@ -57,7 +57,13 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
    * @param restore
    *   writes back the state the page was rendered with
    */
-  private final case class View(frontend: Frontend[F], app: App, extensions: Option[Extensions], restore: () => F[Unit])
+  private final case class View(
+    frontend: Frontend[F],
+    app: App,
+    extensions: Option[Extensions],
+    restore: () => F[Unit],
+    remove: () => F[Unit]
+  )
 
   // The view of this attach, once it exists. A failed attach rolls it back.
   private val created = new AtomicReference(Option.empty[View])
@@ -92,7 +98,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
           case Stage.DestroyApplication => attempt(view.app.destroy())
           case Stage.DestroyExtensions => attempt(view.extensions.fold(Effect[F].unit)(_.destroy()))
           case Stage.Restore => attempt(restore())
-          case Stage.RemoveStorage => attempt(Effect[F].delay(stateStorage.remove(qsid.deviceId, qsid.sessionId)))
+          case Stage.RemoveStorage => attempt(view.remove())
           case Stage.SettleRegistry => attempt(registry())
         }
         operation.flatMap(_ => Effect[F].delay(transition(LegacySessionMachine.Event.Finished(stage)))).flatMap(execute)
@@ -112,7 +118,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
    * rendered with is written back: the next attach must not trust a state the
    * browser never saw. Every waiting attach gets the error, or `Unreadable`.
    */
-  private def abandon(): F[Unit] = {
+  private def abandon(stateStorage: StateStorage[F, S]): F[Unit] = {
     // The table entry is left alone here. This attach fills it, and the fill
     // ends with the error or with `Unreadable`: the table then gives it to
     // every attach that waits. An entry that is failed or removed before the
@@ -135,7 +141,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
     }
   }
 
-  private def handleAppOrWsOutgoingCloseOrTimeout(view: View): F[Unit] = {
+  private def awaitDisconnect(owned: Boolean): F[Unit] = {
 
     val consumed: F[Unit] = Effect[F].promise[Unit] { cb =>
       val invoked = new AtomicBoolean(false)
@@ -179,7 +185,11 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
         }
       }
 
-      handleCommunicationTimeout().runAsyncForget
+      if (!owned) handleCommunicationTimeout().runAsyncForget
+      else handleCommunicationTimeout().runAsync {
+        case Left(error) => invokeOnce("idle watch failed")(Left(error))
+        case Right(_)    => ()
+      }
       incomingConsumed.runAsync(invokeOnce("due connection close"))
     }
 
@@ -189,14 +199,18 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
         case error => reporter.error("Legacy connection closed with an error", error)
       }
       .flatMap(_ => Effect[F].delay(transition(LegacySessionMachine.Event.ConnectionClosed)))
+      .unit
+  }
+
+  private def handleAppOrWsOutgoingCloseOrTimeout(view: View): F[Unit] =
+    awaitDisconnect(owned = false)
       // Retire only when this attach has registered the view or rolled it
       // back. So the registry never forgets a view that is registered
       // afterwards, which would keep a retired view for good.
       .flatMap(_ => apps.settled(qsid))
       .flatMap(_ => retire(view, LegacySessionMachine.Cause.Disconnected)(() => Effect[F].unit, () => apps.remove(qsid)))
-  }
 
-  private def create(): F[RegisteredView[App]] = {
+  private def create(stateStorage: StateStorage[F, S]): F[RegisteredView[App]] = {
     reporter.debug(s"Create session $qsid")
     for {
       stateManager      <- stateStorage.get(qsid.deviceId, qsid.sessionId)
@@ -204,7 +218,9 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
       // Top level state should exist. See 'initAppState'.
       registered <- maybeInitialState match {
         case Some(initialState) =>
-          build(stateManager, initialState).map(app => RegisteredView.View(app): RegisteredView[App])
+          val remove = () => Effect[F].delay(stateStorage.remove(qsid.deviceId, qsid.sessionId))
+          build(stateManager, initialState, None, remove)
+            .map(app => RegisteredView.View(app): RegisteredView[App])
         case None =>
           // The state is there and reads as no state, as the Java codec answers
           // for a stream whose serial version changed or whose field cannot
@@ -212,24 +228,35 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
           // The page is told to reload (ADR 0006). A repository storage drops
           // its copy; the stored entry is treated as for any failed attach.
           Effect[F].delay(stateStorage.evict(qsid.deviceId, qsid.sessionId, stateManager))
-            .flatMap(_ => abandon()).map(_ => RegisteredView.Unreadable: RegisteredView[App])
+            .flatMap(_ => abandon(stateStorage)).map(_ => RegisteredView.Unreadable: RegisteredView[App])
       }
     } yield registered
   }
 
-  private def build(stateManager: StateManager[F], initialState: S): F[App] =
+  private def build(
+    stateManager: StateManager[F],
+    initialState: S,
+    owner: Option[PageOwner[F]],
+    remove: () => F[Unit]
+  ): F[App] =
     for {
       in      <- incomingHub.newStream()
       frontend = new Frontend[F](
-                   in,
+                   owner.fold(in)(check => in.mapAsync(message => check(message))),
                    config.heartbeatLimit,
                    connectionId = page.map(ConnectionId.fromUuid),
+                   beforeUserCallback = owner.map(check => () => check(())),
+                   outputAdmission = owner,
                    resumes = transport == PollAdmissionMachine.Transport.Poll
                  )
-      // One runtime owns the extensions of this view, as in a guarded
-      // session. A legacy session has no checks before a delivery.
       extensions = Option.when(config.extensions.nonEmpty) {
-                     new ExtensionRuntime[F, S, M](config.extensions, reporter, extensionBound, None)
+                     val checks = owner.map { check =>
+                       new ExtensionRuntime.Checks[F, S, M] {
+                         def state(value: S): F[Unit]   = check(())
+                         def message(value: M): F[Unit] = check(())
+                       }
+                     }
+                     new ExtensionRuntime[F, S, M](config.extensions, reporter, extensionBound, checks)
                    }
       app <- Effect[F].delay(new ApplicationInstance[F, S, M](
               qsid,
@@ -239,7 +266,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
               config.document,
               config.rootPath,
               config.router,
-              createMiscProxy = (rc, k) => pageService.setupStatefulProxy(rc, qsid, k),
+              createMiscProxy = (rc, k) => pageService.setupStatefulProxy(rc, qsid, k, owner.map(_.page)),
               scheduler,
               reporter,
               config.recovery,
@@ -250,12 +277,15 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
               frontend.close().recover { case cleanupError => error.addSuppressed(cleanupError); () }
                 .flatMap(_ => Effect[F].fail(error))
             }
-      view = View(frontend, app, extensions, () => stateManager.write(avocet.Id.TopLevel, initialState))
+      view = View(frontend, app, extensions, () => stateManager.write(avocet.Id.TopLevel, initialState), remove)
       // From here a failed attach rolls the view back. See attachOrReload.
       _ <- Effect[F].delay(created.set(Some(view)))
       // The watcher waits for the connection to close, and then for this
       // attach to settle. So it never retires a view that is half attached.
-      _ <- Effect[F].start(handleAppOrWsOutgoingCloseOrTimeout(view))
+      _ <- owner match {
+             case Some(check) => check(())
+             case None        => Effect[F].start(handleAppOrWsOutgoingCloseOrTimeout(view)).unit
+           }
       _ <- app.initialize()
       // The state this instance was created with is the admitted state. A
       // failed setup fails the attach. So does a connection that closes
@@ -268,7 +298,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
                  initialState,
                  () =>
                    if (LegacySessionMachine.connectionClosed(lifecycle.get())) Effect[F].fail[Unit](new ExtensionRuntime.SetupAborted)
-                   else Effect[F].unit
+                   else owner.fold(Effect[F].unit)(check => check(()))
                )
                .flatMap(_ => runtime.start())
            }
@@ -306,19 +336,19 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
     }
   }
 
-  private def attachOrReload(): F[SessionStart[F]] =
+  private def attachOrReload(stateStorage: StateStorage[F, S]): F[SessionStart[F]] =
     // The attach runs to its end, also when the request is cancelled: it
     // registers the view or it rolls the view back. The close watcher waits
     // for that.
     Effect[F].uncancelable {
       apps.getFill(qsid) {
-        Effect[F].delayAsync(create()).recoverF {
+        Effect[F].delayAsync(create(stateStorage)).recoverF {
           case error: DevMode.InvalidSavedRenderContext =>
             // Settle all current waiters and retain a terminal failure for this old
             // session. Removing the entry would let a reconnect trust the stale DOM.
             apps.fail(qsid, error).flatMap(_ => Effect[F].fail(error))
           case error =>
-            abandon().flatMap(_ => Effect[F].fail(error))
+            abandon(stateStorage).flatMap(_ => Effect[F].fail(error))
         }
       }.flatMap { registered =>
         registered match {
@@ -360,7 +390,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
         reporter.error(s"Unable to close session $qsid that is told to reload", error)
       }.map(_ => SessionStart.Reload[F](): SessionStart[F])
 
-  private def withRecord(attach: => F[SessionStart[F]]): F[SessionStart[F]] =
+  private def withRecord(freshPages: FreshPageRegistry[F, S])(attach: => F[SessionStart[F]]): F[SessionStart[F]] =
     if (PollAdmissionMachine.goesOn(transport, freshPages.claim(qsid, transport))) attach
     else
       // A poll goes on only for a page that this server rendered and that
@@ -368,16 +398,82 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
       // removed refuses every attach.
       reload(reporter.debug(s"No fresh page for $qsid; the page is told to reload"))
 
-  def start(): F[SessionStart[F]] = {
+  /**
+   * A transport waits only for readiness. The child owns the store claim
+   * through the logical input's end or idle timeout, including socket gaps.
+   * The store arbitrates first attach across transports and servers.
+   */
+  def startOwned(pages: InMemoryPageStore[F], ref: PageRef): F[SessionStart[F]] = Effect[F].uncancelable {
+    import LegacySessionMachine.{Setup, Timeout}
+    val F     = Effect[F]
+    val ready = AsyncTable.unsafeCreateEmpty[F, Unit, SessionStart[F]]
+    val setup = new StateCell[Setup[PageOwner[F]]](Setup.Waiting)
+    def refuse = ready.putEither((), Right(SessionStart.Reload[F]()), silent = true)
+
+    def cleanup(): F[Unit] = F.delayAsync {
+      created.get() match {
+        case Some(view) =>
+          service.ownedApps.get(ref).filter(_._2 eq view.app).foreach(entry => service.ownedApps.remove(ref, entry))
+          retire(view, LegacySessionMachine.Cause.Disconnected)(() => F.unit, () => F.unit)
+        case None => F.unit
+      }
+    }
+
+    def timeout: F[Unit] = F.delay(setup.modify(LegacySessionMachine.timeout)).flatMap {
+      case Timeout.Ignore => F.unit
+      case Timeout.Reload => refuse
+      case Timeout.Release(owner) =>
+        attempt(owner.view.release(Retention.Discard)) *> refuse *> attempt(cleanup())
+    }
+
+    def serve(owner: PageOwner[F]): F[Unit] = F.delayAsync {
+      if (!setup.modify(LegacySessionMachine.claimed(_, owner))) F.unit
+      else owner.view.manager.read[S](avocet.Id.TopLevel).flatMap {
+        case None => F.delay(reporter.warning("A stored state cannot be read; the page is told to reload"))
+        case Some(state) =>
+          for {
+            _     <- owner(())
+            app   <- build(owner.view.manager, state, Some(owner), () => F.unit)
+            start <- attached(app)
+            _     <- owner(())
+            won   <- F.delay(setup.modify(LegacySessionMachine.publish))
+            _ <- if (!won) F.unit
+                 else F.delay {
+                   require(service.ownedApps.putIfAbsent(ref, owner -> app).isEmpty)
+                 } *> ready.put((), start) *> awaitDisconnect(owned = true)
+          } yield ()
+      }
+    }
+
+    // Let the store finalizer settle this exact owner before application
+    // teardown. There is no key-based removal or rollback on the owned path.
+    def run(): F[Unit] = F.guarantee(
+      F.delayAsync {
+        if (setup.get != Setup.Waiting) F.unit
+        else pages.claim(ref, Retention.Discard)(view => serve(new PageOwner(ref, view))).unit
+      }.recoverF {
+        case error: InMemoryStateRepository.Rejected if error.reason == Rejection.Lost => F.unit
+        case error => ready.putEither((), Left(error), silent = true)
+      }
+    )(refuse *> attempt(cleanup()))
+
+    // Include time queued on the application executor. A dispatched timer
+    // that loses to publication can no longer release the view.
+    service.scheduleRequired(timeout).flatMap { timer =>
+      F.guarantee(F.delayAsync(F.start(run())).flatMap(_ => ready.get(())))(attempt(timer.cancel()))
+    }
+  }
+
+  def start(stateStorage: StateStorage[F, S], freshPages: FreshPageRegistry[F, S]): F[SessionStart[F]] = {
     // The claim of the record, the look into the storage and the attach are
     // steps of one effect: a throw on the way is a failed effect that the
     // caller sees, and a cancelled request cannot stop it between the claim
     // and the attach, which would leave a state without record or view.
-    Effect[F].uncancelable(Effect[F].delayAsync(withRecord(stateStorage.exists(qsid.deviceId, qsid.sessionId) flatMap {
+    def attach = stateStorage.exists(qsid.deviceId, qsid.sessionId) flatMap {
       case true =>
         // State exists because it was created on static page
         // rendering phase (see ServerSideRenderingService)
-        attachOrReload()
+        attachOrReload(stateStorage)
       case false =>
         // An unguarded attach never builds a state. Its request is the bridge
         // request, which matches no route of the application, so a state built
@@ -391,6 +487,7 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
           Metrics.MissingStateReloads.update(_ + 1)
           reporter.debug(s"State is missing for $qsid; the page is told to reload")
         }
-    })))
+    }
+    Effect[F].uncancelable(Effect[F].delayAsync(withRecord(freshPages)(attach)))
   }
 }

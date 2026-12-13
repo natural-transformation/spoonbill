@@ -53,6 +53,9 @@ private[services] final class LongPollingDelivery[F[_]: Effect](
   private val progressQueue      = Queue[F, Unit]()
   val progress: Stream[F, Unit] = progressQueue.stream
 
+  /** Includes a joined poll answered synchronously during ownership installation. */
+  def ownsView: Boolean = held.get.state.owned
+
   /**
    * The entry owns the view. Its frames come from `frames` from now on, and a
    * poll that joined the first attach gets its frame now. `release` retires the

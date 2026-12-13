@@ -26,6 +26,7 @@ import spoonbill.effect.syntax.*
 import spoonbill.server.internal.{FormDataCodec, SpoonbillServiceImpl}
 import spoonbill.server.internal.services.*
 import spoonbill.state.{StateDeserializer, StateSerializer}
+import spoonbill.state.ownership.InMemoryPageStore
 import spoonbill.web.{Headers, MimeTypes, Request, Response}
 import spoonbill.web.Request.Head
 
@@ -89,6 +90,14 @@ package object server {
 
   def spoonbillService[F[_]: Effect, S: StateSerializer: StateDeserializer, M](
     config: SpoonbillServiceConfig[F, S, M]
+  ): SpoonbillService[F] = buildSpoonbillService(config, None)
+
+  /** The host owns the page store and its executor. Keep the existing public default during migration. */
+  private[spoonbill] def buildSpoonbillService[F[_]: Effect, S: StateSerializer: StateDeserializer, M](
+    config: SpoonbillServiceConfig[F, S, M],
+    pageStore: Option[InMemoryPageStore[F]],
+    idleTiming: Option[SessionsService.IdleTiming[F]] = None,
+    requiredTiming: Option[SessionsService.RequiredTiming[F]] = None
   ): SpoonbillService[F] = {
 
     require(
@@ -101,7 +110,8 @@ package object server {
     val commonService   = new CommonService[F]()
     val filesService    = new FilesService[F](commonService, config.staticResourceLimits)
     val pageService     = new PageService[F, S, M](config)
-    val sessionsService = new SessionsService[F, S, M](config, pageService)
+    val sessionsService =
+      new SessionsService[F, S, M](config, pageService, requiredTiming, idleTiming, pageStore = pageStore)
     val messagingService =
       new MessagingService[F](
         config.reporter,

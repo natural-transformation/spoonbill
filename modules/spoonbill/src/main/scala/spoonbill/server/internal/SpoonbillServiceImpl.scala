@@ -18,14 +18,11 @@ package spoonbill.server.internal
 
 import spoonbill.Qsid
 import spoonbill.core.security.SessionId
-import spoonbill.data.Bytes
-import spoonbill.effect.{Effect, Stream}
+import spoonbill.effect.Effect
 import spoonbill.effect.syntax.*
 import spoonbill.server._
 import spoonbill.server.internal.services._
 import spoonbill.web.PathAndQuery._
-import spoonbill.web.Response
-import scala.util.control.NonFatal
 
 private[spoonbill] final class SpoonbillServiceImpl[F[_]: Effect](
   http: PartialFunction[HttpRequest[F], F[HttpResponse[F]]],
@@ -68,17 +65,15 @@ private[spoonbill] final class SpoonbillServiceImpl[F[_]: Effect](
       case (Some(deviceId), Root / "bridge" / "long-polling" / Session(sessionId) / "subscribe") =>
         messagingService.longPollingSubscribe(Qsid(deviceId, sessionId), request)
 
-      // Data for app given via POST requests
+      // Form and file transfers use the same render reference as the bridge.
       case (Some(deviceId), Root / "bridge" / Session(sessionId) / "form-data" / descriptor) =>
-        transfer(request, Qsid(deviceId, sessionId))(postService.formData(_, descriptor, request.headers, request.body))
+        postService.formData(Qsid(deviceId, sessionId), descriptor, request)
       case (Some(deviceId), Root / "bridge" / Session(sessionId) / "file" / descriptor / "info") =>
-        transfer(request, Qsid(deviceId, sessionId))(postService.filesInfo(_, descriptor, request.body))
+        postService.filesInfo(Qsid(deviceId, sessionId), descriptor, request)
       case (Some(deviceId), Root / "bridge" / Session(sessionId) / "file" / descriptor / _) =>
-        transfer(request, Qsid(deviceId, sessionId))(postService.downloadFile(_, descriptor))
+        postService.downloadFile(Qsid(deviceId, sessionId), descriptor, request)
       case (Some(deviceId), Root / "bridge" / Session(sessionId) / "file" / descriptor) =>
-        transfer(request, Qsid(deviceId, sessionId)) { id =>
-          postService.uploadFile(id, descriptor, request.headers, request.body)
-        }
+        postService.uploadFile(Qsid(deviceId, sessionId), descriptor, request)
 
       // Server side rendering
       case (_, path) if path == Root || ssrService.canBeRendered(request.pq) =>
@@ -103,13 +98,6 @@ private[spoonbill] final class SpoonbillServiceImpl[F[_]: Effect](
       // Not found
       case _ => http.applyOrElse(request, (_: HttpRequest[F]) => commonService.notFoundResponseF)
     }
-
-  // These routes bypass the transport tables. Never hand a generation-bound
-  // request to a service that can only find the application by session key.
-  private def transfer(request: HttpRequest[F], qsid: Qsid)(handle: Qsid => F[HttpResponse[F]]): F[HttpResponse[F]] =
-    if (RenderReference.read(qsid, request.pq) == RenderReference.Unbound) handle(qsid)
-    else Effect[F].delayAsync(request.body.cancel()).recover { case NonFatal(_) => () }
-      .map(_ => Response(Response.Status.Gone, Stream.empty[F, Bytes], Nil, contentLength = Some(0L)))
 
   def ws(wsRequest: WebSocketRequest[F]): F[WebSocketResponse[F]] =
     if (guardedSessions && !authenticationService.exists(_.acceptsOrigin(wsRequest.httpRequest)))
