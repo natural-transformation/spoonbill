@@ -50,6 +50,51 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
 
   private def query[A](read: State => A): A = transaction(s => (s, read(s)))
 
+  // The local service can acquire an identity and its receipt in one
+  // transaction. No reply can be lost between admission and commit.
+  private[ownership] def acquire(command: Command.Register | Command.Claim | Command.Recover): Result =
+    transaction { before =>
+      // An expired service must not consume the last slot a restart needs.
+      val allowed = command match {
+        case Command.Register(_)          => true
+        case Command.Claim(lease, _, _)   => before.live(lease)
+        case Command.Recover(lease, _, _) => before.live(lease)
+      }
+      if (!allowed) (before, Result.Rejected(Rejection.Lost))
+      else {
+        val (pending, ticket) = before.admit(command)
+        ticket match {
+          case Left(reason) => (before, Result.Rejected(reason))
+          case Right(id)    => pending.commit(id)
+        }
+      }
+    }
+
+  private[ownership] def active(lease: Lease): Boolean = query(_.live(lease))
+  private[ownership] def active(owner: Owner): Boolean = query(_.read(owner, None) != ReadResult.Lost)
+
+  private[ownership] def maintain(lease: Lease, limit: Int): Boolean = transaction { before =>
+    val (next, renewed) = before.renew(lease)
+    if (renewed == Result.Renewed) (next.sweep(limit)._1, true)
+    else (before, false)
+  }
+
+  private[ownership] def release(owner: Owner, retention: Retention): Unit = {
+    require(retention != null && retention.valid)
+    // Lost means that this exact owner has already retired or expired.
+    transaction(_.release(owner, retention))
+    ()
+  }
+
+  private[ownership] def stop(lease: Lease): Unit = monitor.synchronized {
+    // Even a failed clock sample must fence every manager. In that case
+    // count retention conservatively from the last successful observation.
+    try {
+      val now = clockMillis()
+      state = state.at(now)
+    } finally state = state.stop(lease)
+  }
+
   def client[F[_]](using F: Effect[F]): StateRepository[F] = new StateRepository[F] {
     def limits: Limits = InMemoryStateRepository.this.limits
     def admit(command: Command): F[Either[Rejection, OperationId]] = F.delay(transaction(_.admit(command)))

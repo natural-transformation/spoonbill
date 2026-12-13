@@ -1,0 +1,185 @@
+package spoonbill.state.ownership
+
+import java.util.UUID
+import java.util.concurrent.{ScheduledExecutorService, TimeUnit}
+import scala.util.control.NonFatal
+import spoonbill.effect.{Effect, Reporter}
+import spoonbill.state.StateManager
+import StorageProtocol.*
+
+private[spoonbill] object InMemoryLease {
+  final case class Settings(period: Millis, sweepLimit: Int) {
+    require(period != null && sweepLimit > 0)
+  }
+
+  trait Timer {
+    def every(period: Millis)(tick: () => Unit): () => Unit
+  }
+
+  /** The host owns the executor. Closing a lease cancels only its own task. */
+  def timer(executor: ScheduledExecutorService): Timer = new Timer {
+    def every(period: Millis)(tick: () => Unit): () => Unit = {
+      val task = executor.scheduleWithFixedDelay(
+        () => tick(),
+        period.value,
+        period.value,
+        TimeUnit.MILLISECONDS
+      )
+      () => { task.cancel(false); () }
+    }
+  }
+
+  /**
+   * Synchronous service construction. The caller owns the returned lease
+   * until close. A new service uses a fresh identity unless explicitly named.
+   */
+  def open[F[_]: Effect](
+    store: InMemoryStateRepository,
+    settings: Settings,
+    timer: Timer,
+    instance: InstanceId = InstanceId(UUID.randomUUID()),
+    reporter: Reporter = Reporter.PrintReporter
+  ): Either[Rejection, InMemoryLease[F]] = {
+    require(settings.period.value < store.limits.leaseFor.value, "Renew before the lease expires")
+    store.acquire(Command.Register(instance)) match {
+      case Result.Registered(lease) =>
+        val service = new InMemoryLease[F](store, lease, settings, reporter)
+        if (service.start(timer)) Right(service) else Left(Rejection.Lost)
+      case Result.Rejected(reason) => Left(reason)
+      case _                       => throw new IllegalStateException("Unexpected local registration result")
+    }
+  }
+}
+
+/**
+ * One service's lease on a local store. The service and store use the same
+ * clock and transaction, so no remote commit or uncertain reply is involved.
+ * A transport reconnect borrows an existing view within its use scope.
+ */
+private[spoonbill] final class InMemoryLease[F[_]] private (
+  store: InMemoryStateRepository,
+  lease: Lease,
+  settings: InMemoryLease.Settings,
+  reporter: Reporter
+)(using F: Effect[F]) {
+  private val monitor = new Object
+  private var stopped = false
+  private var cancel = Option.empty[() => Unit]
+
+  private def running: Boolean = monitor.synchronized(!stopped)
+
+  private def start(timer: InMemoryLease.Timer): Boolean = failClosed {
+    val unschedule = timer.every(settings.period)(() => maintain())
+    // A tick can run before the timer returns its cancellation handle.
+    val installed = monitor.synchronized {
+      if (stopped) false
+      else { cancel = Some(unschedule); true }
+    }
+    if (!installed) { unschedule(); false }
+    else if (!store.active(lease)) { close(); false }
+    else true
+  }
+
+  private def maintain(): Unit =
+    if (running) background {
+      if (!store.maintain(lease, settings.sweepLimit)) close()
+    }
+
+  // Timer callbacks have no waiting caller. A cleanup finalizer must
+  // preserve the original outcome even if the clock or reporter fails.
+  private def background(operation: => Unit): Unit =
+    try failClosed(operation)
+    catch {
+      case NonFatal(error) =>
+        try reporter.error("Local storage lease stopped", error)
+        catch { case NonFatal(_) => () }
+    }
+
+  private def failClosed[A](operation: => A): A =
+    try operation
+    catch {
+      case NonFatal(error) =>
+        try close()
+        catch { case NonFatal(cleanup) => if (cleanup ne error) error.addSuppressed(cleanup) }
+        throw error
+    }
+
+  /** Invalidate managers and settle owned rows before cancelling the timer. */
+  def close(): Unit = {
+    var unschedule = Option.empty[() => Unit]
+    try monitor.synchronized {
+      if (!stopped) {
+        stopped = true
+        unschedule = cancel
+        cancel = None
+        store.stop(lease)
+      }
+    } finally unschedule.foreach(_())
+  }
+
+  def active: F[Boolean] = F.delay(running && store.active(lease))
+
+  final class View private[InMemoryLease] (owner: Owner, slot: Acquisition) {
+    val manager: StateManager[F] = store.manager[F](owner)
+    def live: F[Boolean] = F.delay(store.active(owner))
+
+    /** Retirement may release storage before draining or invoking callbacks. */
+    def release(retention: Retention): F[Unit] = F.delay {
+      require(retention != null && retention.valid)
+      failClosed(slot.finish(retention))
+    }
+  }
+
+  def claim[A](page: PageRef, onCrash: Retention)(use: View => F[A]): F[Either[Rejection, A]] =
+    scoped(Command.Claim(lease, page, onCrash), onCrash)(use)
+
+  def recover[A](page: PageRef, onCrash: Retention)(use: View => F[A]): F[Either[Rejection, A]] =
+    scoped(Command.Recover(lease, page, onCrash), onCrash)(use)
+
+  /**
+   * Some effects can run the finalizer before acquisition finishes. Close
+   * and acquire under one lock, without running caller code there. An
+   * explicit release settles the slot even if the use scope never returns.
+   */
+  private final class Acquisition {
+    private var closed = false
+    private var held   = Option.empty[Owner]
+
+    def take(command: Command.Claim | Command.Recover): Either[Rejection, Owner] = synchronized {
+      if (closed || !running) Left(Rejection.Lost)
+      else store.acquire(command) match {
+        case Result.Claimed(owner, _) =>
+          held = Some(owner)
+          Right(owner)
+        case Result.Rejected(reason) => Left(reason)
+        case _                       => throw new IllegalStateException("Unexpected local acquisition result")
+      }
+    }
+
+    def admitted(owner: Owner): Boolean = synchronized(!closed && store.active(owner))
+
+    def finish(policy: Retention): Unit = synchronized {
+      if (!closed) {
+        closed = true
+        held.foreach(owner => store.release(owner, policy))
+      }
+    }
+  }
+
+  private def scoped[A](
+    command: Command.Claim | Command.Recover,
+    fallback: Retention
+  )(use: View => F[A]): F[Either[Rejection, A]] = F.delayAsync {
+    val slot = new Acquisition
+    F.guarantee(
+      F.flatMap(F.delay(slot.take(command))) {
+        case Left(reason) => F.pure[Either[Rejection, A]](Left(reason))
+        case Right(owner) => F.delayAsync {
+          // A continuation can resume after cancellation, shutdown or expiry.
+          if (slot.admitted(owner)) F.map(use(new View(owner, slot)))(value => Right(value): Either[Rejection, A])
+          else F.pure[Either[Rejection, A]](Left(Rejection.Lost))
+        }
+      }
+    )(F.delay(background(slot.finish(fallback))))
+  }
+}

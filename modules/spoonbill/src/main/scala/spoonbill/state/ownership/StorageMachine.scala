@@ -156,7 +156,7 @@ private[ownership] object StorageMachine {
       case _ => (this, resolve(id))
     }
 
-    private def live(lease: Lease): Boolean = epochs.get(lease).exists(now < _)
+    def live(lease: Lease): Boolean = epochs.get(lease).exists(now < _)
 
     private def current(owner: Owner): Option[Owned] =
       pages.get(owner.page.key).collect { case row: Owned if row.owner == owner && live(owner.lease) => row }
@@ -180,12 +180,7 @@ private[ownership] object StorageMachine {
 
     private def execute(id: OperationId, submitted: Submitted): (State, Result) = submitted.command match {
       case Register(instance) => register(instance, id)
-      case Renew(lease) =>
-        if (!live(lease)) reject(Rejection.Lost)
-        else {
-          val deadline = now + limits.leaseFor.value
-          (copy(epochs = epochs.updated(lease, deadline), index = index.renew(lease, epochs(lease), deadline)), Renewed)
-        }
+      case Renew(lease)       => renew(lease)
 
       case Reserve(key) =>
         if (pages.contains(key)) reject(Rejection.Conflict)
@@ -220,12 +215,41 @@ private[ownership] object StorageMachine {
         mutate(owner, Some(revision), node, Some(bytes))
       case Delete(owner, revision, node) =>
         mutate(owner, Some(revision), node, None)
-      case Release(owner, retention) =>
-        current(owner) match {
-          case None      => reject(Rejection.Lost)
-          case Some(row) => retire(row, retention, now)
-        }
+      case Release(owner, retention) => release(owner, retention)
       case Expire(candidate) => expire(candidate)
+    }
+
+    // The local supervisor can renew and retire in a single transaction.
+    // Neither operation allocates an identity or needs a free receipt slot.
+    def renew(lease: Lease): (State, Result) =
+      if (!live(lease)) reject(Rejection.Lost)
+      else {
+        val deadline = now + limits.leaseFor.value
+        (copy(epochs = epochs.updated(lease, deadline), index = index.renew(lease, epochs(lease), deadline)), Renewed)
+      }
+
+    def release(owner: Owner, retention: Retention): (State, Result) =
+      current(owner) match {
+        case None      => reject(Rejection.Lost)
+        case Some(row) => retire(row, retention, now)
+      }
+
+    /**
+     * End this local epoch and settle its remaining owners before dropping
+     * the expiry evidence. A late stop must not extend crash retention or
+     * affect the replacement epoch of a stable instance.
+     */
+    def stop(lease: Lease): State = epochs.get(lease) match {
+      case None => this
+      case Some(deadline) =>
+        val ended = math.min(now, deadline)
+        val after = index.owners.getOrElse(lease, Set.empty).foldLeft(this) { (state, key) =>
+          state.pages(key) match {
+            case row: Owned if row.owner.lease == lease => state.retire(row, row.onCrash, ended)._1
+            case _ => state
+          }
+        }
+        after.copy(epochs = after.epochs - lease)
     }
 
     private def register(instance: InstanceId, id: OperationId): (State, Result) = {
