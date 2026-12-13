@@ -75,18 +75,18 @@ object FormDataExample extends SimpleAkkaHttpSpoonbillApp(
                 for {
                   formData <- access.downloadFormData(myForm)
                   _        <- access.resetForm(myForm)
-                  _        <- access.transition(_ => State(Some(formData), None))
+                  _        <- access.transition(_ => State.fromFormData(formData))
                 } yield ()
               }
             ),
-            state.formData match {
-              case Some(formData) =>
+            state.fields match {
+              case Some(fields) =>
                 table(
                   tbody(
-                    formData.content map { entry =>
+                    fields map { case (fieldName, fieldValue) =>
                       tr(
-                        td(entry.name),
-                        td(entry.asString)
+                        td(fieldName),
+                        td(fieldValue)
                       )
                     }
                   )
@@ -101,8 +101,12 @@ object FormDataExample extends SimpleAkkaHttpSpoonbillApp(
   }
 }
 
-case class State(formData: Option[FormData] = None, error: Option[String] = None)
+case class State(fields: Option[Vector[(String, String)]] = None, error: Option[String] = None)
 
 object State {
   val globalContext = Context[Future, State, Any]
+
+  // FormData holds request buffers that Java serialization cannot save.
+  def fromFormData(form: FormData): State =
+    State(Some(form.content.iterator.map(entry => entry.name -> entry.asString).toVector))
 }

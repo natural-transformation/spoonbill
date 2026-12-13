@@ -852,8 +852,11 @@ and link:../examples/extension/src/main/scala/ExtensionExample.scala[server push
 === Forms and file streams
 
 `access.downloadFormData(formId)` requests a form's multipart data. This is a
-separate facility from typed `InputSchema` forms. See
-{code}examples/form-data/src/main/scala/FormDataExample.scala[FormData].
+separate facility from typed `InputSchema` forms. Each entry holds a
+`ByteBuffer` that Java serialization cannot save. For a text form, copy
+the field names and values you need into application state. The
+{code}examples/form-data/src/main/scala/FormDataExample.scala[form example]
+uses a vector of pairs to keep repeated names in submission order.
 
 File API names are from the server's perspective:
 
