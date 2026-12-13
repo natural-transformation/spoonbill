@@ -270,9 +270,11 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
         private val slot = new Acquisition
         val page: PageRef = ref
         val recovering: Boolean = source != StorageMachine.GuardedSource.Initial
-        def acquire(): F[Either[Rejection, StateManager[F]]] = F.delay {
-          slot.take(store.acquireGuarded(lease, ref, retention, source)).map(store.manager[F](_))
+        def acquire(reconstruct: Boolean): F[Either[Rejection, StateManager[F]]] = F.delay {
+          val onCrash = if (reconstruct) Retention.Discard else retention
+          slot.take(store.acquireGuarded(lease, ref, onCrash, source), reconstruct).map(store.manager[F](_))
         }
+        def confirmReconstruction(): F[Boolean] = F.delay(slot.confirmReconstruction(retention))
         def live: F[Boolean] = F.delay(slot.live)
         def release(): F[Unit] = F.delay(failClosed(slot.finish(retention)))
       }
@@ -286,15 +288,17 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
   private final class Acquisition {
     private var closed = false
     private var started = false
+    private var provisional = false
     private var held   = Option.empty[Owner]
 
-    def take(acquire: => Result): Either[Rejection, Owner] = synchronized {
+    def take(acquire: => Result, reconstruct: Boolean = false): Either[Rejection, Owner] = synchronized {
       if (closed || started || !running) Left(Rejection.Lost)
       else {
         started = true
         acquire match {
           case Result.Claimed(owner, _) =>
             held = Some(owner)
+            provisional = reconstruct
             Right(owner)
           case Result.Rejected(reason) => Left(reason)
           case _                       => throw new IllegalStateException("Unexpected local acquisition result")
@@ -304,10 +308,16 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
 
     def live: Boolean = synchronized(!closed && held.exists(owner => store.active(owner)))
 
+    def confirmReconstruction(retention: Retention): Boolean = synchronized {
+      val confirmed = !closed && provisional && held.exists(owner => store.confirmReconstruction(owner, retention))
+      if (confirmed) provisional = false
+      confirmed
+    }
+
     def finish(policy: Retention): Unit = synchronized {
       if (!closed) {
         closed = true
-        held.foreach(owner => store.release(owner, policy))
+        held.foreach(owner => store.release(owner, if (provisional) Retention.Discard else policy))
       }
     }
   }

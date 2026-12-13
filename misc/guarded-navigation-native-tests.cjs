@@ -29,8 +29,9 @@ async function exercise(browser, engine, scenario, round) {
   const errors = [], sockets = [];
   let phase = 'start';
   try {
-    const owned = scenario === 'owned-recovery';
-    await control(context, owned ? 'start?owned=1' : 'start');
+    const reconstruct = scenario === 'owned-reconstruction';
+    const owned = reconstruct || scenario === 'owned-recovery';
+    await control(context, reconstruct ? 'start?owned=reconstruct' : owned ? 'start?owned=1' : 'start');
     const page = await context.newPage();
     page.setDefaultTimeout(10000);
     page.setDefaultNavigationTimeout(10000);
@@ -64,7 +65,7 @@ async function exercise(browser, engine, scenario, round) {
       }
       phase = 'owned-child-edit';
       await editChild();
-      phase = 'owned-recovery';
+      phase = scenario;
       const ref = await page.evaluate(() => {
         window.fixtureDocument = true;
         window.Spoonbill.disconnect();
@@ -73,20 +74,33 @@ async function exercise(browser, engine, scenario, round) {
       assert.match(ref, /^[0-9a-f-]{36}\.[1-9][0-9]*$/);
       await until(async () => sockets[0].closed && (await control(context, 'status')).closed,
         'The original connection did not retire');
+      // The browser's current route differs from both the HTTP render (0)
+      // and the committed root (1). Only the new handshake carries this cookie.
+      if (reconstruct) await page.evaluate(() => {
+        history.replaceState(null, '', '/stage/2');
+        document.cookie = 'fixture-marker=fresh; Path=/';
+      });
+      const expectedStage = reconstruct ? 2 : 1;
       await page.evaluate(() => window.Spoonbill.connect());
       await until(() => sockets.length === 2 && sockets[1].received.includes(21), 'The recovered view never became ready');
-      await page.waitForFunction(() => window.Spoonbill.ready && document.querySelector('#stage')?.textContent === '1');
+      await page.waitForFunction(stage => window.Spoonbill.ready && document.querySelector('#stage')?.textContent === String(stage),
+        expectedStage);
       assert.equal(await page.evaluate(() => window.fixtureDocument), true, 'Recovery reloaded the page');
       assert.deepEqual(sockets.map(socket => socket.render), [ref, ref]);
       assert.deepEqual(sockets.map(socket => socket.epochs), [['0'], ['1']]);
-      assert.equal(page.url(), origin + '/stage/1');
-      // The committed route survives. Children belong to the newly built view.
+      assert.equal(page.url(), origin + '/stage/' + expectedStage);
+      // Children belong to the newly built view.
       phase = 'recovered-child-edit';
       await editChild();
       await page.getByRole('button', {name: 'Record stage', exact: true}).click();
       const status = await control(context, 'await-click');
       const handlers = status.events.filter(event => event.kind === 'handler');
-      assert.deepEqual(handlers.map(event => [event.renderedStage, event.currentStage]), [[1, 1]]);
+      assert.deepEqual(handlers.map(event => [event.renderedStage, event.currentStage]), [[expectedStage, expectedStage]]);
+      if (reconstruct) {
+        assert.deepEqual(status.events.filter(event => ['fresh-load', 'route', 'acknowledged'].includes(event.kind)), [
+          {kind: 'fresh-load'}, {kind: 'route', stage: 2}, {kind: 'acknowledged'},
+        ]);
+      }
       assert.deepEqual(errors, []);
       console.log(JSON.stringify({engine, scenario, round, recovered: true}));
       return;
@@ -162,7 +176,9 @@ async function exercise(browser, engine, scenario, round) {
     try {
       browser = await ({chromium, webkit})[engine].launch({headless: true, timeout: 15000, env});
       for (let round = 1; round <= rounds; round++) {
-        for (const scenario of ['delayed-render', 'rpc-progress', 'owned-recovery']) await exercise(browser, engine, scenario, round);
+        for (const scenario of ['delayed-render', 'rpc-progress', 'owned-recovery', 'owned-reconstruction']) {
+          await exercise(browser, engine, scenario, round);
+        }
       }
     } finally { if (browser) await browser.close(); }
   }

@@ -10,7 +10,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
-import spoonbill.{Component, Context, Extension, Qsid}
+import spoonbill.{Component, Context, Extension, Qsid, Router}
 import spoonbill.core.auth.BrowserPolicy
 import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.core.security.Identifiers.ConnectionId
@@ -20,6 +20,7 @@ import spoonbill.effect.{Effect, Queue, Scheduler, Stream}
 import spoonbill.internal.TimerTestSupport.{Reports, Worker}
 import spoonbill.server.*
 import spoonbill.server.internal.BadRequestException
+import spoonbill.snapshot.ViewSnapshotSession
 import spoonbill.state.{IdGenerator, StateDeserializer, StateManager, StateStorage}
 import spoonbill.state.javaSerialization.*
 import spoonbill.state.ownership.{GuardedPage, InMemoryLease, InMemoryPageStore, InMemoryStateRepository, PageStoreClock}
@@ -46,16 +47,18 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
   private class Access extends SessionAccessControl[Future, Int] {
     val rendered = new ConcurrentLinkedQueue[String]()
     val adopted = new ConcurrentLinkedQueue[Int]()
-    val opens, resumes, closes = new AtomicInteger()
+    val opens, resumes, closes, acknowledgements = new AtomicInteger()
     val closed = Promise[Unit]()
     @volatile var allowHttp = true
     @volatile var allowOpen = true
     @volatile var allowState = true
+    @volatile var snapshots = Option.empty[ViewSnapshotSession[Future, Int]]
     @volatile var canResume = true
     @volatile var epoch = true
     @volatile var reconstruct = false
     @volatile var opening: () => Future[Unit] = () => Future.unit
     @volatile var connecting: () => Future[Unit] = () => Future.unit
+    @volatile var acknowledging: () => Future[Unit] = () => Future.unit
     def authorizeHttp(request: Request.Head, state: Int): Future[Unit] = {
       rendered.add("authorize")
       if (allowHttp) Future.unit else Future.failed(new SessionAccessDenied)
@@ -66,9 +69,14 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
     }
     private def guard(recovering: Boolean) = new SessionGuard[Future, Int] {
       val applicationStateInitialization =
-        if (reconstruct) ApplicationStateInitialization.Reconstructed[Future](() => fail("Unexpected reconstruction"))
+        if (reconstruct) ApplicationStateInitialization.Reconstructed[Future](() => {
+          acknowledgements.incrementAndGet()
+          acknowledging()
+        })
         else ApplicationStateInitialization.Retained[Future]()
-      override val ownershipEpoch = Option.when(recovering && epoch)(ViewOwnershipEpoch.fromLong(42L).toOption.get)
+      override val ownershipEpoch =
+        Option.when((recovering || reconstruct) && epoch)(ViewOwnershipEpoch.fromLong(42L).toOption.get)
+      override val viewSnapshots = snapshots
       def authorize(state: Int): Future[Unit] =
         if (allowState) Future.unit else Future.failed(new SessionAccessDenied)
       def connected(state: Int): Future[Int] = { adopted.add(state); connecting().map(_ => state + 1) }
@@ -92,7 +100,10 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
     val reports = new Reports
     val config = SpoonbillServiceConfig[Future, Int, Unit](
       idGenerator = ids, reporter = reports,
-      stateLoader = StateLoader.default(7),
+      stateLoader = (_, request) => Future.successful(request.param("start").fold(7)(_.toInt)),
+      router = Router[Future, Int](PartialFunction.empty, {
+        case path if path.asPath.mkString == "/counter" => n => Future.successful(n * 2)
+      }),
       sessionMode = SessionMode.CustomGuard(this, Some(completion)),
       document = state => { rendered.add("document"); Html(body(p(s"count $state"))) }
     )
@@ -344,8 +355,8 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
     val slot = await(host.pages.guarded(host.ref, keep)).get
     val acquired = Promise[StateManager[Future]]()
     val observed = new GuardedPage[Future] {
-      export slot.{page, recovering, live, release}
-      def acquire() = slot.acquire().map { result =>
+      export slot.{page, recovering, live, release, confirmReconstruction}
+      def acquire(reconstruct: Boolean) = slot.acquire(reconstruct).map { result =>
         result.foreach(acquired.success)
         result
       }
@@ -416,13 +427,44 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  it should "leave a fresh render untouched on unsupported reconstruction and close a refused guard" in withPair { pair =>
+  it should "reconstruct from the checked route on first claim and resume" in withPair { pair =>
     import pair.*
     val ref = render()
     reconstruct = true
+    reload(peer, ref)
+    intercept[SessionAccessDenied](await(attach(peer, s"__spoonbill_location=%2Fbridge%2Fview&$ref")))
+    adopted.isEmpty shouldBe true
+    acknowledgements.get() shouldBe 0
+    def rebuild(host: ManagedPageService[Future], start: Int): Unit = {
+      val url = s"__spoonbill_location=%2Fcounter%3Fstart%3D$start&$ref"
+      val response = await(attach(host, url))
+      try {
+        response shouldBe a[WebSocketResponse.Duplex[?]]
+        val reset = Iterator.fill(6)(await(response.output.pull()).get.asUtf8String).find(_.startsWith("[19,")).get
+        reset should startWith("[19,\"42\",")
+        reset should include(s"count ${2 * start + 1}")
+      } finally await(response.release())
+    }
+    rebuild(peer, 10)
+    epoch = false
+    reload(source, s"$location&$ref")
+    epoch = true
+    rebuild(source, 15)
+    reconstruct = false
+    await(live(peer, ref).release())
+    adopted.asScala.toList shouldBe List(20, 30, 31)
+    acknowledgements.get() shouldBe 2
+  }
+
+  it should "preserve a fresh render when reconstruction has no epoch" in withPair { pair =>
+    import pair.*
+    val ref = render()
+    reconstruct = true
+    epoch = false
     intercept[SessionAccessDenied](live(peer, ref))
     closes.get() shouldBe 1
     reconstruct = false
+    epoch = true
     allowState = false
     intercept[SessionAccessDenied](live(peer, ref))
     closes.get() shouldBe 2
@@ -431,6 +473,79 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
     await(live(source, ref).release())
     resumes.get() shouldBe 1
     adopted.asScala.toList shouldBe List(7)
+  }
+
+  it should "reject a projected snapshot before claiming a page for reconstruction" in withPair { pair =>
+    import pair.*
+    val ref = render()
+    reconstruct = true
+    snapshots = Some(new ViewSnapshotSession[Future, Int] {
+      def ownerEpoch = ViewOwnershipEpoch.initial
+      def initialize(fresh: Int) = fail("Unexpected projected initialization")
+      def commit(candidate: Int) = fail("Unexpected projected write")
+    })
+    intercept[SessionAccessDenied](live(peer, ref))
+    acknowledgements.get() shouldBe 0
+    adopted.isEmpty shouldBe true
+    snapshots = None
+    await(live(source, ref).release())
+    resumes.get() shouldBe 0
+    acknowledgements.get() shouldBe 1
+  }
+
+  it should "discard the provisional root on denied authorization or failed acknowledgement" in withPair { pair =>
+    import pair.*
+    reconstruct = true
+    val denied = render()
+    allowState = false
+    intercept[SessionAccessDenied](live(peer, denied))
+    acknowledgements.get() shouldBe 0
+    allowState = true
+    reload(source, s"$location&$denied")
+    val failed = render()
+    val error = new IllegalStateException("guard refused reconstruction")
+    acknowledging = () => Future.failed(error)
+    intercept[IllegalStateException](live(source, failed)) should be theSameInstanceAs error
+    acknowledgements.get() shouldBe 1
+    reload(peer, s"$location&$failed")
+    resumes.get() shouldBe 0
+  }
+
+  it should "authorize the decoded root before acknowledging a reconstruction" in withHost() { host =>
+    host.reconstruct = true
+    // The connected value is approved. Simulate a codec producing a value
+    // that the guard no longer allows, before application initialization.
+    given StateDeserializer[Int] = _ => {
+      host.allowState = false
+      Some(99)
+    }
+    val slot = await(host.pages.guarded(host.ref, Retention.KeepFor(Millis(30000)))).get
+    val pending = new GuardedSessionLifecycle(host.service, qsid, host.request, host.input.stream, host,
+      Right(slot), None, None, Some(host.pages)).start()
+    intercept[SessionAccessDenied](host.drainAndAwait(pending))
+    host.adopted.asScala.toList shouldBe List(7)
+    host.allowState shouldBe false
+    host.acknowledgements.get() shouldBe 0
+    await(host.peer.guarded(host.ref, Retention.Discard)) shouldBe None
+  }
+
+  it should "discard a reconstructed root if setup expires while acknowledgement is pending" in withHost() { host =>
+    import host.*
+    reconstruct = true
+    val gate = Promise[Unit]()
+    acknowledging = () => gate.future
+    val pending = start()
+    try {
+      worker.drain()
+      acknowledgements.get() shouldBe 1
+      await(service.getApp(qsid)) shouldBe None
+      expireSetup()
+      await(peer.guarded(ref, Retention.Discard)) shouldBe None
+    } finally gate.success(())
+    intercept[SessionAccessDenied](drainAndAwait(pending))
+    await(peer.guarded(ref, Retention.Discard)) shouldBe None
+    closes.get() shouldBe 1
+    time.activeTimers shouldBe 0
   }
 
   it should "refuse an open that lost the race to a different host without consuming its retained state" in withPair { pair =>
@@ -582,10 +697,7 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
       import host.*
       val slot = await(pages.guarded(ref, Retention.Discard)).get
       val held = new GuardedPage[Future] {
-        def page = slot.page
-        def recovering = slot.recovering
-        def live = slot.live
-        def acquire() = slot.acquire()
+        export slot.{page, recovering, live, acquire, confirmReconstruction}
         def release() = slot.release().flatMap(_ => reply.future)(worker)
       }
       val pending = new GuardedSessionLifecycle(service, qsid, request, input.stream, host,

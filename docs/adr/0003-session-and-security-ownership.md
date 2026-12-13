@@ -41,7 +41,12 @@ The internal [guarded page path](../state-storage-ownership-design.md#guarded-re
 implements this exception. A fresh page needs a successful guard opening
 before claim. Recovery of a retained page needs an independent resume
 decision and a guard epoch for the full document reset.
-That recovery takes the committed root and initializes children afresh.
+The guard can adopt the committed root or request
+[reconstruction](../state-storage-ownership-design.md#guarded-reconstruction)
+from the checked application route under current authority. A reconstructed
+root requires an epoch even on first attachment. Its owner must authorize
+the committed root and obtain the guard's acknowledgement before enabling
+retention on release or host loss. Both modes initialize children afresh.
 The address of a child cannot identify its replacement after a parent edit
 commits ahead of rendering. See [component state on recovery](../state-storage-ownership-design.md#component-state-on-recovery)
 for the effect on edits held only in a child.
@@ -59,6 +64,14 @@ its result. Teardown takes or seals that ownership slot. A guard arriving after
 the slot is sealed is closed, even if its original waiter was canceled. This
 belongs to the resource-owning caller, not a generic timeout helper; see
 [native cancellation tests](../../interop/ce3/src/test/scala/spoonbill/server/internal/services/GuardedOpenCancellationSpec.scala).
+
+On the public custom guard path, the default in-memory store can move a
+retired manager out of its bounded cache during restoration. Promotion and
+registration for cleanup share one synchronous step with respect to the
+start of teardown. Cancelling just after that step returns the manager to
+the bounded cache. A repository read can fail without acquiring a manager.
+Register removal only after a successful read, since removal can delete
+the row. See the [restore cancellation tests](../../interop/ce3/src/test/scala/spoonbill/server/internal/services/GuardedRestoreCancellationSpec.scala).
 
 Session registry release checks the exact attachment owner. A failed storage
 removal survives attachment release and must be retried under the next

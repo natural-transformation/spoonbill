@@ -11,7 +11,9 @@ import StorageProtocol.{PageRef, Rejection}
 private[spoonbill] trait GuardedPage[F[_]] {
   def page: PageRef
   def recovering: Boolean
-  def acquire(): F[Either[Rejection, StateManager[F]]]
+  /** Reconstructed roots cannot survive release or lease loss before confirmation. */
+  def acquire(reconstruct: Boolean = false): F[Either[Rejection, StateManager[F]]]
+  def confirmReconstruction(): F[Boolean]
   def live: F[Boolean]
   def release(): F[Unit]
 }

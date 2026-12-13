@@ -46,7 +46,9 @@ object GuardedNavigationBrowserFixture {
       result.future
     }
 
-    final class Run(owned: Boolean) {
+    final class Run(recovery: Option[String]) {
+      private val owned = recovery.nonEmpty
+      private val reconstruct = recovery.contains("reconstruct")
       val armed = new AtomicBoolean()
       val closed = Promise[Unit]()
       val release = new AtomicReference[Option[() => Future[Unit]]](None)
@@ -69,12 +71,18 @@ object GuardedNavigationBrowserFixture {
         def authorizeHttp(request: Request.Head, state: Int): Future[Unit] = Future.unit
         def open(qsid: Qsid, request: Request.Head, connection: ConnectionId) = guard(ViewOwnershipEpoch.initial)
         override def resume(qsid: Qsid, request: Request.Head, connection: ConnectionId) =
-          Option.when(owned && closed.isCompleted)(guard(ViewOwnershipEpoch.initial.next.toOption.get))
-        private def guard(epoch: ViewOwnershipEpoch): Future[SessionGuard[Future, Int]] =
+          Option.when(owned && closed.isCompleted)(guard(ViewOwnershipEpoch.initial.next.toOption.get, reconstruct))
+        private def guard(epoch: ViewOwnershipEpoch, rebuild: Boolean = false): Future[SessionGuard[Future, Int]] =
           Future.successful(new SessionGuard[Future, Int] {
-            val applicationStateInitialization = ApplicationStateInitialization.Retained[Future]()
+            val applicationStateInitialization =
+              if (rebuild) ApplicationStateInitialization.Reconstructed[Future](() => {
+                record("""{"kind":"acknowledged"}""")
+                Future.unit
+              })
+              else ApplicationStateInitialization.Retained[Future]()
             override val ownershipEpoch = Some(epoch)
-            def authorize(state: Int): Future[Unit] = Future.unit
+            def authorize(state: Int): Future[Unit] =
+              if (rebuild && state != 2) Future.failed(new SessionAccessDenied) else Future.unit
             def connected(state: Int): Future[Int] = Future.successful(state)
             def close(): Future[Unit] = { closed.trySuccess(()); Future.unit }
           })
@@ -86,11 +94,17 @@ object GuardedNavigationBrowserFixture {
         button(id := "color", rgb.toString, child.event("click")(_.transition(_ => (255, 0, 0))))
       }
       private val config = SpoonbillServiceConfig[Future, Int, Any](
-        stateLoader = StateLoader.default(0),
+        stateLoader = (_, request) => {
+          if (reconstruct && closed.isCompleted) {
+            require(request.pq.mkString == "/stage/2" && request.cookie("fixture-marker").contains("fresh"))
+            record("""{"kind":"fresh-load"}""")
+          }
+          Future.successful(0)
+        },
         delayedRender = 2.seconds,
         router = Router[Future, Int](
           { case stage => PathAndQuery.fromString(s"/stage/$stage") },
-          { case path if path.mkString.matches("/stage/[01]") => _ =>
+          { case path if path.mkString.matches("/stage/[012]") => _ =>
             val stage = path.mkString.stripPrefix("/stage/").toInt
             if (armed.get()) record(s"""{"kind":"route","stage":$stage}""")
             Future.successful(stage)
@@ -161,7 +175,7 @@ object GuardedNavigationBrowserFixture {
         else if (path == "/fixture/start") {
           require(request.method == Request.Method.Post)
           bounded(current.get().fold(Future.unit)(_.close())).flatMap { _ =>
-            current.set(Some(new Run(request.param("owned").contains("1"))))
+            current.set(Some(new Run(request.param("owned"))))
             HttpResponse.ok[Future]("ready")
           }
         } else if (path.startsWith("/fixture/")) {

@@ -138,6 +138,51 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
     f.service.close()
   }
 
+  for (stop <- List(false, true); confirmed <- List(false, true)) {
+    val ending = if (stop) "host shutdown" else "release"
+    val result = if (confirmed) "keep an acknowledged" else "discard an unacknowledged"
+    it should s"$result reconstruction on $ending" in {
+      val f = new Fixture
+      val peer = f.peer()
+      try {
+        val page = await(f.render()).toOption.get
+        val held = await(f.service.guarded(page, keep)).get
+        await(held.confirmReconstruction()) shouldBe false
+        val manager = await(held.acquire(reconstruct = true)).toOption.get
+        await(manager.write(Id.TopLevel, Array[Byte](9)))
+        if (confirmed) {
+          await(held.confirmReconstruction()) shouldBe true
+          await(held.confirmReconstruction()) shouldBe false
+        }
+        if (stop) f.service.close() else await(held.release())
+        await(held.confirmReconstruction()) shouldBe false
+        val next = await(peer.guarded(page, Discard))
+        next.isDefined shouldBe confirmed
+        next.foreach { guard =>
+          val recovered = await(guard.acquire()).toOption.get
+          await(recovered.read[Byte](Id.TopLevel)) shouldBe Some(9.toByte)
+          await(guard.release())
+        }
+      } finally {
+        f.service.close()
+        peer.close()
+      }
+    }
+  }
+
+  it should "refuse a late acknowledgement at the lease deadline before any sweep" in {
+    val f = new Fixture
+    try {
+      val page = await(f.render()).toOption.get
+      val held = await(f.service.guarded(page, keep)).get
+      await(held.acquire(reconstruct = true)).isRight shouldBe true
+      f.now.set(10)
+      await(held.confirmReconstruction()) shouldBe false
+      f.timer.fire()
+      await(f.service.guarded(page, keep)) shouldBe None
+    } finally f.service.close()
+  }
+
   it should "refuse fresh pages at the view limit while allowing recovery of a retained view" in {
     val f = new Fixture(limits.copy(views = 1))
     try {
