@@ -3,9 +3,10 @@ package spoonbill.server.internal.services
 import avocet.dsl.*
 import avocet.dsl.html.*
 import java.util.UUID
+import java.util.concurrent.RejectedExecutionException
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import scala.concurrent.{Future, Promise}
+import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.{Extension, Qsid}
 import spoonbill.core.security.{DeviceId, SessionId}
@@ -13,9 +14,9 @@ import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Queue, Scheduler, Stream}
 import spoonbill.internal.TimerTestSupport.{Reports, Worker}
 import spoonbill.server.{
-  buildSpoonbillService, SpoonbillService, SpoonbillServiceConfig, WebSocketRequest, WebSocketResponse
+  buildSpoonbillService, SessionMode, SpoonbillService, SpoonbillServiceConfig, WebSocketRequest, WebSocketResponse
 }
-import spoonbill.state.IdGenerator
+import spoonbill.state.{IdGenerator, StateStorage}
 import spoonbill.state.javaSerialization.*
 import spoonbill.state.ownership.{InMemoryLease, InMemoryPageStore, InMemoryStateRepository, PageStoreClock}
 import spoonbill.state.ownership.StorageProtocol.*
@@ -34,17 +35,26 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
   private val cursor  = s"page=$browser&seen=0"
   private val field   = "__spoonbill_render"
   private val cookie  = Some("deviceId=device")
+  private val fileInput = new spoonbill.Context.ElementId(Some("upload"))
 
   /** One service renders, another claims the same stored page with an independent lease. */
   private final class Pair {
     private val worker  = new Worker
+    var stopped         = false
+    private val executor = new ExecutionContext {
+      def execute(task: Runnable): Unit = {
+        if (stopped) throw new RejectedExecutionException("application executor stopped")
+        worker.execute(task)
+      }
+      def reportFailure(error: Throwable): Unit = worker.reportFailure(error)
+    }
     val time            = new ManualTime(worker)
     private val reports = new Reports
     val clock = new PageStoreClock(
       Limits(Millis(10000), Millis(30000), Millis(1000), Millis(5000), 2, 4, 4, 64, 8, 4096)
     )
     var lastDeadline: () => Future[Unit] = () => fail("No setup deadline")
-    private val deadlines = new SessionsService.RequiredTiming[Future] {
+    val deadlines = new SessionsService.RequiredTiming[Future] {
       def scheduleOnce(delay: FiniteDuration)(job: => Future[Unit]): Future[Scheduler.JobHandler[Future, Unit]] = {
         lastDeadline = () => job
         time.poll.scheduleOnce(delay)(job)
@@ -66,7 +76,7 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
     private def config(load: Boolean) = SpoonbillServiceConfig[Future, Int, Unit](
       idGenerator = ids,
       stateLoader = (_, _) => if (load) loadState() else fail("An attach must use the rendered state"),
-      document = state => Html(body(p(s"count $state"))),
+      document = state => Html(body(p(s"count $state"), input(`type` := "file", fileInput))),
       reporter = reports,
       sessionIdleTimeout = 30.seconds,
       extensions = List(Extension[Future, Int, Unit]("view") { view =>
@@ -76,9 +86,10 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
           onDestroy = state => { destroyed :+= state; teardown() }
         ))(worker)
       })
-    )(worker)
+    )(executor)
+    val receiveConfig = config(load = false)
     val renderer = buildSpoonbillService(config(load = true), Some(source), Some(time.idle), Some(deadlines))
-    val receiver = buildSpoonbillService(config(load = false), Some(target), Some(time.idle), Some(deadlines))
+    val receiver = buildSpoonbillService(receiveConfig, Some(target), Some(time.idle), Some(deadlines))
 
     def run[A](task: Future[A]): A = { worker.drain(); await(task) }
 
@@ -116,11 +127,26 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
       }
     }
 
-    def socket[A](server: SpoonbillService[Future], query: String)(check: WebSocketResponse[Future] => A): A = {
-      val input    = Queue[Future, Bytes]()
+    def encodedReceiver(encode: String => Future[Bytes]): SpoonbillService[Future] = {
+      val base = receiveConfig
+      val codec = spoonbill.server.DeflateCompressionService[Future](
+        bytes => Future.successful(bytes.asUtf8String), encode
+      )
+      val custom = base.copy(
+        webSocketCompressionEnabled = true, compressionSupport = Some(codec)
+      )(base.executionContext)
+      buildSpoonbillService(custom, Some(target), Some(time.idle), Some(deadlines))
+    }
+
+    def socket[A](
+      server: SpoonbillService[Future],
+      query: String,
+      input: Queue[Future, Bytes] = Queue[Future, Bytes](),
+      protocol: String = "json"
+    )(check: WebSocketResponse[Future] => A): A = {
       val path     = PathAndQuery.fromString(s"/bridge/web-socket/session?$query")
       val request  = Request(Request.Method.Get, path, Nil, None, input.stream, cookie)
-      val response = run(server.ws(WebSocketRequest(request, Seq("json"))))
+      val response = run(server.ws(WebSocketRequest(request, Seq(protocol))))
       try check(response)
       finally {
         run(response.release())
@@ -168,6 +194,43 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
     pair.destroyed shouldBe empty
     pair.time.advance(31.seconds)
     pair.destroyed shouldBe Vector(7)
+  }
+
+  "An owned service" should "refuse development mode, separate state storage and guarded sessions" in withPair { pair =>
+    val base = pair.receiveConfig
+    val storage = StateStorage.ephemeral[Future, Int]()
+    val supplied = base.copy(sessionMode = SessionMode.Legacy(Some(storage)))(base.executionContext)
+    val guarded = new GuardedPageFixture(None).sessions.config
+    for (invalid <- List(supplied, guarded)) {
+      intercept[IllegalArgumentException] { buildSpoonbillService(invalid, Some(pair.target)) }
+    }
+    spoonbill.SystemPropertyFixture.withSystemProperty("spoonbill.dev", "true") {
+      intercept[IllegalArgumentException] { buildSpoonbillService(base, Some(pair.target)) }
+    }
+  }
+
+  it should "cancel the bound when the effect runtime cannot start a child" in withPair { pair =>
+    val error = new IllegalStateException("child could not start")
+    given Effect[Future] = Effect.future(Effect.FutureInstrumentation(beforeStart = () => throw error))
+    val service = new SessionsService(pair.receiveConfig, new PageService(pair.receiveConfig),
+      requiredTiming = Some(pair.deadlines), pageStore = Some(pair.target))
+    pair.run(service.required(Future.unit).failed) should be theSameInstanceAs error
+    pair.time.activeTimers shouldBe 0
+  }
+
+  it should "release the page if the idle watch cannot start" in withPair { pair =>
+    val rejected = new SessionsService.IdleTiming[Future] {
+      def unsafeScheduleOnce(delay: FiniteDuration)(job: => Future[Unit]): Scheduler.JobHandler[Future, Unit] =
+        fail("Unexpected synchronous idle timer")
+      def scheduleOnce(delay: FiniteDuration)(job: => Future[Unit]): Future[Scheduler.JobHandler[Future, Unit]] =
+        Future.failed(new RejectedExecutionException("idle scheduler stopped"))
+    }
+    val server = buildSpoonbillService(pair.receiveConfig, Some(pair.target), Some(rejected), Some(pair.deadlines))
+    val old = pair.loadPage()
+    val path = PathAndQuery.fromString(pair.pollPath(old))
+    pair.run(server.http(Request(Request.Method.Get, path, Nil, None, Stream.empty, cookie)))
+    pair.destroyed shouldBe Vector(7)
+    pair.poll(pair.loadPage()).frame shouldBe Some(1L)
   }
 
   "An unguarded page" should "bind only its own first socket and replay on the owning service" in withPage {
@@ -310,10 +373,15 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
     val old = loadPage()
     val gate = Promise[Unit]()
     setup = () => gate.future
-    val first = pendingPoll(old)
+    val first = pendingPoll(old, drain = false)
+    val expireSetup = lastDeadline
+    pair.run(Future.unit)
+    access.isCompleted shouldBe true
     first.isCompleted shouldBe false
-    time.advance(10.seconds)
+    // Fire only the attach deadline. The extension's own bound is still pending.
+    pair.run(expireSetup())
     read(pair.run(first)).body shouldBe "[1]"
+    gate.isCompleted shouldBe false
     setup = () => Future.unit
     val next = loadPage()
     val frame = poll(next)
@@ -322,6 +390,18 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
     poll(next) shouldBe frame
     states shouldBe Vector(7)
     destroyed shouldBe Vector(7)
+  }
+
+  it should "destroy the view and cancel its deadlines when the application executor rejects work" in withPair { pair =>
+    import pair.*
+    val page = loadPage()
+    poll(page).frame shouldBe Some(1L)
+    states shouldBe Vector(7)
+    stopped = true
+    time.advance(30.seconds)
+    destroyed shouldBe Vector(7)
+    time.activeTimers shouldBe 0
+    pair.run(target.claim(page, Retention.Discard)(_ => Future.unit)) shouldBe Left(Rejection.Missing)
   }
 
   it should "start the setup deadline before dispatch and preserve an unclaimed page if it expires in the queue" in
@@ -363,6 +443,81 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
     pair.run(selected.body.pull().failed) shouldBe SessionsService.MissingLocalView
     loadState = () => fail("No admission while expired")
     intercept[InMemoryStateRepository.Rejected](loadPage()).reason shouldBe Rejection.Lost
+  }
+
+  it should "retire the view on an acknowledgement after expiry without needing an output pull" in withPair { pair =>
+    import pair.*
+    val incoming = Queue[Future, Bytes]()
+    socket(receiver, s"$cursor&resume=1&${query(loadPage())}", incoming) { live =>
+      pull(live) shouldBe "@0"
+      pull(live) should startWith("1:0:")
+      clock.now = 10000
+      destroyed shouldBe empty
+      pair.run(incoming.enqueue(Bytes.wrap("@1".getBytes("UTF-8"))))
+      destroyed shouldBe Vector(7)
+    }
+  }
+
+  it should "drop an encoded frame if its socket was replaced or its lease expired during encoding" in {
+    for (takeover <- List(true, false)) withPair { pair =>
+      import pair.*
+      val render = query(loadPage())
+      val entered = Promise[String]()
+      val encoded = Promise[Bytes]()
+      val server = encodedReceiver { message =>
+        if (message == "@0") Future.successful(Bytes.wrap(message.getBytes("UTF-8")))
+        else { entered.success(message); encoded.future }
+      }
+      socket(server, s"$cursor&resume=1&$render", protocol = "json-deflate") { first =>
+        pull(first) shouldBe "@0"
+        val pending = first.output.pull()
+        val frame = pair.run(entered.future)
+        frame should startWith("1:0:")
+        pending.isCompleted shouldBe false
+        def finishEncoding(): Unit = {
+          encoded.success(Bytes.wrap(frame.getBytes("UTF-8")))
+          pair.run(pending) shouldBe None
+        }
+        if (takeover) socket(server, s"$cursor&resume=2&$render") { next =>
+          pull(next) shouldBe "@0"
+          finishEncoding()
+          pull(next) shouldBe frame
+          destroyed shouldBe empty
+        } else {
+          replaceLeases()
+          finishEncoding()
+          destroyed shouldBe Vector(7)
+        }
+      }
+    }
+  }
+
+  it should "reject an in-flight upload chunk and settle the HTTP request when the owner expires" in withPair { pair =>
+    import pair.*
+    val page = loadPage()
+    poll(page).frame shouldBe Some(1L)
+    val file = spoonbill.Context.FileHandler("report", 2L)(fileInput)
+    val requested = await(access.future).downloadFileAsStream(file)
+    val path = s"/bridge/long-polling/session/subscribe?page=$browser&seen=1&${query(page)}"
+    val command = get(receiver, path).body
+    command should startWith("[13,")
+    val descriptor = "\"([^\"]+)\"".r.findAllMatchIn(command).drop(1).next().group(1)
+    val url = PathAndQuery.fromString(s"/bridge/session/file/$descriptor?${query(page)}")
+    val body = Queue[Future, Bytes]()
+    val response = receiver.http(Request(Request.Method.Post, url, Nil, None, body.stream, cookie))
+    val chunks = pair.run(requested)
+    pair.run(body.enqueue(Bytes.wrap(Array[Byte](1))))
+    pair.run(chunks.pull()).get.asArray.toList shouldBe List(1.toByte)
+    val pending = chunks.pull()
+    pending.isCompleted shouldBe false
+    response.isCompleted shouldBe false
+    replaceLeases()
+    pair.run(body.enqueue(Bytes.wrap(Array[Byte](2))))
+    pair.run(pending.failed) shouldBe SessionsService.MissingLocalView
+    val refused = pair.run(response)
+    refused.status.code shouldBe 410
+    refused.contentLength shouldBe Some(0L)
+    pair.run(body.cancelSignal)
   }
 
   it should "reject a download chunk produced after the owner has expired" in withPair { pair =>

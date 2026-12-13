@@ -5,10 +5,11 @@ import avocet.dsl.html.*
 import cats.effect.{Deferred, IO, IOLocal}
 import cats.effect.std.Queue
 import cats.effect.unsafe.implicits.global
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import scala.concurrent.{Await, ExecutionContext}
+import scala.concurrent.{Await, ExecutionContext, Promise}
 import scala.concurrent.duration.*
 import spoonbill.{Extension, Qsid}
 import spoonbill.cats.IO3Effect
@@ -51,15 +52,19 @@ final class PageStoreCancellationSpec extends AnyFlatSpec with Matchers {
     service.http(Request(Request.Method.Get, address("subscribe", page, seen), Nil, None, Stream.empty,
       Some("deviceId=device")))
 
-  "An owned view" should "inherit the attach context and survive cancellation of a waiting poll until idle" in {
+  private def openPages(): InMemoryPageStore[IO] = {
     val store = InMemoryStateRepository(
       Limits(Millis(120000), Millis(30000), Millis(1000), Millis(5000), 1, 1, 1, 16, 8, 4096)
     )
     val timer = new InMemoryLease.Timer {
       def every(period: Millis)(tick: () => Unit): () => Unit = () => ()
     }
-    val pages = InMemoryPageStore.open[IO](store, InMemoryLease.Settings(Millis(5000), 4), timer,
+    InMemoryPageStore.open[IO](store, InMemoryLease.Settings(Millis(5000), 4), timer,
       reporter = Reporter.PrintReporter).toOption.get
+  }
+
+  "An owned view" should "inherit the attach context and survive cancellation of a waiting poll until idle" in {
+    val pages = openPages()
     try {
       val checked = for {
         local     <- IOLocal("default")
@@ -110,6 +115,76 @@ final class PageStoreCancellationSpec extends AnyFlatSpec with Matchers {
         after shouldBe Left(Rejection.Missing)
       }
       Await.result(checked.timeout(10.seconds).unsafeToFuture(), 12.seconds)
+    } finally pages.close()
+  }
+
+  it should "run the acquired destructor and cancel its deadlines when the application executor shuts down" in {
+    val stopping = new AtomicBoolean()
+    val refused  = new AtomicBoolean()
+    val worker = new ExecutionContext {
+      def execute(task: Runnable): Unit = {
+        if (stopping.get()) {
+          refused.set(true)
+          throw new RejectedExecutionException("application executor stopped")
+        }
+        ExecutionContext.global.execute(task)
+      }
+      def reportFailure(error: Throwable): Unit = ExecutionContext.global.reportFailure(error)
+    }
+
+    // Never fire the ten-second deadlines. Successful teardown must cancel
+    // both the wait for extension delivery and the onDestroy deadline.
+    def deadlines(timers: Queue[IO, IO[Unit]]) = new SessionsService.RequiredTiming[IO] {
+      def scheduleOnce(delay: FiniteDuration)(job: => IO[Unit]): IO[Scheduler.JobHandler[IO, Unit]] = IO.defer {
+        val canceled = Promise[Unit]()
+        val timer = new Scheduler.JobHandler[IO, Unit] {
+          def unsafeCancel(): Unit = { canceled.trySuccess(()); () }
+          def cancel(): IO[Unit]   = IO(unsafeCancel())
+          def result: IO[Unit]     = IO.never
+        }
+        timers.offer(IO.fromFuture(IO.pure(canceled.future))).as(timer)
+      }
+    }
+
+    val pages = openPages()
+    try {
+      val checked = for {
+        local     <- IOLocal("default")
+        delivered <- Deferred[IO, Unit]
+        destroyed <- Deferred[IO, (String, Int)]
+        arms      <- Queue.unbounded[IO, IO[Unit]]
+        timers    <- Queue.unbounded[IO, IO[Unit]]
+        config = SpoonbillServiceConfig[IO, Int, Unit](
+          stateLoader = (_, _) => IO.raiseError(new AssertionError("Unexpected reload")),
+          document = state => Html(body(p(s"count $state"))),
+          extensions = List(Extension[IO, Int, Unit]("resource") { _ =>
+            local.get.map { acquired =>
+              Extension.Handlers[IO, Int, Unit](
+                onState = _ => delivered.complete(()).void,
+                onDestroy = state => destroyed.complete(acquired -> state).void
+              )
+            }
+          })
+        )(worker)
+        service = buildSpoonbillService(config, Some(pages), Some(new Idle(arms)), Some(deadlines(timers)))
+        rendered <- pages.render(qsid.viewKey, 7, Millis(30000))(page => IO.pure(page))
+        page      = rendered.toOption.get
+        _        <- local.set("attach")
+        first    <- poll(service, page, 0)
+        _        <- first.body.fold(Bytes.empty)(_ ++ _)
+        _        <- delivered.get
+        _        <- timers.take.flatten *> timers.take.flatten // Claim and extension setup.
+        expire   <- arms.take *> arms.take
+        _        <- local.set("shutdown")
+        _        <- IO(stopping.set(true))
+        result   <- (expire *> destroyed.get <* timers.take.flatten <* timers.take.flatten).timeout(3.seconds)
+        after    <- pages.claim(page, Retention.Discard)(_ => IO.unit)
+      } yield {
+        refused.get() shouldBe true
+        result shouldBe ("attach" -> 7)
+        after shouldBe Left(Rejection.Missing)
+      }
+      Await.result(checked.timeout(8.seconds).unsafeToFuture(), 9.seconds)
     } finally pages.close()
   }
 }

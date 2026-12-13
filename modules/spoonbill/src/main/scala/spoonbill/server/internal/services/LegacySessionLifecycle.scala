@@ -41,8 +41,9 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
   activity: Option[Stream[F, Unit]]
 ) {
   import service.{App, Extensions, apps, config, extensionBound, pageService, reporter, scheduleIdle, scheduler}
-  import config.executionContext
   import reporter.Implicit
+
+  private given scala.concurrent.ExecutionContext = service.viewExecutionContext
 
   private val (incomingConsumed, managedIncomingStream) = incomingStream.handleConsumed
   private val incomingHub: Hub[F, String]               = Hub(managedIncomingStream)
@@ -256,7 +257,10 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
                          def message(value: M): F[Unit] = check(())
                        }
                      }
-                     new ExtensionRuntime[F, S, M](config.extensions, reporter, extensionBound, checks)
+                     // Extension callbacks have their own scheduling and rejection contract.
+                     new ExtensionRuntime[F, S, M](config.extensions, reporter, extensionBound, checks)(
+                       using Effect[F], config.executionContext
+                     )
                    }
       app <- Effect[F].delay(new ApplicationInstance[F, S, M](
               qsid,

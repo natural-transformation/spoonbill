@@ -17,8 +17,10 @@
 package spoonbill.server.internal.services
 
 import java.util.UUID
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.collection.concurrent.TrieMap
+import scala.concurrent.ExecutionContext
 import scala.concurrent.duration.*
 import spoonbill.Qsid
 import spoonbill.effect.{AsyncTable, Effect, Scheduler, Stream}
@@ -54,6 +56,17 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
 
   private[services] val reporter = SessionReporter(config.reporter)
   import reporter.Implicit
+
+  // The owner fiber, component drain and bounded cleanup must all be able
+  // to resume when the application executor has stopped accepting tasks.
+  private[services] lazy val viewExecutionContext: ExecutionContext =
+    if (pageStore.isEmpty) config.executionContext
+    else new ExecutionContext {
+      def execute(task: Runnable): Unit =
+        try config.executionContext.execute(task)
+        catch { case _: RejectedExecutionException => ExecutionContext.parasitic.execute(task) }
+      def reportFailure(error: Throwable): Unit = config.executionContext.reportFailure(error)
+    }
 
   type App        = ApplicationInstance[F, S, M]
   type Extensions = ExtensionRuntime[F, S, M]
@@ -376,11 +389,13 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
           else {
             // Start from the owning fiber so setup inherits the request's
             // effect-local context. The deadline must not wait for the child.
-            Effect[F].start {
-              Effect[F].delayAsync(operation)
-                .map[Either[Throwable, A]](Right(_)).recover { case error => Left(error) }
-                .flatMap(result => Effect[F].delay(finish(result)))
-            }(config.executionContext).unit
+            Effect[F].delayAsync {
+              Effect[F].start {
+                Effect[F].delayAsync(operation)
+                  .map[Either[Throwable, A]](Right(_)).recover { case error => Left(error) }
+                  .flatMap(result => Effect[F].delay(finish(result)))
+              }(viewExecutionContext).unit
+            }.recover { case error => finish(Left(error)) }
           }
         }
     }

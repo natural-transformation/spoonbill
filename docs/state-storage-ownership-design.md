@@ -607,13 +607,24 @@ retirement discard that acquisition. There is no restore by key.
 Release precedes application and extension teardown, so an old callback
 can finish after the next generation has started.
 
+The owner fiber, component cleanup and bounded extension calls use the
+application executor. If it rejects a task during shutdown, the owned
+view runs that task on the submitting thread via `ExecutionContext.parasitic`.
+This lets cleanup reach `onDestroy` even if resuming the owner or draining
+components would otherwise stall. The extension runtime retains its own
+dispatch and rejection handling. A failed child start settles the wait
+and cancels its deadline. The host should still close the store before
+shutting down its executors.
+
 The transport and application registries distinguish generations of
 the same key. Requests check the original owner's liveness on input,
 replay, and after waiting for a frame. Socket delivery checks the attempt
 again after encoding. A poll whose headers were already selected fails
 the body pull if the view has since expired. Form and file requests use
 the same live view, including checks after reading a body or producing a
-download chunk. A replacement lease never revives an earlier view.
+download chunk. A failed owner check closes the frontend and ends its
+output. Ordinary retirement can still deliver a final reload frame.
+A replacement lease never revives an earlier view.
 
 ### Guarded retirement
 
@@ -776,8 +787,8 @@ verify that a reference cannot steal a fresh page or join an existing view.
 
 The [unguarded service cases](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/PageStoreServiceSpec.scala)
 exercise two servers, setup timeout, blocked teardown, lease replacement
-and reuse of one session key. The [Cats Effect service case](../interop/ce3/src/test/scala/spoonbill/server/internal/services/PageStoreCancellationSpec.scala)
-checks request context and cancellation during a poll. The
+and reuse of one session key. The [Cats Effect service cases](../interop/ce3/src/test/scala/spoonbill/server/internal/services/PageStoreCancellationSpec.scala)
+check request context, poll cancellation and teardown after executor rejection. The
 [browser cases](../misc/long-polling-native-tests.cjs) drop a real DOM
 frame on each transport and require replay and a working next click.
 

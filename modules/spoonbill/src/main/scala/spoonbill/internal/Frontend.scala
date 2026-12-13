@@ -417,7 +417,10 @@ final class Frontend[F[_]: Effect](
       // retirement may win while that effect is suspended.
       val admitted = beforeUserCallback match {
         case None        => Effect[F].delay(interactionIsLive)
-        case Some(check) => Effect[F].delayAsync(check()).flatMap(_ => Effect[F].delay(interactionIsLive))
+        case Some(check) =>
+          Effect[F].delayAsync(check())
+            .recoverF { case error => close().flatMap(_ => Effect[F].fail[Unit](error)) }
+            .flatMap(_ => Effect[F].delay(interactionIsLive))
       }
       admitted.flatMap {
         // A closed or retired view drops a browser callback and denies a user action.
