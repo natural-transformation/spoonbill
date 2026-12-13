@@ -36,6 +36,10 @@
 
 ### Fixes
 
+- **Cancelled guarded connections.** Cancelling a reconnect just as the
+  default in-memory store restored a retired view could leave its state
+  in memory indefinitely. Cleanup now returns it to the bounded cache.
+  A failed repository read still leaves the stored row intact.
 - **Form data example.** Submitted fields now survive Java serialization
   in development mode. The example stores the ordered text fields it displays
   and releases its reference to the request buffers.

@@ -205,9 +205,9 @@ private[services] object GuardedPageFixture {
       reads.incrementAndGet()
       reading().flatMap(_ => super.exists(device, session))(ExecutionContext.parasitic)
     }
-    override def get(device: DeviceId, session: SessionId): Future[StateManager[Future]] = {
+    override private[spoonbill] def getAtOnce(device: DeviceId, session: SessionId): StateManager[Future] = {
       reads.incrementAndGet()
-      super.get(device, session)
+      super.getAtOnce(device, session)
     }
     override def create(device: DeviceId, session: SessionId, state: Int): Future[StateManager[Future]] = {
       count(created, session)

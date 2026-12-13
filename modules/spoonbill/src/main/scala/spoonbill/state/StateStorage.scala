@@ -103,30 +103,23 @@ object StateStorage {
       }
     }
 
-    def get(deviceId: DeviceId, sessionId: SessionId): F[StateManager[F]] = {
-      def errored = Effect[F]
-        .fail[StateManager[F]](new NoSuchElementException(s"There is no state for ${deviceId.value}/${sessionId.value}"))
+    def get(deviceId: DeviceId, sessionId: SessionId): F[StateManager[F]] =
+      Effect[F].delay(getAtOnce(deviceId, sessionId))
+
+    // A guarded attach records cleanup in the same step as promotion. Never
+    // yield between taking a retired manager and installing it in the live cache.
+    private[spoonbill] def getAtOnce(deviceId: DeviceId, sessionId: SessionId): StateManager[F] = {
       val key = mkKey(deviceId, sessionId)
-      cache.get(key) match {
-        case None =>
-          Option(forDeletionCache.synchronized(forDeletionCache.remove(key))) match {
-            case Some(sm) =>
-              Effect[F].delay {
-                cache.put(key, sm)
-                sm
-              }
-            case None =>
-              if (usesDevMode) {
-                val directory = sessionDirectory(deviceId, sessionId)
-                if (directory.exists()) {
-                  val sm = new DevModeStateManager[F](directory)
-                  cache.put(key, sm)
-                  Effect[F].delay(sm)
-                } else errored
-              } else errored
+      cache.getOrElse(key, {
+        val manager = Option(forDeletionCache.synchronized(forDeletionCache.remove(key))).getOrElse {
+          val directory = Option.when(usesDevMode)(sessionDirectory(deviceId, sessionId)).filter(_.exists())
+          directory.map(new DevModeStateManager[F](_)).getOrElse {
+            throw new NoSuchElementException(s"There is no state for ${deviceId.value}/${sessionId.value}")
           }
-        case Some(sm) => Effect[F].delay(sm)
-      }
+        }
+        cache.put(key, manager)
+        manager
+      })
     }
 
     def create(deviceId: DeviceId, sessionId: SessionId, state: S): F[StateManager[F]] = {

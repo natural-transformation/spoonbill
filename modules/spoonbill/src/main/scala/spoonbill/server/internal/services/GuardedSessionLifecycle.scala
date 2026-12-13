@@ -220,7 +220,9 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
   // returns late would keep its handlers. So a cancellation waits until the
   // cleanup is done, as it does when a legacy view is retired.
   private def cleanup(): F[Unit] = Effect[F].uncancelable {
-    Effect[F].delay(transition(GuardedSessionMachine.Event.BeginCleanup)).flatMap(teardown).recoverF { case error =>
+    Effect[F].delay {
+      lifecycle.synchronized(transition(GuardedSessionMachine.Event.BeginCleanup))
+    }.flatMap(teardown).recoverF { case error =>
       Effect[F].delay(transition(GuardedSessionMachine.Event.CleanupFailed)).flatMap(_ => Effect[F].fail(error))
     }
   }
@@ -286,51 +288,64 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
     case _ => Effect[F].unit
   }
 
+  private def acquireStorage(presentation: PresentationStore[F, S]): F[StateManager[F]] = presentation match {
+    case local: StateStorage.DefaultStateStorage[F, S] =>
+      // Some runtimes can start the finalizer while the original work is
+      // still running. Serialize only promotion and registration with BeginCleanup.
+      Effect[F].delay {
+        lifecycle.synchronized {
+          if (!GuardedSessionMachine.settingUp(lifecycle.get())) throw new SessionAccessDenied
+          val manager = local.getAtOnce(qsid.deviceId, qsid.sessionId)
+          transition(GuardedSessionMachine.Event.AcquireStorage)
+          manager
+        }
+      }
+    case _ =>
+      // A repository removal can delete durable data. Never claim cleanup
+      // before a possibly failing read has actually returned a manager.
+      presentation.get(qsid.deviceId, qsid.sessionId).map { manager =>
+        transition(GuardedSessionMachine.Event.AcquireStorage)
+        manager
+      }
+  }
+
   private def restore(presentation: PresentationStore[F, S], guard: SessionGuard[F, S],
     snapshots: Option[spoonbill.snapshot.ViewSnapshotSession[F, S]],
-    initialization: ApplicationStateInitialization[F], attachMode: GuardedSessionMachine.AttachMode): F[StateManager[F]] = for {
-    restoredManager <- if (GuardedSessionMachine.initializeBeforeRender(attachMode)) {
-                         // Restore only presentation onto fresh authority. A prior process's
-                         // arbitrary state/DOM cache is never the durable bootstrap baseline.
-                         for {
-                           application <- Effect[F].delay(applicationRequest(qsid, rh))
-                           loaded      <- config.stateLoader(qsid.deviceId, application)
-                           routed <-
-                             config.router.toState.lift(application.pq).fold(Effect[F].pure(loaded))(f => f(loaded))
-                           fresh <- required(guard.connected(routed))
-                           _     <- authorize(guard, fresh)
-                           restored <-
-                             snapshots.fold(Effect[F].pure(fresh))(session => required(session.initialize(fresh)))
-                           _ <- authorize(guard, restored)
-                           manager <- snapshots match {
-                                        case Some(_) =>
-                                          Effect[F].pure(StateManager.cached[F](Map(avocet.Id.TopLevel -> restored)))
-                                        case None =>
-                                          for {
-                                            local <- presentation.get(qsid.deviceId, qsid.sessionId)
-                                            _     <- Effect[F].delay(transition(GuardedSessionMachine.Event.AcquireStorage))
-                                            _     <- local.write(avocet.Id.TopLevel, restored)
-                                          } yield local
-                                      }
-                           _ <- initialization match {
-                                  case ApplicationStateInitialization.Retained() => Effect[F].unit
-                                  case ApplicationStateInitialization.Reconstructed(acknowledge) =>
-                                    required(acknowledge())
-                                }
-                         } yield manager
-                       } else {
-                         presentation.exists(qsid.deviceId, qsid.sessionId).flatMap {
-                           case true  => presentation.get(qsid.deviceId, qsid.sessionId)
-                           case false => Effect[F].fail(MissingLocalView)
-                         }
-                       }
-    rawManager <- Effect[F].delay {
-                    // get may promote a soft-closed snapshot before restoration is allowed.
-                    // Track that acquisition even when authorization prevents wrapper creation.
-                    if (GuardedSessionMachine.usesLocalStorage(attachMode)) transition(GuardedSessionMachine.Event.AcquireStorage)
-                    restoredManager
-                  }
-  } yield rawManager
+    initialization: ApplicationStateInitialization[F], attachMode: GuardedSessionMachine.AttachMode): F[StateManager[F]] =
+    if (GuardedSessionMachine.initializeBeforeRender(attachMode)) {
+      // Restore only presentation onto fresh authority. A prior process's
+      // arbitrary state/DOM cache is never the durable bootstrap baseline.
+      for {
+        application <- Effect[F].delay(applicationRequest(qsid, rh))
+        loaded      <- config.stateLoader(qsid.deviceId, application)
+        routed <-
+          config.router.toState.lift(application.pq).fold(Effect[F].pure(loaded))(f => f(loaded))
+        fresh <- required(guard.connected(routed))
+        _     <- authorize(guard, fresh)
+        restored <-
+          snapshots.fold(Effect[F].pure(fresh))(session => required(session.initialize(fresh)))
+        _ <- authorize(guard, restored)
+        manager <- snapshots match {
+                     case Some(_) =>
+                       Effect[F].pure(StateManager.cached[F](Map(avocet.Id.TopLevel -> restored)))
+                     case None =>
+                       for {
+                         local <- acquireStorage(presentation)
+                         _     <- local.write(avocet.Id.TopLevel, restored)
+                       } yield local
+                   }
+        _ <- initialization match {
+               case ApplicationStateInitialization.Retained() => Effect[F].unit
+               case ApplicationStateInitialization.Reconstructed(acknowledge) =>
+                 required(acknowledge())
+             }
+      } yield manager
+    } else {
+      presentation.exists(qsid.deviceId, qsid.sessionId).flatMap {
+        case true  => acquireStorage(presentation)
+        case false => Effect[F].fail(MissingLocalView)
+      }
+    }
 
   private def initializeApplication(app: App, guard: SessionGuard[F, S], rawManager: StateManager[F],
     initial: S, attachMode: GuardedSessionMachine.AttachMode, extensions: Option[Extensions]): F[Unit] = for {
