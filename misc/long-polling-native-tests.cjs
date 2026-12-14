@@ -568,40 +568,53 @@ async function webSocketConnect(browser) {
 async function webSocketConnectWhileDecoding(browser) {
   const {context, page, state} = await open(browser, '/orders/0', {polling: false, beforeLoad: async page => {
     await page.addInitScript(() => {
-      // The decoding of a frame waits while `__hold` is set, until the case lets it go.
+      // Only delay the result of decoding the click's counter. Holding
+      // an earlier startup frame could prevent the handler from running.
       const text = Blob.prototype.text;
-      window.__hold = false; window.__held = [];
-      Blob.prototype.text = function () {
-        if (!window.__hold) return text.call(this);
-        return new Promise(resolve => window.__held.push(() => resolve(text.call(this))));
+      const release = new Promise(resolve => { window.__releaseCounter = resolve; });
+      Blob.prototype.text = async function () {
+        const value = await text.call(this);
+        const counter = /^(\d+):\d+:\[0,/.exec(value);
+        if (counter) {
+          window.__counter = Number(counter[1]);
+          await release;
+        }
+        return value;
       };
-      // The frames that the page sends, and the socket of the last one.
+      // Read outgoing acknowledgements independently of the paused decoder.
       const send = WebSocket.prototype.send;
       window.__sent = 0;
+      window.__acked = 0;
+      const observe = message => {
+        if (/^@\d+$/.test(message)) window.__acked = Math.max(window.__acked, Number(message.slice(1)));
+        else window.__sent++;
+      };
       WebSocket.prototype.send = function (data) {
-        if (data instanceof Blob) data.arrayBuffer().then(buffer => {
-          if (new Uint8Array(buffer)[0] !== 64) window.__sent++;
-        });
-        else if (!/^@\d+$/.test(String(data))) window.__sent++;
+        if (data instanceof Blob) data.arrayBuffer().then(buffer => observe(new TextDecoder().decode(buffer)));
+        else observe(String(data));
         window.__socket = this;
         return send.call(this, data);
       };
     });
   }});
   try {
-    await page.evaluate(() => { window.__hold = true; });
-    // The frames that answer this click are the last ones of the socket.
+    // Playwright can report receipt before the page applies the listener.
+    const listener = state.connections[0].numbered.find(frame => frame.body.startsWith('[2,"click"'));
+    assert.ok(listener, 'The first socket never received the click listener');
+    await waitFor(() => page.evaluate(frame => window.__acked >= frame, listener.frame),
+      'The page never acknowledged the click listener');
     await page.click('#resume-act');
     await waitFor(async () => (await status(context)).clicks.length === 1, 'The first click ran no handler');
-    await waitFor(() => page.evaluate(() => window.__held.length > 0), 'No frame waited for its decoding');
+    await waitFor(() => page.evaluate(() => window.__counter > 0), 'The click counter never reached the decoder');
     await page.evaluate(() => window.Spoonbill.disconnect());
     await waitFor(() => page.evaluate(() => window.__socket.readyState === WebSocket.CLOSED), 'The socket did not close');
     await page.evaluate(() => window.Spoonbill.connect());
     // The reconnect timer is 200 ms: a second socket, if one opened.
     await pause(1000);
     assert.equal(state.sockets.length, 1, 'connect() opened a socket while the close waited');
-    await page.evaluate(() => { window.__hold = false; for (const go of window.__held.splice(0)) go(); });
+    const counter = await page.evaluate(() => { window.__releaseCounter(); return window.__counter; });
     await waitFor(() => state.sockets.length === 2, 'The page did not connect after the close');
+    assert.ok(state.connections[1].seen >= counter, 'The new socket skipped the held click counter');
     await usable(page, state, false, 'The new socket never became ready');
     assert.equal(await page.evaluate(() => window.__ready), 1, 'The bridge was built again');
     const sent = await page.evaluate(() => window.__sent);
