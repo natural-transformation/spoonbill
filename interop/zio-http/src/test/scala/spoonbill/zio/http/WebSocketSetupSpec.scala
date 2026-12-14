@@ -25,6 +25,24 @@ final class WebSocketSetupSpec extends AnyFlatSpec with Matchers {
     check(program, (true, false, 1))
   }
 
+  it should "release a prepared upgrade on application shutdown without waiting for the deadline" in {
+    val program = for {
+      stopped <- Promise.make[Nothing, Unit]
+      released <- Promise.make[Nothing, Unit]
+      inputs <- Ref.make(0)
+      releases <- Ref.make(0)
+      setup <- WebSocketSetup.make(inputs.update(_ + 1), 1.hour, Some(stopped))
+      admitted <- setup.prepare(() => releases.update(_ + 1) *> released.succeed(()).unit)
+      _ <- stopped.succeed(())
+      _ <- released.await
+      attached <- setup.attach
+      _ <- setup.abandon
+      closed <- inputs.get
+      count <- releases.get
+    } yield (admitted, attached, closed, count)
+    check(program, (true, false, 1, 1))
+  }
+
   it should "reject duplicate preparation without replacing the retained response" in {
     val program = for {
       inputs <- Ref.make(0)

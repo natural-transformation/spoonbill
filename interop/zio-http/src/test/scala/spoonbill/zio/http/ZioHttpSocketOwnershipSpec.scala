@@ -99,6 +99,35 @@ final class ZioHttpSocketOwnershipSpec extends AnyFlatSpec with Matchers {
     check(program, (Vector(WebSocketFrame.Text("one"), WebSocketFrame.Text("two")), 1))
   }
 
+  for (late <- Seq(false, true)) {
+    it should s"abort a terminal response when its host stops even with input discarded (late handler=$late)" in {
+      val program = for {
+        stopped <- Promise.make[Nothing, Unit]
+        entered <- Promise.make[Nothing, Unit]
+        aborted <- Ref.make(0)
+        releases <- Ref.make(0)
+        _ <- ZIO.when(late)(stopped.succeed(()))
+        socket <- adapter.runSocket(
+          _ => ZIO.unit,
+          _ => entered.succeed(()) *> ZIO.never,
+          ZStream.never,
+          Queue[Task, Bytes](),
+          reporter,
+          discardInbound = true,
+          stopped = Some(stopped),
+          onAbort = aborted.update(_ + 1),
+          release = () => releases.update(_ + 1)
+        ).fork
+        _ <- ZIO.unless(late)(entered.await *> stopped.succeed(()))
+        _ <- socket.join
+        received <- entered.isDone
+        aborts <- aborted.get
+        count <- releases.get
+      } yield (received, aborts, count)
+      check(program, (!late, 1, 1))
+    }
+  }
+
   "Output failure" should "abort without a normal completion signal" in {
     val program = for {
       aborted <- Promise.make[Nothing, Unit]

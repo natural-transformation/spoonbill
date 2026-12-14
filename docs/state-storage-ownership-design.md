@@ -738,6 +738,33 @@ Keep the application executor and effect runtime available for that work.
 The managed factories preserve the configuration's executor when they
 install the actor logging reporter.
 
+### ZIO HTTP
+
+The private [ZioHttpSpoonbill.managedService](../interop/zio-http/src/main/scala/spoonbill/zio/http/ZioHttpSpoonbill.scala)
+opens one page service per evaluation. Acquire it once in the application
+scope and share the resulting routes across listeners. For one listener,
+keep `Server.serve` inside that scope and provide the server layer outside
+it. This starts page retirement before the server drains. A listener with
+a shorter lifetime can borrow the routes without closing the application.
+
+Validation runs before registration. Acquisition and finalizer registration
+are uninterruptible. If route construction fails, the adapter closes the
+handle immediately, even when the caller recovers inside the same scope.
+A failed bind or interruption that ends the application scope also releases
+the handle. The public `service(config)` keeps its existing storage behavior.
+The host retains ownership of its timer, executor, runtime and browser
+authentication providers.
+
+Closing the scope signals shutdown and closes the page service. Requests
+that reach the installed routes after shutdown receive HTTP 503. ZIO HTTP
+keeps installed routes, so replacing an application at the same path needs
+a fresh server or a dispatcher that the host can switch. A pending
+[WebSocket setup](../interop/zio-http/src/main/scala/spoonbill/zio/http/WebSocketSetup.scala)
+observes shutdown alongside its deadline. A handler that takes ownership
+also checks the signal before starting and while running, even for a
+terminal reload that ignores input cancellation. Keep the runtime available
+for socket cleanup and view finalizers, which can finish after scope exit.
+
 ### Guarded retirement
 
 The internal [ManagedPageService.GuardedRepository](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/ManagedPageService.scala)
@@ -1084,6 +1111,17 @@ long polling or WebSocket. Both runtimes must retire the live view during
 shutdown and release a registration on bind failure. The [binding tests](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/ManagedHttpServiceSpec.scala)
 control late completion, failed cleanup and concurrent shutdown with
 promises, including a listener returned by a page cleanup callback.
+
+The [ZIO HTTP listener tests](../interop/zio-http/src/test/scala/spoonbill/zio/http/ZioHttpPageHostSpec.scala)
+share a registration across two loopback listeners for each transport.
+They close the application while one listener is still running and check
+view retirement, socket shutdown and rejection of late requests.
+The [scope tests](../interop/zio-http/src/test/scala/spoonbill/zio/http/ZioHttpManagedServiceSpec.scala)
+cover interruption during acquisition, replay on a single registration
+slot, route construction failure and an occupied port.
+The [setup](../interop/zio-http/src/test/scala/spoonbill/zio/http/WebSocketSetupSpec.scala)
+and [handler tests](../interop/zio-http/src/test/scala/spoonbill/zio/http/ZioHttpSocketOwnershipSpec.scala)
+exercise shutdown on either side of WebSocket handoff.
 
 The [guarded service cases](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/GuardedPageServiceSpec.scala)
 exercise authorization, peer recovery, routed reconstruction, shutdown,
