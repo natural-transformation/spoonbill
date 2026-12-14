@@ -3,6 +3,7 @@ package spoonbill.pekko
 import org.apache.pekko.Done
 import org.apache.pekko.actor.{ActorSystem, CoordinatedShutdown}
 import org.apache.pekko.http.scaladsl.Http
+import com.typesafe.config.ConfigFactory
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import spoonbill.reactivestreams.ActorHttpHostContract
@@ -22,22 +23,42 @@ final class PekkoHttpHostSpec extends ActorHttpHostContract {
     val shared = ActorSystem()
     try {
       val external = new Broken { override implicit val actorSystem: ActorSystem = shared }
-      intercept[IllegalArgumentException](external.main(Array.empty)) should be theSameInstanceAs failure
-      CoordinatedShutdown(shared).shutdownReason() shouldBe empty
-      shared.whenTerminated.isCompleted shouldBe false
+      // The unused system is private. Observe its actual termination without
+      // adding a public accessor just for the test.
+      val field = classOf[SimplePekkoHttpSpoonbillApp].getDeclaredField("defaultSystem")
+      field.setAccessible(true)
+      val unused = field.get(external).asInstanceOf[ActorSystem]
+      try {
+        intercept[IllegalArgumentException](external.main(Array.empty)) should be theSameInstanceAs failure
+        Await.result(unused.whenTerminated, 10.seconds)
+        CoordinatedShutdown(shared).shutdownReason() shouldBe empty
+        shared.whenTerminated.isCompleted shouldBe false
+      } finally Await.result(unused.terminate(), 10.seconds)
     } finally Await.result(shared.terminate(), 10.seconds)
   }
 
-  protected def host(fixture: Fixture): Host = new SimplePekkoHttpSpoonbillApp() with Host {
+  protected def host(fixture: Fixture, coordinated: Boolean): Host = {
+    val app =
+      if (coordinated) new App(fixture)
+      else new App(fixture) {
+        override implicit val actorSystem: ActorSystem = ActorSystem("direct-termination",
+          ConfigFactory.parseString("pekko.coordinated-shutdown.run-by-actor-system-terminate = off")
+            .withFallback(ConfigFactory.load()))
+      }
+    CoordinatedShutdown(app.actorSystem).addTask(CoordinatedShutdown.PhaseServiceRequestsDone, "observe-shutdown") { () =>
+      fixture.beforeSystemExit.trySuccess(fixture.cancellations.get())
+      fixture.allowExit.map(_ => Done)(ExecutionContext.parasitic)
+    }
+    app
+  }
+
+  private class App(fixture: Fixture) extends SimplePekkoHttpSpoonbillApp() with Host {
     private given ExecutionContext = actorSystem.dispatcher
     private lazy val owned = managedPekkoHttpService(fixture.config)(fixture.open)
     override private[spoonbill] def openManagedService() = Some(owned)
     def service: PekkoHttpService = fail("Unexpected public service construction")
 
-    CoordinatedShutdown(actorSystem).addTask(CoordinatedShutdown.PhaseServiceRequestsDone, "observe-shutdown") { () =>
-      fixture.beforeSystemExit.trySuccess(fixture.cancellations.get())
-      Future.successful(Done)
-    }
+    def closePages(): Unit = owned.close()
 
     def start(port: Int): Future[Int] =
       bind("127.0.0.1", port).map(_.localAddress.getPort)(ExecutionContext.parasitic)

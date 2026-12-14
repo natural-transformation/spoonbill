@@ -45,8 +45,14 @@ final class ManagedHttpServiceSpec extends AnyFlatSpec with Matchers {
 
   it should "skip binding if shutdown runs during task installation" in {
     val host = new Host()
-    val binding = host.service.bind[Unit](stop => await(stop()))(_ => fail("Unexpected bind"))(_ => Future.unit)
+    var listened = false
+    val binding = host.service.bind[Unit](stop => await(stop())) { _ =>
+      listened = true
+      Future.unit
+    }(_ => Future.unit)
     intercept[IllegalStateException](await(binding))
+    // A thrown assertion inside listen would be caught after shutdown already won.
+    listened shouldBe false
     host.cancellations.get() shouldBe 1
   }
 
@@ -118,6 +124,31 @@ final class ManagedHttpServiceSpec extends AnyFlatSpec with Matchers {
     sockets.close()
     await(sockets.drained)
     sockets.attach(Future.never)(fail("Unexpected transfer")) shouldBe false
+  }
+
+  it should "report a page close failure after the listener and attached socket have drained" in {
+    val cleanup = new IllegalStateException("timer cancellation")
+    val host = new Host(() => throw cleanup)
+    val draining = Promise[Unit]()
+    val listener = Promise[Unit]()
+    val socket = Promise[Unit]()
+    val service = ManagedHttpService(host.pages)((_, sockets) => sockets)
+    await(service.bind(host.install) { sockets =>
+      sockets.attach(socket.future)(()) shouldBe true
+      Future.unit
+    } { _ =>
+      draining.success(())
+      listener.future
+    })
+
+    val stopped = host.stop()
+    await(draining.future)
+    host.cancellations.get() shouldBe 1
+    stopped.isCompleted shouldBe false
+    listener.success(())
+    stopped.isCompleted shouldBe false
+    socket.success(())
+    intercept[IllegalStateException](await(stopped)) should be theSameInstanceAs cleanup
   }
 
   it should "retire pages before draining and share the drain failure with every stop caller" in {

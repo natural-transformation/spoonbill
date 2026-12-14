@@ -2,7 +2,7 @@ package spoonbill.reactivestreams
 
 import avocet.dsl.*
 import avocet.dsl.html.*
-import java.net.{InetSocketAddress, ServerSocket, URI}
+import java.net.{InetSocketAddress, ServerSocket, Socket, SocketException, URI}
 import java.net.http.{HttpClient, HttpRequest, HttpResponse, WebSocket}
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
@@ -26,16 +26,18 @@ abstract class ActorHttpHostContract extends AnyFlatSpec with Matchers {
   protected trait Host {
     def start(port: Int): Future[Int]
     def borrow(): Future[(Int, () => Future[Unit])]
+    def closePages(): Unit
     def terminated: Future[?]
     def shutdown(): Future[Unit]
   }
-  protected def host(fixture: Fixture): Host
+  protected def host(fixture: Fixture, coordinated: Boolean = true): Host
   private def await[A](future: Future[A]): A = Await.result(future, 15.seconds)
 
-  protected final class Fixture {
+  protected final class Fixture(val allowExit: Future[Unit] = Future.unit) {
     private given ExecutionContext = ExecutionContext.global
     val registrations = new AtomicInteger()
     val cancellations = new AtomicInteger()
+    val cancelled = Promise[Unit]()
     val beforeSystemExit = Promise[Int]()
     val attached = Promise[Unit]()
     val destroyed = Promise[Int]()
@@ -45,7 +47,7 @@ abstract class ActorHttpHostContract extends AnyFlatSpec with Matchers {
     private val timer = new InMemoryLease.Timer {
       def every(period: Millis)(tick: () => Unit): () => Unit = {
         registrations.incrementAndGet()
-        () => { cancellations.incrementAndGet(); () }
+        () => { cancellations.incrementAndGet(); cancelled.trySuccess(()); () }
       }
     }
     val config = SpoonbillServiceConfig[Future, Int, Unit](
@@ -119,6 +121,83 @@ abstract class ActorHttpHostContract extends AnyFlatSpec with Matchers {
         client.close()
         await(app.shutdown())
       }
+    }
+  }
+
+  it should "refuse WebSocket materialization on borrowed routes after the handle closes" in {
+    val app = host(new Fixture)
+    try {
+      val (port, stopListener) = await(app.borrow())
+      try {
+        // The same missing view gives an independent reload frame even with
+        // a closed page store. The socket gate must prevent that handoff.
+        firstFrameByte(port) shouldBe 0x82 // Final binary frame
+        app.closePages()
+        firstFrameByte(port) should (be(-1) or be(0x88)) // EOF or Close
+      } finally await(stopListener())
+    } finally {
+      app.closePages()
+      await(app.shutdown())
+    }
+  }
+
+  private def firstFrameByte(port: Int): Int = {
+    val socket = new Socket()
+    try {
+      socket.connect(new InetSocketAddress("127.0.0.1", port), 3000)
+      socket.setSoTimeout(5000)
+      val request = "GET /bridge/web-socket/missing-view HTTP/1.1\r\nHost: localhost\r\n" +
+        "Cookie: deviceId=actor-host\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
+        "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: json\r\n\r\n"
+      socket.getOutputStream.write(request.getBytes(StandardCharsets.US_ASCII))
+      val input = socket.getInputStream
+      // A refused handoff can reset the connection before or after the 101.
+      // Connect failures and read timeouts must still fail the test.
+      def read(): Int = try input.read() catch { case _: SocketException => -1 }
+      val headers = new StringBuilder
+      while (!headers.endsWith("\r\n\r\n") && headers.length < 8192) {
+        val byte = read()
+        if (byte == -1) return -1
+        headers.append(byte.toChar)
+      }
+      headers.endsWith("\r\n\r\n") shouldBe true
+      headers.toString should startWith("HTTP/1.1 101 ")
+      read()
+    } finally socket.close()
+  }
+
+  it should "retire pages even when system termination skips coordinated shutdown" in {
+    val fixture = new Fixture
+    val app = host(fixture, coordinated = false)
+    try {
+      await(app.start(0))
+      fixture.cancellations.get() shouldBe 0
+      await(app.shutdown())
+      await(fixture.cancelled.future)
+      fixture.beforeSystemExit.isCompleted shouldBe false
+      fixture.cancellations.get() shouldBe 1
+    } finally {
+      app.closePages()
+      await(app.shutdown())
+    }
+  }
+
+  it should "reject a bind after the unbind phase while the actor system is still running" in {
+    val resume = Promise[Unit]()
+    val fixture = new Fixture(resume.future)
+    val app = host(fixture)
+    val stopping = app.shutdown()
+    try {
+      await(fixture.beforeSystemExit.future) shouldBe 0
+      app.terminated.isCompleted shouldBe false
+      val error = intercept[IllegalStateException](await(app.start(0)))
+      error.getMessage shouldBe "HTTP host stopped during startup"
+      app.terminated.isCompleted shouldBe false
+      fixture.registrations.get() shouldBe 1
+      fixture.cancellations.get() shouldBe 1
+    } finally {
+      resume.trySuccess(())
+      await(stopping)
     }
   }
 
