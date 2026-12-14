@@ -1,6 +1,8 @@
 package spoonbill.http.io
 
-import java.net.{InetSocketAddress, Socket}
+import java.net.{BindException, InetSocketAddress, Socket}
+import java.nio.channels.AsynchronousChannelGroup
+import java.util.concurrent.{Executors, RejectedExecutionException, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -18,6 +20,82 @@ final class ServerSocketLifecycleSpec extends AnyFlatSpec with Matchers {
     socket.setSoTimeout(3000)
     socket.connect(address, 3000)
     socket
+  }
+
+  private def checkChannelsReleased(test: AsynchronousChannelGroup => Unit): Unit = {
+    val group = AsynchronousChannelGroup.withFixedThreadPool(1, Executors.defaultThreadFactory())
+    try {
+      test(group)
+      // Orderly shutdown waits for every channel the group still owns.
+      group.shutdown()
+      group.awaitTermination(5, TimeUnit.SECONDS) shouldBe true
+    } finally group.shutdownNow()
+  }
+
+  "Listener startup" should "release the channel when its address is already in use" in {
+    val occupied = new java.net.ServerSocket()
+    try {
+      occupied.bind(new InetSocketAddress("127.0.0.1", 0))
+      checkChannelsReleased { group =>
+        intercept[BindException] {
+          await(ServerSocket.bind[Future, Bytes](occupied.getLocalSocketAddress, group = Some(group)))
+        }
+      }
+    } finally occupied.close()
+  }
+
+  it should "release the bound channel when Effect.start throws before returning a fiber" in {
+    val refused = new IllegalStateException("Cannot start listener")
+    given Effect[Future] = Effect.future(Effect.FutureInstrumentation(beforeStart = () => throw refused))
+    checkChannelsReleased { group =>
+      intercept[IllegalStateException] {
+        await(ServerSocket.accept[Future, Bytes](new InetSocketAddress("127.0.0.1", 0), group = Some(group))(
+          _.shutdown()
+        ))
+      } should be theSameInstanceAs refused
+    }
+  }
+
+  it should "refuse clients and propagate a rejected accept loop through graceful shutdown" in {
+    val rejected = new RejectedExecutionException("Refused accept loop")
+    val registered = new AtomicBoolean()
+    val handled = new AtomicBoolean()
+    given Effect[Future] = new Effect[Future] {
+      export Effect.futureEffect.{
+        pure, delay, uncancelable, fail, unit, never, fromTry,
+        promiseF, flatMap, map, recover, recoverF, start,
+        blocking, fork, sequence, run, runAsync, toFuture
+      }
+      // The first pull registers its accept synchronously. Observe registration
+      // so a delayed socket callback cannot make an eager pull look harmless.
+      def promise[A](register: Effect.Promise[A] => Unit): Future[A] =
+        Effect.futureEffect.promise { resume =>
+          registered.set(true)
+          register(resume)
+        }
+    }
+    given ExecutionContext = new ExecutionContext {
+      def execute(task: Runnable): Unit = throw rejected
+      def reportFailure(error: Throwable): Unit = throw error
+    }
+    checkChannelsReleased { group =>
+      val server = await(ServerSocket.accept[Future, Bytes](
+        new InetSocketAddress("127.0.0.1", 0), group = Some(group), gracefulShutdown = true
+      ) { connection =>
+        handled.set(true)
+        connection.shutdown()
+      })
+      try {
+        intercept[RejectedExecutionException](await(server.awaitListener())) should be theSameInstanceAs rejected
+        val client = connect(server.localAddress)
+        try {
+          // The graceful drain below registers its own waiter.
+          registered.get() shouldBe false
+          intercept[RejectedExecutionException](await(server.awaitShutdown())) should be theSameInstanceAs rejected
+        } finally client.close()
+      } finally await(server.stopServingRequests())
+    }
+    handled.get() shouldBe false
   }
 
   "Graceful connection tracking" should "retain only an active count and one failure after many completed handlers" in {
@@ -91,6 +169,7 @@ final class ServerSocketLifecycleSpec extends AnyFlatSpec with Matchers {
       try failed.getInputStream.read() shouldBe -1
       finally failed.close()
       await(server.stopServingRequests())
+      await(server.awaitListener())
       val stopped = server.awaitShutdown()
       stopped.isCompleted shouldBe false
       release.success(())

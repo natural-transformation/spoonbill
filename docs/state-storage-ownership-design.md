@@ -683,8 +683,31 @@ an earlier host with an equal executor.
 
 The [standalone browser fixture](../modules/standalone/src/test/scala/spoonbill/standalone/RendererAcceptanceBrowserFixture.scala)
 closes the old handle on replacement and the final one on shutdown.
-Public adapters still use the existing storage. They need a host lifetime
-for the managed path before that path can become the default.
+
+The [standalone application](../modules/standalone/src/main/scala/spoonbill/standalone/SpoonbillApp.scala)
+can open a fresh handle for each run through its internal `openPages`
+factory. The public default still uses `spoonbillService(config)`.
+The application supplies the repository and maintenance timer. A call to
+[`buildServer`](../modules/standalone/src/main/scala/spoonbill/standalone/standalone.scala)
+only borrows a service, so stopping one listener leaves other listeners
+free to use the same service.
+
+The [standalone host](../modules/standalone/src/main/scala/spoonbill/standalone/StandaloneHost.scala)
+owns the handle, listener and JVM hook for one run. A failed start or
+cancelled run releases what it acquired in reverse order. A resource
+that arrives after cancellation releases itself, including on Cats
+Effect 2 and Monix where cancellation can race a masked acquisition.
+The hook and the application share one stop. Both wait for page retirement
+to start before waiting for graceful client disconnection. If the accept
+loop fails first, the application still stops renewal while requests drain.
+A client can still delay graceful shutdown by keeping its connection open.
+
+`main` shuts down its default channel group on exit. The group has its
+own thread pool so closing it leaves the application executor available
+for pending view cleanup. A supplied channel group, the maintenance timer
+executor and the effect runtime remain their respective owners' responsibility.
+The remaining adapters need explicit application lifetimes before the
+public storage default can change.
 
 ### Guarded retirement
 
@@ -1017,6 +1040,14 @@ The [browser cases](../misc/long-polling-native-tests.cjs) require replay
 after a dropped DOM frame. Replacing the service with a poll waiting or
 a socket open must reload the current route once with a new render reference
 and a working click handler.
+
+The [standalone cases](../modules/standalone/src/test/scala/spoonbill/standalone/StandaloneHostSpec.scala)
+reuse a single registration slot while a client is still draining and cover
+failure before and after bind, including shutdown during hook installation.
+The [cancellation case](../modules/standalone/src/test/scala/spoonbill/standalone/StandaloneHostCancellationSpec.scala)
+runs one Cats Effect program twice and rebinds its port after each stop.
+The [listener tests](../modules/http/src/test/scala/spoonbill/http/io/ServerSocketLifecycleSpec.scala)
+check failed bind cleanup, a rejected accept loop and graceful handler drain.
 
 The [guarded service cases](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/GuardedPageServiceSpec.scala)
 exercise authorization, peer recovery, routed reconstruction, shutdown,

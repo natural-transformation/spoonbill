@@ -36,6 +36,12 @@
 
 ### Fixes
 
+- **Standalone shutdown.** A failed bind now closes the socket channel.
+  If the executor refuses to start the accept loop, graceful shutdown
+  reports the failure instead of waiting indefinitely. `SpoonbillApp`
+  removes its hook and stops its listener on startup failure. Its default
+  channel group now uses a separate pool so `main` can shut it down
+  without interrupting application cleanup.
 - **Cancelled guarded connections.** Cancelling a reconnect just as the
   default in-memory store restored a retired view could leave its state
   in memory indefinitely. Cleanup now returns it to the bounded cache.
