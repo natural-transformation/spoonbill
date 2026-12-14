@@ -13,9 +13,10 @@ import scala.concurrent.{Await, ExecutionContext, Promise}
 import scala.concurrent.duration.*
 import spoonbill.Qsid
 import spoonbill.cats.IO3Effect
-import spoonbill.effect.{Effect, Queue, Reporter, Scheduler}
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.core.security.Versions.ViewOwnershipEpoch
+import spoonbill.data.Bytes
+import spoonbill.effect.{Effect, Queue, Reporter, Scheduler, Stream}
 import spoonbill.server.{
   ApplicationStateInitialization,
   SessionAccessControl,
@@ -26,6 +27,7 @@ import spoonbill.server.{
   StateLoader
 }
 import spoonbill.snapshot.ViewSnapshotSession
+import spoonbill.state.StateSerializer
 import spoonbill.state.javaSerialization.*
 import spoonbill.state.ownership.{InMemoryLease, InMemoryPageStore, InMemoryStateRepository}
 import spoonbill.state.ownership.StorageProtocol.{Limits, Millis, Rejection, Retention}
@@ -34,6 +36,36 @@ import spoonbill.web.{PathAndQuery, Request}
 class GuardedOpenCancellationSpec extends AnyFlatSpec with Matchers {
   private given Effect[IO]       = new IO3Effect(global)
   private given ExecutionContext = ExecutionContext.global
+  private val limits = Limits(Millis(120000), Millis(30000), Millis(1000), Millis(5000), 2, 1, 1, 16, 8, 4096)
+  private val settings = InMemoryLease.Settings(Millis(5000), 4)
+  private val timer = new InMemoryLease.Timer {
+    def every(period: Millis)(tick: () => Unit): () => Unit = () => ()
+  }
+
+  "A projected guarded repository" should "render HTTP without serializing the application root" in {
+    given StateSerializer[String] = _ => fail("Serialized the projected HTTP state")
+    val control = new SessionAccessControl[IO, String] {
+      def authorizeHttp(request: Request.Head, state: String): IO[Unit] = IO.unit
+      def open(qsid: Qsid, request: Request.Head, connection: ConnectionId): IO[SessionGuard[IO, String]] =
+        fail("Opened a socket guard during HTTP rendering")
+    }
+    val config = SpoonbillServiceConfig[IO, String, Unit](
+      stateLoader = StateLoader.default("rendered locally"),
+      document = state => Html(body(div(state))),
+      sessionMode = SessionMode.CustomGuard(control)
+    )
+    val repository = new ManagedPageService.GuardedRepository(limits.copy(bytesPerPage = 1), Retention.Discard,
+      projected = true)
+    val host = repository.open(config, settings, timer)
+    try {
+      val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, Stream.empty[IO, Bytes])
+      val response = host.service.http(request).timeout(5.seconds).unsafeRunSync()
+      response.status.code shouldBe 200
+      val html = response.body.fold(Bytes.empty)(_ ++ _).timeout(5.seconds).unsafeRunSync().asUtf8String
+      html should include("rendered locally")
+      html should include("render:'")
+    } finally host.close()
+  }
 
   "A canceled guarded attach" should "release a guard returned after its caller and teardown have completed" in {
     lateGuard(resume = false, timeout = false)
@@ -90,13 +122,8 @@ class GuardedOpenCancellationSpec extends AnyFlatSpec with Matchers {
     val afterClaim  = pause != Pause.Open
     val projected   = pause == Pause.Initialize
     val reconstruct = pause == Pause.Acknowledge || projected
-    val store = InMemoryStateRepository(
-      Limits(Millis(120000), Millis(30000), Millis(1000), Millis(5000), 2, 1, 1, 16, 8, 4096)
-    )
-    val timer = new InMemoryLease.Timer {
-      def every(period: Millis)(tick: () => Unit): () => Unit = () => ()
-    }
-    def openPages() = InMemoryPageStore.open[IO](store, InMemoryLease.Settings(Millis(5000), 4), timer,
+    val store = InMemoryStateRepository(limits)
+    def openPages() = InMemoryPageStore.open[IO](store, settings, timer,
       reporter = Reporter.PrintReporter).toOption.get
     val entered = Promise[String]()
     val resume  = Promise[Unit]()

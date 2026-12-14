@@ -42,6 +42,7 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
   private val settings = InMemoryLease.Settings(Millis(5000), 4)
   private val limits = Limits(Millis(120000), Millis(30000), Millis(1000), Millis(5000), 2, 4, 4, 64, 8, 65536)
   private val location = "__spoonbill_location=%2F"
+  private val guardEpoch = ViewOwnershipEpoch.fromLong(42L).toOption.get
   private def await[A](future: Future[A]): A = Await.result(future, 5.seconds)
 
   private class Access extends SessionAccessControl[Future, Int] {
@@ -74,8 +75,7 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
           acknowledging()
         })
         else ApplicationStateInitialization.Retained[Future]()
-      override val ownershipEpoch =
-        Option.when((recovering || reconstruct) && epoch)(ViewOwnershipEpoch.fromLong(42L).toOption.get)
+      override val ownershipEpoch = Option.when((recovering || reconstruct) && epoch)(guardEpoch)
       override val viewSnapshots = snapshots
       def authorize(state: Int): Future[Unit] =
         if (allowState) Future.unit else Future.failed(new SessionAccessDenied)
@@ -482,7 +482,8 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
     val ref = render()
     reconstruct = true
     snapshots = Some(new ViewSnapshotSession[Future, Int] {
-      def ownerEpoch = ViewOwnershipEpoch.initial
+      // Matching epochs leave only the repository policy to reject this session.
+      def ownerEpoch = guardEpoch
       def initialize(fresh: Int) = fail("Unexpected projected initialization")
       def commit(candidate: Int) = fail("Unexpected projected write")
     })

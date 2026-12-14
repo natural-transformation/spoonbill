@@ -3,14 +3,16 @@ package spoonbill.server.internal.services
 import avocet.Id
 import avocet.dsl.*
 import avocet.dsl.html.*
+import java.util.UUID
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.Qsid
+import spoonbill.auth.{BrowserCapabilityScope, BrowserTestSecrets, SnapshotRevisionReceipt}
 import spoonbill.core.security.Identifiers.ConnectionId
-import spoonbill.core.security.Versions.ViewOwnershipEpoch
-import spoonbill.effect.{Effect, Queue}
+import spoonbill.core.security.Versions.{ViewOwnershipEpoch, ViewRevision}
+import spoonbill.effect.{Effect, Queue, Scheduler}
 import spoonbill.internal.TimerTestSupport.{Reports, Worker}
 import spoonbill.server.*
 import spoonbill.snapshot.{ViewSnapshotError, ViewSnapshotException, ViewSnapshotSession}
@@ -31,7 +33,7 @@ class ProjectedPageServiceSpec extends AnyFlatSpec with Matchers {
   private val epoch = ViewOwnershipEpoch.fromLong(42L).toOption.get
   private def await[A](a: Future[A]): A = Await.result(a, 5.seconds)
 
-  private case class Screen(marker: String, count: Int)
+  private[spoonbill] case class Screen(marker: String, count: Int)
   private given StateSerializer[Screen] = _ => fail("Serialized an entire projected screen")
   private given StateDeserializer[Screen] = _ => fail("Decoded a marker as an application root")
 
@@ -54,9 +56,11 @@ class ProjectedPageServiceSpec extends AnyFlatSpec with Matchers {
     var allowed: Screen => Boolean = _ => true
     var restore: Screen => Future[Screen] = fresh => Future.successful(fresh.copy(count = 8))
     var save: Screen => Future[Unit] = _ => Future.unit
+    var observed: ConnectionId => Option[ObservedRootWrite[Future, Screen]] = _ => None
     def authorizeHttp(request: Request.Head, state: Screen) = Future.unit
-    private def guard: SessionGuard[Future, Screen] = new SessionGuard[Future, Screen] {
+    private def guard(connection: ConnectionId): SessionGuard[Future, Screen] = new SessionGuard[Future, Screen] {
       override val ownershipEpoch = explicitEpoch
+      override private[spoonbill] def observedRootWrite = observed(connection)
       val applicationStateInitialization =
         if (reconstruct) ApplicationStateInitialization.Reconstructed[Future](() => { acknowledged += 1; Future.unit })
         else ApplicationStateInitialization.Retained[Future]()
@@ -74,11 +78,11 @@ class ProjectedPageServiceSpec extends AnyFlatSpec with Matchers {
     }
     def open(qsid: Qsid, request: Request.Head, connection: ConnectionId) = {
       opened += 1
-      Future.successful(guard)
+      Future.successful(guard(connection))
     }
     override def resume(qsid: Qsid, request: Request.Head, connection: ConnectionId) = {
       resumed += 1
-      Some(Future.successful(guard))
+      Some(Future.successful(guard(connection)))
     }
 
     private val config = SpoonbillServiceConfig[Future, Screen, Unit](
@@ -87,8 +91,23 @@ class ProjectedPageServiceSpec extends AnyFlatSpec with Matchers {
       sessionMode = SessionMode.CustomGuard(this),
       reporter = reports
     )(worker)
+    private var setup = Option.empty[() => Future[Unit]]
+    var drains = 0
+    private val deadlines = new SessionsService.RequiredTiming[Future] {
+      def scheduleOnce(delay: FiniteDuration)(job: => Future[Unit]): Future[Scheduler.JobHandler[Future, Unit]] = {
+        if (setup.isEmpty) setup = Some(() => job)
+        time.poll.scheduleOnce(delay)(job)
+      }
+    }
+    private val drain = new SessionsService.RequiredTiming[Future] {
+      def scheduleOnce(delay: FiniteDuration)(job: => Future[Unit]): Future[Scheduler.JobHandler[Future, Unit]] = {
+        drains += 1
+        time.poll.scheduleOnce(delay)(job)
+      }
+    }
+    def expireSetup(): Unit = await(setup.get())
     private def service(store: InMemoryPageStore[Future]) = new SessionsService(config, new PageService(config),
-      idleTiming = Some(time.idle),
+      requiredTiming = Some(deadlines), idleTiming = Some(time.idle), drainTiming = Some(drain),
       guardedPages = Some(new ManagedPageService.GuardedPages(store, keep, projected = true)))
     val first = service(pages)
     val second = service(peer)
@@ -97,8 +116,10 @@ class ProjectedPageServiceSpec extends AnyFlatSpec with Matchers {
       state shouldBe Screen("old", 0)
       Future.successful(ref.get)
     })
-    def start(service: SessionsService[Future, Screen, Unit], ref: PageRef, head: Request.Head = socket) =
+    def start(service: SessionsService[Future, Screen, Unit], ref: PageRef, head: Request.Head = socket) = {
+      setup = None // Capture this attach's first deadline, excluding HTTP authorization.
       service.createAppIfNeeded(qsid, head, Queue[Future, String]().stream, reference = Some(ref))
+    }
     def attach(service: SessionsService[Future, Screen, Unit], ref: PageRef) =
       drainAndAwait(start(service, ref)).asInstanceOf[SessionStart.Attached[Future]]
     def close(): Unit = { pages.close(); peer.close(); worker.drain() }
@@ -116,6 +137,77 @@ class ProjectedPageServiceSpec extends AnyFlatSpec with Matchers {
     given StateDeserializer[Array[Byte]] = bytes => Some(bytes)
     val marker = await(peer.claim(ref, Retention.Discard)(_.manager.read[Array[Byte]](Id.TopLevel)))
     marker.toOption.flatten.get shouldBe empty
+  }
+
+  it should "discard an unconfirmed projected claim on host shutdown before local cleanup" in withHost { host =>
+    import host.*
+    val ref = render()
+    val result = Promise[Screen]()
+    restore = _ => result.future
+    val pending = start(first, ref)
+    try {
+      worker.drain()
+      initialized.size shouldBe 1
+      pages.close()
+      // Inspect the crash policy before the worker can run the normal release.
+      closed shouldBe 0
+      await(peer.recover(ref, keep)(_ => Future.unit)) shouldBe Left(Rejection.Missing)
+    } finally result.success(Screen("new", 8))
+    intercept[SessionAccessDenied](drainAndAwait(pending))
+    closed shouldBe 1
+    await(peer.guarded(ref, keep)) shouldBe None
+  }
+
+  it should "skip a queued snapshot initializer after setup expires" in withHost { host =>
+    import host.*
+    val ref = render()
+    val pending = start(first, ref)
+    while (authorized.isEmpty && worker.pending > 0) worker.one()
+    authorized shouldBe Vector(Screen("new", 1))
+    worker.pending should be > 0
+    expireSetup()
+    intercept[SessionAccessDenied](drainAndAwait(pending))
+    initialized shouldBe empty
+    closed shouldBe 1
+    await(peer.guarded(ref, keep)) shouldBe None
+  }
+
+  it should "release the guard and attachment while snapshot initialization is still stalled" in withHost { host =>
+    import host.*
+    val ref = render()
+    val result = Promise[Screen]()
+    restore = _ => result.future
+    val pending = start(first, ref)
+    try {
+      worker.drain()
+      initialized.size shouldBe 1
+      time.advance(10.seconds)
+      pending.isCompleted shouldBe true
+      intercept[SessionAccessDenied](await(pending))
+      closed shouldBe 1
+      time.activeTimers shouldBe 0
+      await(peer.guarded(ref, keep)) shouldBe None
+      val next = ConnectionId.fromUuid(UUID.randomUUID())
+      first.claimAttachment(qsid, next) shouldBe true
+      first.releaseAttachment(qsid, next)
+    } finally result.success(Screen("new", 8))
+    worker.drain()
+    await(first.getApp(qsid)) shouldBe None
+    closed shouldBe 1
+  }
+
+  it should "skip manager installation if setup expires after confirming the marker" in withHost { host =>
+    import host.*
+    val ref = render()
+    var expired = false
+    // The guard supplies its write hook immediately before the queue is installed.
+    observed = _ => { expireSetup(); expired = true; None }
+    intercept[SessionAccessDenied](drainAndAwait(start(first, ref)))
+    expired shouldBe true
+    drains shouldBe 0
+    closed shouldBe 1
+    await(first.getApp(qsid)) shouldBe None
+    await(peer.guarded(ref, keep)).get.recovering shouldBe true
   }
 
   it should "keep live edits local and retain only the marker on recovery" in withHost { host =>
@@ -158,6 +250,7 @@ class ProjectedPageServiceSpec extends AnyFlatSpec with Matchers {
     persisted shouldBe Vector(Screen("new", 9))
     val closing = live.release()
     worker.drain()
+    drains shouldBe 1
     closing.isCompleted shouldBe false
     closed shouldBe 0
     snapshotEpoch = epoch.next.toOption.get
@@ -185,6 +278,42 @@ class ProjectedPageServiceSpec extends AnyFlatSpec with Matchers {
     intercept[SessionAccessDenied](drainAndAwait(app.transitionForce(_.copy(count = 9))))
     persisted.size shouldBe 1
     drainAndAwait(live.release())
+    closed shouldBe 1
+    await(first.getApp(qsid)) shouldBe None
+  }
+
+  it should "deny an observed commit that outlives the storage lease" in withHost { host =>
+    import host.*
+    val scope = new BrowserCapabilityScope[String]
+    val identity = scope.identity(BrowserTestSecrets.bindingSecret("b" * 43), None, 1L, None)
+    var committed = false
+    observed = connection => {
+      val view = scope.view(identity, qsid, connection, UUID.randomUUID(), snapshotEpoch.toLong)
+      Some(new ObservedRootWrite[Future, Screen] {
+        def observe(current: Screen, candidate: Screen): Future[SnapshotRevisionReceipt] = {
+          current shouldBe Screen("new", 8)
+          candidate shouldBe Screen("new", 9)
+          Future.successful(scope.writeObservation(identity, view, ViewRevision.initial).get.receipt)
+        }
+        def commit(receipt: SnapshotRevisionReceipt, candidate: Screen): Future[Unit] = {
+          receipt.consume(view) shouldBe true
+          candidate shouldBe Screen("new", 9)
+          committed = true
+          clock.now = limits.leaseFor.value
+          Future.unit
+        }
+      })
+    }
+    val live = attach(first, render())
+    try {
+      val app = await(first.getApp(qsid)).get.topLevelComponentInstance.browserAccess
+      intercept[SessionAccessDenied](drainAndAwait(app.transitionForce(_.copy(count = 9))))
+      committed shouldBe true
+      persisted shouldBe empty
+    } finally {
+      drainAndAwait(live.release())
+      scope.close()
+    }
     closed shouldBe 1
     await(first.getApp(qsid)) shouldBe None
   }
