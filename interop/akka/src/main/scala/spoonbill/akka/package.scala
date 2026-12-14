@@ -33,6 +33,7 @@ import spoonbill.effect.syntax.*
 import spoonbill.server.{HttpRequest as SpoonbillHttpRequest, SpoonbillService, SpoonbillServiceConfig}
 import spoonbill.server.{WebSocketRequest as SpoonbillWebSocketRequest, WebSocketResponse as SpoonbillWebSocketResponse}
 import spoonbill.server.internal.BadRequestException
+import spoonbill.server.internal.services.{ManagedHttpService, ManagedPageService}
 import spoonbill.state.{StateDeserializer, StateSerializer}
 import spoonbill.web.{PathAndQuery, Request as SpoonbillRequest, Response as SpoonbillResponse}
 import java.util.concurrent.TimeoutException
@@ -56,30 +57,57 @@ package object akka {
     config: SpoonbillServiceConfig[F, S, M],
     wsLoggingEnabled: Boolean = false
   )(implicit actorSystem: ActorSystem, materializer: Materializer, ec: ExecutionContext): AkkaHttpService = {
-    akkaHttpConfig =>
-      // If reporter wasn't overridden, use akka-logging reporter.
-      val actualConfig =
-        if (config.reporter != Reporter.PrintReporter) config
-        else config.copy(reporter = new LoggingReporter(actorSystem))
+    httpConfig =>
+      val actual = withReporter(config)
+      routes(spoonbill.server.spoonbillService(actual), actual, httpConfig, wsLoggingEnabled)
+  }
 
-      val spoonbillServer = spoonbill.server.spoonbillService(actualConfig)
-      // A long poll waits on the server for its frame; its request outlasts
-      // that wait, so that a quiet poll gets its 204 and not the 503 of the
-      // request timeout (20 s by default).
-      val pollRequestTimeout = spoonbill.server.internal.services.PollAdmissionMachine
-        .pollWaitMillis(actualConfig.longPollingWait.toMillis, actualConfig.sessionIdleTimeout.toMillis)
-        .millis + 10.seconds
-      val wsRouter      = configureWsRoute(spoonbillServer, akkaHttpConfig, actualConfig.reporter, wsLoggingEnabled)
-      val httpRoute     = configureHttpRoute(spoonbillServer, pollRequestTimeout)
+  /** Open once per application. Applying the returned routes only borrows
+    * the already constructed service, including for WebSocket upgrades.
+    */
+  private[spoonbill] def managedAkkaHttpService[F[_]: Effect, S, M](
+    config: SpoonbillServiceConfig[F, S, M],
+    wsLoggingEnabled: Boolean = false
+  )(open: SpoonbillServiceConfig[F, S, M] => ManagedPageService[F])(implicit
+    actorSystem: ActorSystem, materializer: Materializer, ec: ExecutionContext
+  ): ManagedHttpService[AkkaHttpService] = {
+    val actual = withReporter(config)(actorSystem, config.executionContext)
+    ManagedHttpService(open(actual)) { (server, sockets) =>
+      httpConfig => routes(server, actual, httpConfig, wsLoggingEnabled, Some(sockets))
+    }
+  }
 
-      wsRouter ~ httpRoute
+  private def withReporter[F[_], S, M](config: SpoonbillServiceConfig[F, S, M])(implicit
+    actorSystem: ActorSystem, ec: ExecutionContext
+  ): SpoonbillServiceConfig[F, S, M] =
+    if (config.reporter != Reporter.PrintReporter) config
+    else config.copy(reporter = new LoggingReporter(actorSystem))
+
+  private def routes[F[_]: Effect, S, M](
+    spoonbillServer: SpoonbillService[F],
+    actualConfig: SpoonbillServiceConfig[F, S, M],
+    akkaHttpConfig: AkkaHttpServerConfig,
+    wsLoggingEnabled: Boolean,
+    sockets: Option[ManagedHttpService.Sockets] = None
+  )(implicit materializer: Materializer, ec: ExecutionContext): Route = {
+    // A long poll waits on the server for its frame; its request outlasts
+    // that wait, so that a quiet poll gets its 204 and not the 503 of the
+    // request timeout (20 s by default).
+    val pollRequestTimeout = spoonbill.server.internal.services.PollAdmissionMachine
+      .pollWaitMillis(actualConfig.longPollingWait.toMillis, actualConfig.sessionIdleTimeout.toMillis)
+      .millis + 10.seconds
+    val wsRouter      = configureWsRoute(spoonbillServer, akkaHttpConfig, actualConfig.reporter, wsLoggingEnabled, sockets)
+    val httpRoute     = configureHttpRoute(spoonbillServer, pollRequestTimeout)
+
+    wsRouter ~ httpRoute
   }
 
   private[akka] def configureWsRoute[F[_]: Effect](
     spoonbillServer: SpoonbillService[F],
     akkaHttpConfig: AkkaHttpServerConfig,
     reporter: Reporter,
-    wsLoggingEnabled: Boolean
+    wsLoggingEnabled: Boolean,
+    sockets: Option[ManagedHttpService.Sockets] = None
   )(implicit materializer: Materializer, ec: ExecutionContext): Route =
     extractRequest { request =>
       extractUnmatchedPath { path =>
@@ -114,7 +142,7 @@ package object akka {
                         akkaHttpConfig,
                         reporter,
                         wsLoggingEnabled,
-                        ownership.attached
+                        done => ownership.attached(done, sockets)
                       )
                     )
                 }
@@ -150,7 +178,7 @@ package object akka {
     httpConfig: AkkaHttpServerConfig,
     reporter: Reporter,
     wsLoggingEnabled: Boolean,
-    onAttached: () => Unit
+    onAttached: Future[?] => Unit
   )(implicit materializer: Materializer, ec: ExecutionContext): Future[HttpResponse] = {
     response match {
       case SpoonbillWebSocketResponse.SendThenClose(outStream, selectedProtocol, release) =>
@@ -183,7 +211,7 @@ package object akka {
     reporter: Reporter,
     wsLoggingEnabled: Boolean,
     release: () => F[Unit],
-    onAttached: () => Unit
+    onAttached: Future[?] => Unit
   )(implicit materializer: Materializer, ec: ExecutionContext): Flow[Message, Message, _] = {
     val source = outStream.asAkkaSource.map(text => BinaryMessage.Strict(text.as[ByteString]))
     val sink = Flow[Message]
@@ -241,11 +269,11 @@ package object akka {
   private def whenTerminated[F[_]: Effect, Mat](
     flow: Flow[Message, Message, Mat],
     release: () => F[Unit],
-    onAttached: () => Unit
+    onAttached: Future[?] => Unit
   )(implicit ec: ExecutionContext): Flow[Message, Message, Mat] =
     flow.watchTermination() { (mat, done) =>
       // Materialization is the handoff. Before this, timeout still owns cleanup.
-      onAttached()
+      onAttached(done)
       done.onComplete(_ => Effect[F].runAsync(release())(_ => ()))(ec)
       mat
     }
@@ -256,7 +284,7 @@ package object akka {
     httpConfig: AkkaHttpServerConfig,
     wsLoggingEnabled: Boolean,
     release: () => F[Unit],
-    onAttached: () => Unit
+    onAttached: Future[?] => Unit
   )(implicit materializer: Materializer, ec: ExecutionContext): Flow[Message, Message, _] = {
     val source = outStream.asAkkaSource.map(text => BinaryMessage.Strict(text.as[ByteString]))
     val drain = Flow[Message]
@@ -304,6 +332,15 @@ package object akka {
     synchronized {
       if (held.state == State.Abandoned) scheduled.cancel()
       else cancelTimer = () => { scheduled.cancel(); () }
+    }
+
+    def attached(done: Future[?], sockets: Option[ManagedHttpService.Sockets]): Unit = sockets match {
+      case None => attached()
+      case Some(active) =>
+        if (!active.attach(done)(attached())) {
+          Effect[F].runAsync(abort())(_ => ())
+          throw new IllegalStateException("HTTP host stopped before WebSocket materialization")
+        }
     }
 
     def attached(): Unit = synchronized {

@@ -706,8 +706,37 @@ A client can still delay graceful shutdown by keeping its connection open.
 own thread pool so closing it leaves the application executor available
 for pending view cleanup. A supplied channel group, the maintenance timer
 executor and the effect runtime remain their respective owners' responsibility.
-The remaining adapters need explicit application lifetimes before the
-public storage default can change.
+
+### Akka HTTP and Pekko HTTP
+
+The private [Akka HTTP](../interop/akka/src/main/scala/spoonbill/akka/package.scala)
+and [Pekko HTTP](../interop/pekko/src/main/scala/spoonbill/pekko/package.scala)
+factories open one [managed service](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/ManagedHttpService.scala)
+per application. Its route builders share the same service for HTTP and
+WebSocket requests. An embedding host can lend those routes to several
+listeners. It closes the handle when the application stops. Unbinding a
+borrower leaves the registration and live views available to its peers.
+The public route factories retain the existing storage and construction
+behavior. Browser authentication providers keep their own lifetimes.
+
+The [simple Akka app](../interop/akka/src/main/scala/spoonbill/akka/SimpleAkkaHttpSpoonbillApp.scala)
+and [simple Pekko app](../interop/pekko/src/main/scala/spoonbill/pekko/SimplePekkoHttpSpoonbillApp.scala)
+can take ownership of a fresh handle through `openManagedService`.
+They register a coordinated shutdown task before binding. Failed startup
+releases the registration before reporting the error. Shutdown during
+startup refuses publication and terminates any late listener. The actor
+system termination callback also releases the pages if coordinated
+shutdown was skipped.
+
+During the service unbind phase, the host stops accepting WebSocket
+handoffs and retires the pages. It asks the HTTP binding to terminate
+with a three-second deadline. Upgraded streams can outlive that binding,
+so the task also waits for attached streams to end, subject to the actor
+system's phase timeout. A late upgrade releases its prepared response.
+Stream completion does not guarantee completion of application finalizers.
+Keep the application executor and effect runtime available for that work.
+The managed factories preserve the configuration's executor when they
+install the actor logging reporter.
 
 ### Guarded retirement
 
@@ -1048,6 +1077,13 @@ The [cancellation case](../modules/standalone/src/test/scala/spoonbill/standalon
 runs one Cats Effect program twice and rebinds its port after each stop.
 The [listener tests](../modules/http/src/test/scala/spoonbill/http/io/ServerSocketLifecycleSpec.scala)
 check failed bind cleanup, a rejected accept loop and graceful handler drain.
+
+The [actor HTTP contract](../misc/reactive-streams-tests/ActorHttpHostContract.scala)
+renders a page on one listener, stops it, and attaches on the other by
+long polling or WebSocket. Both runtimes must retire the live view during
+shutdown and release a registration on bind failure. The [binding tests](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/ManagedHttpServiceSpec.scala)
+control late completion, failed cleanup and concurrent shutdown with
+promises, including a listener returned by a page cleanup callback.
 
 The [guarded service cases](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/GuardedPageServiceSpec.scala)
 exercise authorization, peer recovery, routed reconstruction, shutdown,

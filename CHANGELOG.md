@@ -36,6 +36,10 @@
 
 ### Fixes
 
+- **Akka HTTP and Pekko HTTP startup.** The simple applications now log
+  failed HTTP binds and terminate the actor system they created. A
+  synchronous route construction error still reaches the caller. A
+  caller-supplied actor system stays open.
 - **Standalone shutdown.** A failed bind now closes the socket channel.
   If the executor refuses to start the accept loop, graceful shutdown
   reports the failure instead of waiting indefinitely. `SpoonbillApp`
