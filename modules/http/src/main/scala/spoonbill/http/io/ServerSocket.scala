@@ -4,9 +4,9 @@ import java.net.SocketAddress
 import java.nio.ByteBuffer
 import java.nio.channels.{
   AsynchronousChannelGroup,
-  AsynchronousCloseException,
   AsynchronousServerSocketChannel,
   AsynchronousSocketChannel,
+  ClosedChannelException,
   CompletionHandler
 }
 import spoonbill.data.BytesLike
@@ -40,9 +40,9 @@ class ServerSocket[F[_]: Effect, B: BytesLike](channel: AsynchronousServerSocket
               )
             )
           def failed(throwable: Throwable, notUsed: Unit): Unit = throwable match {
-            case _: AsynchronousCloseException if canceled =>
-              // Its okay. Accepting new connection was
-              // stopped by Stream cancel
+            case _: ClosedChannelException if canceled =>
+              // Cancellation can close the channel just before accept
+              // starts or interrupt an accept already in progress.
               cb(Right(None))
             case _ => cb(Left(throwable))
           }
@@ -76,7 +76,9 @@ object ServerSocket {
   )(f: RawDataSocket[F, B] => F[Unit])(implicit ec: ExecutionContext): F[ServerSocketHandler[F]] =
     bind(address, backlog, bufferSize, group = group).flatMap { server =>
       val active = Option.when(gracefulShutdown)(new ActiveConnections)
-      val accepting = server.foreach { connection =>
+      // Defer even the first pull until dispatch succeeds. A strict Future
+      // would otherwise keep accepting after a rejected launch.
+      def accepting: F[Unit] = server.foreach { connection =>
         Effect[F].delay {
           active.foreach(_.started())
           val settled = new AtomicBoolean()
@@ -104,16 +106,21 @@ object ServerSocket {
       }.recoverF { case NonFatal(error) =>
         Effect[F].delay(active.foreach(_.stopped(Some(error)))) *> Effect[F].fail(error)
       } *> Effect[F].delay(active.foreach(_.stopped(None)))
-      Effect[F].delayAsync(accepting.start).recoverF { case NonFatal(error) =>
+      Effect[F].delayAsync(Effect[F].start(accepting)).recoverF { case NonFatal(error) =>
         server.cancel() *> Effect[F].fail(error)
       }.map { serverFiber =>
         new ServerSocketHandler[F] {
 
+          private[spoonbill] def awaitListener(): F[Unit] = serverFiber.join()
+
           def awaitShutdown(): F[Unit] =
             active match {
               case Some(connections) =>
-                serverFiber.join().recover { case NonFatal(_) => () } *> connections.awaitFinished[F]()
-              case None => serverFiber.join()
+                // Dispatch can fail before the loop records its own stop.
+                // The tracker keeps the first failure if it already stopped.
+                awaitListener().recover { case NonFatal(error) => connections.stopped(Some(error)) } *>
+                  connections.awaitFinished[F]()
+              case None => awaitListener()
             }
 
           def stopServingRequests(): F[Unit] =
@@ -166,13 +173,22 @@ object ServerSocket {
     group: Option[AsynchronousChannelGroup] = None
   ): F[ServerSocket[F, B]] =
     Effect[F].delay {
-      val channel = AsynchronousServerSocketChannel
-        .open(group.orNull)
-        .bind(socketAddress, backlog)
-      new ServerSocket[F, B](channel, bufferSize)
+      val channel = AsynchronousServerSocketChannel.open(group.orNull)
+      try {
+        channel.bind(socketAddress, backlog)
+        new ServerSocket[F, B](channel, bufferSize)
+      } catch {
+        case error: Throwable =>
+          try channel.close()
+          catch { case NonFatal(other) => if (other ne error) error.addSuppressed(other) }
+          throw error
+      }
     }
 
   sealed trait ServerSocketHandler[F[_]] {
+
+    /** Wait only for acceptance to end, so the host can retire views before draining clients. */
+    private[spoonbill] def awaitListener(): F[Unit]
 
     /**
      * Awaits server socket close. If server configured with graceful shutdown,
@@ -196,6 +212,7 @@ object ServerSocket {
     private[spoonbill] def beforeStop[F[_]: Effect](handler: ServerSocketHandler[F], before: () => F[Unit]): ServerSocketHandler[F] =
       new ServerSocketHandler[F] {
         def localAddress: SocketAddress = handler.localAddress
+        private[spoonbill] def awaitListener(): F[Unit] = handler.awaitListener()
         def awaitShutdown(): F[Unit] = handler.awaitShutdown()
         def stopServingRequests(): F[Unit] = before() *> handler.stopServingRequests()
       }

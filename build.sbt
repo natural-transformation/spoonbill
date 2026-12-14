@@ -332,7 +332,7 @@ lazy val standalone = project
   .settings(
     normalizedName := "spoonbill-standalone"
   )
-  .dependsOn(spoonbill, http)
+  .dependsOn(spoonbill, http, ce3 % "test->compile")
 
 lazy val testkit = project
   .in(modules / "testkit")
