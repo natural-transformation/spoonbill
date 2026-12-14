@@ -15,6 +15,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.data.Bytes
+import spoonbill.server.internal.services.ManagedHttpService
 import spoonbill.effect.{Effect, Reporter, Stream}
 import spoonbill.server.{SpoonbillService, WebSocketRequest as SpoonbillWebSocketRequest, WebSocketResponse}
 
@@ -49,6 +50,20 @@ final class AkkaUpgradeOwnershipSpec extends AnyFreeSpec with Matchers with Befo
   }
 
   "Upgrade ownership" - {
+    "disposes a prepared response when the host stops before materialization" in {
+      val input = new ProbeInput
+      val released = Promise[Unit]()
+      val pulls = new AtomicInteger()
+      val owner = new UpgradeOwnership[Future](HttpRequest(), input, 30.seconds)
+      val sockets = new ManagedHttpService.Sockets
+      Await.result(owner.finish(response(released, pulls))(Future.successful(HttpResponse())), timeout)
+      sockets.close()
+      intercept[IllegalStateException](owner.attached(Future.never, Some(sockets)))
+      Await.result(released.future, timeout)
+      input.cancellations.get() shouldBe 1
+      pulls.get() shouldBe 0
+    }
+
     "rejects a second prepared response without replacing the first owner" in {
       val input = new ProbeInput
       val first = Promise[Unit]()

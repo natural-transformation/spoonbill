@@ -157,9 +157,14 @@ final class HttpClientResponseSafetySpec extends AnyFlatSpec with Matchers {
         val requestRead = Promise[Unit]()
         val error = new IllegalStateException("synthetic writer failure")
         val cancellations = new AtomicInteger()
+        val canceled = Promise[Unit]()
         val body = new Stream[Future, Bytes] {
           def pull(): Future[Option[Bytes]] = pending.future
-          def cancel(): Future[Unit] = { cancellations.incrementAndGet(); Future.unit }
+          def cancel(): Future[Unit] = {
+            cancellations.incrementAndGet()
+            canceled.trySuccess(())
+            Future.unit
+          }
         }
         val server = Future(blocking {
           val socket = fixture.accept()
@@ -175,8 +180,17 @@ final class HttpClientResponseSafetySpec extends AnyFlatSpec with Matchers {
         await(requestRead.future)
         val response = if (afterHeaders) Some(await(result)) else None
         pending.failure(error)
-        val failed = response.fold(Try(await(result)).failed.get)(r => Try(await(r.body.fold(Bytes.empty)(_ ++ _))).failed.get)
-        failed shouldBe error
+        val failed = intercept[IllegalStateException] {
+          response match {
+            case None => await(result)
+            case Some(r) =>
+              // A buffered response can reach EOF while the writer failure
+              // is still queued. Cancellation follows publication of the fault.
+              await(canceled.future)
+              await(r.body.fold(Bytes.empty)(_ ++ _))
+          }
+        }
+        failed should be theSameInstanceAs error
         assertGood(fixture, client)
         cancellations.get() shouldBe 1
         await(server)
