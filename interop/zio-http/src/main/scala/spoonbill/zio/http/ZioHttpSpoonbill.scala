@@ -68,7 +68,7 @@ class ZioHttpSpoonbill[R] {
     _root_.zio.http.netty.SpoonbillWebSocketRuntime.verify()
   }
 
-  private def routes[S, M](
+  private[http] def routes[S, M](
     config: SpoonbillServiceConfig[RIO[R, *], S, M],
     spoonbillServer: SpoonbillService[RIO[R, *]],
     wsSetupTimeout: FiniteDuration,
@@ -223,9 +223,12 @@ class ZioHttpSpoonbill[R] {
         setup <- WebSocketSetup.make(input.cancel(), wsSetupTimeout, stopped)
         route <- ZIO.uninterruptibleMask { restore =>
           restore(spoonbillServer.ws(WebSocketRequest(spoonbillRequest, sanitizedProtocols))).flatMap { response =>
-            setup.prepare(response.release).flatMap { admitted =>
-              if (!admitted) ZIO.fail(new java.util.concurrent.TimeoutException("WebSocket setup expired"))
-              else restore {
+            // Shutdown may already be visible before the deadline fiber abandons setup.
+            val stopping = stopped.fold(ZIO.succeed(false))(_.isDone)
+            setup.prepare(response.release).zip(stopping).flatMap {
+              case (_, true) => setup.abandon.ignore.as(Response(status = Status.ServiceUnavailable))
+              case (false, false) => ZIO.fail(new java.util.concurrent.TimeoutException("WebSocket setup expired"))
+              case (true, false) => restore {
                 for {
                   // Cancel the unused application input without coupling it to terminal output.
                   discardInbound <- response match {

@@ -76,7 +76,9 @@ private[http] object WebSocketSetup {
     // An upgrade abandoned before handler attachment has no socket to observe shutdown.
     val sleep = ZIO.sleep(Duration.fromScala(timeout))
     val deadline = stopped.fold(sleep)(stop => sleep.raceFirst(stop.await))
-    (deadline *> setup.expire.ignore).forkDaemon.map { fiber =>
+    // Middleware can mask interruption. Both the timer and the shutdown wait
+    // must remain cancellable on handoff. expire protects its own cleanup.
+    (deadline.interruptible *> setup.expire.ignore).forkDaemon.map { fiber =>
       setup.deadline = fiber
       setup
     }

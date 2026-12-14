@@ -760,10 +760,14 @@ that reach the installed routes after shutdown receive HTTP 503. ZIO HTTP
 keeps installed routes, so replacing an application at the same path needs
 a fresh server or a dispatcher that the host can switch. A pending
 [WebSocket setup](../interop/zio-http/src/main/scala/spoonbill/zio/http/WebSocketSetup.scala)
-observes shutdown alongside its deadline. A handler that takes ownership
-also checks the signal before starting and while running, even for a
-terminal reload that ignores input cancellation. Keep the runtime available
-for socket cleanup and view finalizers, which can finish after scope exit.
+waits for shutdown or the deadline even when middleware masks interruption.
+The wait remains cancellable so attachment can stop it immediately.
+If the application has stopped when the service returns an upgrade, the
+adapter releases it and returns HTTP 503. A handler that takes ownership
+checks the shutdown signal before starting and while running, even for
+a terminal reload that ignores input cancellation. Keep the runtime
+available for socket cleanup and view finalizers, which can finish after
+scope exit.
 
 ### Guarded retirement
 
@@ -1121,7 +1125,11 @@ cover interruption during acquisition, replay on a single registration
 slot, route construction failure and an occupied port.
 The [setup](../interop/zio-http/src/test/scala/spoonbill/zio/http/WebSocketSetupSpec.scala)
 and [handler tests](../interop/zio-http/src/test/scala/spoonbill/zio/http/ZioHttpSocketOwnershipSpec.scala)
-exercise shutdown on either side of WebSocket handoff.
+check masked startup, deadline expiry and independent or concurrent
+cancellation signals. The [upgrade tests](../interop/zio-http/src/test/scala/spoonbill/zio/http/ZioHttpUpgradeShutdownSpec.scala)
+drive the route and its returned handler with a stalled terminal response.
+They verify a single release on either side of handoff and distinguish
+shutdown from an ordinary setup timeout.
 
 The [guarded service cases](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/GuardedPageServiceSpec.scala)
 exercise authorization, peer recovery, routed reconstruction, shutdown,

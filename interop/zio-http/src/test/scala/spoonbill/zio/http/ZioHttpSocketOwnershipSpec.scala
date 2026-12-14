@@ -75,6 +75,67 @@ final class ZioHttpSocketOwnershipSpec extends AnyFlatSpec with Matchers {
     check(program, (None, 1))
   }
 
+  for (hostStops <- Seq(false, true)) {
+    val event = if (hostStops) "host shutdown" else "input cancellation"
+    "A managed duplex socket" should s"refuse a late handler after $event alone" in {
+      val program = for {
+        stopped <- Promise.make[Nothing, Unit]
+        cancelled <- Promise.make[Nothing, Unit]
+        (signal, pending) = if (hostStops) (stopped, cancelled) else (cancelled, stopped)
+        entered <- Ref.make(false)
+        aborts <- Ref.make(0)
+        releases <- Ref.make(0)
+        _ <- signal.succeed(())
+        // A mistaken race must not interrupt the receiver before it records entry.
+        // Settle the other wait too if that happens, so the masked race can finish.
+        _ <- adapter.runSocket(
+          _ => ZIO.unit,
+          _ => entered.set(true) *> pending.succeed(()).unit,
+          ZStream.never,
+          Queue[Task, Bytes](),
+          reporter,
+          inputCancelled = Some(cancelled),
+          stopped = Some(stopped),
+          onAbort = aborts.update(_ + 1),
+          release = () => releases.update(_ + 1)
+        ).uninterruptible
+        received <- entered.get
+        aborted <- aborts.get
+        released <- releases.get
+      } yield (received, aborted, released)
+      check(program, (false, 1, 1))
+    }
+  }
+
+  for ((stopHost, cancelInput) <- Seq((true, false), (false, true), (true, true))) {
+    it should s"abort an active duplex socket once (host shutdown=$stopHost, input cancellation=$cancelInput)" in {
+      val program = for {
+        stopped <- Promise.make[Nothing, Unit]
+        cancelled <- Promise.make[Nothing, Unit]
+        entered <- Promise.make[Nothing, Unit]
+        aborts <- Ref.make(0)
+        releases <- Ref.make(0)
+        socket <- adapter.runSocket(
+          _ => ZIO.unit,
+          _ => entered.succeed(()) *> ZIO.never,
+          ZStream.never,
+          Queue[Task, Bytes](),
+          reporter,
+          inputCancelled = Some(cancelled),
+          stopped = Some(stopped),
+          onAbort = aborts.update(_ + 1),
+          release = () => releases.update(_ + 1)
+        ).fork
+        _ <- entered.await
+        _ <- ZIO.when(stopHost)(stopped.succeed(())).zipPar(ZIO.when(cancelInput)(cancelled.succeed(())))
+        _ <- socket.join
+        aborted <- aborts.get
+        released <- releases.get
+      } yield (aborted, released)
+      check(program, (1, 1))
+    }
+  }
+
   "SendThenClose" should "deliver all frames despite canceled application input" in {
     val program = for {
       cancelled <- Promise.make[Nothing, Unit]

@@ -8,7 +8,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.Promise
 import zio.{Duration, Task, Unsafe, ZIO}
-import zio.http.Server
+import zio.http.{Path, Request, Server, Status, URL}
 
 final class ZioHttpManagedServiceSpec extends AnyFlatSpec with Matchers {
   private val adapter = new ZioHttpSpoonbill[Any]
@@ -90,7 +90,17 @@ final class ZioHttpManagedServiceSpec extends AnyFlatSpec with Matchers {
           exit.isInterrupted shouldBe true
           fixture.cancellations.get() shouldBe 1
         }
-        _ <- ZIO.scoped(acquire)
+        request = Request.get(URL(Path.root))
+        replay <- ZIO.scoped {
+          for {
+            routes <- acquire
+            response <- routes.toHandler.runZIO(request)
+            _ <- ZIO.attempt(response.status shouldBe Status.Ok)
+            _ <- response.body.asString
+          } yield routes
+        }
+        stale <- ZIO.scoped(replay.toHandler.runZIO(request))
+        _ <- ZIO.attempt(stale.status shouldBe Status.ServiceUnavailable)
       } yield ()
     }
     fixture.registrations.get() shouldBe 2
