@@ -13,6 +13,8 @@ private[spoonbill] trait GuardedPage[F[_]] {
   def recovering: Boolean
   /** Reconstructed roots cannot survive release or lease loss before confirmation. */
   def acquire(reconstruct: Boolean = false): F[Either[Rejection, StateManager[F]]]
+  /** Claim the marker provisionally and start a new, empty, view-local manager. */
+  def acquireProjected(): F[Either[Rejection, StateManager[F]]]
   def confirmReconstruction(): F[Boolean]
   def live: F[Boolean]
   def release(): F[Unit]

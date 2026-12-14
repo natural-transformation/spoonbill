@@ -51,6 +51,14 @@ The address of a child cannot identify its replacement after a parent edit
 commits ahead of rendering. See [component state on recovery](../state-storage-ownership-design.md#component-state-on-recovery)
 for the effect on edits held only in a child.
 
+With [projected snapshots](../state-storage-ownership-design.md#projected-snapshots)
+the host commits to the projection policy before HTTP rendering. A marker
+owns the page generation. The snapshot provider owns the projection and
+its epoch. The service authorizes a fresh root and the result of restoring
+the projection on every attachment. A save that outlives the page remains
+part of the local write drain. Only the provider can prevent a stale commit
+to its own storage.
+
 Legacy retirement remains a separate protocol: disconnection is not retirement,
 and rollback and disconnected-watcher retirement have different restoration
 work. Both session paths close the frontend before destroying the application.

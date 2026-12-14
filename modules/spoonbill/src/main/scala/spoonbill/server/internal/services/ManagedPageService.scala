@@ -20,10 +20,13 @@ private[spoonbill] object ManagedPageService {
   // get a client that can claim its pages by render reference alone.
   final class GuardedPages[F[_]] private[services] (
     private[services] val pages: InMemoryPageStore[F],
-    private[services] val retention: Retention
+    private[services] val retention: Retention,
+    private[services] val projected: Boolean = false
   )
 
-  final class GuardedRepository(limits: Limits, retention: Retention) {
+  // The HTTP render precedes the guard, so every host sharing this namespace
+  // must already agree whether the page may contain application state.
+  final class GuardedRepository(limits: Limits, retention: Retention, projected: Boolean = false) {
     require(retention != null && retention.valid)
     private val store = InMemoryStateRepository(limits)
 
@@ -33,7 +36,7 @@ private[spoonbill] object ManagedPageService {
       timer: InMemoryLease.Timer
     ): ManagedPageService[F] =
       allocate(config, store, settings, timer) { pages =>
-        buildSpoonbillService(config, None, guardedPages = Some(new GuardedPages(pages, retention)))
+        buildSpoonbillService(config, None, guardedPages = Some(new GuardedPages(pages, retention, projected)))
       }
   }
 

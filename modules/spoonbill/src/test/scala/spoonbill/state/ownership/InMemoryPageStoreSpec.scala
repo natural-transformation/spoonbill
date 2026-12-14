@@ -170,6 +170,44 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "bound projected nodes and keep each manager local to its exact owner" in {
+    val f = new Fixture
+    try {
+      val ref = await(f.service.render(pageKey, Array.emptyByteArray, fresh)(Future.successful)).toOption.get
+      val first = await(f.service.guarded(ref, keep)).get
+      val manager = await(first.acquireProjected()).toOption.get
+      given StateSerializer[String] = _ => fail("Serialized a local component")
+      given StateDeserializer[String] = _ => fail("Decoded a local component")
+      val child = Id("1_2")
+      val other = Id("1_3")
+      await(manager.write(Id.TopLevel, "root"))
+      await(manager.write(child, "child"))
+      val before = await(manager.snapshot)
+      val refused = intercept[InMemoryStateRepository.Rejected](await(manager.write(other, "extra")))
+      refused.reason shouldBe Rejection.Capacity
+      await(manager.write(Id.TopLevel, "edited"))
+      await(manager.delete(child))
+      await(manager.write(other, "replacement"))
+      await(manager.read[String](Id.TopLevel)) shouldBe Some("edited")
+      await(first.confirmReconstruction()) shouldBe true
+      await(first.release())
+      val next = await(f.service.guarded(ref, keep)).get
+      val current = await(next.acquireProjected()).toOption.get
+      await(current.read[String](Id.TopLevel)) shouldBe None
+      await(current.read[String](other)) shouldBe None
+      before[String](Id.TopLevel) shouldBe Some("root")
+      before[String](child) shouldBe Some("child")
+      def lost(operation: Future[?]): Unit =
+        intercept[InMemoryStateRepository.Rejected](await(operation)).reason shouldBe Rejection.Lost
+      lost(manager.write(Id.TopLevel, "late"))
+      lost(manager.read[String](other))
+      lost(manager.delete(other))
+      lost(manager.snapshot)
+      f.now.set(limits.leaseFor.value)
+      lost(current.write(Id.TopLevel, "expired"))
+    } finally f.service.close()
+  }
+
   it should "refuse a late acknowledgement at the lease deadline before any sweep" in {
     val f = new Fixture
     try {

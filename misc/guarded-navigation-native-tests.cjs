@@ -29,9 +29,14 @@ async function exercise(browser, engine, scenario, round) {
   const errors = [], sockets = [];
   let phase = 'start';
   try {
-    const reconstruct = scenario === 'owned-reconstruction';
-    const owned = reconstruct || scenario === 'owned-recovery';
-    await control(context, reconstruct ? 'start?owned=reconstruct' : owned ? 'start?owned=1' : 'start');
+    const owned = {
+      'owned-recovery': '1',
+      'owned-reconstruction': 'reconstruct',
+      'owned-projection': 'projected',
+    }[scenario];
+    const projected = owned === 'projected';
+    const freshRoute = projected || owned === 'reconstruct';
+    await control(context, owned ? 'start?owned=' + owned : 'start');
     const page = await context.newPage();
     page.setDefaultTimeout(10000);
     page.setDefaultNavigationTimeout(10000);
@@ -51,10 +56,12 @@ async function exercise(browser, engine, scenario, round) {
     await page.waitForFunction(() => window.Spoonbill?.ready === true);
     await until(() => sockets.length === 1 && sockets[0].received.includes(21), 'The custom guarded view must become ready');
     assert.equal(await page.locator('#stage').textContent(), '0');
+    if (projected) assert.equal(await page.locator('#next-clicks').textContent(), '0');
     phase = 'stage-one';
     await page.getByRole('button', {name: 'Next', exact: true}).click();
     await page.waitForFunction(() => document.querySelector('#stage')?.textContent === '1');
     await page.waitForURL(`${origin}/stage/1`);
+    if (projected) assert.equal(await page.locator('#next-clicks').textContent(), '1');
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
     await control(context, 'arm');
     if (owned) {
@@ -76,11 +83,11 @@ async function exercise(browser, engine, scenario, round) {
         'The original connection did not retire');
       // The browser's current route differs from both the HTTP render (0)
       // and the committed root (1). Only the new handshake carries this cookie.
-      if (reconstruct) await page.evaluate(() => {
+      if (freshRoute) await page.evaluate(() => {
         history.replaceState(null, '', '/stage/2');
         document.cookie = 'fixture-marker=fresh; Path=/';
       });
-      const expectedStage = reconstruct ? 2 : 1;
+      const expectedStage = freshRoute ? 2 : 1;
       await page.evaluate(() => window.Spoonbill.connect());
       await until(() => sockets.length === 2 && sockets[1].received.includes(21), 'The recovered view never became ready');
       await page.waitForFunction(stage => window.Spoonbill.ready && document.querySelector('#stage')?.textContent === String(stage),
@@ -89,6 +96,7 @@ async function exercise(browser, engine, scenario, round) {
       assert.deepEqual(sockets.map(socket => socket.render), [ref, ref]);
       assert.deepEqual(sockets.map(socket => socket.epochs), [['0'], ['1']]);
       assert.equal(page.url(), origin + '/stage/' + expectedStage);
+      if (projected) assert.equal(await page.locator('#next-clicks').textContent(), '1');
       // Children belong to the newly built view.
       phase = 'recovered-child-edit';
       await editChild();
@@ -96,9 +104,9 @@ async function exercise(browser, engine, scenario, round) {
       const status = await control(context, 'await-click');
       const handlers = status.events.filter(event => event.kind === 'handler');
       assert.deepEqual(handlers.map(event => [event.renderedStage, event.currentStage]), [[expectedStage, expectedStage]]);
-      if (reconstruct) {
+      if (freshRoute) {
         assert.deepEqual(status.events.filter(event => ['fresh-load', 'route', 'acknowledged'].includes(event.kind)), [
-          {kind: 'fresh-load'}, {kind: 'route', stage: 2}, {kind: 'acknowledged'},
+          {kind: 'fresh-load'}, {kind: 'route', stage: 2}, ...(projected ? [] : [{kind: 'acknowledged'}]),
         ]);
       }
       assert.deepEqual(errors, []);
@@ -176,7 +184,7 @@ async function exercise(browser, engine, scenario, round) {
     try {
       browser = await ({chromium, webkit})[engine].launch({headless: true, timeout: 15000, env});
       for (let round = 1; round <= rounds; round++) {
-        for (const scenario of ['delayed-render', 'rpc-progress', 'owned-recovery', 'owned-reconstruction']) {
+        for (const scenario of ['delayed-render', 'rpc-progress', 'owned-recovery', 'owned-reconstruction', 'owned-projection']) {
           await exercise(browser, engine, scenario, round);
         }
       }

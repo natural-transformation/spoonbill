@@ -7,8 +7,9 @@ and a [page store](#local-page-lifecycle) that replaces lost leases.
 The [internal unguarded service](#unguarded-service-integration) uses
 the [browser reference](#render-reference-on-the-wire) from render to
 retirement. The internal [custom guard path](#guarded-retirement) releases
-the exact owner while local writes drain. It supports both retained and
-[reconstructed application state](#guarded-reconstruction). The public
+the exact owner while local writes drain. It supports retained state,
+[reconstruction](#guarded-reconstruction) and a separate namespace for
+[projected snapshots](#projected-snapshots). The public
 factory still uses the existing `StateStorage` API
 and emits the original HTML. No deployment or schema changes apply yet.
 
@@ -692,9 +693,9 @@ creates a separate storage namespace. Share one such object only between
 hosts of the same application, codec and authority. An unguarded service
 cannot open a client on it. The host chooses `Discard` or a bounded
 `KeepFor` at construction. This path accepts a custom guard with no
-separate bootstrap storage. It never uses development files. Guards with
-projected snapshots still require their existing public path. The internal
-path refuses them before acquiring a page or invoking the snapshot session.
+separate bootstrap storage. It never uses development files. The host
+selects the [projected snapshot policy](#projected-snapshots) before
+rendering any page in the namespace.
 
 The HTTP service reserves before loading state, checks the application
 path and HTTP authority, runs any registration hook and rechecks access
@@ -744,7 +745,7 @@ and [GuardedStateManager](../modules/spoonbill/src/main/scala/spoonbill/state/Gu
 
 ### Guarded reconstruction
 
-A custom guard can select `ApplicationStateInitialization.Reconstructed`
+A custom guard without snapshots can select `ApplicationStateInitialization.Reconstructed`
 on the first attachment or on recovery. Even the first attachment requires
 a guard epoch because the freshly loaded document can differ from the
 HTTP render. A first guard without that epoch is denied. A recovery without
@@ -774,6 +775,50 @@ A callback already running outside the store can still have external
 effects. A remote adapter must check the same owner and lease at the
 receiver when it enables retention.
 
+### Projected snapshots
+
+The HTTP response precedes the guard's decision to supply a
+[snapshot session](../modules/spoonbill/src/main/scala/spoonbill/snapshot/ViewSnapshotSession.scala).
+For this reason the internal `GuardedRepository` takes `projected = true`
+at construction. All hosts using that repository share the policy. The
+default remains full serialized state. Opening a guard with the wrong
+policy fails before the service claims the page or initializes a snapshot.
+Use separate repositories for the two policies.
+
+The HTTP service renders the authorized state and publishes a zero-byte
+marker under the exact generation. The marker carries the ordinary page
+lifetime and ownership checks. It holds no application or component bytes.
+Even the first attachment needs a checked application location and a full
+document reset. The snapshot session supplied by the guard provides the
+reset epoch. If the guard also supplies an explicit epoch, they must agree.
+Recovery still requires the guard's independent `resume` decision.
+
+Both `Retained` and `Reconstructed` start with the current request, load
+and route a fresh root, call `connected` and authorize the result. The
+snapshot session can then restore selected presentation fields. For example,
+the fixture restores a click count while taking the route from the current
+browser location. The guard checks the restored state before the service
+acknowledges reconstruction or starts the application. Only
+`Reconstructed` has an acknowledgement callback. The marker remains
+provisional until all required checks and callbacks succeed.
+
+Each attachment gets a new in-memory manager. Its root and child values
+stay local. The store checks the exact owner and lease in the same step
+as each local read or mutation. Historical snapshots keep the values they
+captured. The application must treat those values as immutable. The
+configured node count bounds the local map. The byte limit applies to
+the marker and cannot bound the heap occupied by live application objects
+or the size of the external projection.
+
+Authorized root edits wait for the provider's save before local publication.
+Retirement can release the marker while a save is pending. Local teardown
+still drains the admitted write. A late reply cannot publish into a retired
+or replacement view. The provider must check its own owner and revision
+when saving. An external save that committed before cancellation can be
+visible on a later recovery. Dropping the marker never deletes the provider's
+snapshot. The existing public factory and BrowserAuth coordinator keep
+their own storage paths.
+
 ### Component state on recovery
 
 A parent edit can commit just before a view retires. The next render
@@ -783,9 +828,10 @@ For example, the new parent might put a search box where an editor was.
 Both components can use the same address and both can decode a string.
 The search box must never receive the editor's text.
 
-The internal guarded service restores the committed application root for
-`Retained` or builds a fresh one for `Reconstructed`. Both start **every
-child** from its initial value or loader when acquiring a retained page.
+With full state, the internal guarded service restores the committed root
+for `Retained` or builds a fresh one for `Reconstructed`. With a projection
+it always builds a fresh root. All modes start **every child** from its
+initial value or loader when acquiring a retained page.
 The stored node address carries no component identity
 across view lifetimes. This also resets edits held only in a child that
 appears unchanged. Keep values that must survive this recovery in the
@@ -801,8 +847,9 @@ key-only storage and BrowserAuth snapshot policies remain unchanged.
 
 The following properties must hold for arbitrary interleavings.
 
-1. A published generation has exactly the snapshot rendered for its page. No
-   attach synthesizes an unguarded initial state from a bridge request.
+1. A published generation holds the snapshot rendered for its page, or
+   only an ownership marker in a projected namespace. No attach synthesizes
+   an unguarded initial state from a bridge request.
 2. A generation has at most one valid owner, whose instance epoch must
    be live. Claim and unclaimed expiry cannot both succeed. A detached
    transport leaves ownership intact.
@@ -974,12 +1021,17 @@ and a working click handler.
 The [guarded service cases](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/GuardedPageServiceSpec.scala)
 exercise authorization, peer recovery, routed reconstruction, shutdown,
 a delayed guard opening and expiry during acknowledgement.
+[Projection tests](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/ProjectedPageServiceSpec.scala)
+reject any use of full-state codecs. They exercise policy and epoch
+disagreement, failure of either authorization check and a late provider
+reply after another host has acquired the marker.
 [Native cancellation cases](../interop/ce3/src/test/scala/spoonbill/server/internal/services/GuardedOpenCancellationSpec.scala)
-cancel before acquisition, during the first state check and while the
-guard acknowledges a provisional root. The
+cancel before acquisition, during the first state check, during snapshot
+initialization and while the guard acknowledges a provisional root. The
 [guarded browser tests](../misc/guarded-navigation-native-tests.cjs)
-recover a committed route or reconstruct a different route with a fresh
-cookie. Both check that an edited RGB child resets and accepts another
+recover a committed route, reconstruct a different route with a fresh
+cookie and restore a projected click count. All three recovery cases
+check that an edited RGB child resets and accepts another
 edit under the new guard epoch. The
 [component loader test](../modules/spoonbill/src/test/scala/spoonbill/internal/ComponentBaselineSpec.scala)
 rejects an unreadable child without starting a second load.

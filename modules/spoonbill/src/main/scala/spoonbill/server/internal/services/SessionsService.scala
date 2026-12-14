@@ -58,6 +58,7 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
   private[services] val reporter = SessionReporter(config.reporter)
   import reporter.Implicit
   private val ownsPages = pageStore.nonEmpty || guardedPages.nonEmpty
+  private[services] val projectedPages = guardedPages.exists(_.projected)
 
   // The owner fiber, component drain and bounded cleanup must all be able
   // to resume when the application executor has stopped accepting tasks.
@@ -252,9 +253,13 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
             _     <- access.prepareHttp(qsid, rh, state).fold(Effect[F].unit)(required(_))
           } yield state
       }
+      // The guard supplies its projection only when the socket opens.
+      // Publish an empty marker for that namespace, never the HTTP state.
+      val encoder: StateSerializer[S] =
+        if (projectedPages) _ => Array.emptyByteArray else summon[StateSerializer[S]]
       pages.renderLoaded(qsid.viewKey, freshFor)(load) { (ref, state) =>
         render(state, Some(ref))
-      }.flatMap {
+      }(using encoder).flatMap {
         case Right(response) => Effect[F].pure(response)
         case Left(reason)    => Effect[F].fail[A](new InMemoryStateRepository.Rejected(reason))
       }
