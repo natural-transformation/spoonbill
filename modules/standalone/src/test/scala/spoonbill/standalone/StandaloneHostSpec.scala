@@ -4,7 +4,8 @@ import avocet.dsl.*
 import avocet.dsl.html.*
 import java.net.{BindException, InetSocketAddress, ServerSocket, Socket, SocketAddress, URI}
 import java.net.http.{HttpClient, HttpRequest, HttpResponse as ClientResponse}
-import java.util.concurrent.{CancellationException, TimeUnit}
+import java.nio.channels.AsynchronousChannelGroup
+import java.util.concurrent.{CancellationException, Executors, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -22,7 +23,7 @@ final class StandaloneHostSpec extends AnyFlatSpec with Matchers {
   private val local = new InetSocketAddress("127.0.0.1", 0)
   private def await[A](task: Future[A]): A = Await.result(task, 8.seconds)
 
-  private final class App(bind: SocketAddress, managed: Boolean)
+  private class App(bind: SocketAddress, managed: Boolean)
       extends SpoonbillApp[Future, Array[Byte], Int, Unit](bind, gracefulShutdown = true) {
     val installed = Promise[(SocketAddress, Thread)]()
     val removals = new AtomicInteger()
@@ -176,31 +177,41 @@ final class StandaloneHostSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  it should "shut down its own channel group on main failure and leave the application runtime available" in {
-    val app = new App(local, managed = true)
-    val printed = Promise[Unit]()
-    app.startupFailure = Some(new IllegalStateException("Startup failed") {
-      override def printStackTrace(): Unit = { printed.success(()); () }
-    })
-    try {
-      app.main(Array.empty)
-      printed.isCompleted shouldBe true
-      app.cancelled.isCompleted shouldBe true
-      app.channelGroup.awaitTermination(5, TimeUnit.SECONDS) shouldBe true
-      await(Future(42)(app.executionContext)) shouldBe 42
-    } finally {
-      app.channelGroup.shutdownNow()
-      app.executionContext.shutdown()
+  Seq(false, true).foreach { supplied =>
+    it should s"shut down only its own channel group on main failure (supplied=$supplied)" in {
+      val app =
+        if (supplied) new App(local, managed = true) {
+          override val channelGroup = AsynchronousChannelGroup.withFixedThreadPool(1, Executors.defaultThreadFactory())
+        }
+        else new App(local, managed = true)
+      val printed = Promise[Unit]()
+      app.startupFailure = Some(new IllegalStateException("Startup failed") {
+        override def printStackTrace(): Unit = { printed.success(()); () }
+      })
+      try {
+        app.main(Array.empty)
+        printed.isCompleted shouldBe true
+        app.cancelled.isCompleted shouldBe true
+        app.channelGroup.isShutdown shouldBe !supplied
+        if (supplied) app.channelGroup.shutdown()
+        app.channelGroup.awaitTermination(5, TimeUnit.SECONDS) shouldBe true
+        await(Future(42)(app.executionContext)) shouldBe 42
+      } finally {
+        app.channelGroup.shutdownNow()
+        app.executionContext.shutdown()
+      }
     }
   }
 
   it should "accept shutdown as soon as the hook is published" in withApp() { app =>
+    app.startupFailure = Some(new AssertionError("Logged startup after shutdown"))
     val running = app.runServer { (_, hook) =>
       await(Future(hook.run())(ExecutionContext.global))
+      // The server cannot reach its own cleanup until installation returns.
+      app.cancelled.isCompleted shouldBe true
       () => { app.removals.incrementAndGet(); () }
     }
     await(running)
-    app.cancelled.isCompleted shouldBe true
     app.removals.get() shouldBe 1
   }
 

@@ -22,36 +22,80 @@ final class ServerSocketLifecycleSpec extends AnyFlatSpec with Matchers {
     socket
   }
 
-  "Listener startup" should "release the channel when its address is already in use" in {
+  private def checkChannelsReleased(test: AsynchronousChannelGroup => Unit): Unit = {
     val group = AsynchronousChannelGroup.withFixedThreadPool(1, Executors.defaultThreadFactory())
-    val occupied = new java.net.ServerSocket()
     try {
-      occupied.bind(new InetSocketAddress("127.0.0.1", 0))
-      intercept[BindException] {
-        await(ServerSocket.bind[Future, Bytes](occupied.getLocalSocketAddress, group = Some(group)))
-      }
+      test(group)
       // Orderly shutdown waits for every channel the group still owns.
       group.shutdown()
       group.awaitTermination(5, TimeUnit.SECONDS) shouldBe true
-    } finally {
-      occupied.close()
-      group.shutdownNow()
+    } finally group.shutdownNow()
+  }
+
+  "Listener startup" should "release the channel when its address is already in use" in {
+    val occupied = new java.net.ServerSocket()
+    try {
+      occupied.bind(new InetSocketAddress("127.0.0.1", 0))
+      checkChannelsReleased { group =>
+        intercept[BindException] {
+          await(ServerSocket.bind[Future, Bytes](occupied.getLocalSocketAddress, group = Some(group)))
+        }
+      }
+    } finally occupied.close()
+  }
+
+  it should "release the bound channel when Effect.start throws before returning a fiber" in {
+    val refused = new IllegalStateException("Cannot start listener")
+    given Effect[Future] = Effect.future(Effect.FutureInstrumentation(beforeStart = () => throw refused))
+    checkChannelsReleased { group =>
+      intercept[IllegalStateException] {
+        await(ServerSocket.accept[Future, Bytes](new InetSocketAddress("127.0.0.1", 0), group = Some(group))(
+          _.shutdown()
+        ))
+      } should be theSameInstanceAs refused
     }
   }
 
-  it should "propagate a rejected accept loop through graceful shutdown" in {
+  it should "refuse clients and propagate a rejected accept loop through graceful shutdown" in {
     val rejected = new RejectedExecutionException("Refused accept loop")
+    val registered = new AtomicBoolean()
+    val handled = new AtomicBoolean()
+    given Effect[Future] = new Effect[Future] {
+      export Effect.futureEffect.{
+        pure, delay, uncancelable, fail, unit, never, fromTry,
+        promiseF, flatMap, map, recover, recoverF, start,
+        blocking, fork, sequence, run, runAsync, toFuture
+      }
+      // The first pull registers its accept synchronously. Observe registration
+      // so a delayed socket callback cannot make an eager pull look harmless.
+      def promise[A](register: Effect.Promise[A] => Unit): Future[A] =
+        Effect.futureEffect.promise { resume =>
+          registered.set(true)
+          register(resume)
+        }
+    }
     given ExecutionContext = new ExecutionContext {
       def execute(task: Runnable): Unit = throw rejected
       def reportFailure(error: Throwable): Unit = throw error
     }
-    val server = await(ServerSocket.accept[Future, Bytes](new InetSocketAddress("127.0.0.1", 0), gracefulShutdown = true) {
-      connection => connection.shutdown()
-    })
-    try {
-      intercept[RejectedExecutionException](await(server.awaitListener())) should be theSameInstanceAs rejected
-      intercept[RejectedExecutionException](await(server.awaitShutdown())) should be theSameInstanceAs rejected
-    } finally await(server.stopServingRequests())
+    checkChannelsReleased { group =>
+      val server = await(ServerSocket.accept[Future, Bytes](
+        new InetSocketAddress("127.0.0.1", 0), group = Some(group), gracefulShutdown = true
+      ) { connection =>
+        handled.set(true)
+        connection.shutdown()
+      })
+      try {
+        intercept[RejectedExecutionException](await(server.awaitListener())) should be theSameInstanceAs rejected
+        val client = connect(server.localAddress)
+        try {
+          // The graceful drain below registers its own waiter.
+          registered.get() shouldBe false
+          intercept[RejectedExecutionException](await(server.awaitShutdown())) should be theSameInstanceAs rejected
+        } finally client.close()
+      } finally await(server.stopServingRequests())
+    }
+    handled.get() shouldBe false
   }
 
   "Graceful connection tracking" should "retain only an active count and one failure after many completed handlers" in {
