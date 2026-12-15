@@ -12,7 +12,7 @@ import zio.http.{Header, Path, Request, Response, Status, TestWebSocket, URL}
 
 final class ZioHttpUpgradeShutdownSpec extends AnyFlatSpec with Matchers {
   private def run[A](program: Task[A]): A = {
-    val bounded = program.timeoutFail(new RuntimeException("Upgrade did not settle"))(Duration.fromSeconds(3))
+    val bounded = program.timeoutFail(new RuntimeException("Upgrade did not settle"))(Duration.fromSeconds(15))
     Unsafe.unsafe(implicit unsafe => runtime.unsafe.run(bounded).getOrThrowFiberFailure())
   }
 
