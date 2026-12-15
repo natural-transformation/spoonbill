@@ -12,7 +12,7 @@ import scala.util.control.NonFatal
   * connection: its resource disposition remains unresolved and requires the
   * owning pool's eviction/administrative recovery. Never retry the host callback.
   */
-private[jdbc] object JdbcTransactions {
+private[spoonbill] object JdbcTransactions {
   private val directExecutor: Executor = new Executor {
     def execute(command: Runnable): Unit = command.run()
   }

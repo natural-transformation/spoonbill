@@ -1,8 +1,9 @@
 # State storage ownership for Spoonbill 15.0.0
 
 **Implementation status.** The [repository contract](#repository-contract)
-now has an [in-memory implementation](#in-memory-repository), owner-bound
-state managers, [local lease supervision](#local-lease-supervision)
+has [in-memory](#in-memory-repository) and [PostgreSQL](#postgresql-repository)
+implementations. The in-memory path has owner-bound state managers,
+[local lease supervision](#local-lease-supervision)
 and a [page store](#local-page-lifecycle) that replaces lost leases.
 The [internal unguarded service](#unguarded-service-integration) uses
 the [browser reference](#render-reference-on-the-wire) from render to
@@ -11,7 +12,7 @@ the exact owner while local writes drain. It supports retained state,
 [reconstruction](#guarded-reconstruction) and a separate namespace for
 [projected snapshots](#projected-snapshots). The public
 factory still uses the existing `StateStorage` API
-and emits the original HTML. No deployment or schema changes apply yet.
+and emits the original HTML. Existing applications need no schema changes.
 
 **Proposal.** Give each rendered page a unique generation and
 each view a distinct owner token. Renew one lease per service instance
@@ -411,6 +412,64 @@ replace a cell already advanced to a newer revision or owner. Publish bytes into
 the cell only after acknowledged commit. Failed/ambiguous operations invalidate
 its authority, and an absent row never installs an empty live manager. Managers
 from a prior generation stay invalid.
+
+## PostgreSQL repository
+
+The internal [JDBC adapter](../modules/security-jdbc/src/main/scala/spoonbill/state/ownership/jdbc/PostgresStateRepository.scala)
+in `spoonbill-security-jdbc` implements `StateRepository`. It can run
+synchronously or through `client[F]` on a supplied blocking executor.
+This is the repository layer only. Service construction still uses the
+local implementations. Remote manager recovery, lease supervision and the
+public storage switch remain separate work.
+
+### Provisioning
+
+Install the [PostgreSQL schema](../modules/security-jdbc/src/main/resources/spoonbill/state/postgresql/ownership.sql)
+once with `PostgresStateRepository.initialize(connection)` in a fresh,
+dedicated schema. This explicit installation stays separate from the
+browser authentication migrations. Use a trusted, fixed search path for
+installation and all clients. Use a writable primary and a data source
+that supplies clean autocommit connections. Set finite pool, lock,
+statement and network timeouts appropriate to the deployment.
+
+Call `create(source, limits)` once per namespace and persist the returned
+`StoreId`. Each process calls `open(source, store)` to read those same
+limits. If creation loses its reply, the exception carries the proposed
+store id for reconciliation. Opening a missing store fails. Do not reset
+its counters or reuse its identity after restoring old data. The tables
+assume trusted writers using the adapter. Keep application permissions
+and browser authority separate from storage ownership.
+
+### Ordering and reply loss
+
+Each repository call runs one autocommitted statement at read committed
+isolation. PostgreSQL takes the store row lock before sampling
+`clock_timestamp()`. This sample fixes the decision time inside the
+transaction, including for a request that waited past a deadline.
+A backwards sample fails the operation until the database clock reaches
+the last committed observation. Reads also advance that floor. The
+database can finish the transaction without another message from the JVM.
+
+Admission stores the pending command, including the retained revision for
+recovery. Settlement takes only the operation id and the requested action.
+The database checks the generation, exact owner, epoch and revision as
+the command requires. Changes to the page, its nodes and the receipt commit
+together. Page deletion cascades to its nodes in the same transaction.
+There is no separate blob collector. Expiry uses the original lease
+deadline to calculate retention, even after a replacement registration.
+
+A lost admission reply can occupy a slot until its retry window ends.
+After an uncertain commit, use a fresh connection to resolve, cancel or
+retry the same operation id. A replay returns the recorded outcome without
+applying the command again. A result of `Unknown` leaves the outcome
+unresolved. Renewing a lease changes one epoch deadline and leaves all
+page revisions intact.
+
+The store lock serializes decisions across keys in one namespace.
+Independent stores have separate locks. Candidate discovery bounds its
+output but can scan the store's pages. Capacity checks count records
+within a store or nodes within a page. Measure contention and sweep cost
+before choosing production limits.
 
 ## In-memory repository
 
@@ -1062,9 +1121,15 @@ checks repeated field names, UTF-8 text and changes to the original buffer.
 ## Verification and delivery plan
 
 The [repository conformance cases](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/StorageConformance.scala)
-use two clients and a controlled store clock. They run against both
-the [reference interpreter](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/StorageMachineSpec.scala)
-and [in-memory clients](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/InMemoryStateRepositorySpec.scala).
+use two clients and a controlled store clock. They run against
+the [reference interpreter](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/StorageMachineSpec.scala),
+[in-memory clients](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/InMemoryStateRepositorySpec.scala)
+and [PostgreSQL clients](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresStateRepositorySpec.scala).
+The [transaction tests](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresStateTransactionSpec.scala)
+delay commits behind a database lock, lose replies, force a receipt update
+to fail and race two edits. The [two-process test](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresStateProcessSpec.scala)
+recovers a committed edit through its receipt and checks that the original
+writer loses access after another acquisition.
 The [index tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/StorageIndexSpec.scala)
 compare expiry results with full scans and receipt history. The
 [manager tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/InMemoryStateManagerSpec.scala)
@@ -1152,8 +1217,8 @@ rejects an unreadable child without starting a second load.
 [Development-mode tests](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/OwnedDevelopmentModeSpec.scala)
 check legacy file isolation before attach and during edits, repeated keys
 and a fresh repository after restart. Continue qualifying serialized state
-and application codecs before changing the default. Follow with the
-repository adapter and migration examples. Do not publish a 15.0 runtime with
+and application codecs before changing the default. Follow with remote
+service integration and migration examples. Do not publish a 15.0 runtime with
 an adapter that lacks receiver-side conditional mutations.
 
 Extend the existing repository ordering/copy/deletion specs and unclaimed-page
@@ -1183,6 +1248,16 @@ Measure contention between renewal and concurrent writes, and the time
 to reclaim all rows after one instance expires.
 
 ### Implementation validation in the repository Nix shell
+
+Run the PostgreSQL repository tests against a disposable loopback database.
+
+```sh
+nix develop --no-write-lock-file --command bash scripts/with-test-postgres.sh \
+  sbt --batch --supershell=false 'securityJdbc/testOnly spoonbill.state.ownership.jdbc.*'
+```
+
+For broader validation, include the shared storage and service suites,
+the model checks and the full project.
 
 ```sh
 nix develop --no-write-lock-file --command sbt --batch --supershell=false \

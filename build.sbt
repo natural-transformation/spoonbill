@@ -290,6 +290,8 @@ lazy val securityJdbc = project
   .settings(commonSettings*)
   .settings(
     normalizedName := "spoonbill-security-jdbc",
+    Test / unmanagedSources += (LocalRootProject / baseDirectory).value /
+      "modules/spoonbill/src/test/scala/spoonbill/state/ownership/StorageConformance.scala",
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "performance-support" / "scala",
     // These integration suites bootstrap shared tables in one disposable database.
     Test / parallelExecution := false,
