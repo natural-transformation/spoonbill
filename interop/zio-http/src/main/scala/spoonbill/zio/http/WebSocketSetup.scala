@@ -2,7 +2,7 @@ package spoonbill.zio.http
 
 import scala.concurrent.duration.FiniteDuration
 import spoonbill.internal.SetupOwnershipMachine
-import zio.{Duration, Fiber, RIO, ZIO}
+import zio.{Duration, Fiber, Promise, RIO, ZIO}
 
 /** Owns application resources until the HTTP server starts the socket handler. */
 private[http] final class WebSocketSetup[R] private (cancelInput: RIO[R, Unit]) {
@@ -67,9 +67,18 @@ private[http] final class WebSocketSetup[R] private (cancelInput: RIO[R, Unit]) 
 }
 
 private[http] object WebSocketSetup {
-  def make[R](cancelInput: RIO[R, Unit], timeout: FiniteDuration): RIO[R, WebSocketSetup[R]] = ZIO.suspendSucceed {
+  def make[R](
+    cancelInput: RIO[R, Unit],
+    timeout: FiniteDuration,
+    stopped: Option[Promise[Nothing, Unit]] = None
+  ): RIO[R, WebSocketSetup[R]] = ZIO.suspendSucceed {
     val setup = new WebSocketSetup[R](cancelInput)
-    (ZIO.sleep(Duration.fromScala(timeout)) *> setup.expire.ignore).forkDaemon.map { fiber =>
+    // An upgrade abandoned before handler attachment has no socket to observe shutdown.
+    val sleep = ZIO.sleep(Duration.fromScala(timeout))
+    val deadline = stopped.fold(sleep)(stop => sleep.raceFirst(stop.await))
+    // Middleware can mask interruption. Both the timer and the shutdown wait
+    // must remain cancellable on handoff. expire protects its own cleanup.
+    (deadline.interruptible *> setup.expire.ignore).forkDaemon.map { fiber =>
       setup.deadline = fiber
       setup
     }

@@ -1,6 +1,6 @@
 package spoonbill.zio.http
 
-import _root_.zio.{Chunk, Promise, RIO, ZIO}
+import _root_.zio.{Chunk, Promise, RIO, Scope, ZIO}
 import _root_.zio.http.*
 import _root_.zio.http.codec.PathCodec
 import _root_.zio.stream.ZStream
@@ -14,7 +14,7 @@ import spoonbill.server.{
   WebSocketResponse
 }
 import spoonbill.server.internal.Cookies
-import spoonbill.server.internal.services.RenderReference
+import spoonbill.server.internal.services.{ManagedPageService, RenderReference}
 import spoonbill.state.{StateDeserializer, StateSerializer}
 import spoonbill.web.{PathAndQuery as PQ, Request as SpoonbillRequest, Response as SpoonbillResponse}
 import spoonbill.web.WebSocketLimits
@@ -33,17 +33,53 @@ class ZioHttpSpoonbill[R] {
     wsMaxMessageBytes: Int = WebSocketLimits.DefaultMaxMessageBytes,
     wsMaxQueuedMessages: Int = 16
   )(implicit eff: ZEffect): Routes[R, Response] = {
+    validate(wsSetupTimeout, wsMaxMessageBytes, wsMaxQueuedMessages)
+    routes(config, spoonbill.server.spoonbillService(config), wsSetupTimeout, wsMaxMessageBytes, wsMaxQueuedMessages, None)
+  }
 
+  /** Acquire once in the application scope. Listeners borrow the resulting routes.
+    * Provide the Server layer outside that scope so pages retire before listener shutdown.
+    */
+  private[spoonbill] def managedService[S, M](
+    config: SpoonbillServiceConfig[RIO[R, *], S, M],
+    wsSetupTimeout: FiniteDuration = 30.seconds,
+    wsMaxMessageBytes: Int = WebSocketLimits.DefaultMaxMessageBytes,
+    wsMaxQueuedMessages: Int = 16
+  )(open: SpoonbillServiceConfig[RIO[R, *], S, M] => ManagedPageService[RIO[R, *]])(implicit
+    eff: ZEffect
+  ): ZIO[Scope, Throwable, Routes[R, Response]] =
+    for {
+      _ <- ZIO.attempt(validate(wsSetupTimeout, wsMaxMessageBytes, wsMaxQueuedMessages))
+      stopped <- Promise.make[Nothing, Unit]
+      service <- ZIO.acquireRelease {
+        for {
+          pages <- ZIO.attempt(open(config))
+          borrowed <- ZIO.attempt {
+            routes(config, pages.service, wsSetupTimeout, wsMaxMessageBytes, wsMaxQueuedMessages, Some(stopped))
+          }.onError(_ => ZIO.succeed(pages.close()))
+        } yield (pages, borrowed)
+      } { case (pages, _) => stopped.succeed(()) *> ZIO.succeed(pages.close()) }
+    } yield service._2
+
+  private def validate(wsSetupTimeout: FiniteDuration, wsMaxMessageBytes: Int, wsMaxQueuedMessages: Int): Unit = {
     require(wsSetupTimeout > Duration.Zero, "wsSetupTimeout must be positive")
     require(wsMaxMessageBytes > 0, "wsMaxMessageBytes must be positive")
     require(wsMaxQueuedMessages > 0, "wsMaxQueuedMessages must be positive")
     _root_.zio.http.netty.SpoonbillWebSocketRuntime.verify()
+  }
 
-    val spoonbillServer = spoonbill.server.spoonbillService(config)
+  private[http] def routes[S, M](
+    config: SpoonbillServiceConfig[RIO[R, *], S, M],
+    spoonbillServer: SpoonbillService[RIO[R, *]],
+    wsSetupTimeout: FiniteDuration,
+    wsMaxMessageBytes: Int,
+    wsMaxQueuedMessages: Int,
+    stopped: Option[Promise[Nothing, Unit]]
+  )(implicit eff: ZEffect): Routes[R, Response] = {
 
     val rootPath = Path.decode(config.rootPath.mkString)
 
-    val handler = Handler.fromFunctionZIO[(Path, Request)] { case (path, req) =>
+    def dispatch(path: Path, req: Request): ZIO[R, Response, Response] = {
       val subPath = path.encode
       val isWebSocket = matchWebSocket(req)
       if (!isWebSocket && isWebSocketBridgePath(subPath)) {
@@ -62,12 +98,22 @@ class ZioHttpSpoonbill[R] {
             config.webSocketProtocolsEnabled,
             wsSetupTimeout,
             wsMaxMessageBytes,
-            wsMaxQueuedMessages
+            wsMaxQueuedMessages,
+            stopped
           )
         else routeHttpRequest(subPath, req, spoonbillServer)
       response.mapError(Response.fromThrowable)
     }
 
+    val handler = Handler.fromFunctionZIO[(Path, Request)] { case (path, req) =>
+      stopped match {
+        case None => dispatch(path, req)
+        case Some(stop) => stop.isDone.flatMap {
+          case true  => ZIO.succeed(Response(status = Status.ServiceUnavailable))
+          case false => dispatch(path, req)
+        }
+      }
+    }
     Routes.singleton(handler).nest(prefixCodec(rootPath))
   }
 
@@ -141,7 +187,7 @@ class ZioHttpSpoonbill[R] {
   private[http] def acceptsProtocols(protocols: Seq[String]): Boolean =
     sanitizeProtocols(protocols).nonEmpty
 
-  private def routeWsRequest[S: StateSerializer: StateDeserializer, M](
+  private def routeWsRequest(
     req: Request,
     fullPath: String,
     spoonbillServer: SpoonbillService[RIO[R, *]],
@@ -149,7 +195,8 @@ class ZioHttpSpoonbill[R] {
     webSocketProtocolsEnabled: Boolean,
     wsSetupTimeout: FiniteDuration,
     wsMaxMessageBytes: Int,
-    wsMaxQueuedMessages: Int
+    wsMaxQueuedMessages: Int,
+    stopped: Option[Promise[Nothing, Unit]]
   )(implicit eff: ZEffect): ZIO[R, Throwable, Response] = {
 
     // The retained payload budget is maxQueuedMessages * maxMessageBytes.
@@ -173,12 +220,15 @@ class ZioHttpSpoonbill[R] {
                     fromClientKQueue.stream.cancel() *> fromClientKQueue.dequeueAll().unit *> inputCancelled.succeed(()).unit
                 }
         spoonbillRequest = mkSpoonbillRequest[KStream[RIO[R, *], Bytes]](req, fullPath, input)
-        setup <- WebSocketSetup.make(input.cancel(), wsSetupTimeout)
+        setup <- WebSocketSetup.make(input.cancel(), wsSetupTimeout, stopped)
         route <- ZIO.uninterruptibleMask { restore =>
           restore(spoonbillServer.ws(WebSocketRequest(spoonbillRequest, sanitizedProtocols))).flatMap { response =>
-            setup.prepare(response.release).flatMap { admitted =>
-              if (!admitted) ZIO.fail(new java.util.concurrent.TimeoutException("WebSocket setup expired"))
-              else restore {
+            // Shutdown may already be visible before the deadline fiber abandons setup.
+            val stopping = stopped.fold(ZIO.succeed(false))(_.isDone)
+            setup.prepare(response.release).zip(stopping).flatMap {
+              case (_, true) => setup.abandon.ignore.as(Response(status = Status.ServiceUnavailable))
+              case (false, false) => ZIO.fail(new java.util.concurrent.TimeoutException("WebSocket setup expired"))
+              case (true, false) => restore {
                 for {
                   // Cancel the unused application input without coupling it to terminal output.
                   discardInbound <- response match {
@@ -196,6 +246,7 @@ class ZioHttpSpoonbill[R] {
                              release = response.release,
                              inputCancelled = Some(inputCancelled),
                              attach = setup.attach,
+                             stopped = stopped,
                              maxMessageBytes = wsMaxMessageBytes
                            )
                 } yield {
@@ -222,6 +273,7 @@ class ZioHttpSpoonbill[R] {
     release: () => RIO[R, Unit] = () => ZIO.unit,
     inputCancelled: Option[Promise[Nothing, Unit]] = None,
     attach: RIO[R, Boolean] = ZIO.succeed(true),
+    stopped: Option[Promise[Nothing, Unit]] = None,
     maxMessageBytes: Int = WebSocketLimits.DefaultMaxMessageBytes
   ): RIO[R, Response] = {
     val socket =
@@ -245,6 +297,7 @@ class ZioHttpSpoonbill[R] {
               onOutputComplete = channel.send(ChannelEvent.Read(WebSocketFrame.close(1000, None))).ignore,
               discardInbound = discardInbound,
               inputCancelled = inputCancelled,
+              stopped = stopped,
               onAbort = channel.shutdown,
               maxMessageBytes = maxMessageBytes
             )
@@ -280,6 +333,7 @@ class ZioHttpSpoonbill[R] {
     discardInbound: Boolean = false,
     release: () => RIO[R, Unit] = () => ZIO.unit,
     inputCancelled: Option[Promise[Nothing, Unit]] = None,
+    stopped: Option[Promise[Nothing, Unit]] = None,
     onAbort: RIO[R, Unit] = ZIO.unit,
     maxMessageBytes: Int = WebSocketLimits.DefaultMaxMessageBytes
   ): RIO[R, Unit] = {
@@ -354,14 +408,18 @@ class ZioHttpSpoonbill[R] {
              }
              }
       } yield ()
-    // Session cleanup runs when the handler ends, including peer close and
-    // output failure. It is not run while a duplex session is still attached.
-    val coupled = inputCancelled.filterNot(_ => discardInbound) match {
-      case None => handled
-      case Some(cancelled) =>
-        cancelled.isDone.flatMap {
+    // Even SendThenClose, which ignores input cancellation, must honor host shutdown.
+    // Check before starting a late handler, then race both signals against the socket
+    // with one abort action when page teardown and host shutdown coincide.
+    val signals = stopped.toList ++ inputCancelled.filterNot(_ => discardInbound).toList
+    val coupled = signals match {
+      case Nil => handled
+      case first :: rest =>
+        ZIO.exists(signals)(_.isDone).flatMap {
           case true => onAbort
-          case false => handled.raceFirst(cancelled.await *> onAbort)
+          case false =>
+            val cancelled = rest.foldLeft(first.await)((wait, signal) => wait.raceFirst(signal.await))
+            handled.raceFirst(cancelled *> onAbort)
         }
     }
     coupled

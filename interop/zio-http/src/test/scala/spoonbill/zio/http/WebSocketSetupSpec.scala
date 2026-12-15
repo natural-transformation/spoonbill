@@ -12,17 +12,38 @@ final class WebSocketSetupSpec extends AnyFlatSpec with Matchers {
     result shouldBe Exit.succeed(expected)
   }
 
-  "WebSocket setup deadline" should "release a prepared response which is never attached" in {
+  for (managed <- Seq(false, true)) {
+    "WebSocket setup" should s"expire an unattached response while the host stays up (managed=$managed)" in {
+      val program = for {
+        stopped <- Promise.make[Nothing, Unit]
+        inputClosed <- Ref.make(0)
+        released <- Promise.make[Nothing, Unit]
+        setup <- WebSocketSetup.make(inputClosed.update(_ + 1), 250.millis, Option.when(managed)(stopped))
+        admitted <- setup.prepare(() => released.succeed(()).unit)
+        _ <- released.await
+        attached <- setup.attach
+        closed <- inputClosed.get
+      } yield (admitted, attached, closed)
+      check(program, (true, false, 1))
+    }
+  }
+
+  it should "release a prepared upgrade on shutdown even when setup was masked" in {
     val program = for {
-      inputClosed <- Ref.make(0)
+      stopped <- Promise.make[Nothing, Unit]
       released <- Promise.make[Nothing, Unit]
-      setup <- WebSocketSetup.make(inputClosed.update(_ + 1), 50.millis)
-      admitted <- setup.prepare(() => released.succeed(()).unit)
+      inputs <- Ref.make(0)
+      releases <- Ref.make(0)
+      setup <- WebSocketSetup.make(inputs.update(_ + 1), 1.hour, Some(stopped)).uninterruptible
+      admitted <- setup.prepare(() => releases.update(_ + 1) *> released.succeed(()).unit)
+      _ <- stopped.succeed(())
       _ <- released.await
       attached <- setup.attach
-      closed <- inputClosed.get
-    } yield (admitted, attached, closed)
-    check(program, (true, false, 1))
+      _ <- setup.abandon
+      closed <- inputs.get
+      count <- releases.get
+    } yield (admitted, attached, closed, count)
+    check(program, (true, false, 1, 1))
   }
 
   it should "reject duplicate preparation without replacing the retained response" in {
@@ -59,11 +80,11 @@ final class WebSocketSetupSpec extends AnyFlatSpec with Matchers {
     check(program, (false, false, 1))
   }
 
-  it should "transfer ownership to the handler without releasing its active session" in {
+  it should "cancel the deadline on transfer after masked setup without releasing the active session" in {
     val program = for {
       inputClosed <- Ref.make(0)
       releases <- Ref.make(0)
-      setup <- WebSocketSetup.make(inputClosed.update(_ + 1), 10.seconds)
+      setup <- WebSocketSetup.make(inputClosed.update(_ + 1), 10.seconds).uninterruptible
       admitted <- setup.prepare(() => releases.update(_ + 1))
       attached <- setup.attach
       _ <- setup.abandon
