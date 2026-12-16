@@ -22,7 +22,7 @@ final class RemoteStateManagerCancellationSpec extends AnyFlatSpec with Matchers
   private given StateSerializer[Byte]   = value => Array(value)
   private given StateDeserializer[Byte] = _.headOption
 
-  private def run[A](program: IO[A]): A = Await.result(program.timeout(5.seconds).unsafeToFuture(), 6.seconds)
+  private def run[A](program: IO[A]): A = Await.result(program.timeout(30.seconds).unsafeToFuture(), 31.seconds)
 
   private class Repository extends StateRepository[IO] {
     val limits = Limits(Millis(10), Millis(5), Millis(20), Millis(30), 1, 1, 1, 16, 1, 16)

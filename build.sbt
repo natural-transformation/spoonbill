@@ -413,9 +413,10 @@ lazy val ce2 = project
   .settings(commonSettings*)
   .settings(
     normalizedName                         := "spoonbill-ce2",
+    Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "remote-state-manager-tests",
     libraryDependencies += "org.typelevel" %% "cats-effect" % ce2Version
   )
-  .dependsOn(effect)
+  .dependsOn(effect, spoonbill % "test->compile")
 
 lazy val ce3 = project
   .in(interop / "ce3")
@@ -435,12 +436,13 @@ lazy val monix = project
   .settings(commonSettings*)
   .settings(
     normalizedName := "spoonbill-monix",
+    Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "remote-state-manager-tests",
     libraryDependencies ++= List(
       "io.monix" %% "monix-eval"      % monixVersion,
       "io.monix" %% "monix-execution" % monixVersion
     )
   )
-  .dependsOn(effect)
+  .dependsOn(effect, spoonbill % "test->compile")
 
 lazy val zio = project
   .in(interop / "zio")

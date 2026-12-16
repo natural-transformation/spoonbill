@@ -385,10 +385,10 @@ tokens, even after payload deletion or restart.
 An `Unknown` result leaves the outcome unresolved. A receipt that says
 `Rejected(Expired)` or `Rejected(Cancelled)` proves the command never
 applied. Cancelling the caller alone gives no such guarantee. If a node
-mutation times out, is interrupted, or reports an error after it may
-have committed, the cell becomes **uncertain**. Block further node
-mutations and authoritative reads through that cell. The service can
-still release the owner directly at the store. Resolve or retry the
+mutation ends without a definitive answer after submission, including
+after any bounded retry, the cell becomes **uncertain**. Block further
+node mutations and authoritative reads through that cell. The service
+can still release the owner directly at the store. Resolve or retry the
 same conditional command. Never repeat it with a new operation id. If outcome
 resolution cannot complete, report the failure, retire the handle and
 keep its cleanup obligation until release or epoch loss. A permitted
@@ -432,6 +432,12 @@ must name the exact revision sent with that read. A delayed reply may
 answer its original caller from that revision, but cannot move the cache
 backwards. A previously returned snapshot remains usable after retirement.
 
+[StateEditMachine](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/StateEditMachine.scala)
+decides admission, turn order, retry, cache updates, reconciliation and
+retirement. The manager publishes each decision under the same lock as
+its callback registrations. It runs callbacks, application codecs and
+repository calls outside the lock.
+
 One edit at a time validates the current revision, prepares its command,
 and waits for the commit response. Up to `maxQueued` further edits can
 wait in arrival order. A full queue returns `Capacity`. Only the grant
@@ -440,14 +446,20 @@ context. A cancelled waiter gives up its slot. Dispatching the next grant
 asynchronously keeps a slow serializer off the completing writer's thread.
 
 Admission alone cannot change a page. Before calling `commit`, the manager
-records the exact operation id and expected revision. A confirmed change
-advances the revision once. A definitive rejection fails the edit without
-retrying over a peer's state. If a submitted edit fails or is cancelled
-before a definitive answer, the manager clears its cache and exposes its
-operation id through `uncertain`. Both handles refuse new work and queued
-edits fail.
-A finalizer that runs early prevents a late admission from submitting a
-command. The repository still fences a commit that was already submitted.
+records the exact operation id and expected revision. If the call throws
+or fails its effect, the same turn can retry `commit` once with that id.
+The retry keeps the original deadline, skips serialization and admission,
+and retrieves the receipt if the first attempt applied. This lets a short
+lock timeout or lost reply resolve within the edit. The writer and its
+queue may wait through two call timeouts. A definitive rejection, an
+unexpected result or a cancelled turn never triggers a retry.
+
+A confirmed change advances the revision once. If neither attempt gives
+a definitive answer, the caller is interrupted after submission, or the
+reply has the wrong revision, the manager clears its cache and exposes
+the operation id through `uncertain`. Both handles refuse new work and
+queued edits fail. An early finalizer prevents late admission or retry.
+The repository still fences an attempt that was already submitted.
 
 Call `reconcile(id)` on the same cell. The repository's atomic `cancel`
 returns the original result if commit won, or cancels an outstanding command
@@ -1223,12 +1235,16 @@ refusals and check isolation certification.
 The [two-process test](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresStateProcessSpec.scala)
 recovers a committed edit through its receipt and checks that the original
 writer loses access after another acquisition.
-The [remote manager tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/RemoteStateManagerSpec.scala)
+The [edit machine tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/StateEditMachineSpec.scala)
+check turn ownership, the retry limit, queue wakeups and revision ordering
+without an executor. The [remote manager tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/RemoteStateManagerSpec.scala)
 hold admission, commit and read replies independently. They verify
 bounded edit ordering, stale replies, immutable snapshots and release
-on both sides of a commit. The JDBC cases simulate connection failure
-before and after submission and verify the resulting revision from a peer.
-[Cats Effect cancellation](../interop/ce3/src/test/scala/spoonbill/state/ownership/RemoteStateManagerCancellationSpec.scala)
+on both sides of a commit. The JDBC cases force a lock timeout, lose one
+or both replies and verify the resulting revision from a peer.
+[Cats Effect 2 and Monix](../misc/remote-state-manager-tests/RemoteStateManagerCancellationChecks.scala)
+exercise late commits that outlive their cancellation finalizers.
+[Cats Effect 3 cancellation](../interop/ce3/src/test/scala/spoonbill/state/ownership/RemoteStateManagerCancellationSpec.scala)
 and [ZIO interruption](../interop/zio2/src/test/scala/spoonbill/state/ownership/RemoteStateManagerInterruptionSpec.scala)
 cover cancelled waiters, early finalization, replay and interrupted
 reconciliation with caller-local context.
@@ -1348,7 +1364,9 @@ release. A final retirement must eventually release ownership or lose it
 through epoch expiry. Before selecting defaults, measure render latency
 and renewal write rate as view and instance counts vary independently.
 Measure contention between renewal and concurrent writes, and the time
-to reclaim all rows after one instance expires.
+to reclaim all rows after one instance expires. Count owner checks,
+snapshot transfers on cold reads, admissions and commit attempts
+separately. Include queue latency when a commit needs its second attempt.
 
 ### Implementation validation in the repository Nix shell
 

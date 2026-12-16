@@ -39,7 +39,11 @@ class RemoteStateManagerSpec extends AnyFlatSpec with Matchers {
     val cell = new RemoteStateManager[Future](this, claim, maxQueued = 2)
     val manager = cell.manager
     val attached = cell.attachedManager
-    def admit(command: Command): Future[Either[Rejection, OperationId]] = db.admit(command)
+    val admissions = new AtomicLong()
+    def admit(command: Command): Future[Either[Rejection, OperationId]] = {
+      admissions.incrementAndGet()
+      db.admit(command)
+    }
     def commit(id: OperationId): Future[Result] = db.commit(id)
     def cancel(id: OperationId): Future[Result] = db.cancel(id)
     def resolve(id: OperationId): Future[Result] = db.resolve(id)
@@ -51,8 +55,12 @@ class RemoteStateManagerSpec extends AnyFlatSpec with Matchers {
   private class Delayed extends Fixture {
     val entered = Promise[OperationId]()
     val reply = Promise[Result]()
-    override def commit(id: OperationId): Future[Result] =
-      if (entered.trySuccess(id)) reply.future else db.commit(id)
+    val commits = new AtomicLong()
+    override def commit(id: OperationId): Future[Result] = {
+      commits.incrementAndGet()
+      // A failure loses both replies for this operation. Later edits get their own receipts.
+      if (entered.trySuccess(id) || id == this.id) reply.future else db.commit(id)
+    }
     def id: OperationId = await(entered.future)
   }
 
@@ -188,11 +196,37 @@ class RemoteStateManagerSpec extends AnyFlatSpec with Matchers {
     f.send(Write(f.claim.owner, 1L, root, Vector[Byte](3))) shouldBe Changed(2)
     f.reply.success(await(f.db.commit(id)))
     refused(write, Rejection.Stale)
+    f.commits.get() shouldBe 1L
     f.cell.uncertain shouldBe None
     f.value() shouldBe List(3)
   }
 
-  "An ambiguous commit" should "fence queued edits and in-flight reads until the original id is settled" in {
+  "An ambiguous commit" should "recover a lost reply using the same id without encoding or admitting again" in {
+    val attempts = collection.mutable.ArrayBuffer.empty[OperationId]
+    var encodings = 0
+    val f = new Fixture {
+      override def commit(id: OperationId): Future[Result] = {
+        attempts += id
+        if (attempts.size == 1) {
+          await(db.commit(id))
+          Future.failed(new IllegalStateException("lost reply"))
+        } else db.commit(id)
+      }
+    }
+    await(f.manager.write(root, "edit")(using _ => {
+      encodings += 1
+      Array[Byte](2)
+    }))
+    encodings shouldBe 1
+    f.admissions.get() shouldBe 1L
+    attempts should have size 2
+    attempts.last shouldBe attempts.head
+    f.cell.uncertain shouldBe None
+    f.value() shouldBe List(2)
+    await(f.db.read(f.claim.owner, Some(2))) shouldBe ReadResult.Unchanged(2)
+  }
+
+  it should "fence queued edits and in-flight reads until the original id is settled" in {
     val delayedRead = Promise[ReadResult]()
     val f = new Delayed {
       private var delay = true
@@ -211,6 +245,7 @@ class RemoteStateManagerSpec extends AnyFlatSpec with Matchers {
     await(f.db.commit(id)) shouldBe Changed(2)
     f.reply.failure(cause)
     val failure = intercept[RemoteStateManager.Uncertain](await(edit))
+    f.commits.get() shouldBe 2L
     failure.operation shouldBe id
     failure.getCause should be theSameInstanceAs cause
     delayedRead.success(ReadResult.Unchanged(1))
@@ -227,6 +262,33 @@ class RemoteStateManagerSpec extends AnyFlatSpec with Matchers {
     refused(f.cell.reconcile(id), Rejection.Stale)
     f.value() shouldBe List(2)
     await(f.db.read(f.claim.owner, Some(2))) shouldBe ReadResult.Unchanged(2)
+  }
+
+  it should "reject a snapshot older than a reconciled edit" in {
+    var stale = false
+    val f = new Delayed {
+      override def read(owner: Owner, cached: Option[Long]): Future[ReadResult] =
+        if (stale) Future.successful(ReadResult.Snapshot(1, Map(root -> Vector[Byte](1))))
+        else db.read(owner, cached)
+    }
+    val write = f.manager.write(root, Array[Byte](2))
+    val id = f.id
+    await(f.db.commit(id)) shouldBe Changed(2)
+    f.reply.failure(new IllegalStateException("lost reply"))
+    intercept[RemoteStateManager.Uncertain](await(write))
+    await(f.cell.reconcile(id)) shouldBe Changed(2)
+    stale = true
+    intercept[IllegalStateException](await(f.attached.snapshot))
+  }
+
+  it should "keep an edit uncertain without retrying a commit answer for the wrong revision" in {
+    val f = new Delayed
+    val write = f.manager.write(root, Array[Byte](2))
+    val id = f.id
+    f.reply.success(Changed(9))
+    intercept[RemoteStateManager.Uncertain](await(write)).operation shouldBe id
+    f.commits.get() shouldBe 1L
+    f.cell.uncertain shouldBe Some(id)
   }
 
   it should "ignore an old reconciliation reply while another edit is uncertain" in {
@@ -298,7 +360,58 @@ class RemoteStateManagerSpec extends AnyFlatSpec with Matchers {
     f.send(Release(f.claim.owner, Discard)) shouldBe Released
   }
 
-  "Retirement" should "prevent submission when the admission reply arrives late" in {
+  for (duringCommit <- List(false, true)) {
+    val operation = if (duringCommit) "commit" else "read"
+    "Ownership loss" should s"stop both handles from consulting the store after a lost $operation" in {
+      var reads = 0
+      val f = new Fixture {
+        override def read(owner: Owner, cached: Option[Long]): Future[ReadResult] = {
+          reads += 1
+          db.read(owner, cached)
+        }
+        override def commit(id: OperationId): Future[Result] = {
+          send(Release(claim.owner, Discard))
+          db.commit(id)
+        }
+      }
+      if (!duringCommit) f.send(Release(f.claim.owner, Discard)) shouldBe Released
+      refused(if (duringCommit) f.manager.delete(root) else f.manager.snapshot, Rejection.Lost)
+      refused(f.attached.snapshot, Rejection.Lost)
+      reads shouldBe 1
+    }
+  }
+
+  "Retirement" should "prevent admission when the serializer returns after retirement" in {
+    val f = new Fixture
+    val write = f.manager.write(root, "edit")(using _ => {
+      f.cell.retire()
+      Array[Byte](2)
+    })
+    refused(write, Rejection.Lost)
+    f.admissions.get() shouldBe 0L
+  }
+
+  it should "withhold a value decoded after retirement" in {
+    val f = new Fixture
+    val read = f.attached.read[Byte](root)(using bytes => {
+      f.cell.retire()
+      bytes.headOption
+    })
+    refused(read, Rejection.Lost)
+  }
+
+  it should "prevent a retry when the first commit fails after retirement" in {
+    val f = new Delayed
+    val write = f.manager.delete(root)
+    val id = f.id
+    f.cell.retire()
+    f.reply.failure(new IllegalStateException("lost reply"))
+    refused(write, Rejection.Lost)
+    f.commits.get() shouldBe 1L
+    await(f.db.resolve(id)) shouldBe Pending
+  }
+
+  it should "prevent submission when the admission reply arrives late" in {
     val admission = Promise[Either[Rejection, OperationId]]()
     val issued = Promise[OperationId]()
     val f = new Fixture {

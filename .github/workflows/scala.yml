@@ -39,12 +39,12 @@ jobs:
           'set Global / concurrentRestrictions += Tags.limit(Tags.Test, 1)' \
           compile 'Test / compile' testFull
 
-    - name: Verify guarded and snapshot cancellation on Cats Effect 3.5.7
+    - name: Verify guarded, snapshot and remote state cancellation on Cats Effect 3.5.7
       run: |
         env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --command \
           sbt --batch --supershell=false -Dsbt.server.autostart=false \
           'set ce3 / dependencyOverrides += "org.typelevel" %% "cats-effect" % "3.5.7"' \
-          'ce3/testOnly spoonbill.server.internal.services.Guarded*CancellationSpec spoonbill.snapshot.ProjectedSnapshotCancellationSpec'
+          'ce3/testOnly spoonbill.server.internal.services.Guarded*CancellationSpec spoonbill.snapshot.ProjectedSnapshotCancellationSpec spoonbill.state.ownership.RemoteStateManagerCancellationSpec'
 
     - name: Verify that co-installable modules share no package
       run: |

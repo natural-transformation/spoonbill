@@ -1,0 +1,112 @@
+package spoonbill.state.ownership
+
+import avocet.Id
+import java.util.UUID
+import org.scalatest.flatspec.AnyFlatSpec
+import org.scalatest.matchers.should.Matchers
+import StateEditMachine.*
+import StateEditMachine.Failure.*
+import StorageProtocol.*
+import ReadResult.Snapshot
+
+class StateEditMachineSpec extends AnyFlatSpec with Matchers {
+  private val store = StoreId(new UUID(1, 2))
+  private val edit = Submission(OperationId(store, 1), 5)
+  private val other = Submission(OperationId(store, 2), 5)
+  private val row: Snapshot = Snapshot(5, Map(Id.TopLevel -> Vector[Byte](1)))
+  private val idle = initial(5).observe(Read(5, None), row).state
+  private val first = new Turn
+  private val second = new Turn
+  private val third = new Turn
+  private val editing = idle.enter(first, finished = false, maxQueued = 0).state
+  private val queued = editing.enter(second, false, 2).state.enter(third, false, 2).state
+  private val submitted = queued.submit(first, edit).state
+  private val retried = submitted.retry(first, edit).state
+  private val blocked = retried.finish(first).state
+  private val retired = queued.retire.state
+  private val lost = Left(Refused(Rejection.Lost))
+  private val uncertain = Left(Uncertain(edit.id))
+
+  "Admission" should "skip a cancelled turn without granting or releasing a different turn" in {
+    idle.enter(first, true, 0) shouldBe Step(idle, Left(Refused(Rejection.Cancelled)))
+    queued.enter(new Turn, false, 2).answer shouldBe Left(Refused(Rejection.Capacity))
+    queued.finish(first).wake shouldBe Vector(second -> Right(()))
+    val cancel = queued.finish(second)
+    cancel.wake shouldBe empty
+    val grant = cancel.state.finish(first)
+    grant.wake shouldBe Vector(third -> Right(()))
+    grant.state.preparing(third) shouldBe Right(())
+    grant.state.submit(first, edit).answer shouldBe Left(Refused(Rejection.Cancelled))
+    grant.state.finish(first) shouldBe Step(grant.state, Right(()))
+  }
+
+  "A submission" should "allow one retry by exactly its holder and keep the queue until finish" in {
+    submitted.retry(first, edit).answer shouldBe Right(())
+    retried.retry(first, edit) shouldBe Step(retried, uncertain)
+    for (state <- List(submitted, retried)) {
+      for ((turn, command) <- List(first -> other, second -> edit)) {
+        state.retry(turn, command) shouldBe Step(state, Left(Refused(Rejection.Cancelled)))
+        state.answer(turn, command, Result.Changed(6), Map.empty) shouldBe
+          Step(state, Left(Refused(Rejection.Cancelled)))
+      }
+      val changed = state.answer(first, edit, Result.Changed(6), Map.empty)
+      changed.answer shouldBe Right(())
+      changed.state.cache shouldBe Some(Snapshot(6, Map.empty))
+      val stale = state.answer(first, edit, Result.Rejected(Rejection.Stale), Map.empty)
+      stale.answer shouldBe Left(Refused(Rejection.Stale))
+      for (settled <- List(changed, stale)) {
+        settled.wake shouldBe empty
+        settled.state.finish(first).wake shouldBe Vector(second -> Right(()))
+      }
+    }
+  }
+
+  it should "block both handles and wake all waiters if interrupted on either attempt" in {
+    for (state <- List(submitted, retried)) {
+      val stop = state.finish(first)
+      stop.wake shouldBe Vector(second -> uncertain, third -> uncertain)
+      stop.state shouldBe blocked
+    }
+    blocked.cache shouldBe None
+    blocked.reconcile(other.id, Result.Unknown).answer shouldBe Left(Refused(Rejection.Stale))
+    blocked.reconcile(edit.id, Result.Pending) shouldBe Step(blocked, uncertain)
+    blocked.reconcile(edit.id, Result.Unknown).state shouldBe retired
+    val confirmed = blocked.reconcile(edit.id, Result.Changed(6)).state
+    confirmed.beginRead shouldBe Right(Read(6, None))
+    confirmed.observe(Read(6, None), row).answer shouldBe Left(InvalidSnapshot)
+    confirmed.reconcile(edit.id, Result.Unknown).answer shouldBe Left(Refused(Rejection.Stale))
+  }
+
+  "Closed phases" should "refuse new work and late continuations without moving the cache or the queue" in {
+    for ((state, refusal) <- List(blocked -> uncertain, retired -> lost)) {
+      state.beginRead shouldBe refusal
+      state.enter(second, false, 1) shouldBe Step(state, refusal)
+      state.submit(first, edit) shouldBe Step(state, refusal)
+      state.retry(first, edit) shouldBe Step(state, refusal)
+      state.answer(first, edit, Result.Changed(6), Map.empty) shouldBe Step(state, refusal)
+      state.observe(Read(5, Some(row)), ReadResult.Unchanged(5)) shouldBe Step(state, refusal)
+      state.finish(first) shouldBe Step(state, Right(()))
+      state.retire shouldBe Step(retired, Right(()))
+    }
+    retired.reconcile(edit.id, Result.Changed(6)) shouldBe Step(retired, lost)
+  }
+
+  "Ownership loss" should "permanently retire the cell and fail the whole queue from any active phase" in {
+    for (state <- List(queued, submitted, retried)) {
+      val pending = Vector(second -> lost, third -> lost)
+      state.retire shouldBe Step(retired, Right(()), pending)
+      state.observe(Read(5, None), ReadResult.Lost) shouldBe Step(retired, lost, pending)
+    }
+    submitted.answer(first, edit, Result.Rejected(Rejection.Lost), Map.empty) shouldBe
+      Step(retired, lost, Vector(second -> lost, third -> lost))
+  }
+
+  "An overlapping read" should "return the pinned bytes without rolling back a newer observation" in {
+    val later: Snapshot = Snapshot(7, Map.empty)
+    val advanced = submitted.observe(Read(5, Some(row)), later).state
+    val confirmed = advanced.answer(first, edit, Result.Changed(6), row.nodes).state
+    val slow = confirmed.observe(Read(5, Some(row)), ReadResult.Unchanged(5))
+    slow.answer shouldBe Right(row)
+    slow.state.beginRead shouldBe Right(Read(7, Some(later)))
+  }
+}

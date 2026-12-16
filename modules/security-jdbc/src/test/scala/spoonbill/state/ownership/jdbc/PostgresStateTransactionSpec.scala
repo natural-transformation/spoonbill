@@ -3,12 +3,12 @@ package spoonbill.state.ownership.jdbc
 import avocet.Id
 import java.sql.{Connection, PreparedStatement, SQLException}
 import java.util.UUID
-import java.util.concurrent.Executors
+import java.util.concurrent.{CopyOnWriteArrayList, Executors}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import javax.sql.DataSource
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import scala.util.Using
 import spoonbill.Qsid
@@ -214,7 +214,55 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
       }
     }
 
-    "A remote manager" should s"reconcile a lost JDBC reply and validate peer changes (submitted=$after)" in {
+    val failureMode = if (after) "a lost JDBC reply" else "a PostgreSQL lock timeout"
+    "A remote manager" should s"retry the same operation once after $failureMode" in {
+      given StateSerializer[Byte] = value => Array(value)
+      Using.resource(new StateDatabase()) { db =>
+        val peer = open(db)
+        val claim = peer.claim()
+        val fault = new Fault(db, after = true)
+        val timed = proxy(classOf[DataSource], db.source) {
+          case ("getConnection", acquire) =>
+            val connection = acquire().asInstanceOf[Connection]
+            Using.resource(connection.createStatement())(_.execute("SET lock_timeout = '100ms'"))
+            connection
+        }
+        val writer = PostgresStateRepository.open(if (after) fault.source else timed, peer.store)
+        val worker = Executors.newSingleThreadExecutor()
+        try {
+          val context = ExecutionContext.fromExecutor(worker)
+          val client = peer.client[Future](context)
+          val attempts = new CopyOnWriteArrayList[OperationId]()
+          val first = Promise[Result]()
+          val repository = new StateRepository[Future] {
+            export client.{admit, cancel, expiredCandidates, limits, read, resolve}
+            def commit(id: OperationId): Future[Result] = {
+              attempts.add(id)
+              if (attempts.size() > 1) client.commit(id)
+              else first.completeWith(Future {
+                if (after) {
+                  fault.armed.set(true)
+                  writer.commit(id)
+                } else withStoreLock(db, peer.store)(_ => writer.commit(id))
+              }(context)).future
+            }
+          }
+          val remote = new RemoteStateManager[Future](repository, claim, maxQueued = 1)
+          Await.result(remote.manager.write[Byte](Id.TopLevel, 2), 10.seconds)
+          val error = intercept[PostgresStateRepository.Failure](Await.result(first.future, 10.seconds))
+          error.unresolved shouldBe after
+          if (!after) error.getCause.asInstanceOf[SQLException].getSQLState shouldBe "55P03"
+          attempts.size() shouldBe 2
+          attempts.get(1) shouldBe attempts.get(0)
+          remote.uncertain shouldBe None
+          peer.resolve(attempts.get(0)) shouldBe Changed(claim.revision + 1)
+          peer.read(claim.owner, None) shouldBe
+            ReadResult.Snapshot(claim.revision + 1, Map(Id.TopLevel -> Vector[Byte](2)))
+        } finally worker.shutdownNow()
+      }
+    }
+
+    "A remote manager" should s"reconcile two lost JDBC replies and validate peer changes (submitted=$after)" in {
       given StateSerializer[Byte] = value => Array(value)
       given StateDeserializer[Byte] = _.headOption
       def await[A](future: Future[A]): A = Await.result(future, 10.seconds)
@@ -229,10 +277,10 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
             .client[Future](ExecutionContext.fromExecutor(worker))
           val repository = new StateRepository[Future] {
             export client.{admit, cancel, expiredCandidates, limits, read, resolve}
-            private val first = new AtomicBoolean(true)
+            private val attempts = new AtomicInteger()
             def commit(id: OperationId): Future[Result] = {
-              // Let validation and admission finish before dropping the first commit reply.
-              if (first.getAndSet(false)) fault.armed.set(true)
+              // Drop both replies for this edit, allowing later edits through.
+              if (attempts.incrementAndGet() <= 2) fault.armed.set(true)
               client.commit(id)
             }
           }
