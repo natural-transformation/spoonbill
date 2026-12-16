@@ -37,7 +37,7 @@ object JdbcIsolation {
   }
 
   /** True when transactions on `source` may skip the isolation setter. */
-  private[jdbc] def certified(source: DataSource): Boolean = source.isInstanceOf[ReadCommittedOnCheckout]
+  private[spoonbill] def certified(source: DataSource): Boolean = source.isInstanceOf[ReadCommittedOnCheckout]
 
   /**
    * A delegating source whose only behavior is its type, the certification.

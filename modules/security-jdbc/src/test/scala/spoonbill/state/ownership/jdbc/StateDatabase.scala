@@ -1,5 +1,6 @@
 package spoonbill.state.ownership.jdbc
 
+import java.lang.reflect.{InvocationTargetException, Proxy}
 import java.net.URI
 import java.util.UUID
 import javax.sql.DataSource
@@ -8,6 +9,15 @@ import org.scalatest.Assertions.cancel
 import scala.util.Using
 
 private[jdbc] object StateDatabase {
+  def proxy[A <: AnyRef](kind: Class[A], target: A)(
+    change: PartialFunction[(String, () => AnyRef), AnyRef]
+  ): A = kind.cast(Proxy.newProxyInstance(kind.getClassLoader, Array(kind), (_, method, args) => {
+    def invoke(): AnyRef =
+      try method.invoke(target, Option(args).getOrElse(Array.empty[AnyRef])*)
+      catch { case error: InvocationTargetException => throw error.getCause }
+    change.applyOrElse((method.getName, () => invoke()), (_: (String, () => AnyRef)) => invoke())
+  }))
+
   def source(schema: String): DataSource = {
     val url = sys.env("SPOONBILL_JDBC_TEST_URL")
     val host = URI.create(url.stripPrefix("jdbc:")).getHost

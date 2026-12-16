@@ -1,11 +1,10 @@
 package spoonbill.state.ownership.jdbc
 
 import avocet.Id
-import java.lang.reflect.{InvocationTargetException, Proxy}
 import java.sql.{Connection, PreparedStatement, SQLException}
 import java.util.UUID
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import javax.sql.DataSource
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -17,6 +16,7 @@ import spoonbill.state.ownership.StorageProtocol.*
 import spoonbill.state.ownership.StorageProtocol.Command.*
 import spoonbill.state.ownership.StorageProtocol.Result.*
 import spoonbill.state.ownership.StorageProtocol.Retention.*
+import StateDatabase.proxy
 
 class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
   private val limits = Limits(Millis(10), Millis(5), Millis(30), Millis(60), 2, 2, 2, 16, 5, 64)
@@ -37,10 +37,8 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  // Put the request behind a real lock, then advance the SQL clock while
-  // PostgreSQL confirms it is waiting. No client-side delay establishes order.
-  private def blocked[A](db: StateDatabase, store: StoreId, until: Long)(start: => Future[A]): A = {
-    val result = Using.resource(db.source.getConnection) { lock =>
+  private def withStoreLock[A](db: StateDatabase, store: StoreId)(body: Connection => A): A =
+    Using.resource(db.source.getConnection) { lock =>
       lock.setAutoCommit(false)
       try {
         val sql = "SELECT 1 FROM spoonbill_state_store WHERE store_id = ? FOR UPDATE"
@@ -48,18 +46,25 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
           q.setObject(1, store.value)
           Using.resource(q.executeQuery())(_.next()) shouldBe true
         }
-        val waiting = start
-        val bound = 8.seconds.fromNow
-        Using.resource(lock.createStatement()) { query =>
-          def isBlocked: Boolean = Using.resource(query.executeQuery(
-            "SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
-          )) { rows => rows.next() && rows.getBoolean(1) }
-          Iterator.continually(isBlocked).takeWhile(_ => bound.hasTimeLeft() && !waiting.isCompleted)
-            .find(identity) shouldBe Some(true)
-        }
-        db.at(until)
-        waiting
+        body(lock)
       } finally lock.rollback()
+    }
+
+  // Put the request behind a real lock, then advance the SQL clock while
+  // PostgreSQL confirms it is waiting. No client-side delay establishes order.
+  private def blocked[A](db: StateDatabase, store: StoreId, until: Long)(start: => Future[A]): A = {
+    val result = withStoreLock(db, store) { lock =>
+      val waiting = start
+      val bound = 8.seconds.fromNow
+      Using.resource(lock.createStatement()) { query =>
+        def isBlocked: Boolean = Using.resource(query.executeQuery(
+          "SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+        )) { rows => rows.next() && rows.getBoolean(1) }
+        Iterator.continually(isBlocked).takeWhile(_ => bound.hasTimeLeft() && !waiting.isCompleted)
+          .find(identity) shouldBe Some(true)
+      }
+      db.at(until)
+      waiting
     }
     Await.result(result, 10.seconds)
   }
@@ -111,14 +116,66 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  private def proxy[A <: AnyRef](kind: Class[A], target: A)(
-    change: PartialFunction[(String, () => AnyRef), AnyRef]
-  ): A = kind.cast(Proxy.newProxyInstance(kind.getClassLoader, Array(kind), (_, method, args) => {
-    def invoke(): AnyRef =
-      try method.invoke(target, Option(args).getOrElse(Array.empty[AnyRef])*)
-      catch { case error: InvocationTargetException => throw error.getCause }
-    change.applyOrElse((method.getName, () => invoke()), (_: (String, () => AnyRef)) => invoke())
-  }))
+  // Interleave another client's work after the short clock/owner check.
+  // The actual transfer must finish while that other client holds the lock.
+  private def transfer[A](db: StateDatabase, store: StoreId)(between: => Unit)(
+    call: PostgresStateRepository => A
+  ): A = {
+    val queries = new AtomicInteger()
+    val source = proxy(classOf[DataSource], db.source) {
+      case ("getConnection", acquire) => proxy(classOf[Connection], acquire().asInstanceOf[Connection]) {
+        case ("prepareStatement", prepare) =>
+          proxy(classOf[PreparedStatement], prepare().asInstanceOf[PreparedStatement]) {
+            case ("executeQuery", execute) if queries.incrementAndGet() == 2 =>
+              between
+              withStoreLock(db, store)(_ => execute())
+          }
+      }
+    }
+    val reader = PostgresStateRepository.open(source, store)
+    queries.set(0)
+    val result = call(reader)
+    queries.get() shouldBe 2
+    result
+  }
+
+  "A snapshot transfer" should "return the revision and nodes of the same intervening edit" in {
+    Using.resource(new StateDatabase()) { db =>
+      val repo = open(db)
+      val claim = repo.claim()
+      val child = Id("1_2")
+      val edit = Vector[Byte](2)
+      val snapshot = transfer(db, repo.store) {
+        repo.send(Write(claim.owner, claim.revision, child, edit)) shouldBe Changed(claim.revision + 1)
+      }(_.read(claim.owner, None))
+      snapshot shouldBe ReadResult.Snapshot(claim.revision + 1, Map(Id.TopLevel -> initial, child -> edit))
+    }
+  }
+
+  it should "refuse the old acquisition after recovery within the same epoch" in {
+    Using.resource(new StateDatabase()) { db =>
+      val repo = open(db)
+      val claim = repo.claim()
+      val snapshot = transfer(db, repo.store) {
+        repo.send(Release(claim.owner, KeepFor(Millis(5)))) shouldBe Released
+        repo.send(Recover(claim.owner.lease, claim.owner.page, Discard)) shouldBe a[Claimed]
+      }(_.read(claim.owner, None))
+      snapshot shouldBe ReadResult.Lost
+    }
+  }
+
+  it should "observe lease expiry recorded by a concurrent sweep before transferring any nodes" in {
+    Using.resource(new StateDatabase()) { db =>
+      val repo = open(db)
+      val claim = repo.claim()
+      val snapshot = transfer(db, repo.store) {
+        db.at(10)
+        transfer(db, repo.store)(())(_.expiredCandidates(1)) shouldBe
+          List(ExpiryCandidate.Owned(claim.owner, claim.revision, 10))
+      }(_.read(claim.owner, None))
+      snapshot shouldBe ReadResult.Lost
+    }
+  }
 
   // Drop the reply either side of the real JDBC call. A network failure
   // alone cannot tell the caller which of these outcomes to expect.
@@ -227,6 +284,48 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
       val error = intercept[PostgresStateRepository.Failure](PostgresStateRepository.create(fault.source, limits))
       error.unresolved shouldBe true
       PostgresStateRepository.open(db.source, error.store).limits shouldBe limits
+    }
+  }
+
+  "An expiry sweep" should "exclude due pages of another store in the same schema" in {
+    Using.resource(new StateDatabase()) { db =>
+      val repo = open(db)
+      val other = open(db)
+      val token = other.send(Reserve(pageKey)).asInstanceOf[Reserved].render
+      db.at(5)
+      other.expiredCandidates(1) shouldBe List(ExpiryCandidate.Rendering(token, 5))
+      repo.expiredCandidates(1) shouldBe empty
+    }
+  }
+
+  "Stored receipts" should "drop command bytes on settlement and expiry while keeping the outcomes" in {
+    Using.resource(new StateDatabase()) { db =>
+      val repo = open(db)
+      val claim = repo.claim()
+      val edit = Vector[Byte](2, 3)
+      def write(): OperationId = repo.queue(Write(claim.owner, claim.revision, Id.TopLevel, edit))
+      def payload(id: OperationId): Option[Vector[Byte]] = Using.resource(db.source.getConnection) { connection =>
+        val sql = "SELECT payload FROM spoonbill_state_operation WHERE store_id = ? AND operation_id = ?"
+        Using.resource(connection.prepareStatement(sql)) { query =>
+          query.setObject(1, id.store.value)
+          query.setLong(2, id.value)
+          Using.resource(query.executeQuery()) { rows =>
+            rows.next() shouldBe true
+            Option(rows.getBytes(1)).map(_.toVector)
+          }
+        }
+      }
+
+      val applied = write()
+      val delayed = write()
+      payload(applied) shouldBe Some(edit)
+      repo.commit(applied) shouldBe Changed(claim.revision + 1)
+      payload(applied) shouldBe None
+      payload(delayed) shouldBe Some(edit)
+      db.at(limits.commitWithin.value)
+      repo.resolve(delayed) shouldBe Rejected(Rejection.Expired)
+      payload(delayed) shouldBe None
+      repo.resolve(applied) shouldBe Changed(claim.revision + 1)
     }
   }
 

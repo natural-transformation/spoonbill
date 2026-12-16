@@ -429,26 +429,50 @@ once with `PostgresStateRepository.initialize(connection)` in a fresh,
 dedicated schema. This explicit installation stays separate from the
 browser authentication migrations. Use a trusted, fixed search path for
 installation and all clients. Use a writable primary and a data source
-that supplies clean autocommit connections. Set finite pool, lock,
-statement and network timeouts appropriate to the deployment.
+that supplies clean autocommit connections. Only certify a pool with
+`JdbcIsolation.readCommittedOnCheckout` if every checkout establishes
+read committed isolation. Set finite pool, lock, statement and network
+timeouts. A statement timeout alone cannot reliably interrupt a server
+blocked sending results to a stalled client.
 
 Call `create(source, limits)` once per namespace and persist the returned
 `StoreId`. Each process calls `open(source, store)` to read those same
 limits. If creation loses its reply, the exception carries the proposed
-store id for reconciliation. Opening a missing store fails. Do not reset
-its counters or reuse its identity after restoring old data. The tables
-assume trusted writers using the adapter. Keep application permissions
-and browser authority separate from storage ownership.
+store id for reconciliation. A successful lookup with no committed row
+raises `Missing`. If creation might still be running, reconcile that same
+id after the attempt settles. A failed lookup is a separate `Failure`.
+The tables assume trusted writers using the adapter. Keep application
+permissions and browser authority separate from storage ownership.
+
+Preserve acknowledged commits and fence the old primary on failover.
+An asynchronous standby can be missing the latest operations. With
+`synchronous_commit = off`, even a primary crash can lose acknowledged
+commits. A stale restore or promotion can then reuse an operation id,
+epoch or generation and return an unrelated receipt. If continuity
+cannot be established, provision a fresh store id and invalidate the old
+handles before serving requests. Never reset a live namespace's counters.
 
 ### Ordering and reply loss
 
-Each repository call runs one autocommitted statement at read committed
-isolation. PostgreSQL takes the store row lock before sampling
-`clock_timestamp()`. This sample fixes the decision time inside the
-transaction, including for a request that waited past a deadline.
-A backwards sample fails the operation until the database clock reaches
-the last committed observation. Reads also advance that floor. The
-database can finish the transaction without another message from the JVM.
+PostgreSQL takes the store row lock before sampling `clock_timestamp()`.
+This sample fixes the decision time inside the transaction, including for
+a request that waited past a deadline. Reads also advance the persisted
+clock floor. A forward jump can expire leases and receipts immediately.
+If the clock is corrected backwards, time-dependent operations fail until
+it reaches that floor again. To resume sooner, retire the namespace and
+start a new store with fresh registrations and pages.
+
+Each mutation runs in one autocommitted statement. The store lock lasts
+through the statement, so a large result blocked on the network could
+hold up other instances' renewals. A read first checks the owner and
+returns only its revision under the lock. A lost owner or an exact cache
+hit ends the read. Otherwise a second statement on the same connection
+reads the revision and nodes in one committed snapshot without taking
+the store row lock. It rechecks the full owner and lease against the
+persisted clock floor. It can observe a newer edit, but a release,
+reacquisition or observed expiry gives `Lost`. Expiry discovery likewise
+advances the floor before a separate query returns the bounded hints.
+Keep batches small to limit client memory and transfer time.
 
 Admission stores the pending command, including the retained revision for
 recovery. Settlement takes only the operation id and the requested action.
@@ -459,6 +483,10 @@ There is no separate blob collector. Expiry uses the original lease
 deadline to calculate retention, even after a replacement registration.
 
 A lost admission reply can occupy a slot until its retry window ends.
+The adapter keeps the cause on `Failure`. A recognized PostgreSQL refusal
+during execution, such as a lock timeout or a backwards clock, leaves the
+session reusable. A transport, decoding or cleanup failure can follow a
+successful commit. Discard the uncertain connection and check the receipt.
 After an uncertain commit, use a fresh connection to resolve, cancel or
 retry the same operation id. A replay returns the recorded outcome without
 applying the command again. A result of `Unknown` leaves the outcome
@@ -467,9 +495,11 @@ page revisions intact.
 
 The store lock serializes decisions across keys in one namespace.
 Independent stores have separate locks. Candidate discovery bounds its
-output but can scan the store's pages. Capacity checks count records
-within a store or nodes within a page. Measure contention and sweep cost
-before choosing production limits.
+output but can scan the store's pages. Admission checks the oldest kept
+operation id against the high-water mark using the primary key. This works
+because ids are consecutive and the fixed windows expire in order.
+Other capacity checks count records within a store or nodes within a
+page. Measure contention and sweep cost before choosing production limits.
 
 ## In-memory repository
 
@@ -1127,7 +1157,12 @@ the [reference interpreter](../modules/spoonbill/src/test/scala/spoonbill/state/
 and [PostgreSQL clients](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresStateRepositorySpec.scala).
 The [transaction tests](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresStateTransactionSpec.scala)
 delay commits behind a database lock, lose replies, force a receipt update
-to fail and race two edits. The [two-process test](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresStateProcessSpec.scala)
+to fail and race two edits. They also interleave edits, expiry and recovery
+between the two read statements, and hold the store lock on another
+connection while the client fetches the data. The [failure tests](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresStateFailureSpec.scala)
+distinguish missing stores from failed lookups, exercise pool reuse after
+refusals and check isolation certification.
+The [two-process test](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresStateProcessSpec.scala)
 recovers a committed edit through its receipt and checks that the original
 writer loses access after another acquisition.
 The [index tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/StorageIndexSpec.scala)

@@ -1,7 +1,7 @@
 package spoonbill.state.ownership.jdbc
 
 import avocet.Id
-import java.sql.{Connection, PreparedStatement, ResultSet, Types}
+import java.sql.{Connection, PreparedStatement, ResultSet, SQLException, Types}
 import java.util.UUID
 import javax.sql.DataSource
 import scala.annotation.tailrec
@@ -10,7 +10,7 @@ import scala.util.Using
 import scala.util.control.NonFatal
 import spoonbill.core.security.ViewKey
 import spoonbill.effect.Effect
-import spoonbill.security.jdbc.JdbcTransactions
+import spoonbill.security.jdbc.{JdbcIsolation, JdbcTransactions}
 import spoonbill.state.ownership.StateRepository
 import spoonbill.state.ownership.StorageProtocol.*
 
@@ -18,8 +18,21 @@ private[spoonbill] object PostgresStateRepository {
   /** Resolve the original operation id on a fresh connection. For a lost
     * provisioning reply, open this store id before attempting a new creation.
     */
-  final class Failure(val store: StoreId, val unresolved: Boolean)
-      extends RuntimeException(if (unresolved) "Unresolved state transaction" else "State transaction failed")
+  final class Failure(val store: StoreId, val unresolved: Boolean, cause: Throwable)
+      extends RuntimeException(if (unresolved) "Unresolved state transaction" else "State transaction failed", cause)
+
+  /** The lookup succeeded and no committed row was visible for this store. */
+  final class Missing(val store: StoreId) extends RuntimeException("No such state store")
+
+  private final class Refused(val error: SQLException) extends RuntimeException(error)
+
+  // Only an execution error can establish that PostgreSQL refused this statement.
+  // A failure decoding rows or closing a statement can follow a successful commit.
+  private def execute[A](run: => A): A = try run catch {
+    case error: SQLException if Option(error.getSQLState).exists { code =>
+      code == "P0001" || code == "P0002" || code == "55P03" || code == "57014" || code.startsWith("42")
+    } => throw new Refused(error)
+  }
 
   /** The caller owns the connection, fresh schema and search path. */
   def initialize(connection: Connection): Unit = {
@@ -30,28 +43,44 @@ private[spoonbill] object PostgresStateRepository {
     ()
   }
 
-  // One autocommitted call lets PostgreSQL finish even if the submitting JVM
-  // pauses after execution. Never commit a borrowed transaction to enable this.
-  private def statement[A](source: DataSource, store: StoreId, sql: String)(body: PreparedStatement => A): A = {
-    val connection = try source.getConnection catch { case NonFatal(_) => throw new Failure(store, false) }
+  // A connection can serve several autocommitted statements. End the locked
+  // statement before transferring a snapshot or a batch of expiry hints.
+  private def withConnection[A](source: DataSource, store: StoreId)(body: Connection => A): A = {
+    val connection = try source.getConnection catch { case NonFatal(cause) => throw new Failure(store, false, cause) }
     // ALLOW-VAR: local disposition of this one borrowed connection.
     var settled = false
     try {
-      if (!connection.getAutoCommit) throw new Failure(store, false)
-      connection.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED)
-      val answer = Using.resource(connection.prepareStatement(sql)) { query =>
-        query.setObject(1, store.value)
-        body(query)
-      }
+      // Enabling autocommit here could commit a previous borrower's work.
+      if (!connection.getAutoCommit)
+        throw new Failure(store, false, new IllegalStateException("State storage requires autocommit"))
+      if (!JdbcIsolation.certified(source)) connection.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED)
+      val answer = body(connection)
       settled = true
       answer
     } catch {
       case error: Failure => throw error
-      // An execution or decoding failure cannot prove rollback. Discard the
-      // connection and let the caller check the receipt on a new one.
-      case NonFatal(_) => throw new Failure(store, true)
+      case error: Missing =>
+        settled = error.getSuppressed.isEmpty
+        throw error
+      case refusal: Refused =>
+        settled = refusal.getSuppressed.isEmpty
+        refusal.getSuppressed.filterNot(_ eq refusal.error).foreach(refusal.error.addSuppressed)
+        throw new Failure(store, false, refusal.error)
+      case NonFatal(cause) => throw new Failure(store, true, cause)
     } finally JdbcTransactions.dispose(connection, settled)
   }
+
+  private def statement[A](source: DataSource, store: StoreId, sql: String)(body: PreparedStatement => A): A =
+    withConnection(source, store)(connection => statement(connection, store, sql)(body))
+
+  private def statement[A](connection: Connection, store: StoreId, sql: String)(body: PreparedStatement => A): A =
+    Using.resource(connection.prepareStatement(sql)) { query =>
+      query.setObject(1, store.value)
+      body(query)
+    }
+
+  private def results[A](query: PreparedStatement)(read: ResultSet => A): A =
+    Using.resource(execute(query.executeQuery()))(read)
 
   def create(source: DataSource, limits: Limits): StoreId = {
     val store = StoreId(UUID.randomUUID())
@@ -68,15 +97,15 @@ private[spoonbill] object PostgresStateRepository {
       query.setInt(9, limits.operations)
       query.setInt(10, limits.nodesPerPage)
       query.setInt(11, limits.bytesPerPage)
-      require(query.executeUpdate() == 1)
+      require(execute(query.executeUpdate()) == 1)
       store
     }
   }
 
   def open(source: DataSource, store: StoreId): PostgresStateRepository =
     statement(source, store, "SELECT * FROM spoonbill_state_store WHERE store_id = ?") { query =>
-      Using.resource(query.executeQuery()) { rows =>
-        require(rows.next())
+      results(query) { rows =>
+        if (!rows.next()) throw new Missing(store)
         val limits = Limits(
           Millis(rows.getLong("lease_for")), Millis(rows.getLong("render_for")),
           Millis(rows.getLong("commit_within")), Millis(rows.getLong("retry_for")),
@@ -195,7 +224,7 @@ private[spoonbill] object PostgresStateRepository {
   }
 }
 
-/** One synchronous transaction per call. PostgreSQL owns the clock, decisions and receipts. */
+/** PostgreSQL owns the clock, decisions and receipts. */
 private[spoonbill] final class PostgresStateRepository private (
   source: DataSource,
   val store: StoreId,
@@ -225,7 +254,7 @@ private[spoonbill] final class PostgresStateRepository private (
     if (size > limits.bytesPerPage) Left(Rejection.Capacity)
     else statement(source, store, admissionSql) { query =>
       bind(query, command)
-      Using.resource(query.executeQuery()) { rows =>
+      results(query) { rows =>
         require(rows.next())
         val id = rows.getLong(1)
         if (rows.wasNull()) Left(Rejection.Capacity) else Right(OperationId(store, id))
@@ -253,7 +282,7 @@ private[spoonbill] final class PostgresStateRepository private (
     else statement(source, store, "SELECT * FROM spoonbill_state_settle(?, ?, ?)") { query =>
       query.setLong(2, id.value)
       query.setString(3, mode)
-      Using.resource(query.executeQuery()) { rows =>
+      results(query) { rows =>
         if (!rows.next()) Result.Unknown
         else {
           val result = rows.getString("outcome") match {
@@ -273,28 +302,49 @@ private[spoonbill] final class PostgresStateRepository private (
       }
     }
 
+  private def bindOwner(query: PreparedStatement, owner: Owner): Unit = {
+    query.setString(2, owner.page.key.value)
+    query.setLong(3, owner.page.generation)
+    query.setObject(4, owner.lease.instance.value)
+    query.setLong(5, owner.lease.epoch)
+    query.setLong(6, owner.acquisition)
+  }
+
   def read(owner: Owner, cachedRevision: Option[Long]): ReadResult =
     if (owner.page.store != store || owner.lease.store != store) ReadResult.Lost
-    else statement(source, store, "SELECT * FROM spoonbill_state_read(?, ?, ?, ?, ?, ?, ?)") { query =>
-      query.setString(2, owner.page.key.value)
-      query.setLong(3, owner.page.generation)
-      query.setObject(4, owner.lease.instance.value)
-      query.setLong(5, owner.lease.epoch)
-      query.setLong(6, owner.acquisition)
-      cachedRevision match {
-        case Some(value) => query.setLong(7, value)
-        case None        => query.setNull(7, Types.BIGINT)
+    else withConnection(source, store) { connection =>
+      val current = statement(connection, store, "SELECT spoonbill_state_current(?, ?, ?, ?, ?, ?)") { query =>
+        bindOwner(query, owner)
+        results(query) { rows =>
+          require(rows.next())
+          val value = rows.getLong(1)
+          Option.when(!rows.wasNull())(value)
+        }
       }
-      Using.resource(query.executeQuery()) { rows =>
+      current match {
+        case None                                         => ReadResult.Lost
+        case Some(value) if cachedRevision.contains(value) => ReadResult.Unchanged(value)
+        case Some(_)                                      => snapshot(connection, owner, cachedRevision)
+      }
+    }
+
+  // Recheck the full owner and lease in the same committed snapshot as the
+  // nodes. A concurrent edit can advance the revision between the two calls.
+  private def snapshot(connection: Connection, owner: Owner, cachedRevision: Option[Long]): ReadResult =
+    statement(connection, store, """SELECT p.revision, n.node_id, n.payload FROM spoonbill_state_live p
+      LEFT JOIN spoonbill_state_node n ON n.store_id = p.store_id AND n.view_key = p.view_key
+      WHERE p.store_id = ? AND p.view_key = ? AND p.generation = ?
+        AND p.instance_id = ? AND p.epoch = ? AND p.acquisition = ?""") { query =>
+      bindOwner(query, owner)
+      results(query) { rows =>
         if (!rows.next()) ReadResult.Lost
         else {
           val current = revision(rows)
-          if (rows.getString("node_id") == null) {
+          if (cachedRevision.contains(current)) ReadResult.Unchanged(current)
+          else if (rows.getString("node_id") == null) {
             require(rows.getBytes("payload") == null && !rows.next())
-            if (cachedRevision.contains(current)) ReadResult.Unchanged(current)
-            else ReadResult.Snapshot(current, Map.empty)
+            ReadResult.Snapshot(current, Map.empty)
           } else {
-            require(!cachedRevision.contains(current))
             // The database indexes only the page. Never collapse duplicate node rows into one snapshot.
             @tailrec def collect(nodes: Nodes): Nodes = {
               val text = rows.getString("node_id")
@@ -311,23 +361,29 @@ private[spoonbill] final class PostgresStateRepository private (
 
   def expiredCandidates(limit: Int): List[ExpiryCandidate] = {
     require(limit > 0)
-    statement(source, store, "SELECT * FROM spoonbill_state_due(?, ?)") { query =>
-      query.setInt(2, limit)
-      Using.resource(query.executeQuery()) { rows =>
-        val due = List.newBuilder[ExpiryCandidate]
-        while (rows.next()) {
-          val deadline = rows.getLong("deadline")
-          require(deadline > 0)
-          due += (rows.getString("phase") match {
-            case "Rendering" =>
-              val token = RenderToken(page(rows), OperationId(store, rows.getLong("reservation")))
-              ExpiryCandidate.Rendering(token, deadline)
-            case "Fresh"    => ExpiryCandidate.Fresh(page(rows), deadline)
-            case "Owned"    => ExpiryCandidate.Owned(owner(rows, rows.getLong("acquisition")), revision(rows), deadline)
-            case "Retained" => ExpiryCandidate.Retained(page(rows), revision(rows), deadline)
-          })
+    withConnection(source, store) { connection =>
+      statement(connection, store, "SELECT observed_ms FROM spoonbill_state_tick(?)") { query =>
+        results(query)(rows => require(rows.next()))
+      }
+      statement(connection, store, "SELECT * FROM spoonbill_state_due(?, ?)") { query =>
+        query.setInt(2, limit)
+        results(query) { rows =>
+          val due = List.newBuilder[ExpiryCandidate]
+          while (rows.next()) {
+            val deadline = rows.getLong("deadline")
+            require(deadline > 0)
+            due += (rows.getString("phase") match {
+              case "Rendering" =>
+                val token = RenderToken(page(rows), OperationId(store, rows.getLong("reservation")))
+                ExpiryCandidate.Rendering(token, deadline)
+              case "Fresh" => ExpiryCandidate.Fresh(page(rows), deadline)
+              case "Owned" =>
+                ExpiryCandidate.Owned(owner(rows, rows.getLong("acquisition")), revision(rows), deadline)
+              case "Retained" => ExpiryCandidate.Retained(page(rows), revision(rows), deadline)
+            })
+          }
+          due.result()
         }
-        due.result()
       }
     }
   }

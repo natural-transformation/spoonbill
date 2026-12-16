@@ -123,7 +123,10 @@ DECLARE
   op bigint;
 BEGIN
   IF octet_length(bytes) > s.max_bytes OR s.last_operation = 9223372036854775807 OR
-     (SELECT count(*) FROM spoonbill_state_operation WHERE store_id = sid) >= s.max_operations THEN
+     -- Consecutive ids with fixed windows are forgotten in order. The oldest
+     -- remaining id tells us whether the window is full, using the primary key.
+     (SELECT min(operation_id) FROM spoonbill_state_operation WHERE store_id = sid)
+       <= s.last_operation - s.max_operations + 1 THEN
     RETURN NULL;
   END IF;
   IF cmd IN ('Recover', 'RecoverRoot') THEN
@@ -311,37 +314,38 @@ BEGIN
 END
 $$;
 
-CREATE FUNCTION spoonbill_state_read(
-  sid uuid, k text, gen bigint, inst uuid, lease_epoch bigint, owner_id bigint, cached bigint
-) RETURNS TABLE (revision bigint, node_id text, payload bytea) LANGUAGE plpgsql AS $$
-DECLARE
-  s spoonbill_state_store := spoonbill_state_tick(sid);
+-- Both halves of a read validate the same owner against the latest committed
+-- clock floor. The page and all nodes in the second query share one snapshot.
+CREATE VIEW spoonbill_state_live AS
+  SELECT p.store_id, p.view_key, p.generation, e.instance_id, p.epoch, p.acquisition, p.revision
+  FROM spoonbill_state_page p
+  JOIN spoonbill_state_epoch e ON e.store_id = p.store_id AND e.epoch = p.epoch
+  JOIN spoonbill_state_store s ON s.store_id = p.store_id
+  WHERE p.phase = 'Owned' AND e.deadline > s.observed_ms;
+
+-- Only the revision crosses the wire while this statement owns the store lock.
+CREATE FUNCTION spoonbill_state_current(
+  sid uuid, k text, gen bigint, inst uuid, lease_epoch bigint, owner_id bigint
+) RETURNS bigint LANGUAGE plpgsql AS $$
 BEGIN
-  -- Return the revision even for a cache hit or an empty snapshot.
-  RETURN QUERY
-    SELECT p.revision, n.node_id, n.payload
-    FROM spoonbill_state_page p
-    JOIN spoonbill_state_epoch e ON e.store_id = p.store_id AND e.epoch = p.epoch
-    LEFT JOIN spoonbill_state_node n ON p.revision IS DISTINCT FROM cached
-      AND n.store_id = p.store_id AND n.view_key = p.view_key
-    WHERE p.store_id = sid AND p.view_key = k AND p.generation = gen AND p.phase = 'Owned'
-      AND e.instance_id = inst AND p.epoch = lease_epoch AND p.acquisition = owner_id AND e.deadline > s.observed_ms;
+  PERFORM spoonbill_state_tick(sid);
+  RETURN (SELECT revision FROM spoonbill_state_live
+    WHERE store_id = sid AND view_key = k AND generation = gen
+      AND instance_id = inst AND epoch = lease_epoch AND acquisition = owner_id);
 END
 $$;
 
+-- The caller advances the clock in a separate short statement. Returning a
+-- large batch of hints must not hold up renewals. Expire rechecks each hint.
 CREATE FUNCTION spoonbill_state_due(sid uuid, batch integer)
 RETURNS TABLE (phase text, view_key text, generation bigint, reservation bigint, instance_id uuid,
-               epoch bigint, acquisition bigint, revision bigint, deadline bigint) LANGUAGE plpgsql AS $$
-DECLARE
-  s spoonbill_state_store := spoonbill_state_tick(sid);
-BEGIN
-  RETURN QUERY
-    SELECT p.phase, p.view_key, p.generation, p.reservation, e.instance_id, p.epoch, p.acquisition,
-           p.revision, coalesce(p.deadline, e.deadline)
-    FROM spoonbill_state_page p
-    LEFT JOIN spoonbill_state_epoch e ON e.store_id = p.store_id AND e.epoch = p.epoch
-    WHERE p.store_id = sid AND coalesce(p.deadline, e.deadline) <= s.observed_ms
-    ORDER BY coalesce(p.deadline, e.deadline), coalesce(-p.epoch, p.generation), p.view_key
-    LIMIT batch;
-END
+               epoch bigint, acquisition bigint, revision bigint, deadline bigint) LANGUAGE sql STABLE AS $$
+  SELECT p.phase, p.view_key, p.generation, p.reservation, e.instance_id, p.epoch, p.acquisition,
+         p.revision, coalesce(p.deadline, e.deadline)
+  FROM spoonbill_state_page p
+  JOIN spoonbill_state_store s ON s.store_id = p.store_id
+  LEFT JOIN spoonbill_state_epoch e ON e.store_id = p.store_id AND e.epoch = p.epoch
+  WHERE p.store_id = sid AND coalesce(p.deadline, e.deadline) <= s.observed_ms
+  ORDER BY coalesce(p.deadline, e.deadline), coalesce(-p.epoch, p.generation), p.view_key
+  LIMIT batch
 $$;
