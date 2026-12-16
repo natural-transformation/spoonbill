@@ -501,6 +501,13 @@ because ids are consecutive and the fixed windows expire in order.
 Other capacity checks count records within a store or nodes within a
 page. Measure contention and sweep cost before choosing production limits.
 
+Long-lived snapshots in the same database can slow every operation by
+preventing PostgreSQL from reclaiming old versions of the store row.
+Keep long-running reports off this database where possible. Set
+`idle_in_transaction_session_timeout` to limit how long an idle session
+can hold a transaction open. Include a transaction holding an old snapshot
+in load tests when measuring read and admission latency.
+
 ## In-memory repository
 
 Each [in-memory repository](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/InMemoryStateRepository.scala)

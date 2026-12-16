@@ -287,6 +287,24 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  "Admission capacity" should "count only receipts from its own store in a shared schema" in {
+    Using.resource(new StateDatabase()) { db =>
+      val policy = limits.copy(operations = 2)
+      val busy = open(db, policy)
+      val quiet = open(db, policy)
+      val request = Reserve(pageKey)
+      List.fill(2)(busy.queue(request).value) shouldBe List(1L, 2L)
+      db.at(policy.commitWithin.value + policy.retryFor.value)
+
+      // The busy store has forgotten its first two receipts. The quiet store's
+      // lower operation id must not make the busy store appear full.
+      quiet.queue(request).value shouldBe 1L
+      List.fill(2)(busy.queue(request).value) shouldBe List(3L, 4L)
+      busy.admit(request) shouldBe Left(Rejection.Capacity)
+      quiet.queue(request).value shouldBe 2L
+    }
+  }
+
   "An expiry sweep" should "exclude due pages of another store in the same schema" in {
     Using.resource(new StateDatabase()) { db =>
       val repo = open(db)

@@ -1,7 +1,7 @@
 package spoonbill.state.ownership.jdbc
 
-import java.sql.{Connection, PreparedStatement, SQLException}
-import java.util.concurrent.atomic.AtomicInteger
+import java.sql.{Connection, PreparedStatement, ResultSet, SQLException}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import javax.sql.DataSource
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -51,6 +51,31 @@ final class PostgresStateFailureSpec extends AnyFlatSpec with Matchers {
     Using.resource(new StateDatabase()) { db =>
       val error = failCreate(db, before = false, error = new SQLException("Statement close failed", "57014"))
       open(db.source, error.store).limits shouldBe limits
+    }
+  }
+
+  "A decoding failure after commit" should "stay unresolved even with the SQL state of a refusal" in {
+    Using.resource(new StateDatabase()) { db =>
+      val repo = open(db.source, create(db.source, limits))
+      val op = repo.admit(Command.Reserve(Qsid.of("device", "page").viewKey)).toOption.get
+      val armed = new AtomicBoolean()
+      val source = proxy(classOf[DataSource], db.source) {
+        case ("getConnection", acquire) => proxy(classOf[Connection], acquire().asInstanceOf[Connection]) {
+          case ("prepareStatement", prepare) =>
+            proxy(classOf[PreparedStatement], prepare().asInstanceOf[PreparedStatement]) {
+              case ("executeQuery", execute) if armed.getAndSet(false) =>
+                val rows = execute().asInstanceOf[ResultSet]
+                // Ask the driver for a missing column only after PostgreSQL returned the result.
+                proxy(classOf[ResultSet], rows) { case ("getString", _) => rows.getString("missing_outcome") }
+            }
+        }
+      }
+      val writer = open(source, repo.store)
+      armed.set(true)
+      val failure = intercept[Failure](writer.commit(op))
+      failure.getCause.asInstanceOf[SQLException].getSQLState shouldBe "42703"
+      failure.unresolved shouldBe true
+      repo.resolve(op) shouldBe a[Result.Reserved]
     }
   }
 
