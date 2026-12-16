@@ -2,7 +2,8 @@
 
 **Implementation status.** The [repository contract](#repository-contract)
 has [in-memory](#in-memory-repository) and [PostgreSQL](#postgresql-repository)
-implementations. The in-memory path has owner-bound state managers,
+implementations. A private [remote state manager](#remote-state-manager)
+handles uncertain node edits. The in-memory path has owner-bound state managers,
 [local lease supervision](#local-lease-supervision)
 and a [page store](#local-page-lifecycle) that replaces lost leases.
 The [internal unguarded service](#unguarded-service-integration) uses
@@ -413,14 +414,64 @@ the cell only after acknowledged commit. Failed/ambiguous operations invalidate
 its authority, and an absent row never installs an empty live manager. Managers
 from a prior generation stay invalid.
 
+## Remote state manager
+
+The internal [RemoteStateManager](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/RemoteStateManager.scala)
+adapts a `StateRepository` and a successful claim or recovery to the
+`StateManager` interface. Construct one cell for the lifetime of an
+acquisition. The supervisor must reuse it when a receipt is replayed.
+Constructing another cell from that receipt would bypass the queue and
+any pending uncertainty. Only the ownership package can construct the
+cell. The public factory still uses the existing storage implementation.
+
+The bootstrap and attached handles share the owner, revision, immutable
+bytes and write queue. The attached handle requires a readable root.
+Both use the same [decoding rules](#in-memory-repository) as local
+managers. Every read validates the owner at the repository. A cache hit
+must name the exact revision sent with that read. A delayed reply may
+answer its original caller from that revision, but cannot move the cache
+backwards. A previously returned snapshot remains usable after retirement.
+
+One edit at a time validates the current revision, prepares its command,
+and waits for the commit response. Up to `maxQueued` further edits can
+wait in arrival order. A full queue returns `Capacity`. Only the grant
+crosses the queue, so the caller's effect runs the edit with its original
+context. A cancelled waiter gives up its slot. Dispatching the next grant
+asynchronously keeps a slow serializer off the completing writer's thread.
+
+Admission alone cannot change a page. Before calling `commit`, the manager
+records the exact operation id and expected revision. A confirmed change
+advances the revision once. A definitive rejection fails the edit without
+retrying over a peer's state. If a submitted edit fails or is cancelled
+before a definitive answer, the manager clears its cache and exposes its
+operation id through `uncertain`. Both handles refuse new work and queued
+edits fail.
+A finalizer that runs early prevents a late admission from submitting a
+command. The repository still fences a commit that was already submitted.
+
+Call `reconcile(id)` on the same cell. The repository's atomic `cancel`
+returns the original result if commit won, or cancels an outstanding command
+before it can change the page. A failed or interrupted lookup leaves that
+id available for another attempt. A definitive answer allows the next
+operation to validate the owner again. A forgotten receipt or ownership
+loss permanently retires the cell. A late reply cannot clear a different
+edit's uncertainty.
+
+`retire()` closes local access immediately. The supervisor must submit
+`Release` directly for the exact owner and retain that obligation through
+confirmation or lease loss. This path does not wait for a codec, queued
+edit, commit reply or reconciliation. Remote lease budgets, the deadline
+for giving up on reconciliation and the service integration remain separate
+work.
+
 ## PostgreSQL repository
 
 The internal [JDBC adapter](../modules/security-jdbc/src/main/scala/spoonbill/state/ownership/jdbc/PostgresStateRepository.scala)
 in `spoonbill-security-jdbc` implements `StateRepository`. It can run
 synchronously or through `client[F]` on a supplied blocking executor.
-This is the repository layer only. Service construction still uses the
-local implementations. Remote manager recovery, lease supervision and the
-public storage switch remain separate work.
+The remote manager can use this client. Service construction still uses
+the local implementations. Remote lease supervision and the public
+storage switch remain separate work.
 
 ### Provisioning
 
@@ -1172,6 +1223,16 @@ refusals and check isolation certification.
 The [two-process test](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresStateProcessSpec.scala)
 recovers a committed edit through its receipt and checks that the original
 writer loses access after another acquisition.
+The [remote manager tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/RemoteStateManagerSpec.scala)
+hold admission, commit and read replies independently. They verify
+bounded edit ordering, stale replies, immutable snapshots and release
+on both sides of a commit. The JDBC cases simulate connection failure
+before and after submission and verify the resulting revision from a peer.
+[Cats Effect cancellation](../interop/ce3/src/test/scala/spoonbill/state/ownership/RemoteStateManagerCancellationSpec.scala)
+and [ZIO interruption](../interop/zio2/src/test/scala/spoonbill/state/ownership/RemoteStateManagerInterruptionSpec.scala)
+cover cancelled waiters, early finalization, replay and interrupted
+reconciliation with caller-local context.
+
 The [index tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/StorageIndexSpec.scala)
 compare expiry results with full scans and receipt history. The
 [manager tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/InMemoryStateManagerSpec.scala)

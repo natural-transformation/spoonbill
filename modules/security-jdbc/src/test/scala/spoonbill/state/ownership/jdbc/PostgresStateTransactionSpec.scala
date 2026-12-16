@@ -12,6 +12,8 @@ import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.util.Using
 import spoonbill.Qsid
+import spoonbill.state.{StateDeserializer, StateSerializer}
+import spoonbill.state.ownership.{RemoteStateManager, StateRepository}
 import spoonbill.state.ownership.StorageProtocol.*
 import spoonbill.state.ownership.StorageProtocol.Command.*
 import spoonbill.state.ownership.StorageProtocol.Result.*
@@ -209,6 +211,56 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
         repo.commit(op) shouldBe changed
         repo.cancel(op) shouldBe changed
         repo.read(claim.owner, None) shouldBe ReadResult.Snapshot(claim.revision + 1, Map(Id.TopLevel -> edit))
+      }
+    }
+
+    "A remote manager" should s"reconcile a lost JDBC reply and validate peer changes (submitted=$after)" in {
+      given StateSerializer[Byte] = value => Array(value)
+      given StateDeserializer[Byte] = _.headOption
+      def await[A](future: Future[A]): A = Await.result(future, 10.seconds)
+
+      Using.resource(new StateDatabase()) { db =>
+        val peer = open(db)
+        val claim = peer.claim()
+        val fault = new Fault(db, after)
+        val worker = Executors.newSingleThreadExecutor()
+        try {
+          val client = PostgresStateRepository.open(fault.source, peer.store)
+            .client[Future](ExecutionContext.fromExecutor(worker))
+          val repository = new StateRepository[Future] {
+            export client.{admit, cancel, expiredCandidates, limits, read, resolve}
+            private val first = new AtomicBoolean(true)
+            def commit(id: OperationId): Future[Result] = {
+              // Let validation and admission finish before dropping the first commit reply.
+              if (first.getAndSet(false)) fault.armed.set(true)
+              client.commit(id)
+            }
+          }
+          val remote = new RemoteStateManager[Future](repository, claim, maxQueued = 1)
+          val root = Id.TopLevel
+          await(remote.manager.read[Byte](root)) shouldBe Some(1.toByte)
+          val failure = intercept[RemoteStateManager.Uncertain](await(remote.manager.write[Byte](root, 2)))
+          failure.getCause.asInstanceOf[PostgresStateRepository.Failure].unresolved shouldBe true
+          val id = failure.operation
+          remote.uncertain shouldBe Some(id)
+          intercept[RemoteStateManager.Uncertain](await(remote.attachedManager.snapshot)).operation shouldBe id
+          val changed = Changed(claim.revision + 1)
+          peer.resolve(id) shouldBe (if (after) changed else Pending)
+          val outcome = if (after) changed else Rejected(Rejection.Cancelled)
+          await(remote.reconcile(id)) shouldBe outcome
+          peer.commit(id) shouldBe outcome
+          remote.uncertain shouldBe None
+          await(remote.attachedManager.read[Byte](root)) shouldBe Some(if (after) 2.toByte else 1.toByte)
+
+          val revision = if (after) claim.revision + 1 else claim.revision
+          peer.send(Write(claim.owner, revision, root, Vector[Byte](3))) shouldBe Changed(revision + 1)
+          await(remote.manager.read[Byte](root)) shouldBe Some(3.toByte)
+          await(remote.attachedManager.write[Byte](root, 4))
+          peer.send(Release(claim.owner, KeepFor(Millis(5)))) shouldBe Released
+          val next = peer.send(Recover(claim.owner.lease, claim.owner.page, Discard)).asInstanceOf[Claimed]
+          intercept[StateRepository.Rejected](await(remote.manager.delete(root))).reason shouldBe Rejection.Lost
+          peer.read(next.owner, None) shouldBe ReadResult.Snapshot(next.revision, Map(root -> Vector[Byte](4)))
+        } finally worker.shutdownNow()
       }
     }
   }

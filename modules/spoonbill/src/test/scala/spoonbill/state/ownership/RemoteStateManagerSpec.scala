@@ -1,0 +1,340 @@
+package spoonbill.state.ownership
+
+import avocet.Id
+import java.util.UUID
+import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
+import java.util.concurrent.atomic.AtomicLong
+import org.scalatest.flatspec.AnyFlatSpec
+import org.scalatest.matchers.should.Matchers
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
+import scala.concurrent.duration.*
+import spoonbill.Qsid
+import spoonbill.state.{StateDeserializer, StateSerializer}
+import StateRepository.{Rejected as Refusal, UnreadableComponentState}
+import StorageProtocol.*
+import StorageProtocol.Command.*
+import StorageProtocol.Result.*
+import StorageProtocol.Retention.*
+
+class RemoteStateManagerSpec extends AnyFlatSpec with Matchers {
+  private given StateSerializer[Array[Byte]] = bytes => bytes
+  private given StateDeserializer[Array[Byte]] = bytes => Some(bytes)
+  private val root = Id.TopLevel
+  private val child = Id("1_2")
+  private val keep = KeepFor(Millis(5))
+  private def await[A](future: Future[A]): A = Await.result(future, 5.seconds)
+  private def refused(future: Future[?], reason: Rejection): Unit =
+    intercept[Refusal](await(future)).reason shouldBe reason
+
+  // Keep the repository's commit and delivery of its reply independently controllable.
+  private class Fixture extends StateRepository[Future] {
+    val now = new AtomicLong()
+    val limits = Limits(Millis(100), Millis(5), Millis(10), Millis(20), 1, 1, 1, 32, 3, 5)
+    val db = new InMemoryStateRepository(limits, () => now.get()).client[Future]
+    def send(command: Command): Result = await(db.commit(await(db.admit(command)).toOption.get))
+    val lease = send(Register(InstanceId(UUID.randomUUID()))).asInstanceOf[Registered].lease
+    val token = send(Reserve(Qsid.of("device", "page").viewKey)).asInstanceOf[Reserved].render
+    send(Publish(token, Vector[Byte](1), Millis(5))) shouldBe Published(token.page)
+    val claim = send(Claim(lease, token.page, keep)).asInstanceOf[Claimed]
+    val cell = new RemoteStateManager[Future](this, claim, maxQueued = 2)
+    val manager = cell.manager
+    val attached = cell.attachedManager
+    def admit(command: Command): Future[Either[Rejection, OperationId]] = db.admit(command)
+    def commit(id: OperationId): Future[Result] = db.commit(id)
+    def cancel(id: OperationId): Future[Result] = db.cancel(id)
+    def resolve(id: OperationId): Future[Result] = db.resolve(id)
+    def read(owner: Owner, cached: Option[Long]): Future[ReadResult] = db.read(owner, cached)
+    def expiredCandidates(limit: Int): Future[List[ExpiryCandidate]] = db.expiredCandidates(limit)
+    def value(): List[Byte] = await(attached.read[Array[Byte]](root)).get.toList
+  }
+
+  private class Delayed extends Fixture {
+    val entered = Promise[OperationId]()
+    val reply = Promise[Result]()
+    override def commit(id: OperationId): Future[Result] =
+      if (entered.trySuccess(id)) reply.future else db.commit(id)
+    def id: OperationId = await(entered.future)
+  }
+
+  "An owner's handles" should "serialize writes and deletes in one bounded queue and copy both codec buffers" in {
+    val f = new Delayed
+    val bytes = Array[Byte](2)
+    val first = f.manager.write(root, bytes)
+    val id = f.id
+    bytes(0) = 9
+    val second = f.attached.delete(root)
+    val third = f.manager.write(root, Array[Byte](3))
+    refused(f.attached.delete(root), Rejection.Capacity)
+    f.value() shouldBe List(1)
+    val before = await(f.manager.snapshot)
+    second.isCompleted shouldBe false
+    third.isCompleted shouldBe false
+    f.reply.success(await(f.db.commit(id)))
+    List(first, second, third).foreach(await)
+    await(f.db.read(f.claim.owner, Some(4L))) shouldBe ReadResult.Unchanged(4L)
+    val read = await(f.attached.read[Array[Byte]](root)).get
+    read(0) = 7
+    f.value() shouldBe List(3)
+    before[Array[Byte]](root).get(0) = 8
+    before[Array[Byte]](root).get.toList shouldBe List(1)
+  }
+
+  it should "return the confirmed edit while the next serializer is still blocked" in {
+    val f = new Delayed
+    val first = f.manager.write(root, Array[Byte](2))
+    val id = f.id
+    val entered = new CountDownLatch(1)
+    val resume = new CountDownLatch(1)
+    val worker = Executors.newSingleThreadExecutor()
+    val second = f.attached.write(root, "slow")(using _ => {
+      entered.countDown()
+      if (!resume.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("Serializer stalled")
+      Array[Byte](3)
+    })
+    try {
+      val delivery = Future(f.reply.success(await(f.db.commit(id))))(ExecutionContext.fromExecutor(worker))
+      entered.await(5, TimeUnit.SECONDS) shouldBe true
+      await(first)
+      await(delivery)
+      f.value() shouldBe List(2)
+      resume.countDown()
+      await(second)
+      f.value() shouldBe List(3)
+    } finally {
+      resume.countDown()
+      worker.shutdownNow()
+    }
+  }
+
+  it should "keep missing and unreadable bytes distinct across bootstrap, attached and historical reads" in {
+    val f = new Fixture
+    val absent: StateDeserializer[String] = _ => None
+    await(f.manager.read[String](root)(using absent)) shouldBe None
+    intercept[UnreadableComponentState](await(f.attached.read[String](root)(using absent)))
+    await(f.attached.read[String](child)(using absent)) shouldBe None
+    val input = Array[Byte](2)
+    await(f.manager.write(child, input))
+    input(0) = 9
+    val snapshot = await(f.manager.snapshot)
+    intercept[UnreadableComponentState](await(f.manager.read[String](child)(using absent)))
+    await(f.manager.delete(child))
+    intercept[UnreadableComponentState](snapshot[String](child)(using absent))
+    await(f.manager.delete(root))
+    await(f.manager.read[Array[Byte]](root)) shouldBe None
+    intercept[UnreadableComponentState](await(f.attached.snapshot)[Array[Byte]](root))
+    f.cell.retire()
+    snapshot[Array[Byte]](child).get.toList shouldBe List(2)
+  }
+
+  it should "keep a delayed cache hit from replacing an acknowledged revision" in {
+    val held = Promise[ReadResult]()
+    val hints = collection.mutable.ArrayBuffer.empty[Option[Long]]
+    val f = new Fixture {
+      override def read(owner: Owner, cached: Option[Long]): Future[ReadResult] = {
+        hints += cached
+        if (hints.size == 2) held.future else db.read(owner, cached)
+      }
+    }
+    f.value() shouldBe List(1)
+    val old = f.manager.snapshot
+    await(f.attached.write(root, Array[Byte](2)))
+    held.success(ReadResult.Unchanged(1))
+    await(old)[Array[Byte]](root).get.toList shouldBe List(1)
+    f.value() shouldBe List(2)
+    hints.toList shouldBe List(None, Some(1L), Some(1L), Some(2L))
+  }
+
+  it should "reject a mismatched cache hit or a revision older than the last confirmed edit" in {
+    val answers = collection.mutable.Queue.empty[ReadResult]
+    val f = new Fixture {
+      override def read(owner: Owner, cached: Option[Long]): Future[ReadResult] =
+        if (answers.isEmpty) db.read(owner, cached) else Future.successful(answers.dequeue())
+    }
+    answers.enqueue(ReadResult.Unchanged(1))
+    intercept[IllegalStateException](await(f.manager.snapshot))
+    await(f.attached.write(root, Array[Byte](2)))
+    answers.enqueue(ReadResult.Unchanged(1))
+    intercept[IllegalStateException](await(f.manager.snapshot))
+    answers.enqueue(ReadResult.Snapshot(1, Map(root -> Vector[Byte](1))))
+    intercept[IllegalStateException](await(f.manager.snapshot))
+    f.value() shouldBe List(2)
+  }
+
+  it should "leave the cell usable after a failed codec, admission or definitive rejection" in {
+    val broken = new IllegalArgumentException("codec")
+    val f = new Fixture {
+      private var first = true
+      override def admit(command: Command): Future[Either[Rejection, OperationId]] =
+        if (first) {
+          first = false
+          db.admit(command)
+          throw broken
+        } else db.admit(command)
+    }
+    await(f.manager.write(root, "bad")(using _ => throw broken).failed) should be theSameInstanceAs broken
+    refused(f.manager.write(root, Array.fill[Byte](6)(1)), Rejection.Capacity)
+    await(f.manager.delete(root).failed) should be theSameInstanceAs broken
+    refused(f.attached.write(child, Array.fill[Byte](5)(1)), Rejection.Capacity)
+    f.cell.uncertain shouldBe None
+    f.value() shouldBe List(1)
+    await(f.manager.write(root, Array[Byte](2)))
+    f.value() shouldBe List(2)
+  }
+
+  it should "report stale edits without retrying them over a peer's revision" in {
+    val f = new Delayed
+    val write = f.manager.write(root, Array[Byte](2))
+    val id = f.id
+    f.send(Write(f.claim.owner, 1L, root, Vector[Byte](3))) shouldBe Changed(2)
+    f.reply.success(await(f.db.commit(id)))
+    refused(write, Rejection.Stale)
+    f.cell.uncertain shouldBe None
+    f.value() shouldBe List(3)
+  }
+
+  "An ambiguous commit" should "fence queued edits and in-flight reads until the original id is settled" in {
+    val delayedRead = Promise[ReadResult]()
+    val f = new Delayed {
+      private var delay = true
+      override def read(owner: Owner, cached: Option[Long]): Future[ReadResult] =
+        if (cached.nonEmpty && delay) {
+          delay = false
+          delayedRead.future
+        } else db.read(owner, cached)
+    }
+    val edit = f.manager.write(root, Array[Byte](2))
+    val id = f.id
+    val reading = f.manager.snapshot
+    reading.isCompleted shouldBe false
+    val queued = f.attached.delete(root)
+    val cause = new IllegalStateException("lost reply")
+    await(f.db.commit(id)) shouldBe Changed(2)
+    f.reply.failure(cause)
+    val failure = intercept[RemoteStateManager.Uncertain](await(edit))
+    failure.operation shouldBe id
+    failure.getCause should be theSameInstanceAs cause
+    delayedRead.success(ReadResult.Unchanged(1))
+    val attempts =
+      List(reading, queued, f.attached.snapshot, f.manager.read[Array[Byte]](root), f.manager.delete(child))
+    attempts.foreach { op =>
+      intercept[RemoteStateManager.Uncertain](await(op)).operation shouldBe id
+    }
+    val unrelated = await(f.db.admit(Release(f.claim.owner, Discard))).toOption.get
+    refused(f.cell.reconcile(unrelated), Rejection.Stale)
+    await(f.db.resolve(unrelated)) shouldBe Pending
+    f.cell.uncertain shouldBe Some(id)
+    await(f.cell.reconcile(id)) shouldBe Changed(2)
+    refused(f.cell.reconcile(id), Rejection.Stale)
+    f.value() shouldBe List(2)
+    await(f.db.read(f.claim.owner, Some(2))) shouldBe ReadResult.Unchanged(2)
+  }
+
+  it should "ignore an old reconciliation reply while another edit is uncertain" in {
+    val delayed = Promise[Result]()
+    val f = new Fixture {
+      private var first = true
+      override def commit(id: OperationId): Future[Result] = Future.failed(new IllegalStateException("no reply"))
+      override def cancel(id: OperationId): Future[Result] =
+        if (first) {
+          first = false
+          delayed.future
+        } else db.cancel(id)
+    }
+    def lose(): OperationId = intercept[RemoteStateManager.Uncertain](await(f.manager.delete(child))).operation
+    val earlier = lose()
+    val pending = f.cell.reconcile(earlier)
+    val cancelled = Rejected(Rejection.Cancelled)
+    await(f.cell.reconcile(earlier)) shouldBe cancelled
+    val later = lose()
+    delayed.success(cancelled)
+    refused(pending, Rejection.Stale)
+    f.cell.uncertain shouldBe Some(later)
+    await(f.cell.reconcile(later)) shouldBe cancelled
+  }
+
+  it should "remember a synchronously thrown commit and reject a malformed settlement" in {
+    val failure = new IllegalArgumentException("commit")
+    val f = new Fixture {
+      override def commit(id: OperationId): Future[Result] = throw failure
+      override def cancel(id: OperationId): Future[Result] = Future.successful(Changed(8))
+    }
+    val lost = intercept[RemoteStateManager.Uncertain](await(f.manager.delete(root)))
+    lost.getCause should be theSameInstanceAs failure
+    val id = lost.operation
+    await(f.db.resolve(id)) shouldBe Pending
+    intercept[RemoteStateManager.Uncertain](await(f.cell.reconcile(id)))
+    f.cell.uncertain shouldBe Some(id)
+    intercept[RemoteStateManager.Uncertain](await(f.attached.snapshot))
+  }
+
+  it should "keep retirement final even when reconciliation later confirms the edit" in {
+    val held = Promise[Result]()
+    val f = new Delayed {
+      override def cancel(id: OperationId): Future[Result] = held.future
+    }
+    val write = f.manager.write(root, Array[Byte](2))
+    val id = f.id
+    val changed = await(f.db.commit(id))
+    f.reply.failure(new IllegalStateException("lost"))
+    intercept[RemoteStateManager.Uncertain](await(write))
+    val late = f.cell.reconcile(id)
+    f.cell.retire()
+    f.send(Release(f.claim.owner, keep)) shouldBe Released
+    held.success(changed)
+    refused(late, Rejection.Lost)
+    refused(f.manager.snapshot, Rejection.Lost)
+  }
+
+  it should "retire permanently when the receipt is forgotten even if the lease is still live" in {
+    val f = new Delayed
+    val write = f.manager.delete(root)
+    val id = f.id
+    f.reply.failure(new IllegalStateException("lost"))
+    intercept[RemoteStateManager.Uncertain](await(write))
+    f.now.set(30)
+    await(f.cell.reconcile(id)) shouldBe Unknown
+    refused(f.manager.snapshot, Rejection.Lost)
+    refused(f.cell.reconcile(id), Rejection.Lost)
+    f.send(Release(f.claim.owner, Discard)) shouldBe Released
+  }
+
+  "Retirement" should "prevent submission when the admission reply arrives late" in {
+    val admission = Promise[Either[Rejection, OperationId]]()
+    val issued = Promise[OperationId]()
+    val f = new Fixture {
+      override def admit(command: Command): Future[Either[Rejection, OperationId]] = {
+        issued.success(await(db.admit(command)).toOption.get)
+        admission.future
+      }
+    }
+    val write = f.attached.delete(root)
+    val id = await(issued.future)
+    f.cell.retire()
+    admission.success(Right(id))
+    refused(write, Rejection.Lost)
+    await(f.db.resolve(id)) shouldBe Pending
+    f.cell.uncertain shouldBe None
+  }
+
+  for (applied <- List(false, true)) {
+    "Retirement" should s"allow release and recovery without waiting for a write (applied=$applied)" in {
+      val f = new Delayed
+      val write = f.manager.write(root, Array[Byte](2))
+      val id = f.id
+      val queued = f.attached.delete(root)
+      if (applied) await(f.db.commit(id)) shouldBe Changed(2)
+      f.cell.retire()
+      refused(queued, Rejection.Lost)
+      f.send(Release(f.claim.owner, keep)) shouldBe Released
+      val next = f.send(Recover(f.lease, f.claim.owner.page, Discard)).asInstanceOf[Claimed]
+      val result = await(f.db.commit(id))
+      result shouldBe (if (applied) Changed(2) else Rejected(Rejection.Lost))
+      f.reply.success(result)
+      refused(write, Rejection.Lost)
+      refused(f.manager.snapshot, Rejection.Lost)
+      refused(f.attached.delete(root), Rejection.Lost)
+      val state = if (applied) Vector[Byte](2) else Vector[Byte](1)
+      await(f.db.read(next.owner, None)) shouldBe ReadResult.Snapshot(next.revision, Map(root -> state))
+    }
+  }
+}
