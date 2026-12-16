@@ -220,6 +220,16 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
     db.first.reserve().page should not be render.page
   }
 
+  it should "return the earliest deadline first when a sweep has room for only one page" in {
+    val db = open(limits)
+    val later = db.first.reserve(other)
+    val earlier = db.second.publish()
+    db.at(5)
+    db.first.expiredCandidates(1) shouldBe List(ExpiryCandidate.Fresh(earlier, 4))
+    db.first.send(Expire(ExpiryCandidate.Fresh(earlier, 4))) shouldBe Released
+    db.second.expiredCandidates(1) shouldBe List(ExpiryCandidate.Rendering(later, 5))
+  }
+
   "An instance lease" should "reject claims and recoveries that commit at lease expiry before any sweep" in {
     val db    = open(limits)
     val lease = db.first.register()
@@ -248,6 +258,18 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
     db.second.send(Expire(db.second.expiredCandidates(1).head)) shouldBe Released
     val (recovered, revision) = claimed(db.second.send(Recover(db.second.register(), page, Discard)))
     db.second.read(recovered, None) shouldBe ReadResult.Snapshot(revision, Map(Id.TopLevel -> initial))
+  }
+
+  it should "reject an exact owner expiry hint until the lease deadline" in {
+    val db = open(limits)
+    val lease = db.first.register()
+    val (owner, revision) = claimed(db.first.send(Claim(lease, db.first.publish(), Discard)))
+    val hint = Expire(ExpiryCandidate.Owned(owner, revision, 10))
+    db.at(9)
+    db.second.send(hint) shouldBe Rejected(Rejection.Stale)
+    db.first.read(owner, Some(revision)) shouldBe ReadResult.Unchanged(revision)
+    db.at(10)
+    db.second.send(hint) shouldBe Released
   }
 
   it should "exclude a stable restart until expiry and a different instance from the live view" in {
@@ -290,6 +312,17 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
     db.second.send(Expire(db.second.expiredCandidates(1).head)) shouldBe Released
     db.at(14)
     db.second.send(Recover(next, page, Discard)) shouldBe Rejected(Rejection.Expired)
+  }
+
+  it should "free the key in one sweep when crash retention has already elapsed" in {
+    val db = open(limits)
+    val lease = db.first.register()
+    val page = db.first.publish()
+    claimed(db.first.send(Claim(lease, page, keep)))
+    db.at(14) // Lease expiry at 10 plus four milliseconds of retention.
+    db.second.send(Expire(db.second.expiredCandidates(1).head)) shouldBe Released
+    db.first.expiredCandidates(1) shouldBe empty
+    db.first.reserve().page should not be page
   }
 
   it should "reject a sweep for the previous owner even when the new lease has expired" in {

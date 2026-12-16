@@ -1,0 +1,351 @@
+-- Internal schema for the storage ownership protocol. Install once in a
+-- dedicated schema. All operations on one store take the same row lock.
+CREATE TABLE spoonbill_state_store (
+  store_id uuid PRIMARY KEY,
+  lease_for bigint NOT NULL CHECK (lease_for BETWEEN 1 AND 2305843009213693951),
+  render_for bigint NOT NULL CHECK (render_for BETWEEN 1 AND 2305843009213693951),
+  commit_within bigint NOT NULL CHECK (commit_within BETWEEN 1 AND 2305843009213693951),
+  retry_for bigint NOT NULL CHECK (retry_for BETWEEN 1 AND 2305843009213693951),
+  max_instances integer NOT NULL CHECK (max_instances > 0),
+  max_unclaimed integer NOT NULL CHECK (max_unclaimed > 0),
+  max_views integer NOT NULL CHECK (max_views > 0),
+  max_operations integer NOT NULL CHECK (max_operations > 0),
+  max_nodes integer NOT NULL CHECK (max_nodes > 0),
+  max_bytes integer NOT NULL CHECK (max_bytes > 0),
+  observed_ms bigint NOT NULL DEFAULT 0,
+  last_operation bigint NOT NULL DEFAULT 0,
+  last_generation bigint NOT NULL DEFAULT 0
+);
+
+CREATE TABLE spoonbill_state_epoch (
+  store_id uuid REFERENCES spoonbill_state_store,
+  epoch bigint NOT NULL,
+  instance_id uuid NOT NULL,
+  deadline bigint NOT NULL,
+  PRIMARY KEY (store_id, epoch)
+);
+
+CREATE TABLE spoonbill_state_page (
+  store_id uuid REFERENCES spoonbill_state_store,
+  view_key text COLLATE "C" NOT NULL,
+  generation bigint NOT NULL,
+  phase text NOT NULL CHECK (phase IN ('Rendering', 'Fresh', 'Owned', 'Retained')),
+  reservation bigint,
+  deadline bigint,
+  epoch bigint,
+  acquisition bigint,
+  revision bigint,
+  keep_ms bigint,
+  PRIMARY KEY (store_id, view_key),
+  FOREIGN KEY (store_id, epoch) REFERENCES spoonbill_state_epoch,
+  CHECK ((phase = 'Rendering') = (reservation IS NOT NULL)),
+  CHECK ((phase IN ('Owned', 'Retained')) = (revision IS NOT NULL)),
+  CHECK ((phase = 'Owned') = (deadline IS NULL)),
+  CHECK ((phase = 'Owned') = (epoch IS NOT NULL)),
+  CHECK ((phase = 'Owned') = (acquisition IS NOT NULL)),
+  CHECK ((phase = 'Owned') = (keep_ms IS NOT NULL))
+);
+CREATE INDEX ON spoonbill_state_page (store_id, epoch);
+
+-- Node addresses can be deeper than a PostgreSQL index entry. Access the
+-- bounded set for a single page and compare full addresses under the lock.
+CREATE TABLE spoonbill_state_node (
+  store_id uuid NOT NULL,
+  view_key text COLLATE "C" NOT NULL,
+  node_id text COLLATE "C" NOT NULL,
+  payload bytea NOT NULL,
+  FOREIGN KEY (store_id, view_key) REFERENCES spoonbill_state_page ON DELETE CASCADE
+);
+CREATE INDEX ON spoonbill_state_node (store_id, view_key);
+
+-- A pending operation keeps the submitted identities, even if they name
+-- another store. No command, payload or caller clock accompanies commit.
+CREATE TABLE spoonbill_state_operation (
+  store_id uuid REFERENCES spoonbill_state_store,
+  operation_id bigint NOT NULL,
+  deadline bigint NOT NULL,
+  forget_at bigint NOT NULL,
+  action text NOT NULL,
+  instance_id uuid,
+  lease_store uuid,
+  epoch bigint,
+  page_store uuid,
+  view_key text COLLATE "C",
+  generation bigint,
+  reservation bigint,
+  acquisition bigint,
+  revision bigint,
+  node_id text COLLATE "C",
+  payload bytea,
+  duration_ms bigint CHECK (duration_ms BETWEEN 0 AND 2305843009213693951),
+  candidate_deadline bigint,
+  outcome text NOT NULL DEFAULT 'Pending',
+  PRIMARY KEY (store_id, operation_id)
+);
+CREATE INDEX ON spoonbill_state_operation (store_id, forget_at);
+CREATE INDEX ON spoonbill_state_operation (store_id, deadline) WHERE outcome = 'Pending';
+
+CREATE FUNCTION spoonbill_state_millis() RETURNS bigint LANGUAGE sql VOLATILE AS $$
+  SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint
+$$;
+
+-- The store row orders reads, decisions and capacity checks across processes.
+-- Sample only after waiting for the lock. Refuse a clock regression until
+-- the database clock reaches the last committed observation again.
+CREATE FUNCTION spoonbill_state_tick(sid uuid) RETURNS spoonbill_state_store LANGUAGE plpgsql AS $$
+DECLARE
+  s spoonbill_state_store;
+  sampled bigint;
+BEGIN
+  SELECT * INTO STRICT s FROM spoonbill_state_store WHERE store_id = sid FOR UPDATE;
+  sampled := spoonbill_state_millis();
+  IF sampled IS NULL OR sampled < s.observed_ms OR sampled > 4611686018427387903 THEN
+    RAISE EXCEPTION 'Invalid storage clock';
+  END IF;
+  IF sampled > s.observed_ms THEN
+    UPDATE spoonbill_state_store SET observed_ms = sampled WHERE store_id = sid;
+    s.observed_ms := sampled;
+    DELETE FROM spoonbill_state_operation WHERE store_id = sid AND forget_at <= sampled;
+    UPDATE spoonbill_state_operation SET outcome = 'Expired', payload = NULL
+      WHERE store_id = sid AND outcome = 'Pending' AND deadline <= sampled;
+  END IF;
+  RETURN s;
+END
+$$;
+
+CREATE FUNCTION spoonbill_state_admit(
+  sid uuid, cmd text, inst uuid, lease_sid uuid, lease_epoch bigint, page_sid uuid,
+  k text, gen bigint, token bigint, owner_id bigint, rev bigint, node text, bytes bytea,
+  duration_ms bigint, candidate_deadline bigint
+) RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE
+  s spoonbill_state_store := spoonbill_state_tick(sid);
+  op bigint;
+BEGIN
+  IF octet_length(bytes) > s.max_bytes OR s.last_operation = 9223372036854775807 OR
+     -- Consecutive ids with fixed windows are forgotten in order. The oldest
+     -- remaining id tells us whether the window is full, using the primary key.
+     (SELECT min(operation_id) FROM spoonbill_state_operation WHERE store_id = sid)
+       <= s.last_operation - s.max_operations + 1 THEN
+    RETURN NULL;
+  END IF;
+  IF cmd IN ('Recover', 'RecoverRoot') THEN
+    -- A second retirement can have the same generation and deadline.
+    SELECT revision INTO rev FROM spoonbill_state_page
+      WHERE store_id = sid AND page_sid = sid AND view_key = k AND generation = gen AND phase = 'Retained';
+  END IF;
+  op := s.last_operation + 1;
+  UPDATE spoonbill_state_store SET last_operation = op WHERE store_id = sid;
+  INSERT INTO spoonbill_state_operation
+    (store_id, operation_id, deadline, forget_at, action, instance_id, lease_store, epoch,
+     page_store, view_key, generation, reservation, acquisition, revision, node_id, payload,
+     duration_ms, candidate_deadline)
+    VALUES (sid, op, s.observed_ms + s.commit_within, s.observed_ms + s.commit_within + s.retry_for,
+      cmd, inst, lease_sid, lease_epoch, page_sid, k, gen, token, owner_id, rev, node, bytes,
+      duration_ms, candidate_deadline);
+  RETURN op;
+END
+$$;
+
+-- Only result fields cross the wire, never the bytes of a pending command.
+CREATE TYPE spoonbill_state_result AS (
+  outcome text, instance_id uuid, epoch bigint, view_key text, generation bigint, revision bigint
+);
+
+CREATE FUNCTION spoonbill_state_settle(sid uuid, op bigint, mode text)
+RETURNS SETOF spoonbill_state_result LANGUAGE plpgsql AS $$
+DECLARE
+  s spoonbill_state_store := spoonbill_state_tick(sid);
+  t bigint := s.observed_ms;
+  o spoonbill_state_operation;
+  p spoonbill_state_page;
+  e spoonbill_state_epoch;
+  live boolean;
+  same_page boolean;
+  same_owner boolean;
+  retire_at bigint;
+  keep bigint;
+BEGIN
+  SELECT * INTO o FROM spoonbill_state_operation WHERE store_id = sid AND operation_id = op;
+  IF NOT FOUND THEN RETURN; END IF;
+  IF o.outcome <> 'Pending' OR mode = 'resolve' THEN
+    RETURN NEXT (o.outcome, o.instance_id, o.epoch, o.view_key, o.generation, o.revision)::spoonbill_state_result;
+    RETURN;
+  END IF;
+
+  SELECT * INTO p FROM spoonbill_state_page WHERE store_id = sid AND view_key = o.view_key;
+  SELECT * INTO e FROM spoonbill_state_epoch
+    WHERE store_id = sid AND o.lease_store = sid AND epoch = o.epoch AND instance_id = o.instance_id;
+  live := e.deadline IS NOT NULL AND t < e.deadline;
+  same_page := coalesce(o.page_store = sid AND p.generation = o.generation, false);
+  same_owner := same_page AND p.phase = 'Owned' AND p.epoch = e.epoch AND p.acquisition = o.acquisition;
+
+  IF mode = 'cancel' THEN
+    o.outcome := 'Cancelled';
+  ELSIF mode IS DISTINCT FROM 'commit' THEN
+    RAISE EXCEPTION 'Invalid storage operation';
+  ELSIF o.action = 'Register' THEN
+    IF EXISTS (SELECT FROM spoonbill_state_epoch
+               WHERE store_id = sid AND instance_id = o.instance_id AND deadline > t) THEN
+      o.outcome := 'AlreadyActive';
+    ELSIF (SELECT count(*) FROM spoonbill_state_epoch WHERE store_id = sid AND deadline > t) >= s.max_instances THEN
+      o.outcome := 'Capacity';
+    ELSE
+      -- Unswept views still need the old epoch's exact crash deadline.
+      DELETE FROM spoonbill_state_epoch ex WHERE ex.store_id = sid AND ex.deadline <= t
+        AND NOT EXISTS (SELECT FROM spoonbill_state_page pg WHERE pg.store_id = sid AND pg.epoch = ex.epoch);
+      INSERT INTO spoonbill_state_epoch VALUES (sid, op, o.instance_id, t + s.lease_for);
+      o.outcome := 'Registered';
+    END IF;
+  ELSIF o.action = 'Renew' THEN
+    IF live THEN
+      UPDATE spoonbill_state_epoch SET deadline = t + s.lease_for WHERE store_id = sid AND epoch = e.epoch;
+      o.outcome := 'Renewed';
+    ELSE
+      o.outcome := 'Lost';
+    END IF;
+  ELSIF o.action = 'Reserve' THEN
+    IF p.generation IS NOT NULL THEN
+      o.outcome := 'Conflict';
+    ELSIF s.last_generation = 9223372036854775807 OR
+          (SELECT count(*) FROM spoonbill_state_page WHERE store_id = sid AND phase IN ('Rendering', 'Fresh'))
+            >= s.max_unclaimed THEN
+      o.outcome := 'Capacity';
+    ELSE
+      o.generation := s.last_generation + 1;
+      UPDATE spoonbill_state_store SET last_generation = o.generation WHERE store_id = sid;
+      INSERT INTO spoonbill_state_page (store_id, view_key, generation, phase, reservation, deadline)
+        VALUES (sid, o.view_key, o.generation, 'Rendering', op, t + s.render_for);
+      o.outcome := 'Reserved';
+    END IF;
+  ELSIF o.action IN ('Publish', 'Abort') THEN
+    IF NOT same_page OR p.phase <> 'Rendering' OR p.reservation IS DISTINCT FROM o.reservation THEN
+      o.outcome := 'Stale';
+    ELSIF o.action = 'Abort' THEN
+      DELETE FROM spoonbill_state_page WHERE store_id = sid AND view_key = o.view_key;
+      o.outcome := 'Released';
+    ELSIF t >= p.deadline THEN
+      o.outcome := 'Expired';
+    ELSE
+      UPDATE spoonbill_state_page SET phase = 'Fresh', reservation = NULL, deadline = t + o.duration_ms
+        WHERE store_id = sid AND view_key = o.view_key;
+      INSERT INTO spoonbill_state_node VALUES (sid, o.view_key, '1', o.payload);
+      o.outcome := 'Published';
+    END IF;
+  ELSIF o.action IN ('Claim', 'Recover', 'RecoverRoot') THEN
+    IF NOT live THEN o.outcome := 'Lost';
+    ELSIF p.generation IS NULL THEN o.outcome := 'Missing';
+    ELSIF NOT same_page THEN o.outcome := 'Stale';
+    ELSIF p.phase = 'Owned' THEN o.outcome := 'AlreadyOwned';
+    ELSIF p.phase = 'Rendering' OR (p.phase = 'Retained' AND o.action = 'Claim') THEN o.outcome := 'NotFresh';
+    ELSIF t >= p.deadline THEN o.outcome := 'Expired';
+    ELSIF p.phase = 'Fresh' AND o.action <> 'Claim' THEN o.outcome := 'NotRetained';
+    ELSIF p.phase = 'Retained' AND p.revision IS DISTINCT FROM o.revision THEN o.outcome := 'Stale';
+    ELSIF p.revision = 9223372036854775807 OR (p.phase = 'Fresh' AND
+          (SELECT count(*) FROM spoonbill_state_page WHERE store_id = sid AND phase IN ('Owned', 'Retained'))
+            >= s.max_views) THEN
+      o.outcome := 'Capacity';
+    ELSE
+      o.revision := coalesce(p.revision, 0) + 1;
+      IF o.action = 'RecoverRoot' THEN
+        DELETE FROM spoonbill_state_node WHERE store_id = sid AND view_key = o.view_key AND node_id <> '1';
+      END IF;
+      UPDATE spoonbill_state_page SET phase = 'Owned', deadline = NULL, epoch = e.epoch,
+        acquisition = op, revision = o.revision, keep_ms = o.duration_ms
+        WHERE store_id = sid AND view_key = o.view_key;
+      o.outcome := 'Claimed';
+    END IF;
+  ELSIF o.action IN ('Write', 'Delete', 'Release') THEN
+    IF NOT live OR same_owner IS NOT TRUE THEN
+      o.outcome := 'Lost';
+    ELSIF o.action = 'Release' THEN
+      -- Release acts on the current revision, including a write whose reply was lost.
+      retire_at := t;
+      keep := o.duration_ms;
+    ELSIF p.revision IS DISTINCT FROM o.revision THEN
+      o.outcome := 'Stale';
+    ELSIF p.revision = 9223372036854775807 OR (o.action = 'Write' AND
+        (SELECT count(*) >= s.max_nodes OR
+                coalesce(sum(octet_length(payload)), 0) + octet_length(o.payload) > s.max_bytes
+         FROM spoonbill_state_node WHERE store_id = sid AND view_key = o.view_key AND node_id <> o.node_id)) THEN
+      o.outcome := 'Capacity';
+    ELSE
+      DELETE FROM spoonbill_state_node WHERE store_id = sid AND view_key = o.view_key AND node_id = o.node_id;
+      IF o.action = 'Write' THEN
+        INSERT INTO spoonbill_state_node VALUES (sid, o.view_key, o.node_id, o.payload);
+      END IF;
+      o.revision := p.revision + 1;
+      UPDATE spoonbill_state_page SET revision = o.revision WHERE store_id = sid AND view_key = o.view_key;
+      o.outcome := 'Changed';
+    END IF;
+  ELSIF o.action = 'ExpireOwned' THEN
+    IF same_owner AND o.revision = p.revision AND e.deadline = o.candidate_deadline AND e.deadline <= t THEN
+      retire_at := e.deadline;
+      keep := p.keep_ms;
+    ELSE
+      o.outcome := 'Stale';
+    END IF;
+  ELSIF o.action IN ('ExpireRendering', 'ExpireFresh', 'ExpireRetained') THEN
+    IF same_page AND o.action = ('Expire' || p.phase) AND p.deadline = o.candidate_deadline AND p.deadline <= t
+       AND (p.phase <> 'Rendering' OR p.reservation = o.reservation)
+       AND (p.phase <> 'Retained' OR p.revision = o.revision) THEN
+      DELETE FROM spoonbill_state_page WHERE store_id = sid AND view_key = o.view_key;
+      o.outcome := 'Released';
+    ELSE
+      o.outcome := 'Stale';
+    END IF;
+  ELSE
+    RAISE EXCEPTION 'Invalid storage command';
+  END IF;
+
+  IF retire_at IS NOT NULL THEN
+    IF keep > 0 AND t < retire_at + keep THEN
+      UPDATE spoonbill_state_page SET phase = 'Retained', deadline = retire_at + keep,
+        epoch = NULL, acquisition = NULL, keep_ms = NULL WHERE store_id = sid AND view_key = o.view_key;
+    ELSE
+      DELETE FROM spoonbill_state_page WHERE store_id = sid AND view_key = o.view_key;
+    END IF;
+    o.outcome := 'Released';
+  END IF;
+
+  UPDATE spoonbill_state_operation SET outcome = o.outcome, generation = o.generation,
+    revision = o.revision, payload = NULL WHERE store_id = sid AND operation_id = op;
+  RETURN NEXT (o.outcome, o.instance_id, o.epoch, o.view_key, o.generation, o.revision)::spoonbill_state_result;
+END
+$$;
+
+-- Both halves of a read validate the same owner against the latest committed
+-- clock floor. The page and all nodes in the second query share one snapshot.
+CREATE VIEW spoonbill_state_live AS
+  SELECT p.store_id, p.view_key, p.generation, e.instance_id, p.epoch, p.acquisition, p.revision
+  FROM spoonbill_state_page p
+  JOIN spoonbill_state_epoch e ON e.store_id = p.store_id AND e.epoch = p.epoch
+  JOIN spoonbill_state_store s ON s.store_id = p.store_id
+  WHERE p.phase = 'Owned' AND e.deadline > s.observed_ms;
+
+-- Only the revision crosses the wire while this statement owns the store lock.
+CREATE FUNCTION spoonbill_state_current(
+  sid uuid, k text, gen bigint, inst uuid, lease_epoch bigint, owner_id bigint
+) RETURNS bigint LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM spoonbill_state_tick(sid);
+  RETURN (SELECT revision FROM spoonbill_state_live
+    WHERE store_id = sid AND view_key = k AND generation = gen
+      AND instance_id = inst AND epoch = lease_epoch AND acquisition = owner_id);
+END
+$$;
+
+-- The caller advances the clock in a separate short statement. Returning a
+-- large batch of hints must not hold up renewals. Expire rechecks each hint.
+CREATE FUNCTION spoonbill_state_due(sid uuid, batch integer)
+RETURNS TABLE (phase text, view_key text, generation bigint, reservation bigint, instance_id uuid,
+               epoch bigint, acquisition bigint, revision bigint, deadline bigint) LANGUAGE sql STABLE AS $$
+  SELECT p.phase, p.view_key, p.generation, p.reservation, e.instance_id, p.epoch, p.acquisition,
+         p.revision, coalesce(p.deadline, e.deadline)
+  FROM spoonbill_state_page p
+  JOIN spoonbill_state_store s ON s.store_id = p.store_id
+  LEFT JOIN spoonbill_state_epoch e ON e.store_id = p.store_id AND e.epoch = p.epoch
+  WHERE p.store_id = sid AND coalesce(p.deadline, e.deadline) <= s.observed_ms
+  ORDER BY coalesce(p.deadline, e.deadline), coalesce(-p.epoch, p.generation), p.view_key
+  LIMIT batch
+$$;
