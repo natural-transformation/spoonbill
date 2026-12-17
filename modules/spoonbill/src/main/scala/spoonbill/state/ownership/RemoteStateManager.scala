@@ -45,7 +45,7 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
   // A paused timer cannot extend local access. Check on the caller as well
   // as retiring all registered cells when the supervisor stops.
   private def checkLease(): Unit =
-    if (supervision.exists(handle => !handle.current.contains(owner.lease))) retire()
+    if (supervision.exists(handle => !handle.tracks(this))) retire()
 
   private def inspect[A](read: State => Answer[A]): A = {
     checkLease()

@@ -4,7 +4,8 @@
 has [in-memory](#in-memory-repository) and [PostgreSQL](#postgresql-repository)
 implementations. A private [remote state manager](#remote-state-manager)
 handles uncertain node edits. A [remote lease](#remote-lease-supervision)
-can fence all its managers together. The in-memory path has owner-bound state managers,
+can fence all its managers together. The [remote ownership supervisor](#remote-acquisition-and-release)
+tracks claims and releases even after cancellation. The in-memory path has owner-bound state managers,
 [local lease supervision](#local-lease-supervision)
 and a [page store](#local-page-lifecycle) that replaces lost leases.
 The [internal unguarded service](#unguarded-service-integration) uses
@@ -549,13 +550,71 @@ apart from ordinary page traffic, using the same store id. Keep the
 timer and executors available through shutdown. Resource separation
 cannot avoid contention for the store row lock or a full receipt window.
 
+## Remote acquisition and release
+
+Install one [RemoteOwnership](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/RemoteOwnership.scala)
+per remote lease. Use clients of the same namespace for renewal,
+acquisition, release and ordinary page traffic. Give each its own bounded
+workers and available connections. Executors must enqueue asynchronously
+or reject. A release must be able to run even when a claim, a renewal
+and an application write are all blocked. The database can still serialize
+these operations behind a common lock. Keep the timer and workers alive
+until shutdown and drain outstanding calls before closing the pools.
+
+The supervisor reserves one of `maxViews` slots before dispatch. It
+refuses a second request for the same page while the slot is occupied.
+Each worker queue also holds at most `maxViews` waiting tasks, including
+those left behind when callers cancel. Running tasks are bounded by the
+host's worker pools. A slot stays occupied through setup and live use until
+the repository proves rejection, release or loss. The supervisor never
+reuses a manager for a *different* acquisition.
+
+The [decision model](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/RemoteOwnershipMachine.scala)
+keeps each submission tied to its command and operation id. A transient
+claim admission failure gets one retry. A failed recovery admission goes
+back to the caller because a second admission could bind a later retained
+revision. A failed commit gets one immediate retry with the original id.
+Further attempts wait for a timer tick. As with renewal, the repository
+must issue a fresh id for every admission. A claimed owner must match the
+requested page, epoch and acquisition id. Recheck the token and revision
+at the store before delivering the one manager to the caller's effect.
+If verification fails, retire the exact token. A replayed receipt alone
+cannot open another view.
+
+The `claim` and `recover` callbacks cover the logical view lifetime.
+Cancellation before submission prevents a late admission from committing.
+After submission the release worker races `cancel(id)` against the
+original claim or recovery. Either answer can establish the outcome.
+If the acquisition succeeded, release that owner immediately with the
+chosen crash policy. A late reply cannot touch a successor.
+
+Returning, failing or cancelling starts retirement with that same policy.
+The view can call `release(retention)` earlier, before local teardown. The
+first policy wins and repeated calls share the same completion signal.
+This closes both manager handles and starts cleanup without waiting for
+an edit, its reply, reconciliation or an application callback. Scope
+completion does not wait for storage. Await the release signal for proof
+of release or loss of the exact owner. A stopped lease fails outstanding
+signals with `Lost` and leaves the store to apply its crash policies.
+
+Release admission at capacity or a refused cleanup worker waits for the
+next tick. Only a definitive refusal to apply a submitted release allows
+a fresh admission for that owner. Pending or unknown results keep the
+original id and deadline. Allow enough time for a tick and a retry, and
+size the receipt window to cover that interval.
+
+The lease clock charges `acquireWithin` from dispatch through ownership
+verification and handoff, including queue time. It charges `releaseWithin`
+from the retirement decision. The oldest start in each phase suffices
+because each phase has one fixed budget. Clock checks, changes of phase
+and renewal decisions share one lock. Storage calls, executor dispatch
+and application callbacks run outside it. An unresolved deadline stops
+the epoch on the first observation, even on a successful reply or a
+manager access after a pause. A confirmed release ends this deadline
+even if the local callback never returns.
+
 ### Prerequisites for remote service integration
 
-- **Supervise acquisition and release.** Reserve capacity before submission,
-  reuse one manager per acquisition and keep the obligation through
-  cancellation and uncertain replies. Submit exact releases independently
-  of page traffic. Enforce the [storage deadlines](#what-can-stop-renewal)
-  even when the caller has gone away.
 - **Bound component cleanup.** A render can retire more children than
   `maxQueued`, including children that never stored a node. Limit concurrent
   cleanup submissions. Distinguish an unsent delete from the edit whose
@@ -1359,6 +1418,16 @@ blocks a serializer and an ordinary connection checkout together. It
 checks the owned row beyond its original deadline and releases the exact
 owner before unblocking either worker.
 
+The [ownership histories](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/RemoteOwnershipMachineSpec.scala)
+exercise competing commit and cancellation answers. The [worker tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/RemoteOwnershipSpec.scala)
+check refusal, receipt replay, capacity and deadline boundaries.
+The [cancellation cases](../misc/remote-state-manager-tests/RemoteOwnershipCancellationChecks.scala)
+run before dispatch, after commit with the reply blocked and during setup
+on Cats Effect 2 and 3, Monix and ZIO 2. The [PostgreSQL ownership tests](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresRemoteOwnershipSpec.scala)
+hold an edit on either side of commit through release and recovery. They
+also withhold a committed release reply until its deadline and verify
+that a second view expires at the store after its last valid renewal.
+
 The [edit machine tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/StateEditMachineSpec.scala)
 check turn ownership, the retry limit, queue wakeups and revision ordering
 without an executor. The [remote manager tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/RemoteStateManagerSpec.scala)
@@ -1481,8 +1550,7 @@ transactions from two processes. An in-memory fake alone cannot prove fencing.
 holds a write before commit or withholds its reply after commit. It also
 stalls guard close and extension destruction independently. It checks the
 retained snapshot, the local attachment and a second view's ability to
-write across renewal. A remote adapter must separately block storage
-release until its deadline and verify that the instance stops. Exercise
+write across renewal. Exercise
 both restart id policies at the lease boundary.
 
 Run cancellation cases on Cats Effect 2, Cats Effect 3, Monix, and ZIO 2, including

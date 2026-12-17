@@ -5,8 +5,6 @@ import cats.effect.{Deferred, IO, IOLocal, Ref}
 import cats.effect.unsafe.implicits.global
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
-import org.scalatest.flatspec.AnyFlatSpec
-import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, Promise}
 import scala.concurrent.duration.*
 import spoonbill.Qsid
@@ -17,8 +15,10 @@ import StorageProtocol.*
 import StorageProtocol.Command.*
 import StorageProtocol.Result.*
 
-final class RemoteStateManagerCancellationSpec extends AnyFlatSpec with Matchers {
-  private given Effect[IO]              = new IO3Effect(global)
+final class RemoteStateManagerCancellationSpec extends RemoteOwnershipCancellationChecks[IO] {
+  protected given effect: Effect[IO] = new IO3Effect(global)
+  protected def start(task: IO[Unit]): IO[IO[Unit]] = task.start.map(_.cancel)
+
   private given StateSerializer[Byte]   = value => Array(value)
   private given StateDeserializer[Byte] = _.headOption
 

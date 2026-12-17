@@ -1,0 +1,182 @@
+package spoonbill.state.ownership.jdbc
+
+import avocet.Id
+import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
+import java.util.concurrent.atomic.AtomicLong
+import org.scalatest.flatspec.AnyFlatSpec
+import org.scalatest.matchers.should.Matchers
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
+import scala.concurrent.duration.*
+import scala.util.Using
+import spoonbill.Qsid
+import spoonbill.state.ownership.{InMemoryLease, RemoteLease, RemoteOwnership, StateRepository}
+import spoonbill.state.ownership.StorageProtocol.*
+import spoonbill.state.ownership.StorageProtocol.Command.*
+import spoonbill.state.ownership.StorageProtocol.Result.*
+import spoonbill.state.ownership.StorageProtocol.Retention.*
+
+final class PostgresRemoteOwnershipSpec extends AnyFlatSpec with Matchers {
+  private type View = RemoteOwnership.View[Future]
+  private def await[A](future: Future[A]): A = Await.result(future, 15.seconds)
+  private def lost(future: Future[?]): Unit =
+    intercept[StateRepository.Rejected](await(future)).reason shouldBe Rejection.Lost
+
+  private final class Scope(start: (View => Future[Unit]) => Future[Either[Rejection, Unit]]) {
+    private val entered = Promise[View]()
+    private val exit = Promise[Unit]()
+    private val result = start { view => entered.success(view); exit.future }
+    val view = await(entered.future)
+    def finish(): Unit = {
+      exit.success(())
+      await(result) shouldBe Right(())
+    }
+  }
+
+  private final class Fixture(db: StateDatabase, holdRelease: Boolean, applied: Boolean = true)
+      extends InMemoryLease.Timer with AutoCloseable {
+    // Keep an admitted edit committable even after the first lease deadline.
+    private val limits = Limits(Millis(100), Millis(50), Millis(200), Millis(60), 1, 2, 2, 32, 5, 64)
+    private val store = PostgresStateRepository.create(db.source, limits)
+    private def open() = PostgresStateRepository.open(StateDatabase.source(db.schema), store)
+    val peer = open()
+    private val control = open()
+    private val acquisitions = open()
+    private val releases = open()
+    private def worker() = ExecutionContext.fromExecutorService(Executors.newSingleThreadExecutor())
+    private val renew = worker()
+    private val acquire = worker()
+    val release = worker()
+    private val jdbc = worker()
+    private val service = worker()
+    private val now = new AtomicLong()
+    @volatile private var tick: () => Unit = () => ()
+
+    def every(period: Millis)(task: () => Unit): () => Unit = {
+      tick = task
+      () => tick = () => ()
+    }
+    def at(millis: Long): Unit = {
+      db.at(millis)
+      now.set(millis.millis.toNanos)
+    }
+    def fire(): Unit = {
+      tick()
+      await(Future(())(renew))
+    }
+
+    val blocked = Promise[OperationId]()
+    val resume = new CountDownLatch(1)
+    private def pause(id: OperationId): Unit =
+      if (blocked.trySuccess(id)) require(resume.await(60, TimeUnit.SECONDS))
+
+    private val retiring = new StateRepository[[A] =>> A] {
+      export releases.{admit, cancel, expiredCandidates, limits, read, resolve}
+      def commit(id: OperationId): Result = {
+        val answer = releases.commit(id)
+        if (holdRelease) pause(id)
+        answer
+      }
+    }
+    private val client = open().client[Future](jdbc, service)
+    private val pages = new StateRepository[Future] {
+      export client.{admit, cancel, expiredCandidates, limits, read, resolve}
+      def commit(id: OperationId): Future[Result] =
+        if (holdRelease) client.commit(id)
+        else if (applied) client.commit(id).map { answer => pause(id); answer }(service)
+        else Future(pause(id))(jdbc).flatMap(_ => client.commit(id))(service)
+    }
+    val lease = RemoteLease.start(control, RemoteLease.Settings(Millis(30), Millis(5)), this, renew,
+      nanoTime = () => now.get())
+    lazy val owners = new RemoteOwnership[Future](lease, pages, acquisitions, retiring, acquire, release,
+      RemoteOwnership.Settings(2, 1, Millis(60), Millis(60)))
+
+    def claim(name: String): Scope = {
+      def send(command: Command) = peer.commit(peer.admit(command).fold(e => fail(e.toString), identity))
+      val token = send(Reserve(Qsid.of("device", name).viewKey)).asInstanceOf[Reserved].render
+      send(Publish(token, Vector[Byte](1), Millis(50))) shouldBe Published(token.page)
+      new Scope(run => owners.claim(token.page, Discard)(run))
+    }
+
+    def close(): Unit = {
+      resume.countDown()
+      lease.close()
+      val workers = List(renew, acquire, release, jdbc, service)
+      workers.foreach(_.shutdown())
+      workers.foreach(w => if (!w.awaitTermination(15, TimeUnit.SECONDS)) w.shutdownNow())
+    }
+  }
+
+  "A release reply held past its deadline" should "stop the epoch even when PostgreSQL committed" in {
+    Using.resource(new StateDatabase()) { db =>
+      Using.resource(new Fixture(db, holdRelease = true)) { f =>
+        val epoch = await(f.lease.registration)
+        val first = f.claim("first")
+        val other = f.claim("other")
+        val released = first.view.release(Discard)
+        f.peer.resolve(await(f.blocked.future)) shouldBe Released
+        released.isCompleted shouldBe false
+        first.view.live shouldBe false
+        f.at(30)
+        f.fire()
+        f.lease.current shouldBe Some(epoch)
+        other.view.live shouldBe true
+
+        f.at(60)
+        f.fire()
+        lost(f.lease.termination)
+        lost(released)
+        other.view.live shouldBe false
+        lost(other.view.cell.manager.snapshot)
+        val owner = other.view.cell.owner
+        f.peer.read(owner, Some(1L)) shouldBe ReadResult.Unchanged(1L)
+        f.resume.countDown()
+        await(Future(())(f.release))
+        f.lease.current shouldBe None
+        first.finish()
+        other.finish()
+        // The renewal at 30 reached the store. A renewal at 60 would keep it live at 130.
+        f.at(129)
+        f.peer.read(owner, Some(1L)) shouldBe ReadResult.Unchanged(1L)
+        f.at(130)
+        f.peer.read(owner, None) shouldBe ReadResult.Lost
+      }
+    }
+  }
+
+  for (applied <- List(false, true)) {
+    "An independent release" should s"allow recovery and renewal during a stalled edit (applied=$applied)" in {
+      Using.resource(new StateDatabase()) { db =>
+        Using.resource(new Fixture(db, holdRelease = false, applied = applied)) { f =>
+          val epoch = await(f.lease.registration)
+          val old = f.claim("page")
+          val cell = old.view.cell
+          val edit = cell.manager.write[Byte](Id.TopLevel, 2)(using value => Array(value))
+          val id = await(f.blocked.future)
+          f.peer.resolve(id) shouldBe (if (applied) Changed(2L) else Pending)
+          await(old.view.release(KeepFor(Millis(50))))
+          f.peer.read(cell.owner, None) shouldBe ReadResult.Lost
+          val next = new Scope(run => f.owners.recover(cell.owner.page, Discard, RecoveryScope.AllNodes)(run))
+          val owner = next.view.cell.owner
+          owner.lease shouldBe epoch
+          owner.acquisition should not be cell.owner.acquisition
+          val revision = if (applied) 3L else 2L
+          val bytes = if (applied) Vector[Byte](2) else Vector[Byte](1)
+          val stored = ReadResult.Snapshot(revision, Map(Id.TopLevel -> bytes))
+          f.peer.read(owner, None) shouldBe stored
+          f.at(30)
+          f.fire()
+          f.at(100)
+          next.view.live shouldBe true
+          edit.isCompleted shouldBe false
+          f.resume.countDown()
+          lost(edit)
+          f.peer.resolve(id) shouldBe (if (applied) Changed(2L) else Rejected(Rejection.Lost))
+          old.finish()
+          f.peer.read(owner, None) shouldBe stored
+          await(next.view.release(Discard))
+          next.finish()
+        }
+      }
+    }
+  }
+}

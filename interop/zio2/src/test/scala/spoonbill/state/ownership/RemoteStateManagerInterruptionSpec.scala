@@ -3,8 +3,6 @@ package spoonbill.state.ownership
 import _root_.zio.{Duration, FiberRef, Promise, Ref, Runtime, Task, ZIO}
 import avocet.Id
 import java.util.UUID
-import org.scalatest.flatspec.AnyFlatSpec
-import org.scalatest.matchers.should.Matchers
 import scala.concurrent.Await
 import scala.concurrent.duration.DurationInt
 import spoonbill.Qsid
@@ -14,8 +12,10 @@ import StorageProtocol.*
 import StorageProtocol.Command.*
 import StorageProtocol.Result.*
 
-final class RemoteStateManagerInterruptionSpec extends AnyFlatSpec with Matchers {
-  private given Effect[Task] = taskEffectInstance(Runtime.default)
+final class RemoteStateManagerInterruptionSpec extends RemoteOwnershipCancellationChecks[Task] {
+  protected given effect: Effect[Task] = taskEffectInstance(Runtime.default)
+  protected def start(task: Task[Unit]): Task[Task[Unit]] = task.forkDaemon.map(_.interrupt.unit)
+
   private val policy = Limits(Millis(10), Millis(5), Millis(20), Millis(30), 1, 1, 1, 16, 1, 16)
 
   "A snapshot" should "report retirement after loading through ZIO's typed error channel" in {

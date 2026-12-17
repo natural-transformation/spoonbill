@@ -47,7 +47,7 @@ private[ownership] object RemoteLeaseMachine {
 
   final case class Step(state: State, action: Action = Action.Ignore)
   private def refuse(reason: Rejection): Step = Step(Stopped, Action.Stop(Some(reason)))
-  private val lost = refuse(Rejection.Lost)
+  val lost: Step = refuse(Rejection.Lost)
 
   def step(state: State, event: Event, now: Long, budget: Long): Step = {
     def run(grant: Option[Grant], work: Request): Step =
