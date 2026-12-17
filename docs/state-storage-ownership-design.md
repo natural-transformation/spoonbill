@@ -3,7 +3,8 @@
 **Implementation status.** The [repository contract](#repository-contract)
 has [in-memory](#in-memory-repository) and [PostgreSQL](#postgresql-repository)
 implementations. A private [remote state manager](#remote-state-manager)
-handles uncertain node edits. The in-memory path has owner-bound state managers,
+handles uncertain node edits. A [remote lease](#remote-lease-supervision)
+can fence all its managers together. The in-memory path has owner-bound state managers,
 [local lease supervision](#local-lease-supervision)
 and a [page store](#local-page-lifecycle) that replaces lost leases.
 The [internal unguarded service](#unguarded-service-integration) uses
@@ -484,17 +485,57 @@ of access says nothing about whether an earlier submission applied.
 The supervisor must submit `Release` directly for the exact owner and
 retain that obligation through confirmation or lease loss. This path
 must proceed independently of a codec, queued edit, commit reply or
-reconciliation. Remote lease budgets, the deadline for giving up on
-reconciliation and service integration remain separate work.
+reconciliation.
+
+## Remote lease supervision
+
+[RemoteLease.start](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/RemoteLease.scala)
+installs a periodic timer before dispatching registration. The caller owns
+the handle immediately and can close it even while registration is blocked.
+`registration` reports the original outcome. Check `current` before using
+the epoch, including after a pause. A stopped handle stays stopped.
+`termination` reports normal shutdown or the cause of failure. Start a new
+handle for a replacement, subject to the [instance id policy](#proposed-identities-and-state-transitions).
+
+[RemoteLeaseMachine](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/RemoteLeaseMachine.scala)
+allows one outstanding request. Its local budget is `leaseFor - margin`
+from the first dispatch, including worker queue time. Set the positive
+margin to cover store clock resolution and the maximum relative clock
+drift over a lease. Leave enough time after each timer period for queueing,
+admission, commit and retries. The local monotonic clock must advance
+during pauses. An unbounded store clock jump or a suspended local clock
+can exceed that assumption. The store independently checks authority at
+each read and commit.
+
+A transient admission failure gets one retry. A failed commit gets one
+retry with the same id. Registration must return the lease for that id,
+store and requested instance. Renewal requires a new id in the same store
+and a confirmed `Renewed` before the **previous** budget runs out. An
+admission refused for capacity or an expired renewal command leaves the old
+deadline in force until the next attempt. An unresolved failure, invalid
+reply, lost epoch or elapsed budget stops the handle. No timer tick,
+receipt replay or delayed reply can restore it.
+
+Pass the handle to every remote manager for this epoch. Each cell checks
+local authority on admission and resumption. Shutdown or loss retires
+both handles of every tracked cell and wakes queued writers even when
+an earlier commit is blocked. An already dispatched transaction can still
+commit. In particular a pending renewal can prolong the store's exclusion
+of a named replacement. Local shutdown never waits for that transaction.
+
+The host supplies a synchronous control repository, a dedicated worker
+and an independent timer. Reserve database connections for control work
+apart from ordinary page traffic, using the same store id. Keep the
+timer and executors available through shutdown. Resource separation
+cannot avoid contention for the store row lock or a full receipt window.
 
 ### Prerequisites for remote service integration
 
-- **Protect renewal and release.** With Future and Cats Effect 2, the
-  thread completing a JDBC call can run the caller's next codec or render.
-  Return both success and failure to the service executor. Reserve execution
-  and connection capacity for lease work independently of page traffic.
-  Test renewal and release with enough stalled serializers to occupy every
-  ordinary JDBC worker.
+- **Supervise acquisition and release.** Reserve capacity before submission,
+  reuse one manager per acquisition and keep the obligation through
+  cancellation and uncertain replies. Submit exact releases independently
+  of page traffic. Enforce the [storage deadlines](#what-can-stop-renewal)
+  even when the caller has gone away.
 - **Bound component cleanup.** A render can retire more children than
   `maxQueued`, including children that never stored a node. Limit concurrent
   cleanup submissions. Distinguish an unsent delete from the edit whose
@@ -509,12 +550,16 @@ reconciliation and service integration remain separate work.
 ## PostgreSQL repository
 
 The internal [JDBC adapter](../modules/security-jdbc/src/main/scala/spoonbill/state/ownership/jdbc/PostgresStateRepository.scala)
-in `spoonbill-security-jdbc` implements `StateRepository`. It can run
-synchronously or through `client[F]` using the effect runtime's blocking
-operation. Future and Cats Effect 2 use the supplied executor.
-The remote manager can use this client. Service construction still uses
-the local implementations. Remote lease supervision and the public
-storage switch remain separate work.
+in `spoonbill-security-jdbc` implements `StateRepository`. Use the
+synchronous adapter on the reserved control worker. For page traffic,
+`client[F](blockingContext, serviceContext)` runs JDBC on a dedicated
+pool and dispatches both success and failure to the service executor.
+This keeps inline continuations on Future and Cats Effect 2 off the JDBC
+workers. Supply distinct asynchronous executors that explicitly reject
+excess work. Avoid policies that silently drop tasks or run them on the
+submitting thread. If the service executor rejects delivery, the global
+executor delivers the original outcome. Public service construction
+still uses the existing storage API.
 
 ### Provisioning
 
@@ -1279,6 +1324,14 @@ refusals and check isolation certification.
 The [two-process test](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresStateProcessSpec.scala)
 recovers a committed edit through its receipt and checks that the original
 writer loses access after another acquisition.
+The [lease histories](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/RemoteLeaseMachineSpec.scala)
+check identity, timing and replay. The [supervisor tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/RemoteLeaseSpec.scala)
+hold registration and renewal replies, stop the clock or timer and check
+the effects on queued writers and other views. The [PostgreSQL lease test](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresRemoteLeaseSpec.scala)
+blocks a serializer and an ordinary connection checkout together. It
+checks the owned row beyond its original deadline and releases the exact
+owner before unblocking either worker.
+
 The [edit machine tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/StateEditMachineSpec.scala)
 check turn ownership, the retry limit, queue wakeups and revision ordering
 without an executor. The [remote manager tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/RemoteStateManagerSpec.scala)

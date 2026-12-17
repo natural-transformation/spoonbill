@@ -5,7 +5,7 @@ import java.sql.{Connection, PreparedStatement, ResultSet, SQLException, Types}
 import java.util.UUID
 import javax.sql.DataSource
 import scala.annotation.tailrec
-import scala.concurrent.ExecutionContext
+import scala.concurrent.{blocking, ExecutionContext, Future}
 import scala.util.Using
 import scala.util.control.NonFatal
 import spoonbill.core.security.ViewKey
@@ -244,16 +244,42 @@ private[spoonbill] final class PostgresStateRepository private (
 ) extends StateRepository[[A] =>> A] { self =>
   import PostgresStateRepository.*
 
-  def client[F[_]](blockingContext: ExecutionContext)(using F: Effect[F]): StateRepository[F] = new StateRepository[F] {
+  /** Supply a dedicated JDBC pool and a separate asynchronous service executor.
+    * Both must reject excess work explicitly and stay available through drain.
+    */
+  def client[F[_]](blockingContext: ExecutionContext, serviceContext: ExecutionContext)(
+    using F: Effect[F]
+  ): StateRepository[F] = new StateRepository[F] {
+    require(blockingContext != null && serviceContext != null && (blockingContext ne serviceContext))
+    require((blockingContext ne ExecutionContext.global) && (blockingContext ne ExecutionContext.parasitic))
+    require(serviceContext ne ExecutionContext.parasitic)
+
+    // Future and Cats Effect 2 can run a codec inline on the completing thread.
+    // Dispatch the completion itself, including failures. If shutdown rejects it,
+    // preserve the actual database outcome without falling back to the JDBC pool.
+    private val replies = new ExecutionContext {
+      def execute(task: Runnable): Unit =
+        try serviceContext.execute(task)
+        catch {
+          case _: InterruptedException =>
+            Thread.currentThread().interrupt()
+            ExecutionContext.global.execute(task)
+          case NonFatal(_) => ExecutionContext.global.execute(task)
+        }
+      def reportFailure(error: Throwable): Unit = serviceContext.reportFailure(error)
+    }
+
+    private def call[A](body: => A): F[A] = F.promise { resume =>
+      Future(blocking(body))(blockingContext).onComplete(result => resume(result.toEither))(replies)
+    }
+
     def limits: Limits = self.limits
-    def admit(command: Command): F[Either[Rejection, OperationId]] = F.blocking(self.admit(command))(blockingContext)
-    def commit(operation: OperationId): F[Result] = F.blocking(self.commit(operation))(blockingContext)
-    def cancel(operation: OperationId): F[Result] = F.blocking(self.cancel(operation))(blockingContext)
-    def resolve(operation: OperationId): F[Result] = F.blocking(self.resolve(operation))(blockingContext)
-    def read(owner: Owner, cachedRevision: Option[Long]): F[ReadResult] =
-      F.blocking(self.read(owner, cachedRevision))(blockingContext)
-    def expiredCandidates(limit: Int): F[List[ExpiryCandidate]] =
-      F.blocking(self.expiredCandidates(limit))(blockingContext)
+    def admit(command: Command): F[Either[Rejection, OperationId]] = call(self.admit(command))
+    def commit(operation: OperationId): F[Result] = call(self.commit(operation))
+    def cancel(operation: OperationId): F[Result] = call(self.cancel(operation))
+    def resolve(operation: OperationId): F[Result] = call(self.resolve(operation))
+    def read(owner: Owner, cachedRevision: Option[Long]): F[ReadResult] = call(self.read(owner, cachedRevision))
+    def expiredCandidates(limit: Int): F[List[ExpiryCandidate]] = call(self.expiredCandidates(limit))
   }
 
   def admit(command: Command): Either[Rejection, OperationId] = {

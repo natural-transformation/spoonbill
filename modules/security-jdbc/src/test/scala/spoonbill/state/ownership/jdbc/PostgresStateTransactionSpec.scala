@@ -2,8 +2,8 @@ package spoonbill.state.ownership.jdbc
 
 import avocet.Id
 import java.sql.{Connection, PreparedStatement, SQLException}
-import java.util.UUID
-import java.util.concurrent.{CopyOnWriteArrayList, Executors}
+import java.util.{ArrayDeque, UUID}
+import java.util.concurrent.{CopyOnWriteArrayList, Executors, RejectedExecutionException}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import javax.sql.DataSource
 import org.scalatest.flatspec.AnyFlatSpec
@@ -80,7 +80,7 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
       val pending = repo.queue(Reserve(Qsid.of("device", "other").viewKey))
       val executor = Executors.newSingleThreadExecutor()
       try {
-        val client = repo.client[Future](ExecutionContext.fromExecutor(executor))
+        val client = repo.client[Future](ExecutionContext.fromExecutor(executor), ExecutionContext.global)
         blocked(db, repo.store, 10)(client.commit(edit)) shouldBe Rejected(Rejection.Lost)
         blocked(db, repo.store, 30)(client.commit(pending)) shouldBe Rejected(Rejection.Expired)
         Await.result(client.resolve(edit), 5.seconds) shouldBe Rejected(Rejection.Lost)
@@ -196,6 +196,50 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  "The JDBC client" should "hand both lost replies and successful results to the service executor" in {
+    Using.resource(new StateDatabase()) { db =>
+      val peer = open(db)
+      val operation = peer.queue(Reserve(pageKey))
+      val fault = new Fault(db, after = true)
+      val work = new ArrayDeque[Runnable]()
+      val replies = new ArrayDeque[Runnable]()
+      val client = PostgresStateRepository.open(fault.source, peer.store).client[Future](
+        ExecutionContext.fromExecutor(work.addLast(_)), ExecutionContext.fromExecutor(replies.addLast(_))
+      )
+
+      // Run the JDBC worker again while delivery of the lost commit reply is stalled.
+      fault.armed.set(true)
+      val commit = client.commit(operation)
+      work.remove().run()
+      val lookup = client.resolve(operation)
+      work.remove().run()
+      commit.isCompleted shouldBe false
+      lookup.isCompleted shouldBe false
+      replies.remove().run()
+      intercept[PostgresStateRepository.Failure](Await.result(commit, 5.seconds)).unresolved shouldBe true
+      replies.remove().run()
+      Await.result(lookup, 5.seconds) shouldBe a[Reserved]
+    }
+  }
+
+  for (error <- List(new RejectedExecutionException(), new InterruptedException())) {
+    it should s"preserve the outcome off the worker when delivery throws ${error.getClass.getSimpleName}" in {
+      Using.resource(new StateDatabase()) { db =>
+        val repo = open(db)
+        val operation = repo.queue(Reserve(pageKey))
+        val work = new ArrayDeque[Runnable]()
+        val rejected = ExecutionContext.fromExecutor(_ => throw error)
+        val client = repo.client[Future](ExecutionContext.fromExecutor(work.addLast(_)), rejected)
+        val answer = client.commit(operation).map(value => (value, Thread.currentThread()))(ExecutionContext.parasitic)
+        val worker = new Thread(work.remove())
+        worker.start()
+        val (value, deliveredBy) = Await.result(answer, 5.seconds)
+        value shouldBe a[Reserved]
+        deliveredBy should not be worker
+      }
+    }
+  }
+
   for (after <- List(false, true)) {
     "An ambiguous commit" should s"settle the original id once after reconnect (submitted=$after)" in {
       Using.resource(new StateDatabase()) { db =>
@@ -232,7 +276,7 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
         val worker = Executors.newSingleThreadExecutor()
         try {
           val context = ExecutionContext.fromExecutor(worker)
-          val client = peer.client[Future](context)
+          val client = peer.client[Future](context, ExecutionContext.global)
           val calls = new CopyOnWriteArrayList[String]()
           val failures = new CopyOnWriteArrayList[PostgresStateRepository.Failure]()
           val commits = new CopyOnWriteArrayList[OperationId]()
@@ -293,7 +337,7 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
         val worker = Executors.newSingleThreadExecutor()
         try {
           val client = PostgresStateRepository.open(fault.source, peer.store)
-            .client[Future](ExecutionContext.fromExecutor(worker))
+            .client[Future](ExecutionContext.fromExecutor(worker), ExecutionContext.global)
           val repository = new StateRepository[Future] {
             export client.{admit, cancel, expiredCandidates, limits, read, resolve}
             private val attempts = new AtomicInteger()
