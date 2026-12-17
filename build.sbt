@@ -297,8 +297,9 @@ lazy val securityJdbc = project
     Test / parallelExecution := false,
     libraryDependencies += "org.postgresql" % "postgresql" % "42.7.13" % Test
   )
-  // Cats Effect for the tests that cancel a provider call; a test dependency only.
-  .dependsOn(spoonbill, authTestkit % "test->compile", recoveryTestkit % "test->compile", ce3 % "test->compile")
+  // Exercise cancellation on the real JDBC client with test-only effect adapters.
+  .dependsOn(spoonbill, authTestkit % "test->compile", recoveryTestkit % "test->compile",
+    ce3 % "test->compile", zio2 % "test->compile")
 
 // Conformance kit for browser persistence providers: the provider-independent
 // laws and their fixture contract live in main sources, in a package of their

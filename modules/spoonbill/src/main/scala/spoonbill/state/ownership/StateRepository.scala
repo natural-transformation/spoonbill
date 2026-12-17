@@ -44,7 +44,15 @@ private[spoonbill] object StateRepository {
     */
   trait CallFailure { self: Throwable =>
     def retryableBeforeSubmission: Boolean
+    /** The store can no longer vouch for the namespace or its clock. */
+    def invalidatesLease: Boolean = false
   }
+
+  /** Only the submitting executor can establish that this attempt never
+    * started. A refusal says nothing about an earlier attempt with the same id.
+    */
+  private[ownership] final class DispatchRejected(cause: Throwable)
+      extends java.util.concurrent.RejectedExecutionException("State worker rejected dispatch", cause)
 
   final class Rejected(val reason: Rejection) extends RuntimeException(s"State operation rejected: $reason")
   final class UnreadableComponentState extends IllegalStateException("Cannot read stored component state")

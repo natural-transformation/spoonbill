@@ -2,13 +2,13 @@ package spoonbill.state.ownership.jdbc
 
 import avocet.Id
 import java.sql.{Connection, PreparedStatement, SQLException}
-import java.util.UUID
-import java.util.concurrent.{CopyOnWriteArrayList, Executors}
+import java.util.{ArrayDeque, UUID}
+import java.util.concurrent.{CopyOnWriteArrayList, Executors, RejectedExecutionException}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import javax.sql.DataSource
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
@@ -80,7 +80,7 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
       val pending = repo.queue(Reserve(Qsid.of("device", "other").viewKey))
       val executor = Executors.newSingleThreadExecutor()
       try {
-        val client = repo.client[Future](ExecutionContext.fromExecutor(executor))
+        val client = repo.client[Future](ExecutionContext.fromExecutor(executor), ExecutionContext.global)
         blocked(db, repo.store, 10)(client.commit(edit)) shouldBe Rejected(Rejection.Lost)
         blocked(db, repo.store, 30)(client.commit(pending)) shouldBe Rejected(Rejection.Expired)
         Await.result(client.resolve(edit), 5.seconds) shouldBe Rejected(Rejection.Lost)
@@ -96,7 +96,7 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
       repo.read(claim.owner, None) shouldBe ReadResult.Lost
       db.at(9)
       val next = PostgresStateRepository.open(db.source, repo.store)
-      intercept[PostgresStateRepository.Failure](next.read(claim.owner, None))
+      intercept[PostgresStateRepository.Failure](next.read(claim.owner, None)).invalidatesLease shouldBe true
       db.at(10)
       next.read(claim.owner, None) shouldBe ReadResult.Lost
     }
@@ -196,6 +196,122 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  "The JDBC client" should "hand both lost replies and successful results to the service executor" in {
+    Using.resource(new StateDatabase()) { db =>
+      val peer = open(db)
+      val operation = peer.queue(Reserve(pageKey))
+      val fault = new Fault(db, after = true)
+      val work = new ArrayDeque[Runnable]()
+      val replies = new ArrayDeque[Runnable]()
+      val client = PostgresStateRepository.open(fault.source, peer.store).client[Future](
+        ExecutionContext.fromExecutor(work.addLast(_)), ExecutionContext.fromExecutor(replies.addLast(_))
+      )
+
+      // Run the JDBC worker again while delivery of the lost commit reply is stalled.
+      fault.armed.set(true)
+      val commit = client.commit(operation)
+      work.remove().run()
+      val lookup = client.resolve(operation)
+      work.remove().run()
+      commit.isCompleted shouldBe false
+      lookup.isCompleted shouldBe false
+      replies.remove().run()
+      intercept[PostgresStateRepository.Failure](Await.result(commit, 5.seconds)).unresolved shouldBe true
+      replies.remove().run()
+      Await.result(lookup, 5.seconds) shouldBe a[Reserved]
+    }
+  }
+
+  for (error <- List(new RejectedExecutionException(), new InterruptedException())) {
+    it should s"preserve the outcome off the worker when delivery throws ${error.getClass.getSimpleName}" in {
+      Using.resource(new StateDatabase()) { db =>
+        val repo = open(db)
+        val operation = repo.queue(Reserve(pageKey))
+        val work = new ArrayDeque[Runnable]()
+        val rejected = ExecutionContext.fromExecutor(_ => throw error)
+        val client = repo.client[Future](ExecutionContext.fromExecutor(work.addLast(_)), rejected)
+        val answer = client.commit(operation).map(value => (value, Thread.currentThread()))(ExecutionContext.parasitic)
+        val worker = new Thread(work.remove())
+        worker.start()
+        val (value, deliveredBy) = Await.result(answer, 5.seconds)
+        value shouldBe a[Reserved]
+        deliveredBy should not be worker
+      }
+    }
+  }
+
+  for (lostReply <- List(false, true)) {
+    val outcome = if (lostReply) "remain uncertain when only the retry is refused"
+      else "give the next writer its turn when the first dispatch is refused"
+    "A commit on a full JDBC executor" should outcome in {
+      given StateSerializer[Byte] = value => Array(value)
+      def await[A](future: Future[A]): A = Await.result(future, 10.seconds)
+
+      Using.resource(new StateDatabase()) { db =>
+        val peer = open(db)
+        val claim = peer.claim()
+        val fault = new Fault(db, after = true)
+        val writer = PostgresStateRepository.open(fault.source, peer.store)
+        val worker = ExecutionContext.fromExecutorService(Executors.newSingleThreadExecutor())
+        try {
+          val full = ExecutionContext.fromExecutor(_ => throw new RejectedExecutionException("JDBC queue full"))
+          val saturated = writer.client[Future](full, ExecutionContext.global)
+          val client = writer.client[Future](worker, ExecutionContext.global)
+          val release = Promise[Unit]()
+          val attempts = new CopyOnWriteArrayList[OperationId]()
+          val repository = new StateRepository[Future] {
+            export client.{admit, cancel, expiredCandidates, limits, read, resolve}
+            def commit(id: OperationId): Future[Result] = release.future.flatMap { _ =>
+              attempts.add(id)
+              if (lostReply && attempts.size() == 1) {
+                fault.armed.set(true)
+                client.commit(id)
+              } else if (id == attempts.get(0)) saturated.commit(id)
+              else client.commit(id)
+            }(ExecutionContext.parasitic)
+          }
+          val cell = new RemoteStateManager[Future](repository, claim, maxQueued = 1, supervision = None)
+          val child = Id("1")
+          val edit = cell.manager.write[Byte](Id.TopLevel, 2)
+          val queued = cell.attachedManager.write[Byte](child, 3)
+          release.success(())
+          val expected = if (lostReply) {
+            val id = intercept[RemoteStateManager.Uncertain](await(edit)).operation
+            attempts.asScala.toList shouldBe List(id, id)
+            intercept[RemoteStateManager.Uncertain](await(queued)).operation shouldBe id
+            cell.uncertain shouldBe Some(id)
+            await(cell.reconcile(id)) shouldBe Changed(claim.revision + 1)
+            Map(Id.TopLevel -> Vector[Byte](2))
+          } else {
+            intercept[StateRepository.Rejected](await(edit)).reason shouldBe Rejection.Capacity
+            await(queued)
+            attempts.size() shouldBe 2
+            peer.resolve(attempts.get(0)) shouldBe Pending
+            Map(Id.TopLevel -> initial, child -> Vector[Byte](3))
+          }
+          cell.uncertain shouldBe None
+          peer.read(claim.owner, None) shouldBe ReadResult.Snapshot(claim.revision + 1, expected)
+        } finally worker.shutdownNow()
+      }
+    }
+  }
+
+  it should "keep a rejected task from committing later even if the executor retained it" in {
+    Using.resource(new StateDatabase()) { db =>
+      val repo = open(db)
+      val id = repo.queue(Reserve(pageKey))
+      val retained = new ArrayDeque[Runnable]()
+      val worker = ExecutionContext.fromExecutor { task =>
+        retained.addLast(task)
+        throw new RejectedExecutionException("full")
+      }
+      val client = repo.client[Future](worker, ExecutionContext.global)
+      intercept[StateRepository.DispatchRejected](Await.result(client.commit(id), 10.seconds))
+      retained.remove().run()
+      repo.resolve(id) shouldBe Pending
+    }
+  }
+
   for (after <- List(false, true)) {
     "An ambiguous commit" should s"settle the original id once after reconnect (submitted=$after)" in {
       Using.resource(new StateDatabase()) { db =>
@@ -232,7 +348,7 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
         val worker = Executors.newSingleThreadExecutor()
         try {
           val context = ExecutionContext.fromExecutor(worker)
-          val client = peer.client[Future](context)
+          val client = peer.client[Future](context, ExecutionContext.global)
           val calls = new CopyOnWriteArrayList[String]()
           val failures = new CopyOnWriteArrayList[PostgresStateRepository.Failure]()
           val commits = new CopyOnWriteArrayList[OperationId]()
@@ -262,7 +378,7 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
               attempt("commit")(writer.commit(id), client.commit(id))
             }
           }
-          val remote = new RemoteStateManager[Future](repository, claim, maxQueued = 1)
+          val remote = new RemoteStateManager[Future](repository, claim, maxQueued = 1, supervision = None)
           Await.result(remote.manager.write[Byte](Id.TopLevel, 2), 10.seconds)
           val expected = if (after) List("read", "admit", "commit", "commit")
             else List("read", "read", "admit", "admit", "commit", "commit")
@@ -293,7 +409,7 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
         val worker = Executors.newSingleThreadExecutor()
         try {
           val client = PostgresStateRepository.open(fault.source, peer.store)
-            .client[Future](ExecutionContext.fromExecutor(worker))
+            .client[Future](ExecutionContext.fromExecutor(worker), ExecutionContext.global)
           val repository = new StateRepository[Future] {
             export client.{admit, cancel, expiredCandidates, limits, read, resolve}
             private val attempts = new AtomicInteger()
@@ -303,7 +419,7 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
               client.commit(id)
             }
           }
-          val remote = new RemoteStateManager[Future](repository, claim, maxQueued = 1)
+          val remote = new RemoteStateManager[Future](repository, claim, maxQueued = 1, supervision = None)
           val root = Id.TopLevel
           await(remote.manager.read[Byte](root)) shouldBe Some(1.toByte)
           val failure = intercept[RemoteStateManager.Uncertain](await(remote.manager.write[Byte](root, 2)))

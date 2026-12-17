@@ -3,7 +3,8 @@
 **Implementation status.** The [repository contract](#repository-contract)
 has [in-memory](#in-memory-repository) and [PostgreSQL](#postgresql-repository)
 implementations. A private [remote state manager](#remote-state-manager)
-handles uncertain node edits. The in-memory path has owner-bound state managers,
+handles uncertain node edits. A [remote lease](#remote-lease-supervision)
+can fence all its managers together. The in-memory path has owner-bound state managers,
 [local lease supervision](#local-lease-supervision)
 and a [page store](#local-page-lifecycle) that replaces lost leases.
 The [internal unguarded service](#unguarded-service-integration) uses
@@ -422,7 +423,9 @@ adapts a `StateRepository` and a successful claim or recovery to the
 acquisition. The supervisor must reuse it when a receipt is replayed.
 Constructing another cell from that receipt would bypass the queue and
 any pending uncertainty. Only the ownership package can construct the
-cell. The public factory still uses the existing storage implementation.
+cell. Every caller must specify supervision. Pass `Some(lease)` for a
+service and reserve `None` for tests of the cell in isolation. The public
+factory still uses the existing storage implementation.
 
 The bootstrap and attached handles share the owner, revision, immutable
 bytes and write queue. The attached handle requires a readable root.
@@ -461,7 +464,12 @@ receipt if the first attempt applied. If both calls fail, `Uncertain`
 keeps the second cause and suppresses the first distinct failure. Across
 the three stages a writer and its queue can wait through six calls.
 A definitive rejection, an unexpected result or a cancelled turn never
-triggers a retry.
+triggers a retry. If the JDBC executor refuses the **first** commit
+before its worker can start, the manager returns `Capacity` and gives
+the next writer its turn. The unused admission can occupy a receipt slot
+until expiry. Only the submitting executor can establish this refusal.
+A failure in JDBC or during delivery could follow a successful commit.
+A refused retry also leaves the earlier attempt uncertain.
 
 A confirmed change advances the revision once. If neither attempt gives
 a definitive answer, the caller is interrupted after submission, or the
@@ -484,17 +492,70 @@ of access says nothing about whether an earlier submission applied.
 The supervisor must submit `Release` directly for the exact owner and
 retain that obligation through confirmation or lease loss. This path
 must proceed independently of a codec, queued edit, commit reply or
-reconciliation. Remote lease budgets, the deadline for giving up on
-reconciliation and service integration remain separate work.
+reconciliation.
+
+## Remote lease supervision
+
+[RemoteLease.start](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/RemoteLease.scala)
+installs a periodic timer before dispatching registration. The caller owns
+the handle immediately and can close it even while registration is blocked.
+`registration` reports the original outcome. Check `current` before using
+the epoch, including after a pause. A stopped handle stays stopped.
+`termination` reports normal shutdown or the cause of failure. Start a new
+handle for a replacement, subject to the [instance id policy](#proposed-identities-and-state-transitions).
+
+[RemoteLeaseMachine](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/RemoteLeaseMachine.scala)
+allows one outstanding request. Its local budget is `leaseFor - margin`
+from the first dispatch, including worker queue time. Set the positive
+margin to cover store clock resolution and the maximum relative clock
+drift over a lease. Require `2 × period < leaseFor - margin` to allow a
+second tick after a missed attempt. Leave further time for scheduling,
+admission, commit and retries. A long registration or blocked renewal can
+still consume several ticks. The local monotonic clock must advance
+during pauses. An unbounded store clock jump or a suspended local clock
+can exceed that assumption. The store independently checks authority at
+each read and commit.
+
+A transient admission failure gets one retry. A failed commit gets one
+retry with the same id. Registration must return the lease for that id,
+store and requested instance. Renewal requires a new id in the same store
+and a confirmed `Renewed` before the **previous** budget runs out. An
+admission refused for capacity or an expired renewal command leaves the old
+deadline in force. A refused worker dispatch, a failed admission or two
+failed commit calls also leave an existing grant usable until its deadline.
+On the next tick start a fresh renewal with a higher id than any previously
+admitted renewal, even one whose replies were both lost. This prevents
+an old receipt from acquiring a new budget. A query cancellation
+(`57014`) gets no immediate admission retry.
+
+Registration has no previous grant to fall back on. The supervisor stops
+when a control call reports an invalid reply, lost epoch, invalid store
+clock or missing namespace. A local clock failure or elapsed budget also
+stops the handle. No timer tick, receipt replay or delayed reply can restore it.
+Expiry reports the most recent failure as its cause and retains up to
+one earlier distinct failure. A confirmed renewal clears those diagnostics.
+
+Pass the handle to every remote manager for this epoch. Each cell checks
+local authority on admission and resumption. Shutdown or loss retires
+both handles of every tracked cell and wakes queued writers even when
+an earlier commit is blocked. Call `retire()` when releasing each owner
+so the lease can drop the cell and its cached page. An already dispatched
+transaction can still commit. A pending renewal can prolong the store's exclusion
+of a named replacement. Local shutdown never waits for that transaction.
+
+The host supplies a synchronous control repository, a dedicated worker
+and an independent timer. Reserve database connections for control work
+apart from ordinary page traffic, using the same store id. Keep the
+timer and executors available through shutdown. Resource separation
+cannot avoid contention for the store row lock or a full receipt window.
 
 ### Prerequisites for remote service integration
 
-- **Protect renewal and release.** With Future and Cats Effect 2, the
-  thread completing a JDBC call can run the caller's next codec or render.
-  Return both success and failure to the service executor. Reserve execution
-  and connection capacity for lease work independently of page traffic.
-  Test renewal and release with enough stalled serializers to occupy every
-  ordinary JDBC worker.
+- **Supervise acquisition and release.** Reserve capacity before submission,
+  reuse one manager per acquisition and keep the obligation through
+  cancellation and uncertain replies. Submit exact releases independently
+  of page traffic. Enforce the [storage deadlines](#what-can-stop-renewal)
+  even when the caller has gone away.
 - **Bound component cleanup.** A render can retire more children than
   `maxQueued`, including children that never stored a node. Limit concurrent
   cleanup submissions. Distinguish an unsent delete from the edit whose
@@ -509,12 +570,23 @@ reconciliation and service integration remain separate work.
 ## PostgreSQL repository
 
 The internal [JDBC adapter](../modules/security-jdbc/src/main/scala/spoonbill/state/ownership/jdbc/PostgresStateRepository.scala)
-in `spoonbill-security-jdbc` implements `StateRepository`. It can run
-synchronously or through `client[F]` using the effect runtime's blocking
-operation. Future and Cats Effect 2 use the supplied executor.
-The remote manager can use this client. Service construction still uses
-the local implementations. Remote lease supervision and the public
-storage switch remain separate work.
+in `spoonbill-security-jdbc` implements `StateRepository`. Use the
+synchronous adapter on the reserved control worker. For page traffic,
+`client[F](blockingContext, serviceContext)` runs JDBC on a dedicated
+pool and dispatches both success and failure to the service executor.
+This keeps inline continuations on Future and Cats Effect 2 off the JDBC
+workers. Supply distinct asynchronous executors that explicitly reject
+excess work. Avoid policies that silently drop tasks or run them on the
+submitting thread. If the service executor rejects delivery, the global
+executor delivers the original outcome. Public service construction
+still uses the existing storage API.
+
+Cats Effect 3 and ZIO now run JDBC on the supplied pool instead of the
+runtime's blocking pool. Cancelling the asynchronous wait can finish
+while JDBC work is still queued or a connection is in use. The command
+can still commit. During shutdown stop new work and drain outstanding
+JDBC calls before closing their connection pool or reply executor.
+Fiber cancellation alone gives no evidence that a connection is free.
 
 ### Provisioning
 
@@ -1279,6 +1351,14 @@ refusals and check isolation certification.
 The [two-process test](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresStateProcessSpec.scala)
 recovers a committed edit through its receipt and checks that the original
 writer loses access after another acquisition.
+The [lease histories](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/RemoteLeaseMachineSpec.scala)
+check identity, timing and replay. The [supervisor tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/RemoteLeaseSpec.scala)
+hold registration and renewal replies, stop the clock or timer and check
+the effects on queued writers and other views. The [PostgreSQL lease test](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresRemoteLeaseSpec.scala)
+blocks a serializer and an ordinary connection checkout together. It
+checks the owned row beyond its original deadline and releases the exact
+owner before unblocking either worker.
+
 The [edit machine tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/StateEditMachineSpec.scala)
 check turn ownership, the retry limit, queue wakeups and revision ordering
 without an executor. The [remote manager tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/RemoteStateManagerSpec.scala)
@@ -1286,7 +1366,11 @@ hold admission, commit and read replies independently. They verify
 bounded edit ordering, stale replies, immutable snapshots and release
 on both sides of a commit. The JDBC cases force a lock timeout at each
 of read, admission and commit, lose one or both commit replies, and verify
-the resulting revision from a peer.
+the resulting revision from a peer. They also distinguish a refused first
+dispatch from a refused retry after a lost reply. The
+[JDBC cancellation tests](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresClientCancellationSpec.scala)
+interrupt Cats Effect 3 and ZIO 2 callers while a connection is checked
+out, then verify the connection returns and the original receipt settles.
 [Cats Effect 2 and Monix](../misc/remote-state-manager-tests/RemoteStateManagerCancellationChecks.scala)
 exercise late commits that outlive their cancellation finalizers.
 [Cats Effect 3 cancellation](../interop/ce3/src/test/scala/spoonbill/state/ownership/RemoteStateManagerCancellationSpec.scala)

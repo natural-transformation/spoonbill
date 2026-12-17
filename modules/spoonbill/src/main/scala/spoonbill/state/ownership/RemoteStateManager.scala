@@ -19,7 +19,8 @@ private[spoonbill] object RemoteStateManager {
 private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
   repository: StateRepository[F],
   claim: Result.Claimed,
-  maxQueued: Int
+  maxQueued: Int,
+  supervision: Option[RemoteLease]
 )(using F: Effect[F]) {
   import RemoteStateManager.Uncertain
   import ReadResult.Snapshot
@@ -41,20 +42,33 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
     case Failure.InvalidSnapshot => new IllegalStateException("Invalid repository snapshot")
   }
 
-  private def inspect[A](read: State => Answer[A]): A =
+  // A paused timer cannot extend local access. Check on the caller as well
+  // as retiring all registered cells when the supervisor stops.
+  private def checkLease(): Unit =
+    if (supervision.exists(handle => !handle.current.contains(owner.lease))) retire()
+
+  private def inspect[A](read: State => Answer[A]): A = {
+    checkLease()
     lock.synchronized(read(state)).fold(reason => throw error(reason), identity)
+  }
 
   // Publish decisions and detach callbacks together. A strict continuation
   // can run a slow codec inline, so wake it off the completing writer's thread.
   private def advance[A](
     decide: State => Step[A], cause: Throwable = null, firstFailure: Option[Throwable] = None
   ): A = {
-    val (answer, wake) = lock.synchronized {
+    checkLease()
+    update(decide, cause, firstFailure)
+  }
+
+  private def update[A](decide: State => Step[A], cause: Throwable, firstFailure: Option[Throwable]): A = {
+    val (answer, wake, retired) = lock.synchronized {
       val step = decide(state)
       state = step.state
       val pending = step.wake.map { case (turn, result) => (callbacks.remove(turn).get, result) }
-      (step.answer, pending)
+      (step.answer, pending, state.phase == StateEditMachine.Phase.Retired)
     }
+    if (retired) supervision.foreach(_.forget(this))
     wake.foreach { case (resume, result) =>
       ExecutionContext.global.execute(() => resume(result.left.map(reason => error(reason))))
     }
@@ -66,7 +80,7 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
   }
 
   /** Stop local use before submitting Release directly to the repository. */
-  def retire(): Unit = advance(_.retire)
+  def retire(): Unit = update(_.retire, null, None)
 
   // A CE2 or Monix finalizer may run even before registration. Keep its
   // one-shot marker on the caller so the cell needn't retain cancelled turns.
@@ -75,6 +89,7 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
     private var finished = false
 
     def enter: F[Unit] = F.promise { resume =>
+      checkLease()
       val answer = lock.synchronized {
         val step = state.enter(turn, finished, maxQueued)
         state = step.state
@@ -117,11 +132,16 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
     }) { case (request, result) => F.delay(advance(_.observe(request, result))) }
 
   private def handle(requireRoot: Boolean): StateManager[F] = new StateManager[F] {
-    def snapshot: F[StateManager.Snapshot] =
-      F.map(load())(row => historical(row.nodes, requireRoot))
+    def snapshot: F[StateManager.Snapshot] = F.flatMap(load()) { row =>
+      F.delay {
+        inspect(_.access)
+        historical(row.nodes, requireRoot)
+      }
+    }
 
     def read[T: StateDeserializer](node: Id): F[Option[T]] = F.flatMap(load()) { row =>
       F.delay {
+        inspect(_.access)
         val result = decode[T](row.nodes, node, requireRoot)
         inspect(_.access)
         result
@@ -181,7 +201,7 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
       }
       F.flatMap(attempt) {
         case Left(cause) => F.delayAsync {
-          advance(_.retry(turn, edit), cause, firstFailure)
+          advance(_.retry(turn, edit, cause.isInstanceOf[StateRepository.DispatchRejected]), cause, firstFailure)
           commit(Some(cause))
         }
         case Right(result) => F.delay {
@@ -203,4 +223,6 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
       F.delay(advance(_.reconcile(id, result)))
     }
   }
+
+  supervision.foreach(_.track(this))
 }

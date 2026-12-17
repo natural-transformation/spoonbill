@@ -42,7 +42,7 @@ final class RemoteStateManagerCancellationSpec extends AnyFlatSpec with Matchers
         token = reserved.asInstanceOf[Reserved].render
         _ <- send(Publish(token, Vector[Byte](1), Millis(5)))
         claim <- send(Claim(registration.asInstanceOf[Registered].lease, token.page, Retention.Discard))
-      } yield new RemoteStateManager[IO](this, claim.asInstanceOf[Claimed], maxQueued = 1)(using effect)
+      } yield new RemoteStateManager[IO](this, claim.asInstanceOf[Claimed], maxQueued = 1, supervision = None)(using effect)
     }
   }
 

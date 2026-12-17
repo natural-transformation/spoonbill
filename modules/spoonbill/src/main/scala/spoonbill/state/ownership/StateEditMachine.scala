@@ -110,7 +110,10 @@ private[ownership] object StateEditMachine {
 
     // Only a failed call can take this path. A result, even a malformed
     // one, is handled by answer. Neither path admits a new operation.
-    def retry(turn: Turn, edit: Submission): Step[Unit] = phase match {
+    def retry(turn: Turn, edit: Submission, dispatchRejected: Boolean = false): Step[Unit] = phase match {
+      // Only a refused first dispatch proves there was no commit to reconcile.
+      case Committing(`turn`, `edit`, false) if dispatchRejected =>
+        Step(copy(phase = Editing(turn)), Left(Refused(Rejection.Capacity)))
       case Committing(`turn`, `edit`, false) =>
         Step(copy(phase = Committing(turn, edit, retried = true)), Right(()))
       case Committing(`turn`, `edit`, true) => Step(this, Left(Uncertain(edit.id)))

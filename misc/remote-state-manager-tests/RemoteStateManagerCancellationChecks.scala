@@ -72,7 +72,7 @@ abstract class RemoteStateManagerCancellationChecks[F[_]] extends AnyFlatSpec wi
         case _ => backend.commit(id)
       }
     }
-    val cell = new RemoteStateManager[F](repo, claim, maxQueued = 1)
+    val cell = new RemoteStateManager[F](repo, claim, maxQueued = 1, supervision = None)
     def interrupt(write: F[Unit], gate: Gate): OperationId = {
       val cancel = run(start(write))
       val id = gate.id
