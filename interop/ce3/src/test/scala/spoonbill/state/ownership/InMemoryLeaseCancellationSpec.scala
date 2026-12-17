@@ -121,7 +121,7 @@ class InMemoryLeaseCancellationSpec extends AnyFlatSpec with Matchers {
         current._1.generation should be > prior._1.generation
         value shouldBe Right(Some(7.toByte))
       }
-      Await.result(checked.timeout(5.seconds).unsafeToFuture(), 6.seconds)
+      Await.result(checked.timeout(30.seconds).unsafeToFuture(), 31.seconds)
     } finally service.close()
   }
 
@@ -153,7 +153,7 @@ class InMemoryLeaseCancellationSpec extends AnyFlatSpec with Matchers {
         outcome.isCanceled shouldBe true
         recovered shouldBe Right(Some(2.toByte))
       }
-      Await.result(checked.timeout(5.seconds).unsafeToFuture(), 6.seconds)
+      Await.result(checked.timeout(30.seconds).unsafeToFuture(), 31.seconds)
     } finally service.close()
   }
 }

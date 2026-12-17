@@ -39,6 +39,17 @@ final class PostgresStateFailureSpec extends AnyFlatSpec with Matchers {
     failure
   }
 
+  "Failures before submission" should "distinguish transient failures from cancellation or a broken store" in {
+    val store = spoonbill.state.ownership.StorageProtocol.StoreId(new java.util.UUID(0, 1))
+    def retryable(error: SQLException): Boolean = new Failure(store, false, error).retryableBeforeSubmission
+    for (state <- List("55P03", "40001", "40P01", "08000", "08001", "08003", "08006", "08007"))
+      retryable(new SQLException("transient", state)) shouldBe true
+    retryable(new java.sql.SQLTransientConnectionException("timeout")) shouldBe true
+    for (state <- List("57014", "P0001", "42P01", "08004", "08P01"))
+      retryable(new SQLException("refused", state)) shouldBe false
+    retryable(new SQLException("unknown")) shouldBe false
+  }
+
   "Creation recovery" should "distinguish an absent store from a missing schema" in {
     Using.resource(new StateDatabase()) { db =>
       val error = failCreate(db, before = true, error = new SQLException("Disconnected before execution", "08006"))

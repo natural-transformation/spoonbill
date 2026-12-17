@@ -3,6 +3,7 @@ package spoonbill.state.ownership
 import avocet.Id
 import java.util.UUID
 import spoonbill.core.security.ViewKey
+import spoonbill.state.{StateDeserializer, StateManager}
 import StorageProtocol.*
 
 /**
@@ -35,6 +36,35 @@ private[spoonbill] trait StateRepository[F[_]] {
 
   /** Hints only. Expire must check the exact candidate again at commit. */
   def expiredCandidates(limit: Int): F[List[ExpiryCandidate]]
+}
+
+private[spoonbill] object StateRepository {
+  /** A backend can opt a failed read or admission into one retry. After
+    * submission only the original operation id can be used, regardless of cause.
+    */
+  trait CallFailure { self: Throwable =>
+    def retryableBeforeSubmission: Boolean
+  }
+
+  final class Rejected(val reason: Rejection) extends RuntimeException(s"State operation rejected: $reason")
+  final class UnreadableComponentState extends IllegalStateException("Cannot read stored component state")
+
+  private[ownership] def decode[T: StateDeserializer](nodes: Nodes, node: Id, requireRoot: Boolean): Option[T] = {
+    val stored = nodes.get(node)
+    val decoded = stored.flatMap(bytes => implicitly[StateDeserializer[T]].deserialize(bytes.toArray))
+    // Only a missing child can use its initializer. An unreadable child
+    // would otherwise restart its loader on every render it requests.
+    // Bootstrap needs root absence to choose reload or denial. Once live,
+    // the application must never substitute the original root for an edit.
+    val required = if (node == Id.TopLevel) requireRoot else stored.isDefined
+    if (required && decoded.isEmpty) throw new UnreadableComponentState
+    decoded
+  }
+
+  private[ownership] def historical(nodes: Nodes, requireRoot: Boolean): StateManager.Snapshot =
+    new StateManager.Snapshot {
+      def apply[T: StateDeserializer](node: Id): Option[T] = decode[T](nodes, node, requireRoot)
+    }
 }
 
 private[spoonbill] object StorageProtocol {

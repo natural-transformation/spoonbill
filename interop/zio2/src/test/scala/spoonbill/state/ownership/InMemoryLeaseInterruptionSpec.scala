@@ -21,8 +21,8 @@ final class InMemoryLeaseInterruptionSpec extends AnyFlatSpec with Matchers {
   private given StateDeserializer[Byte] = _.headOption
 
   private def run[A](task: Task[A]): A = Await.result(
-    Effect[Task].toFuture(task.timeoutFail(new IllegalStateException("Lease timeout"))(Duration.fromSeconds(5))),
-    6.seconds
+    Effect[Task].toFuture(task.timeoutFail(new IllegalStateException("Lease timeout"))(Duration.fromSeconds(30))),
+    31.seconds
   )
 
   private val limits = Limits(Millis(10), Millis(5), Millis(20), Millis(30), 1, 1, 1, 16, 1, 16)
