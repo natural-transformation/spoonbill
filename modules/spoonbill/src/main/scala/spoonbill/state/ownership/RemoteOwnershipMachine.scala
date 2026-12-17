@@ -55,6 +55,9 @@ private[ownership] object RemoteOwnershipMachine {
 
   enum State {
     case Empty, Closed
+    // Admission alone cannot acquire a page. Arm the unresolved interval
+    // only at the last authority check before the first commit call.
+    case Prepared(request: Request)
     // A cancelled caller can settle a submitted acquisition on the release
     // worker while its original commit is blocked. Either answer can win.
     case Waiting(request: Request, racing: Option[Request] = None, deferred: Boolean = false)
@@ -73,6 +76,23 @@ private[ownership] object RemoteOwnershipMachine {
       case _ => false
     }
 
+    def start(work: Request, roomForRetry: Boolean): Step = this match {
+      case Prepared(current) if current eq work =>
+        if (roomForRetry) run(work) else refuse(Rejection.Expired)
+      case _ if awaiting(work) => Step(this, Action.Run(work))
+      case _ => Step(this)
+    }
+
+    /** Only called while the acquisition deadline is active. A slow
+      * verification or handoff already has a token we can release.
+      */
+    def expire(policy: Retention): Step = this match {
+      case Prepared(_) | Waiting(Request(Admit(_: Acquire), _), _, _) => refuse(Rejection.Expired)
+      case Waiting(Request(Verify(claim, _), _), _, _) => release(claim.owner, policy)
+      case Ready(claim) => release(claim.owner, policy)
+      case _ => invalid
+    }
+
     def retry: Step = this match {
       case Waiting(work, racing, true) => run(work, racing)
       case _ => Step(this)
@@ -80,7 +100,7 @@ private[ownership] object RemoteOwnershipMachine {
 
     def finish(policy: Retention): Step = this match {
       case Empty => Step(Closed)
-      case Waiting(Request(Admit(_: Acquire), _), _, _) => refuse(Rejection.Cancelled)
+      case Prepared(_) | Waiting(Request(Admit(_: Acquire), _), _, _) => refuse(Rejection.Cancelled)
       case Waiting(work @ Request(Commit(command: Acquire, id), _), _, _) =>
         run(Request(Cancel(command, id)), Some(work))
       case Waiting(Request(Verify(claim, _), _), _, _) => release(claim.owner, policy)
@@ -127,8 +147,11 @@ private[ownership] object RemoteOwnershipMachine {
           case Command.Recover(lease, _, _, _) => (lease, lease.epoch)
           case Command.Release(owner, _)      => (owner.lease, owner.acquisition)
         }
-        if (id.store == lease.store && id.value > previous) run(Request(Commit(command, id)))
-        else invalid
+        if (id.store != lease.store || id.value <= previous) invalid
+        else {
+          val next = Request(Commit(command, id))
+          if (next.call.releasing) run(next) else Step(Prepared(next), Action.Run(next))
+        }
       case (Admit(_: Command.Release), Admitted(Left(Rejection.Capacity))) => later()
       case (Admit(_: Acquire), Admitted(Left(reason))) if reason != null => refuse(reason)
       case (Admit(_: Acquire), Refused) => refuse(Rejection.Capacity)

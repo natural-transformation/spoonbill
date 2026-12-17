@@ -170,10 +170,12 @@ through setup, live use and confirmed release or loss of ownership.
 The service supervises two storage operations with finite, configured
 time budgets on a local monotonic clock.
 
-- **Acquisition** runs from first submission of `claim` or `recover` until
-  the outcome is known, even if the request is cancelled. Release any
-  token acquired after cancellation immediately. Once acquired, retire
-  the view if application setup fails or exceeds its own time limit.
+- **Acquisition** reserves capacity and starts its deadline before dispatch.
+  Until the first commit can run, expiry refuses only this request.
+  From submission until the outcome is known, even after cancellation,
+  an unresolved deadline stops the epoch. Release a known token immediately
+  on cancellation or expiry before handoff. Once handed off, retire the
+  view if application setup fails or exceeds its own time limit.
 - **Release** starts at the decision to retire an owned view, before
   any teardown effects. Close admission to new writes and delivery.
   Start `release` independently of the manager's write queue, outstanding
@@ -565,9 +567,10 @@ The supervisor reserves one of `maxViews` slots before dispatch. It
 refuses a second request for the same page while the slot is occupied.
 Each worker queue also holds at most `maxViews` waiting tasks, including
 those left behind when callers cancel. Running tasks are bounded by the
-host's worker pools. A slot stays occupied through setup and live use until
-the repository proves rejection, release or loss. The supervisor never
-reuses a manager for a *different* acquisition.
+host's worker pools. Before submission an abandoned slot can be freed
+locally. After submission the slot stays occupied through setup and live
+use until the repository proves rejection, release or loss. The supervisor
+never reuses a manager for a *different* acquisition.
 
 The [decision model](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/RemoteOwnershipMachine.scala)
 keeps each submission tied to its command and operation id. A transient
@@ -578,8 +581,8 @@ Further attempts wait for a timer tick. As with renewal, the repository
 must issue a fresh id for every admission. A claimed owner must match the
 requested page, epoch and acquisition id. Recheck the token and revision
 at the store before delivering the one manager to the caller's effect.
-If verification fails, retire the exact token. A replayed receipt alone
-cannot open another view.
+Retry a transient verification failure once. If verification fails,
+retire the exact token. A replayed receipt alone cannot open another view.
 
 The `claim` and `recover` callbacks cover the logical view lifetime.
 Cancellation before submission prevents a late admission from committing.
@@ -597,21 +600,48 @@ completion does not wait for storage. Await the release signal for proof
 of release or loss of the exact owner. A stopped lease fails outstanding
 signals with `Lost` and leaves the store to apply its crash policies.
 
-Release admission at capacity or a refused cleanup worker waits for the
-next tick. Only a definitive refusal to apply a submitted release allows
-a fresh admission for that owner. Pending or unknown results keep the
-original id and deadline. Allow enough time for a tick and a retry, and
-size the receipt window to cover that interval.
+When the cleanup executor refuses a release or cancellation, a returning
+cleanup worker takes waiting work in order, up to `maxViews` requests per
+pass. Even a superseded cancellation can free the last queue permit. The
+timer also retries work that still awaits dispatch. Store capacity refusals
+and `Pending` or `Unknown` replies wait for a later tick. Only a definitive
+refusal to apply a submitted release allows a fresh admission for that
+owner. An uncertain result keeps its original id and deadline.
 
-The lease clock charges `acquireWithin` from dispatch through ownership
-verification and handoff, including queue time. It charges `releaseWithin`
-from the retirement decision. The oldest start in each phase suffices
-because each phase has one fixed budget. Clock checks, changes of phase
-and renewal decisions share one lock. Storage calls, executor dispatch
-and application callbacks run outside it. An unresolved deadline stops
-the epoch on the first observation, even on a successful reply or a
-manager access after a pause. A confirmed release ends this deadline
-even if the local callback never returns.
+### Ownership deadlines
+
+The supervisor requires `2 × period < budget ≤ commitWithin + retryFor`
+for both budgets. The lower bound allows two scheduled ticks. Leave
+additional time for scheduling delays and clock drift. The receipt window
+starts at store admission, so a late reply never starts a fresh budget.
+
+The `acquireWithin` clock starts before dispatch, including queue time.
+Before the first commit the supervisor requires more than one period
+remaining for a retry. If there is less time, the claim or recovery returns
+`Expired` without submitting the id. A held admission can leave a bounded
+receipt but cannot change ownership.
+
+| State when the acquisition deadline is observed | Action |
+| --- | --- |
+| Queued, awaiting admission or admitted without submission | Refuse this request and ignore any late admission. |
+| Commit or cancellation submitted, outcome still unknown | Stop the epoch, even if a reply is the first observation of expiry. |
+| Exact owner known, checking the token or waiting for handoff | Close the offer and start an independent release with the crash policy. A late check or continuation cannot enter setup. |
+
+The `releaseWithin` clock starts at the retirement decision. Size the
+cleanup queue for `maxViews` waiting tasks and allow at least one period
+plus the time to drain a full burst of releases. Each release normally
+requires admission and commit. Account for cancellations, retries and
+contention for the store lock. A confirmed release ends the deadline
+even if the local callback never returns. An unresolved release stops
+the epoch.
+
+Clock checks, changes of phase and renewal decisions share one lock.
+Inspect all acquisitions due at the same sample so a queued claim cannot
+hide a submitted one. Dispatch cleanup outside the lock and check again
+before resuming work. Storage calls and application callbacks also run
+outside the lock. A timeout reports the phase and the last observed cause
+when available. Diagnostics for malformed replies name only the operation
+and reply kind, without printing stored bytes or page identifiers.
 
 ### Prerequisites for remote service integration
 
@@ -1422,10 +1452,12 @@ The [ownership histories](../modules/spoonbill/src/test/scala/spoonbill/state/ow
 exercise competing commit and cancellation answers. The [worker tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/RemoteOwnershipSpec.scala)
 check refusal, receipt replay, capacity and deadline boundaries.
 The [cancellation cases](../misc/remote-state-manager-tests/RemoteOwnershipCancellationChecks.scala)
-run before dispatch, after commit with the reply blocked and during setup
-on Cats Effect 2 and 3, Monix and ZIO 2. The [PostgreSQL ownership tests](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresRemoteOwnershipSpec.scala)
+run before dispatch, with a claim reply blocked, with cancellation holding
+the last cleanup permit and during setup on Cats Effect 2 and 3, Monix
+and ZIO 2. The [PostgreSQL ownership tests](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresRemoteOwnershipSpec.scala)
 hold an edit on either side of commit through release and recovery. They
-also withhold a committed release reply until its deadline and verify
+verify that a stalled ownership check allows recovery while a peer stays
+live. They also withhold a committed release reply until its deadline and verify
 that a second view expires at the store after its last valid renewal.
 
 The [edit machine tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/StateEditMachineSpec.scala)

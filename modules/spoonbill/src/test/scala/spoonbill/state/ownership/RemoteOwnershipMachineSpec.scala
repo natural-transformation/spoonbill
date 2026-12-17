@@ -28,12 +28,25 @@ final class RemoteOwnershipMachineSpec extends AnyFlatSpec with Matchers {
   }
 
   private val open = State.Empty.begin(command, full = false, occupied = false)
-  private val commit = open.answer(Admitted(Right(id)))
+  private val admitted = open.answer(Admitted(Right(id)))
+  private val commit = admitted.state.start(admitted.work, roomForRetry = true)
   private val cancel = commit.finish
   private val check = commit.answer(Answered(claim))
   private val offer = check.answer(Checked(ReadResult.Unchanged(2)))
   private val release = offer.finish
   private val submitted = release.answer(Admitted(Right(OperationId(store, 8))))
+
+  "An acquisition deadline" should "distinguish unsubmitted, uncertain and known outcomes" in {
+    val refused = Step(State.Closed, Action.Refuse(Rejection.Expired))
+    for (prior <- List(open, admitted)) prior.state.expire(keep) shouldBe refused
+    admitted.finish.action shouldBe Action.Refuse(Rejection.Cancelled)
+    admitted.state.start(admitted.work, roomForRetry = false) shouldBe refused
+    admitted.state.start(admitted.work.copy(), roomForRetry = true) shouldBe Step(admitted.state)
+    val missed = commit.answer(Failed(false)).answer(Failed(false))
+    for (prior <- List(commit, cancel, missed, missed.state.retry))
+      prior.state.expire(keep).action shouldBe Action.Fence
+    for (known <- List(check, offer)) known.state.expire(keep) shouldBe release
+  }
 
   "Recovery" should "prevent an early finalizer or a late admission from starting a claim" in {
     val early = State.Empty.finish(keep)

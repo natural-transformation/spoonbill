@@ -1,7 +1,7 @@
 package spoonbill.state.ownership
 
 import java.util.concurrent.{RejectedExecutionException, Semaphore, TimeoutException}
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 import scala.annotation.tailrec
 import scala.collection.mutable
 import scala.concurrent.{ExecutionContext, Future, Promise}
@@ -13,6 +13,16 @@ private[spoonbill] object RemoteOwnership {
   final case class Settings(maxViews: Int, maxQueued: Int, acquireWithin: Millis, releaseWithin: Millis) {
     require(maxViews > 0 && maxQueued >= 0)
     require(List(acquireWithin, releaseWithin).forall(d => d != null && d.value <= Long.MaxValue / 1000000))
+
+    private[ownership] def validate(period: Millis, acquisition: Limits, release: Limits): Unit = {
+      def check(budget: Millis, limits: Limits): Unit = {
+        require(2 * period.value < budget.value, "Allow two ticks before the ownership deadline")
+        require(budget.value <= limits.commitWithin.value + limits.retryFor.value,
+          "The ownership deadline must fit in the receipt window")
+      }
+      check(acquireWithin, acquisition)
+      check(releaseWithin, release)
+    }
   }
 
   trait View[F[_]] {
@@ -25,7 +35,9 @@ private[spoonbill] object RemoteOwnership {
 
 /** One bounded set of view obligations for an epoch. Reserve connections
   * and asynchronous workers for acquisition and cleanup, separate from
-  * both renewal and page traffic. The host owns and drains those workers.
+  * both renewal and page traffic. Size the cleanup queue for maxViews
+  * waiting tasks and allow for a tick and a full burst of releases.
+  * The host owns and drains those workers.
   */
 private[spoonbill] final class RemoteOwnership[F[_]](
   lease: RemoteLease,
@@ -43,13 +55,15 @@ private[spoonbill] final class RemoteOwnership[F[_]](
   require(lease != null && pages != null && acquisitions != null && releases != null && settings != null)
   require((acquireWorker ne releaseWorker) && List(acquireWorker, releaseWorker).forall(w =>
     w != null && (w ne ExecutionContext.parasitic) && (w ne ExecutionContext.global)))
+  settings.validate(lease.period, acquisitions.limits, releases.limits)
 
-  // All changes occur inside lease.within. Each phase has one fixed
-  // budget, so only its oldest entry needs checking on a manager access.
+  // All changes occur under the epoch lock. Fixed budgets keep both
+  // queues in deadline order. Only an overdue prefix needs attention.
   private val views = mutable.Map.empty[PageRef, Slot]
   private val acquiring = mutable.LinkedHashMap.empty[Slot, Long]
   private val releasing = mutable.LinkedHashMap.empty[Slot, Long]
-  private val deferred = mutable.Set.empty[Slot]
+  private val deferred = mutable.LinkedHashSet.empty[Slot]
+  private val refused = mutable.LinkedHashSet.empty[Slot]
   private var invalid = Option.empty[Throwable]
 
   // Cancellation can free a slot while the worker still has its Runnable.
@@ -57,8 +71,8 @@ private[spoonbill] final class RemoteOwnership[F[_]](
   private final class Dispatch(worker: ExecutionContext) {
     private val permits = new Semaphore(settings.maxViews)
 
-    def submit(run: => Unit): Boolean = {
-      if (!permits.tryAcquire()) false
+    def submit(run: => Unit): Option[RejectedExecutionException] = {
+      if (!permits.tryAcquire()) Some(new RejectedExecutionException("Ownership worker queue full"))
       else {
         val queued = new AtomicBoolean(true)
         def claim(): Boolean =
@@ -66,38 +80,69 @@ private[spoonbill] final class RemoteOwnership[F[_]](
           else { permits.release(); true }
         try {
           worker.execute(() => if (claim()) run)
-          true
+          None
         } catch {
-          case _: RejectedExecutionException => !claim()
+          case error: RejectedExecutionException => Option.when(claim())(error)
           case error: InterruptedException =>
             Thread.currentThread().interrupt()
             lease.invalidate(error)
-            false
+            None
           case NonFatal(error) =>
             lease.invalidate(error)
-            false
+            None
         }
       }
     }
   }
   private val acquire = new Dispatch(acquireWorker)
   private val cleanup = new Dispatch(releaseWorker)
+  private val completions = new AtomicLong()
+
+  // Take refused cleanup work directly on a returning cleanup worker.
+  // A stale task (e.g. a superseded cancellation) also frees capacity.
+  // Limit each pass so a sustained burst cannot starve the executor queue.
+  @tailrec private def drain(remaining: Int): Unit = if (remaining > 0) {
+    val next = lease.within((_, _) => refused.headOption.map(slot => slot -> slot.resume())).flatten
+    next match {
+      case Some((slot, work)) =>
+        slot.execute(work)
+        drain(remaining - 1)
+      case None => ()
+    }
+  }
 
   lease.supervise(new RemoteLease.Supervisor {
-    def failure(now: Long): Option[Throwable] = {
-      def overdue(queue: mutable.LinkedHashMap[Slot, Long], budget: Millis, phase: String) =
-        queue.headOption.collect {
-          case (slot, start) if now - start < 0 || now - start >= budget.value * 1000000 =>
-            val timeout = new TimeoutException(s"Remote $phase unresolved after ${budget.value} ms")
-            slot.lastFailure.foreach(timeout.initCause)
-            timeout
+    def check(now: Long, tick: Boolean): Either[Throwable, List[() => Unit]] = {
+      def due(start: Long, budget: Millis): Boolean = now - start < 0 || now - start >= budget.value * 1000000
+      def timeout(slot: Slot, phase: String, budget: Millis): Throwable = {
+        val error = new TimeoutException(s"Remote $phase unresolved after ${budget.value} ms")
+        slot.lastFailure.foreach(error.initCause)
+        error
+      }
+      if (invalid.isDefined) Left(invalid.get)
+      else if (releasing.headOption.exists(pair => due(pair._2, settings.releaseWithin)))
+        Left(timeout(releasing.head._1, "release", settings.releaseWithin))
+      else {
+        // Check the whole due prefix for an unresolved submission before
+        // removing any slot. A terminal stop must still notify every caller.
+        val dueNow =
+          if (!acquiring.headOption.exists(pair => due(pair._2, settings.acquireWithin))) Nil
+          else acquiring.iterator.takeWhile(pair => due(pair._2, settings.acquireWithin))
+            .map { case (slot, _) => slot -> slot.expiry }.toList
+        dueNow.find(_._2.action == Action.Fence) match {
+          case Some((slot, _)) => Left(timeout(slot, "acquisition", settings.acquireWithin))
+          case None =>
+            val expired = dueNow.map { case (slot, step) => slot.expire(step, now) }
+            // Claim this tick's attempts before dispatch. A refusal during
+            // expiry cleanup cannot consume the same tick a second time.
+            val retries = if (!tick) Nil else deferred.toList.map { slot =>
+              val work = slot.resume()
+              () => slot.dispatch(work)
+            }
+            Right(expired ::: retries)
         }
-      invalid.orElse(overdue(acquiring, settings.acquireWithin, "acquisition"))
-        .orElse(overdue(releasing, settings.releaseWithin, "release"))
+      }
     }
-
-    def retry(): Unit =
-      lease.within((_, _) => deferred.toList).foreach(_.foreach(_.retry()))
 
     def stopped(): Unit = {
       views.valuesIterator.foreach(_.lost())
@@ -105,6 +150,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
       acquiring.clear()
       releasing.clear()
       deferred.clear()
+      refused.clear()
     }
   }, acquireWorker, releaseWorker)
 
@@ -124,8 +170,9 @@ private[spoonbill] final class RemoteOwnership[F[_]](
       case Left(reason) => F.pure[Either[Rejection, A]](Left(reason))
       case Right(claim) => F.delayAsync {
         slot.take(claim) match {
-          case Some(view) if view.live => F.map(use(view))(a => Right(a): Either[Rejection, A])
-          case _ => F.pure[Either[Rejection, A]](Left(Rejection.Lost))
+          case Right(view) if view.live => F.map(use(view))(a => Right(a): Either[Rejection, A])
+          case Right(_) => F.pure[Either[Rejection, A]](Left(Rejection.Lost))
+          case Left(reason) => F.pure[Either[Rejection, A]](Left(reason))
         }
       }
     })(F.delay { slot.finish(policy); () })
@@ -166,7 +213,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
 
     // Install exactly one cell, on the caller's effect. A late continuation
     // cannot adopt a cancelled offer or start a second application.
-    def take(claim: Result.Claimed): Option[View[F]] = {
+    def take(claim: Result.Claimed): Either[Rejection, View[F]] = {
       val attached = new RemoteStateManager[F](pages, claim, settings.maxQueued, Some(lease))
       val accepted = lease.within { (_, _) =>
         if (state != Ready(claim)) false
@@ -177,8 +224,10 @@ private[spoonbill] final class RemoteOwnership[F[_]](
           true
         }
       }
-      if (!accepted.contains(true)) { attached.retire(); None }
-      else Some(new View[F] {
+      if (!accepted.contains(true)) {
+        attached.retire()
+        Left(if (accepted.isEmpty) Rejection.Lost else Rejection.Expired)
+      } else Right(new View[F] {
         def cell: RemoteStateManager[F] = attached
         def live: Boolean = lease.tracks(attached)
         def release(retention: Retention): Future[Unit] = finish(retention)
@@ -191,56 +240,131 @@ private[spoonbill] final class RemoteOwnership[F[_]](
       settled.future
     }
 
-    def retry(): Unit = perform(update(_.retry))
+    // Called under the lease lock. Every deferred slot belongs to a
+    // specific attempt, claimed here before either retry path dispatches.
+    def resume(): Request = state.retry match {
+      case Step(next, Action.Run(work)) =>
+        state = next
+        deferred.remove(this)
+        refused.remove(this)
+        work
+      case _ => throw new IllegalStateException("Missing deferred ownership request")
+    }
 
-    private def update(decide: State => Step, failure: Option[Throwable] = None): Action = {
-      val change = lease.within { (_, now) =>
-        val step = decide(state)
-        // Scheduling another attempt is not evidence that the store
-        // recovered. Keep the last error if this attempt never replies.
-        if (step.state ne state) failure.foreach(error => lastFailure = Some(error))
-        state = step.state
-        // A paused worker must not leave the epoch renewable between a
-        // protocol violation and the stop notification outside this lock.
-        if (step.action == Action.Fence) invalid = Some(new StateRepository.Rejected(Rejection.Lost))
-        val detached = state match {
-          case Waiting(work, _, _) if work.call.releasing && !releasing.contains(this) =>
-            lastFailure = None
-            acquiring.remove(this)
-            releasing.update(this, now)
-            val attached = manager
-            manager = None
-            attached.foreach(lease.forget)
-            attached
-          case Closed if invalid.isEmpty && views.get(page).contains(this) =>
-            lastFailure = None
-            acquiring.remove(this)
-            releasing.remove(this)
-            views.remove(page)
-            None
-          case Ready(_) =>
-            lastFailure = None
-            None
-          case _ => None
-        }
-        state match {
-          case Waiting(_, _, true) => deferred.add(this)
-          case _                   => deferred.remove(this)
-        }
-        (step.action, detached)
+    def expiry: Step = state.expire(policy)
+
+    def expire(step: Step, now: Long): () => Unit = {
+      // No manager exists before handoff. Revoke the offer or pending
+      // admission before accepting any answer sampled at this deadline.
+      publish(step, now)
+      () => {
+        perform(step.action)
+        offered.trySuccess(Left(Rejection.Expired))
+        ()
       }
+    }
+
+    private def publish(step: Step, now: Long): Option[RemoteStateManager[F]] = {
+      state = step.state
+      val detached = state match {
+        case Waiting(work, _, _) if work.call.releasing && !releasing.contains(this) =>
+          lastFailure = None
+          acquiring.remove(this)
+          releasing.update(this, now)
+          val attached = manager
+          manager = None
+          attached.foreach(lease.forget)
+          attached
+        case Closed if invalid.isEmpty && views.get(page).contains(this) =>
+          lastFailure = None
+          acquiring.remove(this)
+          releasing.remove(this)
+          views.remove(page)
+          None
+        case Ready(_) =>
+          lastFailure = None
+          None
+        case _ => None
+      }
+      state match {
+        case Waiting(_, _, true) => deferred.add(this)
+        case _ =>
+          deferred.remove(this)
+          refused.remove(this)
+      }
+      detached
+    }
+
+    private def update(
+      decide: State => Step, recordFailure: () => Unit = () => ()
+    ): Action = {
+      val change = lease.within((_, now) => {
+        val step = decide(state)
+        (step.action, publish(step, now))
+      }, recordFailure)
       change.fold[Action](Action.Ignore) { case (action, detached) =>
         detached.foreach(_.retire())
         action
       }
     }
 
+    // Never interpolate a raw reply. It may contain a page key, an owner
+    // or a snapshot. Only the operation and outcome kinds are diagnostic.
+    private def answer(work: Request, reply: Reply, cause: Option[Throwable]): Action = {
+      def operation: String = work.call match {
+        case Call.Commit(command, _) => s"${command.productPrefix} commit"
+        case Call.Admit(command)     => s"${command.productPrefix} admission"
+        case other                   => other.productPrefix
+      }
+      val failure = cause.orElse(reply match {
+        case Reply.Admitted(Left(reason)) => Some(new StateRepository.Rejected(reason))
+        case Reply.Answered(Result.Rejected(reason)) => Some(new StateRepository.Rejected(reason))
+        case Reply.Answered(result @ (Result.Pending | Result.Unknown)) =>
+          Some(new IllegalStateException(s"$operation returned ${result.productPrefix}"))
+        case _ => None
+      })
+      update(current => {
+        val step = current.accept(work, reply)
+        if (step.action == Action.Fence) {
+          val kind = reply match {
+            case Reply.Answered(result) if result != null => result.productPrefix
+            case Reply.Checked(result) if result != null  => result.productPrefix
+            case _ => reply.productPrefix
+          }
+          val lost = new StateRepository.Rejected(Rejection.Lost)
+          lost.initCause(failure.getOrElse(new IllegalStateException(s"Unexpected $kind for $operation")))
+          invalid = Some(lost)
+        }
+        if (reply == Reply.Refused && current.awaiting(work) && work.call.cleanup) refused.add(this)
+        step
+      }, () => if (state.awaiting(work)) failure.foreach(error => lastFailure = Some(error)))
+    }
+
+    def dispatch(request: Request, retryMissedCompletion: Boolean = true): Unit = {
+      val worker = if (request.call.cleanup) cleanup else acquire
+      val before = completions.get()
+      val rejection = worker.submit {
+        execute(request)
+        if (request.call.cleanup) {
+          completions.incrementAndGet()
+          drain(settings.maxViews)
+        }
+      }
+      rejection.foreach { error =>
+        perform(answer(request, Reply.Refused, Some(error)))
+        // A worker can return between the executor refusal and publishing
+        // the wait. Allow one more dispatch if its drain missed this slot.
+        if (request.call.cleanup && retryMissedCompletion && before != completions.get()) {
+          lease.within((_, _) => Option.when(refused.contains(this))(resume())).flatten
+            .foreach(work => dispatch(work, retryMissedCompletion = false))
+        }
+      }
+    }
+
     private def perform(action: Action, cause: Option[Throwable] = None): Unit = action match {
-      case Action.Run(request) =>
-        val worker = if (request.call.cleanup) cleanup else acquire
-        if (!worker.submit(execute(request))) perform(update(_.accept(request, Reply.Refused)))
+      case Action.Run(request) => dispatch(request)
       case Action.FailAndRelease(request) =>
-        perform(Action.Run(request))
+        dispatch(request)
         offered.tryFailure(cause.get)
       case Action.Offer(claim)   => offered.trySuccess(Right(claim))
       case Action.Refuse(reason) => offered.trySuccess(Left(reason))
@@ -260,10 +384,27 @@ private[spoonbill] final class RemoteOwnership[F[_]](
       }
     }
 
+    private def begin(work: Request): Boolean = {
+      val action = lease.within { (_, now) =>
+        // Don't turn queue pressure into a potentially unresolved commit
+        // with no time left for even one retry tick. Never reset the clock.
+        val room = !state.isInstanceOf[Prepared] ||
+          now - acquiring(this) < (settings.acquireWithin.value - lease.period.value) * 1000000
+        val step = state.start(work, room)
+        if (step.state ne state) publish(step, now)
+        step.action
+      }
+      action match {
+        case Some(Action.Run(_)) => true
+        case Some(other) => perform(other); false
+        case None => false
+      }
+    }
+
     // A worker can outlive its request or even the entire epoch. Validate
     // the specific attempt before every call and on every answer.
-    @tailrec private def execute(work: Request): Unit =
-      if (lease.within((_, _) => state.awaiting(work)).contains(true)) {
+    @tailrec final def execute(work: Request): Unit =
+      if (begin(work)) {
         val (reply, cause) = try (invoke(work.call), None)
         catch {
           case error: InterruptedException =>
@@ -280,7 +421,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
             }
             (Reply.Failed(transient), Some(error))
         }
-        update(_.accept(work, reply), cause) match {
+        answer(work, reply, cause) match {
           case Action.Run(next) if next.call.cleanup == work.call.cleanup => execute(next)
           case action => perform(action, cause)
         }

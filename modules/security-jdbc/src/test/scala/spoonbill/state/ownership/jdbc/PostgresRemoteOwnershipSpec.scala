@@ -44,7 +44,7 @@ final class PostgresRemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     private val releases = open()
     private def worker() = ExecutionContext.fromExecutorService(Executors.newSingleThreadExecutor())
     private val renew = worker()
-    private val acquire = worker()
+    val acquire = worker()
     val release = worker()
     private val jdbc = worker()
     private val service = worker()
@@ -69,10 +69,21 @@ final class PostgresRemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     private def pause(id: OperationId): Unit =
       if (blocked.trySuccess(id)) require(resume.await(60, TimeUnit.SECONDS))
 
+    @volatile var holdVerification = false
+    private val acquiring = new StateRepository[[A] =>> A] {
+      export acquisitions.{admit, cancel, commit, expiredCandidates, limits, resolve}
+      def read(owner: Owner, revision: Option[Long]): ReadResult = {
+        val answer = acquisitions.read(owner, revision)
+        if (holdVerification) pause(OperationId(owner.page.store, owner.acquisition))
+        answer
+      }
+    }
+    val released = Promise[Unit]()
     private val retiring = new StateRepository[[A] =>> A] {
       export releases.{admit, cancel, expiredCandidates, limits, read, resolve}
       def commit(id: OperationId): Result = {
         val answer = releases.commit(id)
+        if (answer == Released) released.trySuccess(())
         if (holdRelease) pause(id)
         answer
       }
@@ -85,17 +96,18 @@ final class PostgresRemoteOwnershipSpec extends AnyFlatSpec with Matchers {
         else if (applied) client.commit(id).map { answer => pause(id); answer }(service)
         else Future(pause(id))(jdbc).flatMap(_ => client.commit(id))(service)
     }
-    val lease = RemoteLease.start(control, RemoteLease.Settings(Millis(30), Millis(5)), this, renew,
+    val lease = RemoteLease.start(control, RemoteLease.Settings(Millis(20), Millis(5)), this, renew,
       nanoTime = () => now.get())
-    lazy val owners = new RemoteOwnership[Future](lease, pages, acquisitions, retiring, acquire, release,
+    lazy val owners = new RemoteOwnership[Future](lease, pages, acquiring, retiring, acquire, release,
       RemoteOwnership.Settings(2, 1, Millis(60), Millis(60)))
 
-    def claim(name: String): Scope = {
-      def send(command: Command) = peer.commit(peer.admit(command).fold(e => fail(e.toString), identity))
+    def send(command: Command): Result = peer.commit(peer.admit(command).fold(e => fail(e.toString), identity))
+    def fresh(name: String): PageRef = {
       val token = send(Reserve(Qsid.of("device", name).viewKey)).asInstanceOf[Reserved].render
       send(Publish(token, Vector[Byte](1), Millis(50))) shouldBe Published(token.page)
-      new Scope(run => owners.claim(token.page, Discard)(run))
+      token.page
     }
+    def claim(name: String): Scope = new Scope(run => owners.claim(fresh(name), Discard)(run))
 
     def close(): Unit = {
       resume.countDown()
@@ -103,6 +115,46 @@ final class PostgresRemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       val workers = List(renew, acquire, release, jdbc, service)
       workers.foreach(_.shutdown())
       workers.foreach(w => if (!w.awaitTermination(15, TimeUnit.SECONDS)) w.shutdownNow())
+    }
+  }
+
+  "A verification reply held past its deadline" should "release only the known owner and allow recovery" in {
+    Using.resource(new StateDatabase()) { db =>
+      Using.resource(new Fixture(db, holdRelease = false)) { f =>
+        val epoch = await(f.lease.registration)
+        val other = f.claim("other")
+        val page = f.fresh("slow")
+        val entered = Promise[Unit]()
+        f.holdVerification = true
+        val request = f.owners.claim(page, KeepFor(Millis(50))) { _ => entered.success(()); Future.unit }
+        val original = f.peer.resolve(await(f.blocked.future)).asInstanceOf[Claimed].owner
+        f.at(59)
+        f.fire()
+        request.isCompleted shouldBe false
+        f.peer.read(original, Some(1L)) shouldBe ReadResult.Unchanged(1L)
+
+        f.at(60)
+        f.fire()
+        await(request) shouldBe Left(Rejection.Expired)
+        await(f.released.future)
+        f.peer.read(original, None) shouldBe ReadResult.Lost
+        // Recover through a peer while the acquisition worker still holds the old reply.
+        val next = f.send(Recover(epoch, page, Discard)).asInstanceOf[Claimed].owner
+        next.acquisition should not be original.acquisition
+        f.at(100)
+        f.lease.current shouldBe Some(epoch)
+        other.view.live shouldBe true
+        await(other.view.cell.manager.snapshot)
+
+        f.resume.countDown()
+        await(Future(())(f.acquire))
+        await(Future(())(f.release))
+        entered.isCompleted shouldBe false
+        f.peer.read(next, Some(2L)) shouldBe ReadResult.Unchanged(2L)
+        f.send(Release(next, Discard)) shouldBe Released
+        await(other.view.release(Discard))
+        other.finish()
+      }
     }
   }
 
