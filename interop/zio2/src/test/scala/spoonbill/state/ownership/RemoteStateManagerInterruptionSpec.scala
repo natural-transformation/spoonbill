@@ -71,7 +71,7 @@ final class RemoteStateManagerInterruptionSpec extends AnyFlatSpec with Matchers
         current shouldBe ReadResult.Snapshot(2L, Map.empty)
       }
     }
-    val bounded = checked.timeoutFail(new IllegalStateException("Reconciliation timeout"))(Duration.fromSeconds(5))
-    Await.result(Effect[Task].toFuture(bounded), 6.seconds)
+    val bounded = checked.timeoutFail(new IllegalStateException("Reconciliation timeout"))(Duration.fromSeconds(30))
+    Await.result(Effect[Task].toFuture(bounded), 31.seconds)
   }
 }

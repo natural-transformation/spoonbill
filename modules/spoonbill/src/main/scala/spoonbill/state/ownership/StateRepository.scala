@@ -39,6 +39,13 @@ private[spoonbill] trait StateRepository[F[_]] {
 }
 
 private[spoonbill] object StateRepository {
+  /** A backend can opt a failed read or admission into one retry. After
+    * submission only the original operation id can be used, regardless of cause.
+    */
+  trait CallFailure { self: Throwable =>
+    def retryableBeforeSubmission: Boolean
+  }
+
   final class Rejected(val reason: Rejection) extends RuntimeException(s"State operation rejected: $reason")
   final class UnreadableComponentState extends IllegalStateException("Cannot read stored component state")
 

@@ -20,6 +20,18 @@ private[spoonbill] object PostgresStateRepository {
     */
   final class Failure(val store: StoreId, val unresolved: Boolean, cause: Throwable)
       extends RuntimeException(if (unresolved) "Unresolved state transaction" else "State transaction failed", cause)
+      with StateRepository.CallFailure {
+    // Retry lock contention, transaction conflicts and interrupted connections.
+    // Query cancellation (57014) can be deliberate, so never restart a read or admission for it.
+    def retryableBeforeSubmission: Boolean = cause match {
+      case sql: SQLException => sql.getSQLState match {
+        case "55P03" | "40001" | "40P01" | "08000" | "08001" | "08003" | "08006" | "08007" => true
+        case null => sql.isInstanceOf[java.sql.SQLTransientException] || sql.isInstanceOf[java.sql.SQLRecoverableException]
+        case _ => false
+      }
+      case _ => false
+    }
+  }
 
   /** The lookup succeeded and no committed row was visible for this store. */
   final class Missing(val store: StoreId) extends RuntimeException("No such state store")

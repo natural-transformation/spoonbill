@@ -8,8 +8,9 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import javax.sql.DataSource
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import scala.concurrent.{Await, ExecutionContext, Future, Promise}
+import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 import scala.util.Using
 import spoonbill.Qsid
 import spoonbill.state.{StateDeserializer, StateSerializer}
@@ -214,8 +215,8 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
       }
     }
 
-    val failureMode = if (after) "a lost JDBC reply" else "a PostgreSQL lock timeout"
-    "A remote manager" should s"retry the same operation once after $failureMode" in {
+    val failureMode = if (after) "a lost commit reply" else "a lock timeout at each of read, admission and commit"
+    "A remote manager" should s"apply one edit after $failureMode" in {
       given StateSerializer[Byte] = value => Array(value)
       Using.resource(new StateDatabase()) { db =>
         val peer = open(db)
@@ -232,30 +233,48 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
         try {
           val context = ExecutionContext.fromExecutor(worker)
           val client = peer.client[Future](context)
-          val attempts = new CopyOnWriteArrayList[OperationId]()
-          val first = Promise[Result]()
+          val calls = new CopyOnWriteArrayList[String]()
+          val failures = new CopyOnWriteArrayList[PostgresStateRepository.Failure]()
+          val commits = new CopyOnWriteArrayList[OperationId]()
           val repository = new StateRepository[Future] {
-            export client.{admit, cancel, expiredCandidates, limits, read, resolve}
-            def commit(id: OperationId): Future[Result] = {
-              attempts.add(id)
-              if (attempts.size() > 1) client.commit(id)
-              else first.completeWith(Future {
+            export client.{cancel, expiredCandidates, limits, resolve}
+            // Hold the real store lock through each first call. Roll back
+            // before delivering its failure, so the retry has a free store.
+            private def attempt[A](stage: String)(blocked: => A, direct: => Future[A]): Future[A] = {
+              val first = !calls.contains(stage)
+              calls.add(stage)
+              if (!first || (after && stage != "commit")) direct
+              else Future {
                 if (after) {
                   fault.armed.set(true)
-                  writer.commit(id)
-                } else withStoreLock(db, peer.store)(_ => writer.commit(id))
-              }(context)).future
+                  blocked
+                } else withStoreLock(db, peer.store)(_ => blocked)
+              }(context).andThen {
+                case scala.util.Failure(error: PostgresStateRepository.Failure) => failures.add(error)
+              }(ExecutionContext.parasitic)
+            }
+            def read(owner: Owner, cached: Option[Long]): Future[ReadResult] =
+              attempt("read")(writer.read(owner, cached), client.read(owner, cached))
+            def admit(command: Command): Future[Either[Rejection, OperationId]] =
+              attempt("admit")(writer.admit(command), client.admit(command))
+            def commit(id: OperationId): Future[Result] = {
+              commits.add(id)
+              attempt("commit")(writer.commit(id), client.commit(id))
             }
           }
           val remote = new RemoteStateManager[Future](repository, claim, maxQueued = 1)
           Await.result(remote.manager.write[Byte](Id.TopLevel, 2), 10.seconds)
-          val error = intercept[PostgresStateRepository.Failure](Await.result(first.future, 10.seconds))
-          error.unresolved shouldBe after
-          if (!after) error.getCause.asInstanceOf[SQLException].getSQLState shouldBe "55P03"
-          attempts.size() shouldBe 2
-          attempts.get(1) shouldBe attempts.get(0)
+          val expected = if (after) List("read", "admit", "commit", "commit")
+            else List("read", "read", "admit", "admit", "commit", "commit")
+          calls.asScala.toList shouldBe expected
+          failures.size() shouldBe (if (after) 1 else 3)
+          failures.asScala.foreach { error =>
+            error.unresolved shouldBe after
+            if (!after) error.getCause.asInstanceOf[SQLException].getSQLState shouldBe "55P03"
+          }
+          commits.get(1) shouldBe commits.get(0)
           remote.uncertain shouldBe None
-          peer.resolve(attempts.get(0)) shouldBe Changed(claim.revision + 1)
+          peer.resolve(commits.get(0)) shouldBe Changed(claim.revision + 1)
           peer.read(claim.owner, None) shouldBe
             ReadResult.Snapshot(claim.revision + 1, Map(Id.TopLevel -> Vector[Byte](2)))
         } finally worker.shutdownNow()

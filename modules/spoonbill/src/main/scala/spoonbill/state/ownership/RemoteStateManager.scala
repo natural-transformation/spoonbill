@@ -46,7 +46,9 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
 
   // Publish decisions and detach callbacks together. A strict continuation
   // can run a slow codec inline, so wake it off the completing writer's thread.
-  private def advance[A](decide: State => Step[A], cause: Throwable = null): A = {
+  private def advance[A](
+    decide: State => Step[A], cause: Throwable = null, firstFailure: Option[Throwable] = None
+  ): A = {
     val (answer, wake) = lock.synchronized {
       val step = decide(state)
       state = step.state
@@ -56,7 +58,11 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
     wake.foreach { case (resume, result) =>
       ExecutionContext.global.execute(() => resume(result.left.map(reason => error(reason))))
     }
-    answer.fold(reason => throw error(reason, cause), identity)
+    answer.fold({ reason =>
+      val failure = error(reason, cause)
+      firstFailure.filterNot(_ eq cause).foreach(failure.addSuppressed)
+      throw failure
+    }, identity)
   }
 
   /** Stop local use before submitting Release directly to the repository. */
@@ -90,12 +96,25 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
     }
   }
 
-  private def load(): F[Snapshot] = F.delayAsync {
-    val request = inspect(_.beginRead)
-    F.flatMap(repository.read(owner, request.cached.map(_.revision))) { result =>
-      F.delay(advance(_.observe(request, result)))
+  // Recover only the first call. Even if the second attempt fails in a
+  // different way, it cannot re-enter the retry handler.
+  private def beforeSubmission[A](call: => F[A]): F[A] = {
+    val first = F.recover(F.map(F.delayAsync(call))(value => Some(value): Option[A])) {
+      case error: StateRepository.CallFailure if error.retryableBeforeSubmission => None
+    }
+    F.flatMap(first) {
+      case Some(value) => F.pure(value)
+      case None        => F.delayAsync(call)
     }
   }
+
+  private def load(turn: Option[Turn] = None): F[Snapshot] =
+    F.flatMap(beforeSubmission {
+      val request = inspect { current =>
+        turn.fold(current.beginRead)(t => current.preparing(t).flatMap(_ => current.beginRead))
+      }
+      F.map(repository.read(owner, request.cached.map(_.revision)))(request -> _)
+    }) { case (request, result) => F.delay(advance(_.observe(request, result))) }
 
   private def handle(requireRoot: Boolean): StateManager[F] = new StateManager[F] {
     def snapshot: F[StateManager.Snapshot] =
@@ -126,7 +145,7 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
     val registration = new Registration
     val turn = registration.turn
     F.guarantee(F.flatMap(registration.enter) { _ =>
-      F.flatMap(load()) { before =>
+      F.flatMap(load(Some(turn))) { before =>
         F.delayAsync {
           inspect(_.preparing(turn))
           val bytes = encode
@@ -134,8 +153,12 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
             case Some(value) => Command.Write(owner, before.revision, node, value)
             case None        => Command.Delete(owner, before.revision, node)
           }
-          inspect(_.preparing(turn))
-          F.flatMap(repository.admit(command)) {
+          // A lost admission can consume a receipt, but only the id we
+          // actually receive can be submitted. Never encode the edit twice.
+          F.flatMap(beforeSubmission {
+            inspect(_.preparing(turn))
+            repository.admit(command)
+          }) {
             case Left(reason) => F.fail(new Rejected(reason))
             case Right(id)    => submit(turn, id, before, node, bytes)
           }
@@ -152,18 +175,22 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
     advance(_.submit(turn, edit))
     // The machine permits one further attempt on a failed call, with the
     // same turn, immutable command, operation id and admission deadline.
-    def commit(): F[Result] = F.recoverF(F.delayAsync(repository.commit(id))) {
-      case cause => F.delayAsync {
-        advance(_.retry(turn, edit), cause)
-        commit()
+    def commit(firstFailure: Option[Throwable]): F[Unit] = {
+      val attempt = F.recover(F.map(F.delayAsync(repository.commit(id)))(r => Right(r): Either[Throwable, Result])) {
+        case cause => Left(cause)
+      }
+      F.flatMap(attempt) {
+        case Left(cause) => F.delayAsync {
+          advance(_.retry(turn, edit), cause, firstFailure)
+          commit(Some(cause))
+        }
+        case Right(result) => F.delay {
+          val nodes = bytes.fold(before.nodes - node)(value => before.nodes.updated(node, value))
+          advance(_.answer(turn, edit, result, nodes), firstFailure = firstFailure)
+        }
       }
     }
-    F.flatMap(commit()) { result =>
-      F.delay {
-        val nodes = bytes.fold(before.nodes - node)(value => before.nodes.updated(node, value))
-        advance(_.answer(turn, edit, result, nodes))
-      }
-    }
+    commit(None)
   }
 
   /** Settle only this uncertain edit. Cancel atomically wins against a pending

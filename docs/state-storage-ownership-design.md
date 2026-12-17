@@ -375,8 +375,8 @@ returns the original outcome or establishes the same postcondition for
 an idempotent sweep. A past success conveys no current authority. Check
 the epoch and token again before using a resolved claim or recovery.
 
-The repository fixes the admission deadline before first submission.
-Reject commits at or after that deadline even if work began earlier. Retain
+The repository fixes the commit deadline at admission. Expire commands
+still pending at that deadline even if work began earlier. Retain
 receipts and cancellation markers for the full retry window and at least
 until the command can no longer commit. At capacity, preserve pending
 outcomes and refuse new work. Never reuse generations, epochs or owner
@@ -445,14 +445,23 @@ crosses the queue, so the caller's effect runs the edit with its original
 context. A cancelled waiter gives up its slot. Dispatching the next grant
 asynchronously keeps a slow serializer off the completing writer's thread.
 
-Admission alone cannot change a page. Before calling `commit`, the manager
-records the exact operation id and expected revision. If the call throws
-or fails its effect, the same turn can retry `commit` once with that id.
-The retry keeps the original deadline, skips serialization and admission,
-and retrieves the receipt if the first attempt applied. This lets a short
-lock timeout or lost reply resolve within the edit. The writer and its
-queue may wait through two call timeouts. A definitive rejection, an
-unexpected result or a cancelled turn never triggers a retry.
+A failed `read` or `admit` gets one retry when the backend marks the
+failure as transient. Each attempt checks local access and, for an edit,
+the exact turn. A read takes a fresh revision hint each time. Admission
+reuses the encoded command. A lost admission reply can occupy an extra
+receipt slot through the retry window, so the second admission can
+return `Capacity`.
+Only the id actually received can reach `commit`. Application codecs
+run outside these retries.
+
+Before calling `commit`, the manager records the exact operation id and
+expected revision. If the call throws or fails its effect, the same turn
+can retry `commit` once with that id and deadline. This retrieves the
+receipt if the first attempt applied. If both calls fail, `Uncertain`
+keeps the second cause and suppresses the first distinct failure. Across
+the three stages a writer and its queue can wait through six calls.
+A definitive rejection, an unexpected result or a cancelled turn never
+triggers a retry.
 
 A confirmed change advances the revision once. If neither attempt gives
 a definitive answer, the caller is interrupted after submission, or the
@@ -469,18 +478,40 @@ operation to validate the owner again. A forgotten receipt or ownership
 loss permanently retires the cell. A late reply cannot clear a different
 edit's uncertainty.
 
-`retire()` closes local access immediately. The supervisor must submit
-`Release` directly for the exact owner and retain that obligation through
-confirmation or lease loss. This path does not wait for a codec, queued
-edit, commit reply or reconciliation. Remote lease budgets, the deadline
-for giving up on reconciliation and the service integration remain separate
-work.
+`retire()` closes local access immediately. A late commit reply can then
+give the caller `Rejected(Lost)` even if the edit was stored. Local loss
+of access says nothing about whether an earlier submission applied.
+The supervisor must submit `Release` directly for the exact owner and
+retain that obligation through confirmation or lease loss. This path
+must proceed independently of a codec, queued edit, commit reply or
+reconciliation. Remote lease budgets, the deadline for giving up on
+reconciliation and service integration remain separate work.
+
+### Prerequisites for remote service integration
+
+- **Protect renewal and release.** With Future and Cats Effect 2, the
+  thread completing a JDBC call can run the caller's next codec or render.
+  Return both success and failure to the service executor. Reserve execution
+  and connection capacity for lease work independently of page traffic.
+  Test renewal and release with enough stalled serializers to occupy every
+  ordinary JDBC worker.
+- **Bound component cleanup.** A render can retire more children than
+  `maxQueued`, including children that never stored a node. Limit concurrent
+  cleanup submissions. Distinguish an unsent delete from the edit whose
+  id blocked it. The supervisor must notice uncertainty even if the writer
+  was cancelled, settle the submitted id within a deadline and resume
+  affected work, including any missed render. Preserve the
+  [address handoff](../modules/spoonbill/src/main/scala/spoonbill/internal/ComponentOwnership.scala)
+  until deletion is confirmed. Retire and reload the view if cleanup
+  cannot be confirmed. Test removing and restoring more children than
+  the queue holds, including a lost reply during deletion.
 
 ## PostgreSQL repository
 
 The internal [JDBC adapter](../modules/security-jdbc/src/main/scala/spoonbill/state/ownership/jdbc/PostgresStateRepository.scala)
 in `spoonbill-security-jdbc` implements `StateRepository`. It can run
-synchronously or through `client[F]` on a supplied blocking executor.
+synchronously or through `client[F]` using the effect runtime's blocking
+operation. Future and Cats Effect 2 use the supplied executor.
 The remote manager can use this client. Service construction still uses
 the local implementations. Remote lease supervision and the public
 storage switch remain separate work.
@@ -495,8 +526,18 @@ installation and all clients. Use a writable primary and a data source
 that supplies clean autocommit connections. Only certify a pool with
 `JdbcIsolation.readCommittedOnCheckout` if every checkout establishes
 read committed isolation. Set finite pool, lock, statement and network
-timeouts. A statement timeout alone cannot reliably interrupt a server
-blocked sending results to a stalled client.
+timeouts. PostgreSQL applies [lock and statement timeouts](https://www.postgresql.org/docs/14/runtime-config-client.html#GUC-LOCK-TIMEOUT)
+per lock acquisition and per SQL statement respectively. A cold read uses
+two statements. Budget for pool checkout, scheduling, network transfer and
+reply delivery as well. A statement timeout alone cannot reliably interrupt
+a server blocked sending results to a stalled client.
+
+Size `commitWithin` from the store's admission decision through delivery
+of the id and both possible commit attempts, with margin for contention.
+After that window a pending command expires. A completed command can
+still return its recorded result during `retryFor`. Allow time there for
+reconciliation before the store forgets the receipt and returns `Unknown`.
+Neither window extends the local lease or cleanup budget.
 
 Call `create(source, limits)` once per namespace and persist the returned
 `StoreId`. Each process calls `open(source, store)` to read those same
@@ -545,7 +586,10 @@ together. Page deletion cascades to its nodes in the same transaction.
 There is no separate blob collector. Expiry uses the original lease
 deadline to calculate retention, even after a replacement registration.
 
-A lost admission reply can occupy a slot until its retry window ends.
+Before submission the manager can retry lock contention, serialization
+conflicts, deadlocks and transient connection failures. The adapter checks
+[PostgreSQL error codes](https://www.postgresql.org/docs/14/errcodes-appendix.html)
+and excludes query cancellation, schema errors and clock regression.
 The adapter keeps the cause on `Failure`. A recognized PostgreSQL refusal
 during execution, such as a lock timeout or a backwards clock, leaves the
 session reusable. A transport, decoding or cleanup failure can follow a
@@ -1240,8 +1284,9 @@ check turn ownership, the retry limit, queue wakeups and revision ordering
 without an executor. The [remote manager tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/RemoteStateManagerSpec.scala)
 hold admission, commit and read replies independently. They verify
 bounded edit ordering, stale replies, immutable snapshots and release
-on both sides of a commit. The JDBC cases force a lock timeout, lose one
-or both replies and verify the resulting revision from a peer.
+on both sides of a commit. The JDBC cases force a lock timeout at each
+of read, admission and commit, lose one or both commit replies, and verify
+the resulting revision from a peer.
 [Cats Effect 2 and Monix](../misc/remote-state-manager-tests/RemoteStateManagerCancellationChecks.scala)
 exercise late commits that outlive their cancellation finalizers.
 [Cats Effect 3 cancellation](../interop/ce3/src/test/scala/spoonbill/state/ownership/RemoteStateManagerCancellationSpec.scala)

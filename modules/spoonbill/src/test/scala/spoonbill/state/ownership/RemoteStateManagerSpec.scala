@@ -9,6 +9,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.Qsid
+import spoonbill.effect.Effect
 import spoonbill.state.{StateDeserializer, StateSerializer}
 import StateRepository.{Rejected as Refusal, UnreadableComponentState}
 import StorageProtocol.*
@@ -26,8 +27,12 @@ class RemoteStateManagerSpec extends AnyFlatSpec with Matchers {
   private def refused(future: Future[?], reason: Rejection): Unit =
     intercept[Refusal](await(future)).reason shouldBe reason
 
+  private final class Temporary extends RuntimeException with StateRepository.CallFailure {
+    def retryableBeforeSubmission: Boolean = true
+  }
+
   // Keep the repository's commit and delivery of its reply independently controllable.
-  private class Fixture extends StateRepository[Future] {
+  private class Fixture(effect: Effect[Future] = Effect.futureEffect) extends StateRepository[Future] {
     val now = new AtomicLong()
     val limits = Limits(Millis(100), Millis(5), Millis(10), Millis(20), 1, 1, 1, 32, 3, 5)
     val db = new InMemoryStateRepository(limits, () => now.get()).client[Future]
@@ -36,7 +41,7 @@ class RemoteStateManagerSpec extends AnyFlatSpec with Matchers {
     val token = send(Reserve(Qsid.of("device", "page").viewKey)).asInstanceOf[Reserved].render
     send(Publish(token, Vector[Byte](1), Millis(5))) shouldBe Published(token.page)
     val claim = send(Claim(lease, token.page, keep)).asInstanceOf[Claimed]
-    val cell = new RemoteStateManager[Future](this, claim, maxQueued = 2)
+    val cell = new RemoteStateManager[Future](this, claim, maxQueued = 2)(using effect)
     val manager = cell.manager
     val attached = cell.attachedManager
     val admissions = new AtomicLong()
@@ -201,7 +206,135 @@ class RemoteStateManagerSpec extends AnyFlatSpec with Matchers {
     f.value() shouldBe List(3)
   }
 
-  "An ambiguous commit" should "recover a lost reply using the same id without encoding or admitting again" in {
+  "A transient failure" should "repeat admission with the same bytes and submit only the received id" in {
+    val ids = collection.mutable.ArrayBuffer.empty[OperationId]
+    val commands = collection.mutable.ArrayBuffer.empty[Command]
+    var encodings = 0
+    val f = new Fixture {
+      override def admit(command: Command): Future[Either[Rejection, OperationId]] = {
+        commands += command
+        val answer = await(db.admit(command))
+        ids += answer.toOption.get
+        if (ids.size == 1) throw new Temporary
+        Future.successful(answer)
+      }
+    }
+    await(f.manager.write(root, "edit")(using _ => {
+      encodings += 1
+      Array[Byte](2)
+    }))
+    encodings shouldBe 1
+    commands should have size 2
+    commands.last shouldBe commands.head
+    await(f.db.resolve(ids.head)) shouldBe Pending
+    await(f.db.resolve(ids.last)) shouldBe Changed(2)
+    f.now.set(f.limits.commitWithin.value)
+    await(f.db.resolve(ids.head)) shouldBe Rejected(Rejection.Expired)
+    await(f.db.commit(ids.last)) shouldBe Changed(2)
+    f.value() shouldBe List(2)
+  }
+
+  it should "refresh a failed read without repeating its decoder" in {
+    var reads = 0
+    var decoded = 0
+    val f = new Fixture {
+      override def read(owner: Owner, cached: Option[Long]): Future[ReadResult] = {
+        reads += 1
+        if (reads == 1) Future.failed(new Temporary) else db.read(owner, cached)
+      }
+    }
+    val failure = new Temporary
+    val reading = f.manager.read[Byte](root)(using _ => {
+      decoded += 1
+      throw failure
+    })
+    await(reading.failed) should be theSameInstanceAs failure
+    reads shouldBe 2
+    decoded shouldBe 1
+  }
+
+  for (onRead <- List(true, false); retired <- List(true, false)) {
+    val stage = if (onRead) "read" else "admission"
+    it should s"bound $stage retries and recheck the owner (retired=$retired)" in {
+      var attempts = 0
+      val failure = new Temporary
+      val f = new Fixture {
+        private def failed[A]: Future[A] = {
+          attempts += 1
+          if (retired) cell.retire()
+          Future.failed(failure)
+        }
+        override def read(owner: Owner, cached: Option[Long]): Future[ReadResult] =
+          if (onRead) failed else db.read(owner, cached)
+        override def admit(command: Command): Future[Either[Rejection, OperationId]] = failed
+      }
+      val write = f.manager.delete(root)
+      if (retired) refused(write, Rejection.Lost) else await(write.failed) should be theSameInstanceAs failure
+      attempts shouldBe (if (retired) 1 else 2)
+      f.cell.uncertain shouldBe None
+    }
+  }
+
+  for (stage <- List("failed read", "successful read", "failed admission")) {
+    "An early finalizer" should s"prevent more work when a $stage returns to a cancelled turn" in {
+      // Force the continuation to run even when a native runtime might discard it.
+      val release = Promise[() => Future[Unit]]()
+      val early = new Effect[Future] {
+        export Effect.futureEffect.{blocking, delay, fail, flatMap, fork, fromTry, map, never, promise, promiseF, pure,
+          recover, recoverF, run, runAsync, sequence, start, toFuture, uncancelable, unit}
+        override def guarantee[A](task: Future[A])(finalizer: => Future[Unit]): Future[A] = {
+          release.success(() => finalizer)
+          task
+        }
+      }
+      val heldRead = Promise[ReadResult]()
+      val admission = Promise[Either[Rejection, OperationId]]()
+      var attempts = 0
+      var encodings = 0
+      val onAdmit = stage == "failed admission"
+      val f = new Fixture(early) {
+        override def read(owner: Owner, cached: Option[Long]): Future[ReadResult] =
+          if (onAdmit) db.read(owner, cached)
+          else { attempts += 1; heldRead.future }
+        override def admit(command: Command): Future[Either[Rejection, OperationId]] = {
+          attempts += 1
+          admission.future
+        }
+      }
+      val edit = f.manager.write(root, "slow")(using _ => { encodings += 1; Array[Byte](2) })
+      val finish = await(release.future)
+      await(finish())
+      if (onAdmit) admission.failure(new Temporary)
+      else if (stage == "failed read") heldRead.failure(new Temporary)
+      else heldRead.success(await(f.db.read(f.claim.owner, None)))
+      refused(edit, Rejection.Cancelled)
+      attempts shouldBe 1
+      encodings shouldBe (if (onAdmit) 1 else 0)
+      f.cell.uncertain shouldBe None
+    }
+  }
+
+  "An ambiguous commit" should "keep both failures when a lost reply is followed by a connection failure" in {
+    val lost = new java.io.IOException("reply lost")
+    val unavailable = new java.io.IOException("pool unavailable")
+    val f = new Fixture {
+      private var first = true
+      override def commit(id: OperationId): Future[Result] =
+        if (first) {
+          first = false
+          await(db.commit(id)) shouldBe Changed(2)
+          Future.failed(lost)
+        } else Future.failed(unavailable)
+    }
+    val error = intercept[RemoteStateManager.Uncertain](await(f.manager.write(root, Array[Byte](2))))
+    error.getCause should be theSameInstanceAs unavailable
+    error.getSuppressed.toList shouldBe List(lost)
+    unavailable.getSuppressed shouldBe empty
+    await(f.cell.reconcile(error.operation)) shouldBe Changed(2)
+    f.value() shouldBe List(2)
+  }
+
+  it should "recover a lost reply using the same id without encoding or admitting again" in {
     val attempts = collection.mutable.ArrayBuffer.empty[OperationId]
     var encodings = 0
     val f = new Fixture {
@@ -248,6 +381,7 @@ class RemoteStateManagerSpec extends AnyFlatSpec with Matchers {
     f.commits.get() shouldBe 2L
     failure.operation shouldBe id
     failure.getCause should be theSameInstanceAs cause
+    failure.getSuppressed shouldBe empty
     delayedRead.success(ReadResult.Unchanged(1))
     val attempts =
       List(reading, queued, f.attached.snapshot, f.manager.read[Array[Byte]](root), f.manager.delete(child))
@@ -449,5 +583,50 @@ class RemoteStateManagerSpec extends AnyFlatSpec with Matchers {
       val state = if (applied) Vector[Byte](2) else Vector[Byte](1)
       await(f.db.read(next.owner, None)) shouldBe ReadResult.Snapshot(next.revision, Map(root -> state))
     }
+  }
+
+  "A first read" should "return its original bytes when a write overtakes the reply" in {
+    val held = Promise[ReadResult]()
+    val hints = collection.mutable.ArrayBuffer.empty[Option[Long]]
+    val f = new Fixture {
+      override def read(owner: Owner, cached: Option[Long]): Future[ReadResult] = {
+        hints += cached
+        if (hints.size == 1) held.future else db.read(owner, cached)
+      }
+    }
+    val reading = f.manager.read[Array[Byte]](root)
+    val original = await(f.db.read(f.claim.owner, None))
+    await(f.attached.write(root, Array[Byte](2)))
+    held.success(original)
+    await(reading).get.toList shouldBe List(1)
+    f.value() shouldBe List(2)
+    hints.toList shouldBe List(None, None, Some(2L))
+  }
+
+  "An invalid admission" should "never submit an operation from another store" in {
+    val submitted = Promise[OperationId]()
+    val f = new Fixture {
+      override def admit(command: Command): Future[Either[Rejection, OperationId]] =
+        Future.successful(Right(OperationId(StoreId(new UUID(0L, 0L)), 1L)))
+      override def commit(id: OperationId): Future[Result] = {
+        submitted.success(id)
+        Future.successful(Pending)
+      }
+    }
+    intercept[IllegalArgumentException](await(f.manager.delete(root)))
+    submitted.isCompleted shouldBe false
+    f.cell.uncertain shouldBe None
+    f.value() shouldBe List(1)
+  }
+
+  "An explicit Pending reply" should "require reconciliation without sending a second commit" in {
+    val f = new Delayed
+    val write = f.manager.delete(root)
+    val id = f.id
+    f.reply.success(Pending)
+    intercept[RemoteStateManager.Uncertain](await(write)).operation shouldBe id
+    f.commits.get() shouldBe 1L
+    await(f.cell.reconcile(id)) shouldBe Rejected(Rejection.Cancelled)
+    f.value() shouldBe List(1)
   }
 }

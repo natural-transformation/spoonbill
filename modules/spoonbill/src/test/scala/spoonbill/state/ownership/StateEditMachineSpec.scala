@@ -61,6 +61,25 @@ class StateEditMachineSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "reject a late retry or reply after reconciliation even while the next edit prepares" in {
+    val settled = blocked.reconcile(edit.id, Result.Rejected(Rejection.Cancelled)).state
+    val next = settled.enter(second, false, 1).state
+    for (state <- List(settled, next)) {
+      val cancelled = Step(state, Left(Refused(Rejection.Cancelled)))
+      state.retry(first, edit) shouldBe cancelled
+      state.answer(first, edit, Result.Changed(6), row.nodes) shouldBe cancelled
+    }
+  }
+
+  it should "reject a wrapped successor both on commit and on reconciliation" in {
+    val last = Submission(edit.id, Long.MaxValue)
+    val active = initial(Long.MaxValue).enter(first, false, 0).state.submit(first, last).state
+    val wrapped = Result.Changed(Long.MinValue)
+    active.answer(first, last, wrapped, row.nodes) shouldBe Step(active, uncertain)
+    val unresolved = active.finish(first).state
+    unresolved.reconcile(last.id, wrapped) shouldBe Step(unresolved, uncertain)
+  }
+
   it should "block both handles and wake all waiters if interrupted on either attempt" in {
     for (state <- List(submitted, retried)) {
       val stop = state.finish(first)
@@ -71,6 +90,8 @@ class StateEditMachineSpec extends AnyFlatSpec with Matchers {
     blocked.reconcile(other.id, Result.Unknown).answer shouldBe Left(Refused(Rejection.Stale))
     blocked.reconcile(edit.id, Result.Pending) shouldBe Step(blocked, uncertain)
     blocked.reconcile(edit.id, Result.Unknown).state shouldBe retired
+    val rejected = Result.Rejected(Rejection.Lost)
+    blocked.reconcile(edit.id, rejected) shouldBe Step(retired, Right(rejected))
     val confirmed = blocked.reconcile(edit.id, Result.Changed(6)).state
     confirmed.beginRead shouldBe Right(Read(6, None))
     confirmed.observe(Read(6, None), row).answer shouldBe Left(InvalidSnapshot)
@@ -108,5 +129,15 @@ class StateEditMachineSpec extends AnyFlatSpec with Matchers {
     val slow = confirmed.observe(Read(5, Some(row)), ReadResult.Unchanged(5))
     slow.answer shouldBe Right(row)
     slow.state.beginRead shouldBe Right(Read(7, Some(later)))
+    val unresolved = advanced.finish(first).state
+    unresolved.reconcile(edit.id, Result.Changed(6)).state.beginRead shouldBe Right(Read(7, None))
+  }
+
+  it should "validate a first snapshot against the requested revision even when an edit finishes first" in {
+    val request = Read(5, None)
+    val updated = submitted.answer(first, edit, Result.Changed(6), Map.empty).state
+    updated.observe(request, row) shouldBe Step(updated, Right(row))
+    updated.observe(request, Snapshot(5, null)) shouldBe Step(updated, Left(InvalidSnapshot))
+    updated.observe(request, null) shouldBe Step(updated, Left(InvalidSnapshot))
   }
 }
