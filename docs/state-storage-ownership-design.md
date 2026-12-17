@@ -423,7 +423,9 @@ adapts a `StateRepository` and a successful claim or recovery to the
 acquisition. The supervisor must reuse it when a receipt is replayed.
 Constructing another cell from that receipt would bypass the queue and
 any pending uncertainty. Only the ownership package can construct the
-cell. The public factory still uses the existing storage implementation.
+cell. Every caller must specify supervision. Pass `Some(lease)` for a
+service and reserve `None` for tests of the cell in isolation. The public
+factory still uses the existing storage implementation.
 
 The bootstrap and attached handles share the owner, revision, immutable
 bytes and write queue. The attached handle requires a readable root.
@@ -462,7 +464,12 @@ receipt if the first attempt applied. If both calls fail, `Uncertain`
 keeps the second cause and suppresses the first distinct failure. Across
 the three stages a writer and its queue can wait through six calls.
 A definitive rejection, an unexpected result or a cancelled turn never
-triggers a retry.
+triggers a retry. If the JDBC executor refuses the **first** commit
+before its worker can start, the manager returns `Capacity` and gives
+the next writer its turn. The unused admission can occupy a receipt slot
+until expiry. Only the submitting executor can establish this refusal.
+A failure in JDBC or during delivery could follow a successful commit.
+A refused retry also leaves the earlier attempt uncertain.
 
 A confirmed change advances the revision once. If neither attempt gives
 a definitive answer, the caller is interrupted after submission, or the
@@ -501,8 +508,10 @@ handle for a replacement, subject to the [instance id policy](#proposed-identiti
 allows one outstanding request. Its local budget is `leaseFor - margin`
 from the first dispatch, including worker queue time. Set the positive
 margin to cover store clock resolution and the maximum relative clock
-drift over a lease. Leave enough time after each timer period for queueing,
-admission, commit and retries. The local monotonic clock must advance
+drift over a lease. Require `2 × period < leaseFor - margin` to allow a
+second tick after a missed attempt. Leave further time for scheduling,
+admission, commit and retries. A long registration or blocked renewal can
+still consume several ticks. The local monotonic clock must advance
 during pauses. An unbounded store clock jump or a suspended local clock
 can exceed that assumption. The store independently checks authority at
 each read and commit.
@@ -512,15 +521,26 @@ retry with the same id. Registration must return the lease for that id,
 store and requested instance. Renewal requires a new id in the same store
 and a confirmed `Renewed` before the **previous** budget runs out. An
 admission refused for capacity or an expired renewal command leaves the old
-deadline in force until the next attempt. An unresolved failure, invalid
-reply, lost epoch or elapsed budget stops the handle. No timer tick,
-receipt replay or delayed reply can restore it.
+deadline in force. A refused worker dispatch, a failed admission or two
+failed commit calls also leave an existing grant usable until its deadline.
+On the next tick start a fresh renewal with a higher id than any previously
+admitted renewal, even one whose replies were both lost. This prevents
+an old receipt from acquiring a new budget. A query cancellation
+(`57014`) gets no immediate admission retry.
+
+Registration has no previous grant to fall back on. The supervisor stops
+when a control call reports an invalid reply, lost epoch, invalid store
+clock or missing namespace. A local clock failure or elapsed budget also
+stops the handle. No timer tick, receipt replay or delayed reply can restore it.
+Expiry reports the most recent failure as its cause and retains up to
+one earlier distinct failure. A confirmed renewal clears those diagnostics.
 
 Pass the handle to every remote manager for this epoch. Each cell checks
 local authority on admission and resumption. Shutdown or loss retires
 both handles of every tracked cell and wakes queued writers even when
-an earlier commit is blocked. An already dispatched transaction can still
-commit. In particular a pending renewal can prolong the store's exclusion
+an earlier commit is blocked. Call `retire()` when releasing each owner
+so the lease can drop the cell and its cached page. An already dispatched
+transaction can still commit. A pending renewal can prolong the store's exclusion
 of a named replacement. Local shutdown never waits for that transaction.
 
 The host supplies a synchronous control repository, a dedicated worker
@@ -560,6 +580,13 @@ excess work. Avoid policies that silently drop tasks or run them on the
 submitting thread. If the service executor rejects delivery, the global
 executor delivers the original outcome. Public service construction
 still uses the existing storage API.
+
+Cats Effect 3 and ZIO now run JDBC on the supplied pool instead of the
+runtime's blocking pool. Cancelling the asynchronous wait can finish
+while JDBC work is still queued or a connection is in use. The command
+can still commit. During shutdown stop new work and drain outstanding
+JDBC calls before closing their connection pool or reply executor.
+Fiber cancellation alone gives no evidence that a connection is free.
 
 ### Provisioning
 
@@ -1339,7 +1366,11 @@ hold admission, commit and read replies independently. They verify
 bounded edit ordering, stale replies, immutable snapshots and release
 on both sides of a commit. The JDBC cases force a lock timeout at each
 of read, admission and commit, lose one or both commit replies, and verify
-the resulting revision from a peer.
+the resulting revision from a peer. They also distinguish a refused first
+dispatch from a refused retry after a lost reply. The
+[JDBC cancellation tests](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresClientCancellationSpec.scala)
+interrupt Cats Effect 3 and ZIO 2 callers while a connection is checked
+out, then verify the connection returns and the original receipt settles.
 [Cats Effect 2 and Monix](../misc/remote-state-manager-tests/RemoteStateManagerCancellationChecks.scala)
 exercise late commits that outlive their cancellation finalizers.
 [Cats Effect 3 cancellation](../interop/ce3/src/test/scala/spoonbill/state/ownership/RemoteStateManagerCancellationSpec.scala)

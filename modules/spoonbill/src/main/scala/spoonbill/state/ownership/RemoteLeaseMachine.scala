@@ -20,7 +20,7 @@ private[ownership] object RemoteLeaseMachine {
   }
 
   enum Action {
-    case Ignore
+    case Ignore, Renewed
     case Run(request: Request)
     case Registered(lease: Lease)
     case Stop(reason: Option[Rejection])
@@ -81,7 +81,9 @@ private[ownership] object RemoteLeaseMachine {
               answer match {
                 case Right(id) if id != null && grant.forall(g =>
                     id.store == g.lease.store && id.value > g.lastOperation) =>
-                  run(grant, work.copy(id = Some(id), retried = false))
+                  // Even if both replies are lost, replaying this receipt
+                  // on a later tick must never earn a fresh time budget.
+                  run(grant.map(_.copy(lastOperation = id.value)), work.copy(id = Some(id), retried = false))
                 case Left(reason) => rejected(reason)
                 case _            => lost
               }
@@ -92,13 +94,14 @@ private[ownership] object RemoteLeaseMachine {
                     if lease == Lease(id.store, instance, id.value) =>
                   val first = Grant(lease, work.since, id.value)
                   Step(Running(now, Some(first), None), Action.Registered(lease))
-                case (Command.Renew(lease), Result.Renewed) => idle(Grant(lease, work.since, id.value))
+                case (Command.Renew(lease), Result.Renewed) =>
+                  Step(Running(now, Some(Grant(lease, work.since, id.value)), None), Action.Renewed)
                 case (_, Result.Rejected(reason)) => rejected(reason)
                 case _ => lost
               }
             case Failed(work, transient) if state.awaiting(work) =>
               if (!work.retried && (work.id.isDefined || transient)) run(grant, work.copy(retried = true))
-              else lost
+              else grant.fold(lost)(idle)
             case _ => Step(Running(now, grant, pending))
           }
         }

@@ -9,16 +9,40 @@ import scala.concurrent.Await
 import scala.concurrent.duration.DurationInt
 import spoonbill.Qsid
 import spoonbill.effect.Effect
-import spoonbill.zio.taskEffectInstance
+import spoonbill.zio.{Zio2Effect, taskEffectInstance}
 import StorageProtocol.*
 import StorageProtocol.Command.*
 import StorageProtocol.Result.*
 
 final class RemoteStateManagerInterruptionSpec extends AnyFlatSpec with Matchers {
   private given Effect[Task] = taskEffectInstance(Runtime.default)
+  private val policy = Limits(Millis(10), Millis(5), Millis(20), Millis(30), 1, 1, 1, 16, 1, 16)
+
+  "A snapshot" should "report retirement after loading through ZIO's typed error channel" in {
+    val store = new InMemoryStateRepository(policy, () => 0L)
+    val lease = store.acquire(Register(InstanceId(UUID.randomUUID()))).asInstanceOf[Registered].lease
+    val token = store.reserve(lease, Qsid.of("zio", "page").viewKey).asInstanceOf[Reserved].render
+    store.publish(lease, token, Vector[Byte](1), Millis(5)) shouldBe Published(token.page)
+    val claim = store.acquire(Claim(lease, token.page, Retention.Discard)).asInstanceOf[Claimed]
+    val backend = store.client[Task]
+    lazy val cell: RemoteStateManager[Task] = {
+      // Retire after the manager accepts the row, before it hands the snapshot to its caller.
+      val effect = new Zio2Effect[Any, Throwable](Runtime.default, identity, identity) {
+        override def delay[A](value: => A): Task[A] = super.delay(value).tap {
+          case _: ReadResult.Snapshot => ZIO.succeed(cell.retire())
+          case _                      => ZIO.unit
+        }
+      }
+      new RemoteStateManager[Task](backend, claim, maxQueued = 1, supervision = None)(using effect)
+    }
+
+    Await.result(Effect[Task].toFuture(cell.manager.snapshot.either), 31.seconds) match {
+      case Left(error: StateRepository.Rejected) => error.reason shouldBe Rejection.Lost
+      case other => fail(s"Expected a lost snapshot, got $other")
+    }
+  }
 
   "An interrupted reconciliation" should "keep the committed delete retryable in the next caller's context" in {
-    val policy = Limits(Millis(10), Millis(5), Millis(20), Millis(30), 1, 1, 1, 16, 1, 16)
     val backend = new InMemoryStateRepository(policy, () => 0L).client[Task]
     def send(command: Command) = backend.admit(command).flatMap(id => backend.commit(id.toOption.get))
     val checked = ZIO.scoped {
@@ -48,7 +72,7 @@ final class RemoteStateManagerInterruptionSpec extends AnyFlatSpec with Matchers
             _ <- ZIO.when(first)(ZIO.never)
           } yield outcome
         }
-        cell = new RemoteStateManager[Task](repo, claim.asInstanceOf[Claimed], maxQueued = 1)
+        cell = new RemoteStateManager[Task](repo, claim.asInstanceOf[Claimed], maxQueued = 1, supervision = None)
         edit <- local.locally("edit")(cell.manager.delete(Id.TopLevel)).fork
         submitted <- committed.await
         interrupted <- edit.interrupt

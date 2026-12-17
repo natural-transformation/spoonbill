@@ -41,7 +41,7 @@ class RemoteStateManagerSpec extends AnyFlatSpec with Matchers {
     val token = send(Reserve(Qsid.of("device", "page").viewKey)).asInstanceOf[Reserved].render
     send(Publish(token, Vector[Byte](1), Millis(5))) shouldBe Published(token.page)
     val claim = send(Claim(lease, token.page, keep)).asInstanceOf[Claimed]
-    val cell = new RemoteStateManager[Future](this, claim, maxQueued = 2)(using effect)
+    val cell = new RemoteStateManager[Future](this, claim, maxQueued = 2, supervision = None)(using effect)
     val manager = cell.manager
     val attached = cell.attachedManager
     val admissions = new AtomicLong()
@@ -446,6 +446,19 @@ class RemoteStateManagerSpec extends AnyFlatSpec with Matchers {
     refused(pending, Rejection.Stale)
     f.cell.uncertain shouldBe Some(later)
     await(f.cell.reconcile(later)) shouldBe cancelled
+  }
+
+  it should "keep a lost commit reply uncertain even when the error is a rejected execution" in {
+    val failure = new java.util.concurrent.RejectedExecutionException("reply rejected")
+    val f = new Fixture {
+      override def commit(id: OperationId): Future[Result] = {
+        await(db.commit(id)) shouldBe Changed(2)
+        Future.failed(failure)
+      }
+    }
+    val lost = intercept[RemoteStateManager.Uncertain](await(f.manager.delete(root)))
+    lost.getCause shouldBe failure
+    await(f.cell.reconcile(lost.operation)) shouldBe Changed(2)
   }
 
   it should "remember a synchronously thrown commit and reject a malformed settlement" in {

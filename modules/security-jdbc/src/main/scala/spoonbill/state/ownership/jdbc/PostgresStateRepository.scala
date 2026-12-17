@@ -3,6 +3,8 @@ package spoonbill.state.ownership.jdbc
 import avocet.Id
 import java.sql.{Connection, PreparedStatement, ResultSet, SQLException, Types}
 import java.util.UUID
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.sql.DataSource
 import scala.annotation.tailrec
 import scala.concurrent.{blocking, ExecutionContext, Future}
@@ -21,6 +23,12 @@ private[spoonbill] object PostgresStateRepository {
   final class Failure(val store: StoreId, val unresolved: Boolean, cause: Throwable)
       extends RuntimeException(if (unresolved) "Unresolved state transaction" else "State transaction failed", cause)
       with StateRepository.CallFailure {
+    // The store clock refused the sample or the namespace row disappeared.
+    override def invalidatesLease: Boolean = cause match {
+      case sql: SQLException => sql.getSQLState == "P0001" || sql.getSQLState == "P0002"
+      case _                 => false
+    }
+
     // Retry lock contention, transaction conflicts and interrupted connections.
     // Query cancellation (57014) can be deliberate, so never restart a read or admission for it.
     def retryableBeforeSubmission: Boolean = cause match {
@@ -269,8 +277,22 @@ private[spoonbill] final class PostgresStateRepository private (
       def reportFailure(error: Throwable): Unit = serviceContext.reportFailure(error)
     }
 
+    // Mark only a refusal at the submission boundary. If the task already
+    // started, its actual outcome wins. A refused task can never run later.
+    private val submissions = new ExecutionContext {
+      def execute(task: Runnable): Unit = {
+        val claimed = new AtomicBoolean()
+        try blockingContext.execute(() => if (claimed.compareAndSet(false, true)) task.run())
+        catch {
+          case error: RejectedExecutionException =>
+            if (claimed.compareAndSet(false, true)) throw new StateRepository.DispatchRejected(error)
+        }
+      }
+      def reportFailure(error: Throwable): Unit = blockingContext.reportFailure(error)
+    }
+
     private def call[A](body: => A): F[A] = F.promise { resume =>
-      Future(blocking(body))(blockingContext).onComplete(result => resume(result.toEither))(replies)
+      Future(blocking(body))(submissions).onComplete(result => resume(result.toEither))(replies)
     }
 
     def limits: Limits = self.limits

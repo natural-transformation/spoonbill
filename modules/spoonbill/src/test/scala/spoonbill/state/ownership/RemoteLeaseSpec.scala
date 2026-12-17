@@ -23,6 +23,9 @@ class RemoteLeaseSpec extends AnyFlatSpec with Matchers {
   private def refused(future: Future[?], reason: Rejection = Rejection.Lost): Unit =
     intercept[StateRepository.Rejected](await(future)).reason shouldBe reason
 
+  private final class CallError(val retryableBeforeSubmission: Boolean, override val invalidatesLease: Boolean = false)
+      extends RuntimeException with StateRepository.CallFailure
+
   // Keep the worker queue, delivery, store time and local time independent.
   private class Fixture extends StateRepository[[A] =>> A] with InMemoryLease.Timer {
     val limits = Limits(Millis(100), Millis(5), Millis(10), Millis(20), 2, 2, 2, 32, 3, 5)
@@ -76,7 +79,8 @@ class RemoteLeaseSpec extends AnyFlatSpec with Matchers {
 
   "Remote registration" should "validate the period and margin before installing the timer" in {
     val f = new Fixture
-    for (period <- List(90L, 100L)) {
+    settings.copy(period = Millis(44)).budget(f.limits.leaseFor) shouldBe 90.millis.toNanos
+    for (period <- List(45L, 46L, 90L, 100L)) {
       intercept[IllegalArgumentException] {
         RemoteLease.start(f, settings.copy(period = Millis(period)), f, f.worker)
       }
@@ -219,6 +223,130 @@ class RemoteLeaseSpec extends AnyFlatSpec with Matchers {
     h.current shouldBe None
     f.fire()
     f.tasks shouldBe empty
+  }
+
+  it should "keep the old grant on failed admissions and retry immediately only for transient failures" in {
+    for (transient <- List(false, true)) {
+      val attempts = Queue.empty[Command]
+      val f = new Fixture {
+        override def admit(command: Command) = {
+          attempts.enqueue(command)
+          if (now == 30) throw new CallError(transient)
+          super.admit(command)
+        }
+      }
+      val h = f.open()
+      val lease = await(h.registration)
+      f.now = 30
+      f.fire()
+      f.run()
+      attempts.toList shouldBe (Register(stable) :: List.fill(if (transient) 2 else 1)(Renew(lease)))
+      h.current shouldBe Some(lease)
+      f.now = 60
+      f.fire()
+      f.run()
+      f.now = 90
+      h.current shouldBe Some(lease)
+      f.now = 150
+      h.current shouldBe None
+      val expired = intercept[StateRepository.Rejected](await(h.termination))
+      expired.reason shouldBe Rejection.Lost
+      expired.getCause shouldBe null
+      expired.getSuppressed shouldBe empty
+    }
+  }
+
+  it should "preserve both lost commit replies at expiry without extending the local deadline" in {
+    val first = new IllegalStateException("first reply lost")
+    val last = new IllegalStateException("second reply lost")
+    val f = new Fixture {
+      override def commit(id: OperationId): Result = {
+        val result = super.commit(id)
+        if (result == Renewed) throw (if (commits.size == 2) first else last)
+        result
+      }
+    }
+    val h = f.open()
+    val lease = await(h.registration)
+    f.now = 30
+    f.fire()
+    f.run()
+    f.commits.size shouldBe 3
+    f.commits(1) shouldBe f.commits(2)
+    h.current shouldBe Some(lease)
+    f.now = 90
+    f.fire()
+    val expired = intercept[StateRepository.Rejected](await(h.termination))
+    expired.reason shouldBe Rejection.Lost
+    expired.getCause shouldBe last
+    expired.getSuppressed.toList shouldBe List(first)
+    h.current shouldBe None
+  }
+
+  it should "report expiry when the failed call crosses the deadline and bound the failure history" in {
+    val failures = List.fill(3)(new CallError(false))
+    val f = new Fixture {
+      override def admit(command: Command) = {
+        if (now == 30) throw failures.head
+        super.admit(command)
+      }
+      override def commit(id: OperationId): Result = {
+        val result = super.commit(id)
+        if (result == Renewed) {
+          if (commits.size == 2) throw failures(1)
+          now = 90
+          throw failures.last
+        }
+        result
+      }
+    }
+    val h = f.open()
+    for (time <- List(30L, 60L)) {
+      f.now = time
+      f.fire()
+      f.run()
+    }
+    val expired = intercept[StateRepository.Rejected](await(h.termination))
+    expired.reason shouldBe Rejection.Lost
+    expired.getCause shouldBe failures.last
+    expired.getSuppressed.toList shouldBe List(failures(1))
+  }
+
+  it should "recover from a refused renewal dispatch on the next tick" in {
+    val f = new Fixture
+    val worker = ExecutionContext.fromExecutor { task =>
+      if (f.now == 30) throw new RejectedExecutionException("full")
+      f.worker.execute(task)
+    }
+    val h = RemoteLease.start(f, settings, f, worker, stable, () => f.sample())
+    f.run()
+    val lease = await(h.registration)
+    f.now = 30
+    f.fire()
+    f.tasks shouldBe empty
+    h.current shouldBe Some(lease)
+    f.now = 60
+    f.fire()
+    f.run()
+    f.admissions shouldBe List(Register(stable), Renew(lease))
+    f.now = 90
+    h.current shouldBe Some(lease)
+    h.close()
+    await(h.termination)
+  }
+
+  it should "stop immediately when the backend invalidates its clock or namespace" in {
+    val failure = new CallError(false, invalidatesLease = true)
+    val f = new Fixture {
+      override def admit(command: Command) =
+        if (now > 0) throw failure else super.admit(command)
+    }
+    val h = f.open()
+    f.now = 30
+    f.fire()
+    f.run()
+    intercept[CallError](await(h.termination)) shouldBe failure
+    h.current shouldBe None
   }
 
   it should "stop on a failed clock or reentrant close without dispatching a renewal" in {

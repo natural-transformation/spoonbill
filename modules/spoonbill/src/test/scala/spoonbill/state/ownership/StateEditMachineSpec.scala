@@ -71,6 +71,15 @@ class StateEditMachineSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "release a refused first dispatch but keep a refused retry uncertain" in {
+    val unsent = submitted.retry(first, edit, dispatchRejected = true)
+    unsent.answer shouldBe Left(Refused(Rejection.Capacity))
+    unsent.state.finish(first).wake shouldBe Vector(second -> Right(()))
+    retried.retry(first, edit, dispatchRejected = true) shouldBe Step(retried, uncertain)
+    blocked.retry(first, edit, dispatchRejected = true) shouldBe Step(blocked, uncertain)
+    retired.retry(first, edit, dispatchRejected = true) shouldBe Step(retired, lost)
+  }
+
   it should "reject a wrapped successor both on commit and on reconciliation" in {
     val last = Submission(edit.id, Long.MaxValue)
     val active = initial(Long.MaxValue).enter(first, false, 0).state.submit(first, last).state

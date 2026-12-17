@@ -1,6 +1,7 @@
 package spoonbill.state.ownership
 
 import java.util.UUID
+import java.util.concurrent.RejectedExecutionException
 import scala.annotation.tailrec
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.util.{Failure, Success, Try}
@@ -13,7 +14,7 @@ private[spoonbill] object RemoteLease {
 
     private[ownership] def budget(leaseFor: Millis): Long = {
       val millis = leaseFor.value - margin.value
-      require(period.value < millis, "Allow time to renew before the local lease deadline")
+      require(2 * period.value < millis, "Allow two renewal ticks before the local lease deadline")
       require(millis <= Long.MaxValue / 1000000, "Lease budget must fit in monotonic nanoseconds")
       millis * 1000000
     }
@@ -58,6 +59,7 @@ private[spoonbill] final class RemoteLease private (
   private val lock = new Object
   private var state: State = State.Initial
   private var managers = Set.empty[RemoteStateManager[?]]
+  private var recentFailures = Vector.empty[Throwable]
 
   // Install before dispatch. A tick inside every sees Initial and has no work.
   private val unschedule = timer.every(settings.period)(() => {
@@ -73,6 +75,8 @@ private[spoonbill] final class RemoteLease private (
   def current: Option[Lease] = advance(Event.Check).state.current
   def close(): Unit = { advance(Event.Close); () }
 
+  // The lease holds a strong reference to the cell and its cached page.
+  // Retire the cell when release starts, even if the storage call never returns.
   private[ownership] def track(cell: RemoteStateManager[?]): Unit = {
     val accepted = current.contains(cell.owner.lease) && lock.synchronized {
       if (!state.current.contains(cell.owner.lease)) false
@@ -95,7 +99,10 @@ private[spoonbill] final class RemoteLease private (
 
   private def dispatch(event: Event): Unit = advance(event).action match {
     case Action.Run(request) =>
-      attempt(worker.execute(() => execute(request))).failed.foreach(error => advance(Event.Close, Some(error)))
+      attempt(worker.execute(() => execute(request))).failed.foreach {
+        case error: RejectedExecutionException => advance(Event.Failed(request, transient = false), Some(error))
+        case error => advance(Event.Close, Some(error))
+      }
     case _ => ()
   }
 
@@ -110,6 +117,8 @@ private[spoonbill] final class RemoteLease private (
       val decision = reply match {
         case Success(event) => advance(event)
         case Failure(error: InterruptedException) => advance(Event.Close, Some(error))
+        case Failure(error: StateRepository.CallFailure) if error.invalidatesLease =>
+          advance(Event.Close, Some(error))
         case Failure(error) =>
           val transient = error match {
             case failure: StateRepository.CallFailure => failure.retryableBeforeSubmission
@@ -126,7 +135,7 @@ private[spoonbill] final class RemoteLease private (
   // Sample under the lock so a thread resuming after a pause cannot
   // publish an earlier clock reading. Detach all cells in the same step.
   private def advance(event: Event, failure: Option[Throwable] = None): Step = {
-    val (decision, detached, starting, cause) = lock.synchronized {
+    val (decision, detached, starting, cause, failures) = lock.synchronized {
       val sample = if (state == State.Stopped || event == Event.Close) Success(0L) else attempt(nanoTime())
       val starting = state.current.isEmpty
       val (step, error) = sample match {
@@ -134,12 +143,20 @@ private[spoonbill] final class RemoteLease private (
         case Failure(problem) => (RemoteLeaseMachine.step(state, Event.Close, 0, budget), Some(problem))
       }
       state = step.state
+      // Bound the diagnostic history during a long outage. A confirmed
+      // grant clears it, so unrelated failures cannot taint a later expiry.
+      val history = error.fold(recentFailures)(e => (recentFailures.filterNot(_ eq e) :+ e).takeRight(2))
+      step.action match {
+        case Action.Registered(_) | Action.Renewed | Action.Stop(_) => recentFailures = Vector.empty
+        case _ if state != State.Stopped => recentFailures = history
+        case _ => ()
+      }
       val cells = if (state == State.Stopped) {
         val pending = managers
         managers = Set.empty
         pending
       } else Set.empty[RemoteStateManager[?]]
-      (step, cells, starting, error)
+      (step, cells, starting, error, history)
     }
     decision.action match {
       case Action.Registered(lease) =>
@@ -147,8 +164,18 @@ private[spoonbill] final class RemoteLease private (
       case Action.Stop(reason) =>
         detached.foreach(_.retire())
         val cancelled = attempt(unschedule())
-        val outcome = cause.orElse(reason.map(new StateRepository.Rejected(_))) match {
+        // A failed call can itself be the first observation of expiry.
+        // Preserve Lost as the outcome and the last call as its cause.
+        val terminal = reason match {
+          case Some(value) if !starting || cause.isEmpty =>
+            val refusal = new StateRepository.Rejected(value)
+            failures.lastOption.foreach(refusal.initCause)
+            Some(refusal)
+          case _ => cause
+        }
+        val outcome = terminal match {
           case Some(error) =>
+            failures.foreach(other => if ((other ne error) && (other ne error.getCause)) error.addSuppressed(other))
             cancelled.failed.foreach(other => if (other ne error) error.addSuppressed(other))
             Failure(error)
           case None => cancelled

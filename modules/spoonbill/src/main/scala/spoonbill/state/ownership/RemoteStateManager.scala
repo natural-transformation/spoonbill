@@ -20,7 +20,7 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
   repository: StateRepository[F],
   claim: Result.Claimed,
   maxQueued: Int,
-  supervision: Option[RemoteLease] = None
+  supervision: Option[RemoteLease]
 )(using F: Effect[F]) {
   import RemoteStateManager.Uncertain
   import ReadResult.Snapshot
@@ -132,9 +132,11 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
     }) { case (request, result) => F.delay(advance(_.observe(request, result))) }
 
   private def handle(requireRoot: Boolean): StateManager[F] = new StateManager[F] {
-    def snapshot: F[StateManager.Snapshot] = F.map(load()) { row =>
-      inspect(_.access)
-      historical(row.nodes, requireRoot)
+    def snapshot: F[StateManager.Snapshot] = F.flatMap(load()) { row =>
+      F.delay {
+        inspect(_.access)
+        historical(row.nodes, requireRoot)
+      }
     }
 
     def read[T: StateDeserializer](node: Id): F[Option[T]] = F.flatMap(load()) { row =>
@@ -199,7 +201,7 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
       }
       F.flatMap(attempt) {
         case Left(cause) => F.delayAsync {
-          advance(_.retry(turn, edit), cause, firstFailure)
+          advance(_.retry(turn, edit, cause.isInstanceOf[StateRepository.DispatchRejected]), cause, firstFailure)
           commit(Some(cause))
         }
         case Right(result) => F.delay {

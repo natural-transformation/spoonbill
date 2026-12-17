@@ -87,6 +87,22 @@ class RemoteLeaseMachineSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "give an unconfirmed renewal another tick without giving its receipt a new budget" in {
+    val replay = submitted.at(6, Failed(submitted.work, false))
+    val missed = replay.at(7, Failed(replay.work, false))
+    missed.state.current shouldBe Some(lease)
+    missed.at(10, Tick) shouldBe lost
+    val next = missed.at(8, Tick)
+    next.work.command shouldBe Command.Renew(lease)
+    // Both replies may have been lost after the store actually renewed.
+    next.admit(8, 11) shouldBe lost
+    val fresh = next.admit(8, 12)
+    fresh.reply(10, Result.Renewed) shouldBe lost
+    val renewed = fresh.reply(9, Result.Renewed)
+    renewed.at(17, Check).state.current shouldBe Some(lease)
+    renewed.at(18, Check) shouldBe lost
+  }
+
   it should "never revive an epoch after the previous grant expires or shutdown wins" in {
     val retry = submitted.at(8, Failed(submitted.work, false))
     retry.work.id shouldBe Some(OperationId(store, 11))
