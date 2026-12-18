@@ -92,8 +92,8 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     val reads = new Repository
     val writes = new Repository
     def open(in: Repository = reads, out: Repository = writes, effect: Effect[Future] = Effect.futureEffect,
-             config: RemoteOwnership.Settings = settings) =
-      new RemoteOwnership[Future](lease, client, in, out, acquire.executor, release.executor, config)(using effect)
+             config: RemoteOwnership.Settings = settings, pages: StateRepository[Future] = client) =
+      new RemoteOwnership[Future](lease, pages, in, out, acquire.executor, release.executor, config)(using effect)
 
     def fresh(name: String = "page"): PageRef = {
       val render = db.reserve(epoch, Qsid.of("device", name).viewKey).asInstanceOf[Reserved].render
@@ -121,6 +121,221 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       intercept[IllegalArgumentException](f.open(config = f.settings.copy(releaseWithin = duration)))
     }
     f.open(config = f.settings.copy(acquireWithin = Millis(31), releaseWithin = Millis(90)))
+    f.lease.close()
+  }
+
+  for (applied <- List(true, false)) {
+    "An ambiguous edit" should s"resume a snapshot and submit the waiting edit separately (applied=$applied)" in {
+      val f = new Fixture()
+      val original = Promise[OperationId]()
+      val resolving = Promise[OperationId]()
+      val reply = Promise[Result]()
+      val pages = new StateRepository[Future] {
+        export f.client.{limits, admit, read, resolve, expiredCandidates}
+        def commit(id: OperationId): Future[Result] = {
+          if (original.trySuccess(id) || await(original.future) == id) {
+            if (applied) await(f.client.commit(id)) shouldBe Changed(2)
+            Future.failed(new java.io.IOException("no reply"))
+          } else f.client.commit(id)
+        }
+        def cancel(id: OperationId): Future[Result] = { resolving.success(id); reply.future }
+      }
+      val scope = new f.Scope(f.open(pages = pages), f.fresh())
+      f.acquire.run()
+      val cell = scope.view.cell
+      val edit = cell.manager.write[Byte](Id.TopLevel, 2)(using b => Array(b))
+      val id = await(resolving.future)
+      id shouldBe await(original.future)
+      val render = cell.attachedManager.snapshot
+      val queued = cell.manager.write[Byte](Id("1_2"), 3)(using b => Array(b))
+      List(edit, render, queued).foreach(_.isCompleted shouldBe false)
+      intercept[StateRepository.Rejected](await(cell.manager.delete(Id.TopLevel))).reason shouldBe Rejection.Capacity
+      reply.success(await(f.client.cancel(id)))
+      if (applied) await(edit)
+      else intercept[StateRepository.Rejected](await(edit)).reason shouldBe Rejection.Cancelled
+      await(render).apply[Byte](Id.TopLevel)(using _.headOption) shouldBe Some(if (applied) 2.toByte else 1.toByte)
+      await(queued)
+      await(cell.manager.read[Byte](Id("1_2"))(using _.headOption)) shouldBe Some(3.toByte)
+      scope.finish()
+      f.release.run()
+      f.lease.close()
+    }
+  }
+
+  for (phase <- List("delete", "receipt", "overflow", "lost read")) {
+    "An unconfirmed component" should s"release just its view on $phase failure, ignoring a late reply" in {
+      val f = new Fixture(start = Long.MaxValue - 10.millis.toNanos)
+      val entered = Promise[Unit]()
+      val resume = Promise[Result]()
+      val pages = new StateRepository[Future] {
+        export f.client.{limits, admit, resolve, expiredCandidates}
+        def read(owner: Owner, revision: Option[Long]) =
+          if (phase == "lost read") Future.successful(ReadResult.Lost) else f.client.read(owner, revision)
+        def commit(id: OperationId): Future[Result] =
+          if (phase == "receipt") Future.failed(new java.io.IOException("no reply"))
+          else { entered.success(()); resume.future }
+        def cancel(id: OperationId): Future[Result] = { entered.success(()); resume.future }
+      }
+      val views = f.open(config = f.settings.copy(maxComponentEdits = 1), pages = pages)
+      val bad = new f.Scope(views, f.fresh())
+      val healthy = new f.Scope(views, f.fresh("healthy"))
+      f.acquire.run()
+      f.acquire.run()
+      val manager = bad.view.cell.attachedManager
+      val drain = manager.componentEdits.get
+      val stopped = Promise[Throwable]()
+      drain.observe(() => fail("unexpected refresh"), error => { stopped.success(error); () })
+      def cleanup(): Future[Unit] = {
+        val result = Promise[Unit]()
+        drain.enqueue(manager.deleteComponent(Id("1_2")), deleting = true)(r => result.complete(r.toTry))
+        result.future
+      }
+      val pending = phase match {
+        case "lost read" => manager.snapshot
+        case "receipt" => manager.delete(Id("1_2"))
+        case _ => cleanup()
+      }
+      if (phase != "lost read") {
+        await(entered.future)
+        f.now = 49
+        bad.view.live shouldBe true
+        if (phase == "overflow")
+          intercept[StateRepository.Rejected](await(cleanup())).reason shouldBe Rejection.Capacity
+        else {
+          f.now = 50
+          if (phase == "receipt") f.tick()
+        }
+      }
+      bad.view.live shouldBe false
+      val cause = await(stopped.future)
+      if (phase == "delete" || phase == "receipt") cause shouldBe a[TimeoutException]
+      await(pending.failed)
+      f.release.run()
+      f.writes.commands shouldBe Vector(Release(bad.view.cell.owner, Discard))
+      resume.success(Changed(2))
+      healthy.view.live shouldBe true
+      f.lease.current shouldBe Some(f.epoch)
+      bad.finish()
+      healthy.finish()
+      f.release.run()
+      f.lease.close()
+    }
+  }
+
+  "An early finalizer" should "request one refresh and deny a late success for the same receipt" in {
+    val f = new Fixture()
+    val finalizeEdit = Promise[() => Future[Unit]]()
+    val armed = new AtomicBoolean()
+    val effect = new Effect[Future] {
+      export Effect.futureEffect.{blocking, delay, fail, flatMap, fork, fromTry, map, never, promise, promiseF, pure,
+        recover, recoverF, run, runAsync, sequence, start, toFuture, uncancelable, unit}
+      override def guarantee[A](task: Future[A])(finalizer: => Future[Unit]): Future[A] = {
+        if (armed.compareAndSet(true, false)) finalizeEdit.success(() => finalizer)
+        task
+      }
+    }
+    val answer = Promise[Result]()
+    val lookup = Promise[OperationId]()
+    val pages = new StateRepository[Future] {
+      export f.client.{limits, admit, read, resolve, expiredCandidates}
+      def commit(id: OperationId): Future[Result] = {
+        await(f.client.commit(id)) shouldBe Changed(2)
+        Future.failed(new java.io.IOException("no reply"))
+      }
+      def cancel(id: OperationId): Future[Result] = { lookup.success(id); answer.future }
+    }
+    val scope = new f.Scope(f.open(effect = effect, pages = pages), f.fresh())
+    f.acquire.run()
+    val manager = scope.view.cell.attachedManager
+    val refreshed = Promise[Unit]()
+    manager.componentEdits.get.observe(() => refreshed.success(()), error => refreshed.failure(error))
+    armed.set(true)
+    val write = manager.write[Byte](Id.TopLevel, 2)(using b => Array(b))
+    val id = await(lookup.future)
+    await(await(finalizeEdit.future)())
+    refreshed.isCompleted shouldBe false
+    answer.success(await(f.client.cancel(id)))
+    intercept[StateRepository.Rejected](await(write)).reason shouldBe Rejection.Cancelled
+    await(refreshed.future)
+    await(manager.read[Byte](Id.TopLevel)(using _.headOption)) shouldBe Some(2.toByte)
+    val released = scope.view.release(Discard)
+    f.release.run()
+    await(released)
+    scope.finish()
+    f.lease.close()
+  }
+
+  "A receipt lookup" should "retry on a tick and stop charging time when the cell accepts the answer" in {
+    val f = new Fixture()
+    // Pause just the runAsync observer. The cell publishes a valid receipt
+    // and wakes its waiters before the effect runtime returns control.
+    val observers = new Worker
+    val effect = new Effect[Future] {
+      export Effect.futureEffect.{blocking, delay, fail, flatMap, fork, fromTry, map, never, promise, promiseF, pure,
+        recover, recoverF, run, sequence, start, toFuture, uncancelable, unit}
+      def runAsync[A](task: Future[A])(callback: Effect.Promise[A]): Unit =
+        task.onComplete(result => callback(result.toEither))(observers.executor)
+    }
+    val ids = new java.util.concurrent.ConcurrentLinkedQueue[OperationId]()
+    val pages = new StateRepository[Future] {
+      export f.client.{limits, admit, read, resolve, expiredCandidates}
+      def commit(id: OperationId): Future[Result] = {
+        await(f.client.commit(id)) shouldBe Changed(2)
+        Future.failed(new java.io.IOException("no reply"))
+      }
+      def cancel(id: OperationId): Future[Result] = {
+        ids.add(id)
+        if (ids.size() == 1) Future.failed(new CallError()) else f.client.cancel(id)
+      }
+    }
+    val scope = new f.Scope(f.open(effect = effect, pages = pages), f.fresh())
+    f.acquire.run()
+    val cell = scope.view.cell
+    val write = cell.manager.write[Byte](Id.TopLevel, 2)(using b => Array(b))
+    observers.run()
+    val id = cell.uncertain.get
+    intercept[StateRepository.Rejected](await(cell.reconcile(id))).reason shouldBe Rejection.Stale
+    ids.size() shouldBe 1
+    f.now = 15
+    f.tick()
+    f.renew.run()
+    val callback = observers.take()
+    await(write)
+    cell.uncertain shouldBe None
+    f.now = 50
+    scope.view.live shouldBe true
+    ids.toArray.toList shouldBe List(id, id)
+    callback.run()
+    scope.finish()
+    f.release.run()
+    f.lease.close()
+  }
+
+  "A component baseline" should "allow a later load after a codec failure and recheck the guard on each job" in {
+    val f = new Fixture()
+    val scope = new f.Scope(f.open(config = f.settings.copy(maxQueued = 0)), f.fresh())
+    f.acquire.run()
+    var checked = 0
+    given spoonbill.state.StateDeserializer[Byte] = _.headOption
+    val guarded = new spoonbill.state.GuardedStateManager[Future, Byte](scope.view.cell.attachedManager, _ => {
+      checked += 1
+      Future.unit
+    })
+    val child = Id("1_2")
+    val failed = new IllegalArgumentException("bad codec")
+    def submit(edit: => Future[Unit], deleting: Boolean): Future[Unit] = {
+      val result = Promise[Unit]()
+      guarded.componentEdits.get.enqueue(edit, deleting)(r => result.complete(r.toTry))
+      result.future
+    }
+    await(submit(guarded.writeComponent[Byte](child, 2)(using _ => throw failed), false).failed) shouldBe failed
+    await(submit(guarded.writeComponent[Byte](child, 3)(using b => Array(b)), false))
+    await(submit(guarded.deleteComponent(child), true))
+    checked shouldBe 3
+    scope.view.live shouldBe true
+    await(guarded.closeAndDrain())
+    scope.finish()
+    f.release.run()
     f.lease.close()
   }
 

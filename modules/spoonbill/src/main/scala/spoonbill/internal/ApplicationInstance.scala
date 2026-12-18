@@ -176,6 +176,23 @@ final class ApplicationInstance[
     componentInstance
   }
 
+  stateManager.componentEdits.foreach(_.observe(
+    // A cancelled writer can still commit. Use the single render loop,
+    // without replaying the transition or announcing another state write.
+    () => { stateQueue.offerUnsafe((Id.TopLevel, (), None)); () },
+    error => {
+      closeAdmission()
+      if (lifecycle.modify(ApplicationLifecycleMachine.retire)) {
+        initialized.tryFailure(error)
+        frontend.retire()
+        val stop = if (frontend.guarded || frontend.resuming) frontend.close() else frontend.reload()
+        stop.recover { case _ => () }.runAsyncForget
+        try reporter.error("Remote view storage failed", error)
+        catch { case scala.util.control.NonFatal(_) => () }
+      }
+    }
+  ))
+
   private def saveRenderContextIfNecessary(): F[Unit] = renderFiles match {
     case Some(files) if files.isActive => Effect[F].delay(files.saveRenderContext(renderContext))
     case _                             => Effect[F].unit

@@ -465,7 +465,8 @@ final class ComponentInstance[
     case None => Effect[F].unit
     case Some(lease) =>
       lease.run {
-        stateManager.write(nodeId, newState).flatMap { _ =>
+        val write = if (establishBaseline) owners.writeLoaded(nodeId, newState) else stateManager.write(nodeId, newState)
+        write.flatMap { _ =>
           notifyLoaded(newState, establishBaseline)
         }
       }

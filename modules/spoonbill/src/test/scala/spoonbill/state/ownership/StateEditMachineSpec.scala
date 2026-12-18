@@ -40,6 +40,42 @@ class StateEditMachineSpec extends AnyFlatSpec with Matchers {
     grant.state.finish(first) shouldBe Step(grant.state, Right(()))
   }
 
+  it should "reserve one place for the drain without consuming application capacity" in {
+    val cleanup = new Turn(component = true)
+    val otherCleanup = new Turn(component = true)
+    val reserved = editing.enter(cleanup, false, 0).state
+    reserved.waiting shouldBe Vector(cleanup)
+    reserved.enter(second, false, 0).answer shouldBe Left(Refused(Rejection.Capacity))
+    reserved.enter(otherCleanup, false, 2).answer shouldBe Left(Refused(Rejection.Capacity))
+    reserved.enter(second, false, 1).state.waiting shouldBe Vector(cleanup, second)
+    queued.enter(cleanup, false, 2).state.waiting shouldBe Vector(second, third, cleanup)
+  }
+
+  "Supervised reconciliation" should "grant only unsent turns and settle all of them on loss" in {
+    val stop = submitted.finish(first, supervised = true)
+    stop.wake shouldBe empty
+    stop.state.cache shouldBe empty
+    stop.state.beginRead shouldBe uncertain
+    val drain = new Turn(component = true)
+    val waiting = stop.state.enter(drain, false, 2, supervised = true).state.finish(second).state
+    waiting.waiting shouldBe Vector(third, drain)
+    waiting.reconcile(edit.id, Result.Pending) shouldBe Step(waiting, uncertain)
+    waiting.reconcile(edit.id, Result.Changed(7)) shouldBe Step(waiting, uncertain)
+    for (receipt <- List(Result.Changed(6), Result.Rejected(Rejection.Cancelled))) {
+      val next = waiting.reconcile(edit.id, receipt)
+      next.wake shouldBe Vector(third -> Right(()))
+      next.state.preparing(third) shouldBe Right(())
+      next.state.finish(third).wake shouldBe Vector(drain -> Right(()))
+    }
+    val retire = waiting.retire
+    retire.wake shouldBe Vector(third -> lost, drain -> lost)
+    for (receipt <- List(Result.Unknown, Result.Rejected(Rejection.Lost))) {
+      val next = waiting.reconcile(edit.id, receipt)
+      next.wake shouldBe retire.wake
+      next.state shouldBe retired
+    }
+  }
+
   "A submission" should "allow one retry by exactly its holder and keep the queue until finish" in {
     submitted.retry(first, edit).answer shouldBe Right(())
     retried.retry(first, edit) shouldBe Step(retried, uncertain)

@@ -101,10 +101,20 @@ final class PostgresRemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       }
     }
     private val client = open().client[Future](jdbc, service)
+    @volatile var dropEditReplies = false
+    val resolving = Promise[OperationId]()
+    val answer = Promise[Unit]()
     private val pages = new StateRepository[Future] {
-      export client.{admit, cancel, expiredCandidates, limits, read, resolve}
+      export client.{admit, expiredCandidates, limits, read, resolve}
+      def cancel(id: OperationId): Future[Result] =
+        if (!dropEditReplies) client.cancel(id)
+        else {
+          resolving.trySuccess(id)
+          answer.future.flatMap(_ => client.cancel(id))(service)
+        }
       def commit(id: OperationId): Future[Result] =
-        if (holdRelease) client.commit(id)
+        if (dropEditReplies) client.commit(id).map(_ => throw new java.io.IOException("lost delete reply"))(service)
+        else if (holdRelease) client.commit(id)
         else if (applied) client.commit(id).map { answer => pause(id); answer }(service)
         else Future(pause(id))(jdbc).flatMap(_ => client.commit(id))(service)
     }
@@ -127,6 +137,44 @@ final class PostgresRemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       val workers = List(renew, acquire, release, jdbc, service)
       workers.foreach(_.shutdown())
       workers.foreach(w => if (!w.awaitTermination(15, TimeUnit.SECONDS)) w.shutdownNow())
+    }
+  }
+
+  "A committed component delete" should "settle from its receipt before the next component takes a turn" in {
+    Using.resource(new StateDatabase()) { db =>
+      Using.resource(new Fixture(db, holdRelease = false)) { f =>
+        await(f.lease.registration)
+        val scope = f.claim("children")
+        val manager = scope.view.cell.attachedManager
+        val owner = scope.view.cell.owner
+        val first = Id("1_2")
+        val second = Id("1_3")
+        f.send(Write(owner, 1, first, Vector[Byte](2))) shouldBe Changed(2)
+        f.send(Write(owner, 2, second, Vector[Byte](3))) shouldBe Changed(3)
+        def delete(node: Id): Future[Unit] = {
+          val result = Promise[Unit]()
+          manager.componentEdits.get.enqueue(manager.deleteComponent(node), deleting = true)(r => result.complete(r.toTry))
+          result.future
+        }
+        f.dropEditReplies = true
+        val removing = delete(first)
+        val next = delete(second)
+        val id = await(f.resolving.future)
+        f.peer.resolve(id) shouldBe Changed(4)
+        val root = Id.TopLevel -> Vector[Byte](1)
+        f.peer.read(owner, None) shouldBe ReadResult.Snapshot(4, Map(root, second -> Vector[Byte](3)))
+        val rendering = manager.snapshot
+        List(removing, next, rendering).foreach(_.isCompleted shouldBe false)
+        f.dropEditReplies = false
+        f.resume.countDown()
+        f.answer.success(())
+        await(removing)
+        await(next)
+        await(rendering).apply[Byte](first)(using _.headOption) shouldBe None
+        f.peer.read(owner, None) shouldBe ReadResult.Snapshot(5, Map(root))
+        await(scope.view.release(Discard))
+        scope.finish()
+      }
     }
   }
 

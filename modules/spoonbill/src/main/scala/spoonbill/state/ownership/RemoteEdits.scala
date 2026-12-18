@@ -1,0 +1,195 @@
+package spoonbill.state.ownership
+
+import java.util.concurrent.TimeoutException
+import scala.collection.mutable
+import scala.concurrent.ExecutionContext
+import scala.util.control.NonFatal
+import spoonbill.effect.Effect
+import StorageProtocol.*
+
+/** Per-epoch deadlines, sampled under the same lock as ownership. A
+  * component drain and one receipt lookup can overlap on each view.
+  * Neither uses a worker reserved for renewal or exact owner release.
+  */
+private[ownership] final class RemoteEdits[F[_]](
+  lease: RemoteLease, budget: Millis, maximum: Int
+)(using F: Effect[F]) {
+  private val deadlines = mutable.LinkedHashMap.empty[Watch, Long]
+  private val retries = mutable.Set.empty[Lookup]
+
+  private sealed abstract class Watch(val drain: Drain)
+  private final class Job(
+    view: Drain, val run: () => F[Unit], val deleting: Boolean, val complete: Effect.Promise[Unit]
+  ) extends Watch(view)
+  private final class Lookup(
+    view: Drain, val pending: () => Boolean, val run: () => F[Result]
+  ) extends Watch(view) {
+    var failure = Option.empty[Throwable]
+  }
+
+  def check(now: Long, tick: Boolean): List[() => Unit] = {
+    def due(start: Long): Boolean = now - start < 0 || now - start >= budget.value * 1000000
+    val expired = List.newBuilder[() => Unit]
+    while (deadlines.headOption.exists(pair => due(pair._2))) {
+      val watch = deadlines.head._1
+      watch match {
+        // The cell publishes a receipt before the effect runtime invokes
+        // the observer. That delivery gap cannot expire a settled edit.
+        case lookup: Lookup if !lookup.pending() => lookup.drain.forgetLookup()
+        case _ =>
+          val error = new TimeoutException(s"Remote view edit unresolved after ${budget.value} ms")
+          watch match {
+            case lookup: Lookup => lookup.failure.foreach(error.initCause)
+            case _ => ()
+          }
+          // Fencing detaches both watches and every queued component.
+          expired += watch.drain.fence(now, error)
+      }
+    }
+    if (tick && retries.nonEmpty) {
+      retries.foreach(lookup => expired += (() => lookup.drain.attempt(lookup)))
+      retries.clear()
+    }
+    expired.result()
+  }
+
+  private def async(body: => Unit): Unit = ExecutionContext.global.execute(() => body)
+
+  final class Drain(val fence: (Long, Throwable) => () => Unit) extends RemoteStateManager.Supervisor[F] {
+    private val jobs = mutable.Queue.empty[Job]
+    private var lookup = Option.empty[Lookup]
+    private var closed = Option.empty[Throwable]
+    private var onFailure = Option.empty[Throwable => Unit]
+    private var onRefresh = Option.empty[() => Unit]
+
+    def observe(refresh: () => Unit, failed: Throwable => Unit): Unit = {
+      val error = lease.within { (_, _) =>
+        if (closed.isEmpty) {
+          require(onFailure.isEmpty, "One application per live view")
+          onRefresh = Some(refresh)
+          onFailure = Some(failed)
+        }
+        closed
+      }.getOrElse(Some(new StateRepository.Rejected(Rejection.Lost)))
+      error.foreach(cause => async(failed(cause)))
+    }
+
+    def refresh(): Unit =
+      lease.within((_, _) => onRefresh).flatten.foreach(run => async(run()))
+
+    def failed(error: Throwable): Unit =
+      lease.within((_, now) => Option.when(closed.isEmpty)(fence(now, error))).flatten.foreach(_())
+
+    // The limit counts the running head. Arm its budget before dispatch.
+    // The tail holds thunks, with no futures, workers or edit turns.
+    def enqueue(operation: => F[Unit], deleting: Boolean)(complete: Effect.Promise[Unit]): Unit = {
+      val job = new Job(this, () => operation, deleting, complete)
+      def refuse(error: Throwable): Unit = async(complete(Left(error)))
+      val action = lease.within { (_, now) =>
+        closed match {
+          case Some(error) => () => refuse(error)
+          case None if jobs.size >= maximum =>
+            val full = new StateRepository.Rejected(Rejection.Capacity)
+            val stop = if (deleting) fence(now, full) else () => ()
+            () => { stop(); refuse(full) }
+          case None =>
+            jobs.enqueue(job)
+            if (jobs.size == 1) schedule(job, now) else () => ()
+        }
+      }
+      action.fold(refuse(new StateRepository.Rejected(Rejection.Lost)))(_())
+    }
+
+    private def schedule(job: Job, now: Long): () => Unit = {
+      deadlines.update(job, now)
+      () => async {
+        if (lease.within((_, _) => jobs.headOption.contains(job)).contains(true)) {
+          try F.runAsync(F.delayAsync(job.run()))(result => completed(job, result))
+          catch { case NonFatal(error) => completed(job, Left(error)) }
+        }
+      }
+    }
+
+    private def completed(job: Job, answer: Either[Throwable, Unit]): Unit =
+      lease.within { (_, now) =>
+        Option.when(jobs.headOption.contains(job)) {
+          answer match {
+            case Left(error) if job.deleting => fence(now, error)
+            // A definitive loader failure still permits a later refresh.
+            case _ =>
+              deadlines.remove(job)
+              jobs.dequeue()
+              val next = jobs.headOption.map(schedule(_, now))
+              () => {
+                next.foreach(_())
+                job.complete(answer)
+              }
+          }
+        }
+      }.flatten.foreach(_())
+
+    def resolve(pending: () => Boolean, run: () => F[Result]): Unit = {
+      val work = new Lookup(this, pending, run)
+      val start = lease.within { (_, now) =>
+        if (closed.nonEmpty) false
+        else {
+          // A receipt can grant the next turn before its observer returns.
+          // An old callback must never disarm the next lookup.
+          forgetLookup()
+          lookup = Some(work)
+          deadlines.update(work, now)
+          true
+        }
+      }
+      if (start.contains(true)) attempt(work)
+    }
+
+    private[RemoteEdits] def attempt(work: Lookup): Unit = async {
+      if (lease.within((_, _) => lookup.contains(work)).contains(true)) {
+        try F.runAsync(F.delayAsync(work.run()))(answer => resolved(work, answer))
+        catch { case NonFatal(error) => resolved(work, Left(error)) }
+      }
+    }
+
+    private def resolved(work: Lookup, answer: Either[Throwable, Result]): Unit =
+      lease.within { (_, now) =>
+        Option.when(lookup.contains(work)) {
+          answer match {
+            case Right(Result.Unknown | Result.Rejected(Rejection.Lost)) =>
+              fence(now, new StateRepository.Rejected(Rejection.Lost))
+            case Right(_) =>
+              forgetLookup()
+              () => ()
+            case Left(error: StateRepository.CallFailure) if error.invalidatesLease =>
+              forgetLookup()
+              () => lease.invalidate(error)
+            case Left(error) =>
+              work.failure = Some(error)
+              retries.add(work)
+              () => ()
+          }
+        }
+      }.flatten.foreach(_())
+
+    private[RemoteEdits] def forgetLookup(): Unit = {
+      lookup.foreach { work => deadlines.remove(work); retries.remove(work) }
+      lookup = None
+    }
+
+    /** Detach under the epoch lock. No user or storage work runs here. */
+    def detach(failure: Option[Throwable]): () => Unit = {
+      val error = failure.getOrElse(new StateRepository.Rejected(Rejection.Lost))
+      closed = Some(error)
+      forgetLookup()
+      jobs.headOption.foreach(deadlines.remove)
+      val pending = jobs.dequeueAll(_ => true)
+      val report = onFailure
+      onFailure = None
+      onRefresh = None
+      () => {
+        failure.foreach(cause => report.foreach(callback => async(callback(cause))))
+        pending.foreach(job => async(job.complete(Left(error))))
+      }
+    }
+  }
+}

@@ -10,11 +10,12 @@ import spoonbill.effect.Effect
 import StorageProtocol.*
 
 private[spoonbill] object RemoteOwnership {
-  final case class Settings(maxViews: Int, maxQueued: Int, acquireWithin: Millis, releaseWithin: Millis) {
-    require(maxViews > 0 && maxQueued >= 0)
+  final case class Settings(maxViews: Int, maxQueued: Int, acquireWithin: Millis, releaseWithin: Millis,
+                            maxComponentEdits: Int = 1024) {
+    require(maxViews > 0 && maxQueued >= 0 && maxComponentEdits > 0)
     require(List(acquireWithin, releaseWithin).forall(d => d != null && d.value <= Long.MaxValue / 1000000))
 
-    private[ownership] def validate(period: Millis, acquisition: Limits, release: Limits): Unit = {
+    private[ownership] def validate(period: Millis, acquisition: Limits, release: Limits, pages: Limits): Unit = {
       def check(budget: Millis, limits: Limits): Unit = {
         require(2 * period.value < budget.value, "Allow two ticks before the ownership deadline")
         require(budget.value <= limits.commitWithin.value + limits.retryFor.value,
@@ -22,6 +23,7 @@ private[spoonbill] object RemoteOwnership {
       }
       check(acquireWithin, acquisition)
       check(releaseWithin, release)
+      check(releaseWithin, pages)
     }
   }
 
@@ -55,7 +57,8 @@ private[spoonbill] final class RemoteOwnership[F[_]](
   require(lease != null && pages != null && acquisitions != null && releases != null && settings != null)
   require((acquireWorker ne releaseWorker) && List(acquireWorker, releaseWorker).forall(w =>
     w != null && (w ne ExecutionContext.parasitic) && (w ne ExecutionContext.global)))
-  settings.validate(lease.period, acquisitions.limits, releases.limits)
+  settings.validate(lease.period, acquisitions.limits, releases.limits, pages.limits)
+  private val edits = new RemoteEdits[F](lease, settings.releaseWithin, settings.maxComponentEdits)
 
   // All changes occur under the epoch lock. Fixed budgets keep both
   // queues in deadline order. Only an overdue prefix needs attention.
@@ -139,7 +142,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
               val work = slot.resume()
               () => slot.dispatch(work)
             }
-            Right(expired ::: retries)
+            Right(expired ::: edits.check(now, tick) ::: retries)
         }
       }
     }
@@ -183,9 +186,16 @@ private[spoonbill] final class RemoteOwnership[F[_]](
     private val settled = Promise[Unit]()
     private var state: State = Empty
     private var manager = Option.empty[RemoteStateManager[F]]
+    private val drain = new edits.Drain((now, error) => {
+      // An unconfirmed deletion must not let recovery adopt the old children.
+      val step = state.finish(Retention.Discard)
+      val detached = publish(step, now, Some(error))
+      () => { detached.foreach(_()); perform(step.action) }
+    })
     var lastFailure = Option.empty[Throwable]
 
     def lost(): Unit = {
+      drain.detach(Some(new StateRepository.Rejected(Rejection.Lost)))()
       offered.trySuccess(Left(Rejection.Lost))
       ExecutionContext.global.execute(() => settled.tryFailure(new StateRepository.Rejected(Rejection.Lost)))
     }
@@ -214,7 +224,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
     // Install exactly one cell, on the caller's effect. A late continuation
     // cannot adopt a cancelled offer or start a second application.
     def take(claim: Result.Claimed): Either[Rejection, View[F]] = {
-      val attached = new RemoteStateManager[F](pages, claim, settings.maxQueued, Some(lease))
+      val attached = new RemoteStateManager[F](pages, claim, settings.maxQueued, Some(lease), Some(drain))
       val accepted = lease.within { (_, _) =>
         if (state != Ready(claim)) false
         else {
@@ -265,7 +275,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
       }
     }
 
-    private def publish(step: Step, now: Long): Option[RemoteStateManager[F]] = {
+    private def publish(step: Step, now: Long, failure: Option[Throwable] = None): Option[() => Unit] = {
       state = step.state
       val detached = state match {
         case Waiting(work, _, _) if work.call.releasing && !releasing.contains(this) =>
@@ -275,7 +285,10 @@ private[spoonbill] final class RemoteOwnership[F[_]](
           val attached = manager
           manager = None
           attached.foreach(lease.forget)
-          attached
+          attached.map { cell =>
+            val stop = drain.detach(failure)
+            () => { cell.retire(); stop() }
+          }
         case Closed if invalid.isEmpty && views.get(page).contains(this) =>
           lastFailure = None
           acquiring.remove(this)
@@ -309,7 +322,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
         (step.action, publish(step, now))
       }, recordFailure)
       change.fold[Action](Action.Ignore) { case (action, detached) =>
-        detached.foreach(_.retire())
+        detached.foreach(_())
         action
       }
     }
@@ -357,7 +370,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
         execute(request)
         if (request.cleanup) {
           completions.incrementAndGet()
-          drain(settings.maxViews)
+          RemoteOwnership.this.drain(settings.maxViews)
         }
       }
       rejection.foreach { error =>

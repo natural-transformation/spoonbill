@@ -1,5 +1,6 @@
 package spoonbill.state.ownership
 
+import avocet.Id
 import java.util.concurrent.Executors
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -16,15 +17,54 @@ abstract class RemoteOwnershipCancellationChecks[F[_]] extends AnyFlatSpec with 
   protected given effect: Effect[F]
   protected def start(task: F[Unit]): F[F[Unit]]
 
+  private def await[A](future: Future[A]): A = Await.result(future, 30.seconds)
+  private def runTask[A](task: F[A]): A = await(effect.toFuture(task))
+
+  private final class InterruptedEdit(pages: StateRepository[F]) extends StateRepository[F] {
+    export pages.{limits, admit, read, resolve, expiredCandidates}
+    private val held = Promise[(OperationId, Result, Effect.Promise[Result])]()
+    private val reconciled = Promise[(OperationId, Result)]()
+
+    def commit(id: OperationId): F[Result] = effect.flatMap(pages.commit(id)) { receipt =>
+      if (held.isCompleted) effect.pure(receipt)
+      else effect.promise[Result](resume => { held.success((id, receipt, resume)); () })
+    }
+
+    def cancel(id: OperationId): F[Result] = effect.map(pages.cancel(id)) { receipt =>
+      reconciled.success(id -> receipt)
+      receipt
+    }
+
+    def check(view: RemoteOwnership.View[F]): Unit = {
+      val manager = view.cell.attachedManager
+      val refresh = Promise[Unit]()
+      manager.componentEdits.get.observe(() => refresh.success(()), error => refresh.failure(error))
+      def write(value: Byte) = manager.write(Id.TopLevel, value)(using byte => Array(byte))
+      def current = runTask(manager.snapshot).apply[Byte](Id.TopLevel)(using _.headOption)
+      val interrupt = runTask(start(write(2)))
+      val (id, receipt, resume) = await(held.future)
+      try {
+        receipt shouldBe Changed(2L)
+        reconciled.isCompleted shouldBe false
+        // Only the writer is cancelled. No caller catches Uncertain or requests reconciliation.
+        runTask(interrupt)
+        await(reconciled.future) shouldBe (id -> receipt)
+        current shouldBe Some(2.toByte)
+        await(refresh.future)
+        runTask(write(3))
+      } finally resume(Right(receipt))
+      current shouldBe Some(3.toByte)
+      view.live shouldBe true
+    }
+  }
+
   for (phase <- List("before dispatch", "before the claim reply", "with cancellation queued",
-                     "with a commit replay queued", "during view setup")) {
+                     "with a commit replay queued", "during view setup", "after an interrupted edit")) {
     val holdCancel = phase == "with cancellation queued"
     val holdReplay = phase == "with a commit replay queued"
     val holdReply = phase == "before the claim reply" || holdCancel
-    val setup = phase == "during view setup"
+    val setup = phase == "during view setup" || phase == "after an interrupted edit"
     "Cancelling a remote view" should s"allow recovery on the same lease $phase" in {
-      def await[A](future: Future[A]): A = Await.result(future, 30.seconds)
-      def run[A](task: F[A]): A = await(effect.toFuture(task))
       val policy = Limits(Millis(100), Millis(5), Millis(20), Millis(30), 1, 1, 1, 16, 1, 16)
       val store = new InMemoryStateRepository(policy, () => 0L)
       val backend = store.client[Future]
@@ -77,18 +117,20 @@ abstract class RemoteOwnershipCancellationChecks[F[_]] extends AnyFlatSpec with 
         val paused = ExecutionContext.fromExecutor(task => queued.success(task))
         val worker = if (phase == "before dispatch") paused else acquisitions
         val cleanup = if (holdCancel || holdReplay) paused else releases
-        val views = new RemoteOwnership[F](lease, store.client[F], new Repository, new Repository,
+        val pages = store.client[F]
+        val edit = Option.when(phase == "after an interrupted edit")(new InterruptedEdit(pages))
+        val views = new RemoteOwnership[F](lease, edit.getOrElse(pages), new Repository, new Repository,
           worker, cleanup, RemoteOwnership.Settings(1, 1, Millis(20), Millis(20)))
         val request = views.claim[Unit](token.page, Retention.KeepFor(Millis(5))) { view =>
           entered.success(view)
           effect.never[Unit]
         }
-        val cancel = run(start(effect.map(request)(_ => ())))
+        val cancel = runTask(start(effect.map(request)(_ => ())))
         if (phase == "before dispatch") {
           val abandoned = await(queued.future)
-          run(cancel)
+          runTask(cancel)
           // The slot is free but its abandoned task still occupies the worker queue.
-          run(request) shouldBe Left(Rejection.Capacity)
+          runTask(request) shouldBe Left(Rejection.Capacity)
           abandoned.run()
           committed.isCompleted shouldBe false
           entered.isCompleted shouldBe false
@@ -96,12 +138,13 @@ abstract class RemoteOwnershipCancellationChecks[F[_]] extends AnyFlatSpec with 
         } else {
           val owner = await(committed.future)
           if (setup) await(entered.future).live shouldBe true
+          edit.foreach(_.check(await(entered.future)))
           if (holdReplay) {
             await(Future(())(acquisitions))
             await(fire.future)()
             queued.isCompleted shouldBe true
           }
-          run(cancel)
+          runTask(cancel)
           if (holdReplay) {
             // The queued replay owns the only permit. It must skip commit
             // and let the waiting cancellation settle the same id.

@@ -95,6 +95,18 @@ private[spoonbill] final class GuardedStateManager[F[_]: Effect, S: StateDeseria
     admitted.flatMap(_ => Effect[F].delayAsync(underlying.write(nodeId, value)))
   })
 
+  override private[spoonbill] def componentEdits = underlying.componentEdits
+
+  override private[spoonbill] def writeComponent[T: StateSerializer](node: Id, value: T): F[Unit] = {
+    require(node != Id.TopLevel)
+    mutation(inWriteOrder(check.flatMap(_ => underlying.writeComponent(node, value))))
+  }
+
+  override private[spoonbill] def deleteComponent(node: Id): F[Unit] = {
+    require(node != Id.TopLevel)
+    mutation(inWriteOrder(check.flatMap(_ => underlying.deleteComponent(node))))
+  }
+
   def delete(nodeId: Id): F[Unit] = mutation(inWriteOrder(check.flatMap { _ =>
     if (nodeId == Id.TopLevel && persist.nonEmpty) Effect[F].fail(new SessionAccessDenied)
     else underlying.delete(nodeId)
