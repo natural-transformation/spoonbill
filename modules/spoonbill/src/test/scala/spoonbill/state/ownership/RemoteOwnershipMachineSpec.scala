@@ -37,7 +37,7 @@ final class RemoteOwnershipMachineSpec extends AnyFlatSpec with Matchers {
   private val submitted = release.answer(Admitted(Right(OperationId(store, 8))))
 
   "An acquisition deadline" should "distinguish unsubmitted, uncertain and known outcomes" in {
-    val refused = Step(State.Closed, Action.Refuse(Rejection.Expired))
+    val refused = Step(State.Closed, Action.Refuse(Rejection.Capacity))
     for (prior <- List(open, admitted)) prior.state.expire(keep) shouldBe refused
     admitted.finish.action shouldBe Action.Refuse(Rejection.Cancelled)
     admitted.state.start(admitted.work, roomForRetry = false) shouldBe refused
@@ -100,6 +100,44 @@ final class RemoteOwnershipMachineSpec extends AnyFlatSpec with Matchers {
     val replay = submitted.answer(Failed(false))
     replay.work.call shouldBe submitted.work.call
     replay.answer(Failed(false)).state.retry.work.call shouldBe submitted.work.call
+  }
+
+  it should "keep deferred commits on cleanup and send known owners back for verification" in {
+    val immediate = commit.answer(Failed(false))
+    immediate.work.cleanup shouldBe false
+    for (answer <- List(Failed(false), Answered(Result.Pending), Answered(Result.Unknown))) {
+      val deferred = immediate.answer(answer)
+      val replay = deferred.state.retry
+      replay.work.cleanup shouldBe true
+      replay.work.call shouldBe commit.work.call
+      replay.answer(Failed(false)).work.cleanup shouldBe true
+      val verify = replay.answer(Answered(claim))
+      verify.work.cleanup shouldBe false
+      verify.work.call shouldBe check.work.call
+      verify.state.expire(keep) shouldBe release
+      val cancelling = replay.finish
+      cancelling.work.call shouldBe Call.Cancel(command, id)
+      val won = cancelling.state.accept(replay.work, Answered(claim))
+      won shouldBe release
+      won.state.accept(cancelling.work, Answered(claim)) shouldBe Step(won.state)
+    }
+  }
+
+  it should "let returning workers take only refused cleanup tasks" in {
+    val replay = commit.answer(Answered(Result.Pending)).state.retry
+    for (step <- List(replay, cancel, release, submitted)) {
+      val waiting = step.answer(Refused)
+      waiting.state.asInstanceOf[State.Waiting].schedule shouldBe Schedule.CleanupWorker
+      waiting.state.retry.work.cleanup shouldBe true
+    }
+    val tickOnly = List(
+      check.answer(Refused),
+      release.answer(Admitted(Left(Rejection.Capacity))),
+      replay.answer(Answered(Result.Pending)),
+      replay.answer(Answered(Result.Unknown)),
+      replay.answer(Failed(false)).answer(Failed(false))
+    )
+    for (step <- tickOnly) step.state.asInstanceOf[State.Waiting].schedule shouldBe Schedule.Tick
   }
 
   it should "keep the release obligation after a known refusal and settle only on exact evidence" in {

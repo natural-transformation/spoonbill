@@ -16,9 +16,12 @@ abstract class RemoteOwnershipCancellationChecks[F[_]] extends AnyFlatSpec with 
   protected given effect: Effect[F]
   protected def start(task: F[Unit]): F[F[Unit]]
 
-  for (phase <- List("before dispatch", "before the claim reply", "with cancellation queued", "during view setup")) {
+  for (phase <- List("before dispatch", "before the claim reply", "with cancellation queued",
+                     "with a commit replay queued", "during view setup")) {
     val holdCancel = phase == "with cancellation queued"
+    val holdReplay = phase == "with a commit replay queued"
     val holdReply = phase == "before the claim reply" || holdCancel
+    val setup = phase == "during view setup"
     "Cancelling a remote view" should s"allow recovery on the same lease $phase" in {
       def await[A](future: Future[A]): A = Await.result(future, 30.seconds)
       def run[A](task: F[A]): A = await(effect.toFuture(task))
@@ -29,6 +32,7 @@ abstract class RemoteOwnershipCancellationChecks[F[_]] extends AnyFlatSpec with 
       val resume = Promise[Unit]()
       val entered = Promise[RemoteOwnership.View[F]]()
       val released = Promise[Unit]()
+      val attempts = new java.util.concurrent.atomic.AtomicInteger()
 
       final class Repository extends StateRepository[[A] =>> A] {
         def limits = policy
@@ -41,7 +45,9 @@ abstract class RemoteOwnershipCancellationChecks[F[_]] extends AnyFlatSpec with 
           val result = await(backend.commit(id))
           result match {
             case Claimed(owner, _) =>
-              committed.success(owner)
+              attempts.incrementAndGet()
+              committed.trySuccess(owner)
+              if (holdReplay) throw new IllegalStateException("lost claim reply")
               if (holdReply) Await.result(resume.future, 90.seconds)
             case Released => released.success(())
             case _        => ()
@@ -54,8 +60,12 @@ abstract class RemoteOwnershipCancellationChecks[F[_]] extends AnyFlatSpec with 
       val control = worker()
       val acquisitions = worker()
       val releases = worker()
+      val fire = Promise[() => Unit]()
       val timer = new InMemoryLease.Timer {
-        def every(period: Millis)(tick: () => Unit): () => Unit = () => ()
+        def every(period: Millis)(tick: () => Unit): () => Unit = {
+          fire.success(tick)
+          () => ()
+        }
       }
       val lease = RemoteLease.start(new Repository, RemoteLease.Settings(Millis(5), Millis(5)), timer, control,
         nanoTime = () => 0L)
@@ -66,7 +76,7 @@ abstract class RemoteOwnershipCancellationChecks[F[_]] extends AnyFlatSpec with 
         val queued = Promise[Runnable]()
         val paused = ExecutionContext.fromExecutor(task => queued.success(task))
         val worker = if (phase == "before dispatch") paused else acquisitions
-        val cleanup = if (holdCancel) paused else releases
+        val cleanup = if (holdCancel || holdReplay) paused else releases
         val views = new RemoteOwnership[F](lease, store.client[F], new Repository, new Repository,
           worker, cleanup, RemoteOwnership.Settings(1, 1, Millis(20), Millis(20)))
         val request = views.claim[Unit](token.page, Retention.KeepFor(Millis(5))) { view =>
@@ -85,8 +95,19 @@ abstract class RemoteOwnershipCancellationChecks[F[_]] extends AnyFlatSpec with 
           store.acquire(Claim(epoch, token.page, Retention.Discard)) shouldBe a[Claimed]
         } else {
           val owner = await(committed.future)
-          if (!holdReply) await(entered.future).live shouldBe true
+          if (setup) await(entered.future).live shouldBe true
+          if (holdReplay) {
+            await(Future(())(acquisitions))
+            await(fire.future)()
+            queued.isCompleted shouldBe true
+          }
           run(cancel)
+          if (holdReplay) {
+            // The queued replay owns the only permit. It must skip commit
+            // and let the waiting cancellation settle the same id.
+            await(queued.future).run()
+            attempts.get() shouldBe 2
+          }
           if (holdCancel) {
             // The late claim wins while its cancellation holds the only
             // cleanup permit. Returning that worker must run release now.
@@ -99,13 +120,13 @@ abstract class RemoteOwnershipCancellationChecks[F[_]] extends AnyFlatSpec with 
           await(released.future)
           await(Future(())(releases))
           store.active(owner) shouldBe false
-          if (!holdReply) await(entered.future).live shouldBe false
+          if (setup) await(entered.future).live shouldBe false
 
           // The old reply must not be needed to release or allowed to retire a successor.
           val next = store.acquire(Recover(epoch, token.page, Retention.Discard)).asInstanceOf[Claimed]
           resume.trySuccess(())
           await(Future(())(acquisitions))
-          entered.isCompleted shouldBe !holdReply
+          entered.isCompleted shouldBe setup
           store.active(next.owner) shouldBe true
         }
         lease.current shouldBe Some(epoch)

@@ -45,7 +45,8 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
 
   private final class Fixture(max: Int = 2, start: Long = 0L) extends InMemoryLease.Timer {
     val limits = Limits(Millis(100), Millis(50), Millis(40), Millis(50), 1, 4, 4, 64, 4, 16)
-    val db = new InMemoryStateRepository(limits, () => 0L)
+    var storeTime = 0L
+    val db = new InMemoryStateRepository(limits, () => storeTime)
     val client = db.client[Future]
     val renew = new Worker
     val acquire = new Worker
@@ -220,21 +221,28 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
 
   "Admission" should "keep a single manager and original operation ids across lost replies and ticks" in {
     val f = new Fixture()
+    var attempts = Vector.empty[OperationId]
     class LostReplies extends f.Repository {
       override def commit(id: OperationId): Result = {
         val result = super.commit(id)
-        if (commits.size <= 2) throw new IllegalStateException("reply lost")
+        attempts :+= id
+        if (attempts.count(_ == id) <= 2) throw new IllegalStateException("reply lost")
         result
       }
     }
     val in = new LostReplies
-    val out = new LostReplies
+    val out = new LostReplies {
+      override def read(owner: Owner, revision: Option[Long]) = fail("Verification must use acquisition")
+    }
     val scope = new f.Scope(f.open(in, out), f.fresh())
     f.acquire.run()
     scope.entered.isCompleted shouldBe false
     f.now = 20
     f.tick()
     f.renew.run()
+    f.release.size shouldBe 1
+    f.release.run()
+    scope.entered.isCompleted shouldBe false
     f.acquire.run()
     val closed = scope.view.release(keep)
     f.release.run()
@@ -244,14 +252,79 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     f.renew.run()
     f.release.run()
     await(closed)
-    for (repo <- List(in, out)) {
-      repo.commands should have size 1
-      repo.commits shouldBe Vector.fill(3)(repo.commits.head)
-    }
+    val acquisition = in.commits.head
+    val release = out.commits.last
+    release should not be acquisition
+    in.commands shouldBe Vector(Claim(f.epoch, scope.page, Discard))
+    out.commands shouldBe Vector(Release(scope.view.cell.owner, keep))
+    in.commits shouldBe Vector.fill(2)(acquisition)
+    out.commits shouldBe acquisition +: Vector.fill(3)(release)
     // A confirmed storage release stops the clock even if use never returns.
     f.now = 95
     f.lease.current shouldBe Some(f.epoch)
     scope.finish()
+    f.lease.close()
+  }
+
+  it should "take a refused replay on a returning cleanup worker before the next tick" in {
+    val f = new Fixture()
+    val in = new f.Repository {
+      override def commit(id: OperationId): Result = {
+        val result = super.commit(id)
+        if (commits.size > 1) throw new IllegalStateException("lost claim reply")
+        result
+      }
+    }
+    val views = f.open(in)
+    val first = new f.Scope(views, f.fresh())
+    f.acquire.run()
+    val release = first.view.release(Discard)
+    val second = new f.Scope(views, f.fresh("second"))
+    f.acquire.run()
+    val id = in.commits.last
+    f.release.refuse = true
+    f.now = 15
+    f.tick()
+    f.release.refuse = false
+    f.release.run() // The first release frees a worker for the replay.
+    await(release)
+    f.writes.commits.last shouldBe id
+    f.release.run() // The refused runnable cannot repeat the replay.
+    f.writes.commits.count(_ == id) shouldBe 1
+    f.acquire.run()
+    second.view.cell.owner.acquisition shouldBe id.value
+    first.finish()
+    second.finish()
+    f.release.run()
+    f.lease.close()
+  }
+
+  it should "retry a refused verification on acquisition after cleanup resolved the claim" in {
+    val f = new Fixture()
+    val in = new f.Repository {
+      override def commit(id: OperationId) = {
+        super.commit(id)
+        throw new IllegalStateException("lost claim reply")
+      }
+    }
+    val scope = new f.Scope(f.open(in), f.fresh())
+    f.acquire.run()
+    f.now = 15
+    f.tick()
+    f.acquire.refuse = true
+    f.release.run()
+    f.writes.commits shouldBe Vector(in.commits.head)
+    f.acquire.refuse = false
+    f.acquire.run() // The refused runnable is inert even if the executor retained it.
+    scope.entered.isCompleted shouldBe false
+    f.now = 30
+    f.tick()
+    f.acquire.run()
+    scope.view.cell.owner.acquisition shouldBe in.commits.head.value
+    in.commits should have size 2
+    f.writes.commits should have size 1
+    scope.finish()
+    f.release.run()
     f.lease.close()
   }
 
@@ -471,8 +544,24 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     scope.finish()
   }
 
+  it should "name the operation and reason of an unexpected rejection" in {
+    val f = new Fixture()
+    val out = new f.Repository {
+      override def commit(id: OperationId): Result = Rejected(Rejection.Stale)
+    }
+    val scope = new f.Scope(f.open(out = out), f.fresh())
+    f.acquire.run()
+    val released = scope.view.release(Discard)
+    f.release.run()
+    lost(released)
+    val error = intercept[StateRepository.Rejected](await(f.lease.termination))
+    error.getCause.getMessage shouldBe "Release commit returned Rejected(Stale)"
+    error.getCause.getCause.asInstanceOf[StateRepository.Rejected].reason shouldBe Rejection.Stale
+    scope.finish()
+  }
+
   for (observe <- List("tick", "manager", "worker", "renewal reply")) {
-    "A queued acquisition" should s"expire only the waiting claim on a $observe" in {
+    "A queued acquisition" should s"report capacity only for the waiting claim on a $observe" in {
       val f = new Fixture()
       val views = f.open()
       val first = new f.Scope(views, f.fresh())
@@ -490,7 +579,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
           f.tick()
           f.renew.run()
       }
-      await(pending.result) shouldBe Left(Rejection.Expired)
+      await(pending.result) shouldBe Left(Rejection.Capacity)
       if (f.renew.size > 0) f.renew.run()
       if (f.acquire.size > 0) f.acquire.run()
       f.reads.commands should have size 1
@@ -515,10 +604,32 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       }
       val pending = new f.Scope(f.open(in), f.fresh())
       f.acquire.run()
-      await(pending.result) shouldBe Left(Rejection.Expired)
+      await(pending.result) shouldBe Left(Rejection.Capacity)
       in.commits shouldBe empty
       f.db.acquire(Claim(f.epoch, pending.page, Discard)) shouldBe a[Claimed]
       f.lease.current shouldBe Some(f.epoch)
+      f.lease.close()
+    }
+  }
+
+  for (pageExpired <- List(false, true)) {
+    "A store expiry" should s"remain distinct from local capacity (expired page=$pageExpired)" in {
+      val f = new Fixture()
+      val in = new f.Repository {
+        override def commit(id: OperationId): Result = {
+          if (!pageExpired) f.storeTime = limits.commitWithin.value
+          super.commit(id)
+        }
+      }
+      val page = f.fresh()
+      if (pageExpired) f.storeTime = 50
+      val scope = new f.Scope(f.open(in), page)
+      f.acquire.run()
+      await(scope.result) shouldBe Left(Rejection.Expired)
+      in.commits should have size 1
+      val next = f.db.acquire(Claim(f.epoch, page, Discard))
+      if (pageExpired) next shouldBe Rejected(Rejection.Expired)
+      else next shouldBe a[Claimed]
       f.lease.close()
     }
   }

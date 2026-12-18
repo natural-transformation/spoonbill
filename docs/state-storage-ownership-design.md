@@ -576,11 +576,18 @@ The [decision model](../modules/spoonbill/src/main/scala/spoonbill/state/ownersh
 keeps each submission tied to its command and operation id. A transient
 claim admission failure gets one retry. A failed recovery admission goes
 back to the caller because a second admission could bind a later retained
-revision. A failed commit gets one immediate retry with the original id.
-Further attempts wait for a timer tick. As with renewal, the repository
-must issue a fresh id for every admission. A claimed owner must match the
-requested page, epoch and acquisition id. Recheck the token and revision
-at the store before delivering the one manager to the caller's effect.
+revision. A failed commit gets one immediate retry on its running worker
+with the original id. Further attempts wait for a timer tick. As with
+renewal, the repository must issue a fresh id for every admission.
+
+If both commit calls fail or the store returns `Pending` or `Unknown`,
+the next tick replays the claim or recovery with the same id through
+the cleanup worker and its repository client. This bypasses the queue of
+new claims. A tick cannot duplicate a call still in flight. The original
+acquisition deadline stays in force. A claimed owner must match the
+requested page, epoch and acquisition id. Once that owner is known, send
+verification back to the acquisition worker. Recheck the token and
+revision at the store before delivering the manager to the caller's effect.
 Retry a transient verification failure once. If verification fails,
 retire the exact token. A replayed receipt alone cannot open another view.
 
@@ -600,13 +607,15 @@ completion does not wait for storage. Await the release signal for proof
 of release or loss of the exact owner. A stopped lease fails outstanding
 signals with `Lost` and leaves the store to apply its crash policies.
 
-When the cleanup executor refuses a release or cancellation, a returning
-cleanup worker takes waiting work in order, up to `maxViews` requests per
-pass. Even a superseded cancellation can free the last queue permit. The
-timer also retries work that still awaits dispatch. Store capacity refusals
-and `Pending` or `Unknown` replies wait for a later tick. Only a definitive
-refusal to apply a submitted release allows a fresh admission for that
-owner. An uncertain result keeps its original id and deadline.
+When the cleanup executor refuses a release, cancellation or replay, a
+returning cleanup worker takes waiting work in order, up to `maxViews`
+requests per pass. Even a superseded cancellation can free the last queue
+permit. The timer also retries work that still awaits dispatch. A refused
+verification waits for the next tick on the acquisition worker. Store
+capacity refusals during release and `Pending` or `Unknown` replies wait
+for a later tick. Only a definitive refusal to apply a submitted release
+allows a fresh admission for that owner. An uncertain result keeps its
+original id and deadline.
 
 ### Ownership deadlines
 
@@ -617,23 +626,35 @@ starts at store admission, so a late reply never starts a fresh budget.
 
 The `acquireWithin` clock starts before dispatch, including queue time.
 Before the first commit the supervisor requires more than one period
-remaining for a retry. If there is less time, the claim or recovery returns
-`Expired` without submitting the id. A held admission can leave a bounded
-receipt but cannot change ownership.
+remaining for a retry. With at most one period left it returns `Capacity`
+without submitting the id. A held admission can leave a bounded receipt
+but cannot change ownership.
 
 | State when the acquisition deadline is observed | Action |
 | --- | --- |
-| Queued, awaiting admission or admitted without submission | Refuse this request and ignore any late admission. |
+| Queued, awaiting admission or admitted without submission | Return `Capacity` and ignore any late admission. |
 | Commit or cancellation submitted, outcome still unknown | Stop the epoch, even if a reply is the first observation of expiry. |
-| Exact owner known, checking the token or waiting for handoff | Close the offer and start an independent release with the crash policy. A late check or continuation cannot enter setup. |
+| Exact owner known, checking the token or waiting for handoff | Return `Expired`, close the offer and start an independent release with the crash policy. A late check or continuation cannot enter setup. |
+
+The service cannot infer that a page is gone from either result alone.
+The store can also report `Capacity` for a resource limit. A new attempt
+must check the page again because another owner or expiry can intervene.
+
+| Why a claim or recovery ended | Result | Effect on the page |
+| --- | --- | --- |
+| The request ran out of time before submission | `Capacity` | This attempt left the page untouched. |
+| The store rejected the command at its commit deadline | `Expired` | The command did not apply. An eligible page can still be claimed or recovered. |
+| The page's own freshness or retention deadline passed | `Expired` | The page is no longer eligible, even if a sweep has yet to remove it. |
+| The owner was known but verification or handoff ran out of time | `Expired` | Release starts with the crash policy. It discards the page or retains it for recovery. |
 
 The `releaseWithin` clock starts at the retirement decision. Size the
 cleanup queue for `maxViews` waiting tasks and allow at least one period
 plus the time to drain a full burst of releases. Each release normally
-requires admission and commit. Account for cancellations, retries and
-contention for the store lock. A confirmed release ends the deadline
-even if the local callback never returns. An unresolved release stops
-the epoch.
+requires admission and commit. Reserve enough workers and connections for
+replay alongside releases and cancellations. A stalled replay can otherwise
+occupy the only cleanup worker. Account for contention for the store lock.
+A confirmed release ends the deadline even if the local callback never
+returns. An unresolved release stops the epoch.
 
 Clock checks, changes of phase and renewal decisions share one lock.
 Inspect all acquisitions due at the same sample so a queued claim cannot
@@ -1452,11 +1473,12 @@ The [ownership histories](../modules/spoonbill/src/test/scala/spoonbill/state/ow
 exercise competing commit and cancellation answers. The [worker tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/RemoteOwnershipSpec.scala)
 check refusal, receipt replay, capacity and deadline boundaries.
 The [cancellation cases](../misc/remote-state-manager-tests/RemoteOwnershipCancellationChecks.scala)
-run before dispatch, with a claim reply blocked, with cancellation holding
-the last cleanup permit and during setup on Cats Effect 2 and 3, Monix
+run before dispatch, with a claim reply blocked, with cancellation or replay
+holding the last cleanup permit and during setup on Cats Effect 2 and 3, Monix
 and ZIO 2. The [PostgreSQL ownership tests](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresRemoteOwnershipSpec.scala)
 hold an edit on either side of commit through release and recovery. They
-verify that a stalled ownership check allows recovery while a peer stays
+replay a lost claim through a second client while fresh claims are queued
+and verify that a stalled ownership check allows recovery while a peer stays
 live. They also withhold a committed release reply until its deadline and verify
 that a second view expires at the store after its last valid renewal.
 

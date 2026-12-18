@@ -19,10 +19,17 @@ private[ownership] object RemoteOwnershipMachine {
       case Admit(_: Command.Release) | Commit(_: Command.Release, _) => true
       case _ => false
     }
-    def cleanup: Boolean = releasing || isInstanceOf[Cancel]
   }
 
-  final case class Request(call: Call, retried: Boolean = false)
+  // Keep the immediate retry on its running worker. Once a submitted
+  // commit has to wait, resolve it independently of fresh admissions.
+  final case class Request(call: Call, retried: Boolean = false, resolving: Boolean = false) {
+    def cleanup: Boolean = resolving || call.releasing || call.isInstanceOf[Call.Cancel]
+  }
+
+  enum Schedule {
+    case Now, Tick, CleanupWorker
+  }
 
   enum Reply {
     case Admitted(answer: Either[Rejection, OperationId])
@@ -60,7 +67,7 @@ private[ownership] object RemoteOwnershipMachine {
     case Prepared(request: Request)
     // A cancelled caller can settle a submitted acquisition on the release
     // worker while its original commit is blocked. Either answer can win.
-    case Waiting(request: Request, racing: Option[Request] = None, deferred: Boolean = false)
+    case Waiting(request: Request, racing: Option[Request] = None, schedule: Schedule = Schedule.Now)
     case Ready(claim: Result.Claimed)
     case Live(owner: Owner)
 
@@ -72,13 +79,13 @@ private[ownership] object RemoteOwnershipMachine {
     }
 
     def awaiting(work: Request): Boolean = this match {
-      case Waiting(current, _, false) => current eq work
+      case Waiting(current, _, Schedule.Now) => current eq work
       case _ => false
     }
 
     def start(work: Request, roomForRetry: Boolean): Step = this match {
       case Prepared(current) if current eq work =>
-        if (roomForRetry) run(work) else refuse(Rejection.Expired)
+        if (roomForRetry) run(work) else refuse(Rejection.Capacity)
       case _ if awaiting(work) => Step(this, Action.Run(work))
       case _ => Step(this)
     }
@@ -87,23 +94,23 @@ private[ownership] object RemoteOwnershipMachine {
       * verification or handoff already has a token we can release.
       */
     def expire(policy: Retention): Step = this match {
-      case Prepared(_) | Waiting(Request(Admit(_: Acquire), _), _, _) => refuse(Rejection.Expired)
-      case Waiting(Request(Verify(claim, _), _), _, _) => release(claim.owner, policy)
+      case Prepared(_) | Waiting(Request(Admit(_: Acquire), _, _), _, _) => refuse(Rejection.Capacity)
+      case Waiting(Request(Verify(claim, _), _, _), _, _) => release(claim.owner, policy)
       case Ready(claim) => release(claim.owner, policy)
       case _ => invalid
     }
 
     def retry: Step = this match {
-      case Waiting(work, racing, true) => run(work, racing)
+      case Waiting(work, racing, Schedule.Tick | Schedule.CleanupWorker) => run(work, racing)
       case _ => Step(this)
     }
 
     def finish(policy: Retention): Step = this match {
       case Empty => Step(Closed)
-      case Prepared(_) | Waiting(Request(Admit(_: Acquire), _), _, _) => refuse(Rejection.Cancelled)
-      case Waiting(work @ Request(Commit(command: Acquire, id), _), _, _) =>
+      case Prepared(_) | Waiting(Request(Admit(_: Acquire), _, _), _, _) => refuse(Rejection.Cancelled)
+      case Waiting(work @ Request(Commit(command: Acquire, id), _, _), _, _) =>
         run(Request(Cancel(command, id)), Some(work))
-      case Waiting(Request(Verify(claim, _), _), _, _) => release(claim.owner, policy)
+      case Waiting(Request(Verify(claim, _), _, _), _, _) => release(claim.owner, policy)
       case Ready(claim) => release(claim.owner, policy)
       case Live(owner)  => release(owner, policy)
       case _            => Step(this)
@@ -111,7 +118,7 @@ private[ownership] object RemoteOwnershipMachine {
 
     def accept(work: Request, reply: Reply): Step = this match {
       case waiting: Waiting if awaiting(work) => decide(waiting, reply)
-      case Waiting(Request(Cancel(command, id), _), Some(original), _) if original eq work =>
+      case Waiting(Request(Cancel(command, id), _, _), Some(original), _) if original eq work =>
         reply match {
           case Answered(result) if result != Result.Unknown && result != Result.Pending =>
             acquired(command, id, result, cancelled = true)
@@ -137,8 +144,10 @@ private[ownership] object RemoteOwnershipMachine {
 
   private def decide(waiting: Waiting, reply: Reply): Step = {
     val work = waiting.request
-    def later(call: Call = work.call): Step =
-      Step(Waiting(Request(call), waiting.racing, deferred = true))
+    def later(call: Call = work.call, schedule: Schedule = Schedule.Tick): Step = {
+      val next = Request(call, resolving = call.isInstanceOf[Commit])
+      Step(Waiting(next, waiting.racing, schedule))
+    }
     def retry: Step = run(work.copy(retried = true), waiting.racing)
     (work.call, reply) match {
       case (Admit(command), Admitted(Right(id))) if id != null =>
@@ -165,6 +174,7 @@ private[ownership] object RemoteOwnershipMachine {
           val cleanup = Request(Admit(Command.Release(claim.owner, policy)))
           Step(Waiting(cleanup), Action.FailAndRelease(cleanup))
         }
+      case (_, Refused) if work.cleanup => later(schedule = Schedule.CleanupWorker)
       case (_, Refused) => later()
       case (_, Failed(transient)) =>
         if (!work.retried && (transient || work.call.isInstanceOf[Commit])) retry else later()

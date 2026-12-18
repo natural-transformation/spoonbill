@@ -259,8 +259,9 @@ private[spoonbill] final class RemoteOwnership[F[_]](
       publish(step, now)
       () => {
         perform(step.action)
-        offered.trySuccess(Left(Rejection.Expired))
-        ()
+        // A pre-submission refusal already delivered Capacity. Only a
+        // known owner being released can still have an unanswered offer.
+        if (step.action.isInstanceOf[Action.Run]) offered.trySuccess(Left(Rejection.Expired))
       }
     }
 
@@ -287,7 +288,12 @@ private[spoonbill] final class RemoteOwnership[F[_]](
         case _ => None
       }
       state match {
-        case Waiting(_, _, true) => deferred.add(this)
+        case Waiting(_, _, Schedule.CleanupWorker) =>
+          deferred.add(this)
+          refused.add(this)
+        case Waiting(_, _, Schedule.Tick) =>
+          deferred.add(this)
+          refused.remove(this)
         case _ =>
           deferred.remove(this)
           refused.remove(this)
@@ -332,20 +338,24 @@ private[spoonbill] final class RemoteOwnership[F[_]](
             case _ => reply.productPrefix
           }
           val lost = new StateRepository.Rejected(Rejection.Lost)
-          lost.initCause(failure.getOrElse(new IllegalStateException(s"Unexpected $kind for $operation")))
+          val detail = failure match {
+            case Some(error: StateRepository.Rejected) =>
+              new IllegalStateException(s"$operation returned Rejected(${error.reason})", error)
+            case _ => new IllegalStateException(s"Unexpected $kind for $operation")
+          }
+          lost.initCause(detail)
           invalid = Some(lost)
         }
-        if (reply == Reply.Refused && current.awaiting(work) && work.call.cleanup) refused.add(this)
         step
       }, () => if (state.awaiting(work)) failure.foreach(error => lastFailure = Some(error)))
     }
 
     def dispatch(request: Request, retryMissedCompletion: Boolean = true): Unit = {
-      val worker = if (request.call.cleanup) cleanup else acquire
+      val worker = if (request.cleanup) cleanup else acquire
       val before = completions.get()
       val rejection = worker.submit {
         execute(request)
-        if (request.call.cleanup) {
+        if (request.cleanup) {
           completions.incrementAndGet()
           drain(settings.maxViews)
         }
@@ -354,7 +364,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
         perform(answer(request, Reply.Refused, Some(error)))
         // A worker can return between the executor refusal and publishing
         // the wait. Allow one more dispatch if its drain missed this slot.
-        if (request.call.cleanup && retryMissedCompletion && before != completions.get()) {
+        if (request.cleanup && retryMissedCompletion && before != completions.get()) {
           lease.within((_, _) => Option.when(refused.contains(this))(resume())).flatten
             .foreach(work => dispatch(work, retryMissedCompletion = false))
         }
@@ -374,9 +384,9 @@ private[spoonbill] final class RemoteOwnership[F[_]](
       case Action.Ignore => ()
     }
 
-    private def invoke(call: Call): Reply = {
-      val store = if (call.cleanup) releases else acquisitions
-      call match {
+    private def invoke(work: Request): Reply = {
+      val store = if (work.cleanup) releases else acquisitions
+      work.call match {
         case Call.Admit(change)    => Reply.Admitted(store.admit(change))
         case Call.Commit(_, id)    => Reply.Answered(store.commit(id))
         case Call.Cancel(_, id)    => Reply.Answered(store.cancel(id))
@@ -405,7 +415,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
     // the specific attempt before every call and on every answer.
     @tailrec final def execute(work: Request): Unit =
       if (begin(work)) {
-        val (reply, cause) = try (invoke(work.call), None)
+        val (reply, cause) = try (invoke(work), None)
         catch {
           case error: InterruptedException =>
             Thread.currentThread().interrupt()
@@ -422,7 +432,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
             (Reply.Failed(transient), Some(error))
         }
         answer(work, reply, cause) match {
-          case Action.Run(next) if next.call.cleanup == work.call.cleanup => execute(next)
+          case Action.Run(next) if next.cleanup == work.cleanup => execute(next)
           case action => perform(action, cause)
         }
       }
