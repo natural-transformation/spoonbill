@@ -3,8 +3,6 @@ package spoonbill.state.ownership
 import avocet.Id
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
-import org.scalatest.flatspec.AnyFlatSpec
-import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, Promise}
 import scala.concurrent.duration.*
 import spoonbill.Qsid
@@ -15,9 +13,7 @@ import StorageProtocol.Command.*
 import StorageProtocol.Result.*
 
 /** On CE2 and Monix the finalizer can run while a masked commit is still suspended. */
-abstract class RemoteStateManagerCancellationChecks[F[_]] extends AnyFlatSpec with Matchers {
-  protected given effect: Effect[F]
-  protected def start(write: F[Unit]): F[F[Unit]]
+abstract class RemoteStateManagerCancellationChecks[F[_]] extends RemoteOwnershipCancellationChecks[F] {
   private given StateSerializer[Byte] = value => Array(value)
 
   private final class Fixture(applied: Boolean) {

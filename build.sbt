@@ -425,6 +425,7 @@ lazy val ce3 = project
   .settings(commonSettings*)
   .settings(
     normalizedName                         := "spoonbill-ce3",
+    Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "remote-state-manager-tests",
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "render-timers-tests",
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "extension-runtime-tests",
     libraryDependencies += "org.typelevel" %% "cats-effect" % ce3Version
@@ -462,6 +463,7 @@ lazy val zio2 = project
   .settings(commonSettings*)
   .settings(
     normalizedName := "spoonbill-zio2",
+    Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "remote-state-manager-tests",
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "zio-error-mapping-tests",
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "render-timers-tests",
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "extension-runtime-tests",

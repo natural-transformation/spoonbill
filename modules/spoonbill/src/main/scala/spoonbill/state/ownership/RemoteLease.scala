@@ -9,6 +9,14 @@ import scala.util.control.NonFatal
 import StorageProtocol.*
 
 private[spoonbill] object RemoteLease {
+  private[ownership] trait Supervisor {
+    // Decide under the epoch lock. The lease runs any resulting cleanup
+    // only after it has published the transition and released the lock.
+    def check(now: Long, tick: Boolean): Either[Throwable, List[() => Unit]]
+    // Runs outside the lock. Once stopped, no more updates can enter.
+    def stopped(): Unit
+  }
+
   final case class Settings(period: Millis, margin: Millis) {
     require(period != null && margin != null)
 
@@ -54,12 +62,14 @@ private[spoonbill] final class RemoteLease private (
   import RemoteLeaseMachine.*
 
   private val budget = settings.budget(control.limits.leaseFor)
+  private[ownership] val period: Millis = settings.period
   private val ready = Promise[Lease]()
   private val done = Promise[Unit]()
   private val lock = new Object
   private var state: State = State.Initial
   private var managers = Set.empty[RemoteStateManager[?]]
   private var recentFailures = Vector.empty[Throwable]
+  private var supervisor = Option.empty[RemoteLease.Supervisor]
 
   // Install before dispatch. A tick inside every sees Initial and has no work.
   private val unschedule = timer.every(settings.period)(() => {
@@ -75,15 +85,38 @@ private[spoonbill] final class RemoteLease private (
   def current: Option[Lease] = advance(Event.Check).state.current
   def close(): Unit = { advance(Event.Close); () }
 
+  private[ownership] def supervise(
+    owner: RemoteLease.Supervisor, acquire: ExecutionContext, release: ExecutionContext
+  ): Unit = lock.synchronized {
+    require((worker ne acquire) && (worker ne release), "Reserve the lease worker for renewal")
+    require(supervisor.isEmpty && state != State.Stopped, "One ownership supervisor per live epoch")
+    supervisor = Some(owner)
+  }
+
+  // Serialize ownership transitions with the clock sample, deadline
+  // checks and renewal. The caller interprets any work after returning.
+  private[ownership] def within[A](
+    update: (Lease, Long) => A, recordFailure: () => Unit = () => ()
+  ): Option[A] = {
+    var result = Option.empty[A]
+    advance(Event.Check, update = (lease, now) => result = Some(update(lease, now)), recordFailure = recordFailure)
+    result
+  }
+
+  private[ownership] def invalidate(error: Throwable): Unit = { advance(Event.Close, Some(error)); () }
+
   // The lease holds a strong reference to the cell and its cached page.
   // Retire the cell when release starts, even if the storage call never returns.
   private[ownership] def track(cell: RemoteStateManager[?]): Unit = {
-    val accepted = current.contains(cell.owner.lease) && lock.synchronized {
-      if (!state.current.contains(cell.owner.lease)) false
+    val accepted = within { (lease, _) =>
+      if (lease != cell.owner.lease) false
       else { managers += cell; true }
     }
-    if (!accepted) cell.retire()
+    if (!accepted.contains(true)) cell.retire()
   }
+
+  private[ownership] def tracks(cell: RemoteStateManager[?]): Boolean =
+    within((_, _) => managers.contains(cell)).contains(true)
 
   private[ownership] def forget(cell: RemoteStateManager[?]): Unit =
     lock.synchronized { managers -= cell }
@@ -97,13 +130,15 @@ private[spoonbill] final class RemoteLease private (
       case NonFatal(error) => Failure(error)
     }
 
-  private def dispatch(event: Event): Unit = advance(event).action match {
-    case Action.Run(request) =>
-      attempt(worker.execute(() => execute(request))).failed.foreach {
-        case error: RejectedExecutionException => advance(Event.Failed(request, transient = false), Some(error))
-        case error => advance(Event.Close, Some(error))
-      }
-    case _ => ()
+  private def dispatch(event: Event): Unit = {
+    advance(event).action match {
+      case Action.Run(request) =>
+        attempt(worker.execute(() => execute(request))).failed.foreach {
+          case error: RejectedExecutionException => advance(Event.Failed(request, transient = false), Some(error))
+          case error => advance(Event.Close, Some(error))
+        }
+      case _ => ()
+    }
   }
 
   // Check again on the worker, including after a queue delay and before
@@ -134,12 +169,30 @@ private[spoonbill] final class RemoteLease private (
 
   // Sample under the lock so a thread resuming after a pause cannot
   // publish an earlier clock reading. Detach all cells in the same step.
-  private def advance(event: Event, failure: Option[Throwable] = None): Step = {
+  @tailrec private def advance(
+    event: Event, failure: Option[Throwable] = None, update: (Lease, Long) => Unit = (_, _) => (),
+    recordFailure: () => Unit = () => ()
+  ): Step = {
+    var cleanup = List.empty[() => Unit]
     val (decision, detached, starting, cause, failures) = lock.synchronized {
       val sample = if (state == State.Stopped || event == Event.Close) Success(0L) else attempt(nanoTime())
       val starting = state.current.isEmpty
       val (step, error) = sample match {
-        case Success(now) => (RemoteLeaseMachine.step(state, event, now, budget), failure)
+        case Success(now) =>
+          val step = RemoteLeaseMachine.step(state, event, now, budget)
+          if (step.state.current.isEmpty) (step, failure)
+          else {
+            // A failed call can itself discover a deadline. Record only
+            // diagnostics before the check, never accept a late outcome.
+            recordFailure()
+            supervisor.map(_.check(now, event == Event.Tick)).getOrElse(Right(Nil)) match {
+              case Left(problem) => (RemoteLeaseMachine.lost, Some(problem))
+              case Right(actions) =>
+                cleanup = actions
+                if (actions.isEmpty) step.state.current.foreach(update(_, now))
+                (step, failure)
+            }
+          }
         case Failure(problem) => (RemoteLeaseMachine.step(state, Event.Close, 0, budget), Some(problem))
       }
       state = step.state
@@ -158,11 +211,26 @@ private[spoonbill] final class RemoteLease private (
       } else Set.empty[RemoteStateManager[?]]
       (step, cells, starting, error, history)
     }
+    cleanup.foreach(_())
+    // Expiring another slot may have consumed this caller's budget or
+    // stopped the epoch. Recheck before performing its update exactly once.
+    if (cleanup.nonEmpty && event == Event.Check) advance(event, failure, update, recordFailure)
+    else {
+      notifyDecision(decision, detached, starting, cause, failures)
+      decision
+    }
+  }
+
+  private def notifyDecision(
+    decision: Step, detached: Set[RemoteStateManager[?]], starting: Boolean,
+    cause: Option[Throwable], failures: Vector[Throwable]
+  ): Unit =
     decision.action match {
       case Action.Registered(lease) =>
         ExecutionContext.global.execute(() => ready.trySuccess(lease))
       case Action.Stop(reason) =>
         detached.foreach(_.retire())
+        supervisor.foreach(_.stopped())
         val cancelled = attempt(unschedule())
         // A failed call can itself be the first observation of expiry.
         // Preserve Lost as the outcome and the last call as its cause.
@@ -188,6 +256,4 @@ private[spoonbill] final class RemoteLease private (
         ExecutionContext.global.execute(() => done.complete(outcome))
       case _ => ()
     }
-    decision
-  }
 }
