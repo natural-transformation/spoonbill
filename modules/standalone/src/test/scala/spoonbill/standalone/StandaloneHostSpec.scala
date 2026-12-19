@@ -4,7 +4,7 @@ import avocet.dsl.*
 import avocet.dsl.html.*
 import java.net.{BindException, InetSocketAddress, ServerSocket, Socket, SocketAddress, URI}
 import java.net.http.{HttpClient, HttpRequest, HttpResponse as ClientResponse}
-import java.nio.channels.AsynchronousChannelGroup
+import java.nio.channels.{AsynchronousChannelGroup, ClosedChannelException, ShutdownChannelGroupException}
 import java.util.concurrent.{CancellationException, Executors, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.flatspec.AnyFlatSpec
@@ -168,7 +168,12 @@ final class StandaloneHostSpec extends AnyFlatSpec with Matchers {
       app.removals.get() shouldBe 1
       running.isCompleted shouldBe false
       app.response.completeWith(HttpResponse.ok[Future]("done"))
-      intercept[java.nio.channels.ClosedChannelException](await(running))
+      // The handler can start before the next accept. shutdownNow can
+      // close a pending accept or prevent dispatch of its completion.
+      await(running.failed) match {
+        case _: ClosedChannelException | _: ShutdownChannelGroupException => succeed
+        case other => fail("Unexpected listener failure", other)
+      }
     } finally {
       app.response.completeWith(HttpResponse.ok[Future]("done"))
       socket.close()
