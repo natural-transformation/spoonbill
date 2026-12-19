@@ -97,7 +97,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
 
     def fresh(name: String = "page"): PageRef = {
       val render = db.reserve(epoch, Qsid.of("device", name).viewKey).asInstanceOf[Reserved].render
-      db.publish(epoch, render, Vector[Byte](1), Millis(50)) shouldBe Published(render.page)
+      db.publish(render, Vector[Byte](1), Millis(50)) shouldBe Published(render.page)
       render.page
     }
 

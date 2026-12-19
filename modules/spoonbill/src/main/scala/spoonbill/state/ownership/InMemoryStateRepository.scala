@@ -88,18 +88,15 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
   // Both ends of a render must see the same live epoch. Neither a late
   // publish nor a cleanup may infer a reservation from the view key.
   private[ownership] def reserve(lease: Lease, key: ViewKey): Result = transaction { before =>
-    if (before.live(lease)) submit(before, Command.Reserve(key))
+    if (before.live(lease)) submit(before, Command.Reserve(lease, key))
     else (before, Result.Rejected(Rejection.Lost))
   }
 
-  private[ownership] def renderRejection(lease: Lease, token: RenderToken): Option[Rejection] =
-    query(state => if (state.live(lease)) state.renderRejection(token) else Some(Rejection.Lost))
+  private[ownership] def renderRejection(token: RenderToken): Option[Rejection] =
+    query(_.renderRejection(token))
 
-  private[ownership] def publish(lease: Lease, token: RenderToken, bytes: Vector[Byte], freshFor: Millis): Result =
-    transaction { before =>
-      if (before.live(lease)) before.publish(token, bytes, freshFor)
-      else (before, Result.Rejected(Rejection.Lost))
-    }
+  private[ownership] def publish(token: RenderToken, bytes: Vector[Byte], freshFor: Millis): Result =
+    transaction(_.publish(token, bytes, freshFor))
 
   private[ownership] def abort(token: RenderToken): Unit = {
     transaction(_.abort(token))

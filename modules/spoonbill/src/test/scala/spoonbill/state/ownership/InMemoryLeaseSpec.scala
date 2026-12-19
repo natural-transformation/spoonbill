@@ -14,7 +14,6 @@ import spoonbill.internal.TimerTestSupport.Reports
 import spoonbill.state.{GuardedStateManager, StateDeserializer, StateSerializer}
 import StorageProtocol.*
 import StorageProtocol.Command.*
-import StorageProtocol.Result.*
 import StorageProtocol.Retention.*
 
 class InMemoryLeaseSpec extends AnyFlatSpec with Matchers {
@@ -32,6 +31,11 @@ class InMemoryLeaseSpec extends AnyFlatSpec with Matchers {
   private val root     = Id.TopLevel
   private val lostWarning = "Local storage lease expired before renewal. A new lease is required for new views."
   private def await[A](future: Future[A]): A = Await.result(future, 5.seconds)
+
+  private def render(service: InMemoryLease[Future], name: String): PageRef =
+    await(service.renderLoaded(Qsid.of("device", name).viewKey, Millis(4))(Future.successful(1.toByte)) {
+      (page, _) => Future.successful(page)
+    }).toOption.get
 
   private final class Timer extends InMemoryLease.Timer {
     var fire: () => Unit      = () => fail("No scheduled task")
@@ -54,12 +58,11 @@ class InMemoryLeaseSpec extends AnyFlatSpec with Matchers {
     def open(clock: Timer = timer): InMemoryLease[Future] =
       InMemoryLease.open[Future](store, settings, clock, stable, reports).toOption.get
 
-    def send(command: Command): Result =
-      await(client.commit(await(client.admit(command)).toOption.get))
     def publish(name: String): PageRef = {
-      val render = send(Reserve(Qsid.of("device", name).viewKey)).asInstanceOf[Reserved].render
-      send(Publish(render, Vector[Byte](1), Millis(4))) shouldBe Published(render.page)
-      render.page
+      // Registration and reservation consume the two receipts budgeted per page.
+      val renderer = InMemoryLease.open[Future](store, settings, new Timer, reporter = reports).toOption.get
+      try render(renderer, name)
+      finally renderer.close()
     }
   }
 
@@ -232,14 +235,11 @@ class InMemoryLeaseSpec extends AnyFlatSpec with Matchers {
     val reports = new Reports
     val service = InMemoryLease.open[Future](store, settings, new Timer, reporter = reports)(using effect).toOption.get
     close = () => service.close()
-    val client = store.client[Future]
-    def send(c: Command): Result = await(client.commit(await(client.admit(c)).toOption.get))
-    val token = send(Reserve(Qsid.of("device", "race").viewKey)).asInstanceOf[Reserved].render
-    send(Publish(token, Vector[Byte](1), Millis(4))) shouldBe Published(token.page)
+    val page = render(service, "race")
     watch = true
-    await(service.claim(token.page, keep)(_ => fail("stale setup"))) shouldBe Left(Rejection.Lost)
+    await(service.claim(page, keep)(_ => fail("stale setup"))) shouldBe Left(Rejection.Lost)
     val next = InMemoryLease.open[Future](store, settings, new Timer, reporter = reports).toOption.get
-    await(next.recover(token.page, Discard)(_ => Future.unit)) shouldBe Right(())
+    await(next.recover(page, Discard)(_ => Future.unit)) shouldBe Right(())
     next.close()
   }
 

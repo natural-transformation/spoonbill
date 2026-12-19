@@ -125,7 +125,8 @@ final class PostgresRemoteOwnershipSpec extends AnyFlatSpec with Matchers {
 
     def send(command: Command): Result = peer.commit(peer.admit(command).fold(e => fail(e.toString), identity))
     def fresh(name: String, freshFor: Millis = Millis(50)): PageRef = {
-      val token = send(Reserve(Qsid.of("device", name).viewKey)).asInstanceOf[Reserved].render
+      val epoch = await(lease.registration)
+      val token = send(Reserve(epoch, Qsid.of("device", name).viewKey)).asInstanceOf[Reserved].render
       send(Publish(token, Vector[Byte](1), freshFor)) shouldBe Published(token.page)
       token.page
     }

@@ -36,7 +36,7 @@ final class PostgresStateProcessSpec extends AnyFlatSpec with Matchers {
       def send(command: Command): Result = repo.commit(queue(command))
 
       val lease = send(Register(InstanceId(UUID.randomUUID()))).asInstanceOf[Registered].lease
-      val token = send(Reserve(Qsid.of("device", "page").viewKey)).asInstanceOf[Reserved].render
+      val token = send(Reserve(lease, Qsid.of("device", "page").viewKey)).asInstanceOf[Reserved].render
       send(Publish(token, Vector[Byte](1), Millis(5))) shouldBe Published(token.page)
       val claim = send(Claim(lease, token.page, Discard)).asInstanceOf[Claimed]
       val edit = Vector[Byte](2)

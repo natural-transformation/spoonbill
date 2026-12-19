@@ -46,12 +46,12 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
       case Registered(lease) => lease
       case result            => fail(s"Registration failed: $result")
     }
-    private def reserve(view: ViewKey = pageKey): RenderToken = repo.send(Reserve(view)) match {
+    private def reserve(lease: Lease, view: ViewKey = pageKey): RenderToken = repo.send(Reserve(lease, view)) match {
       case Reserved(token) => token
       case result          => fail(s"Reservation failed: $result")
     }
-    private def publish(view: ViewKey = pageKey): PageRef = {
-      val token = repo.reserve(view)
+    private def publish(lease: Lease, view: ViewKey = pageKey): PageRef = {
+      val token = repo.reserve(lease, view)
       repo.send(Publish(token, initial, Millis(4))) shouldBe Published(token.page)
       token.page
     }
@@ -67,8 +67,8 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
     val db  = open(limits)
     val before = old.first.register()
     val after  = db.first.register()
-    val past   = old.first.publish()
-    val page   = db.first.publish()
+    val past   = old.first.publish(before)
+    val page   = db.first.publish(after)
     val previous = old.first.queue(Claim(before, past, Discard))
     val current  = db.first.queue(Claim(after, page, Discard))
     // Both stores followed the same sequence, including the same instance and page keys.
@@ -76,6 +76,7 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
     db.second.commit(previous) shouldBe Unknown
     db.second.resolve(current) shouldBe Pending
     db.second.send(Renew(before)) shouldBe Rejected(Rejection.Lost)
+    db.second.send(Reserve(before, other)) shouldBe Rejected(Rejection.Lost)
     db.second.send(Claim(after, past, Discard)) shouldBe Rejected(Rejection.Stale)
     db.at(4)
     db.second.send(Expire(ExpiryCandidate.Fresh(past, 4))) shouldBe Rejected(Rejection.Stale)
@@ -86,24 +87,24 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
     val policy = limits.copy(commitWithin = Millis(3), retryFor = Millis(4), operations = 3)
     val db = open(policy)
     db.second.limits shouldBe policy
-    val applied   = db.first.queue(Register(service))
-    val cancelled = db.first.queue(Reserve(pageKey))
-    val delayed   = db.first.queue(Reserve(other))
+    val applied    = db.first.queue(Register(service))
     val registered = db.first.commit(applied)
-    registered shouldBe a[Registered]
+    val lease      = registered.asInstanceOf[Registered].lease
+    val cancelled  = db.first.queue(Reserve(lease, pageKey))
+    val delayed    = db.first.queue(Reserve(lease, other))
     db.second.cancel(cancelled) shouldBe Rejected(Rejection.Cancelled)
     db.at(2)
     db.second.resolve(delayed) shouldBe Pending
     db.at(3)
     db.first.commit(delayed) shouldBe Rejected(Rejection.Expired)
     db.at(6)
-    db.first.admit(Reserve(other)) shouldBe Left(Rejection.Capacity)
+    db.first.admit(Reserve(lease, other)) shouldBe Left(Rejection.Capacity)
     db.second.commit(applied) shouldBe registered
     db.second.commit(cancelled) shouldBe Rejected(Rejection.Cancelled)
     db.second.cancel(delayed) shouldBe Rejected(Rejection.Expired)
     db.at(7)
-    db.first.reserve(other)
-    db.first.reserve(pageKey)
+    db.first.reserve(lease, other)
+    db.first.reserve(lease, pageKey)
     List(applied, cancelled, delayed).foreach { id =>
       db.second.resolve(id) shouldBe Unknown
       db.second.commit(id) shouldBe Unknown
@@ -113,19 +114,20 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
 
   it should "preserve a conflict after the conflicting page has disappeared" in {
     val db = open(limits)
-    val token = db.first.reserve()
-    val conflict = db.second.queue(Reserve(pageKey))
+    val lease = db.first.register()
+    val token = db.first.reserve(lease)
+    val conflict = db.second.queue(Reserve(lease, pageKey))
     db.second.commit(conflict) shouldBe Rejected(Rejection.Conflict)
     db.first.send(Abort(token)) shouldBe Released
     db.first.commit(conflict) shouldBe Rejected(Rejection.Conflict)
-    db.second.reserve().page should not be token.page
+    db.second.reserve(lease).page should not be token.page
   }
 
   "A render reservation" should "survive contention, late abort and stale expiry after another service claims it" in {
     val db     = open(limits)
     val lease  = db.second.register()
-    val render = db.first.reserve()
-    db.second.send(Reserve(pageKey)) shouldBe Rejected(Rejection.Conflict)
+    val render = db.first.reserve(db.first.register(InstanceId(new UUID(0, 2))))
+    db.second.send(Reserve(lease, pageKey)) shouldBe Rejected(Rejection.Conflict)
     val abort = db.first.queue(Abort(render))
     db.at(3)
     db.first.send(Publish(render, initial, Millis(4))) shouldBe Published(render.page)
@@ -137,24 +139,101 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
     db.first.read(owner, None) shouldBe ReadResult.Snapshot(revision, Map(Id.TopLevel -> initial))
   }
 
+  it should "fence both commits at lease expiry and allow exact cleanup after a stable restart" in {
+    val db    = open(limits)
+    val old   = db.first.register()
+    db.at(8)
+    val token   = db.first.reserve(old)
+    val reserve = db.first.queue(Reserve(old, other))
+    val publish = db.first.queue(Publish(token, edit, Millis(4)))
+    db.at(10) // The reservation itself lasts until 13.
+    db.second.commit(reserve) shouldBe Rejected(Rejection.Lost)
+    db.second.commit(publish) shouldBe Rejected(Rejection.Lost)
+    val next = db.second.register()
+    db.second.reserve(next, other)
+    db.second.resolve(token.reservation) shouldBe Reserved(token)
+    db.first.commit(publish) shouldBe Rejected(Rejection.Lost)
+    db.first.send(Publish(token, edit, Millis(4))) shouldBe Rejected(Rejection.Lost)
+    db.second.send(Publish(token.copy(lease = next), edit, Millis(4))) shouldBe Rejected(Rejection.Stale)
+    db.second.send(Abort(token.copy(lease = next))) shouldBe Rejected(Rejection.Stale)
+    db.first.send(Abort(token)) shouldBe Released
+    val page = db.second.publish(next)
+    db.first.send(Abort(token)) shouldBe Rejected(Rejection.Stale)
+    val (owner, revision) = claimed(db.second.send(Claim(next, page, Discard)))
+    db.first.read(owner, None) shouldBe ReadResult.Snapshot(revision, Map(Id.TopLevel -> initial))
+  }
+
+  it should "reject a substituted live lease, instance or reservation without consuming the render" in {
+    val db    = open(limits)
+    val lease = db.first.register()
+    val peer  = db.second.register(InstanceId(new UUID(0, 2)))
+    val token = db.first.reserve(lease)
+    val wrong = lease.copy(instance = peer.instance)
+    db.second.send(Reserve(wrong, other)) shouldBe Rejected(Rejection.Lost)
+    db.second.send(Publish(token.copy(lease = wrong), edit, Millis(4))) shouldBe Rejected(Rejection.Lost)
+    val another = db.second.reserve(peer, other)
+    for (bad <- List(token.copy(lease = peer), token.copy(reservation = another.reservation))) {
+      db.second.send(Publish(bad, edit, Millis(4))) shouldBe Rejected(Rejection.Stale)
+      db.second.send(Abort(bad)) shouldBe Rejected(Rejection.Stale)
+    }
+    db.second.send(Abort(token.copy(lease = wrong))) shouldBe Rejected(Rejection.Stale)
+    db.first.send(Publish(token, initial, Millis(4))) shouldBe Published(token.page)
+  }
+
+  it should "publish under a renewed epoch after the reservation receipt expires and detach the fresh page" in {
+    val db = open(limits.copy(commitWithin = Millis(1), retryFor = Millis(1), renderFor = Millis(15)))
+    val lease = db.first.register()
+    val token = db.first.reserve(lease)
+    db.at(3)
+    db.second.resolve(token.reservation) shouldBe Unknown
+    db.first.send(Renew(lease)) shouldBe Renewed
+    db.at(12)
+    val publish = db.first.queue(Publish(token, initial, Millis(4)))
+    db.first.commit(publish) shouldBe Published(token.page)
+    db.at(13)
+    val next = db.second.register()
+    db.second.cancel(publish) shouldBe Published(token.page)
+    db.second.expiredCandidates(1) shouldBe empty
+    val (owner, revision) = claimed(db.second.send(Claim(next, token.page, Discard)))
+    db.first.read(owner, None) shouldBe ReadResult.Snapshot(revision, Map(Id.TopLevel -> initial))
+  }
+
+  it should "sweep an abandoned render only at its setup deadline and with the original epoch" in {
+    val db = open(limits)
+    val lease = db.first.register()
+    db.at(8)
+    val token = db.first.reserve(lease)
+    db.at(10)
+    val next = db.second.register()
+    db.second.expiredCandidates(1) shouldBe empty
+    db.at(13)
+    val due = ExpiryCandidate.Rendering(token, 13)
+    db.second.expiredCandidates(1) shouldBe List(due)
+    db.second.send(Expire(ExpiryCandidate.Rendering(token.copy(lease = next), 13))) shouldBe Rejected(Rejection.Stale)
+    db.second.send(Expire(due)) shouldBe Released
+    db.second.reserve(next).page should not be token.page
+  }
+
   it should "reject a delayed publish if abort won and the same key was rendered again" in {
     val db      = open(limits)
-    val render  = db.first.reserve()
+    val lease   = db.first.register()
+    val render  = db.first.reserve(lease)
     val publish = db.first.queue(Publish(render, edit, Millis(4)))
     db.second.send(Abort(render)) shouldBe Released
-    val page = db.second.publish()
+    val page = db.second.publish(lease)
     page.generation should not be render.page.generation
     db.first.commit(publish) shouldBe Rejected(Rejection.Stale)
-    val (owner, revision) = claimed(db.second.send(Claim(db.second.register(), page, Discard)))
+    val (owner, revision) = claimed(db.second.send(Claim(lease, page, Discard)))
     db.second.read(owner, None) shouldBe ReadResult.Snapshot(revision, Map(Id.TopLevel -> initial))
   }
 
   it should "let the next render publish despite a delayed abort for the same key" in {
     val db    = open(limits)
-    val old   = db.first.reserve()
+    val lease = db.first.register()
+    val old   = db.first.reserve(lease)
     val abort = db.first.queue(Abort(old))
     db.second.send(Abort(old)) shouldBe Released
-    val next = db.second.reserve()
+    val next = db.second.reserve(lease)
     db.first.commit(abort) shouldBe Rejected(Rejection.Stale)
     db.second.send(Publish(next, initial, Millis(4))) shouldBe Published(next.page)
   }
@@ -162,7 +241,7 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
   it should "reject a claim before publication and a recovery while the page is fresh" in {
     val db     = open(limits)
     val lease  = db.second.register()
-    val render = db.first.reserve()
+    val render = db.first.reserve(lease)
     db.second.send(Claim(lease, render.page, Discard)) shouldBe Rejected(Rejection.NotFresh)
     db.first.send(Publish(render, initial, Millis(4))) shouldBe Published(render.page)
     db.second.send(Recover(lease, render.page, Discard)) shouldBe Rejected(Rejection.NotRetained)
@@ -171,9 +250,10 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
 
   it should "reject expiry for a replaced reservation even when both deadlines match" in {
     val db  = open(limits)
-    val old = db.first.reserve()
+    val lease = db.first.register()
+    val old = db.first.reserve(lease)
     db.first.send(Abort(old)) shouldBe Released
-    val next = db.second.reserve()
+    val next = db.second.reserve(lease)
     db.at(5)
     db.first.send(Expire(ExpiryCandidate.Rendering(old, 5))) shouldBe Rejected(Rejection.Stale)
     db.second.send(Expire(ExpiryCandidate.Rendering(next, 5))) shouldBe Released
@@ -182,14 +262,14 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
   "Fresh expiry" should "win at equality and reject old tabs and duplicate sweeps after key reuse" in {
     val db    = open(limits)
     val lease = db.second.register()
-    val page  = db.first.publish()
+    val page  = db.first.publish(lease)
     val claim = db.second.queue(Claim(lease, page, Discard))
     db.at(4)
     db.second.commit(claim) shouldBe Rejected(Rejection.Expired)
     val expiry = Expire(db.first.expiredCandidates(1).head)
     val late   = db.first.queue(expiry)
     db.second.send(expiry) shouldBe Released
-    val next = db.second.publish()
+    val next = db.second.publish(lease)
     next.generation should not be page.generation
     db.first.commit(late) shouldBe Rejected(Rejection.Stale)
     db.first.send(Claim(lease, page, Discard)) shouldBe Rejected(Rejection.Stale)
@@ -198,9 +278,10 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
 
   it should "recheck the generation and deadline of a fresh candidate even when its key is due" in {
     val db = open(limits)
-    val old = db.first.reserve()
+    val lease = db.first.register()
+    val old = db.first.reserve(lease)
     db.first.send(Abort(old)) shouldBe Released
-    val page = db.second.publish()
+    val page = db.second.publish(lease)
     db.first.send(Expire(ExpiryCandidate.Fresh(page, 4))) shouldBe Rejected(Rejection.Stale)
     db.at(4)
     db.first.send(Expire(ExpiryCandidate.Fresh(old.page, 4))) shouldBe Rejected(Rejection.Stale)
@@ -210,33 +291,45 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
 
   it should "expire a stalled reservation at the setup deadline and bound each batch" in {
     val db = open(limits)
-    val render = db.first.reserve()
-    db.second.reserve(other)
+    val lease = db.first.register()
+    val render = db.first.reserve(lease)
+    db.second.reserve(lease, other)
     db.at(5)
     db.first.send(Publish(render, initial, Millis(1))) shouldBe Rejected(Rejection.Expired)
     db.first.expiredCandidates(1).size shouldBe 1
     db.first.expiredCandidates(2).foreach(c => db.second.send(Expire(c)) shouldBe Released)
     db.first.expiredCandidates(2) shouldBe empty
-    db.first.reserve().page should not be render.page
+    db.first.reserve(lease).page should not be render.page
   }
 
   it should "return the earliest deadline first when a sweep has room for only one page" in {
     val db = open(limits)
-    val later = db.first.reserve(other)
-    val earlier = db.second.publish()
+    val lease = db.first.register()
+    val later = db.first.reserve(lease, other)
+    val earlier = db.second.publish(lease)
     db.at(5)
     db.first.expiredCandidates(1) shouldBe List(ExpiryCandidate.Fresh(earlier, 4))
     db.first.send(Expire(ExpiryCandidate.Fresh(earlier, 4))) shouldBe Released
     db.second.expiredCandidates(1) shouldBe List(ExpiryCandidate.Rendering(later, 5))
   }
 
+  it should "order unclaimed pages by generation at equal deadlines even when a render has an epoch" in {
+    val db     = open(limits.copy(renderFor = Millis(4)))
+    val lease  = db.first.register()
+    val fresh  = db.first.publish(lease)
+    val render = db.first.reserve(lease, other)
+    db.at(4)
+    db.second.expiredCandidates(1) shouldBe List(ExpiryCandidate.Fresh(fresh, 4))
+    db.second.expiredCandidates(2) shouldBe List(ExpiryCandidate.Fresh(fresh, 4), ExpiryCandidate.Rendering(render, 4))
+  }
+
   "An instance lease" should "reject claims and recoveries that commit at lease expiry before any sweep" in {
     val db    = open(limits)
     val lease = db.first.register()
-    val (owner, _) = claimed(db.first.send(Claim(lease, db.first.publish(), Discard)))
+    val (owner, _) = claimed(db.first.send(Claim(lease, db.first.publish(lease), Discard)))
     db.at(9)
     db.first.send(Release(owner, keep)) shouldBe Released
-    val fresh   = db.first.publish(other)
+    val fresh   = db.first.publish(lease, other)
     val claim   = db.first.queue(Claim(lease, fresh, Discard))
     val recover = db.first.queue(Recover(lease, owner.page, Discard))
     db.at(10) // Both pages remain available until 13.
@@ -250,7 +343,7 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
   it should "reject a delayed discard at lease expiry and apply the crash policy" in {
     val db    = open(limits)
     val lease = db.first.register()
-    val page  = db.first.publish()
+    val page  = db.first.publish(lease)
     val (owner, _) = claimed(db.first.send(Claim(lease, page, keep)))
     val discard = db.first.queue(Release(owner, Discard))
     db.at(10)
@@ -263,7 +356,7 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
   it should "reject an exact owner expiry hint until the lease deadline" in {
     val db = open(limits)
     val lease = db.first.register()
-    val (owner, revision) = claimed(db.first.send(Claim(lease, db.first.publish(), Discard)))
+    val (owner, revision) = claimed(db.first.send(Claim(lease, db.first.publish(lease), Discard)))
     val hint = Expire(ExpiryCandidate.Owned(owner, revision, 10))
     db.at(9)
     db.second.send(hint) shouldBe Rejected(Rejection.Stale)
@@ -275,14 +368,14 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
   it should "exclude a stable restart until expiry and a different instance from the live view" in {
     val db    = open(limits)
     val lease = db.first.register()
-    val page  = db.first.publish()
+    val page  = db.first.publish(lease)
     val (owner, revision) = claimed(db.first.send(Claim(lease, page, keep)))
-    val (discarded, _)    = claimed(db.first.send(Claim(lease, db.first.publish(other), Discard)))
+    val (discarded, _)    = claimed(db.first.send(Claim(lease, db.first.publish(lease, other), Discard)))
     db.at(9)
     db.second.send(Register(service)) shouldBe Rejected(Rejection.AlreadyActive)
     val replacement = db.second.register(InstanceId(new UUID(0, 2)))
     db.second.send(Claim(replacement, page, Discard)) shouldBe Rejected(Rejection.AlreadyOwned)
-    val independent = db.second.publish(Qsid.of("device", "new").viewKey)
+    val independent = db.second.publish(replacement, Qsid.of("device", "new").viewKey)
     claimed(db.second.send(Claim(replacement, independent, Discard)))._1.lease shouldBe replacement
     val renewal = db.first.queue(Renew(lease))
     val write   = db.first.queue(Write(owner, revision, Id.TopLevel, edit))
@@ -305,7 +398,7 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
   it should "count crash retention from lease expiry even when a sweep is late" in {
     val db    = open(limits)
     val lease = db.first.register()
-    val page  = db.first.publish()
+    val page  = db.first.publish(lease)
     claimed(db.first.send(Claim(lease, page, keep)))
     db.at(13)
     val next = db.second.register()
@@ -317,18 +410,18 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
   it should "free the key in one sweep when crash retention has already elapsed" in {
     val db = open(limits)
     val lease = db.first.register()
-    val page = db.first.publish()
+    val page = db.first.publish(lease)
     claimed(db.first.send(Claim(lease, page, keep)))
     db.at(14) // Lease expiry at 10 plus four milliseconds of retention.
     db.second.send(Expire(db.second.expiredCandidates(1).head)) shouldBe Released
     db.first.expiredCandidates(1) shouldBe empty
-    db.first.reserve().page should not be page
+    db.first.reserve(db.first.register()).page should not be page
   }
 
   it should "reject a sweep for the previous owner even when the new lease has expired" in {
     val db    = open(limits)
     val lease = db.first.register()
-    val page  = db.first.publish()
+    val page  = db.first.publish(lease)
     claimed(db.first.send(Claim(lease, page, keep)))
     db.at(10)
     val expiry = Expire(db.first.expiredCandidates(1).head)
@@ -345,8 +438,8 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
   it should "renew other views without changing their revisions or renewing again on a lost reply" in {
     val db    = open(limits)
     val lease = db.first.register()
-    val claim = db.first.queue(Claim(lease, db.first.publish(), Discard))
-    val (live, revision) = claimed(db.first.send(Claim(lease, db.first.publish(other), Discard)))
+    val claim = db.first.queue(Claim(lease, db.first.publish(lease), Discard))
+    val (live, revision) = claimed(db.first.send(Claim(lease, db.first.publish(lease, other), Discard)))
     db.first.commit(claim) // Caller cancels before it receives the committed acquisition.
     val resolved = db.second.resolve(claim)
     db.second.cancel(claim) shouldBe resolved
@@ -369,7 +462,7 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
   "View ownership" should "fence a stalled write after release and recovery within one epoch" in {
     val db    = open(limits)
     val lease = db.first.register()
-    val page  = db.first.publish()
+    val page  = db.first.publish(lease)
     val (old, revision) = claimed(db.first.send(Claim(lease, page, Discard)))
     val pending = db.first.queue(Write(old, revision, Id.TopLevel, edit))
     db.second.send(Release(old, keep)) shouldBe Released
@@ -385,7 +478,7 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
   it should "reset children only at a successful root-only recovery and never on replay" in {
     val db = open(limits.copy(nodesPerPage = 2, bytesPerPage = 3))
     val lease = db.first.register()
-    val page = db.first.publish()
+    val page = db.first.publish(lease)
     val child = Id("1_2")
     val (first, original) = claimed(db.first.send(Claim(lease, page, keep)))
     db.first.send(Write(first, original, child, edit)) shouldBe Changed(original + 1)
@@ -415,7 +508,7 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
   it should "refuse an earlier recovery after a second retirement of the same page with no intervening edit" in {
     val db    = open(limits)
     val lease = db.first.register()
-    val page  = db.first.publish()
+    val page  = db.first.publish(lease)
     val (first, revision) = claimed(db.first.send(Claim(lease, page, keep)))
     db.first.send(Release(first, keep)) shouldBe Released
     val late = db.first.queue(Recover(lease, page, keep))
@@ -434,11 +527,11 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
   it should "preserve a new generation across both a late release and a replay of the first release" in {
     val db    = open(limits)
     val lease = db.first.register()
-    val (old, _) = claimed(db.first.send(Claim(lease, db.first.publish(), Discard)))
+    val (old, _) = claimed(db.first.send(Claim(lease, db.first.publish(lease), Discard)))
     val first = db.first.queue(Release(old, Discard))
     val late  = db.second.queue(Release(old, Discard))
     db.first.commit(first) shouldBe Released
-    val (next, revision) = claimed(db.second.send(Claim(lease, db.second.publish(), Discard)))
+    val (next, revision) = claimed(db.second.send(Claim(lease, db.second.publish(lease), Discard)))
     next.page.generation should not be old.page.generation
     db.second.commit(late) shouldBe Rejected(Rejection.Lost)
     db.second.commit(first) shouldBe Released
@@ -448,7 +541,7 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
   it should "retain a committed edit when its reply is lost and release was already submitted" in {
     val db    = open(limits)
     val lease = db.first.register()
-    val page  = db.first.publish()
+    val page  = db.first.publish(lease)
     val (old, revision) = claimed(db.first.send(Claim(lease, page, Discard)))
     val write   = db.first.queue(Write(old, revision, Id.TopLevel, edit))
     val release = db.second.queue(Release(old, keep))
@@ -464,7 +557,7 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
   it should "reject a stale delete, keep historical reads immutable and distinguish empty from missing" in {
     val db    = open(limits)
     val lease = db.first.register()
-    val (owner, revision) = claimed(db.first.send(Claim(lease, db.first.publish(), Discard)))
+    val (owner, revision) = claimed(db.first.send(Claim(lease, db.first.publish(lease), Discard)))
     val earlier = db.first.read(owner, None)
     val delete  = db.first.queue(Delete(owner, revision, Id.TopLevel))
     db.second.send(Write(owner, revision, Id.TopLevel, edit)) shouldBe Changed(revision + 1)
@@ -481,10 +574,10 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
     val db = open(limits.copy(instances = 1, unclaimed = 1, views = 1))
     val lease = db.first.register()
     db.second.send(Register(InstanceId(new UUID(0, 2)))) shouldBe Rejected(Rejection.Capacity)
-    val page = db.first.publish()
-    db.second.send(Reserve(other)) shouldBe Rejected(Rejection.Capacity)
+    val page = db.first.publish(lease)
+    db.second.send(Reserve(lease, other)) shouldBe Rejected(Rejection.Capacity)
     val (owner, _) = claimed(db.first.send(Claim(lease, page, keep)))
-    val fresh = db.second.publish(other)
+    val fresh = db.second.publish(lease, other)
     db.first.send(Release(owner, keep)) shouldBe Released
     db.second.send(Claim(lease, fresh, Discard)) shouldBe Rejected(Rejection.Capacity)
     val (recovered, revision) = claimed(db.second.send(Recover(lease, page, keep)))
@@ -496,7 +589,7 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
   it should "keep the previous snapshot and revision on node or byte overflow" in {
     val db = open(limits.copy(nodesPerPage = 2, bytesPerPage = 3))
     val lease = db.first.register()
-    val (owner, rev) = claimed(db.first.send(Claim(lease, db.first.publish(), Discard)))
+    val (owner, rev) = claimed(db.first.send(Claim(lease, db.first.publish(lease), Discard)))
     val node = Id("1_2")
     db.first.admit(Write(owner, rev, node, initial ++ initial)) shouldBe Left(Rejection.Capacity)
     db.first.send(Write(owner, rev, node, initial)) shouldBe Rejected(Rejection.Capacity)

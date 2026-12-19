@@ -22,7 +22,7 @@ final class RemoteStateManagerInterruptionSpec extends RemoteOwnershipCancellati
     val store = new InMemoryStateRepository(policy, () => 0L)
     val lease = store.acquire(Register(InstanceId(UUID.randomUUID()))).asInstanceOf[Registered].lease
     val token = store.reserve(lease, Qsid.of("zio", "page").viewKey).asInstanceOf[Reserved].render
-    store.publish(lease, token, Vector[Byte](1), Millis(5)) shouldBe Published(token.page)
+    store.publish(token, Vector[Byte](1), Millis(5)) shouldBe Published(token.page)
     val claim = store.acquire(Claim(lease, token.page, Retention.Discard)).asInstanceOf[Claimed]
     val backend = store.client[Task]
     lazy val cell: RemoteStateManager[Task] = {
@@ -48,10 +48,11 @@ final class RemoteStateManagerInterruptionSpec extends RemoteOwnershipCancellati
     val checked = ZIO.scoped {
       for {
         registration <- send(Register(InstanceId(UUID.randomUUID())))
-        reserved <- send(Reserve(Qsid.of("zio", "page").viewKey))
+        lease = registration.asInstanceOf[Registered].lease
+        reserved <- send(Reserve(lease, Qsid.of("zio", "page").viewKey))
         token = reserved.asInstanceOf[Reserved].render
         _ <- send(Publish(token, Vector[Byte](1), Millis(5)))
-        claim <- send(Claim(registration.asInstanceOf[Registered].lease, token.page, Retention.Discard))
+        claim <- send(Claim(lease, token.page, Retention.Discard))
         local <- FiberRef.make("default")
         committed <- Promise.make[Nothing, (OperationId, String)]
         settling <- Promise.make[Nothing, Unit]

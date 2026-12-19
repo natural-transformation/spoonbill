@@ -37,7 +37,7 @@ class InMemoryStateRepositoryIOSpec extends AnyFlatSpec with Matchers {
     }
 
     val lease = send(Register(InstanceId(new UUID(0, 1)))).asInstanceOf[Registered].lease
-    val token = send(Reserve(Qsid.of("io", "page").viewKey)).asInstanceOf[Reserved].render
+    val token = send(Reserve(lease, Qsid.of("io", "page").viewKey)).asInstanceOf[Reserved].render
     send(Publish(token, Vector[Byte](1), Millis(5))) shouldBe Published(token.page)
     val claim = send(Claim(lease, token.page, Retention.Discard)).asInstanceOf[Claimed]
     val manager = store.manager[IO](claim.owner)

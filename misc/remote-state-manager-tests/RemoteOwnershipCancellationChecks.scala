@@ -112,7 +112,7 @@ abstract class RemoteOwnershipCancellationChecks[F[_]] extends AnyFlatSpec with 
       try {
         val epoch = await(lease.registration)
         val token = store.reserve(epoch, Qsid.of("device", "page").viewKey).asInstanceOf[Reserved].render
-        store.publish(epoch, token, Vector[Byte](1), Millis(5)) shouldBe Published(token.page)
+        store.publish(token, Vector[Byte](1), Millis(5)) shouldBe Published(token.page)
         val queued = Promise[Runnable]()
         val paused = ExecutionContext.fromExecutor(task => queued.success(task))
         val worker = if (phase == "before dispatch") paused else acquisitions

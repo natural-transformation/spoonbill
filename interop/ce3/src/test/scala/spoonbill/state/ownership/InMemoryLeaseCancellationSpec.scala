@@ -12,8 +12,6 @@ import spoonbill.cats.IO3Effect
 import spoonbill.effect.{Effect, Reporter}
 import spoonbill.state.{StateDeserializer, StateManager, StateSerializer}
 import StorageProtocol.*
-import StorageProtocol.Command.*
-import StorageProtocol.Result.*
 import StorageProtocol.Retention.Discard
 
 class InMemoryLeaseCancellationSpec extends AnyFlatSpec with Matchers {
@@ -33,14 +31,9 @@ class InMemoryLeaseCancellationSpec extends AnyFlatSpec with Matchers {
       }
     }
     val client = store.client[IO]
-    def send(command: Command): Result =
-      client.admit(command).flatMap(id => client.commit(id.toOption.get)).unsafeRunSync()
     val key = Qsid.of("io", "page").viewKey
-    lazy val token: RenderToken = {
-      val render = send(Reserve(key)).asInstanceOf[Reserved].render
-      send(Publish(render, Vector[Byte](1), Millis(5))) shouldBe Published(render.page)
-      render
-    }
+    def publish(service: InMemoryLease[IO]): PageRef =
+      service.renderLoaded(key, Millis(5))(IO.pure(1.toByte))((page, _) => IO.pure(page)).unsafeRunSync().toOption.get
     def open(effect: Effect[IO]): InMemoryLease[IO] =
       InMemoryLease.open[IO](store, InMemoryLease.Settings(Millis(3), 4), timer, reporter = Reporter.PrintReporter)(
         using effect
@@ -61,9 +54,10 @@ class InMemoryLeaseCancellationSpec extends AnyFlatSpec with Matchers {
     val first   = f.open(early)
     val next    = f.open(summon[Effect[IO]])
     try {
-      val cancelled = first.claim[Unit](f.token.page, Discard)(_ => IO.raiseError(new AssertionError("late setup")))
+      val page = f.publish(next)
+      val cancelled = first.claim[Unit](page, Discard)(_ => IO.raiseError(new AssertionError("late setup")))
       cancelled.unsafeRunSync() shouldBe Left(Rejection.Lost)
-      next.claim(f.token.page, Discard)(_.manager.read[Byte](Id.TopLevel)).unsafeRunSync() shouldBe
+      next.claim(page, Discard)(_.manager.read[Byte](Id.TopLevel)).unsafeRunSync() shouldBe
         Right(Some(1.toByte))
     } finally {
       first.close()
@@ -127,21 +121,21 @@ class InMemoryLeaseCancellationSpec extends AnyFlatSpec with Matchers {
 
   it should "release its retained view for immediate recovery on the same lease" in {
     val f       = new Fixture
-    val token   = f.token
     val service = f.open(summon[Effect[IO]])
     try {
+      val page = f.publish(service)
       val checked = for {
         local   <- IOLocal("default")
         entered <- Deferred[IO, (String, StateManager[IO])]
         _       <- local.set("request")
-        request <- service.claim(token.page, Retention.KeepFor(Millis(5))) { view =>
+        request <- service.claim(page, Retention.KeepFor(Millis(5))) { view =>
           view.manager.write(Id.TopLevel, 2.toByte) *>
             local.get.flatMap(context => entered.complete(context -> view.manager)) *>
             IO.never[Unit]
         }.start
         previous <- entered.get.guarantee(request.cancel)
         outcome  <- request.join
-        recovered <- service.recover(token.page, Retention.Discard) { next =>
+        recovered <- service.recover(page, Retention.Discard) { next =>
           previous._2.write(Id.TopLevel, 3.toByte).attempt.flatMap {
             case Left(error: InMemoryStateRepository.Rejected) if error.reason == Rejection.Lost =>
               next.manager.read[Byte](Id.TopLevel)
