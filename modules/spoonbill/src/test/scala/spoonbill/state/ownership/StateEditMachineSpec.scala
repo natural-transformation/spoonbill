@@ -116,6 +116,24 @@ class StateEditMachineSpec extends AnyFlatSpec with Matchers {
     retired.retry(first, edit, dispatchRejected = true) shouldBe Step(retired, lost)
   }
 
+  "Component retries" should "distinguish an unsent edit from a receipt, local cancellation or page limit" in {
+    val child = new Turn(component = true)
+    val active = idle.enter(child, false, 0).state.submit(child, edit).state
+    val capacity = Rejection.Capacity
+    unsent(child, capacity) shouldBe RetryComponent(capacity)
+    unsent(first, capacity) shouldBe Refused(capacity)
+    active.retry(child, edit, dispatchRejected = true).answer shouldBe Left(RetryComponent(capacity))
+    active.retry(child, edit).state.retry(child, edit, dispatchRejected = true).answer shouldBe uncertain
+    for (reason <- List(Rejection.Cancelled, Rejection.Expired)) {
+      val answer = Result.Rejected(reason)
+      active.answer(child, edit, answer, Map.empty).answer shouldBe Left(RetryComponent(reason))
+      active.answer(child, other, answer, Map.empty).answer shouldBe Left(Refused(Rejection.Cancelled))
+      submitted.answer(first, edit, answer, Map.empty).answer shouldBe Left(Refused(reason))
+    }
+    for (reason <- List(capacity, Rejection.Stale, Rejection.Lost))
+      active.answer(child, edit, Result.Rejected(reason), Map.empty).answer shouldBe Left(Refused(reason))
+  }
+
   it should "reject a wrapped successor both on commit and on reconciliation" in {
     val last = Submission(edit.id, Long.MaxValue)
     val active = initial(Long.MaxValue).enter(first, false, 0).state.submit(first, last).state

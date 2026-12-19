@@ -22,6 +22,7 @@ private[ownership] object StateEditMachine {
   }
   enum Failure {
     case Refused(reason: Rejection)
+    case RetryComponent(reason: Rejection)
     case Uncertain(id: OperationId)
     case InvalidSnapshot
   }
@@ -31,6 +32,18 @@ private[ownership] object StateEditMachine {
 
   import Phase.*
   import Failure.*
+
+  // Admission and first dispatch can hit a busy queue. Capacity at
+  // commit can mean that the page itself exceeds its configured limits.
+  def unsent(turn: Turn, reason: Rejection): Failure =
+    if (turn.component && reason == Rejection.Capacity) RetryComponent(reason) else Refused(reason)
+
+  // Cancelled here is a store receipt. A local finalizer can also report
+  // Cancelled after a successful commit and must never trigger resubmission.
+  def rejected(turn: Turn, reason: Rejection): Failure = reason match {
+    case Rejection.Expired | Rejection.Cancelled if turn.component => RetryComponent(reason)
+    case _ => Refused(reason)
+  }
 
   def initial(revision: Long): State = State(Idle, Vector.empty, revision, None)
 
@@ -122,7 +135,7 @@ private[ownership] object StateEditMachine {
     def retry(turn: Turn, edit: Submission, dispatchRejected: Boolean = false): Step[Unit] = phase match {
       // Only a refused first dispatch proves there was no commit to reconcile.
       case Committing(`turn`, `edit`, false) if dispatchRejected =>
-        Step(copy(phase = Editing(turn)), Left(Refused(Rejection.Capacity)))
+        Step(copy(phase = Editing(turn)), Left(unsent(turn, Rejection.Capacity)))
       case Committing(`turn`, `edit`, false) =>
         Step(copy(phase = Committing(turn, edit, retried = true)), Right(()))
       case Committing(`turn`, `edit`, true) => Step(this, Left(Uncertain(edit.id)))
@@ -138,7 +151,7 @@ private[ownership] object StateEditMachine {
           case Result.Rejected(Rejection.Lost) =>
             val lost = Refused(Rejection.Lost)
             close(Retired, lost, Left(lost))
-          case Result.Rejected(reason) => Step(settled, Left(Refused(reason)))
+          case Result.Rejected(reason) if reason != null => Step(settled, Left(rejected(turn, reason)))
           case _ => Step(this, Left(Uncertain(edit.id)))
         }
       case _ => Step(this, access.flatMap(_ => Left(Refused(Rejection.Cancelled))))

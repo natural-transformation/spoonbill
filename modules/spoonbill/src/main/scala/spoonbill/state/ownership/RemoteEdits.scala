@@ -15,42 +15,50 @@ private[ownership] final class RemoteEdits[F[_]](
   lease: RemoteLease, budget: Millis, maximum: Int
 )(using F: Effect[F]) {
   private val deadlines = mutable.LinkedHashMap.empty[Watch, Long]
-  private val retries = mutable.Set.empty[Lookup]
+  private val retries = mutable.LinkedHashSet.empty[Watch]
 
-  private sealed abstract class Watch(val drain: Drain)
-  private final class Job(
-    view: Drain, val run: () => F[Unit], val deleting: Boolean, val complete: Effect.Promise[Unit]
-  ) extends Watch(view)
-  private final class Lookup(
-    view: Drain, val pending: () => Boolean, val run: () => F[Result]
-  ) extends Watch(view) {
+  private sealed abstract class Watch(val drain: Drain) {
     var failure = Option.empty[Throwable]
   }
+  private final class Job(
+    view: Drain, val run: () => F[Unit], val deleting: Boolean, val complete: Effect.Promise[Unit]
+  ) extends Watch(view) {
+    // A delayed callback from an earlier attempt cannot finish a retry.
+    var running = Option.empty[AnyRef]
+  }
+  private final class Lookup(
+    view: Drain, val pending: () => Boolean, val run: () => F[Result]
+  ) extends Watch(view)
 
   def check(now: Long, tick: Boolean): List[() => Unit] = {
     def due(start: Long): Boolean = now - start < 0 || now - start >= budget.value * 1000000
-    val expired = List.newBuilder[() => Unit]
+    val actions = List.newBuilder[() => Unit]
     while (deadlines.headOption.exists(pair => due(pair._2))) {
       val watch = deadlines.head._1
       watch match {
         // The cell publishes a receipt before the effect runtime invokes
         // the observer. That delivery gap cannot expire a settled edit.
         case lookup: Lookup if !lookup.pending() => lookup.drain.forgetLookup()
+        // A baseline still awaiting a retry has no unanswered submission.
+        // Return its last refusal and allow a later render to load it.
+        case job: Job if !job.deleting && job.running.isEmpty && job.failure.isDefined =>
+          val finish = job.drain.finish(job, now, Left(job.failure.get))
+          actions += (() => async(finish()))
         case _ =>
           val error = new TimeoutException(s"Remote view edit unresolved after ${budget.value} ms")
-          watch match {
-            case lookup: Lookup => lookup.failure.foreach(error.initCause)
-            case _ => ()
-          }
+          watch.failure.foreach(error.initCause)
           // Fencing detaches both watches and every queued component.
-          expired += watch.drain.fence(now, error)
+          actions += watch.drain.fence(now, error)
       }
     }
     if (tick && retries.nonEmpty) {
-      retries.foreach(lookup => expired += (() => lookup.drain.attempt(lookup)))
+      retries.foreach {
+        case lookup: Lookup => actions += (() => lookup.drain.attempt(lookup))
+        case job: Job => actions += (() => job.drain.dispatch(job))
+      }
       retries.clear()
     }
-    expired.result()
+    actions.result()
   }
 
   private def async(body: => Unit): Unit = ExecutionContext.global.execute(() => body)
@@ -102,31 +110,49 @@ private[ownership] final class RemoteEdits[F[_]](
 
     private def schedule(job: Job, now: Long): () => Unit = {
       deadlines.update(job, now)
-      () => async {
-        if (lease.within((_, _) => jobs.headOption.contains(job)).contains(true)) {
-          try F.runAsync(F.delayAsync(job.run()))(result => completed(job, result))
-          catch { case NonFatal(error) => completed(job, Left(error)) }
-        }
+      () => dispatch(job)
+    }
+
+    private[RemoteEdits] def dispatch(job: Job): Unit = async {
+      val attempt = new Object
+      val start = lease.within { (_, _) =>
+        val ready = jobs.headOption.contains(job) && job.running.isEmpty
+        if (ready) job.running = Some(attempt)
+        ready
+      }
+      if (start.contains(true)) {
+        try F.runAsync(F.delayAsync(job.run()))(result => completed(job, attempt, result))
+        catch { case NonFatal(error) => completed(job, attempt, Left(error)) }
       }
     }
 
-    private def completed(job: Job, answer: Either[Throwable, Unit]): Unit =
+    private def completed(job: Job, attempt: AnyRef, answer: Either[Throwable, Unit]): Unit =
       lease.within { (_, now) =>
-        Option.when(jobs.headOption.contains(job)) {
+        Option.when(jobs.headOption.contains(job) && job.running.contains(attempt)) {
+          job.running = None
           answer match {
+            // Only the cell knows that this edit did not apply. A guard
+            // or serializer can throw a Rejected of its own.
+            case Left(retry: RemoteStateManager.RetryComponent) =>
+              job.failure = Some(retry.refusal)
+              retries.add(job)
+              () => ()
             case Left(error) if job.deleting => fence(now, error)
-            // A definitive loader failure still permits a later refresh.
-            case _ =>
-              deadlines.remove(job)
-              jobs.dequeue()
-              val next = jobs.headOption.map(schedule(_, now))
-              () => {
-                next.foreach(_())
-                job.complete(answer)
-              }
+            case _ => finish(job, now, answer)
           }
         }
       }.flatten.foreach(_())
+
+    private[RemoteEdits] def finish(job: Job, now: Long, answer: Either[Throwable, Unit]): () => Unit = {
+      deadlines.remove(job)
+      retries.remove(job)
+      jobs.dequeue()
+      val next = jobs.headOption.map(schedule(_, now))
+      () => {
+        next.foreach(_())
+        job.complete(answer)
+      }
+    }
 
     def resolve(pending: () => Boolean, run: () => F[Result]): Unit = {
       val work = new Lookup(this, pending, run)
@@ -181,7 +207,7 @@ private[ownership] final class RemoteEdits[F[_]](
       val error = failure.getOrElse(new StateRepository.Rejected(Rejection.Lost))
       closed = Some(error)
       forgetLookup()
-      jobs.headOption.foreach(deadlines.remove)
+      jobs.headOption.foreach { job => deadlines.remove(job); retries.remove(job) }
       val pending = jobs.dequeueAll(_ => true)
       val report = onFailure
       onFailure = None

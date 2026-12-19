@@ -5,7 +5,7 @@ package spoonbill.internal
  * checks retain their existing interpreter monitor and effect boundaries.
  */
 private[internal] object FrontendConnectionMachine {
-  enum Status   { case Live, Replacing, Closed, ClosedReplacing    }
+  enum Status   { case Live, Reloading, Replacing, Closed, ClosedReplacing }
   enum View     { case Unpublished; case Published(revision: Long) }
   enum Revision { case Current, Obsolete, Denied                   }
   /**
@@ -28,6 +28,7 @@ private[internal] object FrontendConnectionMachine {
   def closed(state: State): Boolean    = state.status == Status.Closed || state.status == Status.ClosedReplacing
   def replacing(state: State): Boolean = state.status == Status.Replacing || state.status == Status.ClosedReplacing
   def live(state: State): Boolean      = state.status == Status.Live
+  def reloading(state: State): Boolean = state.status == Status.Reloading
 
   /** Whether the view starts application work: it is live and was not retired. */
   def admitsWork(state: State): Boolean = live(state) && !state.retired
@@ -35,8 +36,13 @@ private[internal] object FrontendConnectionMachine {
   /** The code review of 2026-11-24: a retired view runs no callback or timer. */
   def retire(state: State): State = if (state.retired) state else state.copy(retired = true)
 
+  /** Only the plain socket needs its output open for a reload after losing storage. */
+  def storageFailed(state: State, guarded: Boolean, resumes: Boolean): State =
+    if (guarded || resumes || !live(state)) retire(state)
+    else state.copy(status = Status.Reloading, retired = true)
+
   def close(state: State): State = state.status match {
-    case Status.Live      => state.copy(status = Status.Closed)
+    case Status.Live | Status.Reloading => state.copy(status = Status.Closed)
     case Status.Replacing => state.copy(status = Status.ClosedReplacing)
     case _                => state
   }

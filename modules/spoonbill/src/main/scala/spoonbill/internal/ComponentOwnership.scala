@@ -48,7 +48,13 @@ private[spoonbill] final class ComponentOwnership[F[_]: Effect](
   // writes just as large as the burst of deletes that opened them.
   def writeLoaded[T: StateSerializer](address: Id, value: T): F[Unit] = storage.componentEdits match {
     case Some(edits) if address != Id.TopLevel =>
-      Effect[F].promise(callback => edits.enqueue(storage.writeComponent(address, value), deleting = false)(callback))
+      // Recheck the guard on each attempt, but encode the initial value
+      // only once, after the first grant. Keep a copy across retry ticks.
+      lazy val bytes = summon[StateSerializer[T]].serialize(value).clone()
+      val encode: StateSerializer[T] = _ => bytes
+      Effect[F].promise { callback =>
+        edits.enqueue(storage.writeComponent(address, value)(using encode), deleting = false)(callback)
+      }
     case _ => storage.write(address, value)
   }
 

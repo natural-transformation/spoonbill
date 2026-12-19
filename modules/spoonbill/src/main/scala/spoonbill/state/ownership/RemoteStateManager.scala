@@ -8,6 +8,9 @@ import StorageProtocol.*
 import StateRepository.{Rejected, decode, historical}
 
 private[spoonbill] object RemoteStateManager {
+  private[ownership] final class RetryComponent private[RemoteStateManager] (val refusal: Rejected)
+      extends RuntimeException(refusal)
+
   final class Uncertain(val operation: OperationId, cause: Throwable = null)
       extends IllegalStateException("The state edit needs reconciliation", cause)
 
@@ -52,6 +55,7 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
 
   private def error(failure: Failure, cause: Throwable = null): Throwable = failure match {
     case Failure.Refused(reason) => new Rejected(reason)
+    case Failure.RetryComponent(reason) => new RemoteStateManager.RetryComponent(new Rejected(reason))
     case Failure.Uncertain(id)   => new Uncertain(id, cause)
     case Failure.InvalidSnapshot => new IllegalStateException("Invalid repository snapshot")
   }
@@ -149,10 +153,10 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
       }
     }
 
-    def settle(error: Uncertain): F[Unit] = F.delayAsync {
+    def settle(unclear: Uncertain): F[Unit] = F.delayAsync {
       finish()
-      lock.synchronized(submitted.filter(_.id == error.operation)) match {
-        case None => F.fail(error)
+      lock.synchronized(submitted.filter(_.id == unclear.operation)) match {
+        case None => F.fail(unclear)
         case Some(receipt) => F.flatMap(receipt.await) {
           case Result.Changed(_) => F.delay {
             checkLease()
@@ -164,8 +168,8 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
               submitted = None
             }
           }
-          case Result.Rejected(reason) => F.fail(new Rejected(reason))
-          case _ => F.fail(error)
+          case Result.Rejected(reason) => F.fail(error(StateEditMachine.rejected(turn, reason)))
+          case _ => F.fail(unclear)
         }
       }
     }
@@ -238,11 +242,12 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
       }
     }
 
-    private def store[T: StateSerializer](node: Id, value: T, component: Boolean): F[Unit] = edit(node, component) {
-      val bytes = summon[StateSerializer[T]].serialize(value)
-      if (bytes.length > repository.limits.bytesPerPage) throw new Rejected(Rejection.Capacity)
-      Some(bytes.toVector)
-    }
+    private def store[T: StateSerializer](node: Id, value: T, component: Boolean): F[Unit] =
+      edit(node, component)(Some(() => {
+        val bytes = summon[StateSerializer[T]].serialize(value)
+        if (bytes.length > repository.limits.bytesPerPage) throw new Rejected(Rejection.Capacity)
+        bytes.toVector
+      }))
 
     def write[T: StateSerializer](node: Id, value: T): F[Unit] = store(node, value, component = false)
     def delete(node: Id): F[Unit] = edit(node, component = false)(None)
@@ -254,15 +259,18 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
   val manager: StateManager[F] = handle(requireRoot = false)
   val attachedManager: StateManager[F] = handle(requireRoot = true)
 
-  private def edit(node: Id, component: Boolean)(encode: => Option[Vector[Byte]]): F[Unit] = F.delayAsync {
+  private def edit(node: Id, component: Boolean)(encode: Option[() => Vector[Byte]]): F[Unit] = F.delayAsync {
     require(node != null)
     val registration = new Registration(component)
     val turn = registration.turn
     F.guarantee(F.flatMap(registration.enter) { _ =>
-      F.flatMap(load(Some(turn))) { before =>
-        F.delayAsync {
-          inspect(_.preparing(turn))
-          val bytes = encode
+      F.flatMap(load(Some(turn))) { before => F.delayAsync {
+        inspect(_.preparing(turn))
+        // A writer may have initialized this address during the wait for
+        // a turn or retry tick. The loader's render reads the stored value.
+        if (component && encode.isDefined && before.nodes.contains(node)) F.unit
+        else {
+          val bytes = encode.map(_())
           val command = bytes match {
             case Some(value) => Command.Write(owner, before.revision, node, value)
             case None        => Command.Delete(owner, before.revision, node)
@@ -273,14 +281,14 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
             inspect(_.preparing(turn))
             repository.admit(command)
           }) {
-            case Left(reason) => F.fail(new Rejected(reason))
+            case Left(reason) => F.fail(error(StateEditMachine.unsent(turn, reason)))
             case Right(id) =>
               val attempt = submit(turn, id, before, node, bytes)
               if (edits.isEmpty) attempt
               else F.recoverF(attempt) { case error: Uncertain => registration.settle(error) }
           }
         }
-      }
+      }}
     })(F.delay(registration.end()))
   }
 

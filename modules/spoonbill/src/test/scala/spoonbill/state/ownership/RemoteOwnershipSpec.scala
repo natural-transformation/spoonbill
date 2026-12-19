@@ -101,10 +101,10 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       render.page
     }
 
-    final class Scope(views: RemoteOwnership[Future], val page: PageRef) {
+    final class Scope(views: RemoteOwnership[Future], val page: PageRef, policy: Retention = Discard) {
       val entered = Promise[View]()
       val exit = Promise[Unit]()
-      val result = views.claim(page, Discard) { view => entered.success(view); exit.future }
+      val result = views.claim(page, policy) { view => entered.success(view); exit.future }
       def view: View = await(entered.future)
       def finish(): Unit = {
         exit.success(())
@@ -265,17 +265,20 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     f.lease.close()
   }
 
-  "A receipt lookup" should "retry on a tick and stop charging time when the cell accepts the answer" in {
-    val f = new Fixture()
-    // Pause just the runAsync observer. The cell publishes a valid receipt
-    // and wakes its waiters before the effect runtime returns control.
-    val observers = new Worker
-    val effect = new Effect[Future] {
+  private def observedBy(observers: Worker): Effect[Future] =
+    new Effect[Future] {
       export Effect.futureEffect.{blocking, delay, fail, flatMap, fork, fromTry, map, never, promise, promiseF, pure,
         recover, recoverF, run, sequence, start, toFuture, uncancelable, unit}
       def runAsync[A](task: Future[A])(callback: Effect.Promise[A]): Unit =
         task.onComplete(result => callback(result.toEither))(observers.executor)
     }
+
+  "A receipt lookup" should "retry on a tick and stop charging time when the cell accepts the answer" in {
+    val f = new Fixture()
+    // Pause just the runAsync observer. The cell publishes a valid receipt
+    // and wakes its waiters before the effect runtime returns control.
+    val observers = new Worker
+    val effect = observedBy(observers)
     val ids = new java.util.concurrent.ConcurrentLinkedQueue[OperationId]()
     val pages = new StateRepository[Future] {
       export f.client.{limits, admit, read, resolve, expiredCandidates}
@@ -322,7 +325,9 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       Future.unit
     })
     val child = Id("1_2")
-    val failed = new IllegalArgumentException("bad codec")
+    // Even a serializer throwing the same error as a busy store cannot
+    // ask the component drain to rerun application code.
+    val failed = new StateRepository.Rejected(Rejection.Capacity)
     def submit(edit: => Future[Unit], deleting: Boolean): Future[Unit] = {
       val result = Promise[Unit]()
       guarded.componentEdits.get.enqueue(edit, deleting)(r => result.complete(r.toTry))
@@ -337,6 +342,109 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     scope.finish()
     f.release.run()
     f.lease.close()
+  }
+
+  for (scenario <- List("retry", "newer write", "deadline")) {
+    it should s"keep its first encoding and respect a competing write or expiry ($scenario)" in {
+      val f = new Fixture()
+      val observers = new Worker
+      val child = Id("1_2")
+      var attempts = 0
+      val pages = new StateRepository[Future] {
+        export f.client.{limits, commit, cancel, read, resolve, expiredCandidates}
+        def admit(command: Command) = command match {
+          case Write(_, _, `child`, bytes) if bytes == Vector[Byte](2) =>
+            attempts += 1
+            if (attempts == 1) Future.successful(Left(Rejection.Capacity))
+            else f.client.admit(command)
+          case _ => f.client.admit(command)
+        }
+      }
+      val scope = new f.Scope(f.open(effect = observedBy(observers), pages = pages), f.fresh())
+      f.acquire.run()
+      val manager = scope.view.cell.attachedManager
+      val components = new spoonbill.internal.ComponentOwnership[Future](manager,
+        new spoonbill.internal.TimerTestSupport.Reports, ExecutionContext.global)
+      var encodings = 0
+      val buffer = Array[Byte](2)
+      val baseline = components.writeLoaded[Byte](child, 2)(using _ => { encodings += 1; buffer })
+      observers.run()
+      baseline.isCompleted shouldBe false
+      attempts shouldBe 1
+      buffer(0) = 4
+      if (scenario == "newer write") await(manager.write[Byte](child, 3)(using b => Array(b)))
+      f.now = if (scenario == "deadline") 50 else 15
+      f.tick()
+      f.renew.run()
+      if (scenario == "deadline") {
+        intercept[StateRepository.Rejected](await(baseline)).reason shouldBe Rejection.Capacity
+        val later = components.writeLoaded[Byte](child, 5)(using b => Array(b))
+        observers.run()
+        await(later)
+      } else {
+        observers.run()
+        await(baseline)
+      }
+      val expected = if (scenario == "deadline") 5 else if (scenario == "newer write") 3 else 2
+      await(manager.read[Byte](child)(using _.headOption)) shouldBe Some(expected.toByte)
+      attempts shouldBe (if (scenario == "retry") 2 else 1)
+      encodings shouldBe 1
+      scope.view.live shouldBe true
+      scope.finish()
+      f.release.run()
+      f.lease.close()
+    }
+  }
+
+  for (denied <- List(false, true)) {
+    "A guarded delete" should s"check authority again after an expired command (denied=$denied)" in {
+      val f = new Fixture()
+      val observers = new Worker
+      val first = Promise[OperationId]()
+      var admissions = 0
+      val pages = new StateRepository[Future] {
+        export f.client.{limits, cancel, read, resolve, expiredCandidates}
+        def admit(command: Command) = {
+          admissions += 1
+          f.client.admit(command)
+        }
+        def commit(id: OperationId) = {
+          if (first.trySuccess(id)) f.storeTime = f.limits.commitWithin.value
+          f.client.commit(id)
+        }
+      }
+      val scope = new f.Scope(f.open(effect = observedBy(observers), pages = pages), f.fresh(), keep)
+      f.acquire.run()
+      val owner = scope.view.cell.owner
+      var checks = 0
+      given spoonbill.state.StateDeserializer[Byte] = _.headOption
+      val guarded = new spoonbill.state.GuardedStateManager[Future, Byte](scope.view.cell.attachedManager, _ => {
+        checks += 1
+        if (denied && checks > 1) Future.failed(new spoonbill.server.SessionAccessDenied) else Future.unit
+      })
+      val done = Promise[Unit]()
+      guarded.componentEdits.get.enqueue(guarded.deleteComponent(Id("1_2")), deleting = true)(r => done.complete(r.toTry))
+      observers.run()
+      await(f.client.resolve(await(first.future))) shouldBe Rejected(Rejection.Expired)
+      done.isCompleted shouldBe false
+      f.now = 15
+      f.tick()
+      observers.run()
+      checks shouldBe 2
+      if (denied) {
+        await(done.future.failed) shouldBe a[spoonbill.server.SessionAccessDenied]
+        scope.view.live shouldBe false
+        admissions shouldBe 1
+      } else {
+        await(done.future)
+        scope.view.live shouldBe true
+        admissions shouldBe 2
+      }
+      scope.finish()
+      f.release.run()
+      f.writes.commands shouldBe Vector(Release(owner, if (denied) Discard else keep))
+      f.lease.close()
+    }
   }
 
   "Admission" should "reserve capacity through release and ignore a late default finalizer" in {
