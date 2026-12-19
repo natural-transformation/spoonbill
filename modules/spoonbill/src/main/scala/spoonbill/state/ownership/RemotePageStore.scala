@@ -48,7 +48,14 @@ private[spoonbill] object RemotePageStore {
     // Keep application notifications off storage workers. Tests can
     // hold this queue between revocation and callback delivery.
     notifications: ExecutionContext = ExecutionContext.global
-  )(build: RemotePageStore[F] => A): A =
+  )(build: RemotePageStore[F] => A): A = {
+    val limits = clients.control.limits
+    // A renewal already queued at the start of the window can be
+    // admitted alongside one per period. Divide first to avoid overflow.
+    val window = limits.commitWithin.value + limits.retryFor.value
+    val perInstance = (window - 1) / settings.lease.period.value + 2
+    require(limits.protectedReceipts && limits.renewals / limits.instances >= perInstance,
+      "Reserve renewal receipts for every instance and release receipts for owned views")
     RemoteLease.install(clients.control, settings.lease, timer, workers.control, instance, nanoTime) { lease =>
       val renders = new RemoteRender[F](lease, clients.renders, clients.cleanup, workers.render, workers.cleanup,
         settings.render, reporter)
@@ -56,6 +63,7 @@ private[spoonbill] object RemotePageStore {
         workers.acquire, workers.release, settings.ownership, notifications)
       build(new RemotePageStore(lease, renders, owners, reporter, notifications))
     }
+  }
 }
 
 /** One terminal epoch. A replacement gets a new service and registry. */

@@ -110,7 +110,8 @@ private[spoonbill] object PostgresStateRepository {
     val store = StoreId(UUID.randomUUID())
     statement(source, store, """INSERT INTO spoonbill_state_store
       (store_id, lease_for, render_for, commit_within, retry_for, max_instances, max_unclaimed, max_views,
-       max_operations, max_nodes, max_bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""") { query =>
+       max_operations, max_nodes, max_bytes, max_renewals, max_releases)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""") { query =>
       query.setLong(2, limits.leaseFor.value)
       query.setLong(3, limits.renderFor.value)
       query.setLong(4, limits.commitWithin.value)
@@ -121,15 +122,18 @@ private[spoonbill] object PostgresStateRepository {
       query.setInt(9, limits.operations)
       query.setInt(10, limits.nodesPerPage)
       query.setInt(11, limits.bytesPerPage)
+      query.setInt(12, limits.renewals)
+      query.setInt(13, limits.releases)
       require(execute(query.executeUpdate()) == 1)
       store
     }
   }
 
-  // Resolve the versioned signature in the same statement as the limits.
+  // Resolve the versioned signatures in the same statement as the limits.
   // An old schema fails before registration, even for an empty namespace.
   private val openSql = """SELECT *,
-    'spoonbill_state_render_v1(uuid,text,bigint,uuid,bigint,bigint,boolean)'::regprocedure
+    'spoonbill_state_render_v1(uuid,text,bigint,uuid,bigint,bigint,boolean)'::regprocedure,
+    'spoonbill_state_admit_v2(uuid,text,uuid,uuid,bigint,uuid,text,bigint,bigint,bigint,bigint,text,bytea,bigint,bigint)'::regprocedure
     FROM spoonbill_state_store WHERE store_id = ?"""
 
   def open(source: DataSource, store: StoreId): PostgresStateRepository =
@@ -140,7 +144,8 @@ private[spoonbill] object PostgresStateRepository {
           Millis(rows.getLong("lease_for")), Millis(rows.getLong("render_for")),
           Millis(rows.getLong("commit_within")), Millis(rows.getLong("retry_for")),
           rows.getInt("max_instances"), rows.getInt("max_unclaimed"), rows.getInt("max_views"),
-          rows.getInt("max_operations"), rows.getInt("max_nodes"), rows.getInt("max_bytes")
+          rows.getInt("max_operations"), rows.getInt("max_nodes"), rows.getInt("max_bytes"),
+          rows.getInt("max_renewals"), rows.getInt("max_releases")
         )
         new PostgresStateRepository(source, store, limits)
       }
@@ -149,7 +154,7 @@ private[spoonbill] object PostgresStateRepository {
   // Keep the entire node address, including the empty address and signed short components.
   private def address(node: Id): String = node.toList.mkString("_")
 
-  private val admissionSql = "SELECT spoonbill_state_admit(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  private val admissionSql = "SELECT spoonbill_state_admit_v2(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 
   private def bind(query: PreparedStatement, command: Command): Unit = {
     import Command.*

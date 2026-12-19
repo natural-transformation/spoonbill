@@ -12,7 +12,8 @@ import StorageProtocol.*
   * test control. Each role can be paused independently.
   */
 private[spoonbill] final class RemoteServiceFixture extends AutoCloseable {
-  private val limits = Limits(Millis(10000), Millis(30000), Millis(5000), Millis(5000), 2, 4, 4, 128, 16, 8192)
+  private val limits = Limits(Millis(10000), Millis(30000), Millis(5000), Millis(5000), 2, 4, 4, 128, 16, 8192,
+    renewals = 24, releases = 12)
   val clock = new PageStoreClock(limits)
   val client = clock.store.client[Future]
   val timer = new clock.Timer

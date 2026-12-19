@@ -123,6 +123,104 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
     db.second.reserve(lease).page should not be token.page
   }
 
+  "Protected receipts" should "keep renewals and releases available when ordinary work fills the store" in {
+    val policy = limits.copy(commitWithin = Millis(3), retryFor = Millis(4), operations = 10, renewals = 2, releases = 2)
+    val db     = open(policy)
+    db.second.limits shouldBe policy
+    val lease = db.first.register()
+    val token = db.first.reserve(lease)
+    val publish = Publish(token, initial, Millis(4))
+    db.first.send(publish) shouldBe Published(token.page)
+    val (owner, rev) = claimed(db.first.send(Claim(lease, token.page, Discard)))
+    val missing = Claim(lease, token.page.copy(key = other), Discard)
+    // Both failed claims have receipts. No ordinary command may take a seventh.
+    for (_ <- 1 to 2) db.second.send(missing) shouldBe Rejected(Rejection.Missing)
+    val ordinary = List(Register(service), Reserve(lease, other), publish, Abort(token), missing,
+      Recover(lease, token.page, keep), Write(owner, rev, Id.TopLevel, edit), Delete(owner, rev, Id.TopLevel),
+      Expire(ExpiryCandidate.Owned(owner, rev, 10)))
+    ordinary.foreach(command => db.first.admit(command) shouldBe Left(Rejection.Capacity))
+
+    val renew = Renew(lease)
+    val release = Release(owner, Discard)
+    val cancelled = db.first.queue(renew)
+    db.second.cancel(cancelled) shouldBe Rejected(Rejection.Cancelled)
+    val delayed = db.first.queue(release)
+    db.at(1)
+    db.second.send(renew) shouldBe Renewed
+    db.first.admit(renew) shouldBe Left(Rejection.Capacity)
+    db.at(3)
+    db.second.commit(delayed) shouldBe Rejected(Rejection.Expired)
+    db.first.send(release) shouldBe Released
+    db.at(6)
+    List(missing, renew, release).foreach(command => db.second.admit(command) shouldBe Left(Rejection.Capacity))
+
+    // At equality only the time-zero receipts leave. Replay did not move them.
+    db.at(7)
+    db.first.resolve(cancelled) shouldBe Unknown
+    db.first.resolve(delayed) shouldBe Unknown
+    db.second.send(renew) shouldBe Renewed
+    db.second.send(release) shouldBe Rejected(Rejection.Lost)
+    List(renew, release).foreach(command => db.first.admit(command) shouldBe Left(Rejection.Capacity))
+    db.first.reserve(lease)
+  }
+
+  it should "still serve ordinary traffic after a full window of steady renewals" in {
+    val db = open(limits.copy(commitWithin = Millis(2), retryFor = Millis(3), operations = 10, renewals = 5, releases = 2))
+    val lease = db.first.register()
+    for (tick <- 1L to 10L) {
+      db.at(tick)
+      db.first.send(Renew(lease)) shouldBe Renewed
+    }
+    // Five live renewal receipts exceed the entire three-slot ordinary budget.
+    db.first.admit(Renew(lease)) shouldBe Left(Rejection.Capacity)
+    val page = db.second.publish(lease)
+    val (owner, _) = claimed(db.second.send(Claim(lease, page, Discard)))
+    db.second.admit(Reserve(lease, other)) shouldBe Left(Rejection.Capacity)
+    db.first.send(Release(owner, Discard)) shouldBe Released
+  }
+
+  for (recoverFirst <- List(false, true)) {
+    it should s"reserve room for release at acquisition commit during turnover (recover first=$recoverFirst)" in {
+      val db = open(limits.copy(commitWithin = Millis(1), retryFor = Millis(2), renewals = 1, releases = 3))
+      val lease = db.first.register()
+      val retained = db.first.publish(lease)
+      val fresh = db.second.publish(lease, other)
+      val (original, _) = claimed(db.first.send(Claim(lease, retained, keep)))
+      db.first.send(Release(original, keep)) shouldBe Released
+
+      // One release receipt and two free places. Both requests are eligible
+      // when admitted, but only the first commit can take those two places.
+      val claim = Claim(lease, fresh, Discard)
+      val recover = Recover(lease, retained, Discard, RecoveryScope.RootOnly)
+      val a = db.first.queue(claim)
+      val b = db.second.queue(recover)
+      val (win, lose, retry) = if (recoverFirst) (b, a, claim) else (a, b, recover)
+      val (owner, _) = claimed(db.first.commit(win))
+      db.second.commit(lose) shouldBe Rejected(Rejection.Capacity)
+      db.at(1)
+      db.first.send(Release(owner, Discard)) shouldBe Released
+      // No owner remains, but only one release receipt would fit.
+      db.at(2)
+      db.first.send(retry) shouldBe Rejected(Rejection.Capacity)
+      db.at(3)
+      val (next, revision) = claimed(db.second.send(retry))
+      db.first.read(next, None) shouldBe ReadResult.Snapshot(revision, Map(Id.TopLevel -> initial))
+      db.second.send(Release(next, Discard)) shouldBe Released
+    }
+  }
+
+  it should "count an expired owner until the sweep retires it" in {
+    val db = open(limits.copy(renewals = 1, releases = 2))
+    val old = db.first.register()
+    val (owner, rev) = claimed(db.first.send(Claim(old, db.first.publish(old), Discard)))
+    db.at(10)
+    val next = db.second.register()
+    val claim = Claim(next, db.second.publish(next, other), Discard)
+    db.second.send(claim) shouldBe Rejected(Rejection.Capacity)
+    db.first.send(Expire(ExpiryCandidate.Owned(owner, rev, 10))) shouldBe Released
+    claimed(db.second.send(claim))._1.lease shouldBe next
+  }
+
   "A render check" should "require the exact reservation before publication and a fresh generation afterwards" in {
     val db     = open(limits)
     val repo   = db.first

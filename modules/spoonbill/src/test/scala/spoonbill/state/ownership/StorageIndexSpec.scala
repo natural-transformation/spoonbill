@@ -17,6 +17,13 @@ class StorageIndexSpec extends AnyFlatSpec with Matchers {
     instances = 4, unclaimed = 8, views = 8, operations = 64, nodesPerPage = 4, bytesPerPage = 16
   )
 
+  "Receipt quotas" should "reject partial protection, insufficient headroom and overflow" in {
+    for ((renewals, releases) <- List((0, 2), (1, 0), (1, 1), (-1, 2), (1, -1), (60, 4), (Int.MaxValue, 2))) {
+      intercept[IllegalArgumentException](limits.copy(renewals = renewals, releases = releases))
+    }
+    limits.copy(renewals = 61, releases = 2).ordinary shouldBe 1
+  }
+
   "Receipt expiry" should "match the admission history across full windows, ties and a long clock jump" in {
     val request = Register(InstanceId(new UUID(0, 1)))
     var state   = StorageMachine.State(store, limits.copy(operations = 21))
@@ -67,6 +74,9 @@ class StorageIndexSpec extends AnyFlatSpec with Matchers {
     import StorageMachine.*
     val owned = state.pages.values.collect { case row: Owned => row }
     val keys  = owned.groupBy(_.owner.lease).map { case (lease, rows) => lease -> rows.map(_.owner.page.key).toSet }
+    state.usage.renewals shouldBe state.receipts.valuesIterator.count(_.pool == Pool.Renewal)
+    state.usage.releases shouldBe state.receipts.valuesIterator.count(_.pool == Pool.Release)
+    state.index.ownedCount shouldBe owned.size
     state.index.owners shouldBe keys
     state.index.deadlines.size shouldBe state.pages.size - owned.size + keys.size
     state.index.unclaimed shouldBe state.pages.values.count {
@@ -90,7 +100,7 @@ class StorageIndexSpec extends AnyFlatSpec with Matchers {
   }
 
   "Page expiry" should "match a full scan after renewal, recovery, key reuse and partial sweeps" in {
-    var state = StorageMachine.State(store, limits)
+    var state = StorageMachine.State(store, limits.copy(renewals = 2, releases = 14))
     def at(time: Long): Unit = {
       state = state.at(time)
       check(state)

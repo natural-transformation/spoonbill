@@ -1,51 +1,152 @@
 package spoonbill.state.ownership.jdbc
 
 import avocet.Id
-import avocet.dsl.*
-import avocet.dsl.html.*
 import java.util.concurrent.{Executors, TimeUnit}
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import scala.util.Using
-import spoonbill.{Context, Extension}
+import spoonbill.{Context, Extension, Qsid}
 import spoonbill.data.Bytes
-import spoonbill.effect.{Queue, Stream}
+import spoonbill.effect.{Queue, Reporter, Stream}
 import spoonbill.server.{SpoonbillService, SpoonbillServiceConfig, WebSocketRequest, WebSocketResponse}
 import spoonbill.server.internal.services.ManagedPageService
 import spoonbill.state.javaSerialization.*
-import spoonbill.state.ownership.{InMemoryLease, RemoteLease, RemoteOwnership, RemotePageStore, RemoteRender, StateRepository}
+import spoonbill.state.ownership.{InMemoryLease, PageStore, RemoteLease, RemoteOwnership, RemotePageStore, RemoteRender, StateRepository}
 import spoonbill.state.ownership.StorageProtocol.*
 import spoonbill.web.{PathAndQuery, Request}
 
 final class PostgresRemotePageServiceSpec extends AnyFlatSpec with Matchers {
   private def await[A](future: Future[A]): A = Await.result(future, 15.seconds)
 
+  private val limits = Limits(Millis(120000), Millis(60000), Millis(30000), Millis(60000),
+    2, 2, 2, 64, 4, 4096, renewals = 40, releases = 8)
+  private val settings = RemotePageStore.Settings(
+    RemoteLease.Settings(Millis(5000), Millis(5000)),
+    RemoteRender.Settings(2, Millis(30000), 2),
+    RemoteOwnership.Settings(2, 1, Millis(30000), Millis(30000))
+  )
+
+  private final class Fixture(use: Using.Manager) {
+    val db = use(new StateDatabase())
+    private val store = PostgresStateRepository.create(db.source, limits)
+    def open() = PostgresStateRepository.open(StateDatabase.source(db.schema), store)
+    def worker(): ExecutionContext = {
+      val executor = Executors.newSingleThreadExecutor()
+      use(new AutoCloseable {
+        def close(): Unit = {
+          executor.shutdown()
+          if (!executor.awaitTermination(15, TimeUnit.SECONDS)) executor.shutdownNow()
+        }
+      })
+      ExecutionContext.fromExecutor(executor)
+    }
+    def workers() = RemotePageStore.Workers(worker(), worker(), worker(), worker(), worker())
+  }
+
+  "A full ordinary receipt window" should "leave both hosts renewing and allow a peer to release a view" in {
+    Using.Manager { use =>
+      val fixture = new Fixture(use)
+      import fixture.{db, open, worker, workers}
+      val now = new AtomicLong()
+      val setup = new PageStore.Setup[Future] {
+        def begin(cancel: () => Future[Unit]): Boolean = true
+        def lost(): Unit = fail("unexpected owner loss")
+      }
+
+      final class Host extends InMemoryLease.Timer {
+        private var tick: () => Unit = () => fail("missing lease timer")
+        def every(period: Millis)(run: () => Unit): () => Unit = {
+          tick = run
+          () => tick = () => ()
+        }
+
+        private def counted(repo: PostgresStateRepository, expected: Result, successes: AtomicInteger) =
+          new StateRepository[[A] =>> A] {
+            export repo.{admit, cancel, expiredCandidates, limits, read, resolve}
+            def commit(id: OperationId): Result = {
+              val result = repo.commit(id)
+              if (result == expected) successes.incrementAndGet()
+              result
+            }
+          }
+
+        private val renewed = new AtomicInteger()
+        val released = new AtomicInteger()
+        val pools = workers()
+        private val clients = RemotePageStore.Clients[Future](
+          counted(open(), Result.Renewed, renewed), open(), open(), open(),
+          counted(open(), Result.Released, released), open().client[Future](worker(), ExecutionContext.global))
+        val pages = use(RemotePageStore.open(clients, pools, settings, this, Reporter.PrintReporter,
+          nanoTime = () => now.get())(identity))
+        await(pages.registration)
+
+        def renew(step: Int): Unit = {
+          tick()
+          await(Future(())(pools.control))
+          await(Future(())(pools.cleanup))
+          renewed.get() shouldBe step
+        }
+        def render(name: String) = await(pages.renderLoaded(Qsid.of("device", name).viewKey, Millis(30000))(
+          Future.successful(7))((ref, _) => Future.successful(ref)))
+      }
+
+      val front = new Host
+      val peer = new Host
+      final class Scope(name: String) {
+        val page = front.render(name).toOption.get
+        private val attached = Promise[PageStore.View[Future]]()
+        private val exit = Promise[Unit]()
+        private val result = peer.pages.attach(page, setup) { view => attached.success(view); exit.future }
+        val view = await(attached.future)
+        def finish(): Unit = {
+          exit.success(())
+          await(result) shouldBe Right(())
+          await(Future(())(peer.pools.release))
+        }
+      }
+
+      val idle = new Scope("idle")
+      val active = new Scope("active")
+      // Two registrations and two reserve/publish/claim sequences used
+      // eight of the sixteen ordinary slots. Refusals at commit use the rest.
+      def conflict() = await(front.pages.attach(active.page, setup)(_ => fail("competing claim succeeded")))
+      for (_ <- 1 to (limits.ordinary - 8)) conflict() shouldBe Left(Rejection.AlreadyOwned)
+      conflict() shouldBe Left(Rejection.Capacity)
+      front.render("later") shouldBe Left(Rejection.Capacity)
+      val manager = active.view.attachedManager
+      intercept[StateRepository.Rejected](await(manager.write(Id.TopLevel, 8))).reason shouldBe Rejection.Capacity
+      await(manager.read[Int](Id.TopLevel)) shouldBe Some(7)
+      idle.finish()
+      peer.released.get() shouldBe 1
+
+      for (step <- 1 to 18) {
+        val millis = step * settings.lease.period.value
+        db.at(millis)
+        now.set(millis.millis.toNanos)
+        front.renew(step)
+        peer.renew(step)
+      }
+      // At 90 s the initial receipts have expired, but 36 renewals
+      // remain. Counting those against ordinary capacity would block both.
+      await(active.view.live) shouldBe true
+      await(manager.write(Id.TopLevel, 8))
+      await(manager.read[Int](Id.TopLevel)) shouldBe Some(8)
+      front.render("later").isRight shouldBe true
+      active.finish()
+      peer.released.get() shouldBe 2
+    }.get
+  }
+
   for (stop <- List("shutdown", "invalid clock")) {
     "An unguarded page" should s"resume only on its PostgreSQL owner and lose replay on $stop" in {
       Using.Manager { use =>
-        val db = use(new StateDatabase())
-        val limits = Limits(Millis(120000), Millis(60000), Millis(30000), Millis(60000), 2, 2, 2, 64, 4, 4096)
-        val store = PostgresStateRepository.create(db.source, limits)
-        def open() = PostgresStateRepository.open(StateDatabase.source(db.schema), store)
-        def worker(): ExecutionContext = {
-          val executor = Executors.newSingleThreadExecutor()
-          use(new AutoCloseable {
-            def close(): Unit = {
-              executor.shutdown()
-              if (!executor.awaitTermination(15, TimeUnit.SECONDS)) executor.shutdownNow()
-            }
-          })
-          ExecutionContext.fromExecutor(executor)
-        }
-
-        val settings = RemotePageStore.Settings(
-          RemoteLease.Settings(Millis(5000), Millis(5000)),
-          RemoteRender.Settings(2, Millis(30000), 2),
-          RemoteOwnership.Settings(2, 1, Millis(30000), Millis(30000))
-        )
+        import avocet.dsl.*
+        import avocet.dsl.html.{a as _, *}
+        val fixture = new Fixture(use)
+        import fixture.{db, open, worker, workers}
         val timer = new InMemoryLease.Timer {
           def every(period: Millis)(tick: () => Unit): () => Unit = () => ()
         }
@@ -80,8 +181,7 @@ final class PostgresRemotePageServiceSpec extends AnyFlatSpec with Matchers {
           }
           val pages = open().client[Future](worker(), replies)
           val clients = RemotePageStore.Clients[Future](open(), open(), open(), acquiring, open(), pages)
-          val workers = RemotePageStore.Workers(worker(), worker(), worker(), worker(), worker())
-          use(ManagedPageService.openRemote(config, clients, workers, settings, timer))
+          use(ManagedPageService.openRemote(config, clients, workers(), settings, timer))
         }
 
         val source = host(renderer = true)

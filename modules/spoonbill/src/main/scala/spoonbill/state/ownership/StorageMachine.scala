@@ -29,8 +29,18 @@ private[ownership] object StorageMachine {
 
   // Keep the command only while it can commit. A receipt never needs a copy of the snapshot.
   final case class Submitted(command: Command, recoveryRevision: Option[Long])
-  final case class Receipt(deadline: Long, forgetAt: Long, outcome: Either[Submitted, Result]) {
+  enum Pool { case Ordinary, Renewal, Release }
+  final case class Receipt(pool: Pool, deadline: Long, forgetAt: Long, outcome: Either[Submitted, Result]) {
     def finish(result: Result): Receipt = copy(outcome = Right(result))
+  }
+
+  // Charge settled and cancelled commands until their receipt is forgotten.
+  final case class Usage(renewals: Int = 0, releases: Int = 0) {
+    def change(pool: Pool, delta: Int): Usage = pool match {
+      case Pool.Ordinary => this
+      case Pool.Renewal  => copy(renewals = renewals + delta)
+      case Pool.Release  => copy(releases = releases + delta)
+    }
   }
 
   /**
@@ -40,6 +50,7 @@ private[ownership] object StorageMachine {
    */
   final case class Index(
     unclaimed: Int = 0,
+    ownedCount: Int = 0,
     owners: Map[Lease, Set[ViewKey]] = Map.empty,
     deadlines: TreeMap[(Long, Long), Either[ViewKey, Lease]] = TreeMap.empty
   ) {
@@ -62,8 +73,10 @@ private[ownership] object StorageMachine {
           val key   = owned.owner.page.key
           val prior = owners.getOrElse(lease, Set.empty)
           val keys  = if (adding) prior + key else prior - key
-          if (keys.isEmpty) copy(owners = owners - lease, deadlines = deadlines - slot)
+          val count = ownedCount + (if (adding) 1 else -1)
+          if (keys.isEmpty) copy(ownedCount = count, owners = owners - lease, deadlines = deadlines - slot)
           else copy(
+            ownedCount = count,
             owners = owners.updated(lease, keys),
             deadlines = if (prior.isEmpty) deadlines.updated(slot, Right(lease)) else deadlines
           )
@@ -88,6 +101,7 @@ private[ownership] object StorageMachine {
     lastOperation: Long = 0L,
     lastGeneration: Long = 0L,
     receipts: Map[OperationId, Receipt] = Map.empty,
+    usage: Usage = Usage(),
     epochs: Map[Lease, Long] = Map.empty,
     pages: Map[ViewKey, Row] = Map.empty,
     index: Index = Index(),
@@ -104,27 +118,38 @@ private[ownership] object StorageMachine {
         // Each deadline crosses its cursor once. Replaying a receipt never
         // changes its place. Check the bound before adding one at Long.MaxValue.
         type Receipts = Map[OperationId, Receipt]
-        @tailrec def forget(through: Long, entries: Receipts): Receipts =
-          if (through == lastOperation) entries
+        @tailrec def forget(through: Long, entries: Receipts, used: Usage): (Receipts, Usage) =
+          if (through == lastOperation) entries -> used
           else {
             val id = OperationId(store, through + 1)
-            if (millis < entries(id).forgetAt) entries else forget(id.value, entries - id)
+            val receipt = entries(id)
+            if (millis < receipt.forgetAt) entries -> used
+            else forget(id.value, entries - id, used.change(receipt.pool, -1))
           }
+        val (remaining, used) = forget(lastOperation - receipts.size, receipts, usage)
         @tailrec def timeout(through: Long, entries: Receipts): State =
-          if (through == lastOperation) copy(now = millis, receipts = entries, deadlineCheckedThrough = through)
+          if (through == lastOperation) copy(now = millis, receipts = entries, usage = used, deadlineCheckedThrough = through)
           else {
             val id      = OperationId(store, through + 1)
             val receipt = entries(id)
-            if (millis < receipt.deadline) copy(now = millis, receipts = entries, deadlineCheckedThrough = through)
+            if (millis < receipt.deadline) copy(now = millis, receipts = entries, usage = used, deadlineCheckedThrough = through)
             else if (receipt.outcome.isRight) timeout(id.value, entries)
             else timeout(id.value, entries.updated(id, receipt.finish(Rejected(Rejection.Expired))))
           }
-        val remaining = forget(lastOperation - receipts.size, receipts)
         timeout(math.max(deadlineCheckedThrough, lastOperation - remaining.size), remaining)
       }
     }
 
-    private def canAdmit: Boolean = receipts.size < limits.operations && lastOperation < Long.MaxValue
+    private def canAdmit(pool: Pool): Boolean = lastOperation < Long.MaxValue && (pool match {
+      case Pool.Ordinary => receipts.size - usage.renewals - usage.releases < limits.ordinary
+      case Pool.Renewal  => usage.renewals < limits.renewals
+      case Pool.Release  => usage.releases < limits.releases
+    })
+
+    // Churn must not spend the last release slots of existing owners.
+    // Leave room for admission and one lost admission reply per owner.
+    private def canOwn: Boolean =
+      !limits.protectedReceipts || usage.releases + 2L * (index.ownedCount + 1L) <= limits.releases
 
     def admit(command: Command): (State, Either[Rejection, OperationId]) = {
       require(command != null && command.valid)
@@ -133,7 +158,12 @@ private[ownership] object StorageMachine {
         case Write(_, _, _, bytes) => bytes.size
         case _                     => 0
       }
-      if (size > limits.bytesPerPage || !canAdmit)
+      val pool = command match {
+        case _: Renew if limits.protectedReceipts   => Pool.Renewal
+        case _: Release if limits.protectedReceipts => Pool.Release
+        case _ => Pool.Ordinary
+      }
+      if (size > limits.bytesPerPage || !canAdmit(pool))
         (this, Left(Rejection.Capacity))
       else {
         val id       = OperationId(store, lastOperation + 1)
@@ -144,8 +174,8 @@ private[ownership] object StorageMachine {
           case Recover(_, page, _, _) => pages.get(page.key).collect { case Retained(`page`, rev, _, _) => rev }
           case _                      => None
         }
-        val ticket = Receipt(deadline, deadline + limits.retryFor.value, Left(Submitted(command, expected)))
-        (copy(lastOperation = id.value, receipts = receipts.updated(id, ticket)), Right(id))
+        val ticket = Receipt(pool, deadline, deadline + limits.retryFor.value, Left(Submitted(command, expected)))
+        (copy(lastOperation = id.value, receipts = receipts.updated(id, ticket), usage = usage.change(pool, 1)), Right(id))
       }
     }
 
@@ -156,7 +186,7 @@ private[ownership] object StorageMachine {
     def cancel(id: OperationId): (State, Result) = settle(id, cancel = true)
 
     private def settle(id: OperationId, cancel: Boolean): (State, Result) = receipts.get(id) match {
-      case Some(receipt @ Receipt(_, _, Left(submitted))) =>
+      case Some(receipt @ Receipt(_, _, _, Left(submitted))) =>
         val (next, result) =
           if (cancel) reject(Rejection.Cancelled)
           else execute(id, submitted)
@@ -168,7 +198,7 @@ private[ownership] object StorageMachine {
 
     /** Inspect only the page identity and eligibility before opening a guard. */
     def guardedSource(lease: Lease, page: PageRef): Option[GuardedSource] =
-      if (!live(lease) || !canAdmit) None
+      if (!live(lease) || !canAdmit(Pool.Ordinary) || !canOwn) None
       else pages.get(page.key).collect {
         case Fresh(`page`, deadline, _) if now < deadline && pages.size - index.unclaimed < limits.views =>
           GuardedSource.Initial
@@ -326,14 +356,14 @@ private[ownership] object StorageMachine {
           else if (!StorageFence.canClaim(current.generation, page.generation, now, deadline))
             reject(if (current.generation != page.generation) Rejection.Stale else Rejection.Expired)
           else if (recovery.isDefined) reject(Rejection.NotRetained)
-          else if (pages.size - index.unclaimed >= limits.views) reject(Rejection.Capacity)
+          else if (pages.size - index.unclaimed >= limits.views || !canOwn) reject(Rejection.Capacity)
           else own(Map(Id.TopLevel -> state), 1L)
         case Some(Retained(`page`, revision, nodes, deadline)) =>
           recovery match {
             case None => reject(Rejection.NotFresh)
             case Some(_) if now >= deadline => reject(Rejection.Expired)
             case Some(_) if !expected.contains(revision) => reject(Rejection.Stale)
-            case Some(_) if revision == Long.MaxValue => reject(Rejection.Capacity)
+            case Some(_) if revision == Long.MaxValue || !canOwn => reject(Rejection.Capacity)
             case Some(scope) =>
               // Select nodes in the commit that changes owner and revision.
               // A stale request or replay must never clear new edits.

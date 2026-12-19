@@ -96,7 +96,9 @@ private[spoonbill] object StorageProtocol {
     require(value > 0 && value <= Long.MaxValue / 4)
   }
 
-  /** Unclaimed pages and owned or retained views have separate budgets. */
+  /** Renewal and release quotas are part of the total receipt bound.
+    * Both can be zero in a local store, which needs no receipts for either.
+    */
   final case class Limits(
     leaseFor: Millis,
     renderFor: Millis,
@@ -107,10 +109,17 @@ private[spoonbill] object StorageProtocol {
     views: Int,
     operations: Int,
     nodesPerPage: Int,
-    bytesPerPage: Int
+    bytesPerPage: Int,
+    renewals: Int = 0,
+    releases: Int = 0
   ) {
     require(List(leaseFor, renderFor, commitWithin, retryFor).forall(_ != null))
     require(List(instances, unclaimed, views, operations, nodesPerPage, bytesPerPage).forall(_ > 0))
+    require((renewals == 0 && releases == 0) ||
+      (renewals > 0 && releases >= 2 && renewals.toLong + releases < operations))
+
+    def ordinary: Int = operations - renewals - releases
+    def protectedReceipts: Boolean = renewals > 0
   }
 
   final case class InstanceId(value: UUID) {
