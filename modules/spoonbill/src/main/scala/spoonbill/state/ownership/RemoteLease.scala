@@ -44,13 +44,34 @@ private[spoonbill] object RemoteLease {
     worker: ExecutionContext,
     instance: InstanceId = InstanceId(UUID.randomUUID()),
     nanoTime: () => Long = () => System.nanoTime()
-  ): RemoteLease = {
+  ): RemoteLease = install(control, settings, timer, worker, instance, nanoTime)(identity)
+
+  /** Finish wiring the service before registration can fail or a tick
+    * can reach either supervisor. A failed build never registers.
+    */
+  private[ownership] def install[A](
+    control: StateRepository[[B] =>> B],
+    settings: Settings,
+    timer: InMemoryLease.Timer,
+    worker: ExecutionContext,
+    instance: InstanceId,
+    nanoTime: () => Long
+  )(build: RemoteLease => A): A = {
     require(control != null && settings != null && timer != null && worker != null)
     require(instance != null && nanoTime != null)
     require((worker ne ExecutionContext.parasitic) && (worker ne ExecutionContext.global))
     val handle = new RemoteLease(control, settings, timer, worker, nanoTime)
-    handle.begin(instance)
-    handle
+    try {
+      val service = build(handle)
+      handle.begin(instance)
+      service
+    } catch {
+      case error: Throwable =>
+        // The caller has no handle on failure. Preserve a timer cleanup
+        // failure on the exception it receives, just as on termination.
+        InMemoryLease.cleanupAfter(error)(handle.invalidate(error))
+        throw error
+    }
   }
 }
 

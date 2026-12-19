@@ -12,7 +12,7 @@ import StorageProtocol.*
   * Neither uses a worker reserved for renewal or exact owner release.
   */
 private[ownership] final class RemoteEdits[F[_]](
-  lease: RemoteLease, budget: Millis, maximum: Int
+  lease: RemoteLease, budget: Millis, maximum: Int, notifications: ExecutionContext
 )(using F: Effect[F]) {
   private val deadlines = mutable.LinkedHashMap.empty[Watch, Long]
   private val retries = mutable.LinkedHashSet.empty[Watch]
@@ -79,7 +79,7 @@ private[ownership] final class RemoteEdits[F[_]](
         }
         closed
       }.getOrElse(Some(new StateRepository.Rejected(Rejection.Lost)))
-      error.foreach(cause => async(failed(cause)))
+      error.foreach(cause => notifications.execute(() => failed(cause)))
     }
 
     def refresh(): Unit =
@@ -213,7 +213,7 @@ private[ownership] final class RemoteEdits[F[_]](
       onFailure = None
       onRefresh = None
       () => {
-        failure.foreach(cause => report.foreach(callback => async(callback(cause))))
+        failure.foreach(cause => report.foreach(callback => notifications.execute(() => callback(cause))))
         pending.foreach(job => async(job.complete(Left(error))))
       }
     }

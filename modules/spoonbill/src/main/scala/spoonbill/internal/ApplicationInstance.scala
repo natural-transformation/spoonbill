@@ -181,16 +181,18 @@ final class ApplicationInstance[
     // without replaying the transition or announcing another state write.
     () => { stateQueue.offerUnsafe((Id.TopLevel, (), None)); () },
     error => {
+      def report(message: String, cause: Throwable): Unit =
+        try reporter.error(message, cause)
+        catch { case scala.util.control.NonFatal(_) => () }
       closeAdmission()
       if (frontend.retireAfterStorageFailure(() => lifecycle.modify(ApplicationLifecycleMachine.retire))) {
         initialized.tryFailure(error)
         val stop = if (frontend.guarded || frontend.resuming) frontend.close() else frontend.reloadAfterStorageFailure()
-        def report(message: String, cause: Throwable): Unit =
-          try reporter.error(message, cause)
-          catch { case scala.util.control.NonFatal(_) => () }
         stop.recover { case cause => report("Unable to close or reload the remote view", cause) }.runAsyncForget
-        report("Remote view storage failed", error)
       }
+      // The logical input can wake and destroy this application before
+      // the storage observer runs. Preserve the reason for retirement.
+      report("Remote view storage failed", error)
     }
   ))
 

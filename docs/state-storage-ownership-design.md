@@ -14,7 +14,8 @@ tracks claims and releases even after cancellation and supervises
 and a [page store](#local-page-lifecycle) that replaces lost leases.
 The [internal unguarded service](#unguarded-service-integration) uses
 the [browser reference](#render-reference-on-the-wire) from render to
-retirement. The internal [custom guard path](#guarded-retirement) releases
+retirement with either local storage or a [remote service](#remote-page-service).
+The internal [custom guard path](#guarded-retirement) uses local storage and releases
 the exact owner while local writes drain. It supports retained state,
 [reconstruction](#guarded-reconstruction) and a separate namespace for
 [projected snapshots](#projected-snapshots). The public
@@ -824,10 +825,10 @@ share a monitor. Drop the old page's output backlog before sending the
 reload. Late renders fail and a protected frame whose check finishes
 after retirement is also dropped. A socket
 that has already closed cannot carry the reload. The application reports
-a failed send. When wiring the remote service, coordinate the transport's
-owner check with this retirement. The supervisor revokes the owner before
-its asynchronous failure callback runs. A transport that independently
-closes in that gap needs to return a reload on reconnect.
+a failed send. The [remote page service](#remote-page-service) admits
+only resumable sockets and long polling. Both check the exact owner even
+before the asynchronous failure callback runs. If a socket closes during
+that interval, its reconnect gets a finite reload response.
 
 **Sizing.** `maxComponentEdits` defaults to 1,024 including the head.
 Allow for the largest overlapping burst of removals and baseline writes.
@@ -1178,7 +1179,7 @@ whole-document protocol. A future unguarded whole-document feature can use
 The private [service builder](../modules/spoonbill/src/main/scala/spoonbill/server/package.scala)
 accepts a page store owned by the host. This path requires an unguarded
 service with no separately configured storage. In [development mode](#development-mode-and-serialized-state)
-it uses the same in-memory page store. The public factory retains the old path.
+it uses the same configured page store. The public factory retains the old path.
 
 [SessionsService](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/SessionsService.scala)
 uses the configured session idle timeout for the fresh page lifetime.
@@ -1222,6 +1223,71 @@ the same live view, including checks after reading a body or producing a
 download chunk. A failed owner check closes the frontend and ends its
 output. Ordinary retirement can still deliver a final reload frame.
 A replacement lease never revives an earlier view.
+
+### Remote page service
+
+The private `ManagedPageService.openRemote` factory builds one
+[RemotePageStore](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/RemotePageStore.scala)
+per application instance. The [page store interface](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/PageStore.scala)
+shares rendering, fresh attachment and shutdown with the in-memory service.
+Keep guards on their separate local path until the receiver can bind
+an observation made before authorization to the exact retained revision
+and confirm provisional retention after reconstruction.
+
+Supply six clients of one namespace. With PostgreSQL, open each with the
+same store id. Use synchronous clients for renewal, render, render cleanup,
+acquisition and release, each with a separate bounded worker and reserved
+connections. Use `client[F]` for page reads and edits with its own blocking
+pool and service reply executor. The service checks that the limits agree.
+The host must also verify the namespace and actual resource separation.
+Wrapping one executor in several execution contexts cannot provide that
+separation.
+
+**Before deploying a remote host**, reserve receipt capacity for renewal
+and release at the store. Today page loads, first attaches and edits use
+the same bounded window. Even a claim for a missing page keeps a receipt
+until `commitWithin + retryFor` after admission. If a release cannot
+settle within `releaseWithin`, that host stops. Sustained renewal
+refusals can stop every host sharing the store as each exhausts its
+remaining lease budget. Bound incoming work across the namespace until
+the store protects these operations.
+
+The factory installs the timer, supervisors and routes before starting
+registration. Keep the handle immediately and wait for `registration`
+before advertising readiness. A request during registration fails closed.
+Close can stop a queued or blocked registration. The timer, worker pools
+and connection pools belong to the host. Keep them available for shutdown
+and drain outstanding calls before closing them.
+
+One epoch covers the whole handle. `termination` reports normal shutdown
+or the reason the lease stopped. It can complete before application
+teardown. On either outcome the service stops renewing, revokes managers
+and signals all pending and published views independently. Start a new
+handle to replace a stopped service. An in-flight command can still commit.
+The store applies `Discard` to an abandoned owner when its epoch expires.
+Fresh published pages keep their own deadlines and can reach another host.
+
+The ten-second setup timer takes a cancellation action before remote
+admission. If it fires while the claim is queued, a later worker cannot
+submit it. After submission the [ownership supervisor](#remote-acquisition-and-release)
+resolves the original id independently and discards any owner obtained.
+A blocked bootstrap read cannot delay the reload. Successful publication
+disarms this cancellation. A normal idle timeout revokes the owner and
+starts release before application teardown. Neither timeout waits for a
+database reply. The acquisition and release budgets remain in force.
+
+If one view loses its owner, the service cancels its logical input even
+between polls or sockets. This wakes retirement without waiting for the
+next client request. A transport checks that view's manager before using
+cached output and after encoding. A retry of the original reference can
+only reach the same live view or receive a reload.
+
+A repository failure that invalidates the namespace or clock stops the
+entire epoch, including other views with cached frames. The JDBC worker
+reports this failure before handing the result back to a possibly
+cancelled effect. Each client binding targets only its original epoch.
+An exception from application code or a codec cannot revoke a sibling
+view by imitating a repository failure.
 
 ### Host shutdown
 
@@ -1739,6 +1805,15 @@ verify that a reference cannot steal a fresh page or join an existing view.
 The [unguarded service cases](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/PageStoreServiceSpec.scala)
 exercise two servers, setup timeout, blocked teardown, lease replacement,
 reuse of one session key and shutdown during setup and delivery.
+The [remote service tests](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/RemotePageServiceSpec.scala)
+hold startup, claim and bootstrap on either side of setup cancellation.
+The [transport tests](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/RemoteTransportRetirementSpec.scala)
+revoke an owner while disconnected, during encoding and after selecting a
+poll response. The [two-host PostgreSQL test](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresRemotePageServiceSpec.scala)
+checks cross-host first attach, a persisted edit during a socket break,
+wrong-host reload, same-host replay and shutdown. The native cancellation
+cases also cancel a pending poll and check release on idle while extension
+teardown is still outstanding.
 The [Cats Effect service cases](../interop/ce3/src/test/scala/spoonbill/server/internal/services/PageStoreCancellationSpec.scala)
 check request context, poll cancellation and teardown after executor rejection.
 The [browser cases](../misc/long-polling-native-tests.cjs) require replay
@@ -1798,7 +1873,7 @@ rejects an unreadable child without starting a second load.
 check legacy file isolation before attach and during edits, repeated keys
 and a fresh repository after restart. Continue qualifying serialized state
 and application codecs before changing the default. Follow with remote
-service integration and migration examples. Do not publish a 15.0 runtime with
+guard support and migration examples. Do not publish a 15.0 runtime with
 an adapter that lacks receiver-side conditional mutations.
 
 Extend the existing repository ordering/copy/deletion specs and unclaimed-page

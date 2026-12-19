@@ -271,7 +271,11 @@ private[spoonbill] final class PostgresStateRepository private (
     */
   def client[F[_]](blockingContext: ExecutionContext, serviceContext: ExecutionContext)(
     using F: Effect[F]
-  ): StateRepository[F] = new StateRepository[F] {
+  ): StateRepository[F] = new Client[F](blockingContext, serviceContext, _ => ())
+
+  private final class Client[F[_]](
+    blockingContext: ExecutionContext, serviceContext: ExecutionContext, invalidate: Throwable => Unit
+  )(using F: Effect[F]) extends StateRepository[F] {
     require(blockingContext != null && serviceContext != null && (blockingContext ne serviceContext))
     require((blockingContext ne ExecutionContext.global) && (blockingContext ne ExecutionContext.parasitic))
     require(serviceContext ne ExecutionContext.parasitic)
@@ -305,8 +309,19 @@ private[spoonbill] final class PostgresStateRepository private (
       def reportFailure(error: Throwable): Unit = blockingContext.reportFailure(error)
     }
 
+    override private[ownership] def supervised(stop: Throwable => Unit): StateRepository[F] =
+      new Client[F](blockingContext, serviceContext, stop)
+
     private def call[A](body: => A): F[A] = F.promise { resume =>
-      Future(blocking(body))(submissions).onComplete(result => resume(result.toEither))(replies)
+      Future(blocking {
+        try body
+        catch {
+          // A cancelled fiber may never observe the reply.
+          case error: Failure if error.invalidatesLease =>
+            invalidate(error)
+            throw error
+        }
+      })(submissions).onComplete(result => resume(result.toEither))(replies)
     }
 
     def limits: Limits = self.limits

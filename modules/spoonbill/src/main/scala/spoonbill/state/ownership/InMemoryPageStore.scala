@@ -39,7 +39,7 @@ private[spoonbill] final class InMemoryPageStore[F[_]] private (
   instance: InstanceId,
   reporter: Reporter,
   shutdownExecutor: ExecutionContext
-)(using F: Effect[F]) extends AutoCloseable {
+)(using F: Effect[F]) extends PageStore[F] {
   type View = InMemoryLease[F]#View
 
   // Before startup and after shutdown even an already dispatched tick is inert.
@@ -163,6 +163,11 @@ private[spoonbill] final class InMemoryPageStore[F[_]] private (
 
   def claim[A](page: PageRef, onCrash: Retention)(run: View => F[A]): F[Either[Rejection, A]] =
     use(_.claim(page, onCrash)(run))
+
+  def attach(page: PageRef, setup: PageStore.Setup[F])(use: PageStore.View[F] => F[Unit]): F[Either[Rejection, Unit]] =
+    claim(page, Retention.Discard) { view =>
+      if (setup.begin(() => view.release(Retention.Discard))) use(view) else F.unit
+    }
 
   def recover[A](page: PageRef, onCrash: Retention)(run: View => F[A]): F[Either[Rejection, A]] =
     use(_.recover(page, onCrash)(run))

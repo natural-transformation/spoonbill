@@ -191,16 +191,23 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
     }
   }
 
-  // Recover only the first call. Even if the second attempt fails in a
-  // different way, it cannot re-enter the retry handler.
+  // Only a repository call can invalidate the epoch. Keep codecs and
+  // application callbacks outside this boundary, even on a retry.
+  private def repositoryCall[A](call: => F[A]): F[Either[Throwable, A]] =
+    F.recoverF(F.map(F.delayAsync(call))(value => Right(value): Either[Throwable, A])) {
+      case error: StateRepository.CallFailure if supervision.isDefined && error.invalidatesLease =>
+        supervision.foreach(_.invalidate(error))
+        F.fail(error)
+      case error => F.pure(Left(error))
+    }
+
   private def beforeSubmission[A](call: => F[A]): F[A] = {
-    val first = F.recover(F.map(F.delayAsync(call))(value => Some(value): Option[A])) {
-      case error: StateRepository.CallFailure if error.retryableBeforeSubmission => None
+    def run(retry: Boolean): F[A] = F.flatMap(repositoryCall(call)) {
+      case Left(error: StateRepository.CallFailure) if retry && error.retryableBeforeSubmission => run(false)
+      case Left(error) => F.fail(error)
+      case Right(value) => F.pure(value)
     }
-    F.flatMap(first) {
-      case Some(value) => F.pure(value)
-      case None        => F.delayAsync(call)
-    }
+    run(true)
   }
 
   private def load(turn: Option[Turn] = None): F[Snapshot] =
@@ -301,10 +308,7 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
     // The machine permits one further attempt on a failed call, with the
     // same turn, immutable command, operation id and admission deadline.
     def commit(firstFailure: Option[Throwable]): F[Unit] = {
-      val attempt = F.recover(F.map(F.delayAsync(repository.commit(id)))(r => Right(r): Either[Throwable, Result])) {
-        case cause => Left(cause)
-      }
-      F.flatMap(attempt) {
+      F.flatMap(repositoryCall(repository.commit(id))) {
         case Left(cause) => F.delayAsync {
           advance(_.retry(turn, edit, cause.isInstanceOf[StateRepository.DispatchRejected]), cause, firstFailure)
           commit(Some(cause))
@@ -327,8 +331,9 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
 
   private def lookup(id: OperationId): F[Result] = F.delayAsync {
     inspect(_.reconciling(id))
-    F.flatMap(repository.cancel(id)) { result =>
-      F.delay {
+    F.flatMap(repositoryCall(repository.cancel(id))) {
+      case Left(error) => F.fail(error)
+      case Right(result) => F.delay {
         var settled = Option.empty[Receipt]
         val answer = advance { current =>
           val step = current.reconcile(id, result)

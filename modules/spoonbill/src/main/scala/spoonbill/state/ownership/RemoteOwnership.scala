@@ -48,7 +48,8 @@ private[spoonbill] final class RemoteOwnership[F[_]](
   releases: StateRepository[[A] =>> A],
   acquireWorker: ExecutionContext,
   releaseWorker: ExecutionContext,
-  settings: RemoteOwnership.Settings
+  settings: RemoteOwnership.Settings,
+  notifications: ExecutionContext = ExecutionContext.global
 )(using F: Effect[F]) {
   import RemoteOwnership.*
   import RemoteOwnershipMachine.*
@@ -58,7 +59,8 @@ private[spoonbill] final class RemoteOwnership[F[_]](
   require((acquireWorker ne releaseWorker) && List(acquireWorker, releaseWorker).forall(w =>
     w != null && (w ne ExecutionContext.parasitic) && (w ne ExecutionContext.global)))
   settings.validate(lease.period, acquisitions.limits, releases.limits, pages.limits)
-  private val edits = new RemoteEdits[F](lease, settings.releaseWithin, settings.maxComponentEdits)
+  private val client = pages.supervised(lease.invalidate)
+  private val edits = new RemoteEdits[F](lease, settings.releaseWithin, settings.maxComponentEdits, notifications)
 
   // All changes occur under the epoch lock. Fixed budgets keep both
   // queues in deadline order. Only an overdue prefix needs attention.
@@ -132,16 +134,26 @@ private[spoonbill] final class RemoteOwnership[F[_]](
   def claim[A](page: PageRef, onCrash: Retention)(use: View[F] => F[A]): F[Either[Rejection, A]] =
     scoped(page, onCrash, None)(use)
 
+  private[ownership] def attach(page: PageRef, setup: PageStore.Setup[F])(
+    use: View[F] => F[Unit]
+  ): F[Either[Rejection, Unit]] = scoped(page, Retention.Discard, None, Some(setup))(use)
+
   def recover[A](page: PageRef, onCrash: Retention, scope: RecoveryScope)(
     use: View[F] => F[A]
   ): F[Either[Rejection, A]] = scoped(page, onCrash, Some(scope))(use)
 
-  private def scoped[A](page: PageRef, policy: Retention, scope: Option[RecoveryScope])(
+  private def scoped[A](
+    page: PageRef, policy: Retention, scope: Option[RecoveryScope], setup: Option[PageStore.Setup[F]] = None
+  )(
     use: View[F] => F[A]
   ): F[Either[Rejection, A]] = F.delayAsync {
     require(page != null && policy != null && policy.valid && scope.forall(_ != null))
-    val slot = new Slot(page, policy, scope)
-    F.guarantee(F.flatMap(slot.enter) {
+    val slot = new Slot(page, policy, scope, setup.map(s => () => s.lost()))
+    def acquire: F[Either[Rejection, Result.Claimed]] = F.delayAsync {
+      if (setup.forall(_.begin(() => F.delay(slot.cancel())))) slot.enter
+      else F.pure[Either[Rejection, Result.Claimed]](Left(Rejection.Cancelled))
+    }
+    F.guarantee(F.flatMap(acquire) {
       case Left(reason) => F.pure[Either[Rejection, A]](Left(reason))
       case Right(claim) => F.delayAsync {
         slot.take(claim) match {
@@ -153,7 +165,9 @@ private[spoonbill] final class RemoteOwnership[F[_]](
     })(F.delay { slot.finish(policy); () })
   }
 
-  private final class Slot(page: PageRef, policy: Retention, scope: Option[RecoveryScope]) {
+  private final class Slot(
+    page: PageRef, policy: Retention, scope: Option[RecoveryScope], private var onLoss: Option[() => Unit]
+  ) {
     private val offered = Promise[Either[Rejection, Result.Claimed]]()
     private val settled = Promise[Unit]()
     private var state: State = Empty
@@ -167,7 +181,11 @@ private[spoonbill] final class RemoteOwnership[F[_]](
     var lastFailure = Option.empty[Throwable]
 
     def lost(): Unit = {
-      drain.detach(Some(new StateRepository.Rejected(Rejection.Lost)))()
+      // The managed service already stops every registered input on
+      // termination and reports the epoch failure once. A normal host
+      // shutdown must not report a storage error for each open view.
+      drain.detach(Option.when(onLoss.isEmpty)(new StateRepository.Rejected(Rejection.Lost)))()
+      onLoss = None
       offered.trySuccess(Left(Rejection.Lost))
       ExecutionContext.global.execute(() => settled.tryFailure(new StateRepository.Rejected(Rejection.Lost)))
     }
@@ -196,7 +214,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
     // Install exactly one cell, on the caller's effect. A late continuation
     // cannot adopt a cancelled offer or start a second application.
     def take(claim: Result.Claimed): Either[Rejection, View[F]] = {
-      val attached = new RemoteStateManager[F](pages, claim, settings.maxQueued, Some(lease), Some(drain))
+      val attached = new RemoteStateManager[F](client, claim, settings.maxQueued, Some(lease), Some(drain))
       val accepted = lease.within { (_, _) =>
         if (state != Ready(claim)) false
         else {
@@ -214,6 +232,14 @@ private[spoonbill] final class RemoteOwnership[F[_]](
         def live: Boolean = lease.tracks(attached)
         def release(retention: Retention): Future[Unit] = finish(retention)
       })
+    }
+
+    // A setup timer can win before dispatch or while a commit or
+    // verification is stalled. Wake the child without awaiting storage.
+    def cancel(): Unit = {
+      finish(policy)
+      offered.trySuccess(Left(Rejection.Cancelled))
+      ()
     }
 
     def finish(retention: Retention): Future[Unit] = {
@@ -255,11 +281,19 @@ private[spoonbill] final class RemoteOwnership[F[_]](
           acquiring.remove(this)
           releasing.update(this, now)
           val attached = manager
+          // A normal release already has a retiring caller. Signalling
+          // loss during setup failure could race its error with a reload.
+          val notify = onLoss.filter(_ => failure.isDefined)
+          onLoss = None
           manager = None
           attached.foreach(lease.forget)
           attached.map { cell =>
             val stop = drain.detach(failure)
-            () => { cell.retire(); stop() }
+            () => {
+              cell.retire()
+              notify.foreach(signal => notifications.execute(() => signal()))
+              stop()
+            }
           }
         case Closed if invalid.isEmpty && views.get(page).contains(this) =>
           lastFailure = None

@@ -1,7 +1,7 @@
 package spoonbill.state.ownership
 
 import avocet.Id
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import java.util.concurrent.{LinkedBlockingQueue, RejectedExecutionException, TimeUnit, TimeoutException}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -110,6 +110,57 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
         exit.success(())
         await(result) shouldBe Right(())
       }
+    }
+  }
+
+  "A remote attachment" should "leave the fresh page untouched if setup timed out before admission" in {
+    val f = new Fixture()
+    val views = f.open()
+    val page = f.fresh()
+    val setup = new PageStore.Setup[Future] {
+      def begin(cancel: () => Future[Unit]): Boolean = false
+      def lost(): Unit = fail("unexpected loss")
+    }
+    try {
+      val result = views.attach(page, setup)(_ => fail("expired setup ran"))
+      f.acquire.size shouldBe 0
+      await(result) shouldBe Left(Rejection.Cancelled)
+      f.db.acquire(Claim(f.epoch, page, Discard)) shouldBe a[Claimed]
+    } finally f.lease.close()
+  }
+
+  it should "wake a cancelled attach while both the claim reply and the cleanup worker are held" in {
+    val f = new Fixture()
+    val cancel = Promise[() => Future[Unit]]()
+    val setup = new PageStore.Setup[Future] {
+      def begin(stop: () => Future[Unit]): Boolean = cancel.trySuccess(stop)
+      def lost(): Unit = fail("unexpected loss")
+    }
+    val committed = Promise[Owner]()
+    val resume = Promise[Unit]()
+    val in = new f.Repository {
+      override def commit(id: OperationId): Result = {
+        val answer = super.commit(id).asInstanceOf[Claimed]
+        committed.success(answer.owner)
+        Await.result(resume.future, 30.seconds)
+        answer
+      }
+    }
+    val result = f.open(in).attach(f.fresh(), setup)(_ => fail("late reply entered setup"))
+    val running = Future(f.acquire.run())(ExecutionContext.global)
+    try {
+      val owner = await(committed.future)
+      await(await(cancel.future)())
+      f.release.size shouldBe 1
+      await(result) shouldBe Left(Rejection.Cancelled)
+      f.db.active(owner) shouldBe true
+      f.release.run()
+      f.writes.commands shouldBe Vector(Release(owner, Discard))
+      f.db.active(owner) shouldBe false
+    } finally {
+      resume.success(())
+      await(running)
+      f.lease.close()
     }
   }
 
@@ -540,6 +591,80 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       f.lease.current shouldBe None
       broken.commands should have size 1
     }
+  }
+
+  for (phase <- List("read", "admission", "commit", "receipt"); synchronous <- List(true, false)) {
+    "A page repository" should s"stop every view on invalid authority at $phase (synchronous=$synchronous)" in {
+      val f = new Fixture()
+      val error = new CallError(invalidatesLease = true)
+      val entered = Promise[Unit]()
+      val reply = Promise[Nothing]()
+      val failures = new AtomicInteger()
+      val commits = new AtomicInteger()
+      def broken(): Future[Nothing] = {
+        failures.incrementAndGet()
+        if (synchronous) throw error
+        entered.trySuccess(())
+        reply.future
+      }
+      val pages = new StateRepository[Future] {
+        export f.client.{limits, resolve, expiredCandidates}
+        def read(owner: Owner, revision: Option[Long]) =
+          if (phase == "read") broken() else f.client.read(owner, revision)
+        def admit(command: Command) =
+          if (phase == "admission") broken() else f.client.admit(command)
+        def commit(id: OperationId): Future[Result] = {
+          commits.incrementAndGet()
+          await(f.client.commit(id)) shouldBe Changed(2)
+          if (phase == "commit") broken() else Future.failed(new java.io.IOException("no reply"))
+        }
+        def cancel(id: OperationId) = broken()
+      }
+      val observers = new Worker
+      val views = f.open(pages = pages, effect = observedBy(observers))
+      val writer = new f.Scope(views, f.fresh())
+      val other = new f.Scope(views, f.fresh("other"))
+      f.acquire.run()
+      f.acquire.run()
+      other.view.live shouldBe true
+      val edit = writer.view.cell.attachedManager.write[Byte](Id.TopLevel, 2)(using b => Array(b))
+      if (!synchronous) {
+        await(entered.future)
+        other.view.live shouldBe true
+        reply.failure(error)
+      }
+      // The receipt observer can be arbitrarily late. The cell must fence
+      // the epoch before waking the writer or delivering that callback.
+      if (phase == "receipt") {
+        val observer = observers.take()
+        other.view.live shouldBe false
+        observer.run()
+        lost(edit)
+      } else await(edit.failed) should be theSameInstanceAs error
+      writer.view.live shouldBe false
+      other.view.live shouldBe false
+      lost(other.view.cell.manager.snapshot)
+      await(f.lease.termination.failed) should be theSameInstanceAs error
+      failures.get() shouldBe 1
+      commits.get() shouldBe (if (phase == "receipt") 2 else if (phase == "commit") 1 else 0)
+      writer.finish()
+      other.finish()
+    }
+  }
+
+  it should "keep the epoch live when a codec throws the same failure as an invalid store" in {
+    val f = new Fixture()
+    val scope = new f.Scope(f.open(), f.fresh())
+    f.acquire.run()
+    val manager = scope.view.cell.attachedManager
+    val error = new CallError(invalidatesLease = true)
+    await(manager.read[Byte](Id.TopLevel)(using _ => throw error).failed) should be theSameInstanceAs error
+    await(manager.write[Byte](Id.TopLevel, 2)(using _ => throw error).failed) should be theSameInstanceAs error
+    await(manager.read[Byte](Id.TopLevel)(using _.headOption)) shouldBe Some(1.toByte)
+    scope.view.live shouldBe true
+    scope.finish()
+    f.release.run()
+    f.lease.close()
   }
 
   "Admission" should "keep a single manager and original operation ids across lost replies and ticks" in {

@@ -26,7 +26,7 @@ import spoonbill.effect.syntax.*
 import spoonbill.server.internal.{FormDataCodec, SpoonbillServiceImpl}
 import spoonbill.server.internal.services.*
 import spoonbill.state.{StateDeserializer, StateSerializer}
-import spoonbill.state.ownership.InMemoryPageStore
+import spoonbill.state.ownership.PageStore
 import spoonbill.web.{Headers, MimeTypes, Request, Response}
 import spoonbill.web.Request.Head
 
@@ -95,7 +95,7 @@ package object server {
   /** The host owns the page store and its executor. Keep the existing public default during migration. */
   private[spoonbill] def buildSpoonbillService[F[_]: Effect, S: StateSerializer: StateDeserializer, M](
     config: SpoonbillServiceConfig[F, S, M],
-    pageStore: Option[InMemoryPageStore[F]],
+    pageStore: Option[PageStore[F]],
     idleTiming: Option[SessionsService.IdleTiming[F]] = None,
     requiredTiming: Option[SessionsService.RequiredTiming[F]] = None,
     guardedPages: Option[ManagedPageService.GuardedPages[F]] = None
