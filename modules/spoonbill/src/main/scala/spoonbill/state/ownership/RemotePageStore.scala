@@ -44,14 +44,17 @@ private[spoonbill] object RemotePageStore {
     timer: InMemoryLease.Timer,
     reporter: Reporter,
     instance: InstanceId = InstanceId(UUID.randomUUID()),
-    nanoTime: () => Long = () => System.nanoTime()
+    nanoTime: () => Long = () => System.nanoTime(),
+    // Keep application notifications off storage workers. Tests can
+    // hold this queue between revocation and callback delivery.
+    notifications: ExecutionContext = ExecutionContext.global
   )(build: RemotePageStore[F] => A): A =
     RemoteLease.install(clients.control, settings.lease, timer, workers.control, instance, nanoTime) { lease =>
       val renders = new RemoteRender[F](lease, clients.renders, clients.cleanup, workers.render, workers.cleanup,
         settings.render, reporter)
       val owners = new RemoteOwnership[F](lease, clients.pages, clients.acquisitions, clients.releases,
-        workers.acquire, workers.release, settings.ownership)
-      build(new RemotePageStore(lease, renders, owners, reporter))
+        workers.acquire, workers.release, settings.ownership, notifications)
+      build(new RemotePageStore(lease, renders, owners, reporter, notifications))
     }
 }
 
@@ -60,7 +63,8 @@ private[spoonbill] final class RemotePageStore[F[_]] private (
   lease: RemoteLease,
   renders: RemoteRender[F],
   owners: RemoteOwnership[F],
-  reporter: Reporter
+  reporter: Reporter,
+  notifications: ExecutionContext
 )(using F: Effect[F]) extends PageStore[F] {
   def registration: Future[Lease] = lease.registration
   def termination: Future[Unit] = lease.termination
@@ -84,13 +88,13 @@ private[spoonbill] final class RemotePageStore[F[_]] private (
       all
     }
     pending.foreach { stop =>
-      ExecutionContext.global.execute(() =>
+      notifications.execute(() =>
         try stop()
         catch { case NonFatal(error) => reporter.error("Remote view shutdown failed", error) }
       )
     }
     outcome.failed.foreach(error => reporter.error("Remote page service stopped", error))
-  }(ExecutionContext.global)
+  }(notifications)
 
   def renderLoaded[S: StateSerializer, A](key: ViewKey, freshFor: Millis)(load: => F[S])(
     build: (PageRef, S) => F[A]

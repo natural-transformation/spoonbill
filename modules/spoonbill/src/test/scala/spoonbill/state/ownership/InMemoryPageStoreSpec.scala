@@ -114,6 +114,19 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
     error.getSuppressed.toList shouldBe List(cleanup)
   }
 
+  "An unguarded page" should "discard the acquired owner without serving a setup that already timed out" in {
+    val f = new Fixture()
+    val page = await(f.render()).toOption.get
+    val setup = new PageStore.Setup[Future] {
+      def begin(cancel: () => Future[Unit]): Boolean = false
+      def lost(): Unit = fail("unexpected loss")
+    }
+    try {
+      await(f.service.attach(page, setup)(_ => fail("expired setup ran"))) shouldBe Right(())
+      await(f.read(page)) shouldBe Left(Rejection.Missing)
+    } finally f.service.close()
+  }
+
   "A guarded page" should "observe without taking a claim and seal a cancelled attach before acquisition" in {
     // Registration and rendering leave just one receipt for the successful claim.
     val f = new Fixture(limits.copy(operations = 3))

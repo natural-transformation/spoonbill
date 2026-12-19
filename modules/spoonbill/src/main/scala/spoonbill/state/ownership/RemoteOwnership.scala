@@ -48,7 +48,8 @@ private[spoonbill] final class RemoteOwnership[F[_]](
   releases: StateRepository[[A] =>> A],
   acquireWorker: ExecutionContext,
   releaseWorker: ExecutionContext,
-  settings: RemoteOwnership.Settings
+  settings: RemoteOwnership.Settings,
+  notifications: ExecutionContext = ExecutionContext.global
 )(using F: Effect[F]) {
   import RemoteOwnership.*
   import RemoteOwnershipMachine.*
@@ -59,7 +60,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
     w != null && (w ne ExecutionContext.parasitic) && (w ne ExecutionContext.global)))
   settings.validate(lease.period, acquisitions.limits, releases.limits, pages.limits)
   private val client = pages.supervised(lease.invalidate)
-  private val edits = new RemoteEdits[F](lease, settings.releaseWithin, settings.maxComponentEdits)
+  private val edits = new RemoteEdits[F](lease, settings.releaseWithin, settings.maxComponentEdits, notifications)
 
   // All changes occur under the epoch lock. Fixed budgets keep both
   // queues in deadline order. Only an overdue prefix needs attention.
@@ -280,6 +281,8 @@ private[spoonbill] final class RemoteOwnership[F[_]](
           acquiring.remove(this)
           releasing.update(this, now)
           val attached = manager
+          // A normal release already has a retiring caller. Signalling
+          // loss during setup failure could race its error with a reload.
           val notify = onLoss.filter(_ => failure.isDefined)
           onLoss = None
           manager = None
@@ -288,7 +291,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
             val stop = drain.detach(failure)
             () => {
               cell.retire()
-              notify.foreach(signal => ExecutionContext.global.execute(() => signal()))
+              notify.foreach(signal => notifications.execute(() => signal()))
               stop()
             }
           }

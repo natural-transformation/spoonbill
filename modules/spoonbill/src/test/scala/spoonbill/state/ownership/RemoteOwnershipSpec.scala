@@ -113,6 +113,57 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  "A remote attachment" should "leave the fresh page untouched if setup timed out before admission" in {
+    val f = new Fixture()
+    val views = f.open()
+    val page = f.fresh()
+    val setup = new PageStore.Setup[Future] {
+      def begin(cancel: () => Future[Unit]): Boolean = false
+      def lost(): Unit = fail("unexpected loss")
+    }
+    try {
+      val result = views.attach(page, setup)(_ => fail("expired setup ran"))
+      f.acquire.size shouldBe 0
+      await(result) shouldBe Left(Rejection.Cancelled)
+      f.db.acquire(Claim(f.epoch, page, Discard)) shouldBe a[Claimed]
+    } finally f.lease.close()
+  }
+
+  it should "wake a cancelled attach while both the claim reply and the cleanup worker are held" in {
+    val f = new Fixture()
+    val cancel = Promise[() => Future[Unit]]()
+    val setup = new PageStore.Setup[Future] {
+      def begin(stop: () => Future[Unit]): Boolean = cancel.trySuccess(stop)
+      def lost(): Unit = fail("unexpected loss")
+    }
+    val committed = Promise[Owner]()
+    val resume = Promise[Unit]()
+    val in = new f.Repository {
+      override def commit(id: OperationId): Result = {
+        val answer = super.commit(id).asInstanceOf[Claimed]
+        committed.success(answer.owner)
+        Await.result(resume.future, 30.seconds)
+        answer
+      }
+    }
+    val result = f.open(in).attach(f.fresh(), setup)(_ => fail("late reply entered setup"))
+    val running = Future(f.acquire.run())(ExecutionContext.global)
+    try {
+      val owner = await(committed.future)
+      await(await(cancel.future)())
+      f.release.size shouldBe 1
+      await(result) shouldBe Left(Rejection.Cancelled)
+      f.db.active(owner) shouldBe true
+      f.release.run()
+      f.writes.commands shouldBe Vector(Release(owner, Discard))
+      f.db.active(owner) shouldBe false
+    } finally {
+      resume.success(())
+      await(running)
+      f.lease.close()
+    }
+  }
+
   "Ownership budgets" should "allow two ticks and fit inside each receipt window" in {
     val f = new Fixture()
     // Period 15, receipt window 40 + 50. Invalid settings must not install a supervisor.

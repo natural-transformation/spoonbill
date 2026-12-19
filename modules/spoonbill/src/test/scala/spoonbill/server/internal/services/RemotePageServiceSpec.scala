@@ -3,6 +3,7 @@ package spoonbill.server.internal.services
 import avocet.dsl.*
 import avocet.dsl.html.*
 import java.util.UUID
+import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -14,7 +15,7 @@ import spoonbill.internal.TimerTestSupport.{Reports, Worker}
 import spoonbill.server.{SessionMode, SpoonbillServiceConfig}
 import spoonbill.state.StateStorage
 import spoonbill.state.javaSerialization.*
-import spoonbill.state.ownership.{InMemoryLease, RemotePageStore, RemoteServiceFixture, StateRepository}
+import spoonbill.state.ownership.{InMemoryLease, PageStore, RemotePageStore, RemoteServiceFixture, StateRepository}
 import spoonbill.state.ownership.StorageProtocol.*
 import spoonbill.web.{PathAndQuery, Request}
 
@@ -34,16 +35,29 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers {
   private val qsid = Qsid.of("device", "session")
   private val head = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
 
+  private final class Notifications extends ExecutionContext {
+    private val pending = new LinkedBlockingQueue[Runnable]()
+    def execute(task: Runnable): Unit = { pending.add(task); () }
+    def reportFailure(error: Throwable): Unit = throw error
+    def deliver(): Unit = {
+      Option(pending.poll(10, TimeUnit.SECONDS)).getOrElse(fail("No notification")).run()
+      while (!pending.isEmpty) pending.remove().run()
+    }
+  }
+
   private final class Attach(
     f: RemoteServiceFixture,
     clients: RemotePageStore.Clients[Future],
-    workers: RemotePageStore.Workers
+    workers: RemotePageStore.Workers,
+    notifications: ExecutionContext = ExecutionContext.global
   ) {
-    val pages = f.keep(RemotePageStore.open(clients, workers, f.settings, f.timer, new Reports,
-      nanoTime = () => f.now.millis.toNanos)(identity))
+    val reports = new Reports
+    val pages = f.keep(RemotePageStore.open(clients, workers, f.settings, f.timer, reports,
+      nanoTime = () => f.now.millis.toNanos, notifications = notifications)(identity))
     val lease = await(pages.registration)
-    val page = await(pages.renderLoaded(qsid.viewKey, Millis(30000))(Future.successful(7))(
+    def render(id: Qsid) = await(pages.renderLoaded(id.viewKey, Millis(30000))(Future.successful(7))(
       (ref, _) => Future.successful(ref))).toOption.get
+    val page = render(qsid)
     private val worker = new Worker
     private val time = new LongPollingFixture.ManualTime(worker)
     private val deadline = new SessionsService.RequiredTiming[Future] {
@@ -52,7 +66,7 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers {
     }
     val builds = new AtomicInteger()
     private val base = config
-    private val app = base.copy(extensions = List(Extension.pure[Future, Int, Unit]("view") { _ =>
+    private val app = base.copy(reporter = reports, extensions = List(Extension.pure[Future, Int, Unit]("view") { _ =>
       builds.incrementAndGet()
       Extension.Handlers[Future, Int, Unit]()
     }))(base.executionContext)
@@ -60,6 +74,13 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers {
     val input = Queue[Future, String]()
     val result = service.createAppIfNeeded(qsid, head, input.stream, PollAdmissionMachine.Transport.Poll,
       Some(UUID.randomUUID()), Some(Queue[Future, Unit]().stream), Some(page))
+    def sibling(): PageRef = {
+      val id = Qsid.of("device", "sibling")
+      val ref = render(id)
+      await(service.createAppIfNeeded(id, head, Queue[Future, String]().stream, PollAdmissionMachine.Transport.Poll,
+        Some(UUID.randomUUID()), Some(Queue[Future, Unit]().stream), Some(ref))) shouldBe a[SessionStart.Owned[?]]
+      ref
+    }
     def expire(): Unit = {
       result.isCompleted shouldBe false
       time.advance(10.seconds)
@@ -126,6 +147,83 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers {
     intercept[StateRepository.Rejected](await(pages.registration)).reason shouldBe Rejection.Lost
     control.drain()
     await(render()) shouldBe Left(Rejection.Lost)
+  }
+
+  "A lost owner" should "deny delivery before retirement runs and leave a sibling writable" in withFixture { f =>
+    val observed = Promise[Owner]()
+    val acquisitions = new f.Repository {
+      override def read(owner: Owner, revision: Option[Long]): ReadResult = {
+        observed.trySuccess(owner)
+        super.read(owner, revision)
+      }
+    }
+    val callbacks = new Notifications
+    val attach = new Attach(f, f.clients.copy(acquisitions = acquisitions), f.workers, callbacks)
+    await(attach.result) shouldBe a[SessionStart.Owned[?]]
+    val sibling = attach.sibling()
+    val apps = attach.service.ownedApps
+    val owner = apps(attach.page)._1
+    val target = SessionPage(qsid, Some(attach.page))
+    await(attach.service.getApp(target)) shouldBe Some(apps(attach.page)._2)
+
+    val release = Command.Release(await(observed.future), Retention.Discard)
+    await(f.client.commit(await(f.client.admit(release)).toOption.get)) shouldBe Result.Released
+    val stale = owner.view.attachedManager.write(avocet.Id.TopLevel, 8)
+    intercept[StateRepository.Rejected](await(stale)).reason shouldBe Rejection.Lost
+    // Both the loss notification and application observer are still queued.
+    apps.contains(attach.page) shouldBe true
+    await(attach.service.getApp(target)) shouldBe None
+    callbacks.deliver()
+    await(attach.input.cancelSignal)
+    val access = apps(sibling)._2.topLevelComponentInstance.browserAccess
+    await(access.transitionForce(_ + 1))
+    await(access.state) shouldBe 8
+    attach.pages.close()
+    await(attach.pages.termination)
+    callbacks.deliver()
+  }
+
+  for (expire <- List(false, true)) {
+    "A managed epoch" should s"report only its own failure with two published views (expire=$expire)" in withFixture { f =>
+      val callbacks = new Notifications
+      val attach = new Attach(f, f.clients, f.workers, callbacks)
+      await(attach.result) shouldBe a[SessionStart.Owned[?]]
+      attach.sibling()
+      attach.service.ownedApps.size shouldBe 2
+      val expected = if (expire) {
+        f.now = 9500
+        f.timer.fire()
+        val error = intercept[StateRepository.Rejected](await(attach.pages.termination))
+        Vector("Remote page service stopped" -> error)
+      } else {
+        attach.pages.close()
+        await(attach.pages.termination)
+        Vector.empty
+      }
+      // The termination future can complete before its observer is enqueued.
+      // Any per-view reports are queued before that observer.
+      callbacks.deliver()
+      await(attach.input.cancelSignal)
+      attach.reports.errors shouldBe expected
+    }
+  }
+
+  "A failed setup" should "release its owner without racing the original error with a loss signal" in withFixture { f =>
+    val callbacks = new Worker
+    val pages = f.keep(RemotePageStore.open(f.clients, f.workers, f.settings, f.timer, new Reports,
+      notifications = callbacks)(identity))
+    await(pages.registration)
+    val page = await(pages.renderLoaded(qsid.viewKey, Millis(30000))(Future.successful(7))(
+      (ref, _) => Future.successful(ref))).toOption.get
+    val signalled = Promise[Unit]()
+    val setup = new PageStore.Setup[Future] {
+      def begin(cancel: () => Future[Unit]): Boolean = true
+      def lost(): Unit = { signalled.trySuccess(()); () }
+    }
+    val error = new IllegalStateException("application setup failed")
+    await(pages.attach(page, setup)(_ => Future.failed(error)).failed) should be theSameInstanceAs error
+    callbacks.drain()
+    signalled.isCompleted shouldBe false
   }
 
   "A setup timeout" should "cancel a queued claim and leave the fresh page available" in withFixture { f =>

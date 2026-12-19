@@ -1243,6 +1243,15 @@ The host must also verify the namespace and actual resource separation.
 Wrapping one executor in several execution contexts cannot provide that
 separation.
 
+**Before deploying a remote host**, reserve receipt capacity for renewal
+and release at the store. Today page loads, first attaches and edits use
+the same bounded window. Even a claim for a missing page keeps a receipt
+until `commitWithin + retryFor` after admission. If a release cannot
+settle within `releaseWithin`, that host stops. Sustained renewal
+refusals can stop every host sharing the store as each exhausts its
+remaining lease budget. Bound incoming work across the namespace until
+the store protects these operations.
+
 The factory installs the timer, supervisors and routes before starting
 registration. Keep the handle immediately and wait for `registration`
 before advertising readiness. A request during registration fails closed.
