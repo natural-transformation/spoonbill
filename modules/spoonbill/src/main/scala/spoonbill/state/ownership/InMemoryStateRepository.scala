@@ -92,8 +92,8 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
     else (before, Result.Rejected(Rejection.Lost))
   }
 
-  private[ownership] def renderRejection(token: RenderToken): Option[Rejection] =
-    query(_.renderRejection(token))
+  private[ownership] def renderRejection(token: RenderToken, published: Boolean = false): Option[Rejection] =
+    query(_.renderRejection(token, published))
 
   private[ownership] def publish(token: RenderToken, bytes: Vector[Byte], freshFor: Millis): Result =
     transaction(_.publish(token, bytes, freshFor))

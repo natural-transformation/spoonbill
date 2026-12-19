@@ -1,0 +1,446 @@
+package spoonbill.state.ownership
+
+import java.util.concurrent.{LinkedBlockingQueue, RejectedExecutionException, TimeUnit}
+import org.scalatest.flatspec.AnyFlatSpec
+import org.scalatest.matchers.should.Matchers
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
+import scala.concurrent.duration.*
+import spoonbill.Qsid
+import spoonbill.effect.Effect
+import spoonbill.internal.TimerTestSupport.Reports
+import spoonbill.state.StateSerializer
+import StorageProtocol.*
+import StorageProtocol.Command.*
+import StorageProtocol.Result.*
+
+final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
+  private val pageKey = Qsid.of("device", "page").viewKey
+  private val fresh = Millis(10)
+  private def await[A](future: Future[A]): A = Await.result(future, 10.seconds)
+  private given StateSerializer[Byte] = byte => Array(byte)
+  private val limits = Limits(Millis(100), Millis(50), Millis(25), Millis(35), 2, 4, 2, 100, 4, 16)
+
+  private class Worker {
+    private val queue = new LinkedBlockingQueue[Runnable]()
+    var refuse = false
+    val executor = ExecutionContext.fromExecutor { task =>
+      queue.add(task)
+      if (refuse) throw new RejectedExecutionException()
+    }
+    def size: Int = queue.size()
+    def take(): Runnable = Option(queue.poll(10, TimeUnit.SECONDS)).getOrElse(fail("Missing task"))
+    def run(): Unit = take().run()
+    def complete(): Unit = (1 to 4).foreach(_ => run())
+  }
+
+  private final class Interruption extends RuntimeException
+      with StateRepository.CallFailure {
+    def retryableBeforeSubmission: Boolean = true
+  }
+
+  private final class Fixture(start: Long = 0L) extends InMemoryLease.Timer {
+    @volatile var time = 0L
+    @volatile var storeTime = 0L
+    var tick: () => Unit = () => fail("Missing tick")
+    def every(period: Millis)(run: () => Unit): () => Unit = {
+      tick = run
+      () => tick = () => ()
+    }
+    val renew = new Worker
+    val primary = new Worker
+    val cleanup = new Worker
+    val reports = new Reports
+    val store = new InMemoryStateRepository(limits, () => storeTime)
+    val db = store.client[Future]
+    class Repository extends RenderRepository {
+      def limits = RemoteRenderSpec.this.limits
+      var commands = Vector.empty[Command]
+      var commits = Vector.empty[OperationId]
+      var cancellations = Vector.empty[OperationId]
+      var scans = Vector.empty[Int]
+      def admit(command: Command) = {
+        commands :+= command
+        await(db.admit(command))
+      }
+      def commit(id: OperationId): Result = {
+        commits :+= id
+        await(db.commit(id))
+      }
+      def cancel(id: OperationId): Result = {
+        cancellations :+= id
+        await(db.cancel(id))
+      }
+      def resolve(id: OperationId): Result = await(db.resolve(id))
+      def read(owner: Owner, revision: Option[Long]): ReadResult = await(db.read(owner, revision))
+      def expiredCandidates(limit: Int): List[ExpiryCandidate] = {
+        scans :+= limit
+        await(db.expiredCandidates(limit))
+      }
+      def renderRejection(token: RenderToken, published: Boolean) = store.renderRejection(token, published)
+    }
+    val lease = RemoteLease.start(new Repository, RemoteLease.Settings(Millis(10), Millis(5)), this, renew.executor,
+      nanoTime = () => start + time.millis.toNanos)
+    renew.run()
+    val epoch = await(lease.registration)
+    val in = new Repository
+    val out = new Repository
+    def open(
+      render: Repository = in, retire: Repository = out, max: Int = 1, batch: Int = 2,
+      effect: Effect[Future] = Effect.futureEffect
+    ) = new RemoteRender[Future](lease, render, retire, primary.executor, cleanup.executor,
+      RemoteRender.Settings(max, Millis(40), batch), reports)(using effect)
+
+    def freshPage(name: String): PageRef = {
+      val token = store.reserve(epoch, Qsid.of("device", name).viewKey).asInstanceOf[Reserved].render
+      store.publish(token, Vector[Byte](1), fresh) shouldBe Published(token.page)
+      token.page
+    }
+    def rendered(render: RemoteRender[Future]) =
+      render.renderLoaded(pageKey, fresh)(Future.successful(1.toByte))((page, _) => Future.successful(page))
+  }
+
+  "A remote render" should "charge queue time, skip an expired worker and keep the original deadline across nanoTime wrap" in {
+    val f = new Fixture(Long.MaxValue - 1)
+    val render = f.open()
+    val first = f.rendered(render)
+    await(f.rendered(render)) shouldBe Left(Rejection.Capacity)
+    f.time = 40
+    f.lease.current shouldBe Some(f.epoch)
+    await(first) shouldBe Left(Rejection.Expired)
+    // The slot has closed, but the abandoned task still owns its queue permit.
+    await(f.rendered(render)) shouldBe Left(Rejection.Capacity)
+    f.primary.run()
+    f.in.commands shouldBe empty
+    val second = f.rendered(render)
+    f.primary.complete()
+    await(second).isRight shouldBe true
+  }
+
+  it should "honor an early finalizer and refuse the render without starting the loader" in {
+    val f = new Fixture
+    val early = new Effect[Future] {
+      export Effect.futureEffect.{blocking, delay, fail, flatMap, fork, fromTry, map, never, promise, promiseF, pure,
+        recover, recoverF, run, runAsync, sequence, start, toFuture, uncancelable, unit}
+      override def guarantee[A](task: Future[A])(finish: => Future[Unit]): Future[A] = {
+        await(finish)
+        task
+      }
+    }
+    val result = f.open(effect = early).renderLoaded[Byte, Unit](pageKey, fresh)(fail("late loader"))(
+      (_, _) => fail("late builder"))
+    await(result) shouldBe Left(Rejection.Cancelled)
+    f.primary.run()
+    f.in.commands shouldBe empty
+  }
+
+  it should "revoke a paused loader without blocking renewal or allowing a late codec" in {
+    val f = new Fixture
+    val render = f.open()
+    val loaded = Promise[Byte]()
+    val entered = Promise[Unit]()
+    val first = render.renderLoaded[Byte, Unit](pageKey, fresh)({
+      entered.success(())
+      loaded.future
+    })((_, _) => fail("late builder"))(using _ => fail("late codec"))
+    f.primary.run()
+    await(entered.future)
+    f.time = 40
+    f.tick()
+    f.cleanup.run()
+    f.renew.run()
+    f.out.commands.head shouldBe a[Abort]
+    val next = f.rendered(render)
+    f.primary.complete()
+    await(next).isRight shouldBe true
+    loaded.success(1.toByte)
+    await(first) shouldBe Left(Rejection.Expired)
+    f.time = 100
+    f.lease.current shouldBe Some(f.epoch)
+  }
+
+  it should "reject a historical reservation before invoking any application code" in {
+    val f = new Fixture
+    val held = new f.Repository {
+      override def commit(id: OperationId): Result = {
+        val answer = super.commit(id)
+        f.storeTime = 50
+        answer
+      }
+    }
+    val result = f.open(held).renderLoaded[Byte, Unit](pageKey, fresh)(fail("late loader"))(
+      (_, _) => fail("late builder"))
+    f.primary.run()
+    await(result) shouldBe Left(Rejection.Expired)
+    f.cleanup.run()
+    f.freshPage("page").generation shouldBe 2L
+  }
+
+  it should "skip a rejected publication task and recover a refused abort through the periodic sweep" in {
+    val f = new Fixture
+    val render = f.open()
+    val first = render.renderLoaded(pageKey, fresh)(Future.successful(1.toByte)) { (page, _) =>
+      f.primary.refuse = true
+      f.cleanup.refuse = true
+      Future.successful(page)
+    }
+    (1 to 3).foreach(_ => f.primary.run())
+    await(first) shouldBe Left(Rejection.Capacity)
+    f.primary.run()
+    f.cleanup.run()
+    f.in.commands shouldBe Vector(Reserve(f.epoch, pageKey))
+    f.out.commands shouldBe empty
+    f.storeTime = 50
+    f.cleanup.refuse = false
+    f.tick()
+    f.cleanup.run()
+    f.freshPage("page").generation shouldBe 2L
+  }
+
+  it should "recheck the store deadline after encoding and abort only the old token" in {
+    val f = new Fixture
+    val render = f.open()
+    val first = render.renderLoaded[Byte, Unit](pageKey, fresh)(Future.successful(1.toByte))(
+      (_, _) => fail("late builder"))(using value => { f.storeTime = 50; Array(value) })
+    (1 to 3).foreach(_ => f.primary.run())
+    await(first) shouldBe Left(Rejection.Expired)
+    await(f.store.sweep[Future](1)) shouldBe 1
+    val next = f.freshPage("page")
+    f.cleanup.run()
+    f.store.acquire(Claim(f.epoch, next, Retention.Discard)) shouldBe a[Claimed]
+  }
+
+  it should "abort on an oversized encoding, a synchronous builder failure or an effect failure" in {
+    val f = new Fixture
+    val render = f.open()
+    val boom = new IllegalArgumentException("failed")
+    val oversized = render.renderLoaded[Byte, Unit](pageKey, fresh)(Future.successful(1.toByte))(
+      (_, _) => fail("oversized builder"))(using _ => Array.fill[Byte](17)(0))
+    f.primary.run()
+    f.primary.run()
+    await(oversized) shouldBe Left(Rejection.Capacity)
+    f.cleanup.run()
+    val broken = render.renderLoaded[Byte, Unit](pageKey, fresh)(Future.successful(1.toByte))((_, _) => throw boom)
+    (1 to 3).foreach(_ => f.primary.run())
+    await(broken.failed) should be theSameInstanceAs boom
+    f.cleanup.run()
+    val failed = render.renderLoaded[Byte, Unit](pageKey, fresh)(Future.failed(boom))((_, _) => fail("late builder"))
+    f.primary.run()
+    await(failed.failed) should be theSameInstanceAs boom
+    f.cleanup.run()
+    f.out.commands.collect { case Abort(token) => token.page.generation } shouldBe Vector(1L, 2L, 3L)
+  }
+
+  it should "recheck local authority after admission and never submit a queued commit after shutdown" in {
+    val f = new Fixture
+    val closing = new f.Repository {
+      override def admit(command: Command) = {
+        val id = super.admit(command)
+        f.lease.close()
+        id
+      }
+    }
+    val result = f.rendered(f.open(closing))
+    f.primary.run()
+    await(result) shouldBe Left(Rejection.Lost)
+    closing.commits shouldBe empty
+    f.cleanup.size shouldBe 0
+  }
+
+  it should "keep a lost reserve reply tied to the same id and abort after both attempts fail" in {
+    val f = new Fixture
+    val error = new IllegalStateException("no reply")
+    val lost = new f.Repository {
+      override def commit(id: OperationId): Result = { super.commit(id); throw error }
+    }
+    val result = f.rendered(f.open(lost))
+    f.primary.run()
+    await(result.failed) should be theSameInstanceAs error
+    f.cleanup.run()
+    lost.commits shouldBe Vector.fill(2)(lost.commits.head)
+    f.out.cancellations shouldBe Vector(lost.commits.head)
+    f.out.commands shouldBe Vector(Abort(lost.resolve(lost.commits.head).asInstanceOf[Reserved].render))
+    f.freshPage("page").generation shouldBe 2L
+  }
+
+  it should "use the known token if settlement of an unanswered publication also fails" in {
+    val f = new Fixture
+    val late = new f.Repository {
+      override def commit(id: OperationId): Result = {
+        if (commands.last.isInstanceOf[Publish]) {
+          f.time = 40
+          f.lease.current shouldBe Some(f.epoch)
+          f.cleanup.run()
+          f.freshPage("page").generation shouldBe 2L
+        }
+        super.commit(id)
+      }
+    }
+    var attempts = 0
+    val broken = new f.Repository {
+      override def cancel(id: OperationId): Result = {
+        attempts += 1
+        throw new IllegalStateException("unavailable")
+      }
+    }
+    f.reports.failing = true
+    val result = f.rendered(f.open(late, broken))
+    f.primary.complete()
+    await(result) shouldBe Left(Rejection.Expired)
+    attempts shouldBe 2
+    late.resolve(late.commits.last) shouldBe Rejected(Rejection.Stale)
+    f.lease.current shouldBe Some(f.epoch)
+  }
+
+  for (fromCleanup <- List(false, true)) {
+    it should s"honor lease loss after timeout even if only cancellation sees the receipt (cleanup=$fromCleanup)" in {
+      val f = new Fixture
+      f.storeTime = 90 // Admission stays valid until 115, past the lease deadline at 100.
+      val delayed = new f.Repository {
+        override def commit(id: OperationId): Result = {
+          f.storeTime = 100
+          val receipt = super.commit(id)
+          f.time = 40
+          f.lease.current shouldBe Some(f.epoch)
+          if (fromCleanup) throw new IllegalStateException("reply lost")
+          receipt
+        }
+      }
+      val result = f.rendered(f.open(delayed))
+      f.primary.run()
+      delayed.resolve(delayed.commits.head) shouldBe Rejected(Rejection.Lost)
+      await(result) shouldBe Left(Rejection.Expired)
+      if (fromCleanup) {
+        f.lease.current shouldBe Some(f.epoch)
+        f.cleanup.run()
+      }
+      f.lease.current shouldBe None
+    }
+  }
+
+  it should "retry a transient admission and read once without repeating the loader" in {
+    val f = new Fixture
+    var admissions = 0
+    var reads = 0
+    val transient = new f.Repository {
+      override def admit(command: Command) = {
+        admissions += 1
+        val id = super.admit(command)
+        if (admissions == 1) throw new Interruption
+        id
+      }
+      override def renderRejection(token: RenderToken, published: Boolean) = {
+        reads += 1
+        if (reads == 2) throw new Interruption
+        super.renderRejection(token, published)
+      }
+    }
+    val loaded = Promise[Unit]()
+    val result = f.open(transient).renderLoaded(pageKey, fresh)({
+      loaded.success(())
+      Future.successful(1.toByte)
+    })((page, _) => Future.successful(page))
+    f.primary.complete()
+    await(result).isRight shouldBe true
+    admissions shouldBe 3
+    transient.commits.size shouldBe 2
+    reads shouldBe 5
+    transient.resolve(OperationId(f.epoch.store, f.epoch.epoch + 1)) shouldBe Pending
+  }
+
+  "Periodic cleanup" should "sweep one bounded batch per tick without running a rejected or overlapping sweep" in {
+    val f = new Fixture
+    f.open(batch = 1)
+    f.freshPage("a")
+    f.freshPage("b")
+    f.storeTime = 10
+    f.cleanup.refuse = true
+    f.tick()
+    f.cleanup.refuse = false
+    f.tick()
+    f.tick()
+    f.cleanup.size shouldBe 2
+    f.cleanup.run()
+    f.out.scans shouldBe empty
+    f.cleanup.run()
+    f.out.scans shouldBe Vector(1)
+    await(f.db.expiredCandidates(2)).size shouldBe 1
+    f.tick()
+    f.cleanup.run()
+    await(f.db.expiredCandidates(2)) shouldBe empty
+  }
+
+  it should "stop taking expiry hints when the first cleanup closes the epoch" in {
+    val f = new Fixture
+    val closing = new f.Repository {
+      override def commit(id: OperationId): Result = {
+        val answer = super.commit(id)
+        f.lease.close()
+        answer
+      }
+    }
+    f.open(retire = closing)
+    f.freshPage("a")
+    f.freshPage("b")
+    f.storeTime = 10
+    f.tick()
+    f.cleanup.run()
+    closing.commands.size shouldBe 1
+    await(f.db.expiredCandidates(2)).size shouldBe 1
+  }
+
+  it should "leave a sweep admission pending when shutdown wins before its commit" in {
+    val f = new Fixture
+    val closing = new f.Repository {
+      override def admit(command: Command) = {
+        val admitted = super.admit(command)
+        f.lease.close()
+        admitted
+      }
+    }
+    f.open(retire = closing)
+    f.freshPage("a")
+    f.storeTime = 10
+    f.tick()
+    f.cleanup.run()
+    closing.commands.size shouldBe 1
+    closing.commits shouldBe empty
+    await(f.db.expiredCandidates(1)).size shouldBe 1
+  }
+
+  it should "never clean up another namespace with the same limits" in {
+    val f = new Fixture
+    val peer = new Fixture
+    peer.freshPage("page")
+    peer.storeTime = 10
+    new RemoteRender[Future](f.lease, f.in, peer.out, f.primary.executor, f.cleanup.executor,
+      RemoteRender.Settings(1, Millis(40), 1), f.reports)
+    f.tick()
+    f.cleanup.run()
+    f.lease.current shouldBe None
+    peer.out.commands shouldBe empty
+    await(peer.db.expiredCandidates(1)).size shouldBe 1
+  }
+
+  "Supervisor installation" should "share a lease with view ownership but keep the workers independent" in {
+    val f = new Fixture
+    val renders = f.open()
+    def ownership(acquire: Worker, release: Worker) =
+      new RemoteOwnership[Future](f.lease, f.db, f.in, f.out, acquire.executor, release.executor,
+        RemoteOwnership.Settings(1, 1, Millis(40), Millis(40)))
+    intercept[IllegalArgumentException](ownership(f.primary, new Worker))
+    intercept[IllegalArgumentException](ownership(new Worker, f.renew))
+    intercept[IllegalArgumentException](f.open())
+    val acquire = new Worker
+    val release = new Worker
+    val views = ownership(acquire, release)
+    val result = f.rendered(renders)
+    f.primary.complete()
+    val page = await(result).toOption.get
+    val attached = views.claim(page, Retention.Discard)(v => v.cell.attachedManager.read[Byte](avocet.Id.TopLevel)(
+      using _.headOption))
+    acquire.run()
+    await(attached) shouldBe Right(Some(1.toByte))
+    release.run()
+    f.lease.current shouldBe Some(f.epoch)
+  }
+}

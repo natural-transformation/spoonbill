@@ -38,6 +38,13 @@ private[spoonbill] trait StateRepository[F[_]] {
   def expiredCandidates(limit: Int): F[List[ExpiryCandidate]]
 }
 
+/** Check the exact reservation before application work and the fresh
+  * page before releasing the response. A receipt records only history.
+  */
+private[spoonbill] trait RenderRepository extends StateRepository[[A] =>> A] {
+  def renderRejection(token: RenderToken, published: Boolean): Option[Rejection]
+}
+
 private[spoonbill] object StateRepository {
   /** A backend can opt a failed read or admission into one retry. After
     * submission only the original operation id can be used, regardless of cause.
@@ -144,11 +151,13 @@ private[spoonbill] object StorageProtocol {
     case Owned(owner: Owner, revision: Long, deadline: Long)
     case Retained(page: PageRef, revision: Long, deadline: Long)
 
-    def key: ViewKey = this match {
-      case Rendering(render, _) => render.page.key
-      case Fresh(page, _)       => page.key
-      case Owned(owner, _, _)   => owner.page.key
-      case Retained(page, _, _) => page.key
+    def key: ViewKey = ref.key
+
+    def ref: PageRef = this match {
+      case Rendering(render, _) => render.page
+      case Fresh(page, _)       => page
+      case Owned(owner, _, _)   => owner.page
+      case Retained(page, _, _) => page
     }
 
     def valid: Boolean = this match {
