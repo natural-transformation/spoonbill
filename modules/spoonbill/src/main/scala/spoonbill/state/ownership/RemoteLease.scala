@@ -17,6 +17,11 @@ private[spoonbill] object RemoteLease {
     def stopped(): Unit
   }
 
+  private[ownership] trait Renders {
+    def check(now: Long, tick: Boolean): List[() => Unit]
+    def stopped(): Unit
+  }
+
   final case class Settings(period: Millis, margin: Millis) {
     require(period != null && margin != null)
 
@@ -70,6 +75,8 @@ private[spoonbill] final class RemoteLease private (
   private var managers = Set.empty[RemoteStateManager[?]]
   private var recentFailures = Vector.empty[Throwable]
   private var supervisor = Option.empty[RemoteLease.Supervisor]
+  private var renders = Option.empty[RemoteLease.Renders]
+  private var reserved = List(worker)
 
   // Install before dispatch. A tick inside every sees Initial and has no work.
   private val unschedule = timer.every(settings.period)(() => {
@@ -88,9 +95,22 @@ private[spoonbill] final class RemoteLease private (
   private[ownership] def supervise(
     owner: RemoteLease.Supervisor, acquire: ExecutionContext, release: ExecutionContext
   ): Unit = lock.synchronized {
-    require((worker ne acquire) && (worker ne release), "Reserve the lease worker for renewal")
     require(supervisor.isEmpty && state != State.Stopped, "One ownership supervisor per live epoch")
+    reserve(acquire, release)
     supervisor = Some(owner)
+  }
+
+  private[ownership] def superviseRenders(
+    owner: RemoteLease.Renders, render: ExecutionContext, cleanup: ExecutionContext
+  ): Unit = lock.synchronized {
+    require(renders.isEmpty && state != State.Stopped, "One render supervisor per live epoch")
+    reserve(render, cleanup)
+    renders = Some(owner)
+  }
+
+  private def reserve(first: ExecutionContext, second: ExecutionContext): Unit = {
+    require(!reserved.exists(w => (w eq first) || (w eq second)), "Keep lease, view and render workers separate")
+    reserved = first :: second :: reserved
   }
 
   // Serialize ownership transitions with the clock sample, deadline
@@ -188,8 +208,8 @@ private[spoonbill] final class RemoteLease private (
             supervisor.map(_.check(now, event == Event.Tick)).getOrElse(Right(Nil)) match {
               case Left(problem) => (RemoteLeaseMachine.lost, Some(problem))
               case Right(actions) =>
-                cleanup = actions
-                if (actions.isEmpty) step.state.current.foreach(update(_, now))
+                cleanup = actions ::: renders.fold(List.empty[() => Unit])(_.check(now, event == Event.Tick))
+                if (cleanup.isEmpty) step.state.current.foreach(update(_, now))
                 (step, failure)
             }
           }
@@ -231,6 +251,7 @@ private[spoonbill] final class RemoteLease private (
       case Action.Stop(reason) =>
         detached.foreach(_.retire())
         supervisor.foreach(_.stopped())
+        renders.foreach(_.stopped())
         val cancelled = attempt(unschedule())
         // A failed call can itself be the first observation of expiry.
         // Preserve Lost as the outcome and the last call as its cause.
