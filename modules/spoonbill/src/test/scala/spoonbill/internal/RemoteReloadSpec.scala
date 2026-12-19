@@ -126,6 +126,15 @@ final class RemoteReloadSpec extends AnyFlatSpec with Matchers {
     } finally page.close()
   }
 
+  it should "report an owner failure even when transport retirement destroyed the application first" in {
+    val page = new Page
+    page.close()
+    val cause = new IllegalStateException("edit expired")
+    await(page.failure.future)(cause)
+    page.reports.errors shouldBe Vector("Remote view storage failed" -> cause)
+    await(page.frontend.outgoingMessages.pull()) shouldBe None
+  }
+
   it should "report the failed reload when the socket has already closed" in {
     val page = new Page
     try {

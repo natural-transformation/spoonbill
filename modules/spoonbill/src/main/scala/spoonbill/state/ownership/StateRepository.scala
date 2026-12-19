@@ -26,6 +26,12 @@ private[spoonbill] trait StateRepository[F[_]] {
    */
   def limits: Limits
 
+  /** An adapter whose calls outlive the waiting effect must also signal
+    * invalid authority on the worker, before replying. Bind a new client
+    * to this epoch so a late reply cannot invalidate its replacement.
+    */
+  private[ownership] def supervised(invalidate: Throwable => Unit): StateRepository[F] = this
+
   def admit(command: Command): F[Either[Rejection, OperationId]]
   def commit(operation: OperationId): F[Result]
   def cancel(operation: OperationId): F[Result]

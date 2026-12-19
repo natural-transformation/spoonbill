@@ -35,8 +35,8 @@ import spoonbill.server.{
 }
 import spoonbill.server.internal.Cookies
 import spoonbill.state.{PresentationStore, StateDeserializer, StateSerializer, StateStorage}
-import spoonbill.state.ownership.{InMemoryPageStore, InMemoryStateRepository}
-import spoonbill.state.ownership.StorageProtocol.{Millis, PageRef, Retention}
+import spoonbill.state.ownership.{PageStore, StateRepository}
+import spoonbill.state.ownership.StorageProtocol.{Millis, PageRef}
 import spoonbill.web.{PathAndQuery, Request}
 import spoonbill.web.Request.Head
 
@@ -51,7 +51,7 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
   drainTiming: Option[SessionsService.RequiredTiming[F]] = None,
   // The storage that the service makes for a custom guard that brings none. Only tests pass it.
   ownStorage: Option[StateStorage.DefaultStateStorage[F, S]] = None,
-  pageStore: Option[InMemoryPageStore[F]] = None,
+  pageStore: Option[PageStore[F]] = None,
   guardedPages: Option[ManagedPageService.GuardedPages[F]] = None
 ) {
 
@@ -76,9 +76,9 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
 
   private sealed trait SessionStores
   private final case class OwnedStore(
-    pages: InMemoryPageStore[F],
+    pages: PageStore[F],
     freshFor: Millis,
-    guard: Option[(SessionAccessControl[F, S], Retention)] = None
+    guard: Option[(SessionAccessControl[F, S], ManagedPageService.GuardedPages[F])] = None
   ) extends SessionStores
   private final case class LegacyStore(storage: StateStorage[F, S]) extends SessionStores {
     val freshPages = new FreshPageRegistry(storage, config.sessionIdleTimeout.toNanos, nanoTime, reporter)
@@ -97,7 +97,7 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
   private val stores: SessionStores = (pageStore, guardedPages) match {
     case (None, Some(guarded)) => config.sessionMode match {
       case SessionMode.CustomGuard(access, _, None) =>
-        OwnedStore(guarded.pages, Millis(config.sessionIdleTimeout.toMillis), Some(access -> guarded.retention))
+        OwnedStore(guarded.pages, Millis(config.sessionIdleTimeout.toMillis), Some(access -> guarded))
       case _ => throw new IllegalArgumentException("Guarded pages require a custom guard without separate bootstrap storage")
     }
     case (Some(pages), None) =>
@@ -261,7 +261,7 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
         render(state, Some(ref))
       }(using encoder).flatMap {
         case Right(response) => Effect[F].pure(response)
-        case Left(reason)    => Effect[F].fail[A](new InMemoryStateRepository.Rejected(reason))
+        case Left(reason)    => Effect[F].fail[A](new StateRepository.Rejected(reason))
       }
     case _ => renderByKey(qsid, rh)(state => render(state, None))
   }
@@ -346,13 +346,13 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
     reference: Option[PageRef] = None
   ): F[SessionStart[F]] =
     stores match {
-      case OwnedStore(pages, _, Some((access, retention))) =>
+      case OwnedStore(_, _, Some((access, guarded))) =>
         reference match {
           case Some(ref) if ref.key == qsid.viewKey && transport == PollAdmissionMachine.Transport.WebSocket =>
-            pages.guarded(ref, retention).flatMap {
+            guarded.pages.guarded(ref, guarded.retention).flatMap {
               case Some(owner) =>
                 new GuardedSessionLifecycle(this, qsid, rh, incomingStream, access, Right(owner), None, None,
-                  Some(pages)).start()
+                  Some(guarded.pages)).start()
               case None => reload(incomingStream)
             }
           case _ => reload(incomingStream)

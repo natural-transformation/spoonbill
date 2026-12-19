@@ -19,7 +19,7 @@ import spoonbill.state.ownership.StorageProtocol.*
 import spoonbill.zio.taskEffectInstance
 
 final class PostgresClientCancellationSpec extends AnyFlatSpec with Matchers {
-  private def check[F[_]](cancel: (F[Result], Future[Thread]) => F[Boolean])(using effect: Effect[F]): Unit =
+  private def check[F[_]](invalidClock: Boolean)(cancel: (F[Result], Future[Thread]) => F[Boolean])(using effect: Effect[F]): Unit =
     Using.resource(new StateDatabase()) { db =>
       val limits = Limits(Millis(100), Millis(50), Millis(30), Millis(60), 1, 1, 1, 16, 5, 64)
       val store = PostgresStateRepository.create(db.source, limits)
@@ -46,7 +46,9 @@ final class PostgresClientCancellationSpec extends AnyFlatSpec with Matchers {
       val jdbc = ExecutionContext.fromExecutorService(Executors.newSingleThreadExecutor())
       try {
         val worker = Await.result(Future(Thread.currentThread())(jdbc), 10.seconds)
-        val client = repo.client[F](jdbc, ExecutionContext.global)
+        val base = repo.client[F](jdbc, ExecutionContext.global)
+        val invalid = Promise[Throwable]()
+        val client = base.supervised(error => { invalid.success(error); () })
         armed.set(true)
         val cancelled = cancel(client.commit(id), entered.future)
         Await.result(effect.toFuture(cancelled), 30.seconds) shouldBe true
@@ -56,10 +58,22 @@ final class PostgresClientCancellationSpec extends AnyFlatSpec with Matchers {
 
         // The waiting fiber has finished. The JDBC worker still owns the
         // connection and can complete the original command independently.
+        val replacement = Promise[Throwable]()
+        base.supervised(error => { replacement.success(error); () })
+        if (invalidClock) db.at(-1)
         resume.countDown()
         Await.result(Future(())(jdbc), 30.seconds)
         returned.get() shouldBe true
-        peer.resolve(id) shouldBe a[Result.Registered]
+        replacement.isCompleted shouldBe false
+        if (invalidClock) {
+          val failure = Await.result(invalid.future, 10.seconds).asInstanceOf[PostgresStateRepository.Failure]
+          failure.invalidatesLease shouldBe true
+          db.at(0)
+          peer.resolve(id) shouldBe Result.Pending
+        } else {
+          invalid.isCompleted shouldBe false
+          peer.resolve(id) shouldBe a[Result.Registered]
+        }
       } finally {
         resume.countDown()
         jdbc.shutdown()
@@ -67,24 +81,26 @@ final class PostgresClientCancellationSpec extends AnyFlatSpec with Matchers {
       }
     }
 
-  "The PostgreSQL client" should "finish Cats Effect 3 cancellation before an outstanding commit returns" in {
-    check[IO] { (commit, entered) =>
-      for {
-        fiber <- commit.start
-        _ <- IO.fromFuture(IO.pure(entered))
-        _ <- fiber.cancel
-        result <- fiber.join
-      } yield result.isCanceled
-    }(using new IO3Effect(global))
-  }
+  for (invalidClock <- List(false, true)) {
+    "The PostgreSQL client" should s"finish Cats Effect 3 cancellation before an outstanding commit returns (invalidClock=$invalidClock)" in {
+      check[IO](invalidClock) { (commit, entered) =>
+        for {
+          fiber <- commit.start
+          _ <- IO.fromFuture(IO.pure(entered))
+          _ <- fiber.cancel
+          result <- fiber.join
+        } yield result.isCanceled
+      }(using new IO3Effect(global))
+    }
 
-  it should "finish ZIO 2 interruption before an outstanding commit returns" in {
-    check[Task] { (commit, entered) =>
-      for {
-        fiber <- commit.fork
-        _ <- ZIO.fromFuture(_ => entered)
-        result <- fiber.interrupt
-      } yield result.isInterrupted
-    }(using taskEffectInstance(Runtime.default))
+    it should s"finish ZIO 2 interruption before an outstanding commit returns (invalidClock=$invalidClock)" in {
+      check[Task](invalidClock) { (commit, entered) =>
+        for {
+          fiber <- commit.fork
+          _ <- ZIO.fromFuture(_ => entered)
+          result <- fiber.interrupt
+        } yield result.isInterrupted
+      }(using taskEffectInstance(Runtime.default))
+    }
   }
 }

@@ -28,8 +28,8 @@ import spoonbill.Metrics
 import spoonbill.effect.{AsyncTable, Effect, Hub, Scheduler, StateCell, Stream}
 import spoonbill.internal.{ApplicationInstance, DevMode, ExtensionRuntime, Frontend}
 import spoonbill.state.{StateDeserializer, StateManager, StateSerializer, StateStorage}
-import spoonbill.state.ownership.{InMemoryPageStore, InMemoryStateRepository}
-import spoonbill.state.ownership.StorageProtocol.{PageRef, Rejection, Retention}
+import spoonbill.state.ownership.{PageStore, StateRepository}
+import spoonbill.state.ownership.StorageProtocol.{PageRef, Rejection}
 
 /** Interprets admission, construction and retirement for one legacy attachment. */
 private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSerializer: StateDeserializer, M](
@@ -413,11 +413,11 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
    * through the logical input's end or idle timeout, including socket gaps.
    * The store arbitrates first attach across transports and servers.
    */
-  def startOwned(pages: InMemoryPageStore[F], ref: PageRef): F[SessionStart[F]] = Effect[F].uncancelable {
+  def startOwned(pages: PageStore[F], ref: PageRef): F[SessionStart[F]] = Effect[F].uncancelable {
     import LegacySessionMachine.{Setup, Timeout}
     val F     = Effect[F]
     val ready = AsyncTable.unsafeCreateEmpty[F, Unit, SessionStart[F]]
-    val setup = new StateCell[Setup[PageOwner[F]]](Setup.Waiting)
+    val setup = new StateCell[Setup[() => F[Unit]]](Setup.Waiting)
     def refuse = ready.putEither((), Right(SessionStart.Reload[F]()), silent = true)
 
     def cleanup(): F[Unit] = F.delayAsync {
@@ -432,13 +432,12 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
     def timeout: F[Unit] = F.delay(setup.modify(LegacySessionMachine.timeout)).flatMap {
       case Timeout.Ignore => F.unit
       case Timeout.Reload => refuse
-      case Timeout.Release(owner) =>
-        attempt(owner.view.release(Retention.Discard)) *> refuse *> attempt(cleanup())
+      case Timeout.Release(cancel) =>
+        attempt(cancel()) *> refuse *> attempt(cleanup())
     }
 
     def serve(owner: PageOwner[F]): F[Unit] = F.delayAsync {
-      if (!setup.modify(LegacySessionMachine.claimed(_, owner))) F.unit
-      else owner.view.manager.read[S](avocet.Id.TopLevel).flatMap {
+      owner.view.manager.read[S](avocet.Id.TopLevel).flatMap {
         case None => F.delay(reporter.warning("A stored state cannot be read; the page is told to reload"))
         case Some(state) =>
           for {
@@ -461,14 +460,22 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
     val stop = () => stopView.runAsyncForget
     def forget = F.delay(pages.removeShutdownListener(stop))
 
-    // Let the store finalizer settle this exact owner before application
-    // teardown. There is no key-based removal or rollback on the owned path.
+    // The setup deadline can cancel a pending claim as well as a live
+    // owner. Losing this view between physical connections must also
+    // wake its logical input, even if nobody is pulling the frontend.
+    val attachment = new PageStore.Setup[F] {
+      def begin(cancel: () => F[Unit]): Boolean = setup.modify(LegacySessionMachine.claimed(_, cancel))
+      def lost(): Unit = stop()
+    }
+
+    // The store finalizer revokes this exact owner before application
+    // teardown. Remote release can settle independently on its worker.
     def run(): F[Unit] = F.guarantee(
       F.delayAsync {
         if (setup.get != Setup.Waiting) F.unit
-        else pages.claim(ref, Retention.Discard)(view => serve(new PageOwner(ref, view))).unit
+        else pages.attach(ref, attachment)(view => serve(new PageOwner(ref, view))).unit
       }.recoverF {
-        case error: InMemoryStateRepository.Rejected if error.reason == Rejection.Lost => F.unit
+        case error: StateRepository.Rejected if error.reason == Rejection.Lost => F.unit
         case error => ready.putEither((), Left(error), silent = true)
       }
     )(forget *> refuse *> attempt(cleanup()))

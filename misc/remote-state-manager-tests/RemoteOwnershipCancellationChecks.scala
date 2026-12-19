@@ -33,6 +33,100 @@ abstract class RemoteOwnershipCancellationChecks[F[_]] extends AnyFlatSpec with 
     def renderRejection(token: RenderToken, published: Boolean) = store.renderRejection(token, published)
   }
 
+  "A cancelled poll" should "leave the remote view live until idle and release its exact owner before teardown" in {
+    import avocet.dsl.*
+    import avocet.dsl.html.{start as _, *}
+    import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
+    import spoonbill.Extension
+    import spoonbill.data.Bytes
+    import spoonbill.effect.{Scheduler, Stream}
+    import spoonbill.server.{buildSpoonbillService, SpoonbillServiceConfig}
+    import spoonbill.server.internal.services.{RenderReference, SessionsService}
+    import spoonbill.state.javaSerialization.*
+    import spoonbill.web.{PathAndQuery, Request}
+
+    val limits = Limits(Millis(100), Millis(50), Millis(20), Millis(30), 1, 1, 1, 32, 4, 4096)
+    val db = new InMemoryStateRepository(limits, () => 0L)
+    val backend = new BlockingRepository(db)
+    val release = Promise[Result]()
+    val teardown = Promise[Int]()
+    val finish = Promise[Unit]()
+    val releases = new BlockingRepository(db) {
+      override def commit(id: OperationId): Result = {
+        val result = super.commit(id)
+        release.success(result)
+        result
+      }
+    }
+    val timer = new InMemoryLease.Timer {
+      def every(period: Millis)(tick: () => Unit): () => Unit = () => ()
+    }
+    val arms = new LinkedBlockingQueue[() => F[Unit]]()
+    def nextArm() = Option(arms.poll(30, TimeUnit.SECONDS)).getOrElse(fail("No idle timer"))
+    val idle = new SessionsService.IdleTiming[F] {
+      def unsafeScheduleOnce(delay: FiniteDuration)(job: => F[Unit]): Scheduler.JobHandler[F, Unit] =
+        fail("Unexpected synchronous idle timer")
+      def scheduleOnce(delay: FiniteDuration)(job: => F[Unit]): F[Scheduler.JobHandler[F, Unit]] = effect.delay {
+        arms.add(() => job)
+        new Scheduler.JobHandler[F, Unit] {
+          def unsafeCancel(): Unit = ()
+          def cancel() = effect.unit
+          def result = effect.never[Unit]
+        }
+      }
+    }
+    val config = SpoonbillServiceConfig[F, Int, Unit](
+      stateLoader = (_, _) => fail("Unexpected loader"),
+      document = state => Html(body(p(s"count $state"))),
+      extensions = List(Extension.pure[F, Int, Unit]("view") { _ =>
+        Extension.Handlers[F, Int, Unit](onDestroy = state => effect.promise { complete =>
+          teardown.success(state)
+          finish.future.onComplete(answer => complete(answer.toEither))(ExecutionContext.global)
+        })
+      })
+    )(ExecutionContext.global)
+    val qsid = Qsid.of("device", "session")
+    val executors = List.fill(5)(worker())
+    val workers = RemotePageStore.Workers(executors(0), executors(1), executors(2), executors(3), executors(4))
+    val clients = RemotePageStore.Clients[F](backend, backend, backend, backend, releases, db.client[F])
+    val settings = RemotePageStore.Settings(RemoteLease.Settings(Millis(5), Millis(5)),
+      RemoteRender.Settings(1, Millis(40), 1), RemoteOwnership.Settings(1, 1, Millis(40), Millis(40)))
+    val pages = RemotePageStore.open(clients, workers, settings, timer, config.reporter, nanoTime = () => 0L)(identity)
+    try {
+      val lease = await(pages.registration)
+      val service = buildSpoonbillService(config, Some(pages), Some(idle))
+      val page = runTask(pages.renderLoaded(qsid.viewKey, Millis(50))(effect.pure(7))(
+        (ref, _) => effect.pure(ref))).toOption.get
+      def poll(seen: Int) = {
+        val uri = PathAndQuery.fromString(
+          s"/bridge/long-polling/session/subscribe?page=34b15d4d-a152-44b2-a0db-be6b4b1f0042&seen=$seen"
+        ).withParam(RenderReference.Parameter, RenderReference.encode(qsid, page))
+        service.http(Request(Request.Method.Get, uri, Nil, None, Stream.empty, Some("deviceId=device")))
+      }
+      val first = runTask(poll(0))
+      first.header("spoonbill-frame") shouldBe Some("1")
+      runTask(first.body.fold(Bytes.empty)(_ ++ _))
+      nextArm()
+      nextArm()
+      val interrupt = runTask(start(effect.map(poll(1))(_ => ())))
+      val expire = nextArm()
+      runTask(interrupt)
+      db.acquire(Claim(lease, page, Retention.Discard)) shouldBe Rejected(Rejection.AlreadyOwned)
+      release.isCompleted shouldBe false
+      teardown.isCompleted shouldBe false
+
+      runTask(expire())
+      await(teardown.future) shouldBe 7
+      await(release.future) shouldBe Released
+      db.acquire(Claim(lease, page, Retention.Discard)) shouldBe Rejected(Rejection.Missing)
+      pages.termination.isCompleted shouldBe false
+    } finally {
+      finish.trySuccess(())
+      pages.close()
+      executors.foreach(_.shutdown())
+    }
+  }
+
   for (phase <- List("before the reserve reply", "during load", "during build",
                      "before the publish commit", "before the publish reply")) {
     "Cancelling a remote render" should s"settle the exact reservation $phase" in {

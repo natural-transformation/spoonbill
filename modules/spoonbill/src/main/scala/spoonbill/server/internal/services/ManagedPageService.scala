@@ -1,21 +1,48 @@
 package spoonbill.server.internal.services
 
+import java.util.UUID
+import scala.concurrent.Future
 import spoonbill.effect.Effect
 import spoonbill.server.{buildSpoonbillService, SpoonbillService, SpoonbillServiceConfig}
 import spoonbill.state.{StateDeserializer, StateSerializer}
-import spoonbill.state.ownership.{InMemoryLease, InMemoryPageStore, InMemoryStateRepository}
-import spoonbill.state.ownership.StorageProtocol.{Limits, Retention}
+import spoonbill.state.ownership.{InMemoryLease, InMemoryPageStore, InMemoryStateRepository, PageStore, RemotePageStore}
+import spoonbill.state.ownership.StorageProtocol.{InstanceId, Lease, Limits, Retention}
 
 /** One host owns the registration and lends the service to its listeners. */
-private[spoonbill] final class ManagedPageService[F[_]] private (
+private[spoonbill] sealed class ManagedPageService[F[_]] private (
   val service: SpoonbillService[F],
-  pages: InMemoryPageStore[F]
+  pages: PageStore[F]
 ) extends AutoCloseable {
   /** Stop renewal and initiate retirement. Application teardown can finish later. */
   def close(): Unit = pages.close()
 }
 
 private[spoonbill] object ManagedPageService {
+  /** The handle owns the epoch even while registration is pending.
+    * Wait for registration before advertising readiness. Both render
+    * and attach check authority again on each request.
+    */
+  final class Remote[F[_]] private[ManagedPageService] (service: SpoonbillService[F], pages: RemotePageStore[F])
+      extends ManagedPageService[F](service, pages) {
+    def registration: Future[Lease] = pages.registration
+    def termination: Future[Unit] = pages.termination
+  }
+
+  def openRemote[F[_]: Effect, S: StateSerializer: StateDeserializer, M](
+    config: SpoonbillServiceConfig[F, S, M],
+    clients: RemotePageStore.Clients[F],
+    workers: RemotePageStore.Workers,
+    settings: RemotePageStore.Settings,
+    timer: InMemoryLease.Timer,
+    instance: InstanceId = InstanceId(UUID.randomUUID()),
+    nanoTime: () => Long = () => System.nanoTime()
+  ): Remote[F] = {
+    require(config.reporter != null, "A page service needs a reporter")
+    RemotePageStore.open(clients, workers, settings, timer, SessionReporter(config.reporter), instance, nanoTime) { pages =>
+      new Remote(buildSpoonbillService(config, Some(pages)), pages)
+    }
+  }
+
   // A guard protects a whole namespace. An unguarded service must never
   // get a client that can claim its pages by render reference alone.
   final class GuardedPages[F[_]] private[services] (

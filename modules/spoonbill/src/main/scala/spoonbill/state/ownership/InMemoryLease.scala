@@ -244,7 +244,7 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
     )(F.delay(background(slot.finish())))
   }
 
-  final class View private[InMemoryLease] (owner: Owner, slot: Acquisition) {
+  final class View private[InMemoryLease] (owner: Owner, slot: Acquisition) extends PageStore.View[F] {
     val manager: StateManager[F] = store.manager[F](owner)
     /** Same owner and row, with the root required after a successful bootstrap read. */
     def attachedManager: StateManager[F] = store.manager[F](owner, requireRoot = true)
