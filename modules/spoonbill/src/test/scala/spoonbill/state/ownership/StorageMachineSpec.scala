@@ -19,13 +19,15 @@ class StorageMachineSpec extends StorageConformance {
       step._2
     }
 
-    private def client(): Repository = new StateRepository[[A] =>> A] {
+    private def client(): Repository = new RenderRepository {
       def limits: Limits = state.limits
       def admit(command: Command): Either[Rejection, OperationId] = applyStep(state.admit(command))
       def commit(operation: OperationId): Result = applyStep(state.commit(operation))
       def cancel(operation: OperationId): Result = applyStep(state.cancel(operation))
       def resolve(operation: OperationId): Result = state.resolve(operation)
       def read(owner: Owner, cachedRevision: Option[Long]): ReadResult = state.read(owner, cachedRevision)
+      def renderRejection(token: RenderToken, published: Boolean): Option[Rejection] =
+        state.renderRejection(token, published)
       def expiredCandidates(limit: Int): List[ExpiryCandidate] = state.expiredCandidates(limit)
     }
 

@@ -11,7 +11,7 @@ private[ownership] final class RemoteDispatch(lease: RemoteLease, worker: Execut
   private val permits = new Semaphore(maximum)
 
   def submit(run: => Unit): Option[RejectedExecutionException] = {
-    if (!permits.tryAcquire()) Some(new RejectedExecutionException("Ownership worker queue full"))
+    if (!permits.tryAcquire()) Some(new RejectedExecutionException("Remote storage worker queue full"))
     else {
       val queued = new AtomicBoolean(true)
       def claim(): Boolean =

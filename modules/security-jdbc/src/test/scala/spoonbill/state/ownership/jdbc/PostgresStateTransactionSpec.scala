@@ -146,40 +146,7 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  "A render check" should "require the exact reservation before publication and a fresh generation afterwards" in {
-    Using.resource(new StateDatabase()) { db =>
-      val repo = open(db)
-      val peer = PostgresStateRepository.open(StateDatabase.source(db.schema), repo.store)
-      val lease = repo.register()
-      val next = peer.register()
-      val token = repo.send(Reserve(lease, pageKey)).asInstanceOf[Reserved].render
-      val other = repo.send(Reserve(next, Qsid.of("device", "other").viewKey)).asInstanceOf[Reserved].render
-      val beside = open(db)
-      val foreign = beside.send(Reserve(beside.register(lease.instance), pageKey)).asInstanceOf[Reserved].render
-
-      peer.renderRejection(token, published = false) shouldBe None
-      peer.renderRejection(token, published = true) shouldBe Some(Rejection.Stale)
-      peer.renderRejection(foreign, published = false) shouldBe Some(Rejection.Lost)
-      val wrongInstance = token.copy(lease = lease.copy(instance = next.instance))
-      peer.renderRejection(wrongInstance, published = false) shouldBe Some(Rejection.Lost)
-      peer.renderRejection(token.copy(lease = next), published = false) shouldBe Some(Rejection.Stale)
-      peer.renderRejection(token.copy(reservation = other.reservation), published = false) shouldBe Some(Rejection.Stale)
-
-      repo.send(Publish(token, initial, Millis(5))) shouldBe Published(token.page)
-      peer.renderRejection(token, published = false) shouldBe Some(Rejection.Stale)
-      peer.renderRejection(token, published = true) shouldBe None
-      peer.renderRejection(foreign, published = true) shouldBe Some(Rejection.Lost)
-      val claim = peer.send(Claim(next, token.page, Discard)).asInstanceOf[Claimed]
-      repo.renderRejection(token, published = true) shouldBe Some(Rejection.Stale)
-      peer.send(Release(claim.owner, Discard)) shouldBe Released
-      val replacement = peer.send(Reserve(next, pageKey)).asInstanceOf[Reserved].render
-      peer.send(Publish(replacement, initial, Millis(5))) shouldBe Published(replacement.page)
-      repo.renderRejection(token, published = true) shouldBe Some(Rejection.Stale)
-      repo.renderRejection(replacement, published = true) shouldBe None
-    }
-  }
-
-  it should "sample setup, freshness and lease deadlines after waiting for the store lock" in {
+  "A render check" should "sample setup, freshness and lease deadlines after waiting for the store lock" in {
     Using.resource(new StateDatabase()) { db =>
       val repo = open(db)
       val lease = repo.register()

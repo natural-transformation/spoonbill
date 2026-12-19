@@ -19,7 +19,8 @@ class InMemoryStateRepositorySpec extends StorageConformance {
 
   private def await[A](future: Future[A]): A = Await.result(future, 10.seconds)
 
-  private final class Client(repo: StateRepository[Future]) extends StateRepository[[A] =>> A] {
+  private final class Client(store: InMemoryStateRepository) extends RenderRepository {
+    private val repo = store.client[Future]
     def limits: Limits                                             = repo.limits
     def admit(command: Command): Either[Rejection, OperationId]     = await(repo.admit(command))
     def commit(operation: OperationId): Result                      = await(repo.commit(operation))
@@ -27,6 +28,8 @@ class InMemoryStateRepositorySpec extends StorageConformance {
     def resolve(operation: OperationId): Result                     = await(repo.resolve(operation))
     def read(owner: Owner, cachedRevision: Option[Long]): ReadResult = await(repo.read(owner, cachedRevision))
     def expiredCandidates(limit: Int): List[ExpiryCandidate]         = await(repo.expiredCandidates(limit))
+    def renderRejection(token: RenderToken, published: Boolean): Option[Rejection] =
+      store.renderRejection(token, published)
 
     def submit(command: Command): OperationId =
       admit(command).fold(reason => fail(s"Admission failed for $command: $reason"), identity)
@@ -36,8 +39,8 @@ class InMemoryStateRepositorySpec extends StorageConformance {
   private final class Shared(limits: Limits) extends Store {
     private val now   = new AtomicLong()
     private val store = new InMemoryStateRepository(limits, () => now.get())
-    val first: Client  = new Client(store.client[Future])
-    val second: Client = new Client(store.client[Future])
+    val first: Client  = new Client(store)
+    val second: Client = new Client(store)
     def at(millis: Long): Unit = now.set(millis)
   }
 

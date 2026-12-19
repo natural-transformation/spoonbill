@@ -1,5 +1,6 @@
 package spoonbill.state.ownership
 
+import avocet.Id
 import java.util.concurrent.{LinkedBlockingQueue, RejectedExecutionException, TimeUnit}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -31,6 +32,14 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     def take(): Runnable = Option(queue.poll(10, TimeUnit.SECONDS)).getOrElse(fail("Missing task"))
     def run(): Unit = take().run()
     def complete(): Unit = (1 to 4).foreach(_ => run())
+  }
+
+  // Separate the worker's completed answer from the caller resuming its effect.
+  private def deliverOn(worker: Worker): Effect[Future] = new Effect[Future] {
+    export Effect.futureEffect.{blocking, delay, fail, flatMap, fork, fromTry, map, never, promiseF, pure,
+      recover, recoverF, run, runAsync, sequence, start, toFuture, uncancelable, unit}
+    def promise[A](register: Effect.Promise[A] => Unit): Future[A] =
+      Effect.futureEffect.promise[A](resume => register(answer => worker.executor.execute(() => resume(answer))))
   }
 
   private final class Interruption extends RuntimeException
@@ -131,6 +140,89 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     await(result) shouldBe Left(Rejection.Cancelled)
     f.primary.run()
     f.in.commands shouldBe empty
+  }
+
+  it should "skip the loader if the render expires between the reservation answer and its delivery" in {
+    val f = new Fixture
+    val replies = new Worker
+    val render = f.open(effect = deliverOn(replies))
+    val result = render.renderLoaded[Byte, Unit](pageKey, fresh)(fail("late loader"))((_, _) => fail("late builder"))
+    f.primary.run()
+    val deliver = replies.take()
+    f.time = 40
+    f.lease.current shouldBe Some(f.epoch)
+    deliver.run()
+    await(result) shouldBe Left(Rejection.Expired)
+    f.cleanup.run()
+    f.freshPage("page").generation shouldBe 2L
+  }
+
+  it should "withhold a confirmed response if the lease stops before delivery" in {
+    val f = new Fixture
+    val replies = new Worker
+    val result = f.rendered(f.open(effect = deliverOn(replies)))
+    (1 to 3).foreach { _ => f.primary.run(); replies.run() }
+    f.primary.run()
+    val deliver = replies.take()
+    f.in.resolve(f.in.commits.last) shouldBe a[Published]
+    f.lease.close()
+    deliver.run()
+    await(result) shouldBe Left(Rejection.Lost)
+    f.cleanup.size shouldBe 0
+  }
+
+  it should "count a paused loader against the active limit even with an empty worker queue" in {
+    val f = new Fixture
+    val render = f.open()
+    val entered = Promise[Unit]()
+    val loaded = Promise[Byte]()
+    val first = render.renderLoaded(pageKey, fresh)({
+      entered.success(())
+      loaded.future
+    })((page, _) => Future.successful(page))
+    f.primary.run()
+    await(entered.future)
+    f.primary.size shouldBe 0
+    val other = Qsid.of("device", "other").viewKey
+    val second = render.renderLoaded[Byte, Unit](other, fresh)(fail("second loader"))((_, _) => fail("second builder"))
+    f.primary.size shouldBe 0
+    await(second) shouldBe Left(Rejection.Capacity)
+    loaded.success(1.toByte)
+    (1 to 3).foreach(_ => f.primary.run())
+    await(first).isRight shouldBe true
+  }
+
+  it should "abort a held reservation on lease shutdown without waiting for the loader" in {
+    val f = new Fixture
+    val entered = Promise[Unit]()
+    val loaded = Promise[Byte]()
+    val result = f.open().renderLoaded[Byte, Unit](pageKey, fresh)({
+      entered.success(())
+      loaded.future
+    })((_, _) => fail("late builder"))
+    f.primary.run()
+    await(entered.future)
+    val token = f.in.resolve(f.in.commits.head).asInstanceOf[Reserved].render
+    f.lease.close()
+    f.cleanup.size shouldBe 1
+    f.cleanup.run()
+    f.out.commands shouldBe Vector(Abort(token))
+    f.out.resolve(f.out.commits.head) shouldBe Released
+    loaded.success(1.toByte)
+    await(result) shouldBe Left(Rejection.Lost)
+  }
+
+  it should "copy encoded bytes before the builder reuses the array" in {
+    val f = new Fixture
+    val bytes = Array[Byte](1, 2)
+    val result = f.open().renderLoaded(pageKey, fresh)(Future.successful(1.toByte)) { (page, _) =>
+      bytes(0) = 9
+      Future.successful(page)
+    }(using _ => bytes)
+    f.primary.complete()
+    val page = await(result).toOption.get
+    val owner = f.store.acquire(Claim(f.epoch, page, Retention.Discard)).asInstanceOf[Claimed].owner
+    await(f.db.read(owner, None)) shouldBe ReadResult.Snapshot(1, Map(Id.TopLevel -> Vector[Byte](1, 2)))
   }
 
   it should "revoke a paused loader without blocking renewal or allowing a late codec" in {
@@ -262,6 +354,25 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     f.freshPage("page").generation shouldBe 2L
   }
 
+  it should "skip the commit retry if the render expired while the first reply was lost" in {
+    val f = new Fixture
+    val lost = new f.Repository {
+      override def commit(id: OperationId): Result = {
+        super.commit(id)
+        f.time = 40
+        f.lease.current // Observe expiry before the first attempt reports its failure.
+        throw new IllegalStateException("no reply")
+      }
+    }
+    val result = f.rendered(f.open(lost))
+    f.primary.run()
+    await(result) shouldBe Left(Rejection.Expired)
+    lost.commits.size shouldBe 1
+    f.cleanup.run()
+    f.out.cancellations shouldBe lost.commits
+    f.freshPage("page").generation shouldBe 2L
+  }
+
   it should "use the known token if settlement of an unanswered publication also fails" in {
     val f = new Fixture
     val late = new f.Repository {
@@ -367,6 +478,25 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     f.tick()
     f.cleanup.run()
     await(f.db.expiredCandidates(2)) shouldBe empty
+  }
+
+  it should "skip a tick during a running sweep and allow the next tick after completion" in {
+    val f = new Fixture
+    val duringScan = new f.Repository {
+      override def expiredCandidates(limit: Int): List[ExpiryCandidate] = {
+        // The worker has taken the task and freed the queue permit.
+        f.tick()
+        super.expiredCandidates(limit)
+      }
+    }
+    f.open(retire = duringScan)
+    f.tick()
+    f.cleanup.run()
+    f.cleanup.size shouldBe 0
+    f.tick()
+    f.cleanup.run()
+    f.cleanup.size shouldBe 0
+    duringScan.scans shouldBe Vector(2, 2)
   }
 
   it should "stop taking expiry hints when the first cleanup closes the epoch" in {

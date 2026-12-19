@@ -617,6 +617,13 @@ so the worker also checks that the exact generation is still fresh and the
 renderer still has a live lease. Only then can the caller receive the
 response. A later expiry can still require a reload at attach.
 
+With PostgreSQL, a successful render without retries uses eight statements
+on the render worker. Reservation and publication each take an admission
+and a commit. The other four statements check eligibility before the
+loader, codec and builder and after publication. All eight lock the store
+row and sample the clock. Include network latency and contention with
+renewal when measuring page load time before choosing deployment defaults.
+
 The [render state machine](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/RemoteRenderMachine.scala)
 records each submission before the worker calls commit. A transient read
 or admission can retry once. A failed commit or cancellation can retry
@@ -641,6 +648,12 @@ The host remains responsible for cancelling a stuck application effect.
 An ordinary render timeout leaves other views live because both rendering
 and fresh rows expire independently of renewal. Even a late receipt that
 proves lease loss stops the epoch.
+
+Closing a render frees its active slot immediately, even while its abort
+is queued. A burst of cancellations can fill the cleanup queue. If an
+abort cannot be queued, the reservation can occupy one of the store's
+`unclaimed` places until a sweep after its setup deadline. Allow for
+that backlog when sizing `maxRenders` and `unclaimed`.
 
 On each lease tick, schedule at most one sweep of up to `sweepLimit`
 due rows. A queued or running sweep skips subsequent ticks. Allow one
@@ -1622,7 +1635,9 @@ checks repeated field names, UTF-8 text and changes to the original buffer.
 ## Verification and delivery plan
 
 The [repository conformance cases](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/StorageConformance.scala)
-use two clients and a controlled store clock. They run against
+use two clients and a controlled store clock. They check eligibility on
+both sides of publication, after key reuse and at the setup, freshness
+and lease deadlines. They run against
 the [reference interpreter](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/StorageMachineSpec.scala),
 [in-memory clients](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/InMemoryStateRepositorySpec.scala)
 and [PostgreSQL clients](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresStateRepositorySpec.scala).
