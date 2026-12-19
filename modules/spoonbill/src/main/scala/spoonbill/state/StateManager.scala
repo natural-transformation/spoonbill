@@ -26,9 +26,20 @@ abstract class StateManager[F[_]: Effect] { self =>
   def read[T: StateDeserializer](nodeId: Id): F[Option[T]]
   def delete(nodeId: Id): F[Unit]
   def write[T: StateSerializer](nodeId: Id, value: T): F[Unit]
+
+  // Only a supervised remote view has a separate component drain. Keep
+  // operations on this handle so a wrapper can still authorize each one.
+  private[spoonbill] def componentEdits: Option[StateManager.ComponentEdits[F]] = None
+  private[spoonbill] def deleteComponent(node: Id): F[Unit] = delete(node)
+  private[spoonbill] def writeComponent[T: StateSerializer](node: Id, value: T): F[Unit] = write(node, value)
 }
 
 object StateManager {
+
+  private[spoonbill] trait ComponentEdits[F[_]] {
+    def enqueue(operation: => F[Unit], deleting: Boolean)(complete: Effect.Promise[Unit]): Unit
+    def observe(refresh: () => Unit, failed: Throwable => Unit): Unit
+  }
 
   trait Snapshot {
     def apply[T: StateDeserializer](nodeId: Id): Option[T]

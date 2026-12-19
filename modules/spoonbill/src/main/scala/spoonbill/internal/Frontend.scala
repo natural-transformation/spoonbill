@@ -171,6 +171,21 @@ final class Frontend[F[_]: Effect](
    */
   private[spoonbill] def retire(): Unit = { advanceConnection(Connection.retire); () }
 
+  // A render either accepts its patch before retirement or observes the
+  // fence before offering it. Leave delivery of the control frame outside
+  // this monitor, just as for close and its cleanup.
+  private[internal] def retireAfterStorageFailure(retireApplication: () => Boolean): Boolean =
+    renderPublication.synchronized {
+      val won = retireApplication()
+      if (won) advanceConnection(Connection.storageFailed(_, guarded, resumes))
+      won
+    }
+
+  // Revoked work must fail without cancelling the pending reload.
+  private def denyOrClose[A](error: Throwable): F[A] =
+    if (Connection.reloading(connection)) Effect[F].fail(error)
+    else close().flatMap(_ => Effect[F].fail(error))
+
   /**
    * Admits a delay (`ctx.delay`) that fires, after authorization. An unguarded
    * view that is closed or retired starts none, as it starts no timer or
@@ -206,11 +221,11 @@ final class Frontend[F[_]: Effect](
    */
   private def authorizeWith(check: Option[() => F[Unit]]): F[Unit] =
     requireOpen().flatMap { _ =>
-      if (Connection.replacing(connection)) Effect[F].fail(new SessionAccessDenied)
+      if (Connection.replacing(connection) || Connection.reloading(connection)) Effect[F].fail(new SessionAccessDenied)
       else check.fold(Effect[F].unit)(run => Effect[F].delayAsync(run()))
     }.flatMap(_ => requireOpen()).recoverF {
       case error if Connection.replacing(connection) => Effect[F].fail(error)
-      case error                             => close().flatMap(_ => Effect[F].fail(error))
+      case error => denyOrClose(error)
     }
 
   private[spoonbill] def newAuthenticatedActionBinding(
@@ -419,7 +434,7 @@ final class Frontend[F[_]: Effect](
         case None        => Effect[F].delay(interactionIsLive)
         case Some(check) =>
           Effect[F].delayAsync(check())
-            .recoverF { case error => close().flatMap(_ => Effect[F].fail[Unit](error)) }
+            .recoverF { case error => denyOrClose[Unit](error) }
             .flatMap(_ => Effect[F].delay(interactionIsLive))
       }
       admitted.flatMap {
@@ -632,7 +647,10 @@ final class Frontend[F[_]: Effect](
         )
         .recoverF { case error => close().flatMap(_ => Effect[F].fail(error)) }
     case outgoing: AuthorizedOutgoing =>
-      if (Connection.replacing(connection) || !outgoing.pending()) Effect[F].pure(Option.empty[A])
+      // Protected frames can already be waiting ahead of the reload, or
+      // in an asynchronous owner check when storage fails.
+      def revoked = outgoing.producer.nonEmpty && Connection.reloading(connection)
+      if (Connection.replacing(connection) || revoked || !outgoing.pending()) Effect[F].pure(Option.empty[A])
       else {
       val fused =
         if (outputAdmission.isEmpty) None
@@ -662,13 +680,16 @@ final class Frontend[F[_]: Effect](
         case _ => materialized
       }
       admitted
-        .map(_.map { message =>
+        .map(_.filterNot(_ => revoked).map { message =>
           outgoing match {
             case value: MessageOutgoing => wrap(message, value.kind, value.pending)
             case _                      => wrap(message, FrameKind.Other, alwaysAwaited)
           }
         })
-        .recoverF { case error => close().flatMap(_ => Effect[F].fail(error)) }
+        .recoverF {
+          case _ if revoked => Effect[F].pure(Option.empty[A])
+          case error => close().flatMap(_ => Effect[F].fail(error))
+        }
     }
   }.collect { case Some(frame) => frame }
 
@@ -765,6 +786,7 @@ final class Frontend[F[_]: Effect](
         renderPublication.synchronized {
           if (
             Connection.closed(connection) ||
+            (producer.nonEmpty && Connection.reloading(connection)) ||
             (kind == OutputKind.DomMutation && Connection.replacing(connection)) ||
             (counted && !Connection.canPublish(connection, reset = false))
           )
@@ -830,7 +852,7 @@ final class Frontend[F[_]: Effect](
           if (!pending()) Effect[F].unit
           else enqueueOutput(str, kind, Some(check), pending, rejectIfFull, resetView, onPublished)
         }
-      }.recoverF { case error => close().flatMap(_ => Effect[F].fail(error)) }
+      }.recoverF { case error => denyOrClose[Unit](error) }
     }
 
   private def send(args: Any*): F[Unit] = sendWithProducer(None, () => true, false, args: _*)
@@ -1013,6 +1035,12 @@ final class Frontend[F[_]: Effect](
 
   def reload(): F[Unit] =
     send(Procedure.Reload.code)
+
+  // Only for a plain socket already retired under renderPublication.
+  // Its entire backlog belongs to the old page. Skipping those frames
+  // one by one in Stream.collect can exhaust an inline consumer's stack.
+  private[internal] def reloadAfterStorageFailure(): F[Unit] =
+    outgoingQueue.dequeueAll().flatMap(_ => reload())
 
   def reloadCss(): F[Unit] =
     send(Procedure.ReloadCss.code)

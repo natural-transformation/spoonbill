@@ -6,7 +6,7 @@ import scala.concurrent.ExecutionContext
 import scala.util.control.NonFatal
 import spoonbill.effect.{CompletionLatchMachine, Effect, Reporter}
 import spoonbill.effect.syntax.*
-import spoonbill.state.{StateDeserializer, StateManager}
+import spoonbill.state.{StateDeserializer, StateManager, StateSerializer}
 
 /** Local address handoff. Distributed authorization remains in StateManager. */
 private[spoonbill] final class ComponentOwnership[F[_]: Effect](
@@ -43,6 +43,20 @@ private[spoonbill] final class ComponentOwnership[F[_]: Effect](
     }
 
   def closeAdmission(): Unit = lock.synchronized { registry = Model.close(registry) }
+
+  // Reopening many gated addresses can produce a burst of baseline
+  // writes just as large as the burst of deletes that opened them.
+  def writeLoaded[T: StateSerializer](address: Id, value: T): F[Unit] = storage.componentEdits match {
+    case Some(edits) if address != Id.TopLevel =>
+      // Recheck the guard on each attempt, but encode the initial value
+      // only once, after the first grant. Keep a copy across retry ticks.
+      lazy val bytes = summon[StateSerializer[T]].serialize(value).clone()
+      val encode: StateSerializer[T] = _ => bytes
+      Effect[F].promise { callback =>
+        edits.enqueue(storage.writeComponent(address, value)(using encode), deleting = false)(callback)
+      }
+    case _ => storage.write(address, value)
+  }
 
   private final class Signal[A] {
     private final case class Held(state: CompletionLatchMachine.State, result: Option[Either[Throwable, A]],
@@ -219,23 +233,24 @@ private[spoonbill] final class ComponentOwnership[F[_]: Effect](
             if (result.isRight && tails.get(address).contains(this)) tails.remove(address)
             if (result.isRight) live -= this
           }
-          result.left.foreach(error => reporter.error("Component address cleanup failed", error))
+          result.left.foreach { error =>
+            try reporter.error("Component address cleanup failed", error)
+            catch { case NonFatal(_) => () }
+          }
           done.complete(result)
         }
-        try
-          Effect[F]
-            .fork(Effect[F].delayAsync {
-              lock.synchronized(Model.cleanup(lifecycle, closed, deleteOnRetire)) match {
-                case Model.Cleanup.PropagateFailure => Effect[F].fail[Unit](predecessorError.get)
-                // Whole-view storage removal follows the drain. A closed
-                // guarded manager rejects per-node deletes, and no successor
-                // can bind here once application admission is closed.
-                case Model.Cleanup.DeleteNode => storage.delete(address)
-                case Model.Cleanup.SkipDelete => Effect[F].unit
-              }
-            })(executionContext)
-            .runAsync(completed)
-        catch { case NonFatal(error) => completed(Left(error)) }
+        def action = lock.synchronized(Model.cleanup(lifecycle, closed, deleteOnRetire))
+        def cleanup: F[Unit] = action match {
+          case Model.Cleanup.PropagateFailure => Effect[F].fail[Unit](predecessorError.get)
+          case Model.Cleanup.DeleteNode => storage.deleteComponent(address)
+          // Whole-view removal follows the drain once admission is closed.
+          case Model.Cleanup.SkipDelete => Effect[F].unit
+        }
+        try storage.componentEdits match {
+          // Queue the work before forking. Recheck closure when it reaches the head.
+          case Some(edits) if action == Model.Cleanup.DeleteNode => edits.enqueue(cleanup, deleting = true)(completed)
+          case _ => Effect[F].fork(Effect[F].delayAsync(cleanup))(executionContext).runAsync(completed)
+        } catch { case NonFatal(error) => completed(Left(error)) }
       }
     }
   }

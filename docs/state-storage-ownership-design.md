@@ -5,7 +5,8 @@ has [in-memory](#in-memory-repository) and [PostgreSQL](#postgresql-repository)
 implementations. A private [remote state manager](#remote-state-manager)
 handles uncertain node edits. A [remote lease](#remote-lease-supervision)
 can fence all its managers together. The [remote ownership supervisor](#remote-acquisition-and-release)
-tracks claims and releases even after cancellation. The in-memory path has owner-bound state managers,
+tracks claims and releases even after cancellation and supervises
+[component cleanup](#remote-component-cleanup). The in-memory path has owner-bound state managers,
 [local lease supervision](#local-lease-supervision)
 and a [page store](#local-page-lifecycle) that replaces lost leases.
 The [internal unguarded service](#unguarded-service-integration) uses
@@ -426,8 +427,9 @@ adapts a `StateRepository` and a successful claim or recovery to the
 acquisition. The supervisor must reuse it when a receipt is replayed.
 Constructing another cell from that receipt would bypass the queue and
 any pending uncertainty. Only the ownership package can construct the
-cell. Every caller must specify supervision. Pass `Some(lease)` for a
-service and reserve `None` for tests of the cell in isolation. The public
+cell. Use the cell from `RemoteOwnership.View` for an application.
+Direct construction with just a lease or with no supervision is for
+testing the cell in isolation. The public
 factory still uses the existing storage implementation.
 
 The bootstrap and attached handles share the owner, revision, immutable
@@ -467,7 +469,8 @@ receipt if the first attempt applied. If both calls fail, `Uncertain`
 keeps the second cause and suppresses the first distinct failure. Across
 the three stages a writer and its queue can wait through six calls.
 A definitive rejection, an unexpected result or a cancelled turn never
-triggers a retry. If the JDBC executor refuses the **first** commit
+replays that commit. [Component cleanup](#remote-component-cleanup) can
+request a new admission after specific refusals. If the JDBC executor refuses the **first** commit
 before its worker can start, the manager returns `Capacity` and gives
 the next writer its turn. The unused admission can occupy a receipt slot
 until expiry. Only the submitting executor can establish this refusal.
@@ -477,17 +480,30 @@ A refused retry also leaves the earlier attempt uncertain.
 A confirmed change advances the revision once. If neither attempt gives
 a definitive answer, the caller is interrupted after submission, or the
 reply has the wrong revision, the manager clears its cache and exposes
-the operation id through `uncertain`. Both handles refuse new work and
-queued edits fail. An early finalizer prevents late admission or retry.
+the operation id through `uncertain`. Both handles stop issuing new
+requests. An early finalizer prevents late admission or retry.
 The repository still fences an attempt that was already submitted.
 
-Call `reconcile(id)` on the same cell. The repository's atomic `cancel`
+An isolated cell fails its queue and requires an explicit `reconcile(id)`.
+In a supervised view the finalizer installs a completion signal for the
+submitting turn and starts reconciliation even when the caller was cancelled.
+Only the supervisor can request that lookup. The repository's atomic `cancel`
 returns the original result if commit won, or cancels an outstanding command
 before it can change the page. A failed or interrupted lookup leaves that
 id available for another attempt. A definitive answer allows the next
 operation to validate the owner again. A forgotten receipt or ownership
 loss permanently retires the cell. A late reply cannot clear a different
 edit's uncertainty.
+
+On supervised handles, queued writers keep their positions and new
+ones may join up to the usual limit. Only the original writer can use
+a receipt as confirmation of its edit. The next writer takes a fresh
+revision and submits its own command. A snapshot blocked by reconciliation
+waits and reads again, preserving the original render and navigation
+callbacks. A read that already decoded a historical value waits for access
+without running its decoder again. If a cancelled writer's edit committed,
+request a fresh snapshot through the application's render queue. Never
+repeat the transition or announce an extra write to extensions.
 
 `retire()` closes local access immediately. A late commit reply can then
 give the caller `Rejected(Lost)` even if the edit was stored. Local loss
@@ -664,18 +680,73 @@ outside the lock. A timeout reports the phase and the last observed cause
 when available. Diagnostics for malformed replies name only the operation
 and reply kind, without printing stored bytes or page identifiers.
 
-### Prerequisites for remote service integration
+### Remote component cleanup
 
-- **Bound component cleanup.** A render can retire more children than
-  `maxQueued`, including children that never stored a node. Limit concurrent
-  cleanup submissions. Distinguish an unsent delete from the edit whose
-  id blocked it. The supervisor must notice uncertainty even if the writer
-  was cancelled, settle the submitted id within a deadline and resume
-  affected work, including any missed render. Preserve the
-  [address handoff](../modules/spoonbill/src/main/scala/spoonbill/internal/ComponentOwnership.scala)
-  until deletion is confirmed. Retire and reload the view if cleanup
-  cannot be confirmed. Test removing and restoring more children than
-  the queue holds, including a lost reply during deletion.
+A render can remove more children than the edit queue holds. Even a
+child with no stored state has an address. The
+[component registry](../modules/spoonbill/src/main/scala/spoonbill/internal/ComponentOwnership.scala)
+keeps that address closed to a successor until earlier writes and
+notifications drain and deletion succeeds. Every delete validates the
+current owner and revision, including when a cached snapshot lacks the node.
+
+Each supervised view has a [bounded FIFO](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/RemoteEdits.scala)
+for deletes and initial baseline writes. A child with a fixed initial
+value can render at a fresh address without writing it. A generated
+initial state needs a write. A child waiting for its predecessor renders
+a placeholder, then loads from the reopened address. If that address is
+empty, it writes its initial state. Reopening many addresses can therefore
+produce a second burst of writes.
+
+Only the head can request an edit turn. It has one reserved place behind
+existing writers, even with `maxQueued = 0`. Regular transitions and
+updates to established components still use the application queue.
+
+| What happens | Effect on the page |
+| --- | --- |
+| Admission returns `Capacity`, the first commit dispatch is refused, or a store result proves `Expired` or `Cancelled` | Keep the head and the address gate. On the next lease tick recheck the guard and current revision and request a new admission. A child may show its placeholder for longer. |
+| A commit may have reached the store | Resolve the original id first. A committed edit takes effect once. An unresolved edit at its deadline retires the view. |
+| A delete cannot enter the component queue, fails permanently or reaches its deadline | Retire the view. The page can reload from its initial state and lose unsaved input. |
+| A baseline cannot enter the queue, fails definitively or reaches its deadline while waiting to retry | Fail that load. Its placeholder can remain until another render retries it. A running job still outstanding at the deadline retires the view. |
+
+Baseline retries reuse the first encoding. A newer write at that address
+wins and the render reads its value. A codec error, local cancellation or
+an exhausted page size limit cannot authorize another admission. Store
+receipts for a failed lookup stay bound to the same id across ticks.
+
+Retirement on a cleanup failure releases the exact owner with `Discard`.
+This includes a guard denying a delete, even when the view requested
+`KeepFor`. Retrying after a denial would ask again for permission that
+the guard withheld. Keeping the old child could let a successor load
+its bytes. Discarding the page sacrifices the root as well. An earlier
+explicit release still keeps its selected policy.
+The release gets a separate deadline. Other views can continue while it
+settles. Losing the epoch stops all of them.
+
+Guarded and resumable frontends close on retirement. A plain socket
+keeps its output open for the reload frame. Retirement and DOM publication
+share a monitor. Drop the old page's output backlog before sending the
+reload. Late renders fail and a protected frame whose check finishes
+after retirement is also dropped. A socket
+that has already closed cannot carry the reload. The application reports
+a failed send. When wiring the remote service, coordinate the transport's
+owner check with this retirement. The supervisor revokes the owner before
+its asynchronous failure callback runs. A transport that independently
+closes in that gap needs to return a reload on reconnect.
+
+**Sizing.** `maxComponentEdits` defaults to 1,024 including the head.
+Allow for the largest overlapping burst of removals and baseline writes.
+Even a healthy store can hit this limit when a single render drops a
+large list. Count components without stored nodes too.
+
+One `releaseWithin` interval covers each head from before dispatch,
+including the wait for a turn and all retries. Start with time for
+`maxQueued + 2` slow edits (one running, the queued writers and the head)
+and allow extra time for the guard, scheduling, retry ticks and receipt
+lookups. A lookup has its own interval from the transition to uncertainty.
+It can outlast a waiting head's budget. Neither interval extends a store
+deadline. If the [ownership deadlines](#ownership-deadlines) leave too
+little room, reduce queue depth or adjust the store receipt window.
+The whole queue can take as many intervals as there are jobs.
 
 ## PostgreSQL repository
 
@@ -1475,7 +1546,15 @@ check refusal, receipt replay, capacity and deadline boundaries.
 The [cancellation cases](../misc/remote-state-manager-tests/RemoteOwnershipCancellationChecks.scala)
 run before dispatch, with a claim reply blocked, with cancellation or replay
 holding the last cleanup permit and during setup on Cats Effect 2 and 3, Monix
-and ZIO 2. The [PostgreSQL ownership tests](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresRemoteOwnershipSpec.scala)
+and ZIO 2. They also interrupt a writer after commit while leaving the
+view open. The [component tests](../modules/spoonbill/src/test/scala/spoonbill/internal/RemoteComponentCleanupSpec.scala)
+remove and immediately restore 40 children with a single application
+queue place. They cover lost replies, cancelled deletes and baseline
+writes, and temporary and sustained admission pressure. The
+[reload tests](../modules/spoonbill/src/test/scala/spoonbill/internal/RemoteReloadSpec.scala)
+hold a render and a frame release check across storage retirement.
+The [PostgreSQL ownership tests](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresRemoteOwnershipSpec.scala)
+verify a delete receipt and the next child's deletion through a peer and
 hold an edit on either side of commit through release and recovery. They
 replay a lost claim through a second client while fresh claims are queued
 and verify that a stalled ownership check allows recovery while a peer stays

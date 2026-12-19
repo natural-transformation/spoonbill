@@ -7,7 +7,7 @@ import ReadResult.Snapshot
   * Only an admitted operation id can cross the repository boundary.
   */
 private[ownership] object StateEditMachine {
-  final class Turn
+  final class Turn(val component: Boolean = false)
   final case class Submission(id: OperationId, revision: Long) {
     def successor(next: Long): Boolean = revision < Long.MaxValue && next == revision + 1
   }
@@ -22,6 +22,7 @@ private[ownership] object StateEditMachine {
   }
   enum Failure {
     case Refused(reason: Rejection)
+    case RetryComponent(reason: Rejection)
     case Uncertain(id: OperationId)
     case InvalidSnapshot
   }
@@ -31,6 +32,18 @@ private[ownership] object StateEditMachine {
 
   import Phase.*
   import Failure.*
+
+  // Admission and first dispatch can hit a busy queue. Capacity at
+  // commit can mean that the page itself exceeds its configured limits.
+  def unsent(turn: Turn, reason: Rejection): Failure =
+    if (turn.component && reason == Rejection.Capacity) RetryComponent(reason) else Refused(reason)
+
+  // Cancelled here is a store receipt. A local finalizer can also report
+  // Cancelled after a successful commit and must never trigger resubmission.
+  def rejected(turn: Turn, reason: Rejection): Failure = reason match {
+    case Rejection.Expired | Rejection.Cancelled if turn.component => RetryComponent(reason)
+    case _ => Refused(reason)
+  }
 
   def initial(revision: Long): State = State(Idle, Vector.empty, revision, None)
 
@@ -51,13 +64,19 @@ private[ownership] object StateEditMachine {
     def preparing(turn: Turn): Answer[Unit] =
       access.flatMap(_ => Either.cond(phase == Editing(turn), (), Refused(Rejection.Cancelled)))
 
-    def enter(turn: Turn, finished: Boolean, maxQueued: Int): Step[Admission] =
+    def enter(turn: Turn, finished: Boolean, maxQueued: Int, supervised: Boolean = false): Step[Admission] =
       if (finished) Step(this, Left(Refused(Rejection.Cancelled)))
-      else access match {
-        case Left(reason) => Step(this, Left(reason))
-        case Right(_) if phase == Idle => Step(copy(phase = Editing(turn)), Right(Admission.Granted))
-        case Right(_) if waiting.size >= maxQueued => Step(this, Left(Refused(Rejection.Capacity)))
-        case Right(_) => Step(copy(waiting = waiting :+ turn), Right(Admission.Queued))
+      else phase match {
+        case Retired => Step(this, Left(Refused(Rejection.Lost)))
+        case Blocked(edit) if !supervised => Step(this, Left(Uncertain(edit.id)))
+        case Idle => Step(copy(phase = Editing(turn)), Right(Admission.Granted))
+        // The component drain can wait behind a full application queue.
+        // Only its head may compete for a turn, even with maxQueued = 0.
+        case _ =>
+          val full = if (turn.component) waiting.exists(_.component)
+            else waiting.size >= maxQueued && waiting.count(!_.component) >= maxQueued
+          if (full) Step(this, Left(Refused(Rejection.Capacity)))
+          else Step(copy(waiting = waiting :+ turn), Right(Admission.Queued))
       }
 
     private def close[A](next: Phase, reason: Failure, answer: Answer[A]): Step[A] =
@@ -65,16 +84,19 @@ private[ownership] object StateEditMachine {
 
     def retire: Step[Unit] = close(Retired, Refused(Rejection.Lost), Right(()))
 
-    /** Only the holder can grant the next turn. An unanswered submission
-      * instead closes both handles and releases every waiting caller.
+    private def grant[A](answer: A): Step[A] = waiting.headOption match {
+      case Some(next) =>
+        Step(copy(phase = Editing(next), waiting = waiting.tail), Right(answer), Vector(next -> Right(())))
+      case None => Step(copy(phase = Idle), Right(answer))
+    }
+
+    /** A supervised queue has a deadline and can wait for the receipt.
+      * An isolated cell must release its callers to request reconciliation.
       */
-    def finish(turn: Turn): Step[Unit] = phase match {
+    def finish(turn: Turn, supervised: Boolean = false): Step[Unit] = phase match {
+      case Committing(`turn`, edit, _) if supervised => Step(copy(phase = Blocked(edit), cache = None), Right(()))
       case Committing(`turn`, edit, _) => close(Blocked(edit), Uncertain(edit.id), Right(()))
-      case Editing(`turn`) => waiting.headOption match {
-        case Some(next) =>
-          Step(copy(phase = Editing(next), waiting = waiting.tail), Right(()), Vector(next -> Right(())))
-        case None => Step(copy(phase = Idle), Right(()))
-      }
+      case Editing(`turn`) => grant(())
       case _ => Step(copy(waiting = waiting.filterNot(_ eq turn)), Right(()))
     }
 
@@ -113,7 +135,7 @@ private[ownership] object StateEditMachine {
     def retry(turn: Turn, edit: Submission, dispatchRejected: Boolean = false): Step[Unit] = phase match {
       // Only a refused first dispatch proves there was no commit to reconcile.
       case Committing(`turn`, `edit`, false) if dispatchRejected =>
-        Step(copy(phase = Editing(turn)), Left(Refused(Rejection.Capacity)))
+        Step(copy(phase = Editing(turn)), Left(unsent(turn, Rejection.Capacity)))
       case Committing(`turn`, `edit`, false) =>
         Step(copy(phase = Committing(turn, edit, retried = true)), Right(()))
       case Committing(`turn`, `edit`, true) => Step(this, Left(Uncertain(edit.id)))
@@ -129,7 +151,7 @@ private[ownership] object StateEditMachine {
           case Result.Rejected(Rejection.Lost) =>
             val lost = Refused(Rejection.Lost)
             close(Retired, lost, Left(lost))
-          case Result.Rejected(reason) => Step(settled, Left(Refused(reason)))
+          case Result.Rejected(reason) if reason != null => Step(settled, Left(rejected(turn, reason)))
           case _ => Step(this, Left(Uncertain(edit.id)))
         }
       case _ => Step(this, access.flatMap(_ => Left(Refused(Rejection.Cancelled))))
@@ -145,9 +167,9 @@ private[ownership] object StateEditMachine {
       case Left(reason) => Step(this, Left(reason))
       case Right(edit) => result match {
         case Result.Changed(revision) if edit.successor(revision) =>
-          Step(copy(phase = Idle, minimum = math.max(minimum, revision)), Right(result))
-        case Result.Rejected(Rejection.Lost) | Result.Unknown => Step(copy(phase = Retired), Right(result))
-        case Result.Rejected(_) => Step(copy(phase = Idle), Right(result))
+          copy(minimum = math.max(minimum, revision)).grant(result)
+        case Result.Rejected(Rejection.Lost) | Result.Unknown => close(Retired, Refused(Rejection.Lost), Right(result))
+        case Result.Rejected(reason) if reason != null => grant(result)
         case _ => Step(this, Left(Uncertain(id)))
       }
     }
