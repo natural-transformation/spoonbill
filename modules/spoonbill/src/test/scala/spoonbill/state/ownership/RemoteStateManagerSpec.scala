@@ -38,7 +38,7 @@ class RemoteStateManagerSpec extends AnyFlatSpec with Matchers {
     val db = new InMemoryStateRepository(limits, () => now.get()).client[Future]
     def send(command: Command): Result = await(db.commit(await(db.admit(command)).toOption.get))
     val lease = send(Register(InstanceId(UUID.randomUUID()))).asInstanceOf[Registered].lease
-    val token = send(Reserve(Qsid.of("device", "page").viewKey)).asInstanceOf[Reserved].render
+    val token = send(Reserve(lease, Qsid.of("device", "page").viewKey)).asInstanceOf[Reserved].render
     send(Publish(token, Vector[Byte](1), Millis(5))) shouldBe Published(token.page)
     val claim = send(Claim(lease, token.page, keep)).asInstanceOf[Claimed]
     val cell = new RemoteStateManager[Future](this, claim, maxQueued = 2, supervision = None)(using effect)

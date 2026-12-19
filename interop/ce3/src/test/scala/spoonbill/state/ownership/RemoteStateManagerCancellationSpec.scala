@@ -38,10 +38,11 @@ final class RemoteStateManagerCancellationSpec extends RemoteOwnershipCancellati
       def send(command: Command) = backend.admit(command).flatMap(id => backend.commit(id.toOption.get))
       for {
         registration <- send(Register(InstanceId(UUID.randomUUID())))
-        reserved <- send(Reserve(Qsid.of("io", "page").viewKey))
+        lease = registration.asInstanceOf[Registered].lease
+        reserved <- send(Reserve(lease, Qsid.of("io", "page").viewKey))
         token = reserved.asInstanceOf[Reserved].render
         _ <- send(Publish(token, Vector[Byte](1), Millis(5)))
-        claim <- send(Claim(registration.asInstanceOf[Registered].lease, token.page, Retention.Discard))
+        claim <- send(Claim(lease, token.page, Retention.Discard))
       } yield new RemoteStateManager[IO](this, claim.asInstanceOf[Claimed], maxQueued = 1, supervision = None)(using effect)
     }
   }

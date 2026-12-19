@@ -40,10 +40,15 @@ class StorageMachineSpec extends StorageConformance {
   "Storage inputs" should "refuse missing and invalid identities, policies, times and limits" in {
     val page  = PageRef(store, viewKey, 1)
     val lease = Lease(store, InstanceId(new UUID(0, 1)), 1)
+    val other = lease.copy(store = StoreId(new UUID(2, 0)))
     val db    = open(settings)
     intercept[IllegalArgumentException](StoreId(null))
     intercept[IllegalArgumentException](PageRef(store, viewKey, 0))
-    intercept[IllegalArgumentException](Owner(page, lease.copy(store = StoreId(new UUID(2, 0))), 1))
+    intercept[IllegalArgumentException](Owner(page, other, 1))
+    intercept[IllegalArgumentException](RenderToken(page, OperationId(store, 2), null))
+    intercept[IllegalArgumentException](RenderToken(page, OperationId(store, 2), other))
+    intercept[IllegalArgumentException](db.first.admit(Command.Reserve(null, viewKey)))
+    intercept[IllegalArgumentException](db.first.admit(Command.Reserve(lease, null)))
     intercept[IllegalArgumentException](db.first.admit(Command.Claim(lease, page, Retention.KeepFor(null))))
     intercept[IllegalArgumentException](db.first.admit(Command.Recover(lease, page, Retention.Discard, null)))
     intercept[IllegalArgumentException](settings.copy(operations = 0))
@@ -55,10 +60,12 @@ class StorageMachineSpec extends StorageConformance {
   }
 
   it should "refuse new work rather than wrap exhausted identity counters" in {
-    val state = StorageMachine.State(store, settings, lastOperation = Long.MaxValue - 1, lastGeneration = Long.MaxValue)
-    val (pending, ticket) = state.admit(Command.Reserve(viewKey))
+    val lease = Lease(store, InstanceId(new UUID(0, 1)), 1)
+    val state = StorageMachine.State(store, settings, lastOperation = Long.MaxValue - 1,
+      lastGeneration = Long.MaxValue, epochs = Map(lease -> 10L))
+    val (pending, ticket) = state.admit(Command.Reserve(lease, viewKey))
     val (refused, result) = pending.commit(ticket.toOption.get)
     result shouldBe Result.Rejected(Rejection.Capacity)
-    refused.admit(Command.Reserve(viewKey))._2 shouldBe Left(Rejection.Capacity)
+    refused.admit(Command.Reserve(lease, viewKey))._2 shouldBe Left(Rejection.Capacity)
   }
 }

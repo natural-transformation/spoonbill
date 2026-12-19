@@ -117,8 +117,12 @@ private[spoonbill] object StorageProtocol {
   final case class PageRef(store: StoreId, key: ViewKey, generation: Long) {
     require(store != null && key != null && generation > 0)
   }
-  final case class RenderToken private[ownership] (page: PageRef, reservation: OperationId) {
-    require(page != null && reservation != null && page.store == reservation.store)
+  /** Only the reserving epoch may publish. Cleanup can still name the
+    * exact reservation after the lease or its original receipt expires.
+    */
+  final case class RenderToken private[ownership] (page: PageRef, reservation: OperationId, lease: Lease) {
+    require(page != null && reservation != null && lease != null)
+    require(page.store == reservation.store && page.store == lease.store)
   }
   final case class Owner private[ownership] (page: PageRef, lease: Lease, acquisition: Long) {
     require(page != null && lease != null && page.store == lease.store && acquisition > 0)
@@ -163,7 +167,7 @@ private[spoonbill] object StorageProtocol {
   enum Command {
     case Register(instance: InstanceId)
     case Renew(lease: Lease)
-    case Reserve(key: ViewKey)
+    case Reserve(lease: Lease, key: ViewKey)
     case Publish(render: RenderToken, state: Vector[Byte], freshFor: Millis)
     case Abort(render: RenderToken)
     case Claim(lease: Lease, page: PageRef, onCrash: Retention)
@@ -176,9 +180,9 @@ private[spoonbill] object StorageProtocol {
 
     /** Reject malformed input before retaining it, especially a crash policy used by later sweeps. */
     def valid: Boolean = this match {
-      case Register(instance) => instance != null
-      case Renew(lease)       => lease != null
-      case Reserve(key)       => key != null
+      case Register(instance)  => instance != null
+      case Renew(lease)        => lease != null
+      case Reserve(lease, key) => lease != null && key != null
       case Publish(render, state, freshFor) => render != null && state != null && freshFor != null
       case Abort(render)                    => render != null
       case Claim(lease, page, policy)       => lease != null && page != null && policy != null && policy.valid

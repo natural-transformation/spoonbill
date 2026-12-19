@@ -18,12 +18,12 @@ class StorageIndexSpec extends AnyFlatSpec with Matchers {
   )
 
   "Receipt expiry" should "match the admission history across full windows, ties and a long clock jump" in {
-    val reserve = Reserve(Qsid.of("device", "page").viewKey)
+    val request = Register(InstanceId(new UUID(0, 1)))
     var state   = StorageMachine.State(store, limits.copy(operations = 21))
     var history = Map.empty[OperationId, (Long, Result)]
 
     def queue(): OperationId = {
-      val (next, ticket) = state.admit(reserve)
+      val (next, ticket) = state.admit(request)
       state = next
       ticket.toOption.get
     }
@@ -42,7 +42,7 @@ class StorageIndexSpec extends AnyFlatSpec with Matchers {
       // Three slots per tick, including cancelled and settled operations.
       val kept = history.filter { case (_, (start, _)) => time - start < 7 }
       state.receipts.keySet shouldBe kept.keySet
-      if (kept.size == 21) state.admit(reserve)._2 shouldBe Left(Rejection.Capacity)
+      if (kept.size == 21) state.admit(request)._2 shouldBe Left(Rejection.Capacity)
       history.foreach { case (id, (start, original)) =>
         val expected =
           if (time - start >= 7) Unknown
@@ -56,7 +56,7 @@ class StorageIndexSpec extends AnyFlatSpec with Matchers {
 
   it should "time out and forget the last possible operation without advancing past it" in {
     val state = StorageMachine.State(store, limits, lastOperation = Long.MaxValue - 1)
-    val (pending, ticket) = state.admit(Reserve(Qsid.of("device", "last").viewKey))
+    val (pending, ticket) = state.admit(Register(InstanceId(new UUID(0, 1))))
     val expired = pending.at(3)
     expired.resolve(ticket.toOption.get) shouldBe Rejected(Rejection.Expired)
     expired.at(7).receipts shouldBe empty
@@ -102,13 +102,13 @@ class StorageIndexSpec extends AnyFlatSpec with Matchers {
       check(state)
       result
     }
+    val leaseA = send(Register(InstanceId(new UUID(0, 1)))).asInstanceOf[Registered].lease
     def reserve(name: String): RenderToken =
-      send(Reserve(Qsid.of("device", name).viewKey)).asInstanceOf[Reserved].render
+      send(Reserve(leaseA, Qsid.of("device", name).viewKey)).asInstanceOf[Reserved].render
     def publish(name: String): PageRef =
       send(Publish(reserve(name), Vector[Byte](1, 2), Millis(6))).asInstanceOf[Published].page
 
     val keep = KeepFor(Millis(6))
-    val leaseA = send(Register(InstanceId(new UUID(0, 1)))).asInstanceOf[Registered].lease
     val leaseB = send(Register(InstanceId(new UUID(0, 2)))).asInstanceOf[Registered].lease
     val first = send(Claim(leaseA, publish("first"), keep)).asInstanceOf[Claimed]
     send(Claim(leaseA, publish("second"), Discard)) shouldBe a[Claimed]

@@ -44,7 +44,7 @@ class InMemoryStateManagerSpec extends AnyFlatSpec with Matchers {
     }
     def register(): Lease = send(Register(InstanceId(new UUID(0, 1)))).asInstanceOf[Registered].lease
     def publish(name: String): PageRef = {
-      val render = send(Reserve(Qsid.of("device", name).viewKey)).asInstanceOf[Reserved].render
+      val render = send(Reserve(lease, Qsid.of("device", name).viewKey)).asInstanceOf[Reserved].render
       send(Publish(render, Vector[Byte](1), Millis(4))) shouldBe Published(render.page)
       render.page
     }

@@ -115,8 +115,8 @@ final class RemoteComponentCleanupSpec extends AnyFlatSpec with Matchers {
     val lease = RemoteLease.start(control, RemoteLease.Settings(Millis(10), Millis(5)), timer, renew,
       nanoTime = () => clock.now.millis.toNanos)
     renew.drain()
-    await(lease.registration)
-    val token = control.commit(control.admit(Command.Reserve(session.viewKey)).toOption.get).asInstanceOf[Result.Reserved].render
+    val reserve = Command.Reserve(await(lease.registration), session.viewKey)
+    val token = control.commit(control.admit(reserve).toOption.get).asInstanceOf[Result.Reserved].render
     val publish = Command.Publish(token, serializer[Int].serialize(0).toVector, Millis(50))
     control.commit(control.admit(publish).toOption.get) shouldBe Result.Published(token.page)
     // Observe the failed attempt after its callback has registered the wait.

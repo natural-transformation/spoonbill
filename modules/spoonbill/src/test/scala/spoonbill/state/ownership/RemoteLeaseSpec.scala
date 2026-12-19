@@ -71,7 +71,7 @@ class RemoteLeaseSpec extends AnyFlatSpec with Matchers {
 
     def claim(lease: Lease, name: String = "page"): Claimed = {
       def send(command: Command) = await(db.commit(await(db.admit(command)).toOption.get))
-      val token = send(Reserve(Qsid.of("device", name).viewKey)).asInstanceOf[Reserved].render
+      val token = send(Reserve(lease, Qsid.of("device", name).viewKey)).asInstanceOf[Reserved].render
       send(Publish(token, Vector[Byte](1), Millis(5))) shouldBe Published(token.page)
       send(Claim(lease, token.page, Retention.Discard)).asInstanceOf[Claimed]
     }

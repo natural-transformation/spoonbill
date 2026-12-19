@@ -189,14 +189,14 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
     def rejection: Option[Rejection] = synchronized {
       held match {
         case None        => Some(Rejection.Lost)
-        case Some(token) => store.renderRejection(lease, token)
+        case Some(token) => store.renderRejection(token)
       }
     }
 
     def publish(bytes: Vector[Byte], freshFor: Millis): Either[Rejection, Unit] = synchronized {
       held match {
         case None => Left(Rejection.Lost)
-        case Some(token) => store.publish(lease, token, bytes, freshFor) match {
+        case Some(token) => store.publish(token, bytes, freshFor) match {
           case Result.Published(_) =>
             held = None
             Right(())

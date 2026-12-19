@@ -2,7 +2,8 @@
 
 **Implementation status.** The [repository contract](#repository-contract)
 has [in-memory](#in-memory-repository) and [PostgreSQL](#postgresql-repository)
-implementations. A private [remote state manager](#remote-state-manager)
+implementations. Both stores [check the render lease](#render-reservations)
+at reservation and publication. A private [remote state manager](#remote-state-manager)
 handles uncertain node edits. A [remote lease](#remote-lease-supervision)
 can fence all its managers together. The [remote ownership supervisor](#remote-acquisition-and-release)
 tracks claims and releases even after cancellation and supervises
@@ -263,7 +264,6 @@ remain failed effects.
 ```scala
 trait StateStorage[F[_], S] {
   def register(instance: InstanceId, request: RequestId): F[RegistrationResult[F]]
-  def reserve(key: ViewKey, request: RequestId): F[ReserveResult]
   def publish(render: RenderToken, state: S,
               freshFor: FiniteDuration, request: RequestId): F[PublishResult]
   def abort(render: RenderToken, request: RequestId): F[ReleaseResult]
@@ -275,6 +275,7 @@ trait InstanceLease[F[_]] {
   def instance: InstanceId
   def epoch: Epoch
   def renew(request: RequestId): F[RenewResult]
+  def reserve(key: ViewKey, request: RequestId): F[ReserveResult]
   def claim(page: PageRef, onCrash: Retention,
             request: RequestId): F[ClaimResult[F]]
   def recover(page: PageRef, onCrash: Retention,
@@ -283,10 +284,11 @@ trait InstanceLease[F[_]] {
 
 // register: Registered(instanceLease, leaseBudget) | AlreadyActive | Capacity
 // renew: Renewed(leaseBudget) | Lost
-// PageRef = (StoreId, ViewKey, Generation). RenderToken.page is the PageRef to publish.
+// PageRef = (StoreId, ViewKey, Generation)
+// RenderToken = (PageRef, ReservationId, Lease)
 // OwnerToken = (PageRef, Lease, AcquisitionId)
-// reserve: Reserved(token) | Conflict | Capacity
-// publish: Published(PageRef) | Stale | Expired
+// reserve: Reserved(token) | Lost | Conflict | Capacity
+// publish: Published(PageRef) | Lost | Stale | Expired | Capacity
 // claim: Claimed(view) | Missing | Expired | AlreadyOwned | NotFresh | Lost | Capacity
 // recover: Claimed(view) | Missing | Expired | AlreadyOwned | NotRetained | Lost | Capacity
 // release/abort: Released | AlreadyReleased | Stale
@@ -328,8 +330,8 @@ Separate admission and commit can add a round trip. The store can drop
 the pending bytes as soon as the outcome is final. All clients share the
 same limits. Rendering and fresh pages share one capacity, owned and
 retained views share another, so retaining a view never needs a new slot.
-Live instances count toward the instance limit. At registration the model
-keeps expired epochs only while unswept owners still refer to them.
+Live instances count toward the instance limit. At registration each
+store keeps the evidence needed to settle unswept owners and reservations.
 Limits are explicit inputs. Measure the costs of each implementation
 before choosing deployment defaults.
 
@@ -372,6 +374,32 @@ scoped immutable blobs plus an atomic metadata pointer. A separate read of a
 generation followed by an unconditional delete is not an implementation of this
 contract. Physical garbage collection deletes only blobs named by the obsolete
 generation, never a shared path that a successor can reuse.
+
+### Render reservations
+
+`Reserve(lease, key)` checks the lease at commit before allocating a
+generation. The resulting token binds that page and reservation id to the
+exact instance epoch. Only the page reference goes into the HTML.
+The reservation has its own setup deadline and can outlive the receipt
+that created it. Replaying a successful receipt grants no extra time.
+
+`Publish` checks the token's lease at commit, then the whole reservation
+and its deadline. Lease loss gives `Lost` even if the request entered the
+store before expiry. Substituting another live lease gives `Stale`, including
+after a restart with the same instance id. Renewing the original epoch
+preserves the reservation and its original deadline. Publication removes
+the binding so a peer can claim the fresh page after the renderer stops.
+
+An exact `Abort` can still remove a rendering row after lease loss. If
+cleanup never arrives, a sweep can remove it at the setup deadline. Both
+paths match the original token, including its epoch. Neither can remove
+a published page or a later reservation at the same key. The in-memory
+service uses the same decisions directly so local publication and abort
+still work when no receipt slots remain.
+
+The remote service still needs to supervise rendering, including cancellation
+before the reserve reply, rechecking eligibility around application code
+and withholding the buffered response until publication is confirmed.
 
 ### Retry, failure, cancellation, and cache rules
 
@@ -785,6 +813,12 @@ two statements. Budget for pool checkout, scheduling, network transfer and
 reply delivery as well. A statement timeout alone cannot reliably interrupt
 a server blocked sending results to a stalled client.
 
+The internal schema now requires an epoch on rendering rows. For an
+earlier development installation, drain the old clients and provision a
+fresh schema and store id. There is no in-place upgrade for that prototype.
+The adapter sends `ReserveFor` and `PublishFor` so an older receiver
+cannot silently accept either command without checking the lease.
+
 Size `commitWithin` from the store's admission decision through delivery
 of the id and both possible commit attempts, with margin for contention.
 After that window a pending command expires. A completed command can
@@ -838,6 +872,11 @@ the command requires. Changes to the page, its nodes and the receipt commit
 together. Page deletion cascades to its nodes in the same transaction.
 There is no separate blob collector. Expiry uses the original lease
 deadline to calculate retention, even after a replacement registration.
+
+The rendering row references its epoch until publication, abort or expiry.
+The foreign key preserves the instance identity for cleanup even when a
+replacement has registered. Only owned rows use the epoch's deadline.
+Rendering and fresh rows remain ordered by their own deadline and generation.
 
 Before submission the manager can retry lock contention, serialization
 conflicts, deadlocks and transient connection failures. The adapter checks
@@ -1418,6 +1457,7 @@ unbounded identities, not just the bounded traces below.
 | A publishes G → B claims G → A expires its old candidate | B's state survives. Expiry is stale. |
 | Publish G → expiry commits → claim G | Claim is expired/missing. Page reloads. Reverse the last two events and expiry cannot delete. |
 | Reserve A at key K → reserve B at K → B's cleanup runs | B conflicts and has no token capable of changing A. A can publish and attach. |
+| Reserve under E1 → E1 expires → register E2 → publish with E1 or substitute E2 | The first attempt returns `Lost` and the second returns `Stale`. The original token still permits abort. |
 | G1 expires → G2 publishes at the same key → an old tab tries to claim G1 | The tab reloads. G2 stays fresh for its own page. |
 | Release G1 starts → G1 becomes absent → publish G2 → delayed physical delete of G1 | G2 remains. Both logical and physical deletes are generation-scoped. |
 | Instance A crashes → replacement starts with fresh id B while A's epoch is live | B can register and claim new pages immediately. It cannot take A's owned views. |
@@ -1523,7 +1563,8 @@ the [reference interpreter](../modules/spoonbill/src/test/scala/spoonbill/state/
 [in-memory clients](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/InMemoryStateRepositorySpec.scala)
 and [PostgreSQL clients](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresStateRepositorySpec.scala).
 The [transaction tests](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresStateTransactionSpec.scala)
-delay commits behind a database lock, lose replies, force a receipt update
+hold reservation and publication behind a database lock through lease
+expiry, lose replies, force a receipt update
 to fail and race two edits. They also interleave edits, expiry and recovery
 between the two read statements, and hold the store lock on another
 connection while the client fetches the data. The [failure tests](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresStateFailureSpec.scala)

@@ -32,9 +32,11 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
   extension (repo: PostgresStateRepository) {
     private def queue(command: Command): OperationId = repo.admit(command).fold(e => fail(e.toString), identity)
     private def send(command: Command): Result = repo.commit(repo.queue(command))
+    private def register(instance: InstanceId = InstanceId(UUID.randomUUID())): Lease =
+      repo.send(Register(instance)).asInstanceOf[Registered].lease
     private def claim(): Claimed = {
-      val lease = repo.send(Register(InstanceId(UUID.randomUUID()))).asInstanceOf[Registered].lease
-      val token = repo.send(Reserve(pageKey)).asInstanceOf[Reserved].render
+      val lease = repo.register()
+      val token = repo.send(Reserve(lease, pageKey)).asInstanceOf[Reserved].render
       repo.send(Publish(token, initial, Millis(5))) shouldBe Published(token.page)
       repo.send(Claim(lease, token.page, Discard)).asInstanceOf[Claimed]
     }
@@ -77,13 +79,38 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
       val repo = open(db)
       val claim = repo.claim()
       val edit = repo.queue(Write(claim.owner, claim.revision, Id.TopLevel, Vector[Byte](2)))
-      val pending = repo.queue(Reserve(Qsid.of("device", "other").viewKey))
+      val pending = repo.queue(Reserve(claim.owner.lease, Qsid.of("device", "other").viewKey))
       val executor = Executors.newSingleThreadExecutor()
       try {
         val client = repo.client[Future](ExecutionContext.fromExecutor(executor), ExecutionContext.global)
         blocked(db, repo.store, 10)(client.commit(edit)) shouldBe Rejected(Rejection.Lost)
         blocked(db, repo.store, 30)(client.commit(pending)) shouldBe Rejected(Rejection.Expired)
         Await.result(client.resolve(edit), 5.seconds) shouldBe Rejected(Rejection.Lost)
+      } finally executor.shutdownNow()
+    }
+  }
+
+  it should "fence reservation and publication when a render's lease expires behind the store lock" in {
+    Using.resource(new StateDatabase()) { db =>
+      val repo = open(db)
+      val peer = PostgresStateRepository.open(StateDatabase.source(db.schema), repo.store)
+      val executor = Executors.newSingleThreadExecutor()
+      try {
+        val client = repo.client[Future](ExecutionContext.fromExecutor(executor), ExecutionContext.global)
+        val first = repo.register()
+        val reserve = repo.queue(Reserve(first, pageKey))
+        blocked(db, repo.store, 10)(client.commit(reserve)) shouldBe Rejected(Rejection.Lost)
+        val second = peer.register(first.instance)
+        peer.commit(reserve) shouldBe Rejected(Rejection.Lost)
+
+        db.at(18) // The reservation lasts until 23 and the second lease until 20.
+        val token = peer.send(Reserve(second, pageKey)).asInstanceOf[Reserved].render
+        val publish = peer.queue(Publish(token, initial, Millis(5)))
+        blocked(db, repo.store, 20)(client.commit(publish)) shouldBe Rejected(Rejection.Lost)
+        val third = peer.register(first.instance)
+        peer.commit(publish) shouldBe Rejected(Rejection.Lost)
+        peer.send(Abort(token)) shouldBe Released
+        peer.send(Reserve(third, pageKey)) shouldBe a[Reserved]
       } finally executor.shutdownNow()
     }
   }
@@ -104,8 +131,8 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
 
   it should "use the database wall clock outside the controlled fixture" in {
     Using.resource(new StateDatabase(controlled = false)) { db =>
-      val repo = open(db, limits.copy(commitWithin = Millis(60000)))
-      val op = repo.queue(Reserve(pageKey))
+      val repo = open(db, limits.copy(leaseFor = Millis(60000), commitWithin = Millis(60000)))
+      val op = repo.queue(Reserve(repo.register(), pageKey))
       Using.resource(db.source.getConnection) { connection =>
         Using.resource(connection.prepareStatement(
           """SELECT observed_ms > 0 AND observed_ms <= floor(extract(epoch FROM clock_timestamp()) * 1000)
@@ -199,7 +226,7 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
   "The JDBC client" should "hand both lost replies and successful results to the service executor" in {
     Using.resource(new StateDatabase()) { db =>
       val peer = open(db)
-      val operation = peer.queue(Reserve(pageKey))
+      val operation = peer.queue(Reserve(peer.register(), pageKey))
       val fault = new Fault(db, after = true)
       val work = new ArrayDeque[Runnable]()
       val replies = new ArrayDeque[Runnable]()
@@ -226,7 +253,7 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
     it should s"preserve the outcome off the worker when delivery throws ${error.getClass.getSimpleName}" in {
       Using.resource(new StateDatabase()) { db =>
         val repo = open(db)
-        val operation = repo.queue(Reserve(pageKey))
+        val operation = repo.queue(Reserve(repo.register(), pageKey))
         val work = new ArrayDeque[Runnable]()
         val rejected = ExecutionContext.fromExecutor(_ => throw error)
         val client = repo.client[Future](ExecutionContext.fromExecutor(work.addLast(_)), rejected)
@@ -299,7 +326,7 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
   it should "keep a rejected task from committing later even if the executor retained it" in {
     Using.resource(new StateDatabase()) { db =>
       val repo = open(db)
-      val id = repo.queue(Reserve(pageKey))
+      val id = repo.queue(Reserve(repo.register(), pageKey))
       val retained = new ArrayDeque[Runnable]()
       val worker = ExecutionContext.fromExecutor { task =>
         retained.addLast(task)
@@ -471,7 +498,7 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
   "A pooled connection with an open transaction" should "be refused without committing the earlier work" in {
     Using.resource(new StateDatabase()) { db =>
       val repo = open(db)
-      val op = repo.queue(Reserve(pageKey))
+      val op = repo.queue(Reserve(repo.register(), pageKey))
       val borrowed = proxy(classOf[DataSource], db.source) {
         case ("getConnection", acquire) =>
           val connection = acquire().asInstanceOf[Connection]
@@ -527,7 +554,7 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
       val policy = limits.copy(operations = 2)
       val busy = open(db, policy)
       val quiet = open(db, policy)
-      val request = Reserve(pageKey)
+      val request = Register(InstanceId(UUID.randomUUID()))
       List.fill(2)(busy.queue(request).value) shouldBe List(1L, 2L)
       db.at(policy.commitWithin.value + policy.retryFor.value)
 
@@ -544,7 +571,7 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
     Using.resource(new StateDatabase()) { db =>
       val repo = open(db)
       val other = open(db)
-      val token = other.send(Reserve(pageKey)).asInstanceOf[Reserved].render
+      val token = other.send(Reserve(other.register(), pageKey)).asInstanceOf[Reserved].render
       db.at(5)
       other.expiredCandidates(1) shouldBe List(ExpiryCandidate.Rendering(token, 5))
       repo.expiredCandidates(1) shouldBe empty

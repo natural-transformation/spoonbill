@@ -57,7 +57,7 @@ class PostgresRemoteLeaseSpec extends AnyFlatSpec with Matchers {
         nanoTime = () => now.get())
       try {
         val epoch = await(lease.registration)
-        val token = send(Reserve(Qsid.of("device", "page").viewKey)).asInstanceOf[Reserved].render
+        val token = send(Reserve(epoch, Qsid.of("device", "page").viewKey)).asInstanceOf[Reserved].render
         val initial = Vector[Byte](1)
         send(Publish(token, initial, Millis(50))) shouldBe Published(token.page)
         val claim = send(Claim(epoch, token.page, Retention.Discard)).asInstanceOf[Claimed]

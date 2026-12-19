@@ -52,7 +52,7 @@ class InMemoryStateRepositorySpec extends StorageConformance {
     val b = db.second
     val lease = a.runCommand(Register(InstanceId(new UUID(0, 1)))).asInstanceOf[Registered].lease
     val page = {
-      val token = a.runCommand(Reserve(Qsid.of("device", "page").viewKey)).asInstanceOf[Reserved].render
+      val token = a.runCommand(Reserve(lease, Qsid.of("device", "page").viewKey)).asInstanceOf[Reserved].render
       a.runCommand(Publish(token, original, Millis(4))) shouldBe Published(token.page)
       token.page
     }

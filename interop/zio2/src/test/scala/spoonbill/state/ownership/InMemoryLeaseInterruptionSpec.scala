@@ -11,8 +11,6 @@ import spoonbill.effect.{Effect, Reporter}
 import spoonbill.state.{StateDeserializer, StateSerializer}
 import spoonbill.zio.taskEffectInstance
 import StorageProtocol.*
-import StorageProtocol.Command.*
-import StorageProtocol.Result.*
 import StorageProtocol.Retention.*
 
 final class InMemoryLeaseInterruptionSpec extends AnyFlatSpec with Matchers {
@@ -56,31 +54,30 @@ final class InMemoryLeaseInterruptionSpec extends AnyFlatSpec with Matchers {
   }
 
   "An interrupted claim" should "permit immediate recovery and fence a late finalizer after explicit release" in {
-    val store  = new InMemoryStateRepository(limits, () => 0L)
-    val client = store.client[Task]
-    def send(command: Command): Result = run(client.admit(command).flatMap(id => client.commit(id.toOption.get)))
-    val token = send(Reserve(Qsid.of("zio", "page").viewKey)).asInstanceOf[Reserved].render
-    send(Publish(token, Vector[Byte](1), Millis(5))) shouldBe Published(token.page)
+    val store   = new InMemoryStateRepository(limits, () => 0L)
+    val key     = Qsid.of("zio", "page").viewKey
     val keep    = KeepFor(Millis(5))
     val service = InMemoryLease
       .open[Task](store, InMemoryLease.Settings(Millis(3), 4), timer, reporter = Reporter.PrintReporter)
       .toOption.get
     try run(ZIO.scoped {
       for {
+        rendered <- service.renderLoaded(key, Millis(5))(ZIO.succeed(1.toByte))((page, _) => ZIO.succeed(page))
+        page = rendered.toOption.get
         local    <- FiberRef.make("default")
         entered  <- Promise.make[Nothing, String]
         released <- Promise.make[Nothing, String]
-        first <- (local.set("claim") *> service.claim[Unit](token.page, keep) { view =>
+        first <- (local.set("claim") *> service.claim[Unit](page, keep) { view =>
           view.manager.write(Id.TopLevel, 2.toByte) *> local.get.flatMap(entered.succeed(_)) *> ZIO.never
         }).fork
         claimContext <- entered.await
         firstExit    <- first.interrupt
-        second <- (local.set("recovery") *> service.recover[Unit](token.page, Discard) { view =>
+        second <- (local.set("recovery") *> service.recover[Unit](page, Discard) { view =>
           view.release(keep) *> local.get.flatMap(released.succeed(_)) *> ZIO.never
         }).fork
         recoveryContext <- released.await
         // Interrupt only once a successor owns the same page. The old fallback would discard it.
-        result <- service.recover(token.page, Discard) { view =>
+        result <- service.recover(page, Discard) { view =>
           for {
             secondExit <- second.interrupt
             live       <- view.live

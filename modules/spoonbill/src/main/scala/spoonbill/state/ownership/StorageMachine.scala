@@ -200,12 +200,13 @@ private[ownership] object StorageMachine {
       case Register(instance) => register(instance, id)
       case Renew(lease)       => renew(lease)
 
-      case Reserve(key) =>
-        if (pages.contains(key)) reject(Rejection.Conflict)
+      case Reserve(lease, key) =>
+        if (!live(lease)) reject(Rejection.Lost)
+        else if (pages.contains(key)) reject(Rejection.Conflict)
         else if (lastGeneration == Long.MaxValue || index.unclaimed >= limits.unclaimed) reject(Rejection.Capacity)
         else {
           val page   = PageRef(store, key, lastGeneration + 1)
-          val render = RenderToken(page, id)
+          val render = RenderToken(page, id, lease)
           val row    = Rendering(render, now + limits.renderFor.value)
           copy(lastGeneration = page.generation).put(key, row, Reserved(render))
         }
@@ -226,7 +227,8 @@ private[ownership] object StorageMachine {
     }
 
     def renderRejection(render: RenderToken): Option[Rejection] =
-      pages.get(render.page.key) match {
+      if (!live(render.lease)) Some(Rejection.Lost)
+      else pages.get(render.page.key) match {
         case Some(Rendering(`render`, deadline)) => Option.when(now >= deadline)(Rejection.Expired)
         case _                                   => Some(Rejection.Stale)
       }

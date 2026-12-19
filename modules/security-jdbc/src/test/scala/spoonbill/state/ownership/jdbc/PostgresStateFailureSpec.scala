@@ -8,12 +8,18 @@ import org.scalatest.matchers.should.Matchers
 import scala.util.Using
 import spoonbill.Qsid
 import spoonbill.security.jdbc.JdbcIsolation
-import spoonbill.state.ownership.StorageProtocol.{Command, Limits, Millis, Result}
+import spoonbill.state.ownership.StorageProtocol.{Command, InstanceId, Limits, Millis, OperationId, Result}
 import PostgresStateRepository.{Failure, Missing, create, open}
 import StateDatabase.proxy
 
 final class PostgresStateFailureSpec extends AnyFlatSpec with Matchers {
   private val limits = Limits(Millis(10), Millis(5), Millis(30), Millis(60), 2, 2, 2, 16, 5, 64)
+
+  private def queueReserve(repo: PostgresStateRepository): OperationId = {
+    val registration = repo.admit(Command.Register(InstanceId(java.util.UUID.randomUUID()))).toOption.get
+    val lease = repo.commit(registration).asInstanceOf[Result.Registered].lease
+    repo.admit(Command.Reserve(lease, Qsid.of("device", "page").viewKey)).toOption.get
+  }
 
   private def refused(state: String)(call: => Any): Unit = {
     val failure = intercept[Failure](call)
@@ -68,7 +74,7 @@ final class PostgresStateFailureSpec extends AnyFlatSpec with Matchers {
   "A decoding failure after commit" should "stay unresolved even with the SQL state of a refusal" in {
     Using.resource(new StateDatabase()) { db =>
       val repo = open(db.source, create(db.source, limits))
-      val op = repo.admit(Command.Reserve(Qsid.of("device", "page").viewKey)).toOption.get
+      val op = queueReserve(repo)
       val armed = new AtomicBoolean()
       val source = proxy(classOf[DataSource], db.source) {
         case ("getConnection", acquire) => proxy(classOf[Connection], acquire().asInstanceOf[Connection]) {
@@ -100,7 +106,7 @@ final class PostgresStateFailureSpec extends AnyFlatSpec with Matchers {
         }
         val repo = open(source, create(source, limits))
         db.at(10)
-        val op = repo.admit(Command.Reserve(Qsid.of("device", "view").viewKey)).toOption.get
+        val op = queueReserve(repo)
         db.at(9)
         refused("P0001")(repo.commit(op))
         db.at(10)

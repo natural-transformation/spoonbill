@@ -160,6 +160,7 @@ private[spoonbill] object PostgresStateRepository {
       query.setLong(8, value.generation)
     }
     def render(value: RenderToken): Unit = {
+      lease(value.lease)
       page(value.page)
       query.setLong(9, value.reservation.value)
     }
@@ -180,14 +181,17 @@ private[spoonbill] object PostgresStateRepository {
       case Renew(value) =>
         lease(value)
         "Renew"
-      case Reserve(key) =>
+      // Old schemas do not check leases on Reserve or Publish. Use new
+      // commands so an old receiver cannot silently accept an unfenced edit.
+      case Reserve(instance, key) =>
+        lease(instance)
         query.setString(7, key.value)
-        "Reserve"
+        "ReserveFor"
       case Publish(token, bytes, freshFor) =>
         render(token)
         query.setBytes(13, bytes.toArray)
         query.setLong(14, freshFor.value)
-        "Publish"
+        "PublishFor"
       case Abort(token) =>
         render(token)
         "Abort"
@@ -329,8 +333,9 @@ private[spoonbill] final class PostgresStateRepository private (
   private def instance(rows: ResultSet): InstanceId = InstanceId(rows.getObject("instance_id", classOf[UUID]))
   private def page(rows: ResultSet): PageRef =
     PageRef(store, ViewKey.parse(rows.getString("view_key")).get, rows.getLong("generation"))
+  private def lease(rows: ResultSet): Lease = Lease(store, instance(rows), rows.getLong("epoch"))
   private def owner(rows: ResultSet, acquisition: Long): Owner =
-    Owner(page(rows), Lease(store, instance(rows), rows.getLong("epoch")), acquisition)
+    Owner(page(rows), lease(rows), acquisition)
   private def revision(rows: ResultSet): Long = {
     val value = rows.getLong("revision")
     require(value > 0)
@@ -348,7 +353,7 @@ private[spoonbill] final class PostgresStateRepository private (
           val result = rows.getString("outcome") match {
             case "Registered" => Result.Registered(Lease(store, instance(rows), id.value))
             case "Renewed"    => Result.Renewed
-            case "Reserved"   => Result.Reserved(RenderToken(page(rows), id))
+            case "Reserved"   => Result.Reserved(RenderToken(page(rows), id, lease(rows)))
             case "Published"  => Result.Published(page(rows))
             case "Claimed"    => Result.Claimed(owner(rows, id.value), revision(rows))
             case "Changed"    => Result.Changed(revision(rows))
@@ -434,7 +439,7 @@ private[spoonbill] final class PostgresStateRepository private (
             require(deadline > 0)
             due += (rows.getString("phase") match {
               case "Rendering" =>
-                val token = RenderToken(page(rows), OperationId(store, rows.getLong("reservation")))
+                val token = RenderToken(page(rows), OperationId(store, rows.getLong("reservation")), lease(rows))
                 ExpiryCandidate.Rendering(token, deadline)
               case "Fresh" => ExpiryCandidate.Fresh(page(rows), deadline)
               case "Owned" =>

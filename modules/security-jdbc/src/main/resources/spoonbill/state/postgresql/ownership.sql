@@ -41,7 +41,7 @@ CREATE TABLE spoonbill_state_page (
   CHECK ((phase = 'Rendering') = (reservation IS NOT NULL)),
   CHECK ((phase IN ('Owned', 'Retained')) = (revision IS NOT NULL)),
   CHECK ((phase = 'Owned') = (deadline IS NULL)),
-  CHECK ((phase = 'Owned') = (epoch IS NOT NULL)),
+  CHECK ((phase IN ('Rendering', 'Owned')) = (epoch IS NOT NULL)),
   CHECK ((phase = 'Owned') = (acquisition IS NOT NULL)),
   CHECK ((phase = 'Owned') = (keep_ms IS NOT NULL))
 );
@@ -191,7 +191,8 @@ BEGIN
     ELSIF (SELECT count(*) FROM spoonbill_state_epoch WHERE store_id = sid AND deadline > t) >= s.max_instances THEN
       o.outcome := 'Capacity';
     ELSE
-      -- Unswept views still need the old epoch's exact crash deadline.
+      -- Unswept owners need the crash deadline. Reservations still need
+      -- the epoch identity for exact abort and expiry after lease loss.
       DELETE FROM spoonbill_state_epoch ex WHERE ex.store_id = sid AND ex.deadline <= t
         AND NOT EXISTS (SELECT FROM spoonbill_state_page pg WHERE pg.store_id = sid AND pg.epoch = ex.epoch);
       INSERT INTO spoonbill_state_epoch VALUES (sid, op, o.instance_id, t + s.lease_for);
@@ -204,8 +205,10 @@ BEGIN
     ELSE
       o.outcome := 'Lost';
     END IF;
-  ELSIF o.action = 'Reserve' THEN
-    IF p.generation IS NOT NULL THEN
+  ELSIF o.action = 'ReserveFor' THEN
+    IF NOT live THEN
+      o.outcome := 'Lost';
+    ELSIF p.generation IS NOT NULL THEN
       o.outcome := 'Conflict';
     ELSIF s.last_generation = 9223372036854775807 OR
           (SELECT count(*) FROM spoonbill_state_page WHERE store_id = sid AND phase IN ('Rendering', 'Fresh'))
@@ -214,12 +217,15 @@ BEGIN
     ELSE
       o.generation := s.last_generation + 1;
       UPDATE spoonbill_state_store SET last_generation = o.generation WHERE store_id = sid;
-      INSERT INTO spoonbill_state_page (store_id, view_key, generation, phase, reservation, deadline)
-        VALUES (sid, o.view_key, o.generation, 'Rendering', op, t + s.render_for);
+      INSERT INTO spoonbill_state_page (store_id, view_key, generation, phase, reservation, epoch, deadline)
+        VALUES (sid, o.view_key, o.generation, 'Rendering', op, e.epoch, t + s.render_for);
       o.outcome := 'Reserved';
     END IF;
-  ELSIF o.action IN ('Publish', 'Abort') THEN
-    IF NOT same_page OR p.phase <> 'Rendering' OR p.reservation IS DISTINCT FROM o.reservation THEN
+  ELSIF o.action IN ('PublishFor', 'Abort') THEN
+    IF o.action = 'PublishFor' AND NOT live THEN
+      o.outcome := 'Lost';
+    ELSIF NOT same_page OR p.phase <> 'Rendering' OR p.reservation IS DISTINCT FROM o.reservation
+          OR p.epoch IS DISTINCT FROM e.epoch THEN
       o.outcome := 'Stale';
     ELSIF o.action = 'Abort' THEN
       DELETE FROM spoonbill_state_page WHERE store_id = sid AND view_key = o.view_key;
@@ -227,7 +233,7 @@ BEGIN
     ELSIF t >= p.deadline THEN
       o.outcome := 'Expired';
     ELSE
-      UPDATE spoonbill_state_page SET phase = 'Fresh', reservation = NULL, deadline = t + o.duration_ms
+      UPDATE spoonbill_state_page SET phase = 'Fresh', reservation = NULL, epoch = NULL, deadline = t + o.duration_ms
         WHERE store_id = sid AND view_key = o.view_key;
       INSERT INTO spoonbill_state_node VALUES (sid, o.view_key, '1', o.payload);
       o.outcome := 'Published';
@@ -287,7 +293,7 @@ BEGIN
     END IF;
   ELSIF o.action IN ('ExpireRendering', 'ExpireFresh', 'ExpireRetained') THEN
     IF same_page AND o.action = ('Expire' || p.phase) AND p.deadline = o.candidate_deadline AND p.deadline <= t
-       AND (p.phase <> 'Rendering' OR p.reservation = o.reservation)
+       AND (p.phase <> 'Rendering' OR (p.reservation = o.reservation AND p.epoch = e.epoch))
        AND (p.phase <> 'Retained' OR p.revision = o.revision) THEN
       DELETE FROM spoonbill_state_page WHERE store_id = sid AND view_key = o.view_key;
       o.outcome := 'Released';
@@ -346,6 +352,6 @@ RETURNS TABLE (phase text, view_key text, generation bigint, reservation bigint,
   JOIN spoonbill_state_store s ON s.store_id = p.store_id
   LEFT JOIN spoonbill_state_epoch e ON e.store_id = p.store_id AND e.epoch = p.epoch
   WHERE p.store_id = sid AND coalesce(p.deadline, e.deadline) <= s.observed_ms
-  ORDER BY coalesce(p.deadline, e.deadline), coalesce(-p.epoch, p.generation), p.view_key
+  ORDER BY coalesce(p.deadline, e.deadline), CASE WHEN p.phase = 'Owned' THEN -p.epoch ELSE p.generation END, p.view_key
   LIMIT batch
 $$;
