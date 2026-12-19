@@ -226,11 +226,13 @@ private[ownership] object StorageMachine {
       case Expire(candidate) => expire(candidate)
     }
 
-    def renderRejection(render: RenderToken): Option[Rejection] =
+    def renderRejection(render: RenderToken, published: Boolean = false): Option[Rejection] =
       if (!live(render.lease)) Some(Rejection.Lost)
       else pages.get(render.page.key) match {
-        case Some(Rendering(`render`, deadline)) => Option.when(now >= deadline)(Rejection.Expired)
-        case _                                   => Some(Rejection.Stale)
+        case Some(Rendering(`render`, deadline)) if !published => Option.when(now >= deadline)(Rejection.Expired)
+        case Some(Fresh(page, deadline, _)) if published && page == render.page =>
+          Option.when(now >= deadline)(Rejection.Expired)
+        case _ => Some(Rejection.Stale)
       }
 
     def publish(render: RenderToken, state: Vector[Byte], freshFor: Millis): (State, Result) =

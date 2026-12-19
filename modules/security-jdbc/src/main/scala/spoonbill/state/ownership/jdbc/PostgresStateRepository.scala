@@ -13,7 +13,7 @@ import scala.util.control.NonFatal
 import spoonbill.core.security.ViewKey
 import spoonbill.effect.Effect
 import spoonbill.security.jdbc.{JdbcIsolation, JdbcTransactions}
-import spoonbill.state.ownership.StateRepository
+import spoonbill.state.ownership.{RenderRepository, StateRepository}
 import spoonbill.state.ownership.StorageProtocol.*
 
 private[spoonbill] object PostgresStateRepository {
@@ -23,10 +23,14 @@ private[spoonbill] object PostgresStateRepository {
   final class Failure(val store: StoreId, val unresolved: Boolean, cause: Throwable)
       extends RuntimeException(if (unresolved) "Unresolved state transaction" else "State transaction failed", cause)
       with StateRepository.CallFailure {
-    // The store clock refused the sample or the namespace row disappeared.
+    // The receiver refused a command or clock sample, the namespace
+    // disappeared, or the database lacks a required protocol function.
     override def invalidatesLease: Boolean = cause match {
-      case sql: SQLException => sql.getSQLState == "P0001" || sql.getSQLState == "P0002"
-      case _                 => false
+      case sql: SQLException => sql.getSQLState match {
+        case "P0001" | "P0002" | "42883" => true
+        case _ => false
+      }
+      case _ => false
     }
 
     // Retry lock contention, transaction conflicts and interrupted connections.
@@ -122,8 +126,14 @@ private[spoonbill] object PostgresStateRepository {
     }
   }
 
+  // Resolve the versioned signature in the same statement as the limits.
+  // An old schema fails before registration, even for an empty namespace.
+  private val openSql = """SELECT *,
+    'spoonbill_state_render_v1(uuid,text,bigint,uuid,bigint,bigint,boolean)'::regprocedure
+    FROM spoonbill_state_store WHERE store_id = ?"""
+
   def open(source: DataSource, store: StoreId): PostgresStateRepository =
-    statement(source, store, "SELECT * FROM spoonbill_state_store WHERE store_id = ?") { query =>
+    statement(source, store, openSql) { query =>
       results(query) { rows =>
         if (!rows.next()) throw new Missing(store)
         val limits = Limits(
@@ -253,7 +263,7 @@ private[spoonbill] final class PostgresStateRepository private (
   source: DataSource,
   val store: StoreId,
   val limits: Limits
-) extends StateRepository[[A] =>> A] { self =>
+) extends RenderRepository { self =>
   import PostgresStateRepository.*
 
   /** Supply a dedicated JDBC pool and a separate asynchronous service executor.
@@ -374,6 +384,24 @@ private[spoonbill] final class PostgresStateRepository private (
     query.setLong(5, owner.lease.epoch)
     query.setLong(6, owner.acquisition)
   }
+
+  def renderRejection(token: RenderToken, published: Boolean): Option[Rejection] =
+    if (token.lease.store != store) Some(Rejection.Lost)
+    else statement(source, store, "SELECT spoonbill_state_render_v1(?, ?, ?, ?, ?, ?, ?)") { query =>
+      query.setString(2, token.page.key.value)
+      query.setLong(3, token.page.generation)
+      query.setObject(4, token.lease.instance.value)
+      query.setLong(5, token.lease.epoch)
+      query.setLong(6, token.reservation.value)
+      query.setBoolean(7, published)
+      results(query) { rows =>
+        require(rows.next())
+        rows.getString(1) match {
+          case "Ready" => None
+          case reason  => Some(Rejection.valueOf(reason))
+        }
+      }
+    }
 
   def read(owner: Owner, cachedRevision: Option[Long]): ReadResult =
     if (owner.page.store != store || owner.lease.store != store) ReadResult.Lost

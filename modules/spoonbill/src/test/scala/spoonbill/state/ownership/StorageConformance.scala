@@ -12,7 +12,7 @@ import StorageProtocol.Result.*
 import StorageProtocol.Retention.*
 
 private[ownership] object StorageConformance {
-  type Repository = StateRepository[[A] =>> A]
+  type Repository = RenderRepository
 
   /** Two independent clients of one empty store. Only the store clock moves, starting at zero. */
   trait Store {
@@ -121,6 +121,60 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
     db.first.send(Abort(token)) shouldBe Released
     db.first.commit(conflict) shouldBe Rejected(Rejection.Conflict)
     db.second.reserve(lease).page should not be token.page
+  }
+
+  "A render check" should "require the exact reservation before publication and a fresh generation afterwards" in {
+    val db     = open(limits)
+    val repo   = db.first
+    val peer   = db.second
+    val lease  = repo.register()
+    val token  = repo.reserve(lease)
+    val next   = peer.register(InstanceId(new UUID(0, 2)))
+    val second = peer.reserve(next, other)
+    // Same instance, epoch, key, generation and reservation id in a different store.
+    val beside  = open(limits).first
+    val foreign = beside.reserve(beside.register())
+
+    peer.renderRejection(token, published = false) shouldBe None
+    peer.renderRejection(token, published = true) shouldBe Some(Rejection.Stale)
+    peer.renderRejection(foreign, published = false) shouldBe Some(Rejection.Lost)
+    val wrongInstance = token.copy(lease = lease.copy(instance = next.instance))
+    peer.renderRejection(wrongInstance, published = false) shouldBe Some(Rejection.Lost)
+    peer.renderRejection(token.copy(lease = next), published = false) shouldBe Some(Rejection.Stale)
+    peer.renderRejection(token.copy(reservation = second.reservation), published = false) shouldBe Some(Rejection.Stale)
+
+    repo.send(Publish(token, initial, Millis(5))) shouldBe Published(token.page)
+    peer.renderRejection(token, published = false) shouldBe Some(Rejection.Stale)
+    peer.renderRejection(token, published = true) shouldBe None
+    peer.renderRejection(foreign, published = true) shouldBe Some(Rejection.Lost)
+    val (owner, _) = claimed(peer.send(Claim(next, token.page, Discard)))
+    repo.renderRejection(token, published = true) shouldBe Some(Rejection.Stale)
+    peer.send(Release(owner, Discard)) shouldBe Released
+    val replacement = peer.reserve(next)
+    peer.send(Publish(replacement, initial, Millis(5))) shouldBe Published(replacement.page)
+    repo.renderRejection(token, published = true) shouldBe Some(Rejection.Stale)
+    repo.renderRejection(replacement, published = true) shouldBe None
+  }
+
+  it should "expire at the setup, freshness and renderer lease deadlines" in {
+    val db      = open(limits)
+    val lease   = db.first.register()
+    val pending = db.first.reserve(lease)
+    val fresh   = db.first.reserve(lease, other)
+    db.first.send(Publish(fresh, initial, Millis(5))) shouldBe Published(fresh.page)
+    db.at(4)
+    db.second.renderRejection(pending, published = false) shouldBe None
+    db.second.renderRejection(fresh, published = true) shouldBe None
+    db.at(5)
+    db.second.renderRejection(pending, published = false) shouldBe Some(Rejection.Expired)
+    db.second.renderRejection(fresh, published = true) shouldBe Some(Rejection.Expired)
+    db.second.send(Abort(pending)) shouldBe Released
+
+    db.at(8)
+    val later = db.first.reserve(lease)
+    db.first.send(Publish(later, initial, Millis(5))) shouldBe Published(later.page)
+    db.at(10) // The page remains fresh until 13, but the renderer's lease ends at 10.
+    db.second.renderRejection(later, published = true) shouldBe Some(Rejection.Lost)
   }
 
   "A render reservation" should "survive contention, late abort and stale expiry after another service claims it" in {

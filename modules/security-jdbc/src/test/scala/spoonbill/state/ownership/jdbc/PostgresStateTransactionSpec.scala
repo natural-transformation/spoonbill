@@ -146,6 +146,54 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  "A render check" should "sample setup, freshness and lease deadlines after waiting for the store lock" in {
+    Using.resource(new StateDatabase()) { db =>
+      val repo = open(db)
+      val lease = repo.register()
+      val token = repo.send(Reserve(lease, pageKey)).asInstanceOf[Reserved].render
+      val executor = Executors.newSingleThreadExecutor()
+      try {
+        given ExecutionContext = ExecutionContext.fromExecutor(executor)
+        blocked(db, repo.store, 5)(Future(repo.renderRejection(token, published = false))) shouldBe
+          Some(Rejection.Expired)
+        repo.send(Abort(token)) shouldBe Released
+        val fresh = repo.send(Reserve(lease, pageKey)).asInstanceOf[Reserved].render
+        repo.send(Publish(fresh, initial, Millis(2))) shouldBe Published(fresh.page)
+        blocked(db, repo.store, 7)(Future(repo.renderRejection(fresh, published = true))) shouldBe
+          Some(Rejection.Expired)
+        val other = repo.send(Reserve(lease, Qsid.of("device", "other").viewKey)).asInstanceOf[Reserved].render
+        repo.send(Publish(other, initial, Millis(5))) shouldBe Published(other.page)
+        blocked(db, repo.store, 10)(Future(repo.renderRejection(other, published = true))) shouldBe
+          Some(Rejection.Lost)
+        repo.renderRejection(token, published = false) shouldBe Some(Rejection.Lost)
+      } finally executor.shutdownNow()
+    }
+  }
+
+  it should "invalidate the lease on a clock regression, and refuse a receiver missing the render protocol" in {
+    Using.resource(new StateDatabase()) { db =>
+      val repo = open(db)
+      val token = repo.send(Reserve(repo.register(), pageKey)).asInstanceOf[Reserved].render
+      def refused(state: String)(call: => Any): Unit = {
+        val failure = intercept[PostgresStateRepository.Failure](call)
+        failure.unresolved shouldBe false
+        failure.invalidatesLease shouldBe true
+        failure.getCause.asInstanceOf[SQLException].getSQLState shouldBe state
+      }
+      db.at(2)
+      repo.renderRejection(token, published = false) shouldBe None
+      db.at(1)
+      refused("P0001")(repo.renderRejection(token, published = false))
+      db.at(2)
+      // Simulate the prior schema, including an already-open client.
+      Using.resource(db.source.getConnection) { connection =>
+        Using.resource(connection.createStatement())(_.executeUpdate("DROP FUNCTION spoonbill_state_render_v1"))
+      }
+      refused("42883")(PostgresStateRepository.open(db.source, repo.store))
+      refused("42883")(repo.renderRejection(token, published = false))
+    }
+  }
+
   // Interleave another client's work after the short clock/owner check.
   // The actual transfer must finish while that other client holds the lock.
   private def transfer[A](db: StateDatabase, store: StoreId)(between: => Unit)(

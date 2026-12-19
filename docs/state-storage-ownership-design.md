@@ -3,7 +3,9 @@
 **Implementation status.** The [repository contract](#repository-contract)
 has [in-memory](#in-memory-repository) and [PostgreSQL](#postgresql-repository)
 implementations. Both stores [check the render lease](#render-reservations)
-at reservation and publication. A private [remote state manager](#remote-state-manager)
+at reservation and publication. A private [remote renderer](#remote-render-supervision)
+supervises those operations and sweeps expired rows.
+A private [remote state manager](#remote-state-manager)
 handles uncertain node edits. A [remote lease](#remote-lease-supervision)
 can fence all its managers together. The [remote ownership supervisor](#remote-acquisition-and-release)
 tracks claims and releases even after cancellation and supervises
@@ -397,9 +399,8 @@ a published page or a later reservation at the same key. The in-memory
 service uses the same decisions directly so local publication and abort
 still work when no receipt slots remain.
 
-The remote service still needs to supervise rendering, including cancellation
-before the reserve reply, rechecking eligibility around application code
-and withholding the buffered response until publication is confirmed.
+The [remote renderer](#remote-render-supervision) checks current eligibility
+around application work. The public service still uses the original factory.
 
 ### Retry, failure, cancellation, and cache rules
 
@@ -595,6 +596,73 @@ and an independent timer. Reserve database connections for control work
 apart from ordinary page traffic, using the same store id. Keep the
 timer and executors available through shutdown. Resource separation
 cannot avoid contention for the store row lock or a full receipt window.
+
+## Remote render supervision
+
+Install one [RemoteRender](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/RemoteRender.scala)
+per remote lease. The render worker uses a synchronous `RenderRepository`.
+Give cleanup a separate worker and client of the same namespace. Both need
+bounded asynchronous executors and available connections independent of
+renewal, view acquisition and release. A worker must enqueue or explicitly
+refuse a task. Keep the cleanup worker available while stopping the lease,
+then drain outstanding calls before closing the pools.
+
+`renderLoaded` reserves the key before invoking the loader. It checks
+the exact token with the store before loading, before encoding and before
+building the document. Application work stays on the caller's effect.
+The codec's output is copied before the builder runs. Use immutable state
+and buffer the response. Publication checks the lease and token at commit.
+Even a successful receipt may arrive after expiry or another host's claim,
+so the worker also checks that the exact generation is still fresh and the
+renderer still has a live lease. Only then can the caller receive the
+response. A later expiry can still require a reload at attach.
+
+With PostgreSQL, a successful render without retries uses eight statements
+on the render worker. Reservation and publication each take an admission
+and a commit. The other four statements check eligibility before the
+loader, codec and builder and after publication. All eight lock the store
+row and sample the clock. Include network latency and contention with
+renewal when measuring page load time before choosing deployment defaults.
+
+The [render state machine](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/RemoteRenderMachine.scala)
+records each submission before the worker calls commit. A transient read
+or admission can retry once. A failed commit or cancellation can retry
+once with its original id. These retries never repeat application work.
+After a second commit failure or an unresolved receipt, the request fails
+and cleanup runs independently. No unconfirmed response is returned.
+
+| Phase when cancellation, timeout or shutdown wins | Cleanup on the independent worker |
+| --- | --- |
+| Before submitting the reservation | No page change is possible. Any pending admission expires. |
+| Waiting for the reservation result | Cancel that id. If commit won, verify the returned reservation identity and abort that token. |
+| Holding a reservation, including during load, encode and build | Abort the exact token. |
+| Waiting for the publication result | Cancel that id. Preserve a confirmed publication. If cancellation fails, still attempt an exact abort, which is stale after publication. |
+| Publication confirmed | Leave the fresh page available for claim or expiry. |
+
+`maxRenders` bounds active renders and each worker queue, including stale
+tasks waiting to run. The monotonic `renderWithin` budget starts before
+queueing and must fit within `commitWithin + retryFor`. Every lease check
+and maintenance tick expires overdue slots, wakes storage waiters and
+revokes further work. A callback already running may outlive that budget.
+The host remains responsible for cancelling a stuck application effect.
+An ordinary render timeout leaves other views live because both rendering
+and fresh rows expire independently of renewal. Even a late receipt that
+proves lease loss stops the epoch.
+
+Closing a render frees its active slot immediately, even while its abort
+is queued. A burst of cancellations can fill the cleanup queue. If an
+abort cannot be queued, the reservation can occupy one of the store's
+`unclaimed` places until a sweep after its setup deadline. Allow for
+that backlog when sizing `maxRenders` and `unclaimed`.
+
+On each lease tick, schedule at most one sweep of up to `sweepLimit`
+due rows. A queued or running sweep skips subsequent ticks. Allow one
+additional queue place on the cleanup executor for this task. Stop taking
+new hints on shutdown. Each expiry commit rechecks the exact candidate.
+An unavailable worker or full receipt window can delay cleanup. Report
+failures and let a later sweep on this or another instance reclaim the
+expired row. For progress, keep at least one healthy sweeper running and
+allow enough receipt capacity for sweeps and renewal.
 
 ## Remote acquisition and release
 
@@ -813,11 +881,20 @@ two statements. Budget for pool checkout, scheduling, network transfer and
 reply delivery as well. A statement timeout alone cannot reliably interrupt
 a server blocked sending results to a stalled client.
 
-The internal schema now requires an epoch on rendering rows. For an
+The internal schema requires an epoch on rendering rows and the
+`spoonbill_state_render_v1` eligibility function. For an
 earlier development installation, drain the old clients and provision a
 fresh schema and store id. There is no in-place upgrade for that prototype.
 The adapter sends `ReserveFor` and `PublishFor` so an older receiver
 cannot silently accept either command without checking the lease.
+
+`open` resolves the versioned function signature in the same statement
+that loads the limits. An incompatible receiver fails before registration.
+If the function disappears at runtime (`42883`), the store reports an
+invalid clock or command (`P0001`), or the namespace disappears (`P0002`),
+the render supervisor stops the epoch. This can disconnect other views.
+The two `P0001` cases share a code, so interpreting that code as a failure
+of one render could leave the service relying on an invalid clock.
 
 Size `commitWithin` from the store's admission decision through delivery
 of the id and both possible commit attempts, with margin for contention.
@@ -1558,7 +1635,9 @@ checks repeated field names, UTF-8 text and changes to the original buffer.
 ## Verification and delivery plan
 
 The [repository conformance cases](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/StorageConformance.scala)
-use two clients and a controlled store clock. They run against
+use two clients and a controlled store clock. They check eligibility on
+both sides of publication, after key reuse and at the setup, freshness
+and lease deadlines. They run against
 the [reference interpreter](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/StorageMachineSpec.scala),
 [in-memory clients](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/InMemoryStateRepositorySpec.scala)
 and [PostgreSQL clients](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresStateRepositorySpec.scala).
@@ -1581,11 +1660,21 @@ blocks a serializer and an ordinary connection checkout together. It
 checks the owned row beyond its original deadline and releases the exact
 owner before unblocking either worker.
 
+The [render histories](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/RemoteRenderMachineSpec.scala)
+check the cleanup obligation at each phase. The [worker tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/RemoteRenderSpec.scala)
+hold application callbacks, replay refused tasks and advance time on
+either side of a storage decision. The [PostgreSQL render tests](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresRemoteRenderSpec.scala)
+lose both reservation and publication replies, check a peer's exact root
+bytes and suppress delivery after expiry. The transaction tests also
+remove the eligibility function and check both new and open clients.
+
 The [ownership histories](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/RemoteOwnershipMachineSpec.scala)
 exercise competing commit and cancellation answers. The [worker tests](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/RemoteOwnershipSpec.scala)
 check refusal, receipt replay, capacity and deadline boundaries.
 The [cancellation cases](../misc/remote-state-manager-tests/RemoteOwnershipCancellationChecks.scala)
-run before dispatch, with a claim reply blocked, with cancellation or replay
+interrupt renders during loading and building, with a reservation reply
+blocked and on either side of publication. They also cancel views
+before dispatch, with a claim reply blocked, with cancellation or replay
 holding the last cleanup permit and during setup on Cats Effect 2 and 3, Monix
 and ZIO 2. They also interrupt a writer after commit while leaving the
 view open. The [component tests](../modules/spoonbill/src/test/scala/spoonbill/internal/RemoteComponentCleanupSpec.scala)

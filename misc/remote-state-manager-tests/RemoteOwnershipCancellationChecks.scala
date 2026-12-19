@@ -7,7 +7,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.Qsid
-import spoonbill.effect.Effect
+import spoonbill.effect.{Effect, Reporter}
 import StorageProtocol.*
 import StorageProtocol.Command.*
 import StorageProtocol.Result.*
@@ -19,6 +19,130 @@ abstract class RemoteOwnershipCancellationChecks[F[_]] extends AnyFlatSpec with 
 
   private def await[A](future: Future[A]): A = Await.result(future, 30.seconds)
   private def runTask[A](task: F[A]): A = await(effect.toFuture(task))
+  private def worker() = ExecutionContext.fromExecutorService(Executors.newSingleThreadExecutor())
+
+  private class BlockingRepository(store: InMemoryStateRepository) extends RenderRepository {
+    private val backend = store.client[Future]
+    def limits = store.limits
+    def admit(command: Command) = await(backend.admit(command))
+    def cancel(id: OperationId) = await(backend.cancel(id))
+    def resolve(id: OperationId) = await(backend.resolve(id))
+    def read(owner: Owner, revision: Option[Long]) = await(backend.read(owner, revision))
+    def expiredCandidates(limit: Int) = await(backend.expiredCandidates(limit))
+    def commit(id: OperationId): Result = await(backend.commit(id))
+    def renderRejection(token: RenderToken, published: Boolean) = store.renderRejection(token, published)
+  }
+
+  for (phase <- List("before the reserve reply", "during load", "during build",
+                     "before the publish commit", "before the publish reply")) {
+    "Cancelling a remote render" should s"settle the exact reservation $phase" in {
+      val policy = Limits(Millis(100), Millis(50), Millis(20), Millis(30), 1, 1, 1, 16, 1, 16)
+      val store = new InMemoryStateRepository(policy, () => 0L)
+      val pageKey = Qsid.of("device", "page").viewKey
+      val reserved = Promise[RenderToken]()
+      val publishing = Promise[OperationId]()
+      val paused = Promise[Unit]()
+      val resume = Promise[Unit]()
+      val cancelled = Promise[(OperationId, Result)]()
+      val aborted = Promise[Unit]()
+      val loaded = Promise[Unit]()
+      val built = Promise[Unit]()
+      val delivered = Promise[Unit]()
+
+      def hold(): Unit = {
+        paused.success(())
+        Await.result(resume.future, 90.seconds)
+      }
+      val primary = new BlockingRepository(store) {
+        override def admit(command: Command) = {
+          val ticket = super.admit(command)
+          if (command.isInstanceOf[Publish]) ticket.foreach(publishing.success)
+          ticket
+        }
+        override def commit(id: OperationId): Result = {
+          if (phase == "before the publish commit" && publishing.isCompleted) hold()
+          val result = super.commit(id)
+          result match {
+            case Reserved(token) =>
+              reserved.success(token)
+              if (phase == "before the reserve reply") hold()
+            case Published(_) if phase == "before the publish reply" => hold()
+            case _ => ()
+          }
+          result
+        }
+      }
+      val cleanup = new BlockingRepository(store) {
+        override def cancel(id: OperationId) = {
+          val result = super.cancel(id)
+          cancelled.success(id -> result)
+          result
+        }
+        override def commit(id: OperationId): Result = {
+          val result = super.commit(id)
+          if (result == Released) aborted.success(())
+          result
+        }
+      }
+      val control = worker()
+      val rendering = worker()
+      val retiring = worker()
+      val timer = new InMemoryLease.Timer {
+        def every(period: Millis)(tick: () => Unit): () => Unit = () => ()
+      }
+      val lease = RemoteLease.start(new BlockingRepository(store), RemoteLease.Settings(Millis(5), Millis(5)),
+        timer, control, nanoTime = () => 0L)
+      try {
+        val epoch = await(lease.registration)
+        val renders = new RemoteRender[F](lease, primary, cleanup, rendering, retiring,
+          RemoteRender.Settings(2, Millis(40), 2), Reporter.PrintReporter)
+        def stage[A](name: String, entered: Promise[Unit], value: A): F[A] = {
+          entered.success(())
+          if (phase == name) { paused.success(()); effect.never[A] }
+          else effect.pure(value)
+        }
+        val request = renders.renderLoaded[Byte, PageRef](pageKey, Millis(5))(
+          stage("during load", loaded, 1.toByte)
+        )((page, _) => stage("during build", built, page))(using value => Array(value))
+        val interrupt = runTask(start(effect.map(request) { _ => delivered.success(()); () }))
+        await(paused.future)
+        val original = await(reserved.future)
+        runTask(interrupt)
+
+        // Settle without the blocked worker. Its late answer must leave
+        // the successor intact or preserve an already committed publication.
+        val published = phase == "before the publish reply"
+        if (phase == "before the reserve reply")
+          await(cancelled.future) shouldBe (original.reservation -> Reserved(original))
+        val submitted = published || phase == "before the publish commit"
+        if (submitted) {
+          val expected = if (published) Published(original.page) else Rejected(Rejection.Cancelled)
+          await(cancelled.future) shouldBe (await(publishing.future) -> expected)
+        }
+        val page = if (published) original.page else {
+          await(aborted.future)
+          val next = store.reserve(epoch, pageKey).asInstanceOf[Reserved].render
+          store.publish(next, Vector[Byte](2), Millis(5)) shouldBe Published(next.page)
+          next.page
+        }
+        resume.success(())
+        await(Future(())(rendering))
+        await(Future(())(retiring))
+        val claim = store.acquire(Claim(epoch, page, Retention.Discard)).asInstanceOf[Claimed]
+        val bytes = if (published) Vector[Byte](1) else Vector[Byte](2)
+        cleanup.read(claim.owner, None) shouldBe ReadResult.Snapshot(claim.revision, Map(Id.TopLevel -> bytes))
+        loaded.isCompleted shouldBe (phase != "before the reserve reply")
+        built.isCompleted shouldBe (submitted || phase == "during build")
+        publishing.isCompleted shouldBe submitted
+        delivered.isCompleted shouldBe false
+        lease.current shouldBe Some(epoch)
+      } finally {
+        resume.trySuccess(())
+        lease.close()
+        List(control, rendering, retiring).foreach(_.shutdownNow())
+      }
+    }
+  }
 
   private final class InterruptedEdit(pages: StateRepository[F]) extends StateRepository[F] {
     export pages.{limits, admit, read, resolve, expiredCandidates}
@@ -67,22 +191,15 @@ abstract class RemoteOwnershipCancellationChecks[F[_]] extends AnyFlatSpec with 
     "Cancelling a remote view" should s"allow recovery on the same lease $phase" in {
       val policy = Limits(Millis(100), Millis(5), Millis(20), Millis(30), 1, 1, 1, 16, 1, 16)
       val store = new InMemoryStateRepository(policy, () => 0L)
-      val backend = store.client[Future]
       val committed = Promise[Owner]()
       val resume = Promise[Unit]()
       val entered = Promise[RemoteOwnership.View[F]]()
       val released = Promise[Unit]()
       val attempts = new java.util.concurrent.atomic.AtomicInteger()
 
-      final class Repository extends StateRepository[[A] =>> A] {
-        def limits = policy
-        def admit(command: Command) = await(backend.admit(command))
-        def cancel(id: OperationId) = await(backend.cancel(id))
-        def resolve(id: OperationId) = await(backend.resolve(id))
-        def read(owner: Owner, revision: Option[Long]) = await(backend.read(owner, revision))
-        def expiredCandidates(limit: Int) = await(backend.expiredCandidates(limit))
-        def commit(id: OperationId): Result = {
-          val result = await(backend.commit(id))
+      final class Repository extends BlockingRepository(store) {
+        override def commit(id: OperationId): Result = {
+          val result = super.commit(id)
           result match {
             case Claimed(owner, _) =>
               attempts.incrementAndGet()
@@ -96,7 +213,6 @@ abstract class RemoteOwnershipCancellationChecks[F[_]] extends AnyFlatSpec with 
         }
       }
 
-      def worker() = ExecutionContext.fromExecutorService(Executors.newSingleThreadExecutor())
       val control = worker()
       val acquisitions = worker()
       val releases = worker()

@@ -341,6 +341,31 @@ BEGIN
 END
 $$;
 
+-- A reservation or publication receipt can outlive the corresponding row.
+-- Recheck eligibility without returning payload bytes or extending a deadline.
+CREATE FUNCTION spoonbill_state_render_v1(
+  sid uuid, k text, gen bigint, inst uuid, lease_epoch bigint, token bigint, published boolean
+) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE
+  s spoonbill_state_store := spoonbill_state_tick(sid);
+  until_ms bigint;
+BEGIN
+  IF NOT EXISTS (SELECT FROM spoonbill_state_epoch WHERE store_id = sid AND epoch = lease_epoch
+                 AND instance_id = inst AND deadline > s.observed_ms) THEN
+    RETURN 'Lost';
+  END IF;
+  -- Publication detaches the row from the renderer. Its exact generation
+  -- must still be fresh when we check it before returning the response.
+  SELECT deadline INTO until_ms FROM spoonbill_state_page
+    WHERE store_id = sid AND view_key = k AND generation = gen
+      AND ((published AND phase = 'Fresh') OR
+           (NOT published AND phase = 'Rendering' AND epoch = lease_epoch AND reservation = token));
+  IF NOT FOUND THEN RETURN 'Stale'; END IF;
+  IF until_ms <= s.observed_ms THEN RETURN 'Expired'; END IF;
+  RETURN 'Ready';
+END
+$$;
+
 -- The caller advances the clock in a separate short statement. Returning a
 -- large batch of hints must not hold up renewals. Expire rechecks each hint.
 CREATE FUNCTION spoonbill_state_due(sid uuid, batch integer)
