@@ -9,6 +9,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
+import scala.util.Using
 import spoonbill.{Extension, Qsid}
 import spoonbill.effect.{Queue, Scheduler}
 import spoonbill.internal.TimerTestSupport.{Reports, Worker}
@@ -132,6 +133,25 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers {
       f.settings, f.timer))
     await(host.registration.failed) should be theSameInstanceAs error
     await(host.termination.failed) should be theSameInstanceAs error
+  }
+
+  it should "reject a shared receipt window before scheduling registration" in {
+    Using.resource(new RemoteServiceFixture(renewals = 0, releases = 0)) { f =>
+      val error = intercept[IllegalArgumentException](f.open(config))
+      error.getMessage should include("renewal receipts")
+    }
+  }
+
+  it should "require two release receipts per view up to the host's own limit" in {
+    Using.resource(new RemoteServiceFixture(releases = 7)) { f =>
+      val error = intercept[IllegalArgumentException](f.open(config))
+      error.getMessage should include("release receipts")
+    }
+    Using.resource(new RemoteServiceFixture(releases = 6)) { f =>
+      // The store allows four views, but this host only needs room for three.
+      val settings = f.settings.copy(ownership = f.settings.ownership.copy(maxViews = 3))
+      await(f.keep(ManagedPageService.openRemote(config, f.clients, f.workers, settings, f.timer)).registration)
+    }
   }
 
   it should "cover every host and a queued renewal before scheduling registration" in withFixture { f =>

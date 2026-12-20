@@ -400,9 +400,13 @@ rendering, claims, recovery, edits, aborts and expiry sweeps.
 These are separate counts. In the example, two hosts renewing every
 five seconds keep 36 renewal receipts in a 90-second window. They can
 still use all 16 ordinary places. If page requests fill those places,
-each host can still renew and release views. A full ordinary window can
-delay sweeps, refuse a new page or prevent a click from changing state.
-Bound work across hosts to allow progress on those operations.
+each running host can still renew and release views. A full ordinary
+window can delay sweeps, refuse a new page or prevent a click from
+changing state. It also refuses registration with `Capacity`, which
+stops that handle. Starting a host or replacing a stopped handle then
+requires a new registration once an ordinary place is free. Keeping
+registration ordinary prevents repeated restarts from spending the
+renewal receipts of running hosts.
 
 Allow at least `instances × (ceil((commitWithin + retryFor) / period) + 1)`
 renewal receipts. Each host checks this minimum for its own period before
@@ -410,13 +414,18 @@ starting registration. It covers regular ticks and a renewal already in
 flight at the start of the window. Leave additional space for lost
 admissions, replacement epochs and clock drift.
 
+Before registration each host requires at least `2 × maxViews` release
+receipts. This minimum covers one host at its view limit in an otherwise
+empty store. It does not reserve those places for that host.
+
 At claim and recovery commit the store checks that two release receipts
 would fit for every owned row, including the new one. This covers one
 lost admission reply per owner. Rows awaiting an expiry sweep count,
 retained rows do not. Existing release receipts count until forgotten,
 even for a view that has already gone away. Rapid turnover can therefore
 return `Capacity` on acquisition before the view limit is reached.
-Allow for turnover over a whole receipt window when sizing `releases`.
+Size `releases` for twice the peak number of simultaneous owners across
+all hosts plus the release receipts still held from the same window.
 
 The quotas isolate ordinary traffic. Repeated failures of control calls,
 exhausted workers and lock contention can still prevent a timely renewal
