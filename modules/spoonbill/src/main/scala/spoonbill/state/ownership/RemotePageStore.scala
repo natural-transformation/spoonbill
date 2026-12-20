@@ -25,6 +25,11 @@ private[spoonbill] object RemotePageStore {
     require(control.limits == renders.limits && control.limits == cleanup.limits &&
       control.limits == acquisitions.limits && control.limits == releases.limits && control.limits == pages.limits,
       "Remote page clients must share the same limits")
+    private val ids = List(control.storeId, renders.storeId, cleanup.storeId, acquisitions.storeId,
+      releases.storeId, pages.storeId)
+    require(ids.flatten.distinct.size <= 1, "Remote page clients must share a store id")
+    require(control.limits.namespace == Namespace.Unguarded || ids.forall(_.isDefined),
+      "Guarded clients must identify their namespace")
   }
 
   final case class Workers(
@@ -50,6 +55,7 @@ private[spoonbill] object RemotePageStore {
     notifications: ExecutionContext = ExecutionContext.global
   )(build: RemotePageStore[F] => A): A = {
     val limits = clients.control.limits
+    require(limits.namespace == Namespace.Unguarded, "A guarded namespace requires a guard")
     // A renewal already queued at the start of the window can be
     // admitted alongside one per period. Divide first to avoid overflow.
     val window = limits.commitWithin.value + limits.retryFor.value

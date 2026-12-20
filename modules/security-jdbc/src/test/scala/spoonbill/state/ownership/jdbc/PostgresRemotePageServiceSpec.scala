@@ -46,6 +46,36 @@ final class PostgresRemotePageServiceSpec extends AnyFlatSpec with Matchers {
     def workers() = RemotePageStore.Workers(worker(), worker(), worker(), worker(), worker())
   }
 
+  "Remote service construction" should "reject mixed store identities and an unguarded host on a guarded store" in {
+    Using.Manager { use =>
+      val fixture = new Fixture(use)
+      val db = fixture.db
+      def provision(mode: Namespace) = PostgresStateRepository.open(db.source,
+        PostgresStateRepository.create(db.source, limits.copy(namespace = mode)))
+      val other = provision(Namespace.Unguarded)
+      val store = fixture.open()
+      val pages = store.client[Future](fixture.worker(), ExecutionContext.global)
+      intercept[IllegalArgumentException] {
+        RemotePageStore.Clients[Future](other, other, other, other, other, pages)
+      }
+      val timer = new InMemoryLease.Timer {
+        def every(period: Millis)(run: () => Unit): () => Unit = fail("registration started")
+      }
+      for (mode <- List(Namespace.Guarded, Namespace.Projected)) {
+        val guarded = provision(mode)
+        val clients = RemotePageStore.Clients[Future](guarded, guarded, guarded, guarded, guarded,
+          guarded.client[Future](fixture.worker(), ExecutionContext.global))
+        val unidentified = new StateRepository[[A] =>> A] {
+          export guarded.{admit, cancel, commit, expiredCandidates, limits, read, resolve}
+        }
+        intercept[IllegalArgumentException](clients.copy(cleanup = unidentified))
+        intercept[IllegalArgumentException] {
+          RemotePageStore.open(clients, fixture.workers(), settings, timer, Reporter.PrintReporter)(identity)
+        }
+      }
+    }.get
+  }
+
   "A full ordinary receipt window" should "leave both hosts renewing and allow a peer to release a view" in {
     Using.Manager { use =>
       val fixture = new Fixture(use)

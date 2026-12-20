@@ -12,7 +12,7 @@ import StorageProtocol.Result.*
 import StorageProtocol.Retention.*
 
 private[ownership] object StorageConformance {
-  type Repository = RenderRepository
+  type Repository = GuardedRepository
 
   /** Two independent clients of one empty store. Only the store clock moves, starting at zero. */
   trait Store {
@@ -37,6 +37,7 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
   private val initial = Vector[Byte](1, 2)
   private val edit    = Vector[Byte](3)
   private val keep    = KeepFor(Millis(4))
+  private val guarded = limits.copy(namespace = Namespace.Guarded, renewals = 2, releases = 12)
 
   extension (repo: Repository) {
     private def queue(command: Command): OperationId =
@@ -219,6 +220,231 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
     db.second.send(claim) shouldBe Rejected(Rejection.Capacity)
     db.first.send(Expire(ExpiryCandidate.Owned(owner, rev, 10))) shouldBe Released
     claimed(db.second.send(claim))._1.lease shouldBe next
+  }
+
+  "Guarded observation" should "check the exact lease and page without consuming the last ordinary receipt" in {
+    val db = open(guarded.copy(operations = 7, renewals = 1, releases = 2))
+    val lease = db.first.register()
+    val token = db.first.reserve(lease)
+    val page = token.page
+    db.second.observe(lease, page) shouldBe None
+    db.first.send(Publish(token, initial, Millis(4))) shouldBe Published(page)
+    val foreign = StoreId(new UUID(7, 8))
+    db.second.observe(lease.copy(store = foreign), page) shouldBe None
+    db.second.observe(lease.copy(instance = InstanceId(new UUID(0, 2))), page) shouldBe None
+    db.second.observe(lease, page.copy(store = foreign)) shouldBe None
+    db.second.observe(lease, page.copy(generation = page.generation + 1)) shouldBe None
+    db.second.observe(lease, page) shouldBe Some(GuardedSource.Initial)
+    val claim = db.first.queue(AcquireGuarded(lease, page, GuardedSource.Initial, keep, provisional = true))
+    db.second.observe(lease, page) shouldBe None
+    val (owner, _) = claimed(db.second.commit(claim))
+    owner.page shouldBe page
+    // Confirmation needs an ordinary receipt. Discard must still be possible.
+    db.first.admit(Confirm(owner)) shouldBe Left(Rejection.Capacity)
+    db.first.send(Release(owner, keep)) shouldBe Released
+  }
+
+  it should "refuse a source that does not match the page phase even when the revision matches" in {
+    val db = open(guarded)
+    val lease = db.first.register()
+    val peer = db.second.register(InstanceId(new UUID(0, 2)))
+    val token = db.first.reserve(lease)
+    val page = token.page
+    def acquire(source: GuardedSource): Result =
+      db.second.send(AcquireGuarded(peer, page, source, keep, false))
+
+    acquire(GuardedSource.Initial) shouldBe Rejected(Rejection.Stale)
+    db.first.send(Publish(token, initial, Millis(4))) shouldBe Published(page)
+    acquire(GuardedSource.Recovery(1)) shouldBe Rejected(Rejection.Stale)
+    db.second.observe(peer, page) shouldBe Some(GuardedSource.Initial)
+
+    val (owner, rev) = claimed(db.first.send(AcquireGuarded(lease, page, GuardedSource.Initial, keep, false)))
+    acquire(GuardedSource.Initial) shouldBe Rejected(Rejection.Stale)
+    acquire(GuardedSource.Recovery(rev)) shouldBe Rejected(Rejection.Stale)
+    db.first.read(owner, None) shouldBe ReadResult.Snapshot(rev, Map(Id.TopLevel -> initial))
+  }
+
+  it should "check deadlines again at acquisition even before a sweep" in {
+    val db = open(guarded)
+    val lease = db.first.register()
+    val fresh = db.first.publish(lease)
+    val retained = db.first.publish(lease, other)
+    val (owner, rev) = claimed(db.first.send(AcquireGuarded(lease, retained, GuardedSource.Initial, keep, false)))
+    db.first.send(Release(owner, keep)) shouldBe Released
+    db.at(3)
+    val pending = List(fresh -> GuardedSource.Initial, retained -> GuardedSource.Recovery(rev)).map { case (page, src) =>
+      db.second.observe(lease, page) shouldBe Some(src)
+      page -> db.second.queue(AcquireGuarded(lease, page, src, keep, false))
+    }
+    db.at(4)
+    pending.foreach { case (page, id) =>
+      db.first.observe(lease, page) shouldBe None
+      db.first.commit(id) shouldBe Rejected(Rejection.Stale)
+    }
+    db.second.expiredCandidates(2).foreach(c => db.first.send(Expire(c)) shouldBe Released)
+    db.at(9)
+    val next = db.first.publish(lease)
+    db.second.send(AcquireGuarded(lease, fresh, GuardedSource.Initial, keep, false)) shouldBe Rejected(Rejection.Stale)
+    val delayed = db.first.queue(AcquireGuarded(lease, next, GuardedSource.Initial, keep, false))
+    val mismatched = db.first.queue(AcquireGuarded(lease, next, GuardedSource.Recovery(1), keep, false))
+    db.at(10)
+    db.second.observe(lease, next) shouldBe None
+    db.second.commit(delayed) shouldBe Rejected(Rejection.Lost)
+    db.second.commit(mismatched) shouldBe Rejected(Rejection.Lost)
+    db.first.observe(db.second.register(), next) shouldBe Some(GuardedSource.Initial)
+  }
+
+  it should "respect view and release capacity while allowing recovery in an occupied view slot" in {
+    val db = open(guarded.copy(views = 1, releases = 2, commitWithin = Millis(1), retryFor = Millis(2)))
+    val lease = db.first.register()
+    val page = db.first.publish(lease)
+    val otherPage = db.first.publish(lease, other)
+    val (owner, rev) = claimed(db.first.send(AcquireGuarded(lease, page, GuardedSource.Initial, keep, false)))
+    db.first.send(Release(owner, keep)) shouldBe Released
+    val recover = AcquireGuarded(lease, page, GuardedSource.Recovery(rev), keep, false)
+    // The release receipt holds one of the two places required by a new owner.
+    db.second.observe(lease, page) shouldBe None
+    db.second.send(recover) shouldBe Rejected(Rejection.Capacity)
+    db.at(3)
+    db.second.observe(lease, otherPage) shouldBe None
+    db.second.send(AcquireGuarded(lease, otherPage, GuardedSource.Initial, keep, false)) shouldBe Rejected(Rejection.Capacity)
+    db.second.observe(lease, page) shouldBe Some(GuardedSource.Recovery(rev))
+    claimed(db.second.send(recover))._2 shouldBe rev + 1
+  }
+
+  "Guarded recovery" should "reject the old observation before and after admission and reset only the old children" in {
+    val db = open(guarded)
+    val lease = db.first.register()
+    val peer = db.second.register(InstanceId(new UUID(0, 2)))
+    val page = db.first.publish(lease)
+    val first = AcquireGuarded(lease, page, GuardedSource.Initial, keep, false)
+    db.second.send(Claim(peer, page, Discard)) shouldBe Rejected(Rejection.Stale)
+    val (owner, rev) = claimed(db.first.send(first))
+    db.second.observe(peer, page) shouldBe None
+    db.second.send(Confirm(owner)) shouldBe Rejected(Rejection.Stale)
+    val child = Id("1_2")
+    db.first.send(Write(owner, rev, child, edit)) shouldBe Changed(rev + 1)
+    db.first.send(Release(owner, keep)) shouldBe Released
+    db.first.send(first) shouldBe Rejected(Rejection.Stale)
+    db.first.send(Recover(lease, page, keep)) shouldBe Rejected(Rejection.Stale)
+    db.first.send(Recover(lease, page, keep, RecoveryScope.RootOnly)) shouldBe Rejected(Rejection.Stale)
+
+    val source = GuardedSource.Recovery(rev + 1)
+    db.first.observe(lease, page) shouldBe Some(source)
+    val old = AcquireGuarded(lease, page, source, keep, false)
+    val delayed = db.first.queue(old)
+    val (next, current) = claimed(db.second.send(AcquireGuarded(peer, page, source, keep, false)))
+    current shouldBe rev + 2
+    db.first.read(next, None) shouldBe ReadResult.Snapshot(current, Map(Id.TopLevel -> initial))
+    db.second.send(Release(next, keep)) shouldBe Released
+
+    // Same generation and deadline, no edits. A guard may still be opening
+    // against the old revision, or its acquisition may already be queued.
+    db.first.commit(delayed) shouldBe Rejected(Rejection.Stale)
+    db.first.send(old) shouldBe Rejected(Rejection.Stale)
+    val latest = GuardedSource.Recovery(current)
+    db.second.observe(lease, page) shouldBe Some(latest)
+    val id = db.first.queue(AcquireGuarded(lease, page, latest, keep, false))
+    val (active, revision) = claimed(db.first.commit(id))
+    db.first.send(Write(active, revision, child, edit)) shouldBe Changed(revision + 1)
+    db.second.commit(id) shouldBe Claimed(active, revision)
+    db.first.read(active, None) shouldBe ReadResult.Snapshot(revision + 1, Map(Id.TopLevel -> initial, child -> edit))
+  }
+
+  "A provisional claim" should "discard the first root when cancellation wins against confirmation" in {
+    val db = open(guarded)
+    val lease = db.first.register()
+    val page = db.first.publish(lease)
+    val (owner, rev) = claimed(db.first.send(AcquireGuarded(lease, page, GuardedSource.Initial, keep, true)))
+    val id = db.first.queue(Confirm(owner))
+    db.second.cancel(id) shouldBe Rejected(Rejection.Cancelled)
+    db.first.commit(id) shouldBe Rejected(Rejection.Cancelled)
+    db.first.read(owner, None) shouldBe ReadResult.Snapshot(rev, Map(Id.TopLevel -> initial))
+    db.second.send(Release(owner, keep)) shouldBe Released
+    db.first.reserve(lease).page should not be page
+  }
+
+  for (crash <- List(false, true); confirmed <- List(false, true)) {
+    "A provisional recovery" should s"keep its root only on committed confirmation (crash=$crash, confirmed=$confirmed)" in {
+      val db = open(guarded)
+      val lease = db.first.register()
+      val page = db.first.publish(lease)
+      val (prior, rev) = claimed(db.first.send(AcquireGuarded(lease, page, GuardedSource.Initial, keep, false)))
+      db.first.send(Release(prior, keep)) shouldBe Released
+      val (owner, current) =
+        claimed(db.second.send(AcquireGuarded(lease, page, GuardedSource.Recovery(rev), keep, true)))
+      db.first.send(Write(owner, current, Id.TopLevel, edit)) shouldBe Changed(current + 1)
+      db.first.send(Confirm(prior)) shouldBe Rejected(Rejection.Lost)
+      val confirm = db.first.queue(Confirm(owner))
+      val release = db.second.queue(Release(owner, keep))
+      if (confirmed) {
+        db.second.commit(confirm) shouldBe Confirmed
+        db.first.send(Confirm(owner)) shouldBe Rejected(Rejection.Stale)
+        db.first.read(owner, Some(current + 1)) shouldBe ReadResult.Unchanged(current + 1)
+      }
+      val next = if (crash) {
+        db.at(10)
+        if (!confirmed) db.first.commit(confirm) shouldBe Rejected(Rejection.Lost)
+        db.first.commit(release) shouldBe Rejected(Rejection.Lost)
+        db.first.send(Expire(ExpiryCandidate.Owned(owner, current + 1, 10))) shouldBe Released
+        db.second.register()
+      } else {
+        db.first.commit(release) shouldBe Released
+        lease
+      }
+      db.first.read(owner, None) shouldBe ReadResult.Lost
+      if (confirmed) {
+        db.first.cancel(confirm) shouldBe Confirmed
+        val source = GuardedSource.Recovery(current + 1)
+        db.second.observe(next, page) shouldBe Some(source)
+        val (active, revision) = claimed(db.second.send(AcquireGuarded(next, page, source, keep, true)))
+        db.first.commit(confirm) shouldBe Confirmed
+        db.first.read(active, None) shouldBe ReadResult.Snapshot(revision, Map(Id.TopLevel -> edit))
+        // Replaying the previous owner's confirmation must not confirm this one.
+        db.first.send(Release(active, keep)) shouldBe Released
+      } else db.first.commit(confirm) shouldBe Rejected(Rejection.Lost)
+      db.second.observe(next, page) shouldBe None
+      db.second.reserve(next).page should not be page
+    }
+  }
+
+  "Namespace policy" should "refuse guarded operations on unguarded pages" in {
+    val db = open(limits)
+    val lease = db.first.register()
+    val page = db.first.publish(lease)
+    db.second.observe(lease, page) shouldBe None
+    db.second.send(AcquireGuarded(lease, page, GuardedSource.Initial, keep, true)) shouldBe Rejected(Rejection.Stale)
+    val (owner, _) = claimed(db.first.send(Claim(lease, page, keep)))
+    db.first.send(Confirm(owner)) shouldBe Rejected(Rejection.Stale)
+    db.first.send(Release(owner, Discard)) shouldBe Released
+    db.second.send(Confirm(owner)) shouldBe Rejected(Rejection.Stale)
+  }
+
+  it should "admit only empty markers and provisional acquisitions for projected pages" in {
+    val policy = guarded.copy(namespace = Namespace.Projected)
+    val db = open(policy)
+    db.second.limits shouldBe policy
+    val lease = db.first.register()
+    val token = db.first.reserve(lease)
+    db.first.admit(Publish(token, initial, Millis(4))) shouldBe Left(Rejection.Stale)
+    db.second.send(Publish(token, Vector.empty, Millis(4))) shouldBe Published(token.page)
+    val page = token.page
+    db.first.observe(lease, page) shouldBe Some(GuardedSource.Initial)
+    db.first.send(Claim(lease, page, keep)) shouldBe Rejected(Rejection.Stale)
+    db.first.send(AcquireGuarded(lease, page, GuardedSource.Initial, keep, false)) shouldBe Rejected(Rejection.Stale)
+    val (owner, rev) = claimed(db.first.send(AcquireGuarded(lease, page, GuardedSource.Initial, keep, true)))
+    db.first.admit(Write(owner, rev, Id.TopLevel, edit)) shouldBe Left(Rejection.Stale)
+    db.first.admit(Write(owner, rev, Id.TopLevel, Vector.empty)) shouldBe Left(Rejection.Stale)
+    db.first.admit(Delete(owner, rev, Id.TopLevel)) shouldBe Left(Rejection.Stale)
+    db.second.send(Confirm(owner)) shouldBe Confirmed
+    db.second.send(Release(owner, keep)) shouldBe Released
+    val source = GuardedSource.Recovery(rev)
+    db.first.observe(lease, page) shouldBe Some(source)
+    db.first.send(AcquireGuarded(lease, page, source, keep, false)) shouldBe Rejected(Rejection.Stale)
+    val (next, current) = claimed(db.first.send(AcquireGuarded(lease, page, source, keep, true)))
+    db.second.read(next, None) shouldBe ReadResult.Snapshot(current, Map(Id.TopLevel -> Vector.empty[Byte]))
+    db.first.send(Release(next, keep)) shouldBe Released
+    db.second.reserve(lease).page should not be page
   }
 
   "A render check" should "require the exact reservation before publication and a fresh generation afterwards" in {

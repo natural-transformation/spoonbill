@@ -77,6 +77,9 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
       timer.installs shouldBe 0
     }
     invalid(repository = null)
+    for (mode <- List(Namespace.Guarded, Namespace.Projected)) {
+      invalid(repository = new InMemoryStateRepository(limits.copy(namespace = mode), () => fail("sampled the store clock")))
+    }
     invalid(policy = null)
     invalid(clock = null)
     invalid(instance = null)

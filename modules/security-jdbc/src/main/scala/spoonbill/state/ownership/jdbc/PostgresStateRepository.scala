@@ -13,7 +13,7 @@ import scala.util.control.NonFatal
 import spoonbill.core.security.ViewKey
 import spoonbill.effect.Effect
 import spoonbill.security.jdbc.{JdbcIsolation, JdbcTransactions}
-import spoonbill.state.ownership.{RenderRepository, StateRepository}
+import spoonbill.state.ownership.{GuardedRepository, StateRepository}
 import spoonbill.state.ownership.StorageProtocol.*
 
 private[spoonbill] object PostgresStateRepository {
@@ -110,8 +110,8 @@ private[spoonbill] object PostgresStateRepository {
     val store = StoreId(UUID.randomUUID())
     statement(source, store, """INSERT INTO spoonbill_state_store
       (store_id, lease_for, render_for, commit_within, retry_for, max_instances, max_unclaimed, max_views,
-       max_operations, max_nodes, max_bytes, max_renewals, max_releases)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""") { query =>
+       max_operations, max_nodes, max_bytes, max_renewals, max_releases, namespace_kind)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""") { query =>
       query.setLong(2, limits.leaseFor.value)
       query.setLong(3, limits.renderFor.value)
       query.setLong(4, limits.commitWithin.value)
@@ -124,6 +124,7 @@ private[spoonbill] object PostgresStateRepository {
       query.setInt(11, limits.bytesPerPage)
       query.setInt(12, limits.renewals)
       query.setInt(13, limits.releases)
+      query.setString(14, limits.namespace.toString)
       require(execute(query.executeUpdate()) == 1)
       store
     }
@@ -133,7 +134,8 @@ private[spoonbill] object PostgresStateRepository {
   // An old schema fails before registration, even for an empty namespace.
   private val openSql = """SELECT *,
     'spoonbill_state_render_v1(uuid,text,bigint,uuid,bigint,bigint,boolean)'::regprocedure,
-    'spoonbill_state_admit_v2(uuid,text,uuid,uuid,bigint,uuid,text,bigint,bigint,bigint,bigint,text,bytea,bigint,bigint)'::regprocedure
+    'spoonbill_state_source_v1(uuid,text,bigint,uuid,bigint)'::regprocedure,
+    'spoonbill_state_admit_v3(uuid,text,uuid,uuid,bigint,uuid,text,bigint,bigint,bigint,bigint,text,bytea,bigint,bigint)'::regprocedure
     FROM spoonbill_state_store WHERE store_id = ?"""
 
   def open(source: DataSource, store: StoreId): PostgresStateRepository =
@@ -145,7 +147,7 @@ private[spoonbill] object PostgresStateRepository {
           Millis(rows.getLong("commit_within")), Millis(rows.getLong("retry_for")),
           rows.getInt("max_instances"), rows.getInt("max_unclaimed"), rows.getInt("max_views"),
           rows.getInt("max_operations"), rows.getInt("max_nodes"), rows.getInt("max_bytes"),
-          rows.getInt("max_renewals"), rows.getInt("max_releases")
+          rows.getInt("max_renewals"), rows.getInt("max_releases"), Namespace.valueOf(rows.getString("namespace_kind"))
         )
         new PostgresStateRepository(source, store, limits)
       }
@@ -154,7 +156,7 @@ private[spoonbill] object PostgresStateRepository {
   // Keep the entire node address, including the empty address and signed short components.
   private def address(node: Id): String = node.toList.mkString("_")
 
-  private val admissionSql = "SELECT spoonbill_state_admit_v2(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  private val admissionSql = "SELECT spoonbill_state_admit_v3(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 
   private def bind(query: PreparedStatement, command: Command): Unit = {
     import Command.*
@@ -223,6 +225,18 @@ private[spoonbill] object PostgresStateRepository {
           case RecoveryScope.AllNodes => "Recover"
           case RecoveryScope.RootOnly => "RecoverRoot"
         }
+      case AcquireGuarded(instance, ref, expected, policy, provisional) =>
+        lease(instance)
+        page(ref)
+        retention(policy)
+        expected match {
+          case GuardedSource.Initial            => () // Keep the SQL NULL for a fresh page.
+          case GuardedSource.Recovery(revision) => query.setLong(11, revision)
+        }
+        if (provisional) "AcquireProvisional" else "AcquireGuarded"
+      case Confirm(value) =>
+        owner(value)
+        "Confirm"
       case Write(value, revision, node, bytes) =>
         owner(value)
         query.setLong(11, revision)
@@ -268,8 +282,10 @@ private[spoonbill] final class PostgresStateRepository private (
   source: DataSource,
   val store: StoreId,
   val limits: Limits
-) extends RenderRepository { self =>
+) extends GuardedRepository { self =>
   import PostgresStateRepository.*
+
+  override def storeId: Option[StoreId] = Some(store)
 
   /** Supply a dedicated JDBC pool and a separate asynchronous service executor.
     * Both must reject excess work explicitly and stay available through drain.
@@ -330,6 +346,7 @@ private[spoonbill] final class PostgresStateRepository private (
     }
 
     def limits: Limits = self.limits
+    override def storeId: Option[StoreId] = self.storeId
     def admit(command: Command): F[Either[Rejection, OperationId]] = call(self.admit(command))
     def commit(operation: OperationId): F[Result] = call(self.commit(operation))
     def cancel(operation: OperationId): F[Result] = call(self.cancel(operation))
@@ -340,18 +357,19 @@ private[spoonbill] final class PostgresStateRepository private (
 
   def admit(command: Command): Either[Rejection, OperationId] = {
     require(command != null && command.valid)
-    val size = command match {
-      case Command.Publish(_, bytes, _)  => bytes.size
-      case Command.Write(_, _, _, bytes) => bytes.size
-      case _                             => 0
-    }
-    if (size > limits.bytesPerPage) Left(Rejection.Capacity)
-    else statement(source, store, admissionSql) { query =>
-      bind(query, command)
-      results(query) { rows =>
-        require(rows.next())
-        val id = rows.getLong(1)
-        if (rows.wasNull()) Left(Rejection.Capacity) else Right(OperationId(store, id))
+    command.payloadRejection(limits) match {
+      case Some(reason) => Left(reason)
+      case None => statement(source, store, admissionSql) { query =>
+        bind(query, command)
+        results(query) { rows =>
+          require(rows.next())
+          val id = rows.getLong(1)
+          // The adapter normally rejects forbidden payloads first. A stricter
+          // receiver signals a policy mismatch with zero and capacity with NULL.
+          if (rows.wasNull()) Left(Rejection.Capacity)
+          else if (id == 0) Left(Rejection.Stale)
+          else Right(OperationId(store, id))
+        }
       }
     }
   }
@@ -386,6 +404,7 @@ private[spoonbill] final class PostgresStateRepository private (
             case "Reserved"   => Result.Reserved(RenderToken(page(rows), id, lease(rows)))
             case "Published"  => Result.Published(page(rows))
             case "Claimed"    => Result.Claimed(owner(rows, id.value), revision(rows))
+            case "Confirmed"  => Result.Confirmed
             case "Changed"    => Result.Changed(revision(rows))
             case "Released"   => Result.Released
             case "Pending"    => Result.Pending
@@ -419,6 +438,25 @@ private[spoonbill] final class PostgresStateRepository private (
         rows.getString(1) match {
           case "Ready" => None
           case reason  => Some(Rejection.valueOf(reason))
+        }
+      }
+    }
+
+  def observe(lease: Lease, page: PageRef): Option[GuardedSource] =
+    if (lease == null || page == null || lease.store != store || page.store != store) None
+    else statement(source, store, "SELECT spoonbill_state_source_v1(?, ?, ?, ?, ?)") { query =>
+      query.setString(2, page.key.value)
+      query.setLong(3, page.generation)
+      query.setObject(4, lease.instance.value)
+      query.setLong(5, lease.epoch)
+      results(query) { rows =>
+        require(rows.next())
+        val value = rows.getLong(1)
+        if (rows.wasNull()) None
+        else if (value == 0) Some(GuardedSource.Initial)
+        else {
+          require(value > 0 && value < Long.MaxValue)
+          Some(GuardedSource.Recovery(value))
         }
       }
     }

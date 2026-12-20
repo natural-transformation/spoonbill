@@ -16,6 +16,7 @@ and a [page store](#local-page-lifecycle) that replaces lost leases.
 The [internal unguarded service](#unguarded-service-integration) uses
 the [browser reference](#render-reference-on-the-wire) from render to
 retirement with either local storage or a [remote service](#remote-page-service).
+Both repositories enforce [guarded acquisition and retention](#guarded-repository-commands).
 The internal [custom guard path](#guarded-retirement) uses local storage and releases
 the exact owner while local writes drain. It supports retained state,
 [reconstruction](#guarded-reconstruction) and a separate namespace for
@@ -389,7 +390,8 @@ when the store forgets it.
 
 The remote service requires three independent limits within that total.
 All hosts share the same counts. Ordinary work includes registration,
-rendering, claims, recovery, edits, aborts and expiry sweeps.
+rendering, claims, recovery, reconstruction confirmation, edits, aborts
+and expiry sweeps.
 
 | Commands | Places | Example with 64 receipts |
 | --- | --- | --- |
@@ -432,6 +434,59 @@ exhausted workers and lock contention can still prevent a timely renewal
 or release. The [existing deadlines](#ownership-deadlines) still apply.
 The low-level shared mode with both quotas zero is available to the
 local service, which renews and releases without allocating receipts.
+
+### Guarded repository commands
+
+Choose `Unguarded`, `Guarded` or `Projected` when provisioning a remote
+namespace. Check this policy on all six clients, including the path used
+to render the first HTTP response. Guarded clients also have to identify
+the same store. Only unguarded stores accept `Claim` and `Recover`.
+The guard remains responsible for authorization. The repository enforces
+ordering and ownership among trusted servers.
+
+The local service uses ordinary claims even for guarded pages. It
+isolates them in a private store with the default `Unguarded` policy.
+Local leases reject the two remote guard policies before registration.
+
+1. Before opening the guard, `observe(lease, page)` checks the epoch,
+   generation, deadlines, view limit and receipt capacity. It returns
+   `Initial` or `Recovery(revision)` for an eligible row and `None` without
+   a reason otherwise. It neither copies application bytes nor reserves
+   a receipt.
+2. After authorization, `AcquireGuarded` names that exact observation.
+   The store checks it at commit. A later retirement of the same generation
+   has a different revision even if the application never edited it.
+   Recovery advances the revision and clears the old children atomically.
+   A stale observation cannot take the new baseline.
+3. When the application reconstructs state, acquire provisionally. The
+   store records the requested crash policy, but release and expiry
+   discard the whole generation until `Confirm(owner)` commits. This
+   includes an earlier retained root. Confirm after authorization and
+   acknowledgement. Confirmation checks the live acquisition and leaves
+   the page revision unchanged. Retry a lost reply using the same operation
+   id. A replay returns history and cannot confirm the next owner.
+   If the ordinary quota prevents confirmation, the protected release
+   can still discard the provisional state.
+
+When the store evaluates a pending command before its
+[commit deadline](#repository-contract), the first matching condition
+determines the refusal.
+
+| Command | Condition in check order | Refusal |
+| --- | --- | --- |
+| `AcquireGuarded` | Unguarded store, or a non-provisional acquisition in a projected store | `Stale` |
+| | The lease is no longer live | `Lost` |
+| | The page is missing, rendering, owned or expired, or its generation or source differs | `Stale` |
+| | A fresh page has no view slot, the release reserve is insufficient or a retained revision cannot advance | `Capacity` |
+| `Confirm` | Unguarded store | `Stale` |
+| | The named owner is no longer the live owner of that page | `Lost` |
+| | The live owner is not provisional | `Stale` |
+
+Projected stores require a provisional acquisition even for a retained
+application. They accept only empty markers at publication. The adapter
+and receiver reject full-state writes, deletes and nonempty publications
+before allocating a receipt. The projection provider owns its own data
+and must independently fence access.
 
 ### Render reservations
 
@@ -938,8 +993,9 @@ reply delivery as well. A statement timeout alone cannot reliably interrupt
 a server blocked sending results to a stalled client.
 
 The internal schema requires an epoch on rendering rows, the
-`spoonbill_state_render_v1` eligibility function and the
-`spoonbill_state_admit_v2` admission function. For an
+`spoonbill_state_render_v1` eligibility function, the
+`spoonbill_state_source_v1` observation function and the
+`spoonbill_state_admit_v3` admission function. For an
 earlier development installation, drain the old clients and provision a
 fresh schema and store id. There is no in-place upgrade for that prototype.
 The adapter sends `ReserveFor` and `PublishFor` so an older receiver
@@ -1286,9 +1342,9 @@ The private `ManagedPageService.openRemote` factory builds one
 [RemotePageStore](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/RemotePageStore.scala)
 per application instance. The [page store interface](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/PageStore.scala)
 shares rendering, fresh attachment and shutdown with the in-memory service.
-Keep guards on their separate local path until the receiver can bind
-an observation made before authorization to the exact retained revision
-and confirm provisional retention after reconstruction.
+The unguarded factory refuses guarded and projected namespaces before
+registration. The [guarded commands](#guarded-repository-commands) are
+available for separate service integration.
 
 Supply six clients of one namespace. With PostgreSQL, open each with the
 same store id. Use synchronous clients for renewal, render, render cleanup,

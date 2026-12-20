@@ -2,6 +2,7 @@
 -- dedicated schema. All operations on one store take the same row lock.
 CREATE TABLE spoonbill_state_store (
   store_id uuid PRIMARY KEY,
+  namespace_kind text NOT NULL CHECK (namespace_kind IN ('Unguarded', 'Guarded', 'Projected')),
   lease_for bigint NOT NULL CHECK (lease_for BETWEEN 1 AND 2305843009213693951),
   render_for bigint NOT NULL CHECK (render_for BETWEEN 1 AND 2305843009213693951),
   commit_within bigint NOT NULL CHECK (commit_within BETWEEN 1 AND 2305843009213693951),
@@ -44,6 +45,7 @@ CREATE TABLE spoonbill_state_page (
   acquisition bigint,
   revision bigint,
   keep_ms bigint,
+  provisional boolean NOT NULL DEFAULT false CHECK (NOT provisional OR phase = 'Owned'),
   PRIMARY KEY (store_id, view_key),
   FOREIGN KEY (store_id, epoch) REFERENCES spoonbill_state_epoch,
   CHECK ((phase = 'Rendering') = (reservation IS NOT NULL)),
@@ -132,7 +134,51 @@ BEGIN
 END
 $$;
 
-CREATE FUNCTION spoonbill_state_admit_v2(
+-- Observation and admission must agree on eligibility. Both run with the
+-- store locked, using the counts returned by the current clock sample.
+CREATE FUNCTION spoonbill_state_can_admit(s spoonbill_state_store, cmd text)
+RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+  SELECT (s).last_operation < 9223372036854775807 AND
+    CASE WHEN (s).max_renewals = 0 THEN (s).used_operations < (s).max_operations
+         WHEN cmd = 'Renew' THEN (s).used_renewals < (s).max_renewals
+         WHEN cmd = 'Release' THEN (s).used_releases < (s).max_releases
+         ELSE (s).used_operations - (s).used_renewals - (s).used_releases <
+              (s).max_operations - (s).max_renewals - (s).max_releases END
+$$;
+
+-- A new owner needs room for a release and one lost admission.
+-- Retained pages occupy a view slot but have no release obligation.
+CREATE FUNCTION spoonbill_state_can_own(s spoonbill_state_store, fresh boolean)
+RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT (NOT fresh OR count(*) < (s).max_views) AND
+         ((s).max_releases = 0 OR
+          (s).used_releases + 2 * (count(*) FILTER (WHERE phase = 'Owned') + 1) <= (s).max_releases)
+  FROM spoonbill_state_page WHERE store_id = (s).store_id AND phase IN ('Owned', 'Retained')
+$$;
+
+-- Before authorization, return only the source. Zero means fresh, a
+-- positive value names the exact retained revision, NULL refuses.
+CREATE FUNCTION spoonbill_state_source_v1(
+  sid uuid, k text, gen bigint, inst uuid, lease_epoch bigint
+) RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE
+  s spoonbill_state_store := spoonbill_state_tick(sid);
+  p spoonbill_state_page;
+BEGIN
+  IF s.namespace_kind = 'Unguarded' OR NOT spoonbill_state_can_admit(s, 'AcquireGuarded') OR
+     NOT EXISTS (SELECT FROM spoonbill_state_epoch WHERE store_id = sid AND epoch = lease_epoch
+                 AND instance_id = inst AND deadline > s.observed_ms) THEN
+    RETURN NULL;
+  END IF;
+  SELECT * INTO p FROM spoonbill_state_page
+    WHERE store_id = sid AND view_key = k AND generation = gen AND deadline > s.observed_ms
+      AND (phase = 'Fresh' OR (phase = 'Retained' AND revision BETWEEN 1 AND 9223372036854775806));
+  IF NOT FOUND OR NOT spoonbill_state_can_own(s, p.phase = 'Fresh') THEN RETURN NULL; END IF;
+  RETURN coalesce(p.revision, 0);
+END
+$$;
+
+CREATE FUNCTION spoonbill_state_admit_v3(
   sid uuid, cmd text, inst uuid, lease_sid uuid, lease_epoch bigint, page_sid uuid,
   k text, gen bigint, token bigint, owner_id bigint, rev bigint, node text, bytes bytea,
   duration_ms bigint, candidate_deadline bigint
@@ -141,18 +187,18 @@ DECLARE
   s spoonbill_state_store := spoonbill_state_tick(sid);
   op bigint;
 BEGIN
-  -- The quotas partition the existing receipt limit. In shared mode
-  -- only the total applies. Refusal consumes neither capacity nor an id.
-  IF octet_length(bytes) > s.max_bytes OR s.last_operation = 9223372036854775807 OR
-     (CASE WHEN s.max_renewals = 0 THEN s.used_operations >= s.max_operations
-           WHEN cmd = 'Renew' THEN s.used_renewals >= s.max_renewals
-           WHEN cmd = 'Release' THEN s.used_releases >= s.max_releases
-           ELSE s.used_operations - s.used_renewals - s.used_releases >=
-                s.max_operations - s.max_renewals - s.max_releases END) THEN
+  -- Even a pending command in a projected store must not contain state.
+  -- Refusal consumes no id. Zero signals a policy mismatch, NULL capacity.
+  IF s.namespace_kind = 'Projected' AND
+     (cmd IN ('Write', 'Delete') OR octet_length(bytes) > 0 OR (cmd = 'PublishFor' AND bytes IS NULL)) THEN
+    RETURN 0;
+  END IF;
+  IF octet_length(bytes) > s.max_bytes OR NOT spoonbill_state_can_admit(s, cmd) THEN
     RETURN NULL;
   END IF;
   IF cmd IN ('Recover', 'RecoverRoot') THEN
-    -- A second retirement can have the same generation and deadline.
+    -- Only unguarded recovery observes here. Guarded acquisition must
+    -- preserve the revision observed before the guard was opened.
     SELECT revision INTO rev FROM spoonbill_state_page
       WHERE store_id = sid AND page_sid = sid AND view_key = k AND generation = gen AND phase = 'Retained';
   END IF;
@@ -188,6 +234,7 @@ DECLARE
   live boolean;
   same_page boolean;
   same_owner boolean;
+  guarded boolean;
   retire_at bigint;
   keep bigint;
 BEGIN
@@ -263,36 +310,46 @@ BEGIN
       INSERT INTO spoonbill_state_node VALUES (sid, o.view_key, '1', o.payload);
       o.outcome := 'Published';
     END IF;
-  ELSIF o.action IN ('Claim', 'Recover', 'RecoverRoot') THEN
-    IF NOT live THEN o.outcome := 'Lost';
+  ELSIF o.action IN ('Claim', 'Recover', 'RecoverRoot', 'AcquireGuarded', 'AcquireProvisional') THEN
+    guarded := o.action IN ('AcquireGuarded', 'AcquireProvisional');
+    IF guarded IS DISTINCT FROM (s.namespace_kind <> 'Unguarded') OR
+       (s.namespace_kind = 'Projected' AND o.action <> 'AcquireProvisional') THEN o.outcome := 'Stale';
+    ELSIF NOT live THEN o.outcome := 'Lost';
+    -- NULL revision names a fresh page. Matching the generation alone
+    -- would let an old guard acquire a later retirement of that page.
+    ELSIF guarded AND (NOT same_page OR p.phase NOT IN ('Fresh', 'Retained') OR
+                       p.revision IS DISTINCT FROM o.revision OR t >= p.deadline) THEN o.outcome := 'Stale';
     ELSIF p.generation IS NULL THEN o.outcome := 'Missing';
     ELSIF NOT same_page THEN o.outcome := 'Stale';
     ELSIF p.phase = 'Owned' THEN o.outcome := 'AlreadyOwned';
     ELSIF p.phase = 'Rendering' OR (p.phase = 'Retained' AND o.action = 'Claim') THEN o.outcome := 'NotFresh';
     ELSIF t >= p.deadline THEN o.outcome := 'Expired';
-    ELSIF p.phase = 'Fresh' AND o.action <> 'Claim' THEN o.outcome := 'NotRetained';
+    ELSIF p.phase = 'Fresh' AND o.action IN ('Recover', 'RecoverRoot') THEN o.outcome := 'NotRetained';
     ELSIF p.phase = 'Retained' AND p.revision IS DISTINCT FROM o.revision THEN o.outcome := 'Stale';
-    -- A new owner needs room for a release and one lost admission.
-    -- Retained pages occupy a view slot but have no release obligation.
-    ELSIF p.revision = 9223372036854775807 OR
-          (SELECT (p.phase = 'Fresh' AND count(*) >= s.max_views) OR
-                  (s.max_releases > 0 AND
-                   s.used_releases + 2 * (count(*) FILTER (WHERE phase = 'Owned') + 1) > s.max_releases)
-           FROM spoonbill_state_page WHERE store_id = sid AND phase IN ('Owned', 'Retained')) THEN
+    ELSIF p.revision = 9223372036854775807 OR NOT spoonbill_state_can_own(s, p.phase = 'Fresh') THEN
       o.outcome := 'Capacity';
     ELSE
       o.revision := coalesce(p.revision, 0) + 1;
-      IF o.action = 'RecoverRoot' THEN
+      IF o.action = 'RecoverRoot' OR (guarded AND p.phase = 'Retained') THEN
         DELETE FROM spoonbill_state_node WHERE store_id = sid AND view_key = o.view_key AND node_id <> '1';
       END IF;
       UPDATE spoonbill_state_page SET phase = 'Owned', deadline = NULL, epoch = e.epoch,
-        acquisition = op, revision = o.revision, keep_ms = o.duration_ms
+        acquisition = op, revision = o.revision, keep_ms = o.duration_ms, provisional = (o.action = 'AcquireProvisional')
         WHERE store_id = sid AND view_key = o.view_key;
       o.outcome := 'Claimed';
     END IF;
-  ELSIF o.action IN ('Write', 'Delete', 'Release') THEN
-    IF NOT live OR same_owner IS NOT TRUE THEN
+  ELSIF o.action IN ('Write', 'Delete', 'Release', 'Confirm') THEN
+    IF o.action = 'Confirm' AND s.namespace_kind = 'Unguarded' THEN
+      o.outcome := 'Stale';
+    ELSIF NOT live OR same_owner IS NOT TRUE THEN
       o.outcome := 'Lost';
+    ELSIF o.action = 'Confirm' THEN
+      IF NOT p.provisional THEN
+        o.outcome := 'Stale';
+      ELSE
+        UPDATE spoonbill_state_page SET provisional = false WHERE store_id = sid AND view_key = o.view_key;
+        o.outcome := 'Confirmed';
+      END IF;
     ELSIF o.action = 'Release' THEN
       -- Release acts on the current revision, including a write whose reply was lost.
       retire_at := t;
@@ -334,7 +391,8 @@ BEGIN
   END IF;
 
   IF retire_at IS NOT NULL THEN
-    IF keep > 0 AND t < retire_at + keep THEN
+    -- Neither a release policy nor a crash policy can save a provisional root.
+    IF NOT p.provisional AND keep > 0 AND t < retire_at + keep THEN
       UPDATE spoonbill_state_page SET phase = 'Retained', deadline = retire_at + keep,
         epoch = NULL, acquisition = NULL, keep_ms = NULL WHERE store_id = sid AND view_key = o.view_key;
     ELSE

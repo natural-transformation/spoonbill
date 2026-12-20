@@ -26,6 +26,9 @@ private[spoonbill] trait StateRepository[F[_]] {
    */
   def limits: Limits
 
+  /** Provisioned identity for checking bindings across independent clients. */
+  def storeId: Option[StoreId] = None
+
   /** An adapter whose calls outlive the waiting effect must also signal
     * invalid authority on the worker, before replying. Bind a new client
     * to this epoch so a late reply cannot invalidate its replacement.
@@ -49,6 +52,13 @@ private[spoonbill] trait StateRepository[F[_]] {
   */
 private[spoonbill] trait RenderRepository extends StateRepository[[A] =>> A] {
   def renderRejection(token: RenderToken, published: Boolean): Option[Rejection]
+}
+
+/** A guard observes the eligible source before it opens. The observation
+  * grants no access to state. Acquisition must still check it at commit.
+  */
+private[spoonbill] trait GuardedRepository extends RenderRepository {
+  def observe(lease: Lease, page: PageRef): Option[GuardedSource]
 }
 
 private[spoonbill] object StateRepository {
@@ -91,6 +101,13 @@ private[spoonbill] object StateRepository {
 private[spoonbill] object StorageProtocol {
   type Nodes = Map[Id, Vector[Byte]]
 
+  /** Fixed for the store, including the HTTP render before any guard opens. */
+  enum Namespace { case Unguarded, Guarded, Projected }
+  enum GuardedSource {
+    case Initial
+    case Recovery(revision: Long)
+  }
+
   /** Store time is monotone, in milliseconds. Leave room for two consecutive deadlines. */
   final case class Millis(value: Long) {
     require(value > 0 && value <= Long.MaxValue / 4)
@@ -111,8 +128,10 @@ private[spoonbill] object StorageProtocol {
     nodesPerPage: Int,
     bytesPerPage: Int,
     renewals: Int = 0,
-    releases: Int = 0
+    releases: Int = 0,
+    namespace: Namespace = Namespace.Unguarded
   ) {
+    require(namespace != null)
     require(List(leaseFor, renderFor, commitWithin, retryFor).forall(_ != null))
     require(List(instances, unclaimed, views, operations, nodesPerPage, bytesPerPage).forall(_ > 0))
     require((renewals == 0 && releases == 0) ||
@@ -196,11 +215,22 @@ private[spoonbill] object StorageProtocol {
     case Abort(render: RenderToken)
     case Claim(lease: Lease, page: PageRef, onCrash: Retention)
     case Recover(lease: Lease, page: PageRef, onCrash: Retention, scope: RecoveryScope = RecoveryScope.AllNodes)
+    case AcquireGuarded(lease: Lease, page: PageRef, source: GuardedSource, onCrash: Retention, provisional: Boolean)
+    case Confirm(owner: Owner)
     case Write(owner: Owner, expectedRevision: Long, node: Id, bytes: Vector[Byte])
     case Delete(owner: Owner, expectedRevision: Long, node: Id)
     // Retire the current revision, including a write whose reply has not arrived.
     case Release(owner: Owner, retention: Retention)
     case Expire(candidate: ExpiryCandidate)
+
+    /** Check before sending bytes to a remote store or retaining them in a pending receipt. */
+    private[ownership] def payloadRejection(limits: Limits): Option[Rejection] = this match {
+      case Publish(_, bytes, _) if limits.namespace == Namespace.Projected && bytes.nonEmpty => Some(Rejection.Stale)
+      case _: Write | _: Delete if limits.namespace == Namespace.Projected => Some(Rejection.Stale)
+      case Publish(_, bytes, _) if bytes.size > limits.bytesPerPage        => Some(Rejection.Capacity)
+      case Write(_, _, _, bytes) if bytes.size > limits.bytesPerPage       => Some(Rejection.Capacity)
+      case _ => None
+    }
 
     /** Reject malformed input before retaining it, especially a crash policy used by later sweeps. */
     def valid: Boolean = this match {
@@ -212,6 +242,13 @@ private[spoonbill] object StorageProtocol {
       case Claim(lease, page, policy)       => lease != null && page != null && policy != null && policy.valid
       case Recover(lease, page, policy, scope) =>
         lease != null && page != null && policy != null && policy.valid && scope != null
+      case AcquireGuarded(lease, page, source, policy, _) =>
+        lease != null && page != null && policy != null && policy.valid && (source match {
+          case GuardedSource.Initial            => true
+          case GuardedSource.Recovery(revision) => revision > 0
+          case null                             => false
+        })
+      case Confirm(owner) => owner != null
       case Write(owner, revision, node, bytes) =>
         owner != null && revision > 0 && node != null && bytes != null
       case Delete(owner, revision, node) => owner != null && revision > 0 && node != null
@@ -231,6 +268,7 @@ private[spoonbill] object StorageProtocol {
     case Reserved(render: RenderToken)
     case Published(page: PageRef)
     case Claimed(owner: Owner, revision: Long)
+    case Confirmed
     case Changed(revision: Long)
     case Released
     case Rejected(reason: Rejection)
