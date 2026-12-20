@@ -19,7 +19,7 @@ class StorageMachineSpec extends StorageConformance {
       step._2
     }
 
-    private def client(): Repository = new RenderRepository {
+    private def client(): Repository = new GuardedRepository {
       def limits: Limits = state.limits
       def admit(command: Command): Either[Rejection, OperationId] = applyStep(state.admit(command))
       def commit(operation: OperationId): Result = applyStep(state.commit(operation))
@@ -28,6 +28,7 @@ class StorageMachineSpec extends StorageConformance {
       def read(owner: Owner, cachedRevision: Option[Long]): ReadResult = state.read(owner, cachedRevision)
       def renderRejection(token: RenderToken, published: Boolean): Option[Rejection] =
         state.renderRejection(token, published)
+      def observe(lease: Lease, page: PageRef): Option[GuardedSource] = state.observe(lease, page)
       def expiredCandidates(limit: Int): List[ExpiryCandidate] = state.expiredCandidates(limit)
     }
 
@@ -53,6 +54,12 @@ class StorageMachineSpec extends StorageConformance {
     intercept[IllegalArgumentException](db.first.admit(Command.Reserve(lease, null)))
     intercept[IllegalArgumentException](db.first.admit(Command.Claim(lease, page, Retention.KeepFor(null))))
     intercept[IllegalArgumentException](db.first.admit(Command.Recover(lease, page, Retention.Discard, null)))
+    intercept[IllegalArgumentException](db.first.admit(Command.AcquireGuarded(lease, page, null, Retention.Discard, true)))
+    intercept[IllegalArgumentException] {
+      db.first.admit(Command.AcquireGuarded(lease, page, GuardedSource.Recovery(0), Retention.Discard, false))
+    }
+    intercept[IllegalArgumentException](db.first.admit(Command.Confirm(null)))
+    intercept[IllegalArgumentException](settings.copy(namespace = null))
     intercept[IllegalArgumentException](settings.copy(operations = 0))
     intercept[IllegalArgumentException](Millis(0))
     intercept[IllegalArgumentException](Millis(Long.MaxValue))

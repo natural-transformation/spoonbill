@@ -194,6 +194,104 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  "Guarded state" should "check freshness and confirmation authority after waiting for the store lock" in {
+    Using.resource(new StateDatabase()) { db =>
+      val repo = open(db, limits.copy(namespace = Namespace.Guarded))
+      val lease = repo.register()
+      val keep = KeepFor(Millis(5))
+      def publish(name: String, freshFor: Long): PageRef = {
+        val token = repo.send(Reserve(lease, Qsid.of("device", name).viewKey)).asInstanceOf[Reserved].render
+        repo.send(Publish(token, initial, Millis(freshFor))) shouldBe Published(token.page)
+        token.page
+      }
+      val fresh = publish("short", 4)
+      val page = publish("long", 20)
+      val executor = Executors.newSingleThreadExecutor()
+      try {
+        given ExecutionContext = ExecutionContext.fromExecutor(executor)
+        repo.observe(lease, fresh) shouldBe Some(GuardedSource.Initial)
+        blocked(db, repo.store, 4)(Future(repo.observe(lease, fresh))) shouldBe None
+        val source = repo.observe(lease, page).get
+        val claim = repo.send(AcquireGuarded(lease, page, source, keep, provisional = true)).asInstanceOf[Claimed]
+        val confirm = repo.queue(Confirm(claim.owner))
+        blocked(db, repo.store, 10)(Future(repo.commit(confirm))) shouldBe Rejected(Rejection.Lost)
+        repo.send(Expire(ExpiryCandidate.Owned(claim.owner, claim.revision, 10))) shouldBe Released
+        val next = repo.register()
+        repo.send(Reserve(next, page.key)) shouldBe a[Reserved]
+        repo.commit(confirm) shouldBe Rejected(Rejection.Lost)
+      } finally executor.shutdownNow()
+    }
+  }
+
+  it should "replay a lost confirmation without changing the new provisional owner" in {
+    Using.resource(new StateDatabase()) { db =>
+      val repo = open(db, limits.copy(namespace = Namespace.Guarded))
+      val fault = new Fault(db, after = true)
+      val sender = PostgresStateRepository.open(fault.source, repo.store)
+      val lease = repo.register()
+      val keep = KeepFor(Millis(5))
+      val token = repo.send(Reserve(lease, pageKey)).asInstanceOf[Reserved].render
+      repo.send(Publish(token, initial, Millis(5))) shouldBe Published(token.page)
+      def acquire(): Claimed = {
+        val observed = repo.observe(lease, token.page).get
+        repo.send(AcquireGuarded(lease, token.page, observed, keep, provisional = true)).asInstanceOf[Claimed]
+      }
+      val first = acquire()
+      val confirm = repo.queue(Confirm(first.owner))
+      fault.armed.set(true)
+      intercept[PostgresStateRepository.Failure](sender.commit(confirm)).unresolved shouldBe true
+      repo.resolve(confirm) shouldBe Confirmed
+      repo.send(Release(first.owner, keep)) shouldBe Released
+      val second = acquire()
+      second.revision shouldBe first.revision + 1
+      sender.commit(confirm) shouldBe Confirmed
+      repo.send(Release(second.owner, keep)) shouldBe Released
+      repo.send(Reserve(lease, pageKey)) shouldBe a[Reserved]
+    }
+  }
+
+  it should "reject projected application state before sending it to PostgreSQL" in {
+    Using.resource(new StateDatabase()) { db =>
+      val repo = open(db, limits.copy(namespace = Namespace.Projected))
+      val lease = repo.register()
+      val token = repo.send(Reserve(lease, pageKey)).asInstanceOf[Reserved].render
+      val fault = new Fault(db, after = false)
+      val client = PostgresStateRepository.open(fault.source, repo.store)
+      fault.armed.set(true)
+      client.admit(Publish(token, initial, Millis(5))) shouldBe Left(Rejection.Stale)
+      repo.send(Publish(token, Vector.empty, Millis(5))) shouldBe Published(token.page)
+      val claim = repo.send(AcquireGuarded(lease, token.page, GuardedSource.Initial, Discard, true)).asInstanceOf[Claimed]
+      client.admit(Write(claim.owner, claim.revision, Id.TopLevel, initial)) shouldBe Left(Rejection.Stale)
+      client.admit(Delete(claim.owner, claim.revision, Id.TopLevel)) shouldBe Left(Rejection.Stale)
+      fault.armed.get() shouldBe true
+    }
+  }
+
+  it should "refuse projected payloads at the receiver before allocating a receipt" in {
+    Using.resource(new StateDatabase()) { db =>
+      val repo = open(db, limits.copy(namespace = Namespace.Projected))
+      // Exercise the receiver independently of the client's policy check.
+      val sql = """SELECT spoonbill_state_admit_v3(?, ?, NULL, NULL, NULL, NULL, NULL, NULL,
+                    NULL, NULL, NULL, NULL, ?, NULL, NULL)"""
+      Using.resource(db.source.getConnection) { connection =>
+        Using.resource(connection.prepareStatement(sql)) { query =>
+          query.setObject(1, repo.store.value)
+          for (action <- List("PublishFor", "Write", "Delete")) {
+            query.setString(2, action)
+            if (action == "PublishFor") query.setBytes(3, initial.toArray)
+            else query.setNull(3, java.sql.Types.BINARY)
+            Using.resource(query.executeQuery()) { rows =>
+              rows.next() shouldBe true
+              rows.getLong(1) shouldBe 0L
+              rows.wasNull() shouldBe false
+            }
+          }
+        }
+      }
+      repo.register().epoch shouldBe 1L
+    }
+  }
+
   // Interleave another client's work after the short clock/owner check.
   // The actual transfer must finish while that other client holds the lock.
   private def transfer[A](db: StateDatabase, store: StoreId)(between: => Unit)(
@@ -615,23 +713,28 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  it should "reject the old admission protocol at open and on an existing client" in {
-    Using.resource(new StateDatabase()) { db =>
-      val repo = open(db)
-      val lease = repo.register()
-      Using.resource(db.source.getConnection) { connection =>
-        Using.resource(connection.createStatement())(_.executeUpdate(
-          "ALTER FUNCTION spoonbill_state_admit_v2 RENAME TO spoonbill_state_admit"
-        ))
+  for (protocol <- List("admission", "observation")) {
+    it should s"reject an old $protocol protocol at open and on an existing client" in {
+      Using.resource(new StateDatabase()) { db =>
+        val repo = open(db, limits.copy(namespace = Namespace.Guarded))
+        val lease = repo.register()
+        val page = repo.send(Reserve(lease, pageKey)).asInstanceOf[Reserved].render.page
+        val alter = if (protocol == "admission")
+          "ALTER FUNCTION spoonbill_state_admit_v3 RENAME TO spoonbill_state_admit_v2"
+        else "DROP FUNCTION spoonbill_state_source_v1"
+        Using.resource(db.source.getConnection) { connection =>
+          Using.resource(connection.createStatement())(_.executeUpdate(alter))
+        }
+        def incompatible(call: => Any): Unit = {
+          val error = intercept[PostgresStateRepository.Failure](call)
+          error.unresolved shouldBe false
+          error.invalidatesLease shouldBe true
+          error.getCause.asInstanceOf[SQLException].getSQLState shouldBe "42883"
+        }
+        incompatible(PostgresStateRepository.open(db.source, repo.store))
+        if (protocol == "admission") incompatible(repo.admit(Renew(lease)))
+        else incompatible(repo.observe(lease, page))
       }
-      def incompatible(call: => Any): Unit = {
-        val error = intercept[PostgresStateRepository.Failure](call)
-        error.unresolved shouldBe false
-        error.invalidatesLease shouldBe true
-        error.getCause.asInstanceOf[SQLException].getSQLState shouldBe "42883"
-      }
-      incompatible(PostgresStateRepository.open(db.source, repo.store))
-      incompatible(repo.admit(Renew(lease)))
     }
   }
 

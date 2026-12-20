@@ -18,14 +18,10 @@ private[ownership] object StorageMachine {
   sealed trait Row
   final case class Rendering(render: RenderToken, deadline: Long) extends Row
   final case class Fresh(page: PageRef, deadline: Long, state: Vector[Byte]) extends Row
-  final case class Owned(owner: Owner, revision: Long, nodes: Nodes, onCrash: Retention, byteCount: Int) extends Row
+  final case class Owned(
+    owner: Owner, revision: Long, nodes: Nodes, onCrash: Retention, byteCount: Int, provisional: Boolean
+  ) extends Row
   final case class Retained(page: PageRef, revision: Long, nodes: Nodes, deadline: Long) extends Row
-
-  /** No payload or ownership. Recovery advances the revision even without an edit. */
-  enum GuardedSource {
-    case Initial
-    case Recovery(revision: Long)
-  }
 
   // Keep the command only while it can commit. A receipt never needs a copy of the snapshot.
   final case class Submitted(command: Command, recoveryRevision: Option[Long])
@@ -153,29 +149,25 @@ private[ownership] object StorageMachine {
 
     def admit(command: Command): (State, Either[Rejection, OperationId]) = {
       require(command != null && command.valid)
-      val size = command match {
-        case Publish(_, bytes, _)  => bytes.size
-        case Write(_, _, _, bytes) => bytes.size
-        case _                     => 0
-      }
       val pool = command match {
         case _: Renew if limits.protectedReceipts   => Pool.Renewal
         case _: Release if limits.protectedReceipts => Pool.Release
         case _ => Pool.Ordinary
       }
-      if (size > limits.bytesPerPage || !canAdmit(pool))
-        (this, Left(Rejection.Capacity))
-      else {
-        val id       = OperationId(store, lastOperation + 1)
-        val deadline = now + limits.commitWithin.value
-        // A recovery delayed across a second retention of this generation must
-        // not claim that later snapshot, even under the same instance lease.
-        val expected = command match {
-          case Recover(_, page, _, _) => pages.get(page.key).collect { case Retained(`page`, rev, _, _) => rev }
-          case _                      => None
-        }
-        val ticket = Receipt(pool, deadline, deadline + limits.retryFor.value, Left(Submitted(command, expected)))
-        (copy(lastOperation = id.value, receipts = receipts.updated(id, ticket), usage = usage.change(pool, 1)), Right(id))
+      command.payloadRejection(limits) match {
+        case Some(reason) => (this, Left(reason))
+        case None if !canAdmit(pool) => (this, Left(Rejection.Capacity))
+        case None =>
+          val id       = OperationId(store, lastOperation + 1)
+          val deadline = now + limits.commitWithin.value
+          // A recovery delayed across a second retention of this generation must
+          // not claim that later snapshot, even under the same instance lease.
+          val expected = command match {
+            case Recover(_, page, _, _) => pages.get(page.key).collect { case Retained(`page`, rev, _, _) => rev }
+            case _                      => None
+          }
+          val ticket = Receipt(pool, deadline, deadline + limits.retryFor.value, Left(Submitted(command, expected)))
+          (copy(lastOperation = id.value, receipts = receipts.updated(id, ticket), usage = usage.change(pool, 1)), Right(id))
       }
     }
 
@@ -197,13 +189,23 @@ private[ownership] object StorageMachine {
     def live(lease: Lease): Boolean = epochs.get(lease).exists(now < _)
 
     /** Inspect only the page identity and eligibility before opening a guard. */
+    def observe(lease: Lease, page: PageRef): Option[GuardedSource] =
+      if (limits.namespace == Namespace.Unguarded || lease == null || page == null) None
+      else guardedSource(lease, page)
+
     def guardedSource(lease: Lease, page: PageRef): Option[GuardedSource] =
       if (!live(lease) || !canAdmit(Pool.Ordinary) || !canOwn) None
-      else pages.get(page.key).collect {
-        case Fresh(`page`, deadline, _) if now < deadline && pages.size - index.unclaimed < limits.views =>
-          GuardedSource.Initial
-        case Retained(`page`, revision, _, deadline) if now < deadline && revision < Long.MaxValue =>
-          GuardedSource.Recovery(revision)
+      else sourceAt(page).filter {
+        case GuardedSource.Initial            => pages.size - index.unclaimed < limits.views
+        case GuardedSource.Recovery(revision) => revision < Long.MaxValue
+      }
+
+    // At commit the command already owns a receipt. Recheck the observed
+    // source independently of the current admission capacity.
+    private def sourceAt(page: PageRef): Option[GuardedSource] =
+      pages.get(page.key).collect {
+        case Fresh(`page`, deadline, _) if now < deadline => GuardedSource.Initial
+        case Retained(`page`, revision, _, deadline) if now < deadline => GuardedSource.Recovery(revision)
       }
 
     private def current(owner: Owner): Option[Owned] =
@@ -244,10 +246,30 @@ private[ownership] object StorageMachine {
       case Publish(render, state, freshFor) => publish(render, state, freshFor)
       case Abort(render)                    => abort(render)
 
+      case _: Claim | _: Recover if limits.namespace != Namespace.Unguarded => reject(Rejection.Stale)
       case Claim(lease, page, onCrash) =>
         acquire(id, lease, page, onCrash, None, None)
       case Recover(lease, page, onCrash, scope) =>
         acquire(id, lease, page, onCrash, Some(scope), submitted.recoveryRevision)
+      case AcquireGuarded(lease, page, source, onCrash, provisional) =>
+        if (limits.namespace == Namespace.Unguarded || (limits.namespace == Namespace.Projected && !provisional))
+          reject(Rejection.Stale)
+        else if (!live(lease)) reject(Rejection.Lost)
+        else if (!sourceAt(page).contains(source)) reject(Rejection.Stale)
+        else source match {
+          case GuardedSource.Initial =>
+            acquire(id, lease, page, onCrash, None, None, provisional)
+          case GuardedSource.Recovery(revision) =>
+            acquire(id, lease, page, onCrash, Some(RecoveryScope.RootOnly), Some(revision), provisional)
+        }
+      case Confirm(owner) =>
+        if (limits.namespace == Namespace.Unguarded) reject(Rejection.Stale)
+        else current(owner) match {
+          case None => reject(Rejection.Lost)
+          case Some(row) if !row.provisional => reject(Rejection.Stale)
+          case Some(row) =>
+            (copy(pages = pages.updated(owner.page.key, row.copy(provisional = false))), Confirmed)
+        }
       case Write(owner, revision, node, bytes) =>
         mutate(owner, Some(revision), node, Some(bytes))
       case Delete(owner, revision, node) =>
@@ -268,6 +290,7 @@ private[ownership] object StorageMachine {
     def publish(render: RenderToken, state: Vector[Byte], freshFor: Millis): (State, Result) =
       renderRejection(render) match {
         case Some(reason) => reject(reason)
+        case None if limits.namespace == Namespace.Projected && state.nonEmpty => reject(Rejection.Stale)
         case None if state.size > limits.bytesPerPage => reject(Rejection.Capacity)
         case None =>
           val page = render.page
@@ -289,12 +312,13 @@ private[ownership] object StorageMachine {
         (copy(epochs = epochs.updated(lease, deadline), index = index.renew(lease, epochs(lease), deadline)), Renewed)
       }
 
-    // A local reconstruction starts with Discard. Only the same live owner
-    // can enable crash retention after its guard acknowledges the new root.
+    // The local service uses a private store with ordinary claims. Its
+    // direct confirmation must never change a provisioned guard policy.
     def confirmReconstruction(owner: Owner, retention: Retention): (State, Boolean) =
       current(owner) match {
-        case None      => (this, false)
-        case Some(row) => (copy(pages = pages.updated(owner.page.key, row.copy(onCrash = retention))), true)
+        case Some(row) if limits.namespace == Namespace.Unguarded =>
+          (copy(pages = pages.updated(owner.page.key, row.copy(onCrash = retention))), true)
+        case _ => (this, false)
       }
 
     def release(owner: Owner, retention: Retention): (State, Result) =
@@ -340,12 +364,13 @@ private[ownership] object StorageMachine {
       page: PageRef,
       onCrash: Retention,
       recovery: Option[RecoveryScope],
-      expected: Option[Long]
+      expected: Option[Long],
+      provisional: Boolean = false
     ): (State, Result) = {
       def own(nodes: Nodes, revision: Long): (State, Result) = {
         val owner = Owner(page, lease, id.value)
         val size  = nodes.valuesIterator.map(_.size).sum
-        put(page.key, Owned(owner, revision, nodes, onCrash, size), Claimed(owner, revision))
+        put(page.key, Owned(owner, revision, nodes, onCrash, size, provisional), Claimed(owner, revision))
       }
 
       if (!live(lease)) reject(Rejection.Lost)
@@ -382,7 +407,8 @@ private[ownership] object StorageMachine {
     // A local manager captures the current revision and edits it in the same
     // atomic step. A queued repository command always supplies its earlier revision.
     def edit(owner: Owner, node: Id, bytes: Option[Vector[Byte]]): (State, Result) =
-      mutate(owner, None, node, bytes)
+      if (limits.namespace == Namespace.Projected) reject(Rejection.Stale)
+      else mutate(owner, None, node, bytes)
 
     private def mutate(
       owner: Owner,
@@ -406,7 +432,7 @@ private[ownership] object StorageMachine {
     private def retire(row: Owned, retention: Retention, ended: Long): (State, Result) = {
       val page = row.owner.page
       retention match {
-        case Retention.KeepFor(duration) if now < ended + duration.value =>
+        case Retention.KeepFor(duration) if !row.provisional && now < ended + duration.value =>
           put(page.key, Retained(page, row.revision, row.nodes, ended + duration.value), Released)
         case _ => remove(page.key)
       }
@@ -417,8 +443,8 @@ private[ownership] object StorageMachine {
       case Fresh(page, deadline, _) if now >= deadline    => Some(ExpiryCandidate.Fresh(page, deadline))
       case Retained(page, revision, _, deadline) if now >= deadline =>
         Some(ExpiryCandidate.Retained(page, revision, deadline))
-      case Owned(owner, revision, _, _, _) =>
-        epochs.get(owner.lease).filter(now >= _).map(ExpiryCandidate.Owned(owner, revision, _))
+      case row: Owned =>
+        epochs.get(row.owner.lease).filter(now >= _).map(ExpiryCandidate.Owned(row.owner, row.revision, _))
       case _ => None
     }
 

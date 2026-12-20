@@ -29,10 +29,11 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
   clockMillis: () => Long
 ) {
   import StateRepository.{Rejected, decode, historical}
-  import StorageMachine.{GuardedSource, State}
+  import StorageMachine.State
 
   private val monitor = new Object
-  private var state   = State(StoreId(UUID.randomUUID()), limits)
+  private val id      = StoreId(UUID.randomUUID())
+  private var state   = State(id, limits)
 
   private def transaction[A](step: State => (State, A)): A = monitor.synchronized {
     val now = clockMillis()
@@ -68,6 +69,9 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
 
   private[ownership] def guardedSource(lease: Lease, page: PageRef): Option[GuardedSource] =
     query(_.guardedSource(lease, page))
+
+  private[ownership] def observe(lease: Lease, page: PageRef): Option[GuardedSource] =
+    query(_.observe(lease, page))
 
   /** Recheck the observation and acquire under the same store lock. A new
     * retention of this generation must go through its own guard opening.
@@ -134,6 +138,7 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
   }
 
   def client[F[_]](using F: Effect[F]): StateRepository[F] = new StateRepository[F] {
+    override def storeId: Option[StoreId] = Some(id)
     def limits: Limits = InMemoryStateRepository.this.limits
     def admit(command: Command): F[Either[Rejection, OperationId]] = F.delay(transaction(_.admit(command)))
     def commit(operation: OperationId): F[Result]                 = F.delay(transaction(_.commit(operation)))

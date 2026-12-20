@@ -19,7 +19,7 @@ class InMemoryStateRepositorySpec extends StorageConformance {
 
   private def await[A](future: Future[A]): A = Await.result(future, 10.seconds)
 
-  private final class Client(store: InMemoryStateRepository) extends RenderRepository {
+  private final class Client(store: InMemoryStateRepository) extends GuardedRepository {
     private val repo = store.client[Future]
     def limits: Limits                                             = repo.limits
     def admit(command: Command): Either[Rejection, OperationId]     = await(repo.admit(command))
@@ -30,6 +30,7 @@ class InMemoryStateRepositorySpec extends StorageConformance {
     def expiredCandidates(limit: Int): List[ExpiryCandidate]         = await(repo.expiredCandidates(limit))
     def renderRejection(token: RenderToken, published: Boolean): Option[Rejection] =
       store.renderRejection(token, published)
+    def observe(lease: Lease, page: PageRef): Option[GuardedSource] = store.observe(lease, page)
 
     def submit(command: Command): OperationId =
       admit(command).fold(reason => fail(s"Admission failed for $command: $reason"), identity)

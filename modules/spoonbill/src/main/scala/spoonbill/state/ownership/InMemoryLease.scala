@@ -54,6 +54,8 @@ private[spoonbill] object InMemoryLease {
   ): Unit = {
     require(store != null && settings != null && instance != null)
     require(reporter != null, "A lease needs the service reporter")
+    // Local guards isolate a private store and acquire with ordinary claims.
+    require(store.limits.namespace == Namespace.Unguarded, "Local leases require a store that accepts ordinary claims")
     require(settings.period.value < store.limits.leaseFor.value, "Renew before the lease expires")
   }
 
@@ -269,7 +271,7 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
       new GuardedPage[F] {
         private val slot = new Acquisition
         val page: PageRef = ref
-        val recovering: Boolean = source != StorageMachine.GuardedSource.Initial
+        val recovering: Boolean = source != GuardedSource.Initial
         def acquire(reconstruct: Boolean): F[Either[Rejection, StateManager[F]]] = F.delay {
           val onCrash = if (reconstruct) Retention.Discard else retention
           slot.take(store.acquireGuarded(lease, ref, onCrash, source), reconstruct).map(store.manager[F](_))
