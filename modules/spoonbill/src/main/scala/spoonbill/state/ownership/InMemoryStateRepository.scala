@@ -203,16 +203,16 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
 
     def read[T: StateDeserializer](node: Id): F[Option[T]] = F.delay(decode[T](current(), node, requireRoot))
 
-    private def edit(node: Id, bytes: Option[Vector[Byte]]): Unit = {
-      require(node != null)
+    private def edit(node: Id, bytes: Option[Vector[Byte]]): Unit =
       transaction(_.edit(owner, node, bytes)) match {
         case Result.Changed(_)       => ()
         case Result.Rejected(reason) => throw new Rejected(reason)
         case _                       => throw new IllegalStateException("Unexpected local mutation result")
       }
-    }
 
     def write[T: StateSerializer](node: Id, value: T): F[Unit] = F.delay {
+      require(node != null)
+      if (limits.namespace == Namespace.Projected) throw new Rejected(Rejection.Stale)
       // Avoid invoking application code on a known stale handle. Ownership
       // can change during serialization, so edit checks it again under lock.
       current()
@@ -221,6 +221,9 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
       edit(node, Some(bytes.toVector))
     }
 
-    def delete(node: Id): F[Unit] = F.delay(edit(node, None))
+    def delete(node: Id): F[Unit] = F.delay {
+      require(node != null)
+      edit(node, None)
+    }
   }
 }

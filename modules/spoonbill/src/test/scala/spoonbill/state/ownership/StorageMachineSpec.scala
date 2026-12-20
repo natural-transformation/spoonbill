@@ -77,4 +77,34 @@ class StorageMachineSpec extends StorageConformance {
     result shouldBe Result.Rejected(Rejection.Capacity)
     refused.admit(Command.Reserve(lease, viewKey))._2 shouldBe Left(Rejection.Capacity)
   }
+
+  "Guarded recovery" should "confirm the last revision and refuse to advance it again" in {
+    val lease = Lease(store, InstanceId(new UUID(0, 1)), 1)
+    val page = PageRef(store, viewKey, 1)
+    val keep = Retention.KeepFor(Millis(4))
+    val nodes = Map(avocet.Id.TopLevel -> Vector[Byte](1))
+    val row = StorageMachine.Retained(page, Long.MaxValue - 1, nodes, 4L)
+    val epochs = Map(lease -> 10L)
+    var state = StorageMachine.State(store, settings.copy(namespace = Namespace.Guarded, operations = 8),
+      lastOperation = 1, lastGeneration = 1, epochs = epochs, pages = Map(viewKey -> row),
+      index = StorageMachine.Index().update(row, epochs, adding = true))
+    def send(command: Command): Result = {
+      val (pending, ticket) = state.admit(command)
+      val (next, answer) = pending.commit(ticket.toOption.get)
+      state = next
+      answer
+    }
+
+    val source = GuardedSource.Recovery(Long.MaxValue - 1)
+    state.observe(lease, page) shouldBe Some(source)
+    val claim = send(Command.AcquireGuarded(lease, page, source, keep, provisional = true)).asInstanceOf[Result.Claimed]
+    claim.revision shouldBe Long.MaxValue
+    send(Command.Confirm(claim.owner)) shouldBe Result.Confirmed
+    state.read(claim.owner, None) shouldBe ReadResult.Snapshot(Long.MaxValue, nodes)
+    send(Command.Release(claim.owner, keep)) shouldBe Result.Released
+    state.observe(lease, page) shouldBe None
+    send(Command.AcquireGuarded(lease, page, GuardedSource.Recovery(Long.MaxValue), keep, provisional = true)) shouldBe
+      Result.Rejected(Rejection.Capacity)
+    state.pages(viewKey) shouldBe row.copy(revision = Long.MaxValue)
+  }
 }

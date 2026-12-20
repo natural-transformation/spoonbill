@@ -77,11 +77,18 @@ class InMemoryStateRepositorySpec extends StorageConformance {
     val Claimed(owner, rev) = db.acquire(Vector.empty)
     val manager = db.store.manager[Future](owner)
     given spoonbill.state.StateSerializer[Array[Byte]] = bytes => bytes
+    given spoonbill.state.StateSerializer[String] = _ => fail("serialized projected state")
     def refused(edit: => Future[Unit]): Unit =
       intercept[InMemoryStateRepository.Rejected](await(edit)).reason shouldBe Rejection.Stale
+    refused(manager.write(Id.TopLevel, "must not serialize"))
+    refused(manager.write(Id.TopLevel, new Array[Byte](db.store.limits.bytesPerPage + 1)))
     refused(manager.write(Id.TopLevel, edited.toArray))
     refused(manager.delete(Id.TopLevel))
+    intercept[IllegalArgumentException](await(manager.write(null, "invalid node")))
     db.repo.read(owner, None) shouldBe ReadResult.Snapshot(rev, Map(Id.TopLevel -> Vector.empty[Byte]))
+    db.repo.runCommand(Release(owner, Discard)) shouldBe Released
+    refused(manager.write(Id.TopLevel, "retired"))
+    refused(manager.delete(Id.TopLevel))
   }
 
   it should "leave a guarded owner provisional after a local confirmation attempt" in {

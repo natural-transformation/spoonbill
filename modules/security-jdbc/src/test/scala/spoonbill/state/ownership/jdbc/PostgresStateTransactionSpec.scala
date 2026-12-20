@@ -223,6 +223,45 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "confirm the last guarded revision and refuse another recovery without wrapping" in {
+    Using.resource(new StateDatabase()) { db =>
+      val repo = open(db, limits.copy(namespace = Namespace.Guarded))
+      val lease = repo.register()
+      val keep = KeepFor(Millis(5))
+      val token = repo.send(Reserve(lease, pageKey)).asInstanceOf[Reserved].render
+      val page = token.page
+      repo.send(Publish(token, initial, Millis(5))) shouldBe Published(page)
+      val first = repo.send(AcquireGuarded(lease, page, GuardedSource.Initial, keep, false)).asInstanceOf[Claimed]
+      repo.send(Release(first.owner, keep)) shouldBe Released
+
+      // Move only this retained row to the last revision that can advance.
+      Using.resource(db.source.getConnection) { connection =>
+        val sql = """UPDATE spoonbill_state_page SET revision = ?
+                     WHERE store_id = ? AND view_key = ? AND generation = ? AND phase = 'Retained'"""
+        Using.resource(connection.prepareStatement(sql)) { query =>
+          query.setLong(1, Long.MaxValue - 1)
+          query.setObject(2, repo.store.value)
+          query.setString(3, page.key.value)
+          query.setLong(4, page.generation)
+          query.executeUpdate() shouldBe 1
+        }
+      }
+
+      def recover(revision: Long): Result =
+        repo.send(AcquireGuarded(lease, page, GuardedSource.Recovery(revision), keep, provisional = true))
+      repo.observe(lease, page) shouldBe Some(GuardedSource.Recovery(Long.MaxValue - 1))
+      val last = recover(Long.MaxValue - 1).asInstanceOf[Claimed]
+      last.revision shouldBe Long.MaxValue
+      repo.send(Confirm(last.owner)) shouldBe Confirmed
+      repo.read(last.owner, None) shouldBe ReadResult.Snapshot(Long.MaxValue, Map(Id.TopLevel -> initial))
+      repo.send(Release(last.owner, keep)) shouldBe Released
+      repo.observe(lease, page) shouldBe None
+      recover(Long.MaxValue) shouldBe Rejected(Rejection.Capacity)
+      db.at(5)
+      repo.expiredCandidates(1) shouldBe List(ExpiryCandidate.Retained(page, Long.MaxValue, 5L))
+    }
+  }
+
   it should "replay a lost confirmation without changing the new provisional owner" in {
     Using.resource(new StateDatabase()) { db =>
       val repo = open(db, limits.copy(namespace = Namespace.Guarded))
