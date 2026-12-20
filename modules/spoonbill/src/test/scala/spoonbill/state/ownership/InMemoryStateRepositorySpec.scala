@@ -50,6 +50,49 @@ class InMemoryStateRepositorySpec extends StorageConformance {
   private val original = Vector[Byte](1)
   private val edited   = Vector[Byte](2)
 
+  private final class GuardedStore(mode: Namespace) {
+    private val limits = Limits(Millis(10), Millis(5), Millis(30), Millis(60), 1, 1, 1, 16, 1, 16, namespace = mode)
+    val store = new InMemoryStateRepository(limits, () => 0L)
+    val repo = new Client(store)
+    val lease = repo.runCommand(Register(InstanceId(new UUID(0, 1)))).asInstanceOf[Registered].lease
+    val token = repo.runCommand(Reserve(lease, Qsid.of("device", "page").viewKey)).asInstanceOf[Reserved].render
+
+    def acquire(bytes: Vector[Byte]): Claimed = {
+      store.publish(token, bytes, Millis(4)) shouldBe Published(token.page)
+      repo.runCommand(AcquireGuarded(lease, token.page, GuardedSource.Initial, Discard, true)).asInstanceOf[Claimed]
+    }
+  }
+
+  "In-memory clients" should "report the same identity as their store's lease" in {
+    val db = new GuardedStore(Namespace.Guarded)
+    val id = db.store.client[Future].storeId
+    id shouldBe Some(db.lease.store)
+    db.store.client[Future].storeId shouldBe id
+    new GuardedStore(Namespace.Guarded).store.client[Future].storeId should not be id
+  }
+
+  "Direct local operations" should "keep a projected marker empty through publication and manager edits" in {
+    val db = new GuardedStore(Namespace.Projected)
+    db.store.publish(db.token, original, Millis(4)) shouldBe Rejected(Rejection.Stale)
+    val Claimed(owner, rev) = db.acquire(Vector.empty)
+    val manager = db.store.manager[Future](owner)
+    given spoonbill.state.StateSerializer[Array[Byte]] = bytes => bytes
+    def refused(edit: => Future[Unit]): Unit =
+      intercept[InMemoryStateRepository.Rejected](await(edit)).reason shouldBe Rejection.Stale
+    refused(manager.write(Id.TopLevel, edited.toArray))
+    refused(manager.delete(Id.TopLevel))
+    db.repo.read(owner, None) shouldBe ReadResult.Snapshot(rev, Map(Id.TopLevel -> Vector.empty[Byte]))
+  }
+
+  it should "leave a guarded owner provisional after a local confirmation attempt" in {
+    val db = new GuardedStore(Namespace.Guarded)
+    val owner = db.acquire(original).owner
+    val keep = KeepFor(Millis(4))
+    db.store.confirmReconstruction(owner, keep) shouldBe false
+    db.repo.runCommand(Release(owner, keep)) shouldBe Released
+    db.repo.runCommand(Reserve(db.lease, db.token.page.key)) shouldBe a[Reserved]
+  }
+
   private final class Race(ec: ExecutionContext) {
     private val db = new Shared(Limits(Millis(10), Millis(5), Millis(30), Millis(60), 2, 1, 1, 16, 1, 16))
     val a = db.first

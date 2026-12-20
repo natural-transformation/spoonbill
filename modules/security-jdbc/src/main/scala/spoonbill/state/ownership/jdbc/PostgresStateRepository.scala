@@ -364,6 +364,8 @@ private[spoonbill] final class PostgresStateRepository private (
         results(query) { rows =>
           require(rows.next())
           val id = rows.getLong(1)
+          // The adapter normally rejects forbidden payloads first. A stricter
+          // receiver signals a policy mismatch with zero and capacity with NULL.
           if (rows.wasNull()) Left(Rejection.Capacity)
           else if (id == 0) Left(Rejection.Stale)
           else Right(OperationId(store, id))

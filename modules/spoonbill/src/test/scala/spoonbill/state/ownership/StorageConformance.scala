@@ -244,6 +244,26 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
     db.first.send(Release(owner, keep)) shouldBe Released
   }
 
+  it should "refuse a source that does not match the page phase even when the revision matches" in {
+    val db = open(guarded)
+    val lease = db.first.register()
+    val peer = db.second.register(InstanceId(new UUID(0, 2)))
+    val token = db.first.reserve(lease)
+    val page = token.page
+    def acquire(source: GuardedSource): Result =
+      db.second.send(AcquireGuarded(peer, page, source, keep, false))
+
+    acquire(GuardedSource.Initial) shouldBe Rejected(Rejection.Stale)
+    db.first.send(Publish(token, initial, Millis(4))) shouldBe Published(page)
+    acquire(GuardedSource.Recovery(1)) shouldBe Rejected(Rejection.Stale)
+    db.second.observe(peer, page) shouldBe Some(GuardedSource.Initial)
+
+    val (owner, rev) = claimed(db.first.send(AcquireGuarded(lease, page, GuardedSource.Initial, keep, false)))
+    acquire(GuardedSource.Initial) shouldBe Rejected(Rejection.Stale)
+    acquire(GuardedSource.Recovery(rev)) shouldBe Rejected(Rejection.Stale)
+    db.first.read(owner, None) shouldBe ReadResult.Snapshot(rev, Map(Id.TopLevel -> initial))
+  }
+
   it should "check deadlines again at acquisition even before a sweep" in {
     val db = open(guarded)
     val lease = db.first.register()
@@ -266,9 +286,11 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
     val next = db.first.publish(lease)
     db.second.send(AcquireGuarded(lease, fresh, GuardedSource.Initial, keep, false)) shouldBe Rejected(Rejection.Stale)
     val delayed = db.first.queue(AcquireGuarded(lease, next, GuardedSource.Initial, keep, false))
+    val mismatched = db.first.queue(AcquireGuarded(lease, next, GuardedSource.Recovery(1), keep, false))
     db.at(10)
     db.second.observe(lease, next) shouldBe None
     db.second.commit(delayed) shouldBe Rejected(Rejection.Lost)
+    db.second.commit(mismatched) shouldBe Rejected(Rejection.Lost)
     db.first.observe(db.second.register(), next) shouldBe Some(GuardedSource.Initial)
   }
 
@@ -394,6 +416,8 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
     db.second.send(AcquireGuarded(lease, page, GuardedSource.Initial, keep, true)) shouldBe Rejected(Rejection.Stale)
     val (owner, _) = claimed(db.first.send(Claim(lease, page, keep)))
     db.first.send(Confirm(owner)) shouldBe Rejected(Rejection.Stale)
+    db.first.send(Release(owner, Discard)) shouldBe Released
+    db.second.send(Confirm(owner)) shouldBe Rejected(Rejection.Stale)
   }
 
   it should "admit only empty markers and provisional acquisitions for projected pages" in {

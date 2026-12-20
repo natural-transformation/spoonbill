@@ -450,8 +450,9 @@ Local leases reject the two remote guard policies before registration.
 
 1. Before opening the guard, `observe(lease, page)` checks the epoch,
    generation, deadlines, view limit and receipt capacity. It returns
-   only `Initial` or `Recovery(revision)` for an eligible row. It neither
-   copies application bytes nor reserves a receipt.
+   `Initial` or `Recovery(revision)` for an eligible row and `None` without
+   a reason otherwise. It neither copies application bytes nor reserves
+   a receipt.
 2. After authorization, `AcquireGuarded` names that exact observation.
    The store checks it at commit. A later retirement of the same generation
    has a different revision even if the application never edited it.
@@ -466,6 +467,20 @@ Local leases reject the two remote guard policies before registration.
    id. A replay returns history and cannot confirm the next owner.
    If the ordinary quota prevents confirmation, the protected release
    can still discard the provisional state.
+
+When the store evaluates a pending command before its
+[commit deadline](#repository-contract), the first matching condition
+determines the refusal.
+
+| Command | Condition in check order | Refusal |
+| --- | --- | --- |
+| `AcquireGuarded` | Unguarded store, or a non-provisional acquisition in a projected store | `Stale` |
+| | The lease is no longer live | `Lost` |
+| | The page is missing, rendering, owned or expired, or its generation or source differs | `Stale` |
+| | A fresh page has no view slot, the release reserve is insufficient or a retained revision cannot advance | `Capacity` |
+| `Confirm` | Unguarded store | `Stale` |
+| | The named owner is no longer the live owner of that page | `Lost` |
+| | The live owner is not provisional | `Stale` |
 
 Projected stores require a provisional acquisition even for a retained
 application. They accept only empty markers at publication. The adapter

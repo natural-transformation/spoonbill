@@ -276,10 +276,13 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
       Using.resource(db.source.getConnection) { connection =>
         Using.resource(connection.prepareStatement(sql)) { query =>
           query.setObject(1, repo.store.value)
-          for (action <- List("PublishFor", "Write", "Delete")) {
+          val invalid = List("PublishFor" -> Some(initial), "PublishFor" -> None, "Write" -> None, "Delete" -> None)
+          for ((action, payload) <- invalid) {
             query.setString(2, action)
-            if (action == "PublishFor") query.setBytes(3, initial.toArray)
-            else query.setNull(3, java.sql.Types.BINARY)
+            payload match {
+              case Some(bytes) => query.setBytes(3, bytes.toArray)
+              case None        => query.setNull(3, java.sql.Types.BINARY)
+            }
             Using.resource(query.executeQuery()) { rows =>
               rows.next() shouldBe true
               rows.getLong(1) shouldBe 0L
@@ -289,6 +292,24 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
         }
       }
       repo.register().epoch shouldBe 1L
+    }
+  }
+
+  it should "distinguish a receiver policy refusal from exhausted capacity" in {
+    Using.resource(new StateDatabase()) { db =>
+      val repo = open(db, limits.copy(namespace = Namespace.Guarded))
+      val token = repo.send(Reserve(repo.register(), pageKey)).asInstanceOf[Reserved].render
+      // Simulate a stricter receiver after the adapter has read the policy.
+      // A real store keeps its policy fixed for the lifetime of its id.
+      Using.resource(db.source.getConnection) { connection =>
+        val sql = "UPDATE spoonbill_state_store SET namespace_kind = 'Projected' WHERE store_id = ?"
+        Using.resource(connection.prepareStatement(sql)) { query =>
+          query.setObject(1, repo.store.value)
+          query.executeUpdate() shouldBe 1
+        }
+      }
+      repo.admit(Publish(token, initial, Millis(5))) shouldBe Left(Rejection.Stale)
+      repo.queue(Publish(token, Vector.empty, Millis(5))).value shouldBe token.reservation.value + 1
     }
   }
 
