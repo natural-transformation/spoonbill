@@ -47,7 +47,7 @@ class RemoteLeaseSpec extends AnyFlatSpec with Matchers {
     }
     def sample(): Long = now.millis.toNanos
     def start(instance: InstanceId = stable): RemoteLease =
-      RemoteLease.start(this, settings, this, worker, instance, () => sample())
+      RemoteLease.start(this, settings, this, worker, instance, () => sample(), new StorageMetrics)
     def run(): Unit = tasks.dequeue().run()
     def open(): RemoteLease = {
       val handle = start()
@@ -139,6 +139,8 @@ class RemoteLeaseSpec extends AnyFlatSpec with Matchers {
     val ids = f.commits.distinct
     ids.size shouldBe 2
     f.commits shouldBe ids.flatMap(id => List(id, id))
+    h.metrics.uncertainOutcomes shouldBe 2L
+    h.metrics.renewalFailures shouldBe 0L
     f.now = 119
     h.current shouldBe Some(lease)
     f.now = 120
@@ -241,6 +243,7 @@ class RemoteLeaseSpec extends AnyFlatSpec with Matchers {
       f.fire()
       f.run()
       attempts.toList shouldBe (Register(stable) :: List.fill(if (transient) 2 else 1)(Renew(lease)))
+      h.metrics.renewalFailures shouldBe 1L
       h.current shouldBe Some(lease)
       f.now = 60
       f.fire()
@@ -250,6 +253,7 @@ class RemoteLeaseSpec extends AnyFlatSpec with Matchers {
       f.now = 150
       h.current shouldBe None
       val expired = intercept[StateRepository.Rejected](await(h.termination))
+      h.metrics.renewalFailures shouldBe 2L
       expired.reason shouldBe Rejection.Lost
       expired.getCause shouldBe null
       expired.getSuppressed shouldBe empty
@@ -318,12 +322,14 @@ class RemoteLeaseSpec extends AnyFlatSpec with Matchers {
       if (f.now == 30) throw new RejectedExecutionException("full")
       f.worker.execute(task)
     }
-    val h = RemoteLease.start(f, settings, f, worker, stable, () => f.sample())
+    val h = RemoteLease.start(f, settings, f, worker, stable, () => f.sample(), new StorageMetrics)
     f.run()
     val lease = await(h.registration)
     f.now = 30
     f.fire()
     f.tasks shouldBe empty
+    h.metrics.capacityRefusals shouldBe 1L
+    h.metrics.renewalFailures shouldBe 1L
     h.current shouldBe Some(lease)
     f.now = 60
     f.fire()
@@ -347,6 +353,7 @@ class RemoteLeaseSpec extends AnyFlatSpec with Matchers {
     f.run()
     intercept[CallError](await(h.termination)) shouldBe failure
     h.current shouldBe None
+    h.metrics.renewalFailures shouldBe 1L
   }
 
   it should "stop on a failed clock or reentrant close without dispatching a renewal" in {

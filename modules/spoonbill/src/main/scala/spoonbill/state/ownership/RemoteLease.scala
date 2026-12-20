@@ -43,8 +43,9 @@ private[spoonbill] object RemoteLease {
     timer: InMemoryLease.Timer,
     worker: ExecutionContext,
     instance: InstanceId = InstanceId(UUID.randomUUID()),
-    nanoTime: () => Long = () => System.nanoTime()
-  ): RemoteLease = install(control, settings, timer, worker, instance, nanoTime)(identity)
+    nanoTime: () => Long = () => System.nanoTime(),
+    metrics: StorageMetrics = spoonbill.Metrics.storage
+  ): RemoteLease = install(control, settings, timer, worker, instance, nanoTime, metrics)(identity)
 
   /** Finish wiring the service before registration can fail or a tick
     * can reach either supervisor. A failed build never registers.
@@ -55,12 +56,13 @@ private[spoonbill] object RemoteLease {
     timer: InMemoryLease.Timer,
     worker: ExecutionContext,
     instance: InstanceId,
-    nanoTime: () => Long
+    nanoTime: () => Long,
+    metrics: StorageMetrics = spoonbill.Metrics.storage
   )(build: RemoteLease => A): A = {
     require(control != null && settings != null && timer != null && worker != null)
-    require(instance != null && nanoTime != null)
+    require(instance != null && nanoTime != null && metrics != null)
     require((worker ne ExecutionContext.parasitic) && (worker ne ExecutionContext.global))
-    val handle = new RemoteLease(control, settings, timer, worker, nanoTime)
+    val handle = new RemoteLease(control, settings, timer, worker, nanoTime, metrics)
     try {
       val service = build(handle)
       handle.begin(instance)
@@ -83,7 +85,8 @@ private[spoonbill] final class RemoteLease private (
   settings: RemoteLease.Settings,
   timer: InMemoryLease.Timer,
   worker: ExecutionContext,
-  nanoTime: () => Long
+  nanoTime: () => Long,
+  private[ownership] val metrics: StorageMetrics
 ) extends AutoCloseable {
   import RemoteLeaseMachine.*
 
@@ -163,7 +166,7 @@ private[spoonbill] final class RemoteLease private (
   // Never run a codec, user callback or storage operation under this lock.
   private[ownership] def whileTracked[A](cell: RemoteStateManager[?])(operation: => A): A =
     within((_, _) => Option.when(managers.contains(cell))(attempt(operation))).flatten
-      .getOrElse(throw new StateRepository.Rejected(Rejection.Lost)).get
+      .getOrElse(throw new StateRepository.Rejected(metrics.rejected(Rejection.Lost))).get
 
   private[ownership] def forget(cell: RemoteStateManager[?]): Unit =
     lock.synchronized { managers -= cell }
@@ -181,8 +184,10 @@ private[spoonbill] final class RemoteLease private (
     advance(event).action match {
       case Action.Run(request) =>
         attempt(worker.execute(() => execute(request))).failed.foreach {
-          case error: RejectedExecutionException => advance(Event.Failed(request, transient = false), Some(error))
-          case error => advance(Event.Close, Some(error))
+          case error: RejectedExecutionException =>
+            metrics.capacityRefused()
+            advance(Event.Failed(request, transient = false), Some(error))
+          case error => advance(Event.Close, Some(error), failedControl = Some(request))
         }
       case _ => ()
     }
@@ -193,14 +198,14 @@ private[spoonbill] final class RemoteLease private (
   @tailrec private def execute(work: Request): Unit =
     if (advance(Event.Check).state.awaiting(work)) {
       val reply = attempt(work.id match {
-        case None     => Event.Admitted(work, control.admit(work.command))
-        case Some(id) => Event.Answered(work, control.commit(id))
+        case None     => Event.Admitted(work, metrics.admitted(control.admit(work.command)))
+        case Some(id) => Event.Answered(work, metrics.result(metrics.submitted(control.commit(id))))
       })
       val decision = reply match {
         case Success(event) => advance(event)
-        case Failure(error: InterruptedException) => advance(Event.Close, Some(error))
+        case Failure(error: InterruptedException) => advance(Event.Close, Some(error), failedControl = Some(work))
         case Failure(error: StateRepository.CallFailure) if error.invalidatesLease =>
-          advance(Event.Close, Some(error))
+          advance(Event.Close, Some(error), failedControl = Some(work))
         case Failure(error) =>
           val transient = error match {
             case failure: StateRepository.CallFailure => failure.retryableBeforeSubmission
@@ -218,7 +223,7 @@ private[spoonbill] final class RemoteLease private (
   // publish an earlier clock reading. Detach all cells in the same step.
   @tailrec private def advance(
     event: Event, failure: Option[Throwable] = None, update: (Lease, Long) => Unit = (_, _) => (),
-    recordFailure: () => Unit = () => ()
+    recordFailure: () => Unit = () => (), failedControl: Option[Request] = None
   ): Step = {
     var cleanup = List.empty[() => Unit]
     val (decision, detached, starting, cause, failures) = lock.synchronized {
@@ -227,6 +232,16 @@ private[spoonbill] final class RemoteLease private (
       val (step, error) = sample match {
         case Success(now) =>
           val step = RemoteLeaseMachine.step(state, event, now, budget)
+          // Observe the renewal decision before a view deadline can stop
+          // the epoch. A queued renewal need not have run when a page fails.
+          (state, step) match {
+            case (State.Running(_, Some(_), _), Step(_, Action.Stop(Some(_)))) => metrics.renewalFailed()
+            case (State.Running(_, Some(_), Some(_)), Step(_, Action.Stop(None)))
+                if failedControl.exists(state.awaiting) => metrics.renewalFailed()
+            case (State.Running(_, Some(_), Some(_)), Step(State.Running(_, _, None), Action.Ignore)) =>
+              metrics.renewalFailed()
+            case _ => ()
+          }
           if (step.state.current.isEmpty) (step, failure)
           else {
             // A failed call can itself discover a deadline. Record only

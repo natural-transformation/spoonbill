@@ -8,7 +8,8 @@ import StorageProtocol.Rejection
 /** Only the marker crosses the storage boundary. The owner check and
   * access to the view's immutable map share one critical section.
   */
-private[ownership] abstract class ProjectedStateManager[F[_]: Effect](maximum: Int) extends StateManager[F] {
+private[ownership] abstract class ProjectedStateManager[F[_]: Effect](maximum: Int, metrics: StorageMetrics)
+    extends StateManager[F] {
   private var local = Map.empty[Id, Any]
 
   protected def access[A](operation: => A): F[A]
@@ -25,7 +26,7 @@ private[ownership] abstract class ProjectedStateManager[F[_]: Effect](maximum: I
   private def put(node: Id, value: Any, baseline: Boolean): F[Unit] = access {
     require(node != null)
     val present = local.contains(node)
-    if (!present && local.size >= maximum) throw new StateRepository.Rejected(Rejection.Capacity)
+    if (!present && local.size >= maximum) throw new StateRepository.Rejected(metrics.rejected(Rejection.Capacity))
     if (!baseline || !present) local = local.updated(node, value)
   }
 
@@ -40,7 +41,7 @@ private[ownership] abstract class ProjectedStateManager[F[_]: Effect](maximum: I
 
 private[ownership] final class RemoteProjectedManager[F[_]](
   lease: RemoteLease, cell: RemoteStateManager[F], maximum: Int
-)(using F: Effect[F]) extends ProjectedStateManager[F](maximum) {
+)(using F: Effect[F]) extends ProjectedStateManager[F](maximum, lease.metrics) {
   override private[spoonbill] def componentEdits = cell.manager.componentEdits
 
   // Validate the marker without decoding it. A shutdown or exact release

@@ -37,6 +37,7 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
 
   require(repository != null && claim != null && claim.owner != null && claim.revision > 0 && maxQueued >= 0)
   val owner: Owner = claim.owner
+  private val metrics = supervision.fold(spoonbill.Metrics.storage)(_.metrics)
 
   import StateEditMachine.{Admission, Answer, Failure, State, Step, Submission, Turn}
 
@@ -54,8 +55,8 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
   def uncertain: Option[OperationId] = lock.synchronized(state.uncertain)
 
   private def error(failure: Failure, cause: Throwable = null): Throwable = failure match {
-    case Failure.Refused(reason) => new Rejected(reason)
-    case Failure.RetryComponent(reason) => new RemoteStateManager.RetryComponent(new Rejected(reason))
+    case Failure.Refused(reason) => new Rejected(metrics.rejected(reason))
+    case Failure.RetryComponent(reason) => new RemoteStateManager.RetryComponent(new Rejected(metrics.rejected(reason)))
     case Failure.Uncertain(id)   => new Uncertain(id, cause)
     case Failure.InvalidSnapshot => new IllegalStateException("Invalid repository snapshot")
   }
@@ -141,10 +142,13 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
         finished = true
         callbacks.remove(turn)
         val step = current.finish(turn, edits.isDefined)
-        if (edits.isDefined && current.uncertain.isEmpty && step.state.uncertain.isDefined) {
-          start = step.state.uncertain.map(new Receipt(_))
-          submitted = start
-          pendingReceipt = start
+        if (current.uncertain.isEmpty && step.state.uncertain.isDefined) {
+          metrics.unresolved()
+          if (edits.isDefined) {
+            start = step.state.uncertain.map(new Receipt(_))
+            submitted = start
+            pendingReceipt = start
+          }
         }
         step
       }
@@ -161,7 +165,7 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
           case Result.Changed(_) => F.delay {
             checkLease()
             lock.synchronized {
-              if (state.phase == StateEditMachine.Phase.Retired) throw new Rejected(Rejection.Lost)
+              if (state.phase == StateEditMachine.Phase.Retired) throw new Rejected(metrics.rejected(Rejection.Lost))
               // A CE2/Monix finalizer may already have taken this receipt
               // for refresh. A late continuation cannot also claim success.
               if (!submitted.contains(receipt)) throw new Rejected(Rejection.Cancelled)
@@ -252,7 +256,7 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
     private def store[T: StateSerializer](node: Id, value: T, component: Boolean): F[Unit] =
       edit(node, component)(Some(() => {
         val bytes = summon[StateSerializer[T]].serialize(value)
-        if (bytes.length > repository.limits.bytesPerPage) throw new Rejected(Rejection.Capacity)
+        if (bytes.length > repository.limits.bytesPerPage) throw new Rejected(metrics.rejected(Rejection.Capacity))
         bytes.toVector
       }))
 

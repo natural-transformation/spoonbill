@@ -34,6 +34,7 @@ private[spoonbill] final class RemoteRender[F[_]](
   import RemoteRender.*
 
   require(lease != null && renders != null && cleanup != null && settings != null && reporter != null)
+  private val metrics = lease.metrics
   require((renderWorker ne cleanupWorker) && List(renderWorker, cleanupWorker).forall(w =>
     w != null && (w ne ExecutionContext.parasitic) && (w ne ExecutionContext.global)))
   require(renders.limits == cleanup.limits, "Render and cleanup must share the same limits")
@@ -75,7 +76,7 @@ private[spoonbill] final class RemoteRender[F[_]](
   ): F[Either[Rejection, A]] = F.delayAsync {
     require(key != null && freshFor != null)
     val slot = new Slot
-    def reject(reason: Rejection): F[Either[Rejection, A]] = F.pure(Left(reason))
+    def reject(reason: Rejection): F[Either[Rejection, A]] = F.pure(Left(metrics.rejected(reason)))
     def after[B](call: F[Either[Rejection, B]])(next: B => F[Either[Rejection, A]]): F[Either[Rejection, A]] =
       F.flatMap(call) {
         case Left(reason) => reject(reason)
@@ -199,7 +200,7 @@ private[spoonbill] final class RemoteRender[F[_]](
     private def commit(command: Command.Reserve | Command.Publish): State = {
       val id = attempt(ensure())(renders.admit(command)).fold(refuse, identity)
       change(_.submit(id))
-      val result = attempt(ensure(), submitted = true)(renders.commit(id))
+      val result = attempt(ensure(), submitted = true)(metrics.submitted(renders.commit(id)))
       result match {
         // Even a cancelled request may discover loss for every other view.
         case Result.Rejected(Rejection.Lost) => refuse(Rejection.Lost)
@@ -265,7 +266,7 @@ private[spoonbill] final class RemoteRender[F[_]](
   // An exact abort cannot remove a fresh page or a successor. If the
   // worker or receipts are full, expiry remains the final backstop.
   private def cancel(id: OperationId): Result = {
-    val answer = attempt((), submitted = true)(cleanup.cancel(id))
+    val answer = metrics.result(attempt((), submitted = true)(metrics.submitted(cleanup.cancel(id))))
     if (answer == Result.Rejected(Rejection.Lost)) lease.invalidate(new StateRepository.Rejected(Rejection.Lost))
     answer
   }
@@ -288,7 +289,10 @@ private[spoonbill] final class RemoteRender[F[_]](
           catch { case NonFatal(error) => report(error); None }
           if (!answer.contains(Result.Published(token.page))) abort(token)
       }
-    }).foreach(report)
+    }).foreach { error =>
+      metrics.capacityRefused()
+      report(error)
+    }
 
   private def abort(token: RenderToken): Unit = remove(Command.Abort(token), token.page.store)
 
@@ -296,10 +300,11 @@ private[spoonbill] final class RemoteRender[F[_]](
 
   private def remove(command: Command.Abort | Command.Expire, store: StoreId): Unit = {
     def check(): Unit = if (command.isInstanceOf[Command.Expire]) checkSweep()
-    val id = attempt(check())(cleanup.admit(command))
+    val id = attempt(check())(metrics.admitted(cleanup.admit(command)))
       .fold(reason => throw new StateRepository.Rejected(reason), identity)
     if (id == null || id.store != store) invalid()
-    attempt(check(), submitted = true)(cleanup.commit(id)) match {
+    metrics.result(attempt(check(), submitted = true)(metrics.submitted(cleanup.commit(id)))) match {
+      case Result.Released if command.isInstanceOf[Command.Expire] => metrics.swept(1)
       case Result.Released | Result.Rejected(Rejection.Stale) => ()
       case Result.Rejected(reason) => throw new StateRepository.Rejected(reason)
       case _ => throw new IllegalStateException("Unresolved remote page cleanup")
@@ -321,6 +326,7 @@ private[spoonbill] final class RemoteRender[F[_]](
       } finally sweeping.set(false)
     }.foreach { error =>
       sweeping.set(false)
+      metrics.capacityRefused()
       report(error)
     }
   }

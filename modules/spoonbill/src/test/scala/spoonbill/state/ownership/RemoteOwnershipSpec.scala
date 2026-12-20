@@ -88,7 +88,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       }
     }
     val lease = RemoteLease.start(control, RemoteLease.Settings(Millis(15), Millis(5)), this, renew.executor,
-      nanoTime = () => start + now.millis.toNanos)
+      nanoTime = () => start + now.millis.toNanos, metrics = new StorageMetrics)
     renew.run()
     val epoch = await(lease.registration)
     val settings = RemoteOwnership.Settings(max, 1, Millis(40), Millis(50))
@@ -259,6 +259,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     val guard = f.observe(f.open(in), f.fresh())
     f.run(guard.acquire(reconstruct = true)).isRight shouldBe true
     f.run(guard.confirmReconstruction()) shouldBe false
+    f.lease.metrics.staleOperations shouldBe 1L
     await(guard.live) shouldBe false
     await(guard.release())
     f.release.run()
@@ -313,6 +314,25 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     f.release.run()
     f.lease.current shouldBe Some(f.epoch)
     f.lease.close()
+  }
+
+  it should "count a full observation queue and a refused worker once each" in {
+    val f = new Fixture(max = 1, namespace = Namespace.Guarded)
+    val views = f.open()
+    val page = f.fresh()
+    val first = views.guarded(page, keep)
+    val queued = f.acquire.take()
+    await(views.guarded(page, keep)) shouldBe None
+    f.lease.metrics.capacityRefusals shouldBe 1L
+    queued.run()
+    await(first).isDefined shouldBe true
+    f.acquire.refuse = true
+    await(views.guarded(page, keep)) shouldBe None
+    f.acquire.run()
+    f.lease.metrics.capacityRefusals shouldBe 2L
+    f.lease.close()
+    await(views.guarded(page, keep)) shouldBe None
+    f.lease.metrics.capacityRefusals shouldBe 2L
   }
 
   it should "wake an observation on shutdown and prevent its queued store read" in {
@@ -478,11 +498,14 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       val queued = cell.manager.write[Byte](Id("1_2"), 3)(using b => Array(b))
       List(edit, render, queued).foreach(_.isCompleted shouldBe false)
       intercept[StateRepository.Rejected](await(cell.manager.delete(Id.TopLevel))).reason shouldBe Rejection.Capacity
+      f.lease.metrics.capacityRefusals shouldBe 1L
+      f.lease.metrics.uncertainOutcomes shouldBe 1L
       reply.success(await(f.client.cancel(id)))
       if (applied) await(edit)
       else intercept[StateRepository.Rejected](await(edit)).reason shouldBe Rejection.Cancelled
       await(render).apply[Byte](Id.TopLevel)(using _.headOption) shouldBe Some(if (applied) 2.toByte else 1.toByte)
       await(queued)
+      f.lease.metrics.uncertainOutcomes shouldBe 1L
       await(cell.manager.read[Byte](Id("1_2"))(using _.headOption)) shouldBe Some(3.toByte)
       scope.finish()
       f.release.run()
@@ -811,6 +834,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     val f = new Fixture()
     val page = f.fresh().copy(store = StoreId(new java.util.UUID(0, 0)))
     await(f.open().claim(page, Discard)(_ => fail("foreign page"))) shouldBe Left(Rejection.Stale)
+    f.lease.metrics.staleOperations shouldBe 1L
     f.acquire.size shouldBe 0
     f.lease.current shouldBe Some(f.epoch)
     f.lease.close()
@@ -856,6 +880,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       }
       val views = if (phase == "claim") f.open(in = broken) else f.open(out = broken)
       val scope = new f.Scope(views, f.fresh())
+      f.tick() // A renewal is queued, but the ownership call stops the epoch first.
       f.acquire.run()
       if (phase == "claim") await(scope.result) shouldBe Left(Rejection.Lost)
       else {
@@ -866,6 +891,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       }
       await(f.lease.termination.failed) shouldBe error
       f.lease.current shouldBe None
+      f.lease.metrics.renewalFailures shouldBe 0L
       broken.commands should have size 1
     }
   }
@@ -1095,6 +1121,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     val page = f.fresh()
     f.acquire.refuse = true
     await(views.claim(page, Discard)(_ => fail("refused"))) shouldBe Left(Rejection.Capacity)
+    f.lease.metrics.capacityRefusals shouldBe 1L
     f.acquire.refuse = false
     val scope = new f.Scope(views, page)
     f.acquire.run()
@@ -1104,6 +1131,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     val released = scope.view.release(Discard)
     f.release.run()
     f.writes.commands shouldBe empty
+    f.lease.metrics.capacityRefusals shouldBe 2L
     f.release.refuse = false
     f.now = 20
     f.tick()
@@ -1160,9 +1188,13 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     f.acquire.run()
     val waiting = first.view.release(keep)
     f.release.run()
+    f.lease.metrics.capacityRefusals shouldBe 1L
+    f.lease.metrics.pendingReleases shouldBe 1L
     val done = second.view.release(Discard)
+    f.lease.metrics.pendingReleases shouldBe 2L
     f.release.run()
     await(done)
+    f.lease.metrics.pendingReleases shouldBe 1L
     waiting.isCompleted shouldBe false
     f.release.size shouldBe 0
     attempts shouldBe 2
@@ -1171,6 +1203,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     f.release.run()
     await(waiting)
     out.commands shouldBe Vector(Release(second.view.cell.owner, Discard), Release(first.view.cell.owner, keep))
+    f.lease.metrics.pendingReleases shouldBe 0L
     first.finish()
     second.finish()
     f.lease.close()
@@ -1200,6 +1233,8 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     }
     out.commands should have size 1
     out.commits should have size 4
+    f.lease.metrics.uncertainOutcomes shouldBe 4L
+    f.lease.metrics.pendingReleases shouldBe 1L
     f.now = 49
     f.lease.current shouldBe Some(f.epoch)
     f.now = 50
@@ -1210,9 +1245,11 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     error.getCause shouldBe a[TimeoutException]
     error.getCause.getMessage should include("release")
     error.getCause.getCause shouldBe failure
+    f.lease.metrics.renewalFailures shouldBe 0L
     f.release.run()
     out.commits should have size 4
     scope.finish()
+    f.lease.metrics.pendingReleases shouldBe 0L
   }
 
   for (reason <- List("Capacity", "Pending", "Unknown", "dispatch", "late failure")) {

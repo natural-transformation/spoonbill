@@ -121,7 +121,9 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
 
   private[ownership] def maintain(): Boolean = {
     if (running) background {
-      if (!store.maintain(lease, settings.sweepLimit)) finish(expired = true)
+      val renewed = try store.maintain(lease, settings.sweepLimit)
+      catch { case NonFatal(error) => store.metrics.renewalFailed(); throw error }
+      if (!renewed) finish(expired = true)
     }
     running
   }
@@ -164,8 +166,10 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
       // Only the first finish owns the warning. A normal shutdown and a
       // timer callback that lost the race to shutdown are both silent.
       try unschedule.foreach(_())
-      finally if (warn)
+      finally if (warn) {
+        store.metrics.renewalFailed()
         report(reporter.warning("Local storage lease expired before renewal. A new lease is required for new views."))
+      }
     }
   }
 
@@ -178,7 +182,7 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
     private var held   = Option.empty[RenderToken]
 
     def take(key: ViewKey): Either[Rejection, PageRef] = synchronized {
-      if (closed || !running) Left(Rejection.Lost)
+      if (closed || !running) Left(store.metrics.rejected(Rejection.Lost))
       else store.reserve(lease, key) match {
         case Result.Reserved(token) =>
           held = Some(token)
@@ -190,14 +194,14 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
 
     def rejection: Option[Rejection] = synchronized {
       held match {
-        case None        => Some(Rejection.Lost)
-        case Some(token) => store.renderRejection(token)
+        case None        => Some(store.metrics.rejected(Rejection.Lost))
+        case Some(token) => store.renderRejection(token).map(store.metrics.rejected)
       }
     }
 
     def publish(bytes: Vector[Byte], freshFor: Millis): Either[Rejection, Unit] = synchronized {
       held match {
-        case None => Left(Rejection.Lost)
+        case None => Left(store.metrics.rejected(Rejection.Lost))
         case Some(token) => store.publish(token, bytes, freshFor) match {
           case Result.Published(_) =>
             held = None
@@ -227,7 +231,7 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
     def prepare(page: PageRef, state: S): F[Either[Rejection, A]] = F.delayAsync {
       slot.rejection.fold {
         val encoded = summon[StateSerializer[S]].serialize(state)
-        if (encoded.length > store.limits.bytesPerPage) reject(Rejection.Capacity)
+        if (encoded.length > store.limits.bytesPerPage) reject(store.metrics.rejected(Rejection.Capacity))
         else {
           val bytes = encoded.toVector
           // A codec may have outlived the reservation or even the epoch.
@@ -298,7 +302,7 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
     private var held   = Option.empty[Owner]
 
     def take(acquire: => Result, reconstruct: Boolean = false): Either[Rejection, Owner] = synchronized {
-      if (closed || started || !running) Left(Rejection.Lost)
+      if (closed || started || !running) Left(store.metrics.rejected(Rejection.Lost))
       else {
         started = true
         acquire match {
@@ -339,7 +343,7 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
         case Right(owner) => F.delayAsync {
           // A continuation can resume after cancellation, shutdown or expiry.
           if (slot.live) F.map(use(new View(owner, slot)))(value => Right(value): Either[Rejection, A])
-          else F.pure[Either[Rejection, A]](Left(Rejection.Lost))
+          else F.pure[Either[Rejection, A]](Left(store.metrics.rejected(Rejection.Lost)))
         }
       }
     )(F.delay(background(slot.finish(fallback))))

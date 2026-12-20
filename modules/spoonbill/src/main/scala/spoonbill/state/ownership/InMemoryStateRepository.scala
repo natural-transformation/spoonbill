@@ -26,7 +26,8 @@ private[spoonbill] object InMemoryStateRepository {
  */
 private[spoonbill] final class InMemoryStateRepository private[ownership] (
   val limits: Limits,
-  clockMillis: () => Long
+  clockMillis: () => Long,
+  private[ownership] val metrics: StorageMetrics = spoonbill.Metrics.storage
 ) {
   import StateRepository.{Rejected, decode, historical}
   import StorageMachine.State
@@ -46,6 +47,10 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
 
   private def query[A](read: State => A): A = transaction(s => (s, read(s)))
 
+  // Remote clients report through their supervisor. Only the local
+  // service uses these direct decisions, including its synchronous edits.
+  private def decision(step: State => (State, Result)): Result = metrics.result(transaction(step))
+
   // The local service can acquire an identity and its receipt in one
   // transaction. No reply can be lost between admission and commit.
   private def submit(before: State, command: Command): (State, Result) = {
@@ -57,7 +62,7 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
   }
 
   private[ownership] def acquire(command: Command.Register | Command.Claim | Command.Recover): Result =
-    transaction { before =>
+    decision { before =>
       // An expired service must not consume the last slot a restart needs.
       val allowed = command match {
         case Command.Register(_)             => true
@@ -78,7 +83,7 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
     */
   private[ownership] def acquireGuarded(
     lease: Lease, page: PageRef, retention: Retention, expected: GuardedSource
-  ): Result = transaction { before =>
+  ): Result = decision { before =>
     if (!before.live(lease)) (before, Result.Rejected(Rejection.Lost))
     else if (!before.guardedSource(lease, page).contains(expected)) (before, Result.Rejected(Rejection.Stale))
     else expected match {
@@ -91,7 +96,7 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
 
   // Both ends of a render must see the same live epoch. Neither a late
   // publish nor a cleanup may infer a reservation from the view key.
-  private[ownership] def reserve(lease: Lease, key: ViewKey): Result = transaction { before =>
+  private[ownership] def reserve(lease: Lease, key: ViewKey): Result = decision { before =>
     if (before.live(lease)) submit(before, Command.Reserve(lease, key))
     else (before, Result.Rejected(Rejection.Lost))
   }
@@ -100,20 +105,27 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
     query(_.renderRejection(token, published))
 
   private[ownership] def publish(token: RenderToken, bytes: Vector[Byte], freshFor: Millis): Result =
-    transaction(_.publish(token, bytes, freshFor))
+    decision(_.publish(token, bytes, freshFor))
 
   private[ownership] def abort(token: RenderToken): Unit = {
-    transaction(_.abort(token))
+    decision(_.abort(token))
     ()
   }
 
   private[ownership] def active(lease: Lease): Boolean = query(_.live(lease))
   private[ownership] def active(owner: Owner): Boolean = query(_.read(owner, None) != ReadResult.Lost)
 
-  private[ownership] def maintain(lease: Lease, limit: Int): Boolean = transaction { before =>
-    val (next, renewed) = before.renew(lease)
-    if (renewed == Result.Renewed) (next.sweep(limit)._1, true)
-    else (before, false)
+  private[ownership] def maintain(lease: Lease, limit: Int): Boolean = {
+    val count = transaction[Option[Int]] { before =>
+      val (next, renewed) = before.renew(lease)
+      if (renewed != Result.Renewed) (before, None)
+      else {
+        val (after, expired) = next.sweep(limit)
+        (after, Some(expired))
+      }
+    }
+    count.foreach(metrics.swept)
+    count.isDefined
   }
 
   private[ownership] def confirmReconstruction(owner: Owner, retention: Retention): Boolean = {
@@ -124,8 +136,9 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
   private[ownership] def release(owner: Owner, retention: Retention): Unit = {
     require(retention != null && retention.valid)
     // Lost means that this exact owner has already retired or expired.
-    transaction(_.release(owner, retention))
-    ()
+    metrics.releasesChanged(1)
+    try { decision(_.release(owner, retention)); () }
+    finally metrics.releasesChanged(-1)
   }
 
   private[ownership] def stop(lease: Lease): Unit = monitor.synchronized {
@@ -150,17 +163,21 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
   }
 
   /** Reclaim at most limit due rows at one store time, including owners whose lease expired. */
-  def sweep[F[_]](limit: Int)(using F: Effect[F]): F[Int] = F.delay(transaction(_.sweep(limit)))
+  def sweep[F[_]](limit: Int)(using F: Effect[F]): F[Int] = F.delay {
+    val count = transaction(_.sweep(limit))
+    metrics.swept(count)
+    count
+  }
 
   /** A projected view owns its objects, including all component state. Only
     * the marker is shared. Check the owner and access this local map together
     * so a delayed snapshot save cannot publish after release or lease loss.
     */
   private[ownership] def projectedManager[F[_]](owner: Owner)(using F: Effect[F]): StateManager[F] =
-    new ProjectedStateManager[F](limits.nodesPerPage) {
+    new ProjectedStateManager[F](limits.nodesPerPage, metrics) {
       protected def access[A](operation: => A): F[A] = F.delay {
         query { current =>
-          if (current.read(owner, None) == ReadResult.Lost) throw new Rejected(Rejection.Lost)
+          if (current.read(owner, None) == ReadResult.Lost) throw new Rejected(metrics.rejected(Rejection.Lost))
           operation
         }
       }
@@ -177,7 +194,7 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
   def manager[F[_]](owner: Owner, requireRoot: Boolean = false)(using F: Effect[F]): StateManager[F] = new StateManager[F] {
     private def current(): Nodes = query(_.read(owner, None)) match {
       case ReadResult.Snapshot(_, nodes) => nodes
-      case ReadResult.Lost               => throw new Rejected(Rejection.Lost)
+      case ReadResult.Lost               => throw new Rejected(metrics.rejected(Rejection.Lost))
       case ReadResult.Unchanged(_)       => throw new IllegalStateException("Missing requested snapshot")
     }
 
@@ -186,7 +203,7 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
     def read[T: StateDeserializer](node: Id): F[Option[T]] = F.delay(decode[T](current(), node, requireRoot))
 
     private def edit(node: Id, bytes: Option[Vector[Byte]]): Unit =
-      transaction(_.edit(owner, node, bytes)) match {
+      decision(_.edit(owner, node, bytes)) match {
         case Result.Changed(_)       => ()
         case Result.Rejected(reason) => throw new Rejected(reason)
         case _                       => throw new IllegalStateException("Unexpected local mutation result")
@@ -194,12 +211,12 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
 
     def write[T: StateSerializer](node: Id, value: T): F[Unit] = F.delay {
       require(node != null)
-      if (limits.namespace == Namespace.Projected) throw new Rejected(Rejection.Stale)
+      if (limits.namespace == Namespace.Projected) throw new Rejected(metrics.rejected(Rejection.Stale))
       // Avoid invoking application code on a known stale handle. Ownership
       // can change during serialization, so edit checks it again under lock.
       current()
       val bytes = implicitly[StateSerializer[T]].serialize(value)
-      if (bytes.length > limits.bytesPerPage) throw new Rejected(Rejection.Capacity)
+      if (bytes.length > limits.bytesPerPage) throw new Rejected(metrics.rejected(Rejection.Capacity))
       edit(node, Some(bytes.toVector))
     }
 

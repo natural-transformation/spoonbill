@@ -88,7 +88,7 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
       def renderRejection(token: RenderToken, published: Boolean) = store.renderRejection(token, published)
     }
     val lease = RemoteLease.start(new Repository, RemoteLease.Settings(Millis(10), Millis(5)), this, renew.executor,
-      nanoTime = () => start + time.millis.toNanos)
+      nanoTime = () => start + time.millis.toNanos, metrics = new StorageMetrics)
     renew.run()
     val epoch = await(lease.registration)
     val in = new Repository
@@ -120,6 +120,7 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     await(f.rendered(render)) shouldBe Left(Rejection.Capacity)
     f.primary.run()
     f.in.commands shouldBe empty
+    f.lease.metrics.capacityRefusals shouldBe 2L
     val second = f.rendered(render)
     f.primary.complete()
     await(second).isRight shouldBe true
@@ -281,6 +282,7 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     f.cleanup.run()
     f.in.commands shouldBe Vector(Reserve(f.epoch, pageKey))
     f.out.commands shouldBe empty
+    f.lease.metrics.capacityRefusals shouldBe 2L
     f.storeTime = 50
     f.cleanup.refuse = false
     f.tick()
@@ -466,6 +468,7 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     f.storeTime = 10
     f.cleanup.refuse = true
     f.tick()
+    f.lease.metrics.capacityRefusals shouldBe 1L
     f.cleanup.refuse = false
     f.tick()
     f.tick()
@@ -474,9 +477,11 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     f.out.scans shouldBe empty
     f.cleanup.run()
     f.out.scans shouldBe Vector(1)
+    f.lease.metrics.expirations shouldBe 1L
     await(f.db.expiredCandidates(2)).size shouldBe 1
     f.tick()
     f.cleanup.run()
+    f.lease.metrics.expirations shouldBe 2L
     await(f.db.expiredCandidates(2)) shouldBe empty
   }
 

@@ -53,7 +53,7 @@ class InMemoryLeaseSpec extends AnyFlatSpec with Matchers {
     val now     = new AtomicLong()
     val timer   = new Timer
     val reports = new Reports
-    val store   = new InMemoryStateRepository(policy, () => now.get())
+    val store   = new InMemoryStateRepository(policy, () => now.get(), new StorageMetrics)
     val client  = store.client[Future]
     def open(clock: Timer = timer): InMemoryLease[Future] =
       InMemoryLease.open[Future](store, settings, clock, stable, reports).toOption.get
@@ -87,15 +87,25 @@ class InMemoryLeaseSpec extends AnyFlatSpec with Matchers {
     f.publish("first")
     f.publish("second")
     await(f.client.admit(Register(stable))) shouldBe Left(Rejection.Capacity)
+    val refused = service.renderLoaded[Byte, Unit](Qsid.of("device", "busy").viewKey, Millis(4))(Future.successful(1.toByte)) {
+      (_, _) => fail("rendered without a free receipt")
+    }
+    await(refused) shouldBe Left(Rejection.Capacity)
+    f.store.metrics.capacityRefusals shouldBe 1L
     f.now.set(6)
     f.timer.fire()
     await(f.client.expiredCandidates(3)).size shouldBe 1
+    f.store.metrics.expirations shouldBe 1L
     f.now.set(10)
     f.timer.fire()
     await(f.client.expiredCandidates(3)) shouldBe empty
+    f.store.metrics.expirations shouldBe 2L
     await(held.view.manager.read[Byte](root)) shouldBe Some(1.toByte)
     await(held.view.release(Discard))
     await(held.view.live) shouldBe false
+    intercept[StateRepository.Rejected](await(held.view.manager.snapshot)).reason shouldBe Rejection.Lost
+    f.store.metrics.staleOperations shouldBe 1L
+    f.store.metrics.pendingReleases shouldBe 0L
     held.finish()
     service.close()
     f.timer.cancellations shouldBe 1
@@ -119,6 +129,7 @@ class InMemoryLeaseSpec extends AnyFlatSpec with Matchers {
     f.now.set(19)
     f.timer.fire() // A cancelled task already dispatched by the executor.
     f.reports.warnings shouldBe Vector(lostWarning)
+    f.store.metrics.renewalFailures shouldBe 1L
     await(current.view.live) shouldBe true
     f.now.set(20)
     await(current.view.live) shouldBe false
@@ -156,7 +167,7 @@ class InMemoryLeaseSpec extends AnyFlatSpec with Matchers {
     val timer   = new Timer
     val reports = new Reports
     var beforeSample: () => Unit = () => ()
-    val store = new InMemoryStateRepository(limits, () => { beforeSample(); 0L })
+    val store = new InMemoryStateRepository(limits, () => { beforeSample(); 0L }, new StorageMetrics)
     val service = InMemoryLease.open[Future](store, settings, timer, reporter = reports).toOption.get
     // The tick has passed its running check but has not yet renewed the epoch.
     beforeSample = () => { beforeSample = () => (); service.close() }
@@ -165,6 +176,27 @@ class InMemoryLeaseSpec extends AnyFlatSpec with Matchers {
     timer.cancellations shouldBe 1
     reports.warnings shouldBe empty
     reports.errors shouldBe empty
+    store.metrics.renewalFailures shouldBe 0L
+  }
+
+  it should "remove a pending release even when the local clock fails" in {
+    val metrics = new StorageMetrics
+    var fault = false
+    val store = new InMemoryStateRepository(limits, () => {
+      if (fault) {
+        fault = false
+        metrics.pendingReleases shouldBe 1L
+        throw new IllegalStateException("clock failed")
+      }
+      0L
+    }, metrics)
+    val service = InMemoryLease.open[Future](store, settings, new Timer, reporter = new Reports).toOption.get
+    val held = new Held(service, render(service, "release"))
+    fault = true
+    intercept[IllegalStateException](await(held.view.release(Discard))).getMessage shouldBe "clock failed"
+    metrics.pendingReleases shouldBe 0L
+    held.finish()
+    metrics.pendingReleases shouldBe 0L
   }
 
   it should "count a late shutdown's retention from the original expiry" in {

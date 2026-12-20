@@ -2061,6 +2061,74 @@ to reclaim all rows after one instance expires. Count owner checks,
 snapshot transfers on cold reads, admissions and commit attempts
 separately. Include queue latency when a commit needs its second attempt.
 
+### Storage measurements
+
+The [benchmark](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PageStorageBenchmark.scala)
+uses a disposable loopback PostgreSQL instance and a local repository.
+Run it from the repository root.
+
+```sh
+nix develop --no-write-lock-file --command bash scripts/with-test-postgres.sh \
+  sbt --batch --supershell=false 'securityJdbc/Test/runMain spoonbill.state.ownership.jdbc.PageStorageBenchmark'
+```
+
+In a development run on 2026-12-20, each combination used three warmups
+and 20 timed renders of a serialized integer with an empty document builder.
+Times include dispatch and unpooled PostgreSQL connections. They exclude
+HTTP and application work. Each configuration has just one drain sample.
+Use the operation counts to check the protocol and repeat the timings
+on the target deployment before choosing limits.
+
+| Hosts | Live views | Local render p50 / p95 (ms) | PostgreSQL render p50 / p95 (ms) | Renewal p50 quiet / busy (ms) | Expired views / drain (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 2 | 0.191 / 0.462 | 118.0 / 142.2 | 30.1 / 74.8 | 2 / 261.9 |
+| 1 | 8 | 0.218 / 0.451 | 103.9 / 205.1 | 31.3 / 80.0 | 8 / 219.8 |
+| 2 | 2 | 0.125 / 0.312 | 94.6 / 118.1 | 34.8 / 47.3 | 1 / 44.3 |
+| 2 | 8 | 0.056 / 0.080 | 93.0 / 120.3 | 32.4 / 108.9 | 4 / 141.2 |
+
+Twelve five-second ticks on a controlled clock produced exactly twelve
+renewals per host at either view count. Busy ticks overlapped one edit
+per live view. A queued writer waited a median 0.23–0.43 ms for its first
+read in the ordinary case and 11.65–14.30 ms when the preceding commit's
+first reply was lost. In each configuration all five retries reused the
+original id.
+
+| Hosts | Views | Admissions | Commit attempts | Render checks | Owner checks | Snapshot transfers |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 2 | 99 | 104 | 100 | 48 | 2 |
+| 1 | 8 | 159 | 164 | 124 | 102 | 8 |
+| 2 | 2 | 112 | 117 | 100 | 49 | 2 |
+| 2 | 8 | 169 | 174 | 124 | 106 | 8 |
+
+Counts include setup, warmup and expiry. Only the cold reads transferred
+snapshots. Drain time covers discovery and reclamation when the first
+host expires. The benchmark drains up to four rows per batch without
+waiting for scheduled ticks. Eight expired views took two batches.
+The service schedules at most one batch per tick. All surviving views
+remained readable. Production sizing must also account for payload size,
+network and pool waits, contention and the [receipt quotas](#receipt-capacity).
+
+### Operating metrics
+
+[`Metrics.storage`](../modules/spoonbill/src/main/scala/spoonbill/Metrics.scala)
+reports page storage activity across this JVM without recording page
+ids, keys or state. Read the five [counters and one gauge](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/StorageMetrics.scala)
+independently. Retries can contribute multiple observations.
+
+| Metric | What it measures |
+| --- | --- |
+| `expirations` | Confirmed sweep transitions, including an expired owner moving to retention |
+| `staleOperations` | Refusals due to a stale identity, revision or lost owner |
+| `uncertainOutcomes` | Indeterminate control calls and edits entering receipt reconciliation, even when a retry succeeds |
+| `renewalFailures` | Failed renewal attempts after retries and missed lease deadlines |
+| `capacityRefusals` | Explicit capacity refusals, including receipt, worker queue and payload limits |
+| `pendingReleases` | Outstanding owner releases in this process until settlement or shutdown |
+
+A rising release gauge can indicate pressure on cleanup workers or
+connections. It can also drop when a host stops and the store must
+reclaim its views on expiry. Use the store's receipt to determine the
+outcome of a particular operation.
+
 ### Implementation validation in the repository Nix shell
 
 Run the PostgreSQL repository tests against a disposable loopback database.

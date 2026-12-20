@@ -97,7 +97,7 @@ private[ownership] final class RemoteEdits[F[_]](
         closed match {
           case Some(error) => () => refuse(error)
           case None if jobs.size >= maximum =>
-            val full = new StateRepository.Rejected(Rejection.Capacity)
+            val full = new StateRepository.Rejected(lease.metrics.rejected(Rejection.Capacity))
             val stop = if (deleting) fence(now, full) else () => ()
             () => { stop(); refuse(full) }
           case None =>

@@ -39,6 +39,7 @@ function socketFrame(data) {
 function socketOpened(state, url) {
   const query = new URL(url).searchParams;
   const connection = {page: query.get('page'), seen: Number(query.get('seen')), resume: query.get('resume'),
+    render: query.get('__spoonbill_render'),
     frames: [], numbered: [], sent: [], acks: [], sync: null, closed: false};
   state.connections.push(connection);
   state.sockets.push(connection.frames);
@@ -118,7 +119,8 @@ const historyEvent = /^\[7,"[^:]+:\d+:3:/;
  */
 async function open(browser, path, {polling = true, beforeLoad, scenario = 'resume', ready = true, owned = false} = {}) {
   const context = await browser.newContext();
-  await control(context, `start/${scenario}/plain/none${owned ? '?owned=1' : ''}`);
+  const storage = owned === 'pair' ? '?owned=pair' : owned ? '?owned=1' : '';
+  await control(context, `start/${scenario}/plain/none${storage}`);
   const page = await context.newPage();
   page.setDefaultTimeout(15000);
   // `polled` holds the page and the cursor of every poll: the last frame that
@@ -164,14 +166,15 @@ async function open(browser, path, {polling = true, beforeLoad, scenario = 'resu
     if (state.finished) return route.abort().catch(ignore);
     const query = new URL(route.request().url()).searchParams;
     const pageId = query.get('page');
-    state.polled.push({page: pageId, seen: Number(query.get('seen'))});
-    state.log.push({kind: 'poll', seen: Number(query.get('seen'))});
+    const poll = {page: pageId, seen: Number(query.get('seen')), render: query.get('__spoonbill_render')};
+    state.polled.push(poll);
+    state.log.push({kind: 'poll', seen: poll.seen});
     if (state.block) return route.abort('connectionreset').catch(ignore);
     // A link that hangs: the request waits, unanswered, until the case lets it go.
     if (state.hang) await state.hang;
     let response, body;
     try { response = await route.fetch(); body = await response.text(); } catch (_) { return route.abort().catch(ignore); }
-    state.answers.push({page: pageId, status: response.status(), frame: response.headers()['spoonbill-frame'], body});
+    state.answers.push({poll, page: pageId, status: response.status(), frame: response.headers()['spoonbill-frame'], body});
     if (state.holdFirst && state.answers.length === 1) { state.firstHeld = true; await state.holdFirst; }
     if (state.dropNextDom && body.startsWith('[4')) {
       state.dropNextDom = false; state.dropped = true;
@@ -1461,6 +1464,78 @@ async function ownedRestart(browser, polling) {
   return state;
 }
 
+/**
+ * Two services share storage but not the replay window. The fixture holds
+ * the first bridge request so both engines can inspect the original SSR
+ * document. Advance the store or interrupt the view with explicit controls.
+ */
+async function ownedBoundary(browser, polling, action) {
+  const path = '/orders/42';
+  const {context, page, state} = await open(browser, path, {
+    scenario: 'resume-long', polling, owned: 'pair', ready: false
+  });
+  try {
+    const {sid, render} = await page.evaluate(() => ({sid: window.kfg.sid, render: window.kfg.render}));
+    const command = (name, ref = render) =>
+      control(context, `owned/${name}?${new URLSearchParams({sid, __spoonbill_render: ref})}`);
+    const attempts = polling ? state.polled : state.connections;
+    const reconnect = action === 'idle' || action === 'peer';
+    let refusalIndex = 0;
+    let replacement;
+    if (reconnect) {
+      await command('attach');
+      await usable(page, state, polling, 'The peer never claimed the rendered page');
+      await page.evaluate(() => window.Spoonbill.disconnect());
+      if (!polling) await waitFor(() => attempts[0].closed, 'The first socket did not close');
+      if (action === 'idle') {
+        await waitFor(async () => await command('idle') === 'released', 'Idle did not release this owner');
+      } else {
+        assert.equal(await command('peer'), 'switched');
+      }
+      assert.equal(state.loads, 1, 'The paused page reloaded before reconnect');
+      // The proxy can still answer the poll aborted by disconnect(). Only
+      // the first request after connect() can prove the refusal on resume.
+      refusalIndex = attempts.length;
+      await page.evaluate(() => window.Spoonbill.connect());
+    } else {
+      replacement = await command(action);
+    }
+
+    await waitFor(() => state.loads === 2, 'The old page did not reload');
+    await usable(page, state, polling, 'The new page never became ready');
+    const first = attempts[0], refused = attempts[refusalIndex], last = attempts.at(-1);
+    assert.equal(first.render, render);
+    assert.equal(refused.page, first.page, 'The refusal did not target the original page');
+    assert.equal(refused.render, render, 'The refused request lost the original render');
+    assert.notEqual(last.page, first.page, 'The new document reused the old cursor');
+    assert.equal(last.render, await page.evaluate(() => window.kfg.render));
+    assert.equal(last.render.split('.')[0], render.split('.')[0], 'The shared store changed');
+    assert.notEqual(last.render, render, 'The new document reused the old render');
+    if (polling) {
+      assert.ok(state.answers.some(answer => answer.poll === refused && answer.status === 200 &&
+        answer.frame === undefined && answer.body === '[1]'), 'The original page received no finite reload');
+    } else {
+      assert.equal(state.polled.length, 0, 'The socket fell back to long polling');
+      assert.equal(refused.resume, reconnect ? '2' : '1');
+      assert.equal(refused.sync, null, 'The refused socket synchronized a view');
+      assert.deepEqual(refused.numbered, [], 'The refused socket numbered its reload');
+      assert.deepEqual(refused.frames, ['[1]'], 'The refused socket delivered application frames');
+    }
+    if (action === 'replace') {
+      assert.notEqual(replacement, render);
+      assert.equal(await command('check-replacement', replacement), 'intact', 'A stale attach took the newer state');
+    }
+    if (action === 'peer') assert.equal(await command('check-owner'), 'owned', 'The wrong host evicted the live view');
+    assert.equal(page.url(), origin + path);
+    assert.equal(await stage(page), 'stage 42');
+    await page.click('#resume-act');
+    await waitFor(async () => (await status(context)).clicks.length === 1, 'The reloaded page ran no handler');
+    assert.deepEqual((await status(context)).clicks, [42]);
+    assert.equal(state.loads, 2, 'The page reloaded more than once');
+  } finally { state.finished = true; await context.close(); }
+  return state;
+}
+
 /** The view ends while the polls fail: the page reloads once and works. */
 async function viewEnds(browser) {
   const {context, page, state} = await open(browser, '/orders/0');
@@ -1575,6 +1650,10 @@ async function unreadableReconnect(browser) {
 }
 
 const all = [
+  ...['expire', 'replace', 'idle', 'peer'].flatMap(action => [
+    [`owned-${action}`, `owned page reloads on ${action} over long polling`, browser => ownedBoundary(browser, true, action)],
+    [`owned-${action}-ws`, `owned page reloads on ${action} over WebSocket`, browser => ownedBoundary(browser, false, action)]
+  ]),
   ['owned-restart', 'service shutdown wakes a waiting poll and reloads the route once', browser => ownedRestart(browser, true)],
   ['owned-restart-ws', 'service shutdown closes a live WebSocket and reloads the route once', browser => ownedRestart(browser, false)],
   ['owned-lost-frame', 'an owned page replays a lost poll and handles another click', browser => lostFrame(browser, true)],
