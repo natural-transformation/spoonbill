@@ -215,7 +215,8 @@ private[spoonbill] final class RemoteOwnership[F[_]](
     private val started = new AtomicBoolean()
     private val confirming = new AtomicBoolean()
     private val confirmation = Promise[Boolean]()
-    private val held = new AtomicReference(Option.empty[(View[F], Boolean)])
+    private final case class Held(view: View[F], provisional: Boolean, acquiredRevision: Long)
+    private val held = new AtomicReference(Option.empty[Held])
     private val signal = new AtomicReference[() => Unit](() => ())
     private val slot = new Slot(page, retention, None, Some(() => {
       confirmation.trySuccess(false)
@@ -223,7 +224,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
     }))
 
     override def onLoss(stop: () => Unit): Unit = signal.set(stop)
-    def live: F[Boolean] = F.delay(held.get().exists(_._1.live))
+    def live: F[Boolean] = F.delay(held.get().exists(_.view.live))
     def release(): F[Unit] = F.delay {
       started.set(true)
       slot.cancel()
@@ -251,7 +252,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
               else view.cell.attachedManager
             if (!view.live) Left(Rejection.Lost)
             else {
-              held.set(Some(view -> provisional))
+              held.set(Some(Held(view, provisional, claim.revision)))
               Right(manager)
             }
           }
@@ -261,14 +262,14 @@ private[spoonbill] final class RemoteOwnership[F[_]](
 
     def confirmReconstruction(): F[Boolean] = F.delayAsync {
       held.get() match {
-        case Some((view, true)) if view.live && confirming.compareAndSet(false, true) =>
-          val result = guardCall(confirmation, false)(confirm(view))
+        case Some(Held(view, true, minimum)) if view.live && confirming.compareAndSet(false, true) =>
+          val result = guardCall(confirmation, false)(confirm(view, minimum))
           F.map(result)(confirmed => confirmed && view.live)
         case _ => F.pure(false)
       }
     }
 
-    private def confirm(view: View[F]): Boolean = {
+    private def confirm(view: View[F], minimum: Long): Boolean = {
       val owner = view.cell.owner
       def active = !confirmation.isCompleted && view.live
       def lost(): Boolean = { slot.cancel(); false }
@@ -277,7 +278,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
       }
       admission match {
         case Left(Rejection.Lost) => lost()
-        case Left(_) => false
+        case Left(reason) if reason != null => false
         case Right(id) if id != null && id.store == page.store && id.value > owner.acquisition =>
           // A lost reply can only replay this id. Even a successful
           // receipt can outlive the owner, so verify it before delivery.
@@ -289,13 +290,14 @@ private[spoonbill] final class RemoteOwnership[F[_]](
             case Result.Confirmed =>
               retry {
                 active && (acquisitions.read(owner, None) match {
-                  case ReadResult.Snapshot(revision, nodes) if revision > 0 && nodes != null => true
+                  case ReadResult.Snapshot(revision, nodes) if revision >= minimum && nodes != null => true
                   case ReadResult.Lost => lost()
                   case _ => invalidConfirmation()
                 })
               }
             case Result.Rejected(Rejection.Lost) => lost()
-            case Result.Pending | Result.Unknown | Result.Rejected(_) => false
+            case Result.Rejected(reason) if reason != null => false
+            case Result.Pending | Result.Unknown => false
             case _ => invalidConfirmation()
           }
         case _ => invalidConfirmation()

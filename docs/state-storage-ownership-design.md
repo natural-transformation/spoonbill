@@ -1405,19 +1405,28 @@ and limits. The acquisition client must support
 [guarded observation](#guarded-repository-commands).
 
 The service bounds observation before it opens a guard. A late observation
-cannot open a guard. The normal setup deadline covers authorization,
+cannot open a guard. If observation fails, the service cancels the input
+and returns the original error even if cancellation also fails.
+
+The normal setup deadline covers authorization,
 acquisition, initialization, confirmation, the initial render and the
 browser-ready frame. Loss of the owner or host wakes the current setup
-wait. So does a disconnect once the frontend is reading input. The service revokes
-the exact claim before draining admitted writes, even when a database
-call or its reply is still outstanding. Preserve the guard's own
-authorization and checked application address on every recovery.
+wait. So does a disconnect once the frontend is reading input. The service
+reserves the pending callback before releasing the exact claim so a reply
+triggered by release cannot change the outcome. Release precedes the drain
+of admitted writes, even with a database call outstanding.
+
+A cancelled claim or loss of ownership during setup fails the attachment
+with `SessionAccessDenied`. A stale page or a capacity refusal during live
+setup still asks the browser to reload. Each recovery requires the guard's
+own authorization and a checked application address.
 
 Observation and confirmation share the acquisition worker. Each epoch
 allows up to `maxViews` waiters for these calls combined. A database call
 can outlive its waiter. Bound the worker pool as well. An acquisition retry
 keeps the original source. After confirmation the supervisor verifies
-the owner again before setup proceeds. If the reply was lost, retry
+the owner again before setup proceeds. A missing rejection reason or a
+revision below the acquired revision stops the epoch. If the reply was lost, retry
 the same id. When release races confirmation, the store decides which
 committed first. A committed confirmation can therefore permit retention
 even if the original caller never received the reply.

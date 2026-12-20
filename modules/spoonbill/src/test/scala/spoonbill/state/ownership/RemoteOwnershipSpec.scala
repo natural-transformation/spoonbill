@@ -209,11 +209,42 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     await(guard.release())
     f.release.run()
     val recovered = f.observe(views, page)
-    val after = f.run(recovered.acquire()).toOption.get
+    val after = f.run(recovered.acquire(reconstruct = true)).toOption.get
     await(after.read[Byte](Id.TopLevel)(using _.headOption)) shouldBe Some(8.toByte)
+    f.run(recovered.confirmReconstruction()) shouldBe true
     await(recovered.release())
     f.release.run()
     f.lease.close()
+  }
+
+  for (phase <- List("admission", "commit", "read")) {
+    "A guarded handle" should s"stop the epoch on a malformed confirmation reply at $phase" in {
+      val f = new Fixture(namespace = Namespace.Guarded)
+      val in = new f.Repository {
+        override def admit(command: Command): Either[Rejection, OperationId] =
+          if (phase == "admission" && command.isInstanceOf[Confirm]) Left(null) else super.admit(command)
+        override def commit(id: OperationId): Result =
+          if (phase == "commit" && commands.last.isInstanceOf[Confirm]) Rejected(null) else super.commit(id)
+        override def read(owner: Owner, revision: Option[Long]): ReadResult = super.read(owner, revision) match {
+          case row: ReadResult.Snapshot if phase == "read" && revision.isEmpty =>
+            row.copy(revision = row.revision - 1)
+          case result => result
+        }
+      }
+      val views = f.open(in)
+      val page = f.fresh()
+      val first = f.observe(views, page)
+      val manager = f.run(first.acquire()).toOption.get
+      await(manager.write[Byte](Id.TopLevel, 7)(using b => Array(b)))
+      await(first.release())
+      f.release.run()
+      val recovered = f.observe(views, page)
+      recovered.recovering shouldBe true
+      f.run(recovered.acquire(reconstruct = true)).isRight shouldBe true
+      f.run(recovered.confirmReconstruction()) shouldBe false
+      f.lease.current shouldBe None
+      await(f.lease.termination.failed) shouldBe a[IllegalStateException]
+    }
   }
 
   it should "refuse a confirmation receipt that outlived its exact owner" in {

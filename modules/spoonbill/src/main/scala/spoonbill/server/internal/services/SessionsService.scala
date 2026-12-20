@@ -322,8 +322,11 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
     case guarded: GuardedStore => guarded.own.fold(0)(_.pages.freshPageRecords)
   }
 
+  private def cancelInput(incoming: Stream[F, String]): F[Unit] =
+    Effect[F].delayAsync(incoming.cancel()).recover { case _ => () }
+
   private def reload(incoming: Stream[F, String]): F[SessionStart[F]] =
-    Effect[F].delayAsync(incoming.cancel()).recover { case _ => () }.map(_ => SessionStart.Reload[F](): SessionStart[F])
+    cancelInput(incoming).map(_ => SessionStart.Reload[F](): SessionStart[F])
 
   /**
    * @param transport
@@ -357,7 +360,11 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
               observe,
               late = Some(_.fold(Effect[F].unit)(_.release())),
               expired = () => SessionsService.MissingLocalView
-            ).recover { case SessionsService.MissingLocalView => None }
+            ).recoverF {
+              case SessionsService.MissingLocalView => Effect[F].none[GuardedPage[F]]
+              // No lifecycle owns the input yet. Preserve the observation error.
+              case error => cancelInput(incomingStream) *> Effect[F].fail[Option[GuardedPage[F]]](error)
+            }
             source.flatMap {
               case Some(owner) =>
                 new GuardedSessionLifecycle(this, qsid, rh, incomingStream, access, Right(owner), None, None,

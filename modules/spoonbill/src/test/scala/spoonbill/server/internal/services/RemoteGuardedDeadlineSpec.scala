@@ -12,11 +12,11 @@ import spoonbill.{Component, Context, Qsid}
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.core.security.Versions.ViewOwnershipEpoch
 import spoonbill.core.security.ViewKey
-import spoonbill.effect.{Effect, Queue, Scheduler}
+import spoonbill.effect.{Effect, Queue, Scheduler, Stream}
 import spoonbill.server.{ApplicationStateInitialization, SessionAccessControl, SessionAccessDenied, SessionGuard, SessionMode}
 import spoonbill.state.{StateDeserializer, StateManager, StateSerializer}
 import spoonbill.state.javaSerialization.*
-import spoonbill.state.ownership.{GuardedPage, GuardedPageStore, PageStore}
+import spoonbill.state.ownership.{GuardedPage, GuardedPageStore, PageStore, StateRepository}
 import spoonbill.state.ownership.StorageProtocol.*
 import spoonbill.web.{PathAndQuery, Request}
 
@@ -26,7 +26,7 @@ import spoonbill.web.{PathAndQuery, Request}
 final class RemoteGuardedDeadlineSpec extends AnyFlatSpec with Matchers {
   private def await[A](future: Future[A]): A = Await.result(future, 5.seconds)
 
-  private final class Host(block: String) {
+  private final class Host(block: String, failCancel: Boolean = false) {
     val fixture = new GuardedPageFixture(None)
     val worker = fixture.worker
     val time = new LongPollingFixture.ManualTime(worker)
@@ -35,6 +35,9 @@ final class RemoteGuardedDeadlineSpec extends AnyFlatSpec with Matchers {
     val input = Queue[Future, String]()
     val entered = Promise[Unit]()
     val resume = Promise[Unit]()
+    val claimReply = Promise[Either[Rejection, StateManager[Future]]]()
+    val snapshotReply = Promise[StateManager.Snapshot]()
+    var onRelease: () => Unit = () => ()
     var closes = 0
     var opens = 0
     var released = false
@@ -57,6 +60,13 @@ final class RemoteGuardedDeadlineSpec extends AnyFlatSpec with Matchers {
         resume.future.flatMap(_ => reply)(worker)
       }
 
+    // Completing a promise inside release runs Future continuations inline.
+    // Dispatching through the manual worker here would hide that ordering.
+    private def hold[A](reply: Promise[A]): Future[A] = {
+      entered.trySuccess(())
+      reply.future
+    }
+
     private val manager: StateManager[Future] = new StateManager[Future] {
       private val cached = StateManager.cached[Future](Map(Id.TopLevel -> 7))
       override private[spoonbill] def componentEdits = Option.when(block == "delete") {
@@ -76,20 +86,24 @@ final class RemoteGuardedDeadlineSpec extends AnyFlatSpec with Matchers {
           case None    => cached.read[T](node)
         }(worker)
       }
-      def write[T: StateSerializer](node: Id, value: T) = gate("write")(cached.write(node, value))
+      def write[T: StateSerializer](node: Id, value: T) =
+        gate(if (block == "transition") "transition" else "write")(cached.write(node, value))
       def delete(node: Id) = cached.delete(node)
-      def snapshot = gate("snapshot")(cached.snapshot)
+      def snapshot = if (block == "snapshot reply") hold(snapshotReply) else gate("snapshot")(cached.snapshot)
     }
     private val owner = new GuardedPage[Future] {
       val page = ref
       val recovering = false
       override def onLoss(stop: () => Unit): Unit = loss = stop
       def acquire(reconstruct: Boolean): Future[Either[Rejection, StateManager[Future]]] =
-        gate("claim")(Future.successful(Right(manager)))
+        if (block == "claim reply") hold(claimReply) else gate("claim")(Future.successful(Right(manager)))
       def acquireProjected() = fail("Unexpected projected acquisition")
       def confirmReconstruction() = gate("confirm")(Future.successful(true))
       def live = Future.successful(!released)
-      def release() = { released = true; Future.unit }
+      def release() = {
+        if (!released) { released = true; onRelease() }
+        Future.unit
+      }
     }
     private val pages = new GuardedPageStore[Future] {
       def remote = true
@@ -110,7 +124,7 @@ final class RemoteGuardedDeadlineSpec extends AnyFlatSpec with Matchers {
           ApplicationStateInitialization.Reconstructed[Future](() => Future.unit)
         else ApplicationStateInitialization.Retained[Future]()
       override def ownershipEpoch = ViewOwnershipEpoch.fromLong(1).toOption
-      def authorize(state: Int) = if (deny) Future.failed(new SessionAccessDenied) else Future.unit
+      def authorize(state: Int) = if (deny) Future.failed(new SessionAccessDenied) else gate("authorize")(Future.unit)
       def connected(state: Int) = Future.successful(state)
       def close() = { closes += 1; Future.unit }
     }
@@ -135,7 +149,14 @@ final class RemoteGuardedDeadlineSpec extends AnyFlatSpec with Matchers {
       drainTiming = Some(deadlines),
       guardedPages = Some(new ManagedPageService.GuardedPages(pages, Retention.Discard)))
     private val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
-    val pending = sessions.createAppIfNeeded(qsid, request, input.stream, reference = Some(ref))
+    private val incoming = if (!failCancel) input.stream else new Stream[Future, String] {
+      def pull() = input.stream.pull()
+      def cancel(): Future[Unit] = {
+        input.stream.cancel()
+        throw new IllegalStateException("input cancellation failed")
+      }
+    }
+    val pending = sessions.createAppIfNeeded(qsid, request, incoming, reference = Some(ref))
     worker.drain()
 
     def expire(): Unit = {
@@ -147,7 +168,7 @@ final class RemoteGuardedDeadlineSpec extends AnyFlatSpec with Matchers {
     }
 
     def finish(): Unit = {
-      resume.success(())
+      resume.trySuccess(())
       worker.drain()
       await(input.cancelSignal)
       released shouldBe true
@@ -163,6 +184,69 @@ final class RemoteGuardedDeadlineSpec extends AnyFlatSpec with Matchers {
     await(host.pending) shouldBe SessionStart.Reload[Future]()
     host.finish()
     host.opens shouldBe 0
+  }
+
+  for (failCancel <- List(false, true)) {
+    "A failed observation" should s"cancel input and preserve its original error (failCancel=$failCancel)" in {
+      val host = new Host("observe", failCancel)
+      val error = new java.io.IOException("observation failed")
+      host.resume.failure(error)
+      host.worker.drain()
+      await(host.pending.failed) should be theSameInstanceAs error
+      host.input.cancelSignal.isCompleted shouldBe true
+      host.opens shouldBe 0
+      host.time.activeTimers shouldBe 0
+    }
+  }
+
+  "An authorization failure" should "survive the guard's own close signal" in {
+    val host = new Host("authorize")
+    val error = new IllegalStateException("guard refused setup")
+    host.resume.failure(error)
+    host.worker.drain()
+    await(host.pending.failed) should be theSameInstanceAs error
+    host.finish()
+  }
+
+  for (reason <- List(Rejection.Cancelled, Rejection.Lost, Rejection.Stale, Rejection.Capacity)) {
+    "A claim reply" should s"distinguish cancellation and owner loss from live refusal ($reason)" in {
+      val host = new Host("claim reply")
+      host.claimReply.success(Left(reason))
+      host.worker.drain()
+      if (reason == Rejection.Cancelled || reason == Rejection.Lost)
+        intercept[SessionAccessDenied](await(host.pending))
+      else await(host.pending) shouldBe SessionStart.Reload[Future]()
+      host.finish()
+    }
+  }
+
+  for (stage <- List("snapshot", "transition")) {
+    "Store-side loss" should s"deny a failed initial $stage before the shutdown notification" in {
+      val host = new Host(stage)
+      await(host.entered.future)
+      host.resume.failure(new StateRepository.Rejected(Rejection.Lost))
+      host.worker.drain()
+      intercept[SessionAccessDenied](await(host.pending))
+      host.finish()
+    }
+  }
+
+  for (stage <- List("claim", "snapshot", "backend failure")) {
+    "The setup deadline" should s"win when release completes a pending $stage inline" in {
+      val host = new Host(if (stage == "claim") "claim reply" else "snapshot reply")
+      host.onRelease = () => {
+        stage match {
+          case "claim" => host.claimReply.success(Left(Rejection.Cancelled))
+          case "snapshot" => host.snapshotReply.failure(new StateRepository.Rejected(Rejection.Lost))
+          case _ => host.snapshotReply.failure(new java.io.IOException("late failure"))
+        }
+        ()
+      }
+      host.expire()
+      intercept[SessionAccessDenied](await(host.pending))
+      host.closes shouldBe 1
+      host.finish()
+    }
   }
 
   for (stage <- List("open", "claim", "read", "write", "confirm", "snapshot", "ready")) {

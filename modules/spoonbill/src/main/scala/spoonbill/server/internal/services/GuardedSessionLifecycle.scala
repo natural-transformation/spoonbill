@@ -104,7 +104,8 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
 
   // The owner can expire between a liveness check and the storage operation.
   private def withOwner[A](operation: => F[A]): F[A] =
-    Effect[F].delayAsync(operation).recoverF {
+    if (page.isEmpty) operation
+    else Effect[F].delayAsync(operation).recoverF {
       case rejected: StateRepository.Rejected if rejected.reason == Rejection.Lost =>
         Effect[F].fail(new SessionAccessDenied)
       case _: StateRepository.UnreadableComponentState if remote =>
@@ -112,8 +113,7 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
     }
 
   private def readRoot(manager: StateManager[F]): F[Option[S]] =
-    if (page.isEmpty) manager.read[S](avocet.Id.TopLevel)
-    else withOwner(manager.read[S](avocet.Id.TopLevel))
+    withOwner(manager.read[S](avocet.Id.TopLevel))
 
   // The slot belongs to the attach before it owns any state. Seal it even
   // when a timeout or cancellation precedes construction of the manager.
@@ -143,7 +143,14 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
   private def stop(event: GuardedSessionMachine.Event): F[Unit] =
     if (!remote) signal(event)
     else Effect[F].uncancelable {
-      signal(event) *> Effect[F].delay(waiting.getAndSet(None).foreach(_()))
+      // Claim the waiter before release can complete a claim or a pending
+      // edit inline. Resume it after fencing, even for a repeated signal.
+      Effect[F].delay {
+        val command = transition(event)
+        (command, waiting.getAndSet(None))
+      }.flatMap { case (command, abort) =>
+        Effect[F].guarantee(notifyOwner(command))(Effect[F].delay(abort.foreach(_())))
+      }
     }
 
   // An input close can precede the terminal watcher. A guard denial
@@ -152,8 +159,8 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
     if (remote && GuardedSessionMachine.settingUp(lifecycle.get())) stop(GuardedSessionMachine.Event.Signal)
     else signal()
 
-  private def signal(event: GuardedSessionMachine.Event = GuardedSessionMachine.Event.Signal): F[Unit] = {
-    def notifyOwner = Effect[F].delay(transition(event)).flatMap {
+  private def notifyOwner(command: GuardedSessionMachine.Command): F[Unit] =
+    command match {
       case GuardedSessionMachine.Command.Signal =>
         // A setup in progress has no terminal watcher yet. Fence it now,
         // leaving ordered local cleanup with the attaching fiber.
@@ -162,7 +169,10 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
           Effect[F].delay(transition(GuardedSessionMachine.Event.Deny)) *> releasePage() *> terminal.put((), ())
       case _ => Effect[F].unit
     }
-    if (page.nonEmpty) Effect[F].uncancelable(notifyOwner) else notifyOwner
+
+  private def signal(event: GuardedSessionMachine.Event = GuardedSessionMachine.Event.Signal): F[Unit] = {
+    def notify = Effect[F].delay(transition(event)).flatMap(notifyOwner)
+    if (page.nonEmpty) Effect[F].uncancelable(notify) else notify
   }
   private def touch(): F[Unit] = Effect[F].delay {
     if (GuardedSessionMachine.live(lifecycle.get())) {
@@ -403,14 +413,14 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
 
   private def initializeApplication(app: App, guard: SessionGuard[F, S], rawManager: StateManager[F],
     initial: S, attachMode: GuardedSessionMachine.AttachMode, extensions: Option[Extensions]): F[Unit] = for {
-    _         <- app.initialize()
+    _         <- withOwner(app.initialize())
     state     <- readRoot(rawManager).map(_.getOrElse(initial))
     connected <- if (GuardedSessionMachine.initializeBeforeRender(attachMode)) Effect[F].pure(state)
                  else if (remote) whileOwned(guard.connected(state))
                  else required(guard.connected(state))
     _         <- authorize(guard, connected)
     _ <- if (GuardedSessionMachine.initializeBeforeRender(attachMode)) Effect[F].unit
-         else required(app.topLevelComponentInstance.browserAccess.transitionForce(_ => connected))
+         else withOwner(required(app.topLevelComponentInstance.browserAccess.transitionForce(_ => connected)))
     // The connected state is the admitted state: it passed its check above.
     // Setup stops once the connection is gone.
     _ <- extensions.fold(Effect[F].unit)(
@@ -495,7 +505,11 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
       else owner.acquireProjected()
     def acquire() = claim.flatMap {
       case Right(manager) => requireLive().as(manager)
-      case Left(_)        => Effect[F].fail[StateManager[F]](MissingLocalView)
+      // A stopped remote slot can answer before the shutdown listener.
+      case Left(reason) if remote && (reason == Rejection.Cancelled || reason == Rejection.Lost ||
+          !GuardedSessionMachine.settingUp(lifecycle.get())) =>
+        Effect[F].fail[StateManager[F]](new SessionAccessDenied)
+      case Left(_) => Effect[F].fail[StateManager[F]](MissingLocalView)
     }
 
     // Both recovery and a changed first baseline require a whole-document
