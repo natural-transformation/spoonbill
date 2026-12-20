@@ -76,7 +76,9 @@ private[spoonbill] final class RemoteRender[F[_]](
   ): F[Either[Rejection, A]] = F.delayAsync {
     require(key != null && freshFor != null)
     val slot = new Slot
-    def reject(reason: Rejection): F[Either[Rejection, A]] = F.pure(Left(metrics.rejected(reason)))
+    // Delivery can lose a race with shutdown, expiry or cancellation.
+    // Count the original refusal where the worker or the slot decides it.
+    def reject(reason: Rejection): F[Either[Rejection, A]] = F.pure(Left(reason))
     def after[B](call: F[Either[Rejection, B]])(next: B => F[Either[Rejection, A]]): F[Either[Rejection, A]] =
       F.flatMap(call) {
         case Left(reason) => reject(reason)
@@ -84,7 +86,7 @@ private[spoonbill] final class RemoteRender[F[_]](
       }
     def prepare(token: RenderToken, state: S): F[Either[Rejection, A]] = after(slot.check(token)) { _ =>
       val encoded = summon[StateSerializer[S]].serialize(state)
-      if (encoded.length > renders.limits.bytesPerPage) reject(Rejection.Capacity)
+      if (encoded.length > renders.limits.bytesPerPage) reject(metrics.rejected(Rejection.Capacity))
       else {
         val bytes = encoded.toVector
         after(slot.check(token)) { _ =>
@@ -179,7 +181,7 @@ private[spoonbill] final class RemoteRender[F[_]](
       val stopped = lease.within { (_, _) =>
         if (state.refusal.isEmpty) waiting = Some(stop)
         state.refusal
-      }.getOrElse(Some(Rejection.Lost))
+      }.getOrElse(Some(metrics.rejected(Rejection.Lost)))
       stopped match {
         case Some(reason) => stop(reason)
         case None =>
@@ -193,14 +195,14 @@ private[spoonbill] final class RemoteRender[F[_]](
               case NonFatal(error) => result.tryFailure(error)
             }
           }
-          if (refused.isDefined) stop(Rejection.Capacity)
+          if (refused.isDefined) stop(metrics.rejected(Rejection.Capacity))
       }
     }
 
     private def commit(command: Command.Reserve | Command.Publish): State = {
-      val id = attempt(ensure())(renders.admit(command)).fold(refuse, identity)
+      val id = attempt(ensure())(metrics.admitted(renders.admit(command))).fold(refuse, identity)
       change(_.submit(id))
-      val result = attempt(ensure(), submitted = true)(metrics.submitted(renders.commit(id)))
+      val result = metrics.result(attempt(ensure(), submitted = true)(metrics.submitted(renders.commit(id))))
       result match {
         // Even a cancelled request may discover loss for every other view.
         case Result.Rejected(Rejection.Lost) => refuse(Rejection.Lost)
@@ -218,7 +220,7 @@ private[spoonbill] final class RemoteRender[F[_]](
     private def verify(token: RenderToken, published: Boolean): Unit =
       attempt(ensure())(renders.renderRejection(token, published)) match {
         case None => ()
-        case Some(reason @ (Rejection.Lost | Rejection.Stale | Rejection.Expired)) => refuse(reason)
+        case Some(reason @ (Rejection.Lost | Rejection.Stale | Rejection.Expired)) => refuse(metrics.rejected(reason))
         case _ => invalid()
       }
 
@@ -226,10 +228,11 @@ private[spoonbill] final class RemoteRender[F[_]](
       val started = lease.within { (epoch, now) =>
         state = state.start(epoch, key, active.size >= settings.maxRenders)
         if (state.isInstanceOf[State.Started]) active.update(this, now)
+        else if (state == State.Closed(Rejection.Capacity)) metrics.capacityRefused()
         epoch
       }
       started match {
-        case None => F.pure(Left(Rejection.Lost))
+        case None => F.pure(Left(metrics.rejected(Rejection.Lost)))
         case Some(epoch) => submit {
           commit(Command.Reserve(epoch, key)) match {
             case State.Held(token) => verify(token, published = false); token

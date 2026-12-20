@@ -169,7 +169,48 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     f.lease.close()
     deliver.run()
     await(result) shouldBe Left(Rejection.Lost)
+    f.lease.metrics.staleOperations shouldBe 0L
     f.cleanup.size shouldBe 0
+  }
+
+  for (expire <- List(false, true)) {
+    it should s"count a refused admission once before delivery (expired=$expire)" in {
+      val f = new Fixture
+      val replies = new Worker
+      val full = new f.Repository {
+        override def admit(command: Command) = {
+          if (expire) {
+            f.time = 40
+            f.lease.current shouldBe Some(f.epoch)
+          }
+          Left(Rejection.Capacity)
+        }
+      }
+      val result = f.rendered(f.open(full, effect = deliverOn(replies)))
+      f.primary.run()
+      f.lease.metrics.capacityRefusals shouldBe 1L
+      replies.run()
+      await(result) shouldBe Left(if (expire) Rejection.Expired else Rejection.Capacity)
+      f.lease.metrics.capacityRefusals shouldBe 1L
+    }
+
+    it should s"count a stale reservation check once even if expiry wins delivery (expired=$expire)" in {
+      val f = new Fixture
+      val stale = new f.Repository {
+        override def renderRejection(token: RenderToken, published: Boolean) = {
+          if (expire) {
+            f.time = 40
+            f.lease.current shouldBe Some(f.epoch)
+          }
+          Some(Rejection.Stale)
+        }
+      }
+      val result = f.rendered(f.open(stale))
+      f.primary.run()
+      await(result) shouldBe Left(if (expire) Rejection.Expired else Rejection.Stale)
+      f.lease.metrics.staleOperations shouldBe 1L
+      f.cleanup.run()
+    }
   }
 
   it should "count a paused loader against the active limit even with an empty worker queue" in {
@@ -209,8 +250,10 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     f.cleanup.run()
     f.out.commands shouldBe Vector(Abort(token))
     f.out.resolve(f.out.commits.head) shouldBe Released
+    f.lease.metrics.staleOperations shouldBe 0L
     loaded.success(1.toByte)
     await(result) shouldBe Left(Rejection.Lost)
+    f.lease.metrics.staleOperations shouldBe 1L // A new check after shutdown.
   }
 
   it should "copy encoded bytes before the builder reuses the array" in {
@@ -312,6 +355,7 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     f.primary.run()
     f.primary.run()
     await(oversized) shouldBe Left(Rejection.Capacity)
+    f.lease.metrics.capacityRefusals shouldBe 1L
     f.cleanup.run()
     val broken = render.renderLoaded[Byte, Unit](pageKey, fresh)(Future.successful(1.toByte))((_, _) => throw boom)
     (1 to 3).foreach(_ => f.primary.run())
@@ -333,9 +377,13 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
         id
       }
     }
-    val result = f.rendered(f.open(closing))
+    val render = f.open(closing)
+    val result = f.rendered(render)
     f.primary.run()
     await(result) shouldBe Left(Rejection.Lost)
+    f.lease.metrics.staleOperations shouldBe 0L
+    await(f.rendered(render)) shouldBe Left(Rejection.Lost)
+    f.lease.metrics.staleOperations shouldBe 1L
     closing.commits shouldBe empty
     f.cleanup.size shouldBe 0
   }
@@ -401,6 +449,7 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     await(result) shouldBe Left(Rejection.Expired)
     attempts shouldBe 2
     late.resolve(late.commits.last) shouldBe Rejected(Rejection.Stale)
+    f.lease.metrics.staleOperations shouldBe 1L
     f.lease.current shouldBe Some(f.epoch)
   }
 
@@ -427,6 +476,7 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
         f.cleanup.run()
       }
       f.lease.current shouldBe None
+      f.lease.metrics.staleOperations shouldBe 1L
     }
   }
 

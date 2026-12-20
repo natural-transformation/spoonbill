@@ -130,7 +130,9 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
 
   private[ownership] def confirmReconstruction(owner: Owner, retention: Retention): Boolean = {
     require(retention != null && retention.valid)
-    transaction(_.confirmReconstruction(owner, retention))
+    val confirmed = transaction(_.confirmReconstruction(owner, retention))
+    if (!confirmed) metrics.rejected(Rejection.Lost)
+    confirmed
   }
 
   private[ownership] def release(owner: Owner, retention: Retention): Unit = {

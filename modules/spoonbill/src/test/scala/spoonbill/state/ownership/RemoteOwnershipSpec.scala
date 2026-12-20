@@ -472,6 +472,33 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     f.lease.close()
   }
 
+  for (reason <- List(Rejection.Lost, Rejection.Stale, Rejection.Capacity); automatic <- List(false, true)) {
+    "A reconciled edit" should s"count a $reason receipt once (automatic=$automatic)" in {
+      val f = new Fixture()
+      val pages = new StateRepository[Future] {
+        export f.client.{limits, admit, read, resolve, expiredCandidates}
+        def commit(id: OperationId): Future[Result] = Future.successful(Pending)
+        def cancel(id: OperationId): Future[Result] = Future.successful(Rejected(reason))
+      }
+      if (automatic) {
+        val scope = new f.Scope(f.open(pages = pages), f.fresh())
+        f.acquire.run()
+        val edit = scope.view.cell.manager.delete(Id.TopLevel)
+        intercept[StateRepository.Rejected](await(edit)).reason shouldBe reason
+        scope.finish()
+        f.release.run()
+      } else {
+        val claim = f.db.acquire(Claim(f.epoch, f.fresh(), Discard)).asInstanceOf[Claimed]
+        val cell = new RemoteStateManager[Future](pages, claim, 1, Some(f.lease))
+        val pending = intercept[RemoteStateManager.Uncertain](await(cell.manager.delete(Id.TopLevel)))
+        await(cell.reconcile(pending.operation)) shouldBe Rejected(reason)
+      }
+      f.lease.metrics.staleOperations shouldBe (if (reason == Rejection.Capacity) 0L else 1L)
+      f.lease.metrics.capacityRefusals shouldBe (if (reason == Rejection.Capacity) 1L else 0L)
+      f.lease.close()
+    }
+  }
+
   for (applied <- List(true, false)) {
     "An ambiguous edit" should s"resume a snapshot and submit the waiting edit separately (applied=$applied)" in {
       val f = new Fixture()
@@ -561,6 +588,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       val cause = await(stopped.future)
       if (phase == "delete" || phase == "receipt") cause shouldBe a[TimeoutException]
       await(pending.failed)
+      if (phase == "receipt") f.lease.metrics.staleOperations shouldBe 1L
       f.release.run()
       f.writes.commands shouldBe Vector(Release(bad.view.cell.owner, Discard))
       resume.success(Changed(2))
@@ -649,6 +677,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     observers.run()
     val id = cell.uncertain.get
     intercept[StateRepository.Rejected](await(cell.reconcile(id))).reason shouldBe Rejection.Stale
+    f.lease.metrics.staleOperations shouldBe 1L
     ids.size() shouldBe 1
     f.now = 15
     f.tick()
@@ -663,6 +692,24 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     scope.finish()
     f.release.run()
     f.lease.close()
+  }
+
+  for (ending <- List("release", "shutdown")) {
+    "A component drain" should s"count a new edit refused after $ending exactly once" in {
+      val f = new Fixture()
+      val scope = new f.Scope(f.open(), f.fresh())
+      f.acquire.run()
+      val drain = scope.view.cell.attachedManager.componentEdits.get
+      if (ending == "shutdown") f.lease.close()
+      scope.finish()
+      if (ending == "release") f.release.run()
+      f.lease.metrics.staleOperations shouldBe 0L
+      val result = Promise[Unit]()
+      drain.enqueue(fail("ran a retired edit"), deleting = false)(r => result.complete(r.toTry))
+      lost(result.future)
+      f.lease.metrics.staleOperations shouldBe 1L
+      f.lease.close()
+    }
   }
 
   "A component baseline" should "allow a later load after a codec failure and recheck the guard on each job" in {

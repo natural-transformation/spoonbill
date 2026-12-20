@@ -54,11 +54,14 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
 
   def uncertain: Option[OperationId] = lock.synchronized(state.uncertain)
 
-  private def error(failure: Failure, cause: Throwable = null): Throwable = failure match {
-    case Failure.Refused(reason) => new Rejected(metrics.rejected(reason))
-    case Failure.RetryComponent(reason) => new RemoteStateManager.RetryComponent(new Rejected(metrics.rejected(reason)))
-    case Failure.Uncertain(id)   => new Uncertain(id, cause)
-    case Failure.InvalidSnapshot => new IllegalStateException("Invalid repository snapshot")
+  private def error(failure: Failure, cause: Throwable = null, recorded: Boolean = false): Throwable = {
+    def refusal(reason: Rejection) = new Rejected(if (recorded) reason else metrics.rejected(reason))
+    failure match {
+      case Failure.Refused(reason) => refusal(reason)
+      case Failure.RetryComponent(reason) => new RemoteStateManager.RetryComponent(refusal(reason))
+      case Failure.Uncertain(id)   => new Uncertain(id, cause)
+      case Failure.InvalidSnapshot => new IllegalStateException("Invalid repository snapshot")
+    }
   }
 
   // A paused timer cannot extend local access. Check on the caller as well
@@ -97,7 +100,7 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
       supervision.foreach(_.forget(this))
       if (!explicit) edits.foreach(_.failed(new Rejected(Rejection.Lost)))
     }
-    abandoned.foreach(_.result.tryFailure(new Rejected(Rejection.Lost)))
+    abandoned.foreach(_.result.tryFailure(new Rejected(metrics.rejected(Rejection.Lost))))
     wake.foreach { case (resume, result) =>
       ExecutionContext.global.execute(() => resume(result.left.map(reason => error(reason))))
     }
@@ -172,7 +175,7 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
               submitted = None
             }
           }
-          case Result.Rejected(reason) => F.fail(error(StateEditMachine.rejected(turn, reason)))
+          case Result.Rejected(reason) => F.fail(error(StateEditMachine.rejected(turn, reason), recorded = true))
           case _ => F.fail(unclear)
         }
       }
@@ -331,7 +334,7 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
     * A failed/interrupted lookup leaves the same id available for another try.
     */
   def reconcile(id: OperationId): F[Result] =
-    if (edits.nonEmpty) F.fail(new Rejected(Rejection.Stale)) else lookup(id)
+    if (edits.nonEmpty) F.delayAsync(F.fail(new Rejected(metrics.rejected(Rejection.Stale)))) else lookup(id)
 
   private def lookup(id: OperationId): F[Result] = F.delayAsync {
     inspect(_.reconciling(id))
@@ -345,6 +348,9 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
             settled = pendingReceipt
             pendingReceipt = None
           }
+          // Record the decision even if the writer was cancelled. A receipt
+          // left pending on retirement is counted as Lost by update instead.
+          if (pendingReceipt.isEmpty) step.answer.foreach(metrics.result)
           step
         }
         settled.foreach(_.result.trySuccess(answer))

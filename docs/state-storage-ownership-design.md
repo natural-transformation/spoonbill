@@ -2124,6 +2124,13 @@ independently. Retries can contribute multiple observations.
 | `capacityRefusals` | Explicit capacity refusals, including receipt, worker queue and payload limits |
 | `pendingReleases` | Outstanding owner releases in this process until settlement or shutdown |
 
+Count a refusal when the worker or store makes the decision, even if a
+render has timed out or the writer has cancelled. Delivering that same
+receipt to a waiting writer adds no second refusal. Retiring a view with
+an unresolved edit counts one lost receipt. Stopping a render during
+shutdown adds no stale operation by itself. A new request to the
+closed store does.
+
 A rising release gauge can indicate pressure on cleanup workers or
 connections. It can also drop when a host stops and the store must
 reclaim its views on expiry. Use the store's receipt to determine the

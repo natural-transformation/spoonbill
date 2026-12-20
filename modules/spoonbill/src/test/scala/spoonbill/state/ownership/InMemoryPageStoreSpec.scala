@@ -49,7 +49,7 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
     val timer   = new Timer
     val reports = new Reports
     @volatile var beforeSample: () => Unit = () => ()
-    val store   = new InMemoryStateRepository(policy, () => { beforeSample(); now.get() })
+    val store   = new InMemoryStateRepository(policy, () => { beforeSample(); now.get() }, new StorageMetrics)
     val service = open(timer).toOption.get
 
     def open(clock: Timer) = InMemoryPageStore.open[Future](store, settings, clock, stable, reports)
@@ -115,6 +115,17 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
     }
     error should be theSameInstanceAs problem
     error.getSuppressed.toList shouldBe List(cleanup)
+  }
+
+  "A closed page store" should "count each refused operation without charging shutdown" in {
+    val f = new Fixture
+    val page = await(f.render()).toOption.get
+    f.service.close()
+    f.store.metrics.staleOperations shouldBe 0L
+    await(f.render()) shouldBe Left(Rejection.Lost)
+    f.store.metrics.staleOperations shouldBe 1L
+    await(f.read(page)) shouldBe Left(Rejection.Lost)
+    f.store.metrics.staleOperations shouldBe 2L
   }
 
   "An unguarded page" should "discard the acquired owner without serving a setup that already timed out" in {
@@ -232,6 +243,7 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
       await(held.acquire(reconstruct = true)).isRight shouldBe true
       f.now.set(10)
       await(held.confirmReconstruction()) shouldBe false
+      f.store.metrics.staleOperations shouldBe 1L
       f.timer.fire()
       await(f.service.guarded(page, keep)) shouldBe None
     } finally f.service.close()
