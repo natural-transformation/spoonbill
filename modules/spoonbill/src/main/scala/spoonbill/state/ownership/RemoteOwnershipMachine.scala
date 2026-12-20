@@ -6,7 +6,7 @@ import StorageProtocol.*
   * interpreter charges all requests in a phase to its original deadline.
   */
 private[ownership] object RemoteOwnershipMachine {
-  type Acquire = Command.Claim | Command.Recover
+  type Acquire = Command.Claim | Command.Recover | Command.AcquireGuarded
   type Change = Acquire | Command.Release
 
   enum Call {
@@ -132,11 +132,18 @@ private[ownership] object RemoteOwnershipMachine {
     val (lease, page, policy) = command match {
       case Command.Claim(lease, page, policy)      => (lease, page, policy)
       case Command.Recover(lease, page, policy, _) => (lease, page, policy)
+      case Command.AcquireGuarded(lease, page, _, policy, _) => (lease, page, policy)
+    }
+    def expected(revision: Long): Boolean = command match {
+      case Command.AcquireGuarded(_, _, GuardedSource.Initial, _, _) => revision == 1
+      case Command.AcquireGuarded(_, _, GuardedSource.Recovery(prior), _, _) =>
+        prior > 0 && prior < Long.MaxValue && revision == prior + 1
+      case _ => revision > 0
     }
     result match {
-      case claim @ Result.Claimed(owner, revision) if revision > 0 && owner == Owner(page, lease, id.value) =>
+      case claim @ Result.Claimed(owner, revision) if expected(revision) && owner == Owner(page, lease, id.value) =>
         if (cancelled) release(owner, policy) else run(Request(Verify(claim, policy)))
-      case Result.Rejected(Rejection.Lost) => invalid // Claim and Recover lose only on epoch loss.
+      case Result.Rejected(Rejection.Lost) => invalid // Acquisition loses only on epoch loss.
       case Result.Rejected(reason) if reason != null => refuse(reason)
       case _ => invalid
     }
@@ -154,6 +161,7 @@ private[ownership] object RemoteOwnershipMachine {
         val (lease, previous) = command match {
           case Command.Claim(lease, _, _)      => (lease, lease.epoch)
           case Command.Recover(lease, _, _, _) => (lease, lease.epoch)
+          case Command.AcquireGuarded(lease, _, _, _, _) => (lease, lease.epoch)
           case Command.Release(owner, _)      => (owner.lease, owner.acquisition)
         }
         if (id.store != lease.store || id.value <= previous) invalid
@@ -164,9 +172,9 @@ private[ownership] object RemoteOwnershipMachine {
       case (Admit(_: Command.Release), Admitted(Left(Rejection.Capacity))) => later()
       case (Admit(_: Acquire), Admitted(Left(reason))) if reason != null => refuse(reason)
       case (Admit(_: Acquire), Refused) => refuse(Rejection.Capacity)
-      // Recovery binds the retained revision at admission. A new admission
-      // could silently bind a different retirement of this generation.
-      case (Admit(_: Command.Claim), Failed(true)) if !work.retried => retry
+      // Only unguarded recovery binds a revision at admission. A guarded
+      // retry carries the original source observed before authorization.
+      case (Admit(_: Command.Claim | _: Command.AcquireGuarded), Failed(true)) if !work.retried => retry
       case (Admit(_: Acquire), Failed(_)) => Step(Closed, Action.Fail)
       case (Verify(claim, policy), Failed(transient)) =>
         if (transient && !work.retried) retry

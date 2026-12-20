@@ -39,7 +39,8 @@ private[spoonbill] final class InMemoryPageStore[F[_]] private (
   instance: InstanceId,
   reporter: Reporter,
   shutdownExecutor: ExecutionContext
-)(using F: Effect[F]) extends PageStore[F] {
+)(using F: Effect[F]) extends GuardedPageStore[F] {
+  def remote: Boolean = false
   type View = InMemoryLease[F]#View
 
   // Before startup and after shutdown even an already dispatched tick is inert.

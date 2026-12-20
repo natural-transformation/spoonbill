@@ -1,12 +1,13 @@
 package spoonbill.state.ownership
 
 import java.util.concurrent.TimeoutException
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
 import scala.annotation.tailrec
 import scala.collection.mutable
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.util.control.NonFatal
 import spoonbill.effect.Effect
+import spoonbill.state.StateManager
 import StorageProtocol.*
 
 private[spoonbill] object RemoteOwnership {
@@ -65,6 +66,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
   // All changes occur under the epoch lock. Fixed budgets keep both
   // queues in deadline order. Only an overdue prefix needs attention.
   private val views = mutable.Map.empty[PageRef, Slot]
+  private val guardCalls = mutable.Set.empty[() => Unit]
   private val acquiring = mutable.LinkedHashMap.empty[Slot, Long]
   private val releasing = mutable.LinkedHashMap.empty[Slot, Long]
   private val deferred = mutable.LinkedHashSet.empty[Slot]
@@ -122,6 +124,8 @@ private[spoonbill] final class RemoteOwnership[F[_]](
     }
 
     def stopped(): Unit = {
+      guardCalls.foreach(_())
+      guardCalls.clear()
       views.valuesIterator.foreach(_.lost())
       views.clear()
       acquiring.clear()
@@ -142,6 +146,169 @@ private[spoonbill] final class RemoteOwnership[F[_]](
     use: View[F] => F[A]
   ): F[Either[Rejection, A]] = scoped(page, onCrash, Some(scope))(use)
 
+  /** Observe before authorization. The handle can only submit the exact
+    * source returned here, including its retained revision on recovery.
+    */
+  def guarded(page: PageRef, retention: Retention): F[Option[GuardedPage[F]]] = F.delayAsync {
+    require(page != null && retention != null && retention.valid)
+    acquisitions match {
+      case store: GuardedRepository if store.limits.namespace != Namespace.Unguarded =>
+        val source = guardCall(Promise[Option[GuardedSource]](), None) {
+          retry {
+            lease.current.filter(_.store == page.store).flatMap(store.observe(_, page))
+          }
+        }
+        F.map(source) { observed =>
+          observed.filter(_ => lease.current.exists(_.store == page.store)).map { exact =>
+            new Guard(page, exact, retention): GuardedPage[F]
+          }
+        }
+      case _ => F.none[GuardedPage[F]]
+    }
+  }
+
+  // Observation and confirmation cannot create owners. They share the
+  // bounded acquisition queue but never occupy a cleanup worker. Wake
+  // their waiters on shutdown even if a database call is still blocked.
+  private def guardCall[A](reply: Promise[A], refused: A)(body: => A): F[A] = F.delayAsync {
+    val stop = () => { reply.trySuccess(refused); () }
+    val call = F.promise[A] { resume =>
+      reply.future.onComplete(answer => resume(answer.toEither))(ExecutionContext.global)
+      val admitted = lease.within { (_, _) =>
+        !reply.isCompleted && guardCalls.size < settings.maxViews && guardCalls.add(stop)
+      }
+      if (!admitted.contains(true)) stop()
+      else {
+        val rejection = acquire.submit {
+          if (!reply.isCompleted) {
+            try reply.trySuccess(body)
+            catch {
+              case error: InterruptedException =>
+                Thread.currentThread().interrupt()
+                lease.invalidate(error)
+              case error: StateRepository.CallFailure if error.invalidatesLease =>
+                lease.invalidate(error)
+              case NonFatal(error) => reply.tryFailure(error)
+            }
+          }
+        }
+        if (rejection.isDefined) stop()
+      }
+    }
+    F.guarantee(call)(F.delay {
+      stop()
+      lease.within((_, _) => guardCalls.remove(stop))
+      ()
+    })
+  }
+
+  private def retry[A](call: => A, submitted: Boolean = false): A =
+    try call
+    catch {
+      case error: StateRepository.CallFailure if error.invalidatesLease => throw error
+      case error: StateRepository.CallFailure if error.retryableBeforeSubmission => call
+      case NonFatal(_) if submitted => call
+    }
+
+  private final class Guard(val page: PageRef, source: GuardedSource, retention: Retention) extends GuardedPage[F] {
+    val recovering: Boolean = source != GuardedSource.Initial
+    private val started = new AtomicBoolean()
+    private val confirming = new AtomicBoolean()
+    private val confirmation = Promise[Boolean]()
+    private val held = new AtomicReference(Option.empty[(View[F], Boolean)])
+    private val signal = new AtomicReference[() => Unit](() => ())
+    private val slot = new Slot(page, retention, None, Some(() => {
+      confirmation.trySuccess(false)
+      signal.get()()
+    }))
+
+    override def onLoss(stop: () => Unit): Unit = signal.set(stop)
+    def live: F[Boolean] = F.delay(held.get().exists(_._1.live))
+    def release(): F[Unit] = F.delay {
+      started.set(true)
+      slot.cancel()
+      confirmation.trySuccess(false)
+      ()
+    }
+
+    def acquire(reconstruct: Boolean): F[Either[Rejection, StateManager[F]]] =
+      take(Namespace.Guarded, reconstruct)
+    def acquireProjected(): F[Either[Rejection, StateManager[F]]] =
+      take(Namespace.Projected, provisional = true)
+
+    // The guard owns this slot beyond the acquisition effect. Until
+    // handoff, cancellation must seal even a queued or submitted claim.
+    private def take(mode: Namespace, provisional: Boolean): F[Either[Rejection, StateManager[F]]] = F.delayAsync {
+      type Answer = Either[Rejection, StateManager[F]]
+      if (pages.limits.namespace != mode || !started.compareAndSet(false, true))
+        F.pure[Answer](Left(Rejection.Lost))
+      else F.guarantee(F.flatMap(slot.enter(Some(source -> provisional))) {
+        case Left(reason) => F.pure[Answer](Left(reason))
+        case Right(claim) => F.delay[Answer] {
+          slot.take(claim).flatMap { view =>
+            val manager =
+              if (mode == Namespace.Projected) new RemoteProjectedManager[F](lease, view.cell, pages.limits.nodesPerPage)
+              else view.cell.attachedManager
+            if (!view.live) Left(Rejection.Lost)
+            else {
+              held.set(Some(view -> provisional))
+              Right(manager)
+            }
+          }
+        }
+      })(F.delay { if (held.get().isEmpty) slot.cancel() })
+    }
+
+    def confirmReconstruction(): F[Boolean] = F.delayAsync {
+      held.get() match {
+        case Some((view, true)) if view.live && confirming.compareAndSet(false, true) =>
+          val result = guardCall(confirmation, false)(confirm(view))
+          F.map(result)(confirmed => confirmed && view.live)
+        case _ => F.pure(false)
+      }
+    }
+
+    private def confirm(view: View[F]): Boolean = {
+      val owner = view.cell.owner
+      def active = !confirmation.isCompleted && view.live
+      def lost(): Boolean = { slot.cancel(); false }
+      val admission = retry {
+        if (active) acquisitions.admit(Command.Confirm(owner)) else Left(Rejection.Cancelled)
+      }
+      admission match {
+        case Left(Rejection.Lost) => lost()
+        case Left(_) => false
+        case Right(id) if id != null && id.store == page.store && id.value > owner.acquisition =>
+          // A lost reply can only replay this id. Even a successful
+          // receipt can outlive the owner, so verify it before delivery.
+          val answer = retry(
+            if (active) acquisitions.commit(id) else Result.Rejected(Rejection.Cancelled),
+            submitted = true
+          )
+          answer match {
+            case Result.Confirmed =>
+              retry {
+                active && (acquisitions.read(owner, None) match {
+                  case ReadResult.Snapshot(revision, nodes) if revision > 0 && nodes != null => true
+                  case ReadResult.Lost => lost()
+                  case _ => invalidConfirmation()
+                })
+              }
+            case Result.Rejected(Rejection.Lost) => lost()
+            case Result.Pending | Result.Unknown | Result.Rejected(_) => false
+            case _ => invalidConfirmation()
+          }
+        case _ => invalidConfirmation()
+      }
+    }
+
+    private def invalidConfirmation(): Nothing = {
+      val error = new IllegalStateException("Invalid remote confirmation reply")
+      lease.invalidate(error)
+      throw error
+    }
+  }
+
   private def scoped[A](
     page: PageRef, policy: Retention, scope: Option[RecoveryScope], setup: Option[PageStore.Setup[F]] = None
   )(
@@ -150,7 +317,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
     require(page != null && policy != null && policy.valid && scope.forall(_ != null))
     val slot = new Slot(page, policy, scope, setup.map(s => () => s.lost()))
     def acquire: F[Either[Rejection, Result.Claimed]] = F.delayAsync {
-      if (setup.forall(_.begin(() => F.delay(slot.cancel())))) slot.enter
+      if (setup.forall(_.begin(() => F.delay(slot.cancel())))) slot.enter()
       else F.pure[Either[Rejection, Result.Claimed]](Left(Rejection.Cancelled))
     }
     F.guarantee(F.flatMap(acquire) {
@@ -190,14 +357,17 @@ private[spoonbill] final class RemoteOwnership[F[_]](
       ExecutionContext.global.execute(() => settled.tryFailure(new StateRepository.Rejected(Rejection.Lost)))
     }
 
-    def enter: F[Either[Rejection, Result.Claimed]] = F.promise { resume =>
+    def enter(guard: Option[(GuardedSource, Boolean)] = None): F[Either[Rejection, Result.Claimed]] = F.promise { resume =>
       offered.future.onComplete(answer => resume(answer.toEither))(ExecutionContext.global)
       val action = lease.within { (epoch, now) =>
         if (page.store != epoch.store) Action.Refuse(Rejection.Stale)
         else {
-          val command: Acquire = scope match {
-            case Some(mode) => Command.Recover(epoch, page, policy, mode)
-            case None       => Command.Claim(epoch, page, policy)
+          val command: Acquire = guard match {
+            case Some((source, provisional)) => Command.AcquireGuarded(epoch, page, source, policy, provisional)
+            case None => scope match {
+              case Some(mode) => Command.Recover(epoch, page, policy, mode)
+              case None       => Command.Claim(epoch, page, policy)
+            }
           }
           val step = state.begin(command, views.size >= settings.maxViews, views.contains(page))
           if (step.action.isInstanceOf[Action.Run]) {

@@ -56,7 +56,30 @@ final class RemoteOwnershipMachineSpec extends AnyFlatSpec with Matchers {
     commit.state.accept(commit.work.copy(), Answered(claim)).action shouldBe Action.Ignore
   }
 
-  it should "require the admitted owner and a current revision before offering the view" in {
+  for ((source, revision) <- List(GuardedSource.Initial -> 1L, GuardedSource.Recovery(4) -> 5L)) {
+    "A guarded acquisition" should s"keep its observed source and verify revision $revision on both commit paths" in {
+      val request: Command.AcquireGuarded = Command.AcquireGuarded(lease, page, source, keep, provisional = true)
+      val first = State.Empty.begin(request, full = false, occupied = false)
+      val retried = first.answer(Failed(true))
+      retried.work.call shouldBe Call.Admit(request)
+      retried.answer(Failed(true)).action shouldBe Action.Fail
+      val queued = retried.answer(Admitted(Right(id)))
+      val sent = queued.state.start(queued.work, roomForRetry = true)
+      val correct: Result.Claimed = Result.Claimed(owner, revision)
+      val verify = sent.answer(Answered(correct))
+      verify.work.call shouldBe Call.Verify(correct, keep)
+      verify.answer(Checked(ReadResult.Unchanged(revision))).action shouldBe Action.Offer(correct)
+      val cancelled = sent.finish
+      cancelled.work.call shouldBe Call.Cancel(request, id)
+      cancelled.answer(Answered(correct)).work.call shouldBe Call.Admit(Command.Release(owner, keep))
+      for (step <- List(sent, cancelled)) {
+        step.answer(Answered(claim.copy(revision = revision + 1))).action shouldBe Action.Fence
+        step.answer(Answered(Result.Rejected(Rejection.Stale))).action shouldBe Action.Refuse(Rejection.Stale)
+      }
+    }
+  }
+
+  "Recovery" should "require the admitted owner and a current revision before offering the view" in {
     val foreign = StoreId(new UUID(5, 6))
     for (bad <- List(id.copy(store = foreign), id.copy(value = lease.epoch)))
       open.answer(Admitted(Right(bad))).action shouldBe Action.Fence

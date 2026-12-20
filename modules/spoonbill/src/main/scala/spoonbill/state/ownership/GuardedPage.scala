@@ -11,6 +11,8 @@ import StorageProtocol.{PageRef, Rejection}
 private[spoonbill] trait GuardedPage[F[_]] {
   def page: PageRef
   def recovering: Boolean
+  /** A remote owner can be revoked while the application awaits input. */
+  def onLoss(stop: () => Unit): Unit = ()
   /** Reconstructed roots cannot survive release or lease loss before confirmation. */
   def acquire(reconstruct: Boolean = false): F[Either[Rejection, StateManager[F]]]
   /** Claim the marker provisionally and start a new, empty, view-local manager. */

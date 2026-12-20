@@ -18,6 +18,12 @@ private[spoonbill] trait PageStore[F[_]] extends AutoCloseable {
   def removeShutdownListener(stop: () => Unit): Unit
 }
 
+/** Only the guard may proceed from observing a source to taking ownership. */
+private[spoonbill] trait GuardedPageStore[F[_]] extends PageStore[F] {
+  def remote: Boolean
+  def guarded(page: PageRef, retention: Retention): F[Option[GuardedPage[F]]]
+}
+
 private[spoonbill] object PageStore {
   trait View[F[_]] {
     def manager: StateManager[F]

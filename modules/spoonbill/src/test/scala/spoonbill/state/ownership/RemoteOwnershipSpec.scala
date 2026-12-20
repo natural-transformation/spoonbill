@@ -43,8 +43,9 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     def run(): Unit = take().run()
   }
 
-  private final class Fixture(max: Int = 2, start: Long = 0L) extends InMemoryLease.Timer {
-    val limits = Limits(Millis(100), Millis(50), Millis(40), Millis(50), 1, 4, 4, 64, 4, 16)
+  private final class Fixture(max: Int = 2, start: Long = 0L, namespace: Namespace = Namespace.Unguarded)
+      extends InMemoryLease.Timer {
+    val limits = Limits(Millis(100), Millis(50), Millis(40), Millis(50), 1, 4, 4, 64, 4, 16, namespace = namespace)
     var storeTime = 0L
     val db = new InMemoryStateRepository(limits, () => storeTime)
     val client = db.client[Future]
@@ -58,8 +59,10 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       () => tick = () => ()
     }
 
-    class Repository extends StateRepository[[A] =>> A] {
+    class Repository extends GuardedRepository {
       def limits = Fixture.this.limits
+      def observe(lease: Lease, page: PageRef) = db.observe(lease, page)
+      def renderRejection(token: RenderToken, published: Boolean) = db.renderRejection(token, published)
       var commands = Vector.empty[Command]
       var commits = Vector.empty[OperationId]
       def admit(command: Command) = {
@@ -97,9 +100,18 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
 
     def fresh(name: String = "page"): PageRef = {
       val render = db.reserve(epoch, Qsid.of("device", name).viewKey).asInstanceOf[Reserved].render
-      db.publish(render, Vector[Byte](1), Millis(50)) shouldBe Published(render.page)
+      val bytes = if (namespace == Namespace.Projected) Vector.empty else Vector[Byte](1)
+      db.publish(render, bytes, Millis(50)) shouldBe Published(render.page)
       render.page
     }
+
+    def observe(views: RemoteOwnership[Future], page: PageRef): GuardedPage[Future] = {
+      val pending = views.guarded(page, keep)
+      acquire.run()
+      await(pending).get
+    }
+
+    def run[A](pending: Future[A]): A = { acquire.run(); await(pending) }
 
     final class Scope(views: RemoteOwnership[Future], val page: PageRef, policy: Retention = Discard) {
       val entered = Promise[View]()
@@ -111,6 +123,240 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
         await(result) shouldBe Right(())
       }
     }
+  }
+
+  "A guarded handle" should "bind a single acquisition to the observation before authorization" in {
+    val f = new Fixture(namespace = Namespace.Guarded)
+    val views = f.open()
+    val page = f.fresh()
+    val early = f.observe(views, page)
+    await(early.release())
+    await(early.acquire()) shouldBe Left(Rejection.Lost)
+    f.acquire.size shouldBe 0
+    val first = f.observe(views, page)
+    val delayed = f.observe(views, page)
+    first.recovering shouldBe false
+    val manager = f.run(first.acquire()).toOption.get
+    await(first.acquire()) shouldBe Left(Rejection.Lost)
+    await(first.confirmReconstruction()) shouldBe false
+    await(manager.write[Byte](Id.TopLevel, 7)(using b => Array(b)))
+    await(first.release())
+    lost(manager.snapshot)
+    f.release.run()
+    f.run(delayed.acquire()) shouldBe Left(Rejection.Stale)
+
+    val current = f.observe(views, page)
+    val stale = f.observe(views, page)
+    current.recovering shouldBe true
+    val restored = f.run(current.acquire()).toOption.get
+    await(restored.read[Byte](Id.TopLevel)(using _.headOption)) shouldBe Some(7.toByte)
+    await(current.release())
+    f.release.run()
+    f.run(stale.acquire()) shouldBe Left(Rejection.Stale)
+    f.lease.close()
+  }
+
+  it should "discard the exact provisional owner when release overtakes its claim reply" in {
+    val f = new Fixture(namespace = Namespace.Guarded)
+    val committed = Promise[Owner]()
+    val resume = Promise[Unit]()
+    val in = new f.Repository {
+      override def commit(id: OperationId): Result = {
+        val answer = super.commit(id).asInstanceOf[Claimed]
+        committed.success(answer.owner)
+        Await.result(resume.future, 30.seconds)
+        answer
+      }
+    }
+    val page = f.fresh()
+    val guard = f.observe(f.open(in), page)
+    val task = guard.acquire(reconstruct = true)
+    val running = Future(f.acquire.run())(ExecutionContext.global)
+    try {
+      val owner = await(committed.future)
+      await(guard.release())
+      await(task) shouldBe Left(Rejection.Cancelled)
+      f.release.run()
+      f.writes.commands shouldBe Vector(Release(owner, keep))
+      f.db.observe(f.epoch, page) shouldBe None
+      f.fresh().generation should be > page.generation
+    } finally {
+      resume.success(())
+      await(running)
+      f.lease.close()
+    }
+  }
+
+  it should "replay only the original confirmation id and verify the owner again" in {
+    val f = new Fixture(namespace = Namespace.Guarded)
+    val in = new f.Repository {
+      override def commit(id: OperationId): Result = {
+        val answer = super.commit(id)
+        if (answer == Confirmed && commits.count(_ == id) == 1) throw new java.io.IOException("lost reply")
+        answer
+      }
+    }
+    val views = f.open(in)
+    val page = f.fresh()
+    val guard = f.observe(views, page)
+    await(guard.confirmReconstruction()) shouldBe false
+    val manager = f.run(guard.acquire(reconstruct = true)).toOption.get
+    await(manager.write[Byte](Id.TopLevel, 8)(using b => Array(b)))
+    f.run(guard.confirmReconstruction()) shouldBe true
+    await(guard.confirmReconstruction()) shouldBe false
+    in.commands.count(_.isInstanceOf[Confirm]) shouldBe 1
+    in.commits.takeRight(2) shouldBe Vector.fill(2)(in.commits.last)
+    await(guard.release())
+    f.release.run()
+    val recovered = f.observe(views, page)
+    val after = f.run(recovered.acquire()).toOption.get
+    await(after.read[Byte](Id.TopLevel)(using _.headOption)) shouldBe Some(8.toByte)
+    await(recovered.release())
+    f.release.run()
+    f.lease.close()
+  }
+
+  it should "refuse a confirmation receipt that outlived its exact owner" in {
+    val f = new Fixture(namespace = Namespace.Guarded)
+    val in = new f.Repository {
+      override def commit(id: OperationId): Result = {
+        val answer = super.commit(id)
+        if (answer == Confirmed) f.db.release(commands.last.asInstanceOf[Confirm].owner, keep)
+        answer
+      }
+    }
+    val guard = f.observe(f.open(in), f.fresh())
+    f.run(guard.acquire(reconstruct = true)).isRight shouldBe true
+    f.run(guard.confirmReconstruction()) shouldBe false
+    await(guard.live) shouldBe false
+    await(guard.release())
+    f.release.run()
+    f.lease.close()
+  }
+
+  it should "fence a late invalid authority failure after a confirming view has already released" in {
+    val f = new Fixture(namespace = Namespace.Guarded)
+    val entered = Promise[Unit]()
+    val resume = Promise[Unit]()
+    val problem = new CallError(invalidatesLease = true)
+    val in = new f.Repository {
+      override def commit(id: OperationId): Result = {
+        if (commands.last.isInstanceOf[Confirm]) {
+          entered.success(())
+          Await.result(resume.future, 30.seconds)
+          throw problem
+        }
+        super.commit(id)
+      }
+    }
+    val page = f.fresh()
+    val guard = f.observe(f.open(in), page)
+    f.run(guard.acquire(reconstruct = true)).isRight shouldBe true
+    val task = guard.confirmReconstruction()
+    val running = Future(f.acquire.run())(ExecutionContext.global)
+    try {
+      await(entered.future)
+      await(guard.release())
+      await(task) shouldBe false
+      f.release.run()
+      f.fresh().generation should be > page.generation
+    } finally {
+      resume.success(())
+      await(running)
+    }
+    await(f.lease.termination.failed) should be theSameInstanceAs problem
+  }
+
+  it should "refuse the wrong projection mode and report loss of one view without stopping its epoch" in {
+    val f = new Fixture(namespace = Namespace.Guarded)
+    val guard = f.observe(f.open(), f.fresh())
+    await(guard.acquireProjected()) shouldBe Left(Rejection.Lost)
+    val signal = Promise[Unit]()
+    guard.onLoss(() => { signal.success(()); () })
+    val manager = f.run(guard.acquire()).toOption.get
+    f.storeTime = 100
+    lost(manager.snapshot)
+    await(signal.future)
+    await(guard.live) shouldBe false
+    await(guard.release())
+    f.release.run()
+    f.lease.current shouldBe Some(f.epoch)
+    f.lease.close()
+  }
+
+  it should "wake an observation on shutdown and prevent its queued store read" in {
+    val f = new Fixture(namespace = Namespace.Guarded)
+    val consulted = new AtomicBoolean()
+    val in = new f.Repository {
+      override def observe(lease: Lease, page: PageRef) = {
+        consulted.set(true)
+        super.observe(lease, page)
+      }
+    }
+    val pending = f.open(in).guarded(f.fresh(), keep)
+    f.lease.close()
+    await(pending) shouldBe None
+    f.acquire.run()
+    consulted.get() shouldBe false
+  }
+
+  it should "preserve a projected component transition ahead of a delayed baseline" in {
+    val f = new Fixture(namespace = Namespace.Projected)
+    val guard = f.observe(f.open(), f.fresh())
+    val manager = f.run(guard.acquireProjected()).toOption.get
+    val child = Id("1_2")
+    await(manager.writeComponent[Int](child, 1)(using _ => fail("serialized baseline")))
+    await(manager.read[Int](child)(using _ => fail("decoded baseline"))) shouldBe Some(1)
+    await(manager.write[Int](child, 2)(using _ => fail("serialized transition")))
+    await(manager.writeComponent[Int](child, 1)(using _ => fail("serialized delayed baseline")))
+    await(manager.read[Int](child)(using _ => fail("decoded transition"))) shouldBe Some(2)
+    await(guard.release())
+    f.release.run()
+    f.lease.close()
+  }
+
+  it should "discard a confirmed marker when a projected component delete is denied" in {
+    val f = new Fixture(namespace = Namespace.Projected)
+    val page = f.fresh()
+    val guard = f.observe(f.open(), page)
+    val manager = f.run(guard.acquireProjected()).toOption.get
+    await(manager.write[Int](Id.TopLevel, 7)(using _ => fail("serialized projected state")))
+    f.run(guard.confirmReconstruction()) shouldBe true
+    given spoonbill.state.StateDeserializer[Int] = _ => fail("decoded projected state")
+    val denied = new spoonbill.server.SessionAccessDenied
+    val guarded = new spoonbill.state.GuardedStateManager[Future, Int](
+      manager, _ => Future.unit, persist = Some(_ => Future.unit),
+      onPersistenceFailure = Some(error => guard.release().flatMap(_ => Future.failed(error))(ExecutionContext.parasitic)),
+      authorizeComponentDelete = Some(_ => Future.failed(denied))
+    )
+    val done = Promise[Unit]()
+    guarded.componentEdits.get.enqueue(guarded.deleteComponent(Id("1_2")), deleting = true)(r => done.complete(r.toTry))
+    await(done.future.failed) should be theSameInstanceAs denied
+    await(guarded.closeAndDrain())
+    await(guard.release())
+    f.release.run()
+    f.writes.commands.collect { case Release(_, policy) => policy } shouldBe Vector(Discard)
+    f.fresh().generation should be > page.generation
+    f.lease.close()
+  }
+
+  it should "discard a projected marker when the guard releases before confirmation dispatch" in {
+    val f = new Fixture(namespace = Namespace.Projected)
+    val page = f.fresh()
+    val guard = f.observe(f.open(), page)
+    await(guard.acquire()) shouldBe Left(Rejection.Lost)
+    val manager = f.run(guard.acquireProjected()).toOption.get
+    await(manager.write[Byte](Id.TopLevel, 5)(using _ => fail("serialized projected state")))
+    await(manager.read[Byte](Id.TopLevel)(using _ => fail("decoded projected state"))) shouldBe Some(5.toByte)
+    val confirmation = guard.confirmReconstruction()
+    await(guard.release())
+    await(confirmation) shouldBe false
+    lost(manager.snapshot)
+    f.acquire.run()
+    f.reads.commands.exists(_.isInstanceOf[Confirm]) shouldBe false
+    f.release.run()
+    f.fresh().generation should be > page.generation
+    f.lease.close()
   }
 
   "A remote attachment" should "leave the fresh page untouched if setup timed out before admission" in {

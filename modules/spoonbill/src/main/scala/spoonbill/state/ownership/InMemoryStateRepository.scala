@@ -157,31 +157,13 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
     * so a delayed snapshot save cannot publish after release or lease loss.
     */
   private[ownership] def projectedManager[F[_]](owner: Owner)(using F: Effect[F]): StateManager[F] =
-    new StateManager[F] {
-      private var local = Map.empty[Id, Any]
-
-      private def access[A](operation: => A): F[A] = F.delay {
+    new ProjectedStateManager[F](limits.nodesPerPage) {
+      protected def access[A](operation: => A): F[A] = F.delay {
         query { current =>
           if (current.read(owner, None) == ReadResult.Lost) throw new Rejected(Rejection.Lost)
           operation
         }
       }
-
-      def read[T: StateDeserializer](node: Id): F[Option[T]] = access(local.get(node).asInstanceOf[Option[T]])
-
-      def snapshot: F[StateManager.Snapshot] = access {
-        val captured = local
-        new StateManager.Snapshot {
-          def apply[T: StateDeserializer](nodeId: Id): Option[T] = captured.get(nodeId).asInstanceOf[Option[T]]
-        }
-      }
-
-      def write[T: StateSerializer](node: Id, value: T): F[Unit] = access {
-        require(node != null)
-        if (local.size >= limits.nodesPerPage && !local.contains(node)) throw new Rejected(Rejection.Capacity)
-        local = local.updated(node, value)
-      }
-      def delete(node: Id): F[Unit] = access { local = local - node }
     }
 
   /**

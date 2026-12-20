@@ -21,8 +21,9 @@ abstract class RemoteOwnershipCancellationChecks[F[_]] extends AnyFlatSpec with 
   private def runTask[A](task: F[A]): A = await(effect.toFuture(task))
   private def worker() = ExecutionContext.fromExecutorService(Executors.newSingleThreadExecutor())
 
-  private class BlockingRepository(store: InMemoryStateRepository) extends RenderRepository {
+  private class BlockingRepository(store: InMemoryStateRepository) extends GuardedRepository {
     private val backend = store.client[Future]
+    def observe(lease: Lease, page: PageRef) = store.observe(lease, page)
     def limits = store.limits
     def admit(command: Command) = await(backend.admit(command))
     def cancel(id: OperationId) = await(backend.cancel(id))
@@ -235,6 +236,63 @@ abstract class RemoteOwnershipCancellationChecks[F[_]] extends AnyFlatSpec with 
         resume.trySuccess(())
         lease.close()
         List(control, rendering, retiring).foreach(_.shutdownNow())
+      }
+    }
+  }
+
+  for (during <- List("acquisition", "confirmation")) {
+    "Cancelling a guarded setup" should s"settle the original owner while its $during reply is blocked" in {
+      val limits = Limits(Millis(100), Millis(5), Millis(20), Millis(30), 1, 1, 1, 16, 1, 16,
+        namespace = Namespace.Guarded)
+      val store = new InMemoryStateRepository(limits, () => 0L)
+      val committed = Promise[Unit]()
+      val resume = Promise[Unit]()
+      val released = Promise[Unit]()
+      val control = worker()
+      val acquisitions = worker()
+      val releases = worker()
+      val repository = new BlockingRepository(store) {
+        override def commit(id: OperationId): Result = {
+          val result = super.commit(id)
+          if (result == Released) released.success(())
+          if ((during == "acquisition" && result.isInstanceOf[Claimed]) ||
+              (during == "confirmation" && result == Confirmed)) {
+            committed.success(())
+            Await.result(resume.future, 90.seconds)
+          }
+          result
+        }
+      }
+      val timer = new InMemoryLease.Timer {
+        def every(period: Millis)(tick: () => Unit): () => Unit = () => ()
+      }
+      val lease = RemoteLease.start(repository, RemoteLease.Settings(Millis(5), Millis(5)), timer, control,
+        nanoTime = () => 0L)
+      try {
+        val epoch = await(lease.registration)
+        val token = store.reserve(epoch, Qsid.of("device", "page").viewKey).asInstanceOf[Reserved].render
+        store.publish(token, Vector[Byte](1), Millis(5)) shouldBe Published(token.page)
+        val views = new RemoteOwnership[F](lease, store.client[F], repository, repository, acquisitions, releases,
+          RemoteOwnership.Settings(1, 1, Millis(20), Millis(20)))
+        val guard = runTask(views.guarded(token.page, Retention.KeepFor(Millis(5)))).get
+        val setup = effect.flatMap(guard.acquire(reconstruct = true)) {
+          case Right(_) => effect.map(guard.confirmReconstruction())(_ => ())
+          case Left(reason) => effect.fail[Unit](new StateRepository.Rejected(reason))
+        }
+        val interrupt = runTask(start(effect.guarantee(setup)(guard.release())))
+        await(committed.future)
+        runTask(interrupt)
+        await(released.future)
+        runTask(guard.live) shouldBe false
+        resume.success(())
+        await(Future(())(acquisitions))
+        if (during == "acquisition")
+          store.reserve(epoch, token.page.key) shouldBe a[Reserved]
+        else repository.observe(epoch, token.page) shouldBe Some(GuardedSource.Recovery(1))
+      } finally {
+        resume.trySuccess(())
+        lease.close()
+        List(control, acquisitions, releases).foreach(_.shutdownNow())
       }
     }
   }

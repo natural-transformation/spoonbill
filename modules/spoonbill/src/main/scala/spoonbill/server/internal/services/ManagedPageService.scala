@@ -5,8 +5,8 @@ import scala.concurrent.Future
 import spoonbill.effect.Effect
 import spoonbill.server.{buildSpoonbillService, SpoonbillService, SpoonbillServiceConfig}
 import spoonbill.state.{StateDeserializer, StateSerializer}
-import spoonbill.state.ownership.{InMemoryLease, InMemoryPageStore, InMemoryStateRepository, PageStore, RemotePageStore}
-import spoonbill.state.ownership.StorageProtocol.{InstanceId, Lease, Limits, Retention}
+import spoonbill.state.ownership.{GuardedPageStore, InMemoryLease, InMemoryPageStore, InMemoryStateRepository, PageStore, RemotePageStore}
+import spoonbill.state.ownership.StorageProtocol.{InstanceId, Lease, Limits, Namespace, Retention}
 
 /** One host owns the registration and lends the service to its listeners. */
 private[spoonbill] sealed class ManagedPageService[F[_]] private (
@@ -43,10 +43,31 @@ private[spoonbill] object ManagedPageService {
     }
   }
 
+  /** Read the projection policy from the provisioned namespace before
+    * rendering any document. The guard still authorizes each attachment.
+    */
+  def openRemoteGuarded[F[_]: Effect, S: StateSerializer: StateDeserializer, M](
+    config: SpoonbillServiceConfig[F, S, M],
+    clients: RemotePageStore.Clients[F],
+    workers: RemotePageStore.Workers,
+    settings: RemotePageStore.Settings,
+    timer: InMemoryLease.Timer,
+    retention: Retention,
+    instance: InstanceId = InstanceId(UUID.randomUUID()),
+    nanoTime: () => Long = () => System.nanoTime()
+  ): Remote[F] = {
+    require(config.reporter != null && retention != null && retention.valid)
+    RemotePageStore.open(clients, workers, settings, timer, SessionReporter(config.reporter), instance, nanoTime,
+      guarded = true) { pages =>
+      val guarded = new GuardedPages(pages, retention, clients.control.limits.namespace == Namespace.Projected)
+      new Remote(buildSpoonbillService(config, None, guardedPages = Some(guarded)), pages)
+    }
+  }
+
   // A guard protects a whole namespace. An unguarded service must never
   // get a client that can claim its pages by render reference alone.
   final class GuardedPages[F[_]] private[services] (
-    private[services] val pages: InMemoryPageStore[F],
+    private[services] val pages: GuardedPageStore[F],
     private[services] val retention: Retention,
     private[services] val projected: Boolean = false
   )

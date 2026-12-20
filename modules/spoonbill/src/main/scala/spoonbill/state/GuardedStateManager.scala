@@ -22,7 +22,10 @@ private[spoonbill] final class GuardedStateManager[F[_]: Effect, S: StateDeseria
   // Admits the current and the candidate presentation and persists the
   // candidate in one step, replacing authorizeEach followed by persist for a
   // top-level write. It fails the write on any refusal, with no fallback.
-  observedRootWrite: Option[(S, S) => F[Unit]] = None
+  observedRootWrite: Option[(S, S) => F[Unit]] = None,
+  // A supervised delete reports a denial to its drain first. Ordinary
+  // guard teardown could otherwise retain the page before it is discarded.
+  authorizeComponentDelete: Option[S => F[Unit]] = None
 ) extends StateManager[F] {
   // A top-level write's current and candidate presentation share one fresh
   // authority observation when the guard supports it; otherwise each one is
@@ -39,11 +42,13 @@ private[spoonbill] final class GuardedStateManager[F[_]: Effect, S: StateDeseria
     queue
   }
 
-  private def inWriteOrder(operation: => F[Unit]): F[Unit] = persistentWrites match {
+  private def inWriteOrder(
+    operation: => F[Unit], onFailure: Option[Throwable => F[Unit]] = onPersistenceFailure
+  ): F[Unit] = persistentWrites match {
     case None => Effect[F].delayAsync(operation)
     case Some(queue) => Effect[F].promise[Unit] { callback =>
       val job = () => Effect[F].delayAsync(operation).recoverF { case error =>
-        onPersistenceFailure.fold(Effect[F].fail[Unit](error))(fail => fail(error))
+        onFailure.fold(Effect[F].fail[Unit](error))(fail => fail(error))
       }.map(_ => callback(Right(())))
         .recover { case error => callback(Left(error)) }
       if (!queue.offerUnsafe(job)) callback(Left(new SessionAccessDenied))
@@ -104,7 +109,9 @@ private[spoonbill] final class GuardedStateManager[F[_]: Effect, S: StateDeseria
 
   override private[spoonbill] def deleteComponent(node: Id): F[Unit] = {
     require(node != Id.TopLevel)
-    mutation(inWriteOrder(check.flatMap(_ => underlying.deleteComponent(node))))
+    val verify = authorizeComponentDelete.getOrElse(authorize)
+    val failure = if (authorizeComponentDelete.isDefined) None else onPersistenceFailure
+    mutation(inWriteOrder(current.flatMap(verify).flatMap(_ => underlying.deleteComponent(node)), failure))
   }
 
   def delete(nodeId: Id): F[Unit] = mutation(inWriteOrder(check.flatMap { _ =>
