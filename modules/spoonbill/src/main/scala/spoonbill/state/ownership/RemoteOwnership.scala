@@ -546,11 +546,12 @@ private[spoonbill] final class RemoteOwnership[F[_]](
         }
         step
       }, () => if (state.awaiting(work)) failure.foreach(error => lastFailure = Some(error)))
-      // perform counts refusals delivered to the caller. Also count
-      // refusals handled internally by retry, settlement or epoch loss.
+      // perform counts refusals delivered to the caller. Count internal
+      // refusals too, except a release that confirms the owner is gone.
       if (!action.isInstanceOf[Action.Refuse]) reply match {
         case Reply.Refused => metrics.capacityRefused()
         case Reply.Admitted(Left(reason)) => metrics.rejected(reason)
+        case Reply.Answered(Result.Rejected(Rejection.Lost)) if work.call.releasing => ()
         case Reply.Answered(Result.Rejected(reason)) => metrics.rejected(reason)
         case Reply.Checked(ReadResult.Lost) => metrics.rejected(Rejection.Lost)
         case _ => ()

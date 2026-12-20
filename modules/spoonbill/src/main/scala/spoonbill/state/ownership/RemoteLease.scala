@@ -57,7 +57,7 @@ private[spoonbill] object RemoteLease {
     worker: ExecutionContext,
     instance: InstanceId,
     nanoTime: () => Long,
-    metrics: StorageMetrics = spoonbill.Metrics.storage
+    metrics: StorageMetrics
   )(build: RemoteLease => A): A = {
     require(control != null && settings != null && timer != null && worker != null)
     require(instance != null && nanoTime != null && metrics != null)

@@ -52,7 +52,7 @@ class InMemoryStateRepositorySpec extends StorageConformance {
 
   private final class GuardedStore(mode: Namespace) {
     private val limits = Limits(Millis(10), Millis(5), Millis(30), Millis(60), 1, 1, 1, 16, 1, 16, namespace = mode)
-    val store = new InMemoryStateRepository(limits, () => 0L)
+    val store = new InMemoryStateRepository(limits, () => 0L, new StorageMetrics)
     val repo = new Client(store)
     val lease = repo.runCommand(Register(InstanceId(new UUID(0, 1)))).asInstanceOf[Registered].lease
     val token = repo.runCommand(Reserve(lease, Qsid.of("device", "page").viewKey)).asInstanceOf[Reserved].render
@@ -89,6 +89,7 @@ class InMemoryStateRepositorySpec extends StorageConformance {
     db.repo.runCommand(Release(owner, Discard)) shouldBe Released
     refused(manager.write(Id.TopLevel, "retired"))
     refused(manager.delete(Id.TopLevel))
+    StorageCounts.read(db.store.metrics) shouldBe StorageCounts(stale = 7)
   }
 
   it should "leave a guarded owner provisional after a local confirmation attempt" in {

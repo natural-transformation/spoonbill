@@ -18,7 +18,7 @@ final class StorageMetrics private[spoonbill] () {
 
   /** Confirmed sweep transitions, including expired owners moved to retention. */
   def expirations: Long = expired.get()
-  /** Operations refused because an identity, revision or owner was stale or lost. */
+  /** Stale or Lost refusals, excluding cleanup that confirms the row or owner is already gone. */
   def staleOperations: Long = stale.get()
   /** Indeterminate control replies and edits entering receipt reconciliation. */
   def uncertainOutcomes: Long = uncertain.get()

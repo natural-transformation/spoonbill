@@ -306,10 +306,11 @@ private[spoonbill] final class RemoteRender[F[_]](
     val id = attempt(check())(metrics.admitted(cleanup.admit(command)))
       .fold(reason => throw new StateRepository.Rejected(reason), identity)
     if (id == null || id.store != store) invalid()
-    metrics.result(attempt(check(), submitted = true)(metrics.submitted(cleanup.commit(id)))) match {
+    attempt(check(), submitted = true)(metrics.submitted(cleanup.commit(id))) match {
       case Result.Released if command.isInstanceOf[Command.Expire] => metrics.swept(1)
+      // Another sweep or an earlier abort may already have removed the row.
       case Result.Released | Result.Rejected(Rejection.Stale) => ()
-      case Result.Rejected(reason) => throw new StateRepository.Rejected(reason)
+      case Result.Rejected(reason) => throw new StateRepository.Rejected(metrics.rejected(reason))
       case _ => throw new IllegalStateException("Unresolved remote page cleanup")
     }
   }

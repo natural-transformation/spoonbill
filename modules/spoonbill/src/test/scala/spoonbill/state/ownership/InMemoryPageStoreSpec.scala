@@ -117,6 +117,32 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
     error.getSuppressed.toList shouldBe List(cleanup)
   }
 
+  it should "use the process-wide storage metrics by default" in {
+    InMemoryStateRepository(limits).metrics should be theSameInstanceAs spoonbill.Metrics.storage
+  }
+
+  for (expire <- List(false, true)) {
+    "A local view" should s"finish after its epoch ends without a stale operation (expired=$expire)" in {
+      val f = new Fixture
+      val done = Promise[Unit]()
+      val started = Promise[Unit]()
+      val result = f.service.claim(await(f.render()).toOption.get, Discard) { _ =>
+        f.service.onShutdown(() => { done.trySuccess(()); () }) shouldBe true
+        started.success(())
+        done.future
+      }
+      await(started.future)
+      if (expire) {
+        f.now.set(limits.leaseFor.value)
+        f.timer.fire()
+        done.success(())
+      } else f.service.close()
+      await(result) shouldBe Right(())
+      StorageCounts.read(f.store.metrics) shouldBe StorageCounts(renewalsFailed = if (expire) 1 else 0)
+      f.service.close()
+    }
+  }
+
   "A closed page store" should "count each refused operation without charging shutdown" in {
     val f = new Fixture
     val page = await(f.render()).toOption.get
@@ -212,6 +238,7 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
       val before = await(manager.snapshot)
       val refused = intercept[InMemoryStateRepository.Rejected](await(manager.write(other, "extra")))
       refused.reason shouldBe Rejection.Capacity
+      StorageCounts.read(f.store.metrics) shouldBe StorageCounts(capacity = 1)
       await(manager.write(Id.TopLevel, "edited"))
       await(manager.delete(child))
       await(manager.write(other, "replacement"))
@@ -232,6 +259,7 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
       lost(manager.snapshot)
       f.now.set(limits.leaseFor.value)
       lost(current.write(Id.TopLevel, "expired"))
+      StorageCounts.read(f.store.metrics) shouldBe StorageCounts(stale = 5, capacity = 1)
     } finally f.service.close()
   }
 
@@ -302,6 +330,7 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
     prior.recovering shouldBe true
     await(peer.recover(page, keep)(_ => Future.unit)) shouldBe Right(())
     await(prior.acquire()) shouldBe Left(Rejection.Stale)
+    StorageCounts.read(f.store.metrics) shouldBe StorageCounts(stale = 2)
     val next = await(f.service.guarded(page, keep)).get
     val manager = await(next.acquire()).toOption.get
     await(freshAttach.release())
@@ -323,6 +352,11 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
       val first = await(f.service.guarded(page, keep)).get
       val original = await(first.acquire()).toOption.get
       await(original.write(child, Array[Byte](2, 3, 4)))
+      for (size <- List(limits.bytesPerPage, limits.bytesPerPage + 1)) {
+        val error = intercept[InMemoryStateRepository.Rejected](await(original.write(child, new Array[Byte](size))))
+        error.reason shouldBe Rejection.Capacity
+      }
+      StorageCounts.read(f.store.metrics) shouldBe StorageCounts(capacity = 2)
       await(original.write(Id.TopLevel, Array[Byte](5)))
       val before = await(original.snapshot)
       await(first.release())
@@ -427,6 +461,18 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
     peer.close()
   }
 
+  it should "count the stale check after a sweep once even when the finalizer aborts the same token" in {
+    val f = new Fixture
+    val result = f.service.renderLoaded[Array[Byte], Unit](pageKey, fresh) {
+      f.now.set(limits.renderFor.value)
+      f.timer.fire()
+      Future.successful(Array[Byte](1))
+    }((_, _) => fail("built a swept render"))
+    await(result) shouldBe Left(Rejection.Stale)
+    StorageCounts.read(f.store.metrics) shouldBe StorageCounts(expirations = 1, stale = 1)
+    f.service.close()
+  }
+
   it should "keep a later reservation when the old render publishes or aborts after a sweep" in {
     for (success <- List(true, false)) {
       val f       = new Fixture
@@ -455,6 +501,7 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
         done.failure(error)
         await(request.failed) should be theSameInstanceAs error
       }
+      StorageCounts.read(f.store.metrics) shouldBe StorageCounts(expirations = 1, stale = if (success) 1 else 0)
       ready.success(())
       await(next) shouldBe Right(())
       await(f.read(old)) shouldBe Left(Rejection.Stale)
@@ -475,6 +522,7 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
       f.now.set(5)
       Future.unit
     }) shouldBe Left(Rejection.Expired)
+    StorageCounts.read(f.store.metrics) shouldBe StorageCounts(capacity = 1)
     await(f.read(await(f.render()).toOption.get)) shouldBe Right(Some(1.toByte))
     f.service.close()
   }
@@ -492,6 +540,8 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
       val due = await(f.store.client[Future].expiredCandidates(4))
       if (publish) due.collect { case ExpiryCandidate.Fresh(page, 4L) => page.key } shouldBe List(pageKey)
       else due shouldBe empty
+      await(f.store.sweep[Future](4)) shouldBe due.size
+      StorageCounts.read(f.store.metrics) shouldBe StorageCounts(expirations = due.size)
       f.service.close()
     }
   }
@@ -724,6 +774,7 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
     f.now.set(-1)
     f.timer.fire() // Maintenance and replacement both fail.
     f.reports.errors.size shouldBe 2
+    StorageCounts.read(f.store.metrics) shouldBe StorageCounts(renewalsFailed = 2, capacity = 1)
     f.timer.fire() // A second registration throws. The interval increases to two ticks.
     f.reports.errors.size shouldBe 3
     f.now.set(40)

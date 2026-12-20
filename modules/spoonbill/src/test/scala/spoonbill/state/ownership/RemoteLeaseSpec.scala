@@ -341,6 +341,55 @@ class RemoteLeaseSpec extends AnyFlatSpec with Matchers {
     await(h.termination)
   }
 
+  for (phase <- List("admission", "commit")) {
+    it should s"count a capacity refusal at renewal $phase without retiring the previous grant" in {
+      val f = new Fixture {
+        override def admit(command: Command) =
+          if (now > 0 && phase == "admission") Left(Rejection.Capacity) else super.admit(command)
+        override def commit(id: OperationId): Result =
+          if (now > 0) Rejected(Rejection.Capacity) else super.commit(id)
+      }
+      val h = f.open()
+      f.now = 30
+      f.fire()
+      f.run()
+      h.current shouldBe Some(await(h.registration))
+      StorageCounts.read(h.metrics) shouldBe StorageCounts(renewalsFailed = 1, capacity = 1)
+      h.close()
+    }
+  }
+
+  it should "count a broken executor separately from a full renewal queue" in {
+    val f = new Fixture
+    val failure = new IllegalStateException("worker stopped")
+    val worker = ExecutionContext.fromExecutor { task =>
+      if (f.now > 0) throw failure
+      f.worker.execute(task)
+    }
+    val h = RemoteLease.start(f, settings, f, worker, stable, () => f.sample(), new StorageMetrics)
+    f.run()
+    f.now = 30
+    f.fire()
+    await(h.termination.failed) shouldBe failure
+    StorageCounts.read(h.metrics) shouldBe StorageCounts(renewalsFailed = 1)
+  }
+
+  it should "count an interrupted renewal and restore the worker interrupt" in {
+    val f = new Fixture {
+      override def admit(command: Command) =
+        if (now > 0) throw new InterruptedException() else super.admit(command)
+    }
+    val h = f.open()
+    f.now = 30
+    f.fire()
+    val worker = ExecutionContext.fromExecutorService(Executors.newSingleThreadExecutor())
+    try {
+      await(Future { f.run(); Thread.interrupted() }(worker)) shouldBe true
+      h.current shouldBe None
+      StorageCounts.read(h.metrics) shouldBe StorageCounts(renewalsFailed = 1)
+    } finally worker.shutdownNow()
+  }
+
   it should "stop immediately when the backend invalidates its clock or namespace" in {
     val failure = new CallError(false, invalidatesLease = true)
     val f = new Fixture {
@@ -442,6 +491,18 @@ class RemoteLeaseSpec extends AnyFlatSpec with Matchers {
     f.read(claim.owner, Some(2)) shouldBe ReadResult.Unchanged(2)
     snapshot[Byte](Id.TopLevel) shouldBe Some(1.toByte)
     f.cancellations shouldBe 1
+  }
+
+  it should "refuse projection access when the cell retired after the marker read" in {
+    val f = new Fixture
+    val h = f.open()
+    val claim = f.claim(await(h.registration))
+    val cell = new RemoteStateManager[Future](f.db, claim, 1, Some(h))
+    await(cell.manager.snapshot)
+    cell.retire()
+    intercept[StateRepository.Rejected](h.whileTracked(cell)(fail("access after release"))).reason shouldBe Rejection.Lost
+    StorageCounts.read(h.metrics) shouldBe StorageCounts(stale = 1)
+    h.close()
   }
 
   it should "check the epoch again after a codec and before admitting its edit" in {

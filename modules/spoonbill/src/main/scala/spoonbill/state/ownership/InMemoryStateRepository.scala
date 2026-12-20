@@ -108,7 +108,8 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
     decision(_.publish(token, bytes, freshFor))
 
   private[ownership] def abort(token: RenderToken): Unit = {
-    decision(_.abort(token))
+    // A sweep may already have removed this reservation.
+    transaction(_.abort(token))
     ()
   }
 
@@ -139,7 +140,7 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
     require(retention != null && retention.valid)
     // Lost means that this exact owner has already retired or expired.
     metrics.releasesChanged(1)
-    try { decision(_.release(owner, retention)); () }
+    try { transaction(_.release(owner, retention)); () }
     finally metrics.releasesChanged(-1)
   }
 

@@ -1848,7 +1848,7 @@ checks repeated field names, UTF-8 text and changes to the original buffer.
 6. Document repeated-id conflicts, bounded retention, lost-owner errors, lease
    renewal/outage behavior, and the remaining cross-server routing requirement.
    Publish storage metrics for expiration, stale operations, uncertain outcomes,
-   renewal failure, capacity refusal, and pending cleanup without session ids or
+   renewal failure, capacity refusal, and pending owner releases without session ids or
    serialized state.
 
 ## Verification and delivery plan
@@ -2118,23 +2118,35 @@ independently. Retries can contribute multiple observations.
 | Metric | What it measures |
 | --- | --- |
 | `expirations` | Confirmed sweep transitions, including an expired owner moving to retention |
-| `staleOperations` | Refusals due to a stale identity, revision or lost owner |
+| `staleOperations` | Operations refused as `Stale` or `Lost`, excluding successful cleanup of an already absent row or owner |
 | `uncertainOutcomes` | Indeterminate control calls and edits entering receipt reconciliation, even when a retry succeeds |
 | `renewalFailures` | Failed renewal attempts after retries and missed lease deadlines |
-| `capacityRefusals` | Explicit capacity refusals, including receipt, worker queue and payload limits |
+| `capacityRefusals` | Explicit `Capacity` refusals, including receipt, worker queue and payload limits |
 | `pendingReleases` | Outstanding owner releases in this process until settlement or shutdown |
 
-Count a refusal when the worker or store makes the decision, even if a
-render has timed out or the writer has cancelled. Delivering that same
-receipt to a waiting writer adds no second refusal. Retiring a view with
-an unresolved edit counts one lost receipt. Stopping a render during
-shutdown adds no stale operation by itself. A new request to the
-closed store does.
+The worker or store counts a refusal when it makes the decision, even
+if a render has timed out or the writer has cancelled. Delivering that
+same receipt to a waiting writer adds no second refusal. Retiring a
+view with an unresolved edit counts one lost receipt.
 
-A rising release gauge can indicate pressure on cleanup workers or
-connections. It can also drop when a host stops and the store must
-reclaim its views on expiry. Use the store's receipt to determine the
-outcome of a particular operation.
+Ending an epoch with live views or renders adds no stale operations by
+itself. A later request to the closed store does. An owner release that
+finds the owner gone, an abort after a sweep and a sweep that loses a race
+to another host all finish successfully. Only the winning sweep records
+the expiration. A cancellation that recovers a refused render's original
+receipt can still report a lost lease.
+
+`Expired`, `Missing`, `AlreadyOwned`, `NotFresh`, `NotRetained`, `Conflict`,
+`AlreadyActive` and `Cancelled` increment neither refusal counter. A
+reconnect to the wrong host can return `AlreadyOwned`, so use routing
+telemetry to check whether reconnects reach the host with the live view.
+
+The release gauge excludes render cancellations, aborts and rows waiting
+for a sweep. A local release leaves the gauge when its synchronous call
+returns. A rising gauge can indicate pressure on cleanup workers or
+connections. It can also drop when a host stops and the store must reclaim
+its views on expiry. Use the store's receipt to determine the outcome of
+a particular operation.
 
 ### Implementation validation in the repository Nix shell
 

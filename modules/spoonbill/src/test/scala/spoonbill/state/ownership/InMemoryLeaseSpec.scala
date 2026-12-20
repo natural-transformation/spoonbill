@@ -158,6 +158,10 @@ class InMemoryLeaseSpec extends AnyFlatSpec with Matchers {
     await(old.active) shouldBe false
     val page = f.publish("after-pause")
     await(old.claim(page, Discard)(_ => fail("expired lease"))) shouldBe Left(Rejection.Lost)
+    StorageCounts.read(f.store.metrics) shouldBe StorageCounts(stale = 1, renewalsFailed = 1)
+    await(old.renderLoaded[Byte, Unit](page.key, Millis(4))(fail("expired loader"))((_, _) => fail("expired render"))) shouldBe
+      Left(Rejection.Lost)
+    StorageCounts.read(f.store.metrics) shouldBe StorageCounts(stale = 2, renewalsFailed = 1)
     val next = f.open(new Timer)
     try await(next.claim(page, Discard)(_.manager.read[Byte](root))) shouldBe Right(Some(1.toByte))
     finally next.close()
@@ -220,6 +224,7 @@ class InMemoryLeaseSpec extends AnyFlatSpec with Matchers {
     f.now.set(10)
     await(service.claim(page, keep)(_ => fail("expired claim"))) shouldBe Left(Rejection.Lost)
     await(service.recover(page, keep)(_ => fail("expired recovery"))) shouldBe Left(Rejection.Lost)
+    StorageCounts.read(f.store.metrics) shouldBe StorageCounts(stale = 2)
     val replacement = f.open(new Timer)
     service.close()
     await(replacement.active) shouldBe true
@@ -252,6 +257,9 @@ class InMemoryLeaseSpec extends AnyFlatSpec with Matchers {
     }) shouldBe Right(Some(1.toByte))
     discarded.finish()
     live.finish()
+    // Only the new claim on the stopped lease was refused. The two
+    // finalizers after shutdown had no remaining owner to release.
+    StorageCounts.read(f.store.metrics) shouldBe StorageCounts(stale = 1)
     b.close()
     successor.close()
   }
@@ -259,7 +267,7 @@ class InMemoryLeaseSpec extends AnyFlatSpec with Matchers {
   it should "refuse setup when the service stops after claim and before its continuation" in {
     val armed = new AtomicBoolean()
     var watch = false
-    val store = new InMemoryStateRepository(limits, () => { if (watch) armed.set(true); 0L })
+    val store = new InMemoryStateRepository(limits, () => { if (watch) armed.set(true); 0L }, new StorageMetrics)
     var close: () => Unit = () => fail("not registered")
     val effect = Effect.future(Effect.FutureInstrumentation(continuation = Some(() =>
       if (armed.compareAndSet(true, false)) { watch = false; close() }
@@ -270,9 +278,37 @@ class InMemoryLeaseSpec extends AnyFlatSpec with Matchers {
     val page = render(service, "race")
     watch = true
     await(service.claim(page, keep)(_ => fail("stale setup"))) shouldBe Left(Rejection.Lost)
+    StorageCounts.read(store.metrics) shouldBe StorageCounts(stale = 1)
     val next = InMemoryLease.open[Future](store, settings, new Timer, reporter = reports).toOption.get
     await(next.recover(page, Discard)(_ => Future.unit)) shouldBe Right(())
     next.close()
+  }
+
+  for (stage <- List("loader", "builder")) {
+    "An early finalizer" should s"count the refused continuation once when the $stage resumes" in {
+      val f = new Fixture
+      val early = new Effect[Future] {
+        export Effect.futureEffect.{blocking, delay, fail, flatMap, fork, fromTry, map, never, promise, promiseF, pure,
+          recover, recoverF, run, runAsync, sequence, start, toFuture, uncancelable, unit}
+        override def guarantee[A](task: Future[A])(finish: => Future[Unit]): Future[A] = {
+          await(finish)
+          task
+        }
+      }
+      val service = InMemoryLease.open[Future](f.store, settings, f.timer, stable, f.reports)(using early).toOption.get
+      val paused = Promise[Byte]()
+      val result = service.renderLoaded(Qsid.of("device", "slow").viewKey, Millis(4)) {
+        if (stage == "loader") paused.future else Future.successful(1.toByte)
+      } { (_, _) =>
+        if (stage == "loader") fail("built after cancellation")
+        paused.future
+      }
+      StorageCounts.read(f.store.metrics) shouldBe StorageCounts()
+      paused.success(1.toByte)
+      await(result) shouldBe Left(Rejection.Lost)
+      StorageCounts.read(f.store.metrics) shouldBe StorageCounts(stale = 1)
+      service.close()
+    }
   }
 
   "A view scope" should "release on synchronous and effect failures without stopping renewal" in {
