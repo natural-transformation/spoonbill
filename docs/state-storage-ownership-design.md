@@ -17,7 +17,8 @@ The [internal unguarded service](#unguarded-service-integration) uses
 the [browser reference](#render-reference-on-the-wire) from render to
 retirement with either local storage or a [remote service](#remote-page-service).
 Both repositories enforce [guarded acquisition and retention](#guarded-repository-commands).
-The internal [custom guard path](#guarded-retirement) uses local storage and releases
+The internal [custom guard path](#guarded-retirement) supports local and
+[remote storage](#remote-guarded-service). It releases
 the exact owner while local writes drain. It supports retained state,
 [reconstruction](#guarded-reconstruction) and a separate namespace for
 [projected snapshots](#projected-snapshots). The public
@@ -1343,8 +1344,7 @@ The private `ManagedPageService.openRemote` factory builds one
 per application instance. The [page store interface](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/PageStore.scala)
 shares rendering, fresh attachment and shutdown with the in-memory service.
 The unguarded factory refuses guarded and projected namespaces before
-registration. The [guarded commands](#guarded-repository-commands) are
-available for separate service integration.
+registration. Use the [guarded factory](#remote-guarded-service) for those stores.
 
 Supply six clients of one namespace. With PostgreSQL, open each with the
 same store id. Use synchronous clients for renewal, render, render cleanup,
@@ -1395,6 +1395,49 @@ reports this failure before handing the result back to a possibly
 cancelled effect. Each client binding targets only its original epoch.
 An exception from application code or a codec cannot revoke a sibling
 view by imitating a repository failure.
+
+### Remote guarded service
+
+`ManagedPageService.openRemoteGuarded` requires a custom guard without
+separate bootstrap storage. The store's namespace fixes the projection
+policy before the HTTP render. All six clients must name the same store
+and limits. The acquisition client must support
+[guarded observation](#guarded-repository-commands).
+
+The service bounds observation before it opens a guard. A late observation
+cannot open a guard. If observation fails, the service cancels the input
+and returns the original error even if cancellation also fails.
+
+The normal setup deadline covers authorization,
+acquisition, initialization, confirmation, the initial render and the
+browser-ready frame. Loss of the owner or host wakes the current setup
+wait. So does a disconnect once the frontend is reading input. The service
+reserves the pending callback before releasing the exact claim so a reply
+triggered by release cannot change the outcome. Release precedes the drain
+of admitted writes, even with a database call outstanding.
+
+A cancelled claim or loss of ownership during setup fails the attachment
+with `SessionAccessDenied`. A stale page or a capacity refusal during live
+setup still asks the browser to reload. Each recovery requires the guard's
+own authorization and a checked application address.
+
+Observation and confirmation share the acquisition worker. Each epoch
+allows up to `maxViews` waiters for these calls combined. A database call
+can outlive its waiter. Bound the worker pool as well. An acquisition retry
+keeps the original source. After confirmation the supervisor verifies
+the owner again before setup proceeds. A missing rejection reason or a
+revision below the acquired revision stops the epoch. If the reply was lost, retry
+the same id. When release races confirmation, the store decides which
+committed first. A committed confirmation can therefore permit retention
+even if the original caller never received the reply.
+
+For projected stores the [local state manager](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/ProjectedStateManager.scala)
+starts empty on each acquisition. It checks the marker at the store
+without decoding it and then checks the exact manager under the lease
+lock before accessing local objects. The provider owns projection
+persistence. A delayed save cannot publish into a released view. A
+queued component baseline initializes only an empty address. A newer
+transition at that address wins.
 
 ### Host shutdown
 
@@ -1607,8 +1650,9 @@ receiver when it enables retention.
 
 The HTTP response precedes the guard's decision to supply a
 [snapshot session](../modules/spoonbill/src/main/scala/spoonbill/snapshot/ViewSnapshotSession.scala).
-For this reason the internal `GuardedRepository` takes `projected = true`
-at construction. All hosts using that repository share the policy. The
+For this reason the local `ManagedPageService.GuardedRepository` takes
+`projected = true` at construction. The remote service reads the policy
+from `Namespace.Projected`. All hosts using that repository share the policy. The
 default remains full serialized state. Opening a guard with the wrong
 policy fails before the service claims the page or initializes a snapshot.
 Use separate repositories for the two policies.
@@ -1631,8 +1675,10 @@ acknowledges reconstruction or starts the application. Only
 provisional until all required checks and callbacks succeed.
 
 Each attachment gets a new in-memory manager. Its root and child values
-stay local. The store checks the exact owner and lease in the same step
-as each local read or mutation. Historical snapshots keep the values they
+stay local. The in-memory store checks the exact owner and lease in the same
+step as each read or mutation. The remote service first checks the marker
+at the store, then checks local ownership under the lease lock while
+accessing the map. Historical snapshots keep the values they
 captured. The application must treat those values as immutable. The
 configured node count bounds the local map. The byte limit applies to
 the marker and cannot bound the heap occupied by live application objects
@@ -1961,6 +2007,11 @@ shutdown from an ordinary setup timeout.
 The [guarded service cases](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/GuardedPageServiceSpec.scala)
 exercise authorization, peer recovery, routed reconstruction, shutdown,
 a delayed guard opening and expiry during acknowledgement.
+The [remote deadline cases](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/RemoteGuardedDeadlineSpec.scala)
+hold observation, guard opening, ownership and setup replies separately.
+The [PostgreSQL guarded tests](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresGuardedPageServiceSpec.scala)
+exercise two hosts, including delayed guard authorization, rejected
+acknowledgement and projected recovery with throwing full-state codecs.
 [Projection tests](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/ProjectedPageServiceSpec.scala)
 reject any use of full-state codecs. They exercise policy and epoch
 disagreement, failure of either authorization check and a late provider
@@ -1979,8 +2030,8 @@ rejects an unreadable child without starting a second load.
 [Development-mode tests](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/OwnedDevelopmentModeSpec.scala)
 check legacy file isolation before attach and during edits, repeated keys
 and a fresh repository after restart. Continue qualifying serialized state
-and application codecs before changing the default. Follow with remote
-guard support and migration examples. Do not publish a 15.0 runtime with
+and application codecs before changing the default. Follow with
+migration examples. Do not publish a 15.0 runtime with
 an adapter that lacks receiver-side conditional mutations.
 
 Extend the existing repository ordering/copy/deletion specs and unclaimed-page

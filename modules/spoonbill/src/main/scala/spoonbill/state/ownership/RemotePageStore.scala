@@ -50,12 +50,15 @@ private[spoonbill] object RemotePageStore {
     reporter: Reporter,
     instance: InstanceId = InstanceId(UUID.randomUUID()),
     nanoTime: () => Long = () => System.nanoTime(),
+    guarded: Boolean = false,
     // Keep application notifications off storage workers. Tests can
     // hold this queue between revocation and callback delivery.
     notifications: ExecutionContext = ExecutionContext.global
   )(build: RemotePageStore[F] => A): A = {
     val limits = clients.control.limits
-    require(limits.namespace == Namespace.Unguarded, "A guarded namespace requires a guard")
+    require(guarded == (limits.namespace != Namespace.Unguarded), "The guard must match the store namespace")
+    require(!guarded || clients.acquisitions.isInstanceOf[GuardedRepository],
+      "Guarded acquisition requires a source observation")
     // A renewal already queued at the start of the window can be
     // admitted alongside one per period. Divide first to avoid overflow.
     val window = limits.commitWithin.value + limits.retryFor.value
@@ -81,7 +84,11 @@ private[spoonbill] final class RemotePageStore[F[_]] private (
   owners: RemoteOwnership[F],
   reporter: Reporter,
   notifications: ExecutionContext
-)(using F: Effect[F]) extends PageStore[F] {
+)(using F: Effect[F]) extends GuardedPageStore[F] {
+  def remote: Boolean = true
+  def guarded(page: PageRef, retention: Retention): F[Option[GuardedPage[F]]] =
+    owners.guarded(page, retention)
+
   def registration: Future[Lease] = lease.registration
   def termination: Future[Unit] = lease.termination
   def close(): Unit = lease.close()

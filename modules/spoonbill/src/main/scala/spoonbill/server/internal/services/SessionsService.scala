@@ -35,7 +35,7 @@ import spoonbill.server.{
 }
 import spoonbill.server.internal.Cookies
 import spoonbill.state.{PresentationStore, StateDeserializer, StateSerializer, StateStorage}
-import spoonbill.state.ownership.{PageStore, StateRepository}
+import spoonbill.state.ownership.{GuardedPage, PageStore, StateRepository}
 import spoonbill.state.ownership.StorageProtocol.{Millis, PageRef}
 import spoonbill.web.{PathAndQuery, Request}
 import spoonbill.web.Request.Head
@@ -322,8 +322,11 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
     case guarded: GuardedStore => guarded.own.fold(0)(_.pages.freshPageRecords)
   }
 
+  private def cancelInput(incoming: Stream[F, String]): F[Unit] =
+    Effect[F].delayAsync(incoming.cancel()).recover { case _ => () }
+
   private def reload(incoming: Stream[F, String]): F[SessionStart[F]] =
-    Effect[F].delayAsync(incoming.cancel()).recover { case _ => () }.map(_ => SessionStart.Reload[F](): SessionStart[F])
+    cancelInput(incoming).map(_ => SessionStart.Reload[F](): SessionStart[F])
 
   /**
    * @param transport
@@ -349,7 +352,20 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
       case OwnedStore(_, _, Some((access, guarded))) =>
         reference match {
           case Some(ref) if ref.key == qsid.viewKey && transport == PollAdmissionMachine.Transport.WebSocket =>
-            guarded.pages.guarded(ref, guarded.retention).flatMap {
+            // Observation precedes the guard's setup deadline. A late reply
+            // cannot open a guard or promote a now-different retained root.
+            def observe = guarded.pages.guarded(ref, guarded.retention)
+            val source = if (!guarded.pages.remote) observe
+            else required[Option[GuardedPage[F]]](
+              observe,
+              late = Some(_.fold(Effect[F].unit)(_.release())),
+              expired = () => SessionsService.MissingLocalView
+            ).recoverF {
+              case SessionsService.MissingLocalView => Effect[F].none[GuardedPage[F]]
+              // No lifecycle owns the input yet. Preserve the observation error.
+              case error => cancelInput(incomingStream) *> Effect[F].fail[Option[GuardedPage[F]]](error)
+            }
+            source.flatMap {
               case Some(owner) =>
                 new GuardedSessionLifecycle(this, qsid, rh, incomingStream, access, Right(owner), None, None,
                   Some(guarded.pages)).start()
@@ -425,19 +441,20 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
             } else result.toOption.foreach(value => late.foreach(release => release(value).runAsyncForget))
 
           if (!ownsPages) Effect[F].delay(Effect[F].runAsync(Effect[F].delayAsync(operation))(finish))
-          else {
-            // Start from the owning fiber so setup inherits the request's
-            // effect-local context. The deadline must not wait for the child.
-            Effect[F].delayAsync {
-              Effect[F].start {
-                Effect[F].delayAsync(operation)
-                  .map[Either[Throwable, A]](Right(_)).recover { case error => Left(error) }
-                  .flatMap(result => Effect[F].delay(finish(result)))
-              }(viewExecutionContext).unit
-            }.recover { case error => finish(Left(error)) }
-          }
+          else dispatchRequired(operation)(finish)
         }
     }
+
+  // Start from the owning fiber so setup inherits the request's effect-local
+  // context. A deadline or loss signal must not wait for the child.
+  private[services] def dispatchRequired[A](operation: => F[A])(finish: Effect.Promise[A]): F[Unit] =
+    Effect[F].delayAsync {
+      Effect[F].start {
+        Effect[F].delayAsync(operation)
+          .map[Either[Throwable, A]](Right(_)).recover { case error => Left(error) }
+          .flatMap(result => Effect[F].delay(finish(result)))
+      }(viewExecutionContext).unit
+    }.recover { case error => finish(Left(error)) }
 
   /**
    * The time bound of extension `setup` and `onDestroy` calls. It is the same
