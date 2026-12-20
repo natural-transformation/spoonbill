@@ -45,7 +45,8 @@ abstract class RemoteOwnershipCancellationChecks[F[_]] extends AnyFlatSpec with 
     import spoonbill.state.javaSerialization.*
     import spoonbill.web.{PathAndQuery, Request}
 
-    val limits = Limits(Millis(100), Millis(50), Millis(20), Millis(30), 1, 1, 1, 32, 4, 4096)
+    val limits = Limits(Millis(100), Millis(50), Millis(20), Millis(30), 1, 1, 1, 32, 4, 4096,
+      renewals = 12, releases = 6)
     val db = new InMemoryStateRepository(limits, () => 0L)
     val backend = new BlockingRepository(db)
     val release = Promise[Result]()

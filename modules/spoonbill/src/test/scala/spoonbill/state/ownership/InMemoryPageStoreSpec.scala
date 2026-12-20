@@ -234,6 +234,25 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
     } finally f.service.close()
   }
 
+  it should "hide fresh and retained pages from guards while another owner needs both release receipts" in {
+    val f = new Fixture(limits.copy(renewals = 1, releases = 2))
+    try {
+      val first = await(f.render()).toOption.get
+      val second = await(f.service.render(Qsid.of("device", "other").viewKey, Array[Byte](2), fresh)(
+        Future.successful
+      )).toOption.get
+      await(f.service.claim(first, keep) { _ =>
+        await(f.service.guarded(second, keep)) shouldBe None
+        Future.unit
+      }) shouldBe Right(())
+      await(f.service.claim(second, Discard) { _ =>
+        await(f.service.guarded(first, keep)) shouldBe None
+        Future.unit
+      }) shouldBe Right(())
+      await(f.service.guarded(first, keep)).get.recovering shouldBe true
+    } finally f.service.close()
+  }
+
   it should "refuse fresh pages at the view limit while allowing recovery of a retained view" in {
     val f = new Fixture(limits.copy(views = 1))
     try {

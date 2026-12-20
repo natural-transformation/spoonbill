@@ -615,6 +615,96 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "reject the old admission protocol at open and on an existing client" in {
+    Using.resource(new StateDatabase()) { db =>
+      val repo = open(db)
+      val lease = repo.register()
+      Using.resource(db.source.getConnection) { connection =>
+        Using.resource(connection.createStatement())(_.executeUpdate(
+          "ALTER FUNCTION spoonbill_state_admit_v2 RENAME TO spoonbill_state_admit"
+        ))
+      }
+      def incompatible(call: => Any): Unit = {
+        val error = intercept[PostgresStateRepository.Failure](call)
+        error.unresolved shouldBe false
+        error.invalidatesLease shouldBe true
+        error.getCause.asInstanceOf[SQLException].getSQLState shouldBe "42883"
+      }
+      incompatible(PostgresStateRepository.open(db.source, repo.store))
+      incompatible(repo.admit(Renew(lease)))
+    }
+  }
+
+  it should "roll back a failed admission and reclaim receipt capacity after waiting for the store lock" in {
+    Using.resource(new StateDatabase()) { db =>
+      val policy = limits.copy(leaseFor = Millis(100), operations = 7, renewals = 1, releases = 2)
+      val repo = open(db, policy)
+      val owner = repo.claim().owner // Fills all four ordinary places.
+      val renew = Renew(owner.lease)
+      Using.resource(db.source.getConnection) { connection =>
+        Using.resource(connection.createStatement()) { query =>
+          query.executeUpdate(
+            "ALTER TABLE spoonbill_state_operation ADD CONSTRAINT refuse_renewal CHECK (action <> 'Renew')"
+          )
+          intercept[PostgresStateRepository.Failure](repo.admit(renew))
+          query.executeUpdate("ALTER TABLE spoonbill_state_operation DROP CONSTRAINT refuse_renewal")
+        }
+      }
+      val first = repo.queue(renew)
+      first.value shouldBe owner.acquisition + 1
+      repo.commit(first) shouldBe Renewed
+      val release = Release(owner, Discard)
+      repo.cancel(repo.queue(release)) shouldBe Rejected(Rejection.Cancelled)
+      val last = repo.queue(release)
+      repo.commit(last) shouldBe Released
+      val end = policy.commitWithin.value + policy.retryFor.value
+      db.at(end - 1)
+      repo.admit(renew) shouldBe Left(Rejection.Capacity)
+      val executor = Executors.newSingleThreadExecutor()
+      try {
+        val client = repo.client[Future](ExecutionContext.fromExecutor(executor), ExecutionContext.global)
+        val next = blocked(db, repo.store, end)(client.admit(renew)).toOption.get
+        next.value shouldBe last.value + 1
+        repo.commit(next) shouldBe Renewed
+        repo.resolve(first) shouldBe Unknown
+        repo.resolve(last) shouldBe Unknown
+      } finally executor.shutdownNow()
+    }
+  }
+
+  it should "grant the last release budget to only one of two concurrent claims on different pages" in {
+    Using.resource(new StateDatabase()) { db =>
+      val policy = limits.copy(leaseFor = Millis(100), renewals = 1, releases = 2)
+      val repo = open(db, policy)
+      val peer = PostgresStateRepository.open(StateDatabase.source(db.schema), repo.store)
+      val lease = repo.register()
+      val claims = List(repo -> pageKey, peer -> Qsid.of("device", "other").viewKey).map { case (client, key) =>
+        val token = client.send(Reserve(lease, key)).asInstanceOf[Reserved].render
+        client.send(Publish(token, initial, Millis(100))) shouldBe Published(token.page)
+        val command = Claim(lease, token.page, Discard)
+        (client, command, client.queue(command))
+      }
+      val workers = Executors.newFixedThreadPool(2)
+      try {
+        given ExecutionContext = ExecutionContext.fromExecutor(workers)
+        val start = new java.util.concurrent.CyclicBarrier(2)
+        val pending = Future.traverse(claims) { case (client, command, id) =>
+          Future {
+            start.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            (command, client.commit(id))
+          }
+        }
+        val results = Await.result(pending, 10.seconds)
+        val winner = results.collectFirst { case (_, Claimed(owner, _)) => owner }.get
+        val refused = results.collectFirst { case (command, Rejected(Rejection.Capacity)) => command }.get
+        repo.send(Release(winner, Discard)) shouldBe Released
+        peer.send(refused) shouldBe Rejected(Rejection.Capacity) // The release receipt is still retained.
+        db.at(policy.commitWithin.value + policy.retryFor.value)
+        peer.send(refused) shouldBe a[Claimed]
+      } finally workers.shutdownNow()
+    }
+  }
+
   "An expiry sweep" should "exclude due pages of another store in the same schema" in {
     Using.resource(new StateDatabase()) { db =>
       val repo = open(db)

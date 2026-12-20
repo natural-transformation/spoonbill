@@ -7,7 +7,8 @@ at reservation and publication. A private [remote renderer](#remote-render-super
 supervises those operations and sweeps expired rows.
 A private [remote state manager](#remote-state-manager)
 handles uncertain node edits. A [remote lease](#remote-lease-supervision)
-can fence all its managers together. The [remote ownership supervisor](#remote-acquisition-and-release)
+can fence all its managers together. The store [reserves receipt capacity](#receipt-capacity)
+for renewal and release. The [remote ownership supervisor](#remote-acquisition-and-release)
 tracks claims and releases even after cancellation and supervises
 [component cleanup](#remote-component-cleanup). The in-memory path has owner-bound state managers,
 [local lease supervision](#local-lease-supervision)
@@ -378,6 +379,60 @@ generation followed by an unconditional delete is not an implementation of this
 contract. Physical garbage collection deletes only blobs named by the obsolete
 generation, never a shared path that a successor can reuse.
 
+### Receipt capacity
+
+The store keeps one operation id sequence and a hard limit of `operations`
+receipts. Each admission occupies a place for `commitWithin + retryFor`,
+including a command that fails at commit, is cancelled or expires. A
+refused admission takes no place. Replaying a receipt does not change
+when the store forgets it.
+
+The remote service requires three independent limits within that total.
+All hosts share the same counts. Ordinary work includes registration,
+rendering, claims, recovery, edits, aborts and expiry sweeps.
+
+| Commands | Places | Example with 64 receipts |
+| --- | --- | --- |
+| Renew | `renewals` | 40 |
+| Release | `releases` | 8 |
+| Ordinary | `operations - renewals - releases` | 16 |
+
+These are separate counts. In the example, two hosts renewing every
+five seconds keep 36 renewal receipts in a 90-second window. They can
+still use all 16 ordinary places. If page requests fill those places,
+each running host can still renew and release views. A full ordinary
+window can delay sweeps, refuse a new page or prevent a click from
+changing state. It also refuses registration with `Capacity`, which
+stops that handle. Starting a host or replacing a stopped handle then
+requires a new registration once an ordinary place is free. Keeping
+registration ordinary prevents repeated restarts from spending the
+renewal receipts of running hosts.
+
+Allow at least `instances × (ceil((commitWithin + retryFor) / period) + 1)`
+renewal receipts. Each host checks this minimum for its own period before
+starting registration. It covers regular ticks and a renewal already in
+flight at the start of the window. Leave additional space for lost
+admissions, replacement epochs and clock drift.
+
+Before registration each host requires at least `2 × maxViews` release
+receipts. This minimum covers one host at its view limit in an otherwise
+empty store. It does not reserve those places for that host.
+
+At claim and recovery commit the store checks that two release receipts
+would fit for every owned row, including the new one. This covers one
+lost admission reply per owner. Rows awaiting an expiry sweep count,
+retained rows do not. Existing release receipts count until forgotten,
+even for a view that has already gone away. Rapid turnover can therefore
+return `Capacity` on acquisition before the view limit is reached.
+Size `releases` for twice the peak number of simultaneous owners across
+all hosts plus the release receipts still held from the same window.
+
+The quotas isolate ordinary traffic. Repeated failures of control calls,
+exhausted workers and lock contention can still prevent a timely renewal
+or release. The [existing deadlines](#ownership-deadlines) still apply.
+The low-level shared mode with both quotas zero is available to the
+local service, which renews and releases without allocating receipts.
+
 ### Render reservations
 
 `Reserve(lease, key)` checks the lease at commit before allocating a
@@ -595,8 +650,8 @@ of a named replacement. Local shutdown never waits for that transaction.
 The host supplies a synchronous control repository, a dedicated worker
 and an independent timer. Reserve database connections for control work
 apart from ordinary page traffic, using the same store id. Keep the
-timer and executors available through shutdown. Resource separation
-cannot avoid contention for the store row lock or a full receipt window.
+timer and executors available through shutdown. Separate workers cannot
+avoid contention for the store row lock or a full renewal quota.
 
 ## Remote render supervision
 
@@ -882,14 +937,15 @@ two statements. Budget for pool checkout, scheduling, network transfer and
 reply delivery as well. A statement timeout alone cannot reliably interrupt
 a server blocked sending results to a stalled client.
 
-The internal schema requires an epoch on rendering rows and the
-`spoonbill_state_render_v1` eligibility function. For an
+The internal schema requires an epoch on rendering rows, the
+`spoonbill_state_render_v1` eligibility function and the
+`spoonbill_state_admit_v2` admission function. For an
 earlier development installation, drain the old clients and provision a
 fresh schema and store id. There is no in-place upgrade for that prototype.
 The adapter sends `ReserveFor` and `PublishFor` so an older receiver
 cannot silently accept either command without checking the lease.
 
-`open` resolves the versioned function signature in the same statement
+`open` resolves the versioned function signatures in the same statement
 that loads the limits. An incompatible receiver fails before registration.
 If the function disappears at runtime (`42883`), the store reports an
 invalid clock or command (`P0001`), or the namespace disappears (`P0002`),
@@ -972,9 +1028,9 @@ page revisions intact.
 
 The store lock serializes decisions across keys in one namespace.
 Independent stores have separate locks. Candidate discovery bounds its
-output but can scan the store's pages. Admission checks the oldest kept
-operation id against the high-water mark using the primary key. This works
-because ids are consecutive and the fixed windows expire in order.
+output but can scan the store's pages. Admission checks counters on the
+locked store row. Inserting a receipt charges its class and forgetting
+it returns the place in the same transaction. A rollback undoes both.
 Other capacity checks count records within a store or nodes within a
 page. Measure contention and sweep cost before choosing production limits.
 
@@ -1243,14 +1299,9 @@ The host must also verify the namespace and actual resource separation.
 Wrapping one executor in several execution contexts cannot provide that
 separation.
 
-**Before deploying a remote host**, reserve receipt capacity for renewal
-and release at the store. Today page loads, first attaches and edits use
-the same bounded window. Even a claim for a missing page keeps a receipt
-until `commitWithin + retryFor` after admission. If a release cannot
-settle within `releaseWithin`, that host stops. Sustained renewal
-refusals can stop every host sharing the store as each exhausts its
-remaining lease budget. Bound incoming work across the namespace until
-the store protects these operations.
+Configure [receipt capacity](#receipt-capacity) before opening a remote
+host. A claim for a missing page uses the ordinary quota. It cannot
+consume the places reserved for renewal and release.
 
 The factory installs the timer, supervisors and routes before starting
 registration. Keep the handle immediately and wait for `registration`

@@ -9,6 +9,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
+import scala.util.Using
 import spoonbill.{Extension, Qsid}
 import spoonbill.effect.{Queue, Scheduler}
 import spoonbill.internal.TimerTestSupport.{Reports, Worker}
@@ -132,6 +133,75 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers {
       f.settings, f.timer))
     await(host.registration.failed) should be theSameInstanceAs error
     await(host.termination.failed) should be theSameInstanceAs error
+  }
+
+  it should "reject a shared receipt window before scheduling registration" in {
+    Using.resource(new RemoteServiceFixture(renewals = 0, releases = 0)) { f =>
+      val error = intercept[IllegalArgumentException](f.open(config))
+      error.getMessage should include("renewal receipts")
+    }
+  }
+
+  it should "require two release receipts per view up to the host's own limit" in {
+    Using.resource(new RemoteServiceFixture(releases = 7)) { f =>
+      val error = intercept[IllegalArgumentException](f.open(config))
+      error.getMessage should include("release receipts")
+    }
+    Using.resource(new RemoteServiceFixture(releases = 6)) { f =>
+      // The store allows four views, but this host only needs room for three.
+      val settings = f.settings.copy(ownership = f.settings.ownership.copy(maxViews = 3))
+      await(f.keep(ManagedPageService.openRemote(config, f.clients, f.workers, settings, f.timer)).registration)
+    }
+  }
+
+  it should "cover every host and a queued renewal before scheduling registration" in withFixture { f =>
+    def open(period: Long) = {
+      val settings = f.settings.copy(lease = f.settings.lease.copy(period = Millis(period)))
+      f.keep(ManagedPageService.openRemote(config, f.clients, f.workers, settings, f.timer))
+    }
+    // Two hosts, 24 slots. A 10 s window spans 12 ticks at 909 ms,
+    // and 11 ticks at 910 ms, plus a request already in flight.
+    intercept[IllegalArgumentException](open(909))
+    await(open(910).registration)
+  }
+
+  it should "renew and release a live view when every ordinary receipt is occupied" in withFixture { f =>
+    val released = Promise[Result]()
+    val releases = new f.Repository {
+      override def commit(id: OperationId): Result = {
+        val result = super.commit(id)
+        released.success(result)
+        result
+      }
+    }
+    val attach = new Attach(f, f.clients.copy(releases = releases), f.workers)
+    val start = await(attach.result).asInstanceOf[SessionStart.Owned[Future]]
+    val missing = attach.page.copy(generation = attach.page.generation + 1)
+    val claim = Command.Claim(attach.lease, missing, Retention.Discard)
+    // Register, reserve, publish and the first claim used four receipts.
+    for (_ <- 4 until f.client.limits.ordinary) {
+      val id = await(f.client.admit(claim)).toOption.get
+      await(f.client.commit(id)) shouldBe Result.Rejected(Rejection.Stale)
+    }
+    await(f.client.admit(claim)) shouldBe Left(Rejection.Capacity)
+    for (second <- 1 to 9) {
+      f.now = second * 1000L
+      f.clock.now = f.now
+      f.timer.fire()
+      await(Future(())(f.workers.control))
+    }
+    f.now = 9500
+    f.clock.now = f.now
+    val view = attach.service.ownedApps(attach.page)._1.view
+    await(view.live) shouldBe true
+    val edit = view.attachedManager.write(avocet.Id.TopLevel, 8)
+    intercept[StateRepository.Rejected](await(edit)).reason shouldBe Rejection.Capacity
+    await(view.attachedManager.read[Int](avocet.Id.TopLevel)) shouldBe Some(7)
+    await(start.release())
+    await(released.future) shouldBe Result.Released
+    f.now = 10000
+    f.clock.now = f.now
+    attach.render(qsid).generation should be > attach.page.generation
   }
 
   it should "refuse work before registration and close without waiting for the control worker" in withFixture { f =>

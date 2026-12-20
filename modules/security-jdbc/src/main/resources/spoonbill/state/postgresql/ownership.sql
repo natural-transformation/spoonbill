@@ -10,8 +10,16 @@ CREATE TABLE spoonbill_state_store (
   max_unclaimed integer NOT NULL CHECK (max_unclaimed > 0),
   max_views integer NOT NULL CHECK (max_views > 0),
   max_operations integer NOT NULL CHECK (max_operations > 0),
+  max_renewals integer NOT NULL,
+  max_releases integer NOT NULL,
+  CHECK ((max_renewals = 0 AND max_releases = 0) OR
+         (max_renewals > 0 AND max_releases >= 2 AND max_renewals::bigint + max_releases < max_operations)),
   max_nodes integer NOT NULL CHECK (max_nodes > 0),
   max_bytes integer NOT NULL CHECK (max_bytes > 0),
+  used_operations integer NOT NULL DEFAULT 0 CHECK (used_operations BETWEEN 0 AND max_operations),
+  used_renewals integer NOT NULL DEFAULT 0 CHECK (used_renewals >= 0),
+  used_releases integer NOT NULL DEFAULT 0 CHECK (used_releases >= 0),
+  CHECK (used_renewals::bigint + used_releases <= used_operations),
   observed_ms bigint NOT NULL DEFAULT 0,
   last_operation bigint NOT NULL DEFAULT 0,
   last_generation bigint NOT NULL DEFAULT 0
@@ -103,9 +111,20 @@ BEGIN
     RAISE EXCEPTION 'Invalid storage clock';
   END IF;
   IF sampled > s.observed_ms THEN
-    UPDATE spoonbill_state_store SET observed_ms = sampled WHERE store_id = sid;
-    s.observed_ms := sampled;
-    DELETE FROM spoonbill_state_operation WHERE store_id = sid AND forget_at <= sampled;
+    -- Settlement and expiry leave a replayable receipt. Only forgetting
+    -- it returns the place to its original class.
+    WITH forgotten AS (
+      DELETE FROM spoonbill_state_operation WHERE store_id = sid AND forget_at <= sampled RETURNING action
+    ), counts AS (
+      SELECT count(*) AS total, count(*) FILTER (WHERE action = 'Renew') AS renewals,
+             count(*) FILTER (WHERE action = 'Release') AS releases
+      FROM forgotten
+    )
+    UPDATE spoonbill_state_store st SET observed_ms = sampled,
+      used_operations = st.used_operations - counts.total,
+      used_renewals = st.used_renewals - counts.renewals,
+      used_releases = st.used_releases - counts.releases
+    FROM counts WHERE st.store_id = sid RETURNING st.* INTO STRICT s;
     UPDATE spoonbill_state_operation SET outcome = 'Expired', payload = NULL
       WHERE store_id = sid AND outcome = 'Pending' AND deadline <= sampled;
   END IF;
@@ -113,7 +132,7 @@ BEGIN
 END
 $$;
 
-CREATE FUNCTION spoonbill_state_admit(
+CREATE FUNCTION spoonbill_state_admit_v2(
   sid uuid, cmd text, inst uuid, lease_sid uuid, lease_epoch bigint, page_sid uuid,
   k text, gen bigint, token bigint, owner_id bigint, rev bigint, node text, bytes bytea,
   duration_ms bigint, candidate_deadline bigint
@@ -122,11 +141,14 @@ DECLARE
   s spoonbill_state_store := spoonbill_state_tick(sid);
   op bigint;
 BEGIN
+  -- The quotas partition the existing receipt limit. In shared mode
+  -- only the total applies. Refusal consumes neither capacity nor an id.
   IF octet_length(bytes) > s.max_bytes OR s.last_operation = 9223372036854775807 OR
-     -- Consecutive ids with fixed windows are forgotten in order. The oldest
-     -- remaining id tells us whether the window is full, using the primary key.
-     (SELECT min(operation_id) FROM spoonbill_state_operation WHERE store_id = sid)
-       <= s.last_operation - s.max_operations + 1 THEN
+     (CASE WHEN s.max_renewals = 0 THEN s.used_operations >= s.max_operations
+           WHEN cmd = 'Renew' THEN s.used_renewals >= s.max_renewals
+           WHEN cmd = 'Release' THEN s.used_releases >= s.max_releases
+           ELSE s.used_operations - s.used_renewals - s.used_releases >=
+                s.max_operations - s.max_renewals - s.max_releases END) THEN
     RETURN NULL;
   END IF;
   IF cmd IN ('Recover', 'RecoverRoot') THEN
@@ -135,7 +157,10 @@ BEGIN
       WHERE store_id = sid AND page_sid = sid AND view_key = k AND generation = gen AND phase = 'Retained';
   END IF;
   op := s.last_operation + 1;
-  UPDATE spoonbill_state_store SET last_operation = op WHERE store_id = sid;
+  UPDATE spoonbill_state_store SET last_operation = op, used_operations = used_operations + 1,
+    used_renewals = used_renewals + (cmd = 'Renew')::integer,
+    used_releases = used_releases + (cmd = 'Release')::integer
+    WHERE store_id = sid;
   INSERT INTO spoonbill_state_operation
     (store_id, operation_id, deadline, forget_at, action, instance_id, lease_store, epoch,
      page_store, view_key, generation, reservation, acquisition, revision, node_id, payload,
@@ -247,9 +272,13 @@ BEGIN
     ELSIF t >= p.deadline THEN o.outcome := 'Expired';
     ELSIF p.phase = 'Fresh' AND o.action <> 'Claim' THEN o.outcome := 'NotRetained';
     ELSIF p.phase = 'Retained' AND p.revision IS DISTINCT FROM o.revision THEN o.outcome := 'Stale';
-    ELSIF p.revision = 9223372036854775807 OR (p.phase = 'Fresh' AND
-          (SELECT count(*) FROM spoonbill_state_page WHERE store_id = sid AND phase IN ('Owned', 'Retained'))
-            >= s.max_views) THEN
+    -- A new owner needs room for a release and one lost admission.
+    -- Retained pages occupy a view slot but have no release obligation.
+    ELSIF p.revision = 9223372036854775807 OR
+          (SELECT (p.phase = 'Fresh' AND count(*) >= s.max_views) OR
+                  (s.max_releases > 0 AND
+                   s.used_releases + 2 * (count(*) FILTER (WHERE phase = 'Owned') + 1) > s.max_releases)
+           FROM spoonbill_state_page WHERE store_id = sid AND phase IN ('Owned', 'Retained')) THEN
       o.outcome := 'Capacity';
     ELSE
       o.revision := coalesce(p.revision, 0) + 1;
