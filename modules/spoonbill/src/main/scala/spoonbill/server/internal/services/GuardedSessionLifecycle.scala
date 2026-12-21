@@ -190,7 +190,15 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
       .pull()
       .flatMap {
         case None => disconnected().as(None)
-        case some => page.fold(touch())(_ => requireLive() *> touch()).as(some)
+        // The store can stop before its shutdown notification reaches this
+        // view. End input on that decision, without swallowing failures of
+        // the transport, the owner check itself or the idle timer.
+        case some => page.fold(touch().as(some)) { owner =>
+          owner.live.flatMap {
+            case true if GuardedSessionMachine.live(lifecycle.get()) => touch().as(some)
+            case _ => disconnected().as(None)
+          }
+        }
       }
       .recoverF { case error => disconnected().flatMap(_ => Effect[F].fail(error)) }
     def cancel(): F[Unit] =

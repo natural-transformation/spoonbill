@@ -41,6 +41,7 @@ final class RemoteGuardedDeadlineSpec extends AnyFlatSpec with Matchers {
     var closes = 0
     var opens = 0
     var released = false
+    var checkOwner: () => Future[Boolean] = () => Future.successful(!released)
     var deny = false
     val deletion = Promise[() => Future[Unit]]()
     var loss: () => Unit = () => fail("Missing loss callback")
@@ -99,7 +100,7 @@ final class RemoteGuardedDeadlineSpec extends AnyFlatSpec with Matchers {
         if (block == "claim reply") hold(claimReply) else gate("claim")(Future.successful(Right(manager)))
       def acquireProjected() = fail("Unexpected projected acquisition")
       def confirmReconstruction() = gate("confirm")(Future.successful(true))
-      def live = Future.successful(!released)
+      def live = checkOwner()
       def release() = {
         if (!released) { released = true; onRelease() }
         Future.unit
@@ -281,6 +282,17 @@ final class RemoteGuardedDeadlineSpec extends AnyFlatSpec with Matchers {
     host.released shouldBe true
     host.closes shouldBe 1
     host.finish()
+  }
+
+  "A failed input owner check" should "report the failure even if its type is a denial" in {
+    val host = new Host("input")
+    val attached = await(host.pending).asInstanceOf[SessionStart.Attached[Future]]
+    val failure = new SessionAccessDenied
+    host.checkOwner = () => Future.failed(failure)
+    await(host.input.enqueue("""[6,"0:x"]"""))
+    host.finish()
+    await(attached.release())
+    host.fixture.reports.errors shouldBe Vector("Unhandled error" -> failure)
   }
 
   "A denied child deletion" should "let the supervisor discard before ordinary guard retirement" in {

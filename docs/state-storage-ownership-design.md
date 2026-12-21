@@ -1423,8 +1423,15 @@ both identify refusals from the same owner.
 Failed input still closes a resumable view, and `transitionForce` still
 returns the refusal to its caller. An application throwing
 `StateRepository.Rejected(Lost)`, a refusal from another view and a
-capacity failure still produce their usual reports. Guarded input
-denials and component cleanup failures keep their own reporting rules.
+capacity failure still produce their usual reports. Component cleanup
+failures keep their own reporting rules.
+
+A guarded view checks its page owner before accepting each incoming
+message. If ownership has ended or the view has stopped, it drops the
+message and disconnects as on transport EOF. Failures of the check,
+transport or idle timer still propagate. The guarded input loop reports
+a malformed frame or a full queue once. DOM and history readers receive
+the original error, and the private client message loop stops quietly.
 
 ### Remote page service
 
