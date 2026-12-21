@@ -596,6 +596,31 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  for (outcome <- List(Rejected(Rejection.Lost), Unknown)) {
+    "A late component load" should s"recognize its retired owner after a $outcome receipt on a live lease" in {
+      val f = new Fixture()
+      val pages = new StateRepository[Future] {
+        export f.client.{limits, admit, read, resolve, expiredCandidates}
+        def commit(id: OperationId): Future[Result] = Future.successful(Pending)
+        def cancel(id: OperationId): Future[Result] = Future.successful(outcome)
+      }
+      val scope = new f.Scope(f.open(pages = pages), f.fresh())
+      f.acquire.run()
+      val view = scope.view
+      val manager = view.cell.attachedManager
+      lostBy(view, manager.write[Byte](Id.TopLevel, 2)(using b => Array(b)))
+      view.live shouldBe false
+      f.lease.current shouldBe Some(f.epoch)
+      // The queue now refuses the loader before it can reach the manager.
+      val late = Promise[Unit]()
+      manager.componentEdits.get.enqueue(fail("ran a retired load"), deleting = false)(r => late.complete(r.toTry))
+      lostBy(view, late.future)
+      scope.finish()
+      f.release.run()
+      f.lease.close()
+    }
+  }
+
   for (applied <- List(true, false)) {
     "An ambiguous edit" should s"resume a snapshot and submit the waiting edit separately (applied=$applied)" in {
       val f = new Fixture()
