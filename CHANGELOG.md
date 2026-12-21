@@ -4,6 +4,13 @@
 
 ### 15.0 development
 
+- **Page storage metrics.** `Metrics.storage` exposes process-wide counters
+  for expirations, stale operations, uncertain outcomes, renewal failures
+  and capacity refusals, plus a gauge of pending owner releases.
+  These readings cover stores that track page ownership. Legacy key-only
+  storage does not report to them.
+  See [operating metrics](docs/state-storage-ownership-design.md#operating-metrics)
+  for how retries and cleanup affect the readings.
 - **Content Security Policy.** Set `SpoonbillServiceConfig.contentSecurityPolicy`
   to build enforced or report-only headers, or both, with a fresh nonce per
   HTML response. Spoonbill gives it only to its own startup and recovery

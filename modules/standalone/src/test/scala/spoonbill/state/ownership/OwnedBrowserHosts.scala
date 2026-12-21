@@ -73,7 +73,9 @@ private[spoonbill] final class OwnedBrowserHosts(config: SpoonbillServiceConfig[
       case _ => throw new IllegalArgumentException("Expected a render reference")
     }
     def check(reason: Rejection): Future[Unit] =
-      source.claim(page, Retention.Discard)(_ => Future.unit).map(result => require(result == Left(reason)))
+      source.claim(page, Retention.Discard)(_ => Future.unit).map { result =>
+        require(result == Left(reason), s"$action expected Left($reason), got $result")
+      }
     def admit(reply: String): Future[HttpResponse[Future]] = {
       gate.success(())
       HttpResponse.ok[Future](reply)

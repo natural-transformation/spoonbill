@@ -345,13 +345,16 @@ private[spoonbill] final class RemoteOwnership[F[_]](
   ) {
     private val offered = Promise[Either[Rejection, Result.Claimed]]()
     private val settled = Promise[Unit]()
+    // A slot submits only one acquisition id. Its commit and cancellation
+    // can both return the refusal, even after the slot or epoch has closed.
+    private val acquisitionRefused = new AtomicBoolean()
     private var state: State = Empty
     private var manager = Option.empty[RemoteStateManager[F]]
     private val drain = new edits.Drain((now, error) => {
       // An unconfirmed deletion must not let recovery adopt the old children.
       val step = state.finish(Retention.Discard)
       val detached = publish(step, now, Some(error))
-      () => { detached.foreach(_()); perform(step.action) }
+      () => { detached.foreach(_()); performLocal(step.action) }
     })
     var lastFailure = Option.empty[Throwable]
 
@@ -386,7 +389,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
           step.action
         }
       }
-      perform(action.getOrElse(Action.Refuse(Rejection.Lost)))
+      performLocal(action.getOrElse(Action.Refuse(Rejection.Lost)))
     }
 
     // Install exactly one cell, on the caller's effect. A late continuation
@@ -422,7 +425,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
 
     def finish(retention: Retention): Future[Unit] = {
       require(retention != null && retention.valid)
-      perform(update(_.finish(retention)))
+      performLocal(update(_.finish(retention)))
       settled.future
     }
 
@@ -444,7 +447,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
       // admission before accepting any answer sampled at this deadline.
       publish(step, now)
       () => {
-        perform(step.action)
+        performLocal(step.action)
         // A pre-submission refusal already delivered Capacity. Only a
         // known owner being released can still have an unanswered offer.
         if (step.action.isInstanceOf[Action.Run]) offered.trySuccess(Left(Rejection.Expired))
@@ -515,6 +518,17 @@ private[spoonbill] final class RemoteOwnership[F[_]](
     // Never interpolate a raw reply. It may contain a page key, an owner
     // or a snapshot. Only the operation and outcome kinds are diagnostic.
     private def answer(work: Request, reply: Reply, cause: Option[Throwable]): Action = {
+      // Count the worker's observation independently of which reply wins
+      // delivery. Releases can retry with a fresh id after a refusal.
+      reply match {
+        case Reply.Refused => metrics.capacityRefused()
+        case Reply.Admitted(Left(reason)) => metrics.rejected(reason)
+        case Reply.Answered(Result.Rejected(Rejection.Lost)) if work.call.releasing => ()
+        case Reply.Answered(Result.Rejected(reason)) =>
+          if (work.call.releasing || acquisitionRefused.compareAndSet(false, true)) metrics.rejected(reason)
+        case Reply.Checked(ReadResult.Lost) => metrics.rejected(Rejection.Lost)
+        case _ => ()
+      }
       def operation: String = work.call match {
         case Call.Commit(command, _) => s"${command.productPrefix} commit"
         case Call.Admit(command)     => s"${command.productPrefix} admission"
@@ -527,7 +541,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
           Some(new IllegalStateException(s"$operation returned ${result.productPrefix}"))
         case _ => None
       })
-      val action = update(current => {
+      update(current => {
         val step = current.accept(work, reply)
         if (step.action == Action.Fence) {
           val kind = reply match {
@@ -546,17 +560,6 @@ private[spoonbill] final class RemoteOwnership[F[_]](
         }
         step
       }, () => if (state.awaiting(work)) failure.foreach(error => lastFailure = Some(error)))
-      // perform counts refusals delivered to the caller. Count internal
-      // refusals too, except a release that confirms the owner is gone.
-      if (!action.isInstanceOf[Action.Refuse]) reply match {
-        case Reply.Refused => metrics.capacityRefused()
-        case Reply.Admitted(Left(reason)) => metrics.rejected(reason)
-        case Reply.Answered(Result.Rejected(Rejection.Lost)) if work.call.releasing => ()
-        case Reply.Answered(Result.Rejected(reason)) => metrics.rejected(reason)
-        case Reply.Checked(ReadResult.Lost) => metrics.rejected(Rejection.Lost)
-        case _ => ()
-      }
-      action
     }
 
     def dispatch(request: Request, retryMissedCompletion: Boolean = true): Unit = {
@@ -580,13 +583,22 @@ private[spoonbill] final class RemoteOwnership[F[_]](
       }
     }
 
+    // Local decisions have no worker reply to count in answer.
+    private def performLocal(action: Action): Unit = {
+      action match {
+        case Action.Refuse(reason) => metrics.rejected(reason)
+        case _ => ()
+      }
+      perform(action)
+    }
+
     private def perform(action: Action, cause: Option[Throwable] = None): Unit = action match {
       case Action.Run(request) => dispatch(request)
       case Action.FailAndRelease(request) =>
         dispatch(request)
         offered.tryFailure(cause.get)
       case Action.Offer(claim)   => offered.trySuccess(Right(claim))
-      case Action.Refuse(reason) => offered.trySuccess(Left(metrics.rejected(reason)))
+      case Action.Refuse(reason) => offered.trySuccess(Left(reason))
       case Action.Fail           => offered.tryFailure(cause.get)
       case Action.Settled        => ExecutionContext.global.execute(() => settled.trySuccess(()))
       case Action.Fence => lease.invalidate(invalid.get)
@@ -615,7 +627,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
       }
       action match {
         case Some(Action.Run(_)) => true
-        case Some(other) => perform(other); false
+        case Some(other) => performLocal(other); false
         case None => false
       }
     }

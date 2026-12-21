@@ -499,6 +499,59 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  for (order <- List("cancel first", "commit first", "commit reply lost")) {
+    it should s"count the stale claim of a cancelled attach once ($order)" in {
+      val f = new Fixture()
+      val page = f.fresh()
+      f.storeTime = 50
+      await(f.db.sweep[Future](1)) shouldBe 1
+      f.fresh().generation should be > page.generation
+      val cancelSetup = Promise[() => Future[Unit]]()
+      val setup = new PageStore.Setup[Future] {
+        def begin(stop: () => Future[Unit]): Boolean = cancelSetup.trySuccess(stop)
+        def lost(): Unit = fail("unexpected loss")
+      }
+      var beforeReply = 0L
+      val in = new f.Repository {
+        override def commit(id: OperationId): Result = {
+          val receipt = super.commit(id)
+          await(await(cancelSetup.future)())
+          if (order == "commit reply lost") throw new java.io.IOException("no reply")
+          if (order == "cancel first") f.release.run()
+          beforeReply = f.lease.metrics.staleOperations
+          receipt
+        }
+      }
+      val result = f.open(in).attach(page, setup)(_ => fail("stale claim entered setup"))
+      f.acquire.run()
+      await(result) shouldBe Left(Rejection.Cancelled)
+      in.resolve(in.commits.head) shouldBe Rejected(Rejection.Stale)
+      beforeReply shouldBe (if (order == "cancel first") 1L else 0L)
+      if (order != "cancel first") f.release.run()
+      StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(stale = 1,
+        uncertain = if (order == "commit reply lost") 1 else 0)
+      f.lease.close()
+    }
+  }
+
+  it should "count a claim refused for lease loss and fence the epoch" in {
+    val f = new Fixture()
+    f.storeTime = 90
+    val late = new f.Repository {
+      override def commit(id: OperationId): Result = {
+        f.storeTime = 100
+        super.commit(id)
+      }
+    }
+    val scope = new f.Scope(f.open(late), f.fresh())
+    f.acquire.run()
+    late.resolve(late.commits.head) shouldBe Rejected(Rejection.Lost)
+    await(scope.result) shouldBe Left(Rejection.Lost)
+    lost(f.lease.termination)
+    f.lease.current shouldBe None
+    StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(stale = 1)
+  }
+
   "Ownership budgets" should "allow two ticks and fit inside each receipt window" in {
     val f = new Fixture()
     // Period 15, receipt window 40 + 50. Invalid settings must not install a supervisor.
@@ -1371,6 +1424,31 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     f.lease.metrics.pendingReleases shouldBe 0L
     first.finish()
     second.finish()
+    f.lease.close()
+  }
+
+  it should "count two capacity refusals for distinct release ids on the same view" in {
+    val f = new Fixture()
+    val out = new f.Repository {
+      override def commit(id: OperationId): Result =
+        if (commits.size < 2) {
+          commits :+= id
+          Rejected(Rejection.Capacity)
+        } else super.commit(id)
+    }
+    val scope = new f.Scope(f.open(out = out), f.fresh())
+    f.acquire.run()
+    val released = scope.view.release(Discard)
+    f.release.run()
+    for (time <- List(15L, 30L)) {
+      f.now = time
+      f.tick()
+      f.release.run()
+    }
+    await(released)
+    out.commits.distinct should have size 3
+    StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(capacity = 2)
+    scope.finish()
     f.lease.close()
   }
 

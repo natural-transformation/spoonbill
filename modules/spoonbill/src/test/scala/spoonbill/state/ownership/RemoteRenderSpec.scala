@@ -459,6 +459,53 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     f.lease.current shouldBe Some(f.epoch)
   }
 
+  for (phase <- List("reserve", "publish")) {
+    it should s"count a $phase refused at lease expiry once even when shutdown cancels it" in {
+      val f = new Fixture
+      f.storeTime = 90
+      val late = new f.Repository {
+        override def commit(id: OperationId): Result = {
+          if (phase == "reserve" || commands.last.isInstanceOf[Publish]) f.storeTime = 100
+          super.commit(id)
+        }
+      }
+      val result = f.rendered(f.open(late))
+      if (phase == "reserve") f.primary.run() else f.primary.complete()
+      await(result) shouldBe Left(Rejection.Lost)
+      f.lease.current shouldBe None
+      late.resolve(late.commits.last) shouldBe Rejected(Rejection.Lost)
+      StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(stale = 1)
+      f.cleanup.run()
+      f.out.cancellations shouldBe Vector(late.commits.last)
+      StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(stale = 1)
+    }
+  }
+
+  for (cancelFirst <- List(false, true)) {
+    it should s"count a full store once when the render deadline races its reply (cancel first=$cancelFirst)" in {
+      val f = new Fixture
+      (1 to limits.unclaimed).foreach(i => f.freshPage(s"full-$i"))
+      val slow = new f.Repository {
+        override def commit(id: OperationId): Result = {
+          val receipt = super.commit(id)
+          f.time = 40
+          f.lease.current // Close the render before its worker sees the reply.
+          if (cancelFirst) f.cleanup.run()
+          receipt
+        }
+      }
+      val result = f.rendered(f.open(slow))
+      f.primary.run()
+      await(result) shouldBe Left(Rejection.Expired)
+      slow.resolve(slow.commits.head) shouldBe Rejected(Rejection.Capacity)
+      StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(capacity = 1)
+      if (!cancelFirst) f.cleanup.run()
+      f.out.cancellations shouldBe slow.commits
+      StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(capacity = 1)
+      f.lease.close()
+    }
+  }
+
   for (fromCleanup <- List(false, true)) {
     it should s"honor lease loss after timeout even if only cancellation sees the receipt (cleanup=$fromCleanup)" in {
       val f = new Fixture
@@ -477,12 +524,11 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
       f.primary.run()
       delayed.resolve(delayed.commits.head) shouldBe Rejected(Rejection.Lost)
       await(result) shouldBe Left(Rejection.Expired)
-      if (fromCleanup) {
-        f.lease.current shouldBe Some(f.epoch)
-        f.cleanup.run()
-      }
+      f.lease.current shouldBe (if (fromCleanup) Some(f.epoch) else None)
+      f.cleanup.run()
+      f.out.cancellations shouldBe delayed.commits
       f.lease.current shouldBe None
-      f.lease.metrics.staleOperations shouldBe 1L
+      StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(stale = 1, uncertain = if (fromCleanup) 1 else 0)
     }
   }
 

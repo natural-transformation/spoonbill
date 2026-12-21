@@ -149,13 +149,30 @@ private[spoonbill] final class RemoteRender[F[_]](
     private var state: State = State.Empty
     private var waiting = Option.empty[Rejection => Unit]
 
+    // A refused reserve never reaches publish, so at most one refused
+    // receipt can race its cancellation. Either worker can see it first.
+    private val refusalCounted = new AtomicBoolean()
+    private def observe(answer: Result): Result = {
+      answer match {
+        case Result.Rejected(reason) if refusalCounted.compareAndSet(false, true) => metrics.rejected(reason)
+        case _ => ()
+      }
+      answer
+    }
+
+    private def cancel(id: OperationId): Result = {
+      val answer = observe(attempt((), submitted = true)(metrics.submitted(cleanup.cancel(id))))
+      if (answer == Result.Rejected(Rejection.Lost)) lease.invalidate(new StateRepository.Rejected(Rejection.Lost))
+      answer
+    }
+
     def close(reason: Rejection): () => Unit = {
       val (closed, work) = state.close(reason)
       state = closed
       active.remove(this)
       val wake = waiting
       waiting = None
-      () => { wake.foreach(_(reason)); work.foreach(retire) }
+      () => { wake.foreach(_(reason)); work.foreach(retire(_, cancel)) }
     }
 
     def finish(): Unit = lease.within((_, _) => close(Rejection.Cancelled)).foreach(_())
@@ -202,7 +219,7 @@ private[spoonbill] final class RemoteRender[F[_]](
     private def commit(command: Command.Reserve | Command.Publish): State = {
       val id = attempt(ensure())(metrics.admitted(renders.admit(command))).fold(refuse, identity)
       change(_.submit(id))
-      val result = metrics.result(attempt(ensure(), submitted = true)(metrics.submitted(renders.commit(id))))
+      val result = observe(attempt(ensure(), submitted = true)(metrics.submitted(renders.commit(id))))
       result match {
         // Even a cancelled request may discover loss for every other view.
         case Result.Rejected(Rejection.Lost) => refuse(Rejection.Lost)
@@ -268,13 +285,7 @@ private[spoonbill] final class RemoteRender[F[_]](
   // Cleanup is independent of the original request, even after shutdown.
   // An exact abort cannot remove a fresh page or a successor. If the
   // worker or receipts are full, expiry remains the final backstop.
-  private def cancel(id: OperationId): Result = {
-    val answer = metrics.result(attempt((), submitted = true)(metrics.submitted(cleanup.cancel(id))))
-    if (answer == Result.Rejected(Rejection.Lost)) lease.invalidate(new StateRepository.Rejected(Rejection.Lost))
-    answer
-  }
-
-  private def retire(work: Cleanup): Unit =
+  private def retire(work: Cleanup, cancel: OperationId => Result): Unit =
     retiring.submit(background {
       work match {
         case Cleanup.Abort(token) => abort(token)

@@ -217,6 +217,12 @@ The runner uses Chromium and WebKit and disables WebSocket for polling cases.
 | `history-before-capability` | Back before the page has read the first frame of its view, which says that the view confirms navigations, while the fixture holds the route of Back: a click on the old display runs no handler, and after the completion a click runs the handler of the route of Back once |
 | `history-refused` | The server answers Back's history event with `410`, as when no view can take it: the page reloads at once at the URL that it shows, rather than after the bound, and a click there runs its handler |
 
+In Chromium, the two-host cases caught four deliberately introduced
+storage faults over both transports. The store accepted a claim at the freshness
+deadline (`owned-expire`), let an old document claim a newer generation
+(`owned-replace`), kept an owner after idle retirement (`owned-idle`) or
+let a second host take a live owner (`owned-peer`).
+
 The original cases caught deliberately introduced faults including a
 click from an older display that runs a handler (`stale-*`), a
 failed poll that reloads (`lost-frame`, `kept-input`, `stale-dropped`), a

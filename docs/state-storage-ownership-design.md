@@ -2050,16 +2050,19 @@ write across renewal. Exercise
 both restart id policies at the lease boundary.
 
 Run cancellation cases on Cats Effect 2, Cats Effect 3, Monix, and ZIO 2, including
-request context preservation. In Chromium and WebKit, test both transports for
-first claim, expired page reload, conflicting generation, short reconnect replay,
-idle retirement, restart, and a wrong-server attach. A disconnect must not call
-release. A final retirement must eventually release ownership or lose it
-through epoch expiry. Before selecting defaults, measure render latency
-and renewal write rate as view and instance counts vary independently.
-Measure contention between renewal and concurrent writes, and the time
-to reclaim all rows after one instance expires. Count owner checks,
-snapshot transfers on cold reads, admissions and commit attempts
-separately. Include queue latency when a commit needs its second attempt.
+request context preservation. The [browser cases](browser-tests.md#long-polling-that-resumes-against-the-scala-service)
+exercise long polling and WebSocket in Chromium and WebKit. The
+[two-host fixture](../modules/standalone/src/test/scala/spoonbill/state/ownership/OwnedBrowserHosts.scala)
+checks first attach, expiry, generation reuse, idle retirement and a
+wrong-host reconnect. Separate cases cover short reconnect replay and
+restart. A disconnect must leave the owner in place. Final retirement
+must release ownership or let it lapse through epoch expiry.
+
+The [storage measurements](#storage-measurements) vary view and host counts
+independently. They cover render latency, renewal rate under concurrent
+writes, reclamation after expiry and queue delay when a commit needs a
+second attempt. The benchmark counts owner checks, cold snapshot transfers,
+admissions and commit attempts separately.
 
 ### Storage measurements
 
@@ -2124,10 +2127,12 @@ independently. Retries can contribute multiple observations.
 | `capacityRefusals` | Explicit `Capacity` refusals, including receipt, worker queue and payload limits |
 | `pendingReleases` | Outstanding owner releases in this process until settlement or shutdown |
 
-The worker or store counts a refusal when it makes the decision, even
-if a render has timed out or the writer has cancelled. Delivering that
-same receipt to a waiting writer adds no second refusal. Retiring a
-view with an unresolved edit counts one lost receipt.
+The worker or store counts a refusal even if a render has timed out or
+the writer has cancelled. When a commit and its cancellation both read
+the same refusal, the first reader counts it once. Delivering the receipt
+to a waiting writer adds no second refusal. A retry with a new operation
+id can record a separate refusal. Retiring a view with an unresolved
+edit counts one lost receipt.
 
 Ending an epoch with live views or renders adds no stale operations by
 itself. A later request to the closed store does. An owner release that
