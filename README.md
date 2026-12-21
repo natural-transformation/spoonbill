@@ -67,6 +67,7 @@ the managed IO application.
 | `spoonbill-security-jdbc` | Optional PostgreSQL browser, transaction and snapshot integration |
 | `spoonbill-recovery-testkit` | Conformance laws and reference fixtures for portable recovery adapters |
 | `spoonbill-auth-testkit` | Conformance laws and the fixture contract for browser persistence providers |
+| `spoonbill-storage-testkit` (15.0 development) | Conformance laws and the fixture contract for page storage adapters |
 | `spoonbill-pekko` | Native Scala 3 Pekko HTTP/WebSocket adapter |
 
 ## Documentation

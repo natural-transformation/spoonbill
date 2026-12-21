@@ -430,6 +430,17 @@ starts at zero. `at(millis)` sets absolute store time. A test can keep
 multiple stores open, so give each a distinct id. Release all resources
 in `withFixture`. Keep clock controls confined to disposable test stores.
 
+The laws see the replies of the clients you supply. They cannot tell
+which layer refused a projected payload. Verify that the client sends no
+forbidden bytes and that the receiver independently refuses such requests
+with `Stale` before storing them. The laws cannot reach the revision limit.
+Seed a retained page at `Long.MaxValue - 1`, recover and release it, then
+check that `observe` returns `None` and recovery returns `Rejected(Capacity)`.
+See the [PostgreSQL transaction tests](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresStateTransactionSpec.scala)
+for both checks. If page traffic uses a separate effectful client, also
+check its `storeId` and `limits` against the synchronous clients and
+exercise its operations through the fixture.
+
 The [external adapter](../misc/storage-adapter-consumer/src/main/scala/ExternalStorageAdapter.scala)
 compiles against the runtime alone. Its [fixture](../misc/storage-adapter-consumer/src/test/scala/ExternalStorageSpec.scala)
 uses the PostgreSQL receiver to run the laws and checks supervision with

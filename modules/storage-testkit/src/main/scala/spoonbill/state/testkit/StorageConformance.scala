@@ -63,15 +63,18 @@ trait StorageConformance extends AnyFlatSpec with Matchers {
       case Registered(lease) => lease
       case result            => fail(s"Registration failed: $result")
     }
-    private def reserve(lease: Lease, view: ViewKey = pageKey): RenderToken = repo.send(Reserve(lease, view)) match {
-      case Reserved(token) => token
-      case result          => fail(s"Reservation failed: $result")
-    }
+    private def reserve(lease: Lease, view: ViewKey = pageKey): RenderToken =
+      reserved(repo.send(Reserve(lease, view)))
     private def publish(lease: Lease, view: ViewKey = pageKey): PageRef = {
       val token = repo.reserve(lease, view)
       repo.send(Publish(token, initial, Millis(4))) shouldBe Published(token.page)
       token.page
     }
+  }
+
+  private def reserved(result: Result): RenderToken = result match {
+    case Reserved(token) => token
+    case _               => fail(s"Reservation failed: $result")
   }
 
   private def claimed(result: Result): (Owner, Long) = result match {
@@ -96,7 +99,7 @@ trait StorageConformance extends AnyFlatSpec with Matchers {
       db.first.commit(registration) shouldBe Registered(lease)
       val reservation = db.first.queue(Reserve(lease, pageKey))
       reservation.value should be > lease.epoch
-      val token = db.second.commit(reservation).asInstanceOf[Reserved].render
+      val token = reserved(db.second.commit(reservation))
       token shouldBe RenderToken(PageRef(store, pageKey, token.page.generation), reservation, lease)
       val publication = db.second.queue(Publish(token, Vector.empty, Millis(4)))
       publication.store shouldBe store
