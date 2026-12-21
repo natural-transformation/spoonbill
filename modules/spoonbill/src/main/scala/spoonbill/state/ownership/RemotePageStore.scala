@@ -53,7 +53,8 @@ private[spoonbill] object RemotePageStore {
     guarded: Boolean = false,
     // Keep application notifications off storage workers. Tests can
     // hold this queue between revocation and callback delivery.
-    notifications: ExecutionContext = ExecutionContext.global
+    notifications: ExecutionContext = ExecutionContext.global,
+    metrics: StorageMetrics = spoonbill.Metrics.storage
   )(build: RemotePageStore[F] => A): A = {
     val limits = clients.control.limits
     require(guarded == (limits.namespace != Namespace.Unguarded), "The guard must match the store namespace")
@@ -67,7 +68,7 @@ private[spoonbill] object RemotePageStore {
       "Reserve renewal receipts for every instance, including one queued renewal per instance")
     require(limits.releases / 2 >= settings.ownership.maxViews,
       "Reserve two release receipts per view up to this host's maxViews")
-    RemoteLease.install(clients.control, settings.lease, timer, workers.control, instance, nanoTime) { lease =>
+    RemoteLease.install(clients.control, settings.lease, timer, workers.control, instance, nanoTime, metrics) { lease =>
       val renders = new RemoteRender[F](lease, clients.renders, clients.cleanup, workers.render, workers.cleanup,
         settings.render, reporter)
       val owners = new RemoteOwnership[F](lease, clients.pages, clients.acquisitions, clients.releases,
@@ -85,6 +86,7 @@ private[spoonbill] final class RemotePageStore[F[_]] private (
   reporter: Reporter,
   notifications: ExecutionContext
 )(using F: Effect[F]) extends GuardedPageStore[F] {
+  private[ownership] def metrics: StorageMetrics = lease.metrics
   def remote: Boolean = true
   def guarded(page: PageRef, retention: Retention): F[Option[GuardedPage[F]]] =
     owners.guarded(page, retention)

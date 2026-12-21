@@ -166,11 +166,23 @@ of 30 seconds, so a navigation has 20 seconds, and a slow run does not reach
 the bound while the case holds it. The scenario `resume-unicode` is the
 `resume-long` page at `/café/<stage>`, a URL that the server writes as it is
 and the browser encodes.
-The page has no WebSocket, so it uses long polling, except in the cases that
-test a WebSocket. In Chromium and WebKit:
+
+The [two-host fixture](../modules/standalone/src/test/scala/spoonbill/state/ownership/OwnedBrowserHosts.scala)
+renders on one service and sends the first attach to another service
+sharing its in-memory repository. It can hold that attach, advance the store
+clock, fire the active idle timer or reroute the next connection. The
+browser checks that a refused page reloads once on its original route
+and that a click runs the replacement page's handler exactly once.
+The runner uses Chromium and WebKit and disables WebSocket for polling cases.
 
 | Case | What must hold |
 | --- | --- |
+| `owned-expire`, `owned-expire-ws` | At the exact freshness deadline the first attach reloads even before cleanup removes the page |
+| `owned-replace`, `owned-replace-ws` | After the same key is rendered again, the old document reloads and the newer generation remains claimable with its own state |
+| `owned-idle`, `owned-idle-ws` | A pause keeps the owner until the idle callback fires. The view then retires, releases its state and reloads on reconnect |
+| `owned-peer`, `owned-peer-ws` | A reconnect to the host without the live view reloads the document and leaves the original owner in place |
+| `owned-restart`, `owned-restart-ws` | Replacing the service wakes a waiting poll or closes a live socket. A new render and cursor take over at the same route |
+| `owned-lost-frame`, `owned-lost-frame-ws` | A short break preserves the claim and replays the missing frame without reloading |
 | `lost-frame` | A DOM frame is lost: the page stays ready, keeps its bridge, gets the lost frame and the frame after it, and does not reload |
 | `stale-dropped`, `stale-held` | The DOM patch is lost, or held, and the user clicks before the retry: no handler runs. After the catch-up the click runs the handler of the new stage |
 | `kept-input` | After the catch-up a field that the patch did not touch keeps its focus and its unsent input |
@@ -205,8 +217,14 @@ test a WebSocket. In Chromium and WebKit:
 | `history-before-capability` | Back before the page has read the first frame of its view, which says that the view confirms navigations, while the fixture holds the route of Back: a click on the old display runs no handler, and after the completion a click runs the handler of the route of Back once |
 | `history-refused` | The server answers Back's history event with `410`, as when no view can take it: the page reloads at once at the URL that it shows, rather than after the bound, and a click there runs its handler |
 
-Each case was proved by a mutation that it must catch, put in and taken out
-again: a click from an older display that runs a handler (`stale-*`), a
+In Chromium, the two-host cases caught four deliberately introduced
+storage faults over both transports. The store accepted a claim at the freshness
+deadline (`owned-expire`), let an old document claim a newer generation
+(`owned-replace`), kept an owner after idle retirement (`owned-idle`) or
+let a second host take a live owner (`owned-peer`).
+
+The original cases caught deliberately introduced faults including a
+click from an older display that runs a handler (`stale-*`), a
 failed poll that reloads (`lost-frame`, `kept-input`, `stale-dropped`), a
 missing state that is built from the bridge request (`lost-state-*`), a reload
 answer taken as a failed poll (`view-ends`), and an old history event that is

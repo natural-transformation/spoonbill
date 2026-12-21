@@ -29,7 +29,7 @@ import spoonbill.server.{
 import spoonbill.server.internal.services.ManagedPageService
 import spoonbill.state.{StateManager, StateStorage}
 import spoonbill.state.javaSerialization.*
-import spoonbill.state.ownership.{InMemoryLease, InMemoryStateRepository}
+import spoonbill.state.ownership.{InMemoryLease, InMemoryStateRepository, OwnedBrowserHosts}
 import spoonbill.state.ownership.StorageProtocol.{Limits, Millis}
 import spoonbill.web.{PathAndQuery, Request}
 
@@ -178,7 +178,8 @@ object RendererAcceptanceBrowserFixture {
     }
   )
 
-  final class Run(val scenario: String, val presetIds: Boolean, val fault: String, timer: Option[InMemoryLease.Timer])(
+  final class Run(val scenario: String, val presetIds: Boolean, val fault: String, timer: Option[InMemoryLease.Timer],
+                  paired: Boolean)(
     implicit ec: ExecutionContext
   ) {
     val counters  = new RendererAcceptanceDocuments.Counters
@@ -234,7 +235,7 @@ object RendererAcceptanceBrowserFixture {
           if (scenario == "resume-long" || unicode) 30.seconds
           else if (resume) 6.seconds
           else 60.seconds,
-        sessionMode = SessionMode.Legacy(Option.when(timer.isEmpty)(storage)),
+        sessionMode = SessionMode.Legacy(Option.when(timer.isEmpty && !paired)(storage)),
         reporter = silentReporter
       )
     private val pendingPolls = new AtomicInteger()
@@ -244,8 +245,12 @@ object RendererAcceptanceBrowserFixture {
       )
       ManagedPageService.open(config, store, InMemoryLease.Settings(Millis(5000), 8), clock)
     }
-    val service = managed.fold(spoonbillService(config))(_.service)
-    def close(): Unit = managed.foreach(_.close())
+    val hosts = Option.when(paired)(new OwnedBrowserHosts(config))
+    val service: SpoonbillService[Future] = hosts.getOrElse(managed.fold(spoonbillService(config))(_.service))
+    def close(): Unit = {
+      hosts.foreach(_.close())
+      managed.foreach(_.close())
+    }
     def http(request: HttpRequest[Future]): Future[HttpResponse[Future]] = {
       val response = service.http(request)
       if (managed.nonEmpty && request.pq.asPath.mkString.endsWith("/subscribe") && !response.isCompleted) {
@@ -284,14 +289,16 @@ object RendererAcceptanceBrowserFixture {
               val timer = Option.when(request.param("owned").contains("1"))(InMemoryLease.timer(maintenance))
               current.synchronized {
                 require(!stopped.get(), "Fixture stopped")
-                val run = new Run(scenario, idModes(ids), fault, timer)
+                val run = new Run(scenario, idModes(ids), fault, timer, paired = request.param("owned").contains("pair"))
                 current.getAndSet(Some(run)).foreach(_.close())
                 HttpResponse.ok[Future](run.metadata)
               }
             case _ => Future.failed(new IllegalArgumentException("Unknown fixture run"))
           }
         } else if (path == "/fixture/status") HttpResponse.ok[Future](active.metadata)
-        else if (path.startsWith("/fixture/forget/") && request.method == Request.Method.Post) {
+        else if (path.startsWith("/fixture/owned/") && request.method == Request.Method.Post) {
+          active.hosts.get.control(path.stripPrefix("/fixture/owned/"), request)
+        } else if (path.startsWith("/fixture/forget/") && request.method == Request.Method.Post) {
           // The stored state of this session is gone, as after a removal.
           active.storage.forget(path.stripPrefix("/fixture/forget/"))
           HttpResponse.ok[Future]("forgotten")

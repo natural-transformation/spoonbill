@@ -1,8 +1,12 @@
 package spoonbill
 
 import java.util.concurrent.atomic.AtomicLong
+import spoonbill.state.ownership.StorageMetrics
 
 object Metrics {
+
+  /** Process-wide page storage activity. No page, owner or operation identifiers. */
+  final val storage = new StorageMetrics
 
   sealed trait Metric[T]
 

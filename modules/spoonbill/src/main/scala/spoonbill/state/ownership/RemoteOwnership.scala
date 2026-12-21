@@ -60,6 +60,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
   require((acquireWorker ne releaseWorker) && List(acquireWorker, releaseWorker).forall(w =>
     w != null && (w ne ExecutionContext.parasitic) && (w ne ExecutionContext.global)))
   settings.validate(lease.period, acquisitions.limits, releases.limits, pages.limits)
+  private val metrics = lease.metrics
   private val client = pages.supervised(lease.invalidate)
   private val edits = new RemoteEdits[F](lease, settings.releaseWithin, settings.maxComponentEdits, notifications)
 
@@ -124,6 +125,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
     }
 
     def stopped(): Unit = {
+      metrics.releasesChanged(-releasing.size)
       guardCalls.foreach(_())
       guardCalls.clear()
       views.valuesIterator.foreach(_.lost())
@@ -175,7 +177,9 @@ private[spoonbill] final class RemoteOwnership[F[_]](
     val call = F.promise[A] { resume =>
       reply.future.onComplete(answer => resume(answer.toEither))(ExecutionContext.global)
       val admitted = lease.within { (_, _) =>
-        !reply.isCompleted && guardCalls.size < settings.maxViews && guardCalls.add(stop)
+        if (reply.isCompleted) false
+        else if (guardCalls.size >= settings.maxViews) { metrics.capacityRefused(); false }
+        else guardCalls.add(stop)
       }
       if (!admitted.contains(true)) stop()
       else {
@@ -192,7 +196,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
             }
           }
         }
-        if (rejection.isDefined) stop()
+        if (rejection.isDefined) { metrics.capacityRefused(); stop() }
       }
     }
     F.guarantee(call)(F.delay {
@@ -242,7 +246,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
     private def take(mode: Namespace, provisional: Boolean): F[Either[Rejection, StateManager[F]]] = F.delayAsync {
       type Answer = Either[Rejection, StateManager[F]]
       if (pages.limits.namespace != mode || !started.compareAndSet(false, true))
-        F.pure[Answer](Left(Rejection.Lost))
+        F.pure[Answer](Left(metrics.rejected(Rejection.Lost)))
       else F.guarantee(F.flatMap(slot.enter(Some(source -> provisional))) {
         case Left(reason) => F.pure[Answer](Left(reason))
         case Right(claim) => F.delay[Answer] {
@@ -250,7 +254,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
             val manager =
               if (mode == Namespace.Projected) new RemoteProjectedManager[F](lease, view.cell, pages.limits.nodesPerPage)
               else view.cell.attachedManager
-            if (!view.live) Left(Rejection.Lost)
+            if (!view.live) Left(metrics.rejected(Rejection.Lost))
             else {
               held.set(Some(Held(view, provisional, claim.revision)))
               Right(manager)
@@ -274,7 +278,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
       def active = !confirmation.isCompleted && view.live
       def lost(): Boolean = { slot.cancel(); false }
       val admission = retry {
-        if (active) acquisitions.admit(Command.Confirm(owner)) else Left(Rejection.Cancelled)
+        if (active) metrics.admitted(acquisitions.admit(Command.Confirm(owner))) else Left(Rejection.Cancelled)
       }
       admission match {
         case Left(Rejection.Lost) => lost()
@@ -283,7 +287,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
           // A lost reply can only replay this id. Even a successful
           // receipt can outlive the owner, so verify it before delivery.
           val answer = retry(
-            if (active) acquisitions.commit(id) else Result.Rejected(Rejection.Cancelled),
+            if (active) metrics.result(metrics.submitted(acquisitions.commit(id))) else Result.Rejected(Rejection.Cancelled),
             submitted = true
           )
           answer match {
@@ -291,7 +295,9 @@ private[spoonbill] final class RemoteOwnership[F[_]](
               retry {
                 active && (acquisitions.read(owner, None) match {
                   case ReadResult.Snapshot(revision, nodes) if revision >= minimum && nodes != null => true
-                  case ReadResult.Lost => lost()
+                  case ReadResult.Lost =>
+                    metrics.rejected(Rejection.Lost)
+                    lost()
                   case _ => invalidConfirmation()
                 })
               }
@@ -327,7 +333,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
       case Right(claim) => F.delayAsync {
         slot.take(claim) match {
           case Right(view) if view.live => F.map(use(view))(a => Right(a): Either[Rejection, A])
-          case Right(_) => F.pure[Either[Rejection, A]](Left(Rejection.Lost))
+          case Right(_) => F.pure[Either[Rejection, A]](Left(metrics.rejected(Rejection.Lost)))
           case Left(reason) => F.pure[Either[Rejection, A]](Left(reason))
         }
       }
@@ -339,13 +345,16 @@ private[spoonbill] final class RemoteOwnership[F[_]](
   ) {
     private val offered = Promise[Either[Rejection, Result.Claimed]]()
     private val settled = Promise[Unit]()
+    // A slot submits only one acquisition id. Its commit and cancellation
+    // can both return the refusal, even after the slot or epoch has closed.
+    private val acquisitionRefused = new AtomicBoolean()
     private var state: State = Empty
     private var manager = Option.empty[RemoteStateManager[F]]
     private val drain = new edits.Drain((now, error) => {
       // An unconfirmed deletion must not let recovery adopt the old children.
       val step = state.finish(Retention.Discard)
       val detached = publish(step, now, Some(error))
-      () => { detached.foreach(_()); perform(step.action) }
+      () => { detached.foreach(_()); performLocal(step.action) }
     })
     var lastFailure = Option.empty[Throwable]
 
@@ -380,7 +389,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
           step.action
         }
       }
-      perform(action.getOrElse(Action.Refuse(Rejection.Lost)))
+      performLocal(action.getOrElse(Action.Refuse(Rejection.Lost)))
     }
 
     // Install exactly one cell, on the caller's effect. A late continuation
@@ -398,7 +407,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
       }
       if (!accepted.contains(true)) {
         attached.retire()
-        Left(if (accepted.isEmpty) Rejection.Lost else Rejection.Expired)
+        Left(if (accepted.isEmpty) metrics.rejected(Rejection.Lost) else Rejection.Expired)
       } else Right(new View[F] {
         def cell: RemoteStateManager[F] = attached
         def live: Boolean = lease.tracks(attached)
@@ -416,7 +425,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
 
     def finish(retention: Retention): Future[Unit] = {
       require(retention != null && retention.valid)
-      perform(update(_.finish(retention)))
+      performLocal(update(_.finish(retention)))
       settled.future
     }
 
@@ -438,7 +447,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
       // admission before accepting any answer sampled at this deadline.
       publish(step, now)
       () => {
-        perform(step.action)
+        performLocal(step.action)
         // A pre-submission refusal already delivered Capacity. Only a
         // known owner being released can still have an unanswered offer.
         if (step.action.isInstanceOf[Action.Run]) offered.trySuccess(Left(Rejection.Expired))
@@ -452,6 +461,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
           lastFailure = None
           acquiring.remove(this)
           releasing.update(this, now)
+          metrics.releasesChanged(1)
           val attached = manager
           // A normal release already has a retiring caller. Signalling
           // loss during setup failure could race its error with a reload.
@@ -470,7 +480,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
         case Closed if invalid.isEmpty && views.get(page).contains(this) =>
           lastFailure = None
           acquiring.remove(this)
-          releasing.remove(this)
+          if (releasing.remove(this).isDefined) metrics.releasesChanged(-1)
           views.remove(page)
           None
         case Ready(_) =>
@@ -508,6 +518,17 @@ private[spoonbill] final class RemoteOwnership[F[_]](
     // Never interpolate a raw reply. It may contain a page key, an owner
     // or a snapshot. Only the operation and outcome kinds are diagnostic.
     private def answer(work: Request, reply: Reply, cause: Option[Throwable]): Action = {
+      // Count the worker's observation independently of which reply wins
+      // delivery. Releases can retry with a fresh id after a refusal.
+      reply match {
+        case Reply.Refused => metrics.capacityRefused()
+        case Reply.Admitted(Left(reason)) => metrics.rejected(reason)
+        case Reply.Answered(Result.Rejected(Rejection.Lost)) if work.call.releasing => ()
+        case Reply.Answered(Result.Rejected(reason)) =>
+          if (work.call.releasing || acquisitionRefused.compareAndSet(false, true)) metrics.rejected(reason)
+        case Reply.Checked(ReadResult.Lost) => metrics.rejected(Rejection.Lost)
+        case _ => ()
+      }
       def operation: String = work.call match {
         case Call.Commit(command, _) => s"${command.productPrefix} commit"
         case Call.Admit(command)     => s"${command.productPrefix} admission"
@@ -562,6 +583,15 @@ private[spoonbill] final class RemoteOwnership[F[_]](
       }
     }
 
+    // Local decisions have no worker reply to count in answer.
+    private def performLocal(action: Action): Unit = {
+      action match {
+        case Action.Refuse(reason) => metrics.rejected(reason)
+        case _ => ()
+      }
+      perform(action)
+    }
+
     private def perform(action: Action, cause: Option[Throwable] = None): Unit = action match {
       case Action.Run(request) => dispatch(request)
       case Action.FailAndRelease(request) =>
@@ -579,8 +609,8 @@ private[spoonbill] final class RemoteOwnership[F[_]](
       val store = if (work.cleanup) releases else acquisitions
       work.call match {
         case Call.Admit(change)    => Reply.Admitted(store.admit(change))
-        case Call.Commit(_, id)    => Reply.Answered(store.commit(id))
-        case Call.Cancel(_, id)    => Reply.Answered(store.cancel(id))
+        case Call.Commit(_, id)    => Reply.Answered(metrics.submitted(store.commit(id)))
+        case Call.Cancel(_, id)    => Reply.Answered(metrics.submitted(store.cancel(id)))
         case Call.Verify(claim, _) => Reply.Checked(store.read(claim.owner, Some(claim.revision)))
       }
     }
@@ -597,7 +627,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
       }
       action match {
         case Some(Action.Run(_)) => true
-        case Some(other) => perform(other); false
+        case Some(other) => performLocal(other); false
         case None => false
       }
     }

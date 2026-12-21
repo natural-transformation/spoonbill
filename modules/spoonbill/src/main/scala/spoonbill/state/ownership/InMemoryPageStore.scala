@@ -145,7 +145,7 @@ private[spoonbill] final class InMemoryPageStore[F[_]] private (
     F.delayAsync {
       current.get() match {
         case Some(lease) => run(lease)
-        case None        => F.pure[Either[Rejection, A]](Left(Rejection.Lost))
+        case None        => F.pure[Either[Rejection, A]](Left(store.metrics.rejected(Rejection.Lost)))
       }
     }
 

@@ -1848,7 +1848,7 @@ checks repeated field names, UTF-8 text and changes to the original buffer.
 6. Document repeated-id conflicts, bounded retention, lost-owner errors, lease
    renewal/outage behavior, and the remaining cross-server routing requirement.
    Publish storage metrics for expiration, stale operations, uncertain outcomes,
-   renewal failure, capacity refusal, and pending cleanup without session ids or
+   renewal failure, capacity refusal, and pending owner releases without session ids or
    serialized state.
 
 ## Verification and delivery plan
@@ -2050,16 +2050,108 @@ write across renewal. Exercise
 both restart id policies at the lease boundary.
 
 Run cancellation cases on Cats Effect 2, Cats Effect 3, Monix, and ZIO 2, including
-request context preservation. In Chromium and WebKit, test both transports for
-first claim, expired page reload, conflicting generation, short reconnect replay,
-idle retirement, restart, and a wrong-server attach. A disconnect must not call
-release. A final retirement must eventually release ownership or lose it
-through epoch expiry. Before selecting defaults, measure render latency
-and renewal write rate as view and instance counts vary independently.
-Measure contention between renewal and concurrent writes, and the time
-to reclaim all rows after one instance expires. Count owner checks,
-snapshot transfers on cold reads, admissions and commit attempts
-separately. Include queue latency when a commit needs its second attempt.
+request context preservation. The [browser cases](browser-tests.md#long-polling-that-resumes-against-the-scala-service)
+exercise long polling and WebSocket in Chromium and WebKit. The
+[two-host fixture](../modules/standalone/src/test/scala/spoonbill/state/ownership/OwnedBrowserHosts.scala)
+checks first attach, expiry, generation reuse, idle retirement and a
+wrong-host reconnect. Separate cases cover short reconnect replay and
+restart. A disconnect must leave the owner in place. Final retirement
+must release ownership or let it lapse through epoch expiry.
+
+The [storage measurements](#storage-measurements) vary view and host counts
+independently. They cover render latency, renewal rate under concurrent
+writes, reclamation after expiry and queue delay when a commit needs a
+second attempt. The benchmark counts owner checks, cold snapshot transfers,
+admissions and commit attempts separately.
+
+### Storage measurements
+
+The [benchmark](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PageStorageBenchmark.scala)
+uses a disposable loopback PostgreSQL instance and a local repository.
+Run it from the repository root.
+
+```sh
+nix develop --no-write-lock-file --command bash scripts/with-test-postgres.sh \
+  sbt --batch --supershell=false 'securityJdbc/Test/runMain spoonbill.state.ownership.jdbc.PageStorageBenchmark'
+```
+
+In a development run on 2026-12-20, each combination used three warmups
+and 20 timed renders of a serialized integer with an empty document builder.
+Times include dispatch and unpooled PostgreSQL connections. They exclude
+HTTP and application work. Each configuration has just one drain sample.
+Use the operation counts to check the protocol and repeat the timings
+on the target deployment before choosing limits.
+
+| Hosts | Live views | Local render p50 / p95 (ms) | PostgreSQL render p50 / p95 (ms) | Renewal p50 quiet / busy (ms) | Expired views / drain (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 2 | 0.191 / 0.462 | 118.0 / 142.2 | 30.1 / 74.8 | 2 / 261.9 |
+| 1 | 8 | 0.218 / 0.451 | 103.9 / 205.1 | 31.3 / 80.0 | 8 / 219.8 |
+| 2 | 2 | 0.125 / 0.312 | 94.6 / 118.1 | 34.8 / 47.3 | 1 / 44.3 |
+| 2 | 8 | 0.056 / 0.080 | 93.0 / 120.3 | 32.4 / 108.9 | 4 / 141.2 |
+
+Twelve five-second ticks on a controlled clock produced exactly twelve
+renewals per host at either view count. Busy ticks overlapped one edit
+per live view. A queued writer waited a median 0.23–0.43 ms for its first
+read in the ordinary case and 11.65–14.30 ms when the preceding commit's
+first reply was lost. In each configuration all five retries reused the
+original id.
+
+| Hosts | Views | Admissions | Commit attempts | Render checks | Owner checks | Snapshot transfers |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 2 | 99 | 104 | 100 | 48 | 2 |
+| 1 | 8 | 159 | 164 | 124 | 102 | 8 |
+| 2 | 2 | 112 | 117 | 100 | 49 | 2 |
+| 2 | 8 | 169 | 174 | 124 | 106 | 8 |
+
+Counts include setup, warmup and expiry. Only the cold reads transferred
+snapshots. Drain time covers discovery and reclamation when the first
+host expires. The benchmark drains up to four rows per batch without
+waiting for scheduled ticks. Eight expired views took two batches.
+The service schedules at most one batch per tick. All surviving views
+remained readable. Production sizing must also account for payload size,
+network and pool waits, contention and the [receipt quotas](#receipt-capacity).
+
+### Operating metrics
+
+[`Metrics.storage`](../modules/spoonbill/src/main/scala/spoonbill/Metrics.scala)
+reports page storage activity across this JVM without recording page
+ids, keys or state. Read the five [counters and one gauge](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/StorageMetrics.scala)
+independently. Retries can contribute multiple observations.
+
+| Metric | What it measures |
+| --- | --- |
+| `expirations` | Confirmed sweep transitions, including an expired owner moving to retention |
+| `staleOperations` | Operations refused as `Stale` or `Lost`, excluding successful cleanup of an already absent row or owner |
+| `uncertainOutcomes` | Indeterminate control calls and edits entering receipt reconciliation, even when a retry succeeds |
+| `renewalFailures` | Failed renewal attempts after retries and missed lease deadlines |
+| `capacityRefusals` | Explicit `Capacity` refusals, including receipt, worker queue and payload limits |
+| `pendingReleases` | Outstanding owner releases in this process until settlement or shutdown |
+
+The worker or store counts a refusal even if a render has timed out or
+the writer has cancelled. When a commit and its cancellation both read
+the same refusal, the first reader counts it once. Delivering the receipt
+to a waiting writer adds no second refusal. A retry with a new operation
+id can record a separate refusal. Retiring a view with an unresolved
+edit counts one lost receipt.
+
+Ending an epoch with live views or renders adds no stale operations by
+itself. A later request to the closed store does. An owner release that
+finds the owner gone, an abort after a sweep and a sweep that loses a race
+to another host all finish successfully. Only the winning sweep records
+the expiration. A cancellation that recovers a refused render's original
+receipt can still report a lost lease.
+
+`Expired`, `Missing`, `AlreadyOwned`, `NotFresh`, `NotRetained`, `Conflict`,
+`AlreadyActive` and `Cancelled` increment neither refusal counter. A
+reconnect to the wrong host can return `AlreadyOwned`, so use routing
+telemetry to check whether reconnects reach the host with the live view.
+
+The release gauge excludes render cancellations, aborts and rows waiting
+for a sweep. A local release leaves the gauge when its synchronous call
+returns. A rising gauge can indicate pressure on cleanup workers or
+connections. It can also drop when a host stops and the store must reclaim
+its views on expiry. Use the store's receipt to determine the outcome of
+a particular operation.
 
 ### Implementation validation in the repository Nix shell
 

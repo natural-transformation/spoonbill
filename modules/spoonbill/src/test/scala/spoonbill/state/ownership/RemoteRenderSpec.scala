@@ -59,7 +59,7 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     val primary = new Worker
     val cleanup = new Worker
     val reports = new Reports
-    val store = new InMemoryStateRepository(limits, () => storeTime)
+    val store = new InMemoryStateRepository(limits, () => storeTime, new StorageMetrics)
     val db = store.client[Future]
     class Repository extends RenderRepository {
       def limits = RemoteRenderSpec.this.limits
@@ -88,7 +88,7 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
       def renderRejection(token: RenderToken, published: Boolean) = store.renderRejection(token, published)
     }
     val lease = RemoteLease.start(new Repository, RemoteLease.Settings(Millis(10), Millis(5)), this, renew.executor,
-      nanoTime = () => start + time.millis.toNanos)
+      nanoTime = () => start + time.millis.toNanos, metrics = new StorageMetrics)
     renew.run()
     val epoch = await(lease.registration)
     val in = new Repository
@@ -120,6 +120,7 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     await(f.rendered(render)) shouldBe Left(Rejection.Capacity)
     f.primary.run()
     f.in.commands shouldBe empty
+    f.lease.metrics.capacityRefusals shouldBe 2L
     val second = f.rendered(render)
     f.primary.complete()
     await(second).isRight shouldBe true
@@ -168,7 +169,52 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     f.lease.close()
     deliver.run()
     await(result) shouldBe Left(Rejection.Lost)
+    f.lease.metrics.staleOperations shouldBe 0L
     f.cleanup.size shouldBe 0
+  }
+
+  for (expire <- List(false, true)) {
+    it should s"count a refused admission once before delivery (expired=$expire)" in {
+      val f = new Fixture
+      val replies = new Worker
+      val full = new f.Repository {
+        override def admit(command: Command) = {
+          if (expire) {
+            f.time = 40
+            f.lease.current shouldBe Some(f.epoch)
+          }
+          Left(Rejection.Capacity)
+        }
+      }
+      val result = f.rendered(f.open(full, effect = deliverOn(replies)))
+      f.primary.run()
+      f.lease.metrics.capacityRefusals shouldBe 1L
+      replies.run()
+      await(result) shouldBe Left(if (expire) Rejection.Expired else Rejection.Capacity)
+      f.lease.metrics.capacityRefusals shouldBe 1L
+    }
+
+    it should s"count a stale reservation once even after its abort (expired=$expire)" in {
+      val f = new Fixture
+      val stale = new f.Repository {
+        override def renderRejection(token: RenderToken, published: Boolean) = {
+          f.storeTime = this.limits.renderFor.value
+          await(f.store.sweep[Future](1)) shouldBe 1
+          if (expire) {
+            f.time = 40
+            f.lease.current shouldBe Some(f.epoch)
+          }
+          super.renderRejection(token, published)
+        }
+      }
+      val result = f.rendered(f.open(stale))
+      f.primary.run()
+      await(result) shouldBe Left(if (expire) Rejection.Expired else Rejection.Stale)
+      f.lease.metrics.staleOperations shouldBe 1L
+      f.cleanup.run()
+      f.out.resolve(f.out.commits.head) shouldBe Rejected(Rejection.Stale)
+      StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(stale = 1)
+    }
   }
 
   it should "count a paused loader against the active limit even with an empty worker queue" in {
@@ -208,8 +254,10 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     f.cleanup.run()
     f.out.commands shouldBe Vector(Abort(token))
     f.out.resolve(f.out.commits.head) shouldBe Released
+    f.lease.metrics.staleOperations shouldBe 0L
     loaded.success(1.toByte)
     await(result) shouldBe Left(Rejection.Lost)
+    f.lease.metrics.staleOperations shouldBe 1L // A new check after shutdown.
   }
 
   it should "copy encoded bytes before the builder reuses the array" in {
@@ -281,6 +329,7 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     f.cleanup.run()
     f.in.commands shouldBe Vector(Reserve(f.epoch, pageKey))
     f.out.commands shouldBe empty
+    f.lease.metrics.capacityRefusals shouldBe 2L
     f.storeTime = 50
     f.cleanup.refuse = false
     f.tick()
@@ -298,6 +347,7 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     await(f.store.sweep[Future](1)) shouldBe 1
     val next = f.freshPage("page")
     f.cleanup.run()
+    StorageCounts.read(f.lease.metrics) shouldBe StorageCounts()
     f.store.acquire(Claim(f.epoch, next, Retention.Discard)) shouldBe a[Claimed]
   }
 
@@ -310,6 +360,7 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     f.primary.run()
     f.primary.run()
     await(oversized) shouldBe Left(Rejection.Capacity)
+    f.lease.metrics.capacityRefusals shouldBe 1L
     f.cleanup.run()
     val broken = render.renderLoaded[Byte, Unit](pageKey, fresh)(Future.successful(1.toByte))((_, _) => throw boom)
     (1 to 3).foreach(_ => f.primary.run())
@@ -331,9 +382,13 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
         id
       }
     }
-    val result = f.rendered(f.open(closing))
+    val render = f.open(closing)
+    val result = f.rendered(render)
     f.primary.run()
     await(result) shouldBe Left(Rejection.Lost)
+    f.lease.metrics.staleOperations shouldBe 0L
+    await(f.rendered(render)) shouldBe Left(Rejection.Lost)
+    f.lease.metrics.staleOperations shouldBe 1L
     closing.commits shouldBe empty
     f.cleanup.size shouldBe 0
   }
@@ -349,6 +404,7 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     await(result.failed) should be theSameInstanceAs error
     f.cleanup.run()
     lost.commits shouldBe Vector.fill(2)(lost.commits.head)
+    StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(uncertain = 2)
     f.out.cancellations shouldBe Vector(lost.commits.head)
     f.out.commands shouldBe Vector(Abort(lost.resolve(lost.commits.head).asInstanceOf[Reserved].render))
     f.freshPage("page").generation shouldBe 2L
@@ -399,7 +455,55 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     await(result) shouldBe Left(Rejection.Expired)
     attempts shouldBe 2
     late.resolve(late.commits.last) shouldBe Rejected(Rejection.Stale)
+    f.lease.metrics.staleOperations shouldBe 1L
     f.lease.current shouldBe Some(f.epoch)
+  }
+
+  for (phase <- List("reserve", "publish")) {
+    it should s"count a $phase refused at lease expiry once even when shutdown cancels it" in {
+      val f = new Fixture
+      f.storeTime = 90
+      val late = new f.Repository {
+        override def commit(id: OperationId): Result = {
+          if (phase == "reserve" || commands.last.isInstanceOf[Publish]) f.storeTime = 100
+          super.commit(id)
+        }
+      }
+      val result = f.rendered(f.open(late))
+      if (phase == "reserve") f.primary.run() else f.primary.complete()
+      await(result) shouldBe Left(Rejection.Lost)
+      f.lease.current shouldBe None
+      late.resolve(late.commits.last) shouldBe Rejected(Rejection.Lost)
+      StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(stale = 1)
+      f.cleanup.run()
+      f.out.cancellations shouldBe Vector(late.commits.last)
+      StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(stale = 1)
+    }
+  }
+
+  for (cancelFirst <- List(false, true)) {
+    it should s"count a full store once when the render deadline races its reply (cancel first=$cancelFirst)" in {
+      val f = new Fixture
+      (1 to limits.unclaimed).foreach(i => f.freshPage(s"full-$i"))
+      val slow = new f.Repository {
+        override def commit(id: OperationId): Result = {
+          val receipt = super.commit(id)
+          f.time = 40
+          f.lease.current // Close the render before its worker sees the reply.
+          if (cancelFirst) f.cleanup.run()
+          receipt
+        }
+      }
+      val result = f.rendered(f.open(slow))
+      f.primary.run()
+      await(result) shouldBe Left(Rejection.Expired)
+      slow.resolve(slow.commits.head) shouldBe Rejected(Rejection.Capacity)
+      StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(capacity = 1)
+      if (!cancelFirst) f.cleanup.run()
+      f.out.cancellations shouldBe slow.commits
+      StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(capacity = 1)
+      f.lease.close()
+    }
   }
 
   for (fromCleanup <- List(false, true)) {
@@ -420,11 +524,11 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
       f.primary.run()
       delayed.resolve(delayed.commits.head) shouldBe Rejected(Rejection.Lost)
       await(result) shouldBe Left(Rejection.Expired)
-      if (fromCleanup) {
-        f.lease.current shouldBe Some(f.epoch)
-        f.cleanup.run()
-      }
+      f.lease.current shouldBe (if (fromCleanup) Some(f.epoch) else None)
+      f.cleanup.run()
+      f.out.cancellations shouldBe delayed.commits
       f.lease.current shouldBe None
+      StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(stale = 1, uncertain = if (fromCleanup) 1 else 0)
     }
   }
 
@@ -466,6 +570,7 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     f.storeTime = 10
     f.cleanup.refuse = true
     f.tick()
+    f.lease.metrics.capacityRefusals shouldBe 1L
     f.cleanup.refuse = false
     f.tick()
     f.tick()
@@ -474,10 +579,55 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     f.out.scans shouldBe empty
     f.cleanup.run()
     f.out.scans shouldBe Vector(1)
+    f.lease.metrics.expirations shouldBe 1L
     await(f.db.expiredCandidates(2)).size shouldBe 1
     f.tick()
     f.cleanup.run()
+    f.lease.metrics.expirations shouldBe 2L
     await(f.db.expiredCandidates(2)) shouldBe empty
+  }
+
+  it should "credit only the host that expired the listed rows first" in {
+    val f = new Fixture
+    val raced = new f.Repository {
+      override def expiredCandidates(limit: Int): List[ExpiryCandidate] = {
+        val hints = super.expiredCandidates(limit)
+        await(f.store.sweep[Future](limit))
+        hints
+      }
+    }
+    f.open(retire = raced)
+    f.freshPage("a")
+    f.freshPage("b")
+    f.storeTime = fresh.value
+    f.tick()
+    f.cleanup.run()
+    raced.commits.map(raced.resolve) shouldBe Vector.fill(2)(Rejected(Rejection.Stale))
+    StorageCounts.read(f.store.metrics) shouldBe StorageCounts(expirations = 2)
+    StorageCounts.read(f.lease.metrics) shouldBe StorageCounts()
+  }
+
+  for ((failure, answer, expected) <- List(
+    ("refused admission", None, StorageCounts(capacity = 1)),
+    ("refused commit", Some(Rejected(Rejection.Capacity)), StorageCounts(capacity = 1)),
+    ("pending commit", Some(Pending), StorageCounts(uncertain = 1)),
+    ("unknown commit", Some(Unknown), StorageCounts(uncertain = 1))
+  )) {
+    it should s"count a cleanup failure without reporting expiry ($failure)" in {
+      val f = new Fixture
+      val failing = new f.Repository {
+        override def admit(command: Command) =
+          if (answer.isEmpty) Left(Rejection.Capacity) else super.admit(command)
+        override def commit(id: OperationId): Result = answer.get
+      }
+      f.open(retire = failing)
+      f.freshPage("a")
+      f.storeTime = fresh.value
+      f.tick()
+      f.cleanup.run()
+      await(f.db.expiredCandidates(1)).size shouldBe 1
+      StorageCounts.read(f.lease.metrics) shouldBe expected
+    }
   }
 
   it should "skip a tick during a running sweep and allow the next tick after completion" in {

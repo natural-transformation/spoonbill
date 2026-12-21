@@ -53,6 +53,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     val acquire = new Worker
     val release = new Worker
     @volatile var now = 0L
+    @volatile var clock: () => Long = () => now
     var tick: () => Unit = () => fail("Missing tick")
     def every(period: Millis)(run: () => Unit): () => Unit = {
       tick = run
@@ -88,7 +89,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       }
     }
     val lease = RemoteLease.start(control, RemoteLease.Settings(Millis(15), Millis(5)), this, renew.executor,
-      nanoTime = () => start + now.millis.toNanos)
+      nanoTime = () => start + clock().millis.toNanos, metrics = new StorageMetrics)
     renew.run()
     val epoch = await(lease.registration)
     val settings = RemoteOwnership.Settings(max, 1, Millis(40), Millis(50))
@@ -132,12 +133,14 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     val early = f.observe(views, page)
     await(early.release())
     await(early.acquire()) shouldBe Left(Rejection.Lost)
+    StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(stale = 1)
     f.acquire.size shouldBe 0
     val first = f.observe(views, page)
     val delayed = f.observe(views, page)
     first.recovering shouldBe false
     val manager = f.run(first.acquire()).toOption.get
     await(first.acquire()) shouldBe Left(Rejection.Lost)
+    StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(stale = 2)
     await(first.confirmReconstruction()) shouldBe false
     await(manager.write[Byte](Id.TopLevel, 7)(using b => Array(b)))
     await(first.release())
@@ -203,6 +206,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     val manager = f.run(guard.acquire(reconstruct = true)).toOption.get
     await(manager.write[Byte](Id.TopLevel, 8)(using b => Array(b)))
     f.run(guard.confirmReconstruction()) shouldBe true
+    StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(uncertain = 1)
     await(guard.confirmReconstruction()) shouldBe false
     in.commands.count(_.isInstanceOf[Confirm]) shouldBe 1
     in.commits.takeRight(2) shouldBe Vector.fill(2)(in.commits.last)
@@ -215,6 +219,30 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     await(recovered.release())
     f.release.run()
     f.lease.close()
+  }
+
+  for ((phase, reply, expected) <- List(
+    ("admission", Rejected(Rejection.Capacity), StorageCounts(capacity = 1)),
+    ("commit", Rejected(Rejection.Stale), StorageCounts(stale = 1)),
+    ("commit", Pending, StorageCounts(uncertain = 1)),
+    ("commit", Unknown, StorageCounts(uncertain = 1))
+  )) {
+    it should s"count a refused confirmation once at $phase ($reply)" in {
+      val f = new Fixture(namespace = Namespace.Guarded)
+      val in = new f.Repository {
+        override def admit(command: Command) =
+          if (phase == "admission" && command.isInstanceOf[Confirm]) Left(Rejection.Capacity) else super.admit(command)
+        override def commit(id: OperationId) =
+          if (commands.last.isInstanceOf[Confirm]) reply else super.commit(id)
+      }
+      val guard = f.observe(f.open(in), f.fresh())
+      f.run(guard.acquire(reconstruct = true)).isRight shouldBe true
+      f.run(guard.confirmReconstruction()) shouldBe false
+      await(guard.release())
+      f.release.run()
+      StorageCounts.read(f.lease.metrics) shouldBe expected
+      f.lease.close()
+    }
   }
 
   for (phase <- List("admission", "commit", "read")) {
@@ -259,9 +287,12 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     val guard = f.observe(f.open(in), f.fresh())
     f.run(guard.acquire(reconstruct = true)).isRight shouldBe true
     f.run(guard.confirmReconstruction()) shouldBe false
+    f.lease.metrics.staleOperations shouldBe 1L
     await(guard.live) shouldBe false
     await(guard.release())
     f.release.run()
+    // The release confirms the owner is gone without a second refusal.
+    StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(stale = 1)
     f.lease.close()
   }
 
@@ -313,6 +344,25 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     f.release.run()
     f.lease.current shouldBe Some(f.epoch)
     f.lease.close()
+  }
+
+  it should "count a full observation queue and a refused worker once each" in {
+    val f = new Fixture(max = 1, namespace = Namespace.Guarded)
+    val views = f.open()
+    val page = f.fresh()
+    val first = views.guarded(page, keep)
+    val queued = f.acquire.take()
+    await(views.guarded(page, keep)) shouldBe None
+    f.lease.metrics.capacityRefusals shouldBe 1L
+    queued.run()
+    await(first).isDefined shouldBe true
+    f.acquire.refuse = true
+    await(views.guarded(page, keep)) shouldBe None
+    f.acquire.run()
+    f.lease.metrics.capacityRefusals shouldBe 2L
+    f.lease.close()
+    await(views.guarded(page, keep)) shouldBe None
+    f.lease.metrics.capacityRefusals shouldBe 2L
   }
 
   it should "wake an observation on shutdown and prevent its queued store read" in {
@@ -423,7 +473,12 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
         answer
       }
     }
-    val result = f.open(in).attach(f.fresh(), setup)(_ => fail("late reply entered setup"))
+    val out = new f.Repository {
+      private var first = true
+      override def cancel(id: OperationId) =
+        if (first) { first = false; Pending } else super.cancel(id)
+    }
+    val result = f.open(in, out).attach(f.fresh(), setup)(_ => fail("late reply entered setup"))
     val running = Future(f.acquire.run())(ExecutionContext.global)
     try {
       val owner = await(committed.future)
@@ -432,13 +487,69 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       await(result) shouldBe Left(Rejection.Cancelled)
       f.db.active(owner) shouldBe true
       f.release.run()
-      f.writes.commands shouldBe Vector(Release(owner, Discard))
+      StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(uncertain = 1)
+      f.tick()
+      f.release.run()
+      out.commands shouldBe Vector(Release(owner, Discard))
       f.db.active(owner) shouldBe false
     } finally {
       resume.success(())
       await(running)
       f.lease.close()
     }
+  }
+
+  for (order <- List("cancel first", "commit first", "commit reply lost")) {
+    it should s"count the stale claim of a cancelled attach once ($order)" in {
+      val f = new Fixture()
+      val page = f.fresh()
+      f.storeTime = 50
+      await(f.db.sweep[Future](1)) shouldBe 1
+      f.fresh().generation should be > page.generation
+      val cancelSetup = Promise[() => Future[Unit]]()
+      val setup = new PageStore.Setup[Future] {
+        def begin(stop: () => Future[Unit]): Boolean = cancelSetup.trySuccess(stop)
+        def lost(): Unit = fail("unexpected loss")
+      }
+      var beforeReply = 0L
+      val in = new f.Repository {
+        override def commit(id: OperationId): Result = {
+          val receipt = super.commit(id)
+          await(await(cancelSetup.future)())
+          if (order == "commit reply lost") throw new java.io.IOException("no reply")
+          if (order == "cancel first") f.release.run()
+          beforeReply = f.lease.metrics.staleOperations
+          receipt
+        }
+      }
+      val result = f.open(in).attach(page, setup)(_ => fail("stale claim entered setup"))
+      f.acquire.run()
+      await(result) shouldBe Left(Rejection.Cancelled)
+      in.resolve(in.commits.head) shouldBe Rejected(Rejection.Stale)
+      beforeReply shouldBe (if (order == "cancel first") 1L else 0L)
+      if (order != "cancel first") f.release.run()
+      StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(stale = 1,
+        uncertain = if (order == "commit reply lost") 1 else 0)
+      f.lease.close()
+    }
+  }
+
+  it should "count a claim refused for lease loss and fence the epoch" in {
+    val f = new Fixture()
+    f.storeTime = 90
+    val late = new f.Repository {
+      override def commit(id: OperationId): Result = {
+        f.storeTime = 100
+        super.commit(id)
+      }
+    }
+    val scope = new f.Scope(f.open(late), f.fresh())
+    f.acquire.run()
+    late.resolve(late.commits.head) shouldBe Rejected(Rejection.Lost)
+    await(scope.result) shouldBe Left(Rejection.Lost)
+    lost(f.lease.termination)
+    f.lease.current shouldBe None
+    StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(stale = 1)
   }
 
   "Ownership budgets" should "allow two ticks and fit inside each receipt window" in {
@@ -450,6 +561,33 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     }
     f.open(config = f.settings.copy(acquireWithin = Millis(31), releaseWithin = Millis(90)))
     f.lease.close()
+  }
+
+  for (reason <- List(Rejection.Lost, Rejection.Stale, Rejection.Capacity); automatic <- List(false, true)) {
+    "A reconciled edit" should s"count a $reason receipt once (automatic=$automatic)" in {
+      val f = new Fixture()
+      val pages = new StateRepository[Future] {
+        export f.client.{limits, admit, read, resolve, expiredCandidates}
+        def commit(id: OperationId): Future[Result] = Future.successful(Pending)
+        def cancel(id: OperationId): Future[Result] = Future.successful(Rejected(reason))
+      }
+      if (automatic) {
+        val scope = new f.Scope(f.open(pages = pages), f.fresh())
+        f.acquire.run()
+        val edit = scope.view.cell.manager.delete(Id.TopLevel)
+        intercept[StateRepository.Rejected](await(edit)).reason shouldBe reason
+        scope.finish()
+        f.release.run()
+      } else {
+        val claim = f.db.acquire(Claim(f.epoch, f.fresh(), Discard)).asInstanceOf[Claimed]
+        val cell = new RemoteStateManager[Future](pages, claim, 1, Some(f.lease))
+        val pending = intercept[RemoteStateManager.Uncertain](await(cell.manager.delete(Id.TopLevel)))
+        await(cell.reconcile(pending.operation)) shouldBe Rejected(reason)
+      }
+      StorageCounts.read(f.lease.metrics) shouldBe (if (reason == Rejection.Capacity)
+        StorageCounts(uncertain = 1, capacity = 1) else StorageCounts(uncertain = 1, stale = 1))
+      f.lease.close()
+    }
   }
 
   for (applied <- List(true, false)) {
@@ -478,11 +616,14 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       val queued = cell.manager.write[Byte](Id("1_2"), 3)(using b => Array(b))
       List(edit, render, queued).foreach(_.isCompleted shouldBe false)
       intercept[StateRepository.Rejected](await(cell.manager.delete(Id.TopLevel))).reason shouldBe Rejection.Capacity
+      f.lease.metrics.capacityRefusals shouldBe 1L
+      f.lease.metrics.uncertainOutcomes shouldBe 1L
       reply.success(await(f.client.cancel(id)))
       if (applied) await(edit)
       else intercept[StateRepository.Rejected](await(edit)).reason shouldBe Rejection.Cancelled
       await(render).apply[Byte](Id.TopLevel)(using _.headOption) shouldBe Some(if (applied) 2.toByte else 1.toByte)
       await(queued)
+      f.lease.metrics.uncertainOutcomes shouldBe 1L
       await(cell.manager.read[Byte](Id("1_2"))(using _.headOption)) shouldBe Some(3.toByte)
       scope.finish()
       f.release.run()
@@ -538,6 +679,8 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       val cause = await(stopped.future)
       if (phase == "delete" || phase == "receipt") cause shouldBe a[TimeoutException]
       await(pending.failed)
+      if (phase == "receipt") f.lease.metrics.staleOperations shouldBe 1L
+      if (phase == "overflow") StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(capacity = 1, pending = 1)
       f.release.run()
       f.writes.commands shouldBe Vector(Release(bad.view.cell.owner, Discard))
       resume.success(Changed(2))
@@ -593,6 +736,39 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     f.lease.close()
   }
 
+  private def deliverOn(worker: Worker): Effect[Future] =
+    new Effect[Future] {
+      export Effect.futureEffect.{blocking, delay, fail, flatMap, fork, fromTry, map, never, promiseF, pure,
+        recover, recoverF, run, runAsync, sequence, start, toFuture, uncancelable, unit}
+      def promise[A](register: Effect.Promise[A] => Unit): Future[A] =
+        Effect.futureEffect.promise[A](resume => register(answer => worker.executor.execute(() => resume(answer))))
+    }
+
+  "A reconciled write" should "count retirement after settlement but before delivery once" in {
+    val f = new Fixture()
+    val replies = new Worker
+    val pages = new StateRepository[Future] {
+      export f.client.{limits, admit, read, resolve, expiredCandidates, cancel}
+      def commit(id: OperationId): Future[Result] = {
+        await(f.client.commit(id)) shouldBe Changed(2)
+        Future.failed(new java.io.IOException("no reply"))
+      }
+    }
+    val scope = new f.Scope(f.open(effect = deliverOn(replies), pages = pages), f.fresh())
+    f.acquire.run()
+    replies.run() // Claim.
+    val edit = scope.view.cell.manager.write[Byte](Id.TopLevel, 2)(using b => Array(b))
+    replies.run() // Edit turn.
+    val receipt = replies.take()
+    scope.finish()
+    f.release.run()
+    StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(uncertain = 1)
+    receipt.run()
+    lost(edit)
+    StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(uncertain = 1, stale = 1)
+    f.lease.close()
+  }
+
   private def observedBy(observers: Worker): Effect[Future] =
     new Effect[Future] {
       export Effect.futureEffect.{blocking, delay, fail, flatMap, fork, fromTry, map, never, promise, promiseF, pure,
@@ -626,6 +802,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     observers.run()
     val id = cell.uncertain.get
     intercept[StateRepository.Rejected](await(cell.reconcile(id))).reason shouldBe Rejection.Stale
+    f.lease.metrics.staleOperations shouldBe 1L
     ids.size() shouldBe 1
     f.now = 15
     f.tick()
@@ -640,6 +817,24 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     scope.finish()
     f.release.run()
     f.lease.close()
+  }
+
+  for (ending <- List("release", "shutdown")) {
+    "A component drain" should s"count a new edit refused after $ending exactly once" in {
+      val f = new Fixture()
+      val scope = new f.Scope(f.open(), f.fresh())
+      f.acquire.run()
+      val drain = scope.view.cell.attachedManager.componentEdits.get
+      if (ending == "shutdown") f.lease.close()
+      scope.finish()
+      if (ending == "release") f.release.run()
+      f.lease.metrics.staleOperations shouldBe 0L
+      val result = Promise[Unit]()
+      drain.enqueue(fail("ran a retired edit"), deleting = false)(r => result.complete(r.toTry))
+      lost(result.future)
+      f.lease.metrics.staleOperations shouldBe 1L
+      f.lease.close()
+    }
   }
 
   "A component baseline" should "allow a later load after a codec failure and recheck the guard on each job" in {
@@ -811,6 +1006,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     val f = new Fixture()
     val page = f.fresh().copy(store = StoreId(new java.util.UUID(0, 0)))
     await(f.open().claim(page, Discard)(_ => fail("foreign page"))) shouldBe Left(Rejection.Stale)
+    f.lease.metrics.staleOperations shouldBe 1L
     f.acquire.size shouldBe 0
     f.lease.current shouldBe Some(f.epoch)
     f.lease.close()
@@ -856,6 +1052,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       }
       val views = if (phase == "claim") f.open(in = broken) else f.open(out = broken)
       val scope = new f.Scope(views, f.fresh())
+      f.tick() // A renewal is queued, but the ownership call stops the epoch first.
       f.acquire.run()
       if (phase == "claim") await(scope.result) shouldBe Left(Rejection.Lost)
       else {
@@ -866,6 +1063,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       }
       await(f.lease.termination.failed) shouldBe error
       f.lease.current shouldBe None
+      f.lease.metrics.renewalFailures shouldBe 0L
       broken.commands should have size 1
     }
   }
@@ -937,6 +1135,10 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     val error = new CallError(invalidatesLease = true)
     await(manager.read[Byte](Id.TopLevel)(using _ => throw error).failed) should be theSameInstanceAs error
     await(manager.write[Byte](Id.TopLevel, 2)(using _ => throw error).failed) should be theSameInstanceAs error
+    StorageCounts.read(f.lease.metrics) shouldBe StorageCounts()
+    val oversized = manager.write[Byte](Id.TopLevel, 2)(using _ => new Array[Byte](f.limits.bytesPerPage + 1))
+    intercept[StateRepository.Rejected](await(oversized)).reason shouldBe Rejection.Capacity
+    StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(capacity = 1)
     await(manager.read[Byte](Id.TopLevel)(using _.headOption)) shouldBe Some(1.toByte)
     scope.view.live shouldBe true
     scope.finish()
@@ -1071,6 +1273,48 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     f.lease.close()
   }
 
+  it should "count a lost verification reply after setup expiry has released the owner" in {
+    val f = new Fixture()
+    val in = new f.Repository {
+      override def read(owner: Owner, revision: Option[Long]) = {
+        f.now = 40
+        f.lease.current shouldBe Some(f.epoch)
+        f.release.run()
+        super.read(owner, revision)
+      }
+    }
+    val scope = new f.Scope(f.open(in), f.fresh())
+    f.acquire.run()
+    await(scope.result) shouldBe Left(Rejection.Expired)
+    StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(stale = 1)
+    f.lease.close()
+  }
+
+  for (phase <- List("before take", "claim", "guard")) {
+    it should s"count the lost view once when the lease expires during handoff ($phase)" in {
+      val guarded = phase == "guard"
+      val f = new Fixture(namespace = if (guarded) Namespace.Guarded else Namespace.Unguarded)
+      val replies = new Worker
+      val views = f.open(effect = deliverOn(replies))
+      val page = f.fresh()
+      val task = if (guarded) {
+        val handle = views.guarded(page, keep)
+        f.acquire.run()
+        replies.run()
+        await(handle).get.acquire()
+      } else views.claim(page, keep)(_ => fail("late handoff entered setup"))
+      f.acquire.run()
+      // The first two lease checks register the cell and accept the offer.
+      // Expire before either check, or on the last check before use.
+      var liveChecks = if (phase == "before take") 0 else 2
+      f.clock = () => if (liveChecks == 0) 95L else { liveChecks -= 1; 0L }
+      replies.run()
+      await(task) shouldBe Left(Rejection.Lost)
+      StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(stale = 1, renewalsFailed = 1)
+      f.lease.close()
+    }
+  }
+
   it should "release the exact token on failed verification or a thrown setup" in {
     for (verify <- List(true, false)) {
       val f = new Fixture()
@@ -1095,6 +1339,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     val page = f.fresh()
     f.acquire.refuse = true
     await(views.claim(page, Discard)(_ => fail("refused"))) shouldBe Left(Rejection.Capacity)
+    f.lease.metrics.capacityRefusals shouldBe 1L
     f.acquire.refuse = false
     val scope = new f.Scope(views, page)
     f.acquire.run()
@@ -1104,6 +1349,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     val released = scope.view.release(Discard)
     f.release.run()
     f.writes.commands shouldBe empty
+    f.lease.metrics.capacityRefusals shouldBe 2L
     f.release.refuse = false
     f.now = 20
     f.tick()
@@ -1160,9 +1406,13 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     f.acquire.run()
     val waiting = first.view.release(keep)
     f.release.run()
+    f.lease.metrics.capacityRefusals shouldBe 1L
+    f.lease.metrics.pendingReleases shouldBe 1L
     val done = second.view.release(Discard)
+    f.lease.metrics.pendingReleases shouldBe 2L
     f.release.run()
     await(done)
+    f.lease.metrics.pendingReleases shouldBe 1L
     waiting.isCompleted shouldBe false
     f.release.size shouldBe 0
     attempts shouldBe 2
@@ -1171,8 +1421,34 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     f.release.run()
     await(waiting)
     out.commands shouldBe Vector(Release(second.view.cell.owner, Discard), Release(first.view.cell.owner, keep))
+    f.lease.metrics.pendingReleases shouldBe 0L
     first.finish()
     second.finish()
+    f.lease.close()
+  }
+
+  it should "count two capacity refusals for distinct release ids on the same view" in {
+    val f = new Fixture()
+    val out = new f.Repository {
+      override def commit(id: OperationId): Result =
+        if (commits.size < 2) {
+          commits :+= id
+          Rejected(Rejection.Capacity)
+        } else super.commit(id)
+    }
+    val scope = new f.Scope(f.open(out = out), f.fresh())
+    f.acquire.run()
+    val released = scope.view.release(Discard)
+    f.release.run()
+    for (time <- List(15L, 30L)) {
+      f.now = time
+      f.tick()
+      f.release.run()
+    }
+    await(released)
+    out.commits.distinct should have size 3
+    StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(capacity = 2)
+    scope.finish()
     f.lease.close()
   }
 
@@ -1200,6 +1476,8 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     }
     out.commands should have size 1
     out.commits should have size 4
+    f.lease.metrics.uncertainOutcomes shouldBe 4L
+    f.lease.metrics.pendingReleases shouldBe 1L
     f.now = 49
     f.lease.current shouldBe Some(f.epoch)
     f.now = 50
@@ -1210,9 +1488,11 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     error.getCause shouldBe a[TimeoutException]
     error.getCause.getMessage should include("release")
     error.getCause.getCause shouldBe failure
+    f.lease.metrics.renewalFailures shouldBe 0L
     f.release.run()
     out.commits should have size 4
     scope.finish()
+    f.lease.metrics.pendingReleases shouldBe 0L
   }
 
   for (reason <- List("Capacity", "Pending", "Unknown", "dispatch", "late failure")) {
@@ -1282,6 +1562,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     val error = intercept[StateRepository.Rejected](await(f.lease.termination))
     error.getCause.getMessage shouldBe "Release commit returned Rejected(Stale)"
     error.getCause.getCause.asInstanceOf[StateRepository.Rejected].reason shouldBe Rejection.Stale
+    StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(stale = 1)
     scope.finish()
   }
 
@@ -1351,6 +1632,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       val scope = new f.Scope(f.open(in), page)
       f.acquire.run()
       await(scope.result) shouldBe Left(Rejection.Expired)
+      StorageCounts.read(f.lease.metrics) shouldBe StorageCounts()
       in.commits should have size 1
       val next = f.db.acquire(Claim(f.epoch, page, Discard))
       if (pageExpired) next shouldBe Rejected(Rejection.Expired)

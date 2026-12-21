@@ -95,9 +95,12 @@ private[ownership] final class RemoteEdits[F[_]](
       def refuse(error: Throwable): Unit = async(complete(Left(error)))
       val action = lease.within { (_, now) =>
         closed match {
+          case Some(lost: StateRepository.Rejected) if lost.reason == Rejection.Lost =>
+            lease.metrics.rejected(lost.reason)
+            () => refuse(lost)
           case Some(error) => () => refuse(error)
           case None if jobs.size >= maximum =>
-            val full = new StateRepository.Rejected(Rejection.Capacity)
+            val full = new StateRepository.Rejected(lease.metrics.rejected(Rejection.Capacity))
             val stop = if (deleting) fence(now, full) else () => ()
             () => { stop(); refuse(full) }
           case None =>
@@ -105,7 +108,7 @@ private[ownership] final class RemoteEdits[F[_]](
             if (jobs.size == 1) schedule(job, now) else () => ()
         }
       }
-      action.fold(refuse(new StateRepository.Rejected(Rejection.Lost)))(_())
+      action.fold(refuse(new StateRepository.Rejected(lease.metrics.rejected(Rejection.Lost))))(_())
     }
 
     private def schedule(job: Job, now: Long): () => Unit = {
