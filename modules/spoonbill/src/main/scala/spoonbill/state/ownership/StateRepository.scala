@@ -86,7 +86,24 @@ object StateRepository {
   final class DispatchRejected(cause: Throwable)
       extends java.util.concurrent.RejectedExecutionException("State worker rejected dispatch", cause)
 
-  final class Rejected(val reason: Rejection) extends RuntimeException(s"State operation rejected: $reason")
+  final class Rejected private[StateRepository] (
+    val reason: Rejection,
+    @transient private[StateRepository] val source: OwnerRefusals
+  ) extends RuntimeException(s"State operation rejected: $reason") {
+    def this(reason: Rejection) = this(reason, null)
+  }
+
+  // An application, codec or another view can fail with the same public
+  // rejection. Only the original owner can recognize its own loss. The
+  // marker retains neither the view nor the store in a caller's exception.
+  private[spoonbill] final class OwnerRefusals {
+    def reject(reason: Rejection): Rejected = new Rejected(reason, this)
+    def lost(error: Throwable): Boolean = error match {
+      case refusal: Rejected => refusal.reason == Rejection.Lost && (this eq refusal.source)
+      case _                 => false
+    }
+  }
+
   final class UnreadableComponentState extends IllegalStateException("Cannot read stored component state")
 
   private[ownership] def decode[T: StateDeserializer](nodes: Nodes, node: Id, requireRoot: Boolean): Option[T] = {

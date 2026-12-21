@@ -42,6 +42,7 @@ private[ownership] abstract class ProjectedStateManager[F[_]: Effect](maximum: I
 private[ownership] final class RemoteProjectedManager[F[_]](
   lease: RemoteLease, cell: RemoteStateManager[F], maximum: Int
 )(using F: Effect[F]) extends ProjectedStateManager[F](maximum, lease.metrics) {
+  override private[spoonbill] def lostOwner(error: Throwable): Boolean = cell.refusals.lost(error)
   override private[spoonbill] def componentEdits = cell.manager.componentEdits
 
   // Validate the marker without decoding it. A shutdown or exact release

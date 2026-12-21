@@ -1412,6 +1412,15 @@ extension error. A remote epoch failure still produces one service error.
 Failures from the extension's own callbacks keep their usual reporting,
 even when the callback encounters a lost owner during shutdown.
 
+The store can fence a view before its shutdown notification arrives.
+Queued transitions, renders, timers and browser input can reach the
+owner check during that interval. The runtime skips the extra error
+report when the view's own check or state manager refuses the work with
+`Lost`. Failed input still closes a resumable view, and `transitionForce`
+still returns the refusal to its caller. An application throwing
+`StateRepository.Rejected(Lost)`, a refusal from another view and a
+capacity failure still produce their usual reports.
+
 ### Remote page service
 
 The private `ManagedPageService.openRemote` factory builds one

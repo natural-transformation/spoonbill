@@ -200,6 +200,11 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers {
     await(view.live) shouldBe true
     val edit = view.attachedManager.write(avocet.Id.TopLevel, 8)
     intercept[StateRepository.Rejected](await(edit)).reason shouldBe Rejection.Capacity
+    val browser = attach.service.ownedApps(attach.page)._2.topLevelComponentInstance.browserAccess
+    await(browser.transition(_ + 1))
+    intercept[StateRepository.Rejected](await(browser.transitionForce(_ + 1))).reason shouldBe Rejection.Capacity
+    attach.reports.errors.map(_._1) shouldBe Vector("Transition failed")
+    attach.reports.errors.head._2.asInstanceOf[StateRepository.Rejected].reason shouldBe Rejection.Capacity
     await(view.attachedManager.read[Int](avocet.Id.TopLevel)) shouldBe Some(7)
     await(start.release())
     await(released.future) shouldBe Result.Released
@@ -243,15 +248,19 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers {
     val release = Command.Release(await(observed.future), Retention.Discard)
     await(f.client.commit(await(f.client.admit(release)).toOption.get)) shouldBe Result.Released
     val stale = owner.view.attachedManager.write(avocet.Id.TopLevel, 8)
-    intercept[StateRepository.Rejected](await(stale)).reason shouldBe Rejection.Lost
+    val failure = intercept[StateRepository.Rejected](await(stale))
+    failure.reason shouldBe Rejection.Lost
     // Both the loss notification and application observer are still queued.
     apps.contains(attach.page) shouldBe true
     await(attach.service.getApp(target)) shouldBe None
     callbacks.deliver()
     await(attach.input.cancelSignal)
     val access = apps(sibling)._2.topLevelComponentInstance.browserAccess
+    // Even a genuine refusal from another page is an application error here.
+    await(access.transition(_ => throw failure))
     await(access.transitionForce(_ + 1))
     await(access.state) shouldBe 8
+    attach.reports.errors should contain("Transition failed" -> failure)
     attach.pages.close()
     await(attach.pages.termination)
     callbacks.deliver()
@@ -264,6 +273,16 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers {
       await(attach.result) shouldBe a[SessionStart.Owned[?]]
       attach.sibling()
       attach.service.ownedApps.size shouldBe 2
+      val browser = attach.service.ownedApps(attach.page)._2.topLevelComponentInstance.browserAccess
+      val started = Promise[Unit]()
+      val resume = Promise[Int]()
+      var secondRan = false
+      await(browser.transitionAsync { _ =>
+        started.success(())
+        resume.future
+      })
+      await(started.future)
+      await(browser.transition { state => secondRan = true; state + 1 })
       val expected = if (expire) {
         f.now = 9500
         f.timer.fire()
@@ -274,11 +293,41 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers {
         await(attach.pages.termination)
         Vector.empty
       }
+      // The first write and the second read must both fail. The forced
+      // transition waits behind them and still returns its own refusal.
+      resume.success(8)
+      intercept[StateRepository.Rejected](await(browser.transitionForce(_ + 1))).reason shouldBe Rejection.Lost
+      secondRan shouldBe false
       // The termination future can complete before its observer is enqueued.
       // Any per-view reports are queued before that observer.
       callbacks.deliver()
       await(attach.input.cancelSignal)
       attach.reports.errors shouldBe expected
+    }
+  }
+
+  for (lost <- List(true, false)) {
+    "An owned poll" should s"close on failed input and report only a malformed frame (lost=$lost)" in withFixture { f =>
+      val callbacks = new Notifications
+      val attach = new Attach(f, f.clients, f.workers, callbacks)
+      await(attach.result) shouldBe a[SessionStart.Owned[?]]
+      val app = attach.service.ownedApps(attach.page)._2
+      if (lost) {
+        attach.pages.close()
+        await(attach.pages.termination)
+      }
+      // Future delivers the waiting pull inline, with store notifications held.
+      app.frontend.interactionIsLive shouldBe true
+      await(attach.input.enqueue("not a frame"))
+      app.frontend.interactionIsLive shouldBe false
+      if (!lost) attach.pages.close()
+      callbacks.deliver()
+      await(attach.input.cancelSignal)
+      if (lost) attach.reports.errors shouldBe empty
+      else {
+        attach.reports.errors.map(_._1) shouldBe Vector("Unhandled error")
+        attach.reports.errors.last._2.getMessage shouldBe "Invalid protocol frame"
+      }
     }
   }
 

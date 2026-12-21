@@ -156,6 +156,10 @@ final class ComponentInstance[
                 }
               })(executionContext)
           }
+      }.recoverF {
+        // Keep the timer's failed settlement, including loss during the write.
+        case error if frontend.lostOwner(error) || stateManager.lostOwner(error) =>
+          Effect[F].fail(new spoonbill.server.SessionAccessDenied)
       }
   }
 
@@ -726,7 +730,11 @@ final class ComponentInstance[
   }
 
   private def applyPendingEffect(entry: ComponentLaneEntry[F]): F[Unit] =
-    entry.run().recover { case e => reporter.error("Transition failed", e) }
+    entry.run().recover {
+      // Forced transitions already returned the original error to their caller.
+      case error if stateManager.lostOwner(error) => ()
+      case error => reporter.error("Transition failed", error)
+    }
 
   protected def unsafeInitialize(): Unit =
     pendingEffects.stream

@@ -37,6 +37,7 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
 
   require(repository != null && claim != null && claim.owner != null && claim.revision > 0 && maxQueued >= 0)
   val owner: Owner = claim.owner
+  private[ownership] val refusals = new StateRepository.OwnerRefusals
   private val metrics = supervision.fold(spoonbill.Metrics.storage)(_.metrics)
 
   import StateEditMachine.{Admission, Answer, Failure, State, Step, Submission, Turn}
@@ -55,7 +56,7 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
   def uncertain: Option[OperationId] = lock.synchronized(state.uncertain)
 
   private def error(failure: Failure, cause: Throwable = null, recorded: Boolean = false): Throwable = {
-    def refusal(reason: Rejection) = new Rejected(if (recorded) reason else metrics.rejected(reason))
+    def refusal(reason: Rejection) = refusals.reject(if (recorded) reason else metrics.rejected(reason))
     failure match {
       case Failure.Refused(reason) => refusal(reason)
       case Failure.RetryComponent(reason) => new RemoteStateManager.RetryComponent(refusal(reason))
@@ -100,7 +101,7 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
       supervision.foreach(_.forget(this))
       if (!explicit) edits.foreach(_.failed(new Rejected(Rejection.Lost)))
     }
-    abandoned.foreach(_.result.tryFailure(new Rejected(metrics.rejected(Rejection.Lost))))
+    abandoned.foreach(_.result.tryFailure(refusals.reject(metrics.rejected(Rejection.Lost))))
     wake.foreach { case (resume, result) =>
       ExecutionContext.global.execute(() => resume(result.left.map(reason => error(reason))))
     }
@@ -168,7 +169,7 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
           case Result.Changed(_) => F.delay {
             checkLease()
             lock.synchronized {
-              if (state.phase == StateEditMachine.Phase.Retired) throw new Rejected(metrics.rejected(Rejection.Lost))
+              if (state.phase == StateEditMachine.Phase.Retired) throw refusals.reject(metrics.rejected(Rejection.Lost))
               // A CE2/Monix finalizer may already have taken this receipt
               // for refresh. A late continuation cannot also claim success.
               if (!submitted.contains(receipt)) throw new Rejected(Rejection.Cancelled)
@@ -237,6 +238,7 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
     }
 
   private def handle(requireRoot: Boolean): StateManager[F] = new StateManager[F] {
+    override private[spoonbill] def lostOwner(error: Throwable): Boolean = refusals.lost(error)
     override private[spoonbill] def componentEdits = edits
 
     def snapshot: F[StateManager.Snapshot] = afterReceipt {
