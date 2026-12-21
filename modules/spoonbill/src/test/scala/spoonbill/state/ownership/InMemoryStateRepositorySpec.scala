@@ -8,6 +8,7 @@ import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import spoonbill.Qsid
 import spoonbill.effect.Effect
+import spoonbill.state.testkit.StorageConformance
 import StorageConformance.Store
 import StorageProtocol.*
 import StorageProtocol.Command.*
@@ -21,6 +22,7 @@ class InMemoryStateRepositorySpec extends StorageConformance {
 
   private final class Client(store: InMemoryStateRepository) extends GuardedRepository {
     private val repo = store.client[Future]
+    override def storeId: Option[StoreId]                           = repo.storeId
     def limits: Limits                                             = repo.limits
     def admit(command: Command): Either[Rejection, OperationId]     = await(repo.admit(command))
     def commit(operation: OperationId): Result                      = await(repo.commit(operation))
@@ -85,6 +87,7 @@ class InMemoryStateRepositorySpec extends StorageConformance {
     refused(manager.write(Id.TopLevel, edited.toArray))
     refused(manager.delete(Id.TopLevel))
     intercept[IllegalArgumentException](await(manager.write(null, "invalid node")))
+    intercept[IllegalArgumentException](await(manager.delete(null)))
     db.repo.read(owner, None) shouldBe ReadResult.Snapshot(rev, Map(Id.TopLevel -> Vector.empty[Byte]))
     db.repo.runCommand(Release(owner, Discard)) shouldBe Released
     refused(manager.write(Id.TopLevel, "retired"))

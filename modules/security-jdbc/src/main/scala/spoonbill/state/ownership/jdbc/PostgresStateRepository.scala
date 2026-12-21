@@ -16,7 +16,10 @@ import spoonbill.security.jdbc.{JdbcIsolation, JdbcTransactions}
 import spoonbill.state.ownership.{GuardedRepository, StateRepository}
 import spoonbill.state.ownership.StorageProtocol.*
 
-private[spoonbill] object PostgresStateRepository {
+/** Provision and open page storage in a dedicated PostgreSQL schema.
+  * All connections must use the same search path and a writable primary.
+  */
+object PostgresStateRepository {
   /** Resolve the original operation id on a fresh connection. For a lost
     * provisioning reply, open this store id before attempting a new creation.
     */
@@ -106,6 +109,7 @@ private[spoonbill] object PostgresStateRepository {
   private def results[A](query: PreparedStatement)(read: ResultSet => A): A =
     Using.resource(execute(query.executeQuery()))(read)
 
+  /** Create an empty namespace. Persist the returned id and reuse it on every host. */
   def create(source: DataSource, limits: Limits): StoreId = {
     val store = StoreId(UUID.randomUUID())
     statement(source, store, """INSERT INTO spoonbill_state_store
@@ -138,6 +142,7 @@ private[spoonbill] object PostgresStateRepository {
     'spoonbill_state_admit_v3(uuid,text,uuid,uuid,bigint,uuid,text,bigint,bigint,bigint,bigint,text,bytea,bigint,bigint)'::regprocedure
     FROM spoonbill_state_store WHERE store_id = ?"""
 
+  /** Open an existing namespace with its stored limits. The caller owns the data source. */
   def open(source: DataSource, store: StoreId): PostgresStateRepository =
     statement(source, store, openSql) { query =>
       results(query) { rows =>
@@ -277,8 +282,10 @@ private[spoonbill] object PostgresStateRepository {
   }
 }
 
-/** PostgreSQL owns the clock, decisions and receipts. */
-private[spoonbill] final class PostgresStateRepository private (
+/** Synchronous repository for dedicated workers. PostgreSQL owns the
+  * clock, decisions and receipts. Use client for effectful page traffic.
+  */
+final class PostgresStateRepository private (
   source: DataSource,
   val store: StoreId,
   val limits: Limits
@@ -330,7 +337,7 @@ private[spoonbill] final class PostgresStateRepository private (
       def reportFailure(error: Throwable): Unit = blockingContext.reportFailure(error)
     }
 
-    override private[ownership] def supervised(stop: Throwable => Unit): StateRepository[F] =
+    override def supervised(stop: Throwable => Unit): StateRepository[F] =
       new Client[F](blockingContext, serviceContext, stop)
 
     private def call[A](body: => A): F[A] = F.promise { resume =>

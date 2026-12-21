@@ -260,6 +260,10 @@ lazy val spoonbill = project
   .settings(
     normalizedName := "spoonbill",
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "extension-runtime-tests",
+    // Compile the published laws with the model and in-memory tests
+    // without creating a project cycle through storageTestkit.
+    Test / unmanagedSources += (LocalRootProject / baseDirectory).value /
+      "modules/storage-testkit/src/main/scala/spoonbill/state/testkit/StorageConformance.scala",
     libraryDependencies ++= Seq(
       "com.natural-transformation" %% "avocet-core"   % avocetVersion,
       "com.natural-transformation" %% "avocet-events" % avocetVersion
@@ -290,8 +294,6 @@ lazy val securityJdbc = project
   .settings(commonSettings*)
   .settings(
     normalizedName := "spoonbill-security-jdbc",
-    Test / unmanagedSources += (LocalRootProject / baseDirectory).value /
-      "modules/spoonbill/src/test/scala/spoonbill/state/ownership/StorageConformance.scala",
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "performance-support" / "scala",
     // These integration suites bootstrap shared tables in one disposable database.
     Test / parallelExecution := false,
@@ -299,7 +301,7 @@ lazy val securityJdbc = project
   )
   // Exercise cancellation on the real JDBC client with test-only effect adapters.
   .dependsOn(spoonbill, authTestkit % "test->compile", recoveryTestkit % "test->compile",
-    ce3 % "test->compile", zio2 % "test->compile")
+    storageTestkit % "test->compile", ce3 % "test->compile", zio2 % "test->compile")
 
 // Conformance kit for browser persistence providers: the provider-independent
 // laws and their fixture contract live in main sources, in a package of their
@@ -325,6 +327,22 @@ lazy val recoveryTestkit = project
     normalizedName := "spoonbill-recovery-testkit",
     description    := "Conformance laws and reference fixtures for portable UI recovery adapters",
     libraryDependencies += "org.scalatest" %% "scalatest" % "3.2.9"
+  )
+  .dependsOn(spoonbill)
+
+// Repository adapters run these laws against their own controlled stores.
+lazy val storageTestkit = project
+  .in(modules / "storage-testkit")
+  .settings(commonSettings*)
+  .settings(
+    normalizedName := "spoonbill-storage-testkit",
+    description    := "Conformance laws and the fixture contract for page storage repositories",
+    // The suite is public. Promote the common ScalaTest dependency so
+    // consumers get it once, with compile scope in the published POM.
+    libraryDependencies ~= (_.map {
+      case dep if dep.organization == "org.scalatest" && dep.name == "scalatest" => dep.withConfigurations(None)
+      case dep => dep
+    })
   )
   .dependsOn(spoonbill)
 
@@ -717,6 +735,7 @@ lazy val root = project
     securityJdbc,
     authTestkit,
     recoveryTestkit,
+    storageTestkit,
     browserAuthExample,
     effect,
     web,

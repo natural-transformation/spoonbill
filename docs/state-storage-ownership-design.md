@@ -2,7 +2,9 @@
 
 **Implementation status.** The [repository contract](#repository-contract)
 has [in-memory](#in-memory-repository) and [PostgreSQL](#postgresql-repository)
-implementations. Both stores [check the render lease](#render-reservations)
+implementations. The 15.0 development build exposes the adapter API,
+the PostgreSQL implementation and a [conformance testkit](#qualifying-a-page-storage-adapter).
+Both stores [check the render lease](#render-reservations)
 at reservation and publication. A private [remote renderer](#remote-render-supervision)
 supervises those operations and sweeps expired rows.
 A private [remote state manager](#remote-state-manager)
@@ -263,7 +265,7 @@ a full render before seeing the failure.
 This Scala sketch describes the future service integration. It omits the
 result definitions and validation code. A service tracks its request before
 admission and records the store-issued operation id before requesting commit.
-Tokens have checked, opaque constructors. Durations and capacity limits must be
+Adapters can reconstruct checked tokens from store replies. Durations and capacity limits must be
 positive and bounded. Ordinary contention is a result value. Backend failures
 remain failed effects.
 
@@ -311,7 +313,9 @@ trait OwnedView[F[_]] {
 ## Repository contract
 
 The [repository API and command types](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/StateRepository.scala)
-are internal while the service API is under development. The
+are public in `spoonbill.state.ownership`. Adapter authors can implement
+and test a repository while the public service factory still takes
+`StateStorage`. The
 [pure Scala model](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/StorageMachine.scala)
 defines the observable outcomes. For example, when a write and a release
 overlap, the order in which the store commits them decides whether the
@@ -380,6 +384,69 @@ scoped immutable blobs plus an atomic metadata pointer. A separate read of a
 generation followed by an unconditional delete is not an implementation of this
 contract. Physical garbage collection deletes only blobs named by the obsolete
 generation, never a shared path that a successor can reuse.
+
+### Qualifying a page storage adapter
+
+Use the same Spoonbill version for the runtime and the testkit. For a
+local development build, [publish the snapshots locally](../misc/storage-adapter-consumer/README.md)
+before running a separate sbt project.
+
+```scala
+val spoonbillVersion = "15.0.0-SNAPSHOT"
+libraryDependencies ++= Seq(
+  "com.natural-transformation" %% "spoonbill"                 % spoonbillVersion,
+  "com.natural-transformation" %% "spoonbill-storage-testkit" % spoonbillVersion % Test
+)
+```
+
+Implement `StateRepository[F]` for page operations. For synchronous
+control calls, `RenderRepository` adds a check on the reservation or
+published page. `GuardedRepository` extends it with a read-only source
+observation. Use the values in `StorageProtocol` to encode commands and
+decode replies. Every client must agree on `limits`. Return the provisioned
+`storeId` on all clients. Only unguarded namespaces allow it to be absent.
+
+The store allocates increasing operation ids. The registration id becomes
+the lease epoch, the reserve id identifies the reservation, and the
+acquisition id identifies the owner. Constructors validate the shape of
+these values. The store still has to check current authority on every
+operation. Check `command.valid` and `command.payloadRejection(limits)`
+before sending or retaining a payload and enforce the same policy at the
+receiver.
+
+Use `StateRepository.CallFailure` to distinguish a transient failure before
+submission from loss of trust in the store's clock or identity. If a
+worker can outlive its caller, override `supervised` to bind a fresh client
+to the supplied invalidation callback. Signal loss of authority on that
+worker before delivering the failure, even if the caller cancelled.
+Report `StateRepository.DispatchRejected` only when the executor proves
+that the task never started and cannot run later. A lost commit reply
+requires [reconciliation](#retry-failure-cancellation-and-cache-rules).
+
+Extend [`spoonbill.state.testkit.StorageConformance`](../modules/storage-testkit/src/main/scala/spoonbill/state/testkit/StorageConformance.scala)
+in a ScalaTest suite. Implement `open(limits)` with a fresh empty store,
+two independent `GuardedRepository` clients and a shared clock that
+starts at zero. `at(millis)` sets absolute store time. A test can keep
+multiple stores open, so give each a distinct id. Release all resources
+in `withFixture`. Keep clock controls confined to disposable test stores.
+
+The laws see the replies of the clients you supply. They cannot tell
+which layer refused a projected payload. Verify that the client sends no
+forbidden bytes and that the receiver independently refuses such requests
+with `Stale` before storing them. The laws cannot reach the revision limit.
+Seed a retained page at `Long.MaxValue - 1`, recover and release it, then
+check that `observe` returns `None` and recovery returns `Rejected(Capacity)`.
+See the [PostgreSQL transaction tests](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresStateTransactionSpec.scala)
+for both checks. If page traffic uses a separate effectful client, also
+check its `storeId` and `limits` against the synchronous clients and
+exercise its operations through the fixture.
+
+The [external adapter](../misc/storage-adapter-consumer/src/main/scala/ExternalStorageAdapter.scala)
+compiles against the runtime alone. Its [fixture](../misc/storage-adapter-consumer/src/test/scala/ExternalStorageSpec.scala)
+uses the PostgreSQL receiver to run the laws and checks supervision with
+a delayed reply. For another backend, exercise its own transaction and
+clock implementation. Add concurrency, restart and response-loss tests
+at that backend's actual commit boundary.
 
 ### Receipt capacity
 
@@ -958,8 +1025,10 @@ The whole queue can take as many intervals as there are jobs.
 
 ## PostgreSQL repository
 
-The internal [JDBC adapter](../modules/security-jdbc/src/main/scala/spoonbill/state/ownership/jdbc/PostgresStateRepository.scala)
-in `spoonbill-security-jdbc` implements `StateRepository`. Use the
+The [JDBC adapter](../modules/security-jdbc/src/main/scala/spoonbill/state/ownership/jdbc/PostgresStateRepository.scala)
+in `spoonbill-security-jdbc` exposes
+`spoonbill.state.ownership.jdbc.PostgresStateRepository`. It implements
+`GuardedRepository`. Supply the PostgreSQL driver with the application. Use the
 synchronous adapter on the reserved control worker. For page traffic,
 `client[F](blockingContext, serviceContext)` runs JDBC on a dedicated
 pool and dispatches both success and failure to the service executor.
@@ -1853,7 +1922,7 @@ checks repeated field names, UTF-8 text and changes to the original buffer.
 
 ## Verification and delivery plan
 
-The [repository conformance cases](../modules/spoonbill/src/test/scala/spoonbill/state/ownership/StorageConformance.scala)
+The [repository conformance cases](../modules/storage-testkit/src/main/scala/spoonbill/state/testkit/StorageConformance.scala)
 use two clients and a controlled store clock. They check eligibility on
 both sides of publication, after key reuse and at the setup, freshness
 and lease deadlines. They run against
