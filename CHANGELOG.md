@@ -4,6 +4,10 @@
 
 ### 15.0 development
 
+- **Page storage adapters.** The repository protocol and PostgreSQL
+  adapter are public. Use `spoonbill-storage-testkit` in test scope to
+  [check an adapter against the shared storage laws](docs/state-storage-ownership-design.md#qualifying-a-page-storage-adapter).
+  The public service factory still uses `StateStorage`.
 - **Page storage metrics.** `Metrics.storage` exposes process-wide counters
   for expirations, stale operations, uncertain outcomes, renewal failures
   and capacity refusals, plus a gauge of pending owner releases.

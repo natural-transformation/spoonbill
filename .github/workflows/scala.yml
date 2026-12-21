@@ -121,6 +121,15 @@ jobs:
         env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --command \
           bash -c 'cd misc/auth-provider-consumer && sbt --batch --supershell=false -Dsbt.server.autostart=false verifyKitGraph test'
 
+    - name: Verify the published storage conformance kit from an independent PostgreSQL adapter project
+      run: |
+        env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --command \
+          sbt --batch --supershell=false -Dsbt.server.autostart=false \
+          'core/publishLocal' 'bytes/publishLocal' 'effect/publishLocal' 'web/publishLocal' \
+          'spoonbill/publishLocal' 'securityJdbc/publishLocal' 'storageTestkit/publishLocal'
+        env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --command \
+          bash misc/storage-adapter-consumer/check.sh
+
   core-formal:
     runs-on: ubuntu-latest
     # Lean checks the proofs in under a minute; most of the time is the download

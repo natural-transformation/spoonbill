@@ -1,4 +1,4 @@
-package spoonbill.state.ownership
+package spoonbill.state.testkit
 
 import avocet.Id
 import java.util.UUID
@@ -6,25 +6,41 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import spoonbill.Qsid
 import spoonbill.core.security.ViewKey
+import spoonbill.state.ownership.{GuardedRepository, StorageProtocol}
 import StorageProtocol.*
 import StorageProtocol.Command.*
 import StorageProtocol.Result.*
 import StorageProtocol.Retention.*
 
-private[ownership] object StorageConformance {
+object StorageConformance {
   type Repository = GuardedRepository
 
-  /** Two independent clients of one empty store. Only the store clock moves, starting at zero. */
+  /** Two independent clients of one namespace. Either client can commit,
+    * cancel or replay a command admitted by the other.
+    */
   trait Store {
     def first: Repository
     def second: Repository
+
+    /** Set the shared store clock to this absolute millisecond value.
+      * Start at zero and keep time fixed between calls.
+      */
     def at(millis: Long): Unit
   }
 }
 
-/** Observable commit order, independent of how a backend represents its rows and receipts. */
-private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
+/** Extend this ScalaTest suite to check a page storage adapter. Use the
+  * same admission, commit and read logic as in production. Separately test
+  * concurrency, failures and cancellation at the real transaction boundary.
+  */
+trait StorageConformance extends AnyFlatSpec with Matchers {
   import StorageConformance.*
+
+  /** Provision a fresh empty namespace with the supplied policy and quotas.
+    * A test can open several stores. Give each a distinct store id and keep
+    * all of them available until the test finishes. Use ScalaTest's
+    * withFixture to release resources even when an assertion fails.
+    */
   def open(limits: Limits): Store
 
   private val limits = Limits(
@@ -61,6 +77,38 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
   private def claimed(result: Result): (Owner, Long) = result match {
     case Claimed(owner, revision) => owner -> revision
     case _                        => fail(s"Acquisition failed: $result")
+  }
+
+  for (mode <- Namespace.values) {
+    "Repository clients" should s"agree on $mode limits and store-issued identities" in {
+      val policy = guarded.copy(namespace = mode)
+      val db = open(policy)
+      val cancelled = db.first.queue(Register(service))
+      db.second.cancel(cancelled) shouldBe Rejected(Rejection.Cancelled)
+      val registration = db.second.queue(Register(service))
+      val store = registration.store
+      for (client <- List(db.first, db.second)) {
+        client.limits shouldBe policy
+        if (mode != Namespace.Unguarded || client.storeId.isDefined) client.storeId shouldBe Some(store)
+      }
+      registration.value should be > cancelled.value
+      val lease = Lease(store, service, registration.value)
+      db.first.commit(registration) shouldBe Registered(lease)
+      val reservation = db.first.queue(Reserve(lease, pageKey))
+      reservation.value should be > lease.epoch
+      val token = db.second.commit(reservation).asInstanceOf[Reserved].render
+      token shouldBe RenderToken(PageRef(store, pageKey, token.page.generation), reservation, lease)
+      val publication = db.second.queue(Publish(token, Vector.empty, Millis(4)))
+      publication.store shouldBe store
+      publication.value should be > reservation.value
+      db.first.commit(publication) shouldBe Published(token.page)
+      val acquire = if (mode == Namespace.Unguarded) Claim(lease, token.page, keep)
+        else AcquireGuarded(lease, token.page, GuardedSource.Initial, keep, provisional = true)
+      val claim = db.first.queue(acquire)
+      claim.store shouldBe store
+      claim.value should be > publication.value
+      db.second.commit(claim) shouldBe Claimed(Owner(token.page, lease, claim.value), 1)
+    }
   }
 
   "An empty replacement store" should "reject the old store's pages, receipts, leases and expiry hints" in {
@@ -294,6 +342,19 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
     db.first.observe(db.second.register(), next) shouldBe Some(GuardedSource.Initial)
   }
 
+  it should "reject a mismatched source before checking release capacity at commit" in {
+    val db = open(guarded.copy(releases = 2))
+    val lease = db.first.register()
+    val page = db.first.publish(lease)
+    val next = db.first.publish(lease, other)
+    val matching = db.second.queue(AcquireGuarded(lease, next, GuardedSource.Initial, keep, false))
+    val mismatched = db.second.queue(AcquireGuarded(lease, next, GuardedSource.Recovery(1), keep, false))
+    // The first owner needs both release places, but view slots remain free.
+    claimed(db.first.send(AcquireGuarded(lease, page, GuardedSource.Initial, keep, false)))
+    db.second.commit(matching) shouldBe Rejected(Rejection.Capacity)
+    db.second.commit(mismatched) shouldBe Rejected(Rejection.Stale)
+  }
+
   it should "respect view and release capacity while allowing recovery in an occupied view slot" in {
     val db = open(guarded.copy(views = 1, releases = 2, commitWithin = Millis(1), retryFor = Millis(2)))
     val lease = db.first.register()
@@ -418,6 +479,18 @@ private[ownership] trait StorageConformance extends AnyFlatSpec with Matchers {
     db.first.send(Confirm(owner)) shouldBe Rejected(Rejection.Stale)
     db.first.send(Release(owner, Discard)) shouldBe Released
     db.second.send(Confirm(owner)) shouldBe Rejected(Rejection.Stale)
+  }
+
+  for (mode <- List(Namespace.Unguarded, Namespace.Projected)) {
+    it should s"check the $mode policy before lease expiry at guarded acquisition" in {
+      val db = open(guarded.copy(namespace = mode))
+      val lease = db.first.register()
+      val token = db.first.reserve(lease)
+      db.first.send(Publish(token, Vector.empty, Millis(11))) shouldBe Published(token.page)
+      val delayed = db.first.queue(AcquireGuarded(lease, token.page, GuardedSource.Initial, keep, false))
+      db.at(10) // The lease has expired, but the page is still fresh.
+      db.second.commit(delayed) shouldBe Rejected(Rejection.Stale)
+    }
   }
 
   it should "admit only empty markers and provisional acquisitions for projected pages" in {

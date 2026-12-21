@@ -2,6 +2,7 @@ package spoonbill.state.ownership
 
 import java.util.UUID
 import spoonbill.Qsid
+import spoonbill.state.testkit.StorageConformance
 import StorageProtocol.*
 import StorageConformance.*
 
@@ -20,6 +21,7 @@ class StorageMachineSpec extends StorageConformance {
     }
 
     private def client(): Repository = new GuardedRepository {
+      override def storeId: Option[StoreId] = Some(state.store)
       def limits: Limits = state.limits
       def admit(command: Command): Either[Rejection, OperationId] = applyStep(state.admit(command))
       def commit(operation: OperationId): Result = applyStep(state.commit(operation))

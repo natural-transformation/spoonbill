@@ -2,7 +2,8 @@ package spoonbill.state.ownership.jdbc
 
 import org.scalatest.Outcome
 import scala.util.Using
-import spoonbill.state.ownership.{StorageConformance, StorageProtocol}
+import spoonbill.state.ownership.StorageProtocol
+import spoonbill.state.testkit.StorageConformance
 
 final class PostgresStateRepositorySpec extends StorageConformance {
   // Replacement stores in one law share the physical tables and clock.

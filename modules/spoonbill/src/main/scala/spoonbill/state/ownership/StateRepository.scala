@@ -19,25 +19,33 @@ import StorageProtocol.*
  * Implementations must serialize each decision with updates to the affected
  * lease and page. A successful receipt records history, never current authority.
  */
-private[spoonbill] trait StateRepository[F[_]] {
+trait StateRepository[F[_]] {
   /**
    * Fixed for the namespace. Measure the local lease budget from the first
    * submission, allowing for clock drift. Replaying a receipt never extends it.
    */
   def limits: Limits
 
-  /** Provisioned identity for checking bindings across independent clients. */
+  /** Provisioned identity shared by all clients. Guarded and projected
+    * namespaces require it before the service can start.
+    */
   def storeId: Option[StoreId] = None
 
   /** An adapter whose calls outlive the waiting effect must also signal
     * invalid authority on the worker, before replying. Bind a new client
     * to this epoch so a late reply cannot invalidate its replacement.
     */
-  private[ownership] def supervised(invalidate: Throwable => Unit): StateRepository[F] = this
+  def supervised(invalidate: Throwable => Unit): StateRepository[F] = this
 
+  /** Validate the command and check payloadRejection before sending or
+    * storing bytes. The receiver must enforce the namespace policy too.
+    */
   def admit(command: Command): F[Either[Rejection, OperationId]]
+  /** Apply a pending command at most once or return its recorded outcome. */
   def commit(operation: OperationId): F[Result]
+  /** Cancel only a pending command. A completed command keeps its outcome. */
   def cancel(operation: OperationId): F[Result]
+  /** Inspect a receipt without applying the command. Unknown proves neither outcome. */
   def resolve(operation: OperationId): F[Result]
 
   /** Validate ownership and revision in the same transaction as the snapshot read. */
@@ -50,18 +58,18 @@ private[spoonbill] trait StateRepository[F[_]] {
 /** Check the exact reservation before application work and the fresh
   * page before releasing the response. A receipt records only history.
   */
-private[spoonbill] trait RenderRepository extends StateRepository[[A] =>> A] {
+trait RenderRepository extends StateRepository[[A] =>> A] {
   def renderRejection(token: RenderToken, published: Boolean): Option[Rejection]
 }
 
 /** A guard observes the eligible source before it opens. The observation
   * grants no access to state. Acquisition must still check it at commit.
   */
-private[spoonbill] trait GuardedRepository extends RenderRepository {
+trait GuardedRepository extends RenderRepository {
   def observe(lease: Lease, page: PageRef): Option[GuardedSource]
 }
 
-private[spoonbill] object StateRepository {
+object StateRepository {
   /** A backend can opt a failed read or admission into one retry. After
     * submission only the original operation id can be used, regardless of cause.
     */
@@ -71,10 +79,11 @@ private[spoonbill] object StateRepository {
     def invalidatesLease: Boolean = false
   }
 
-  /** Only the submitting executor can establish that this attempt never
-    * started. A refusal says nothing about an earlier attempt with the same id.
+  /** Use only when the submitting executor proves this attempt never
+    * started and cannot run later. A timeout or lost reply cannot establish
+    * that. A refusal says nothing about an earlier attempt with the same id.
     */
-  private[ownership] final class DispatchRejected(cause: Throwable)
+  final class DispatchRejected(cause: Throwable)
       extends java.util.concurrent.RejectedExecutionException("State worker rejected dispatch", cause)
 
   final class Rejected(val reason: Rejection) extends RuntimeException(s"State operation rejected: $reason")
@@ -98,7 +107,11 @@ private[spoonbill] object StateRepository {
     }
 }
 
-private[spoonbill] object StorageProtocol {
+/** Values exchanged with a trusted storage adapter. Constructors check
+  * shape and store consistency. Only the store can issue fresh identities
+  * and establish current authority over a page.
+  */
+object StorageProtocol {
   type Nodes = Map[Id, Vector[Byte]]
 
   /** Fixed for the store, including the HTTP render before any guard opens. */
@@ -149,10 +162,10 @@ private[spoonbill] object StorageProtocol {
   final case class StoreId(value: UUID) {
     require(value != null)
   }
-  final case class OperationId private[ownership] (store: StoreId, value: Long) {
+  final case class OperationId(store: StoreId, value: Long) {
     require(store != null && value > 0)
   }
-  final case class Lease private[ownership] (store: StoreId, instance: InstanceId, epoch: Long) {
+  final case class Lease(store: StoreId, instance: InstanceId, epoch: Long) {
     require(store != null && instance != null && epoch > 0)
   }
   final case class PageRef(store: StoreId, key: ViewKey, generation: Long) {
@@ -161,11 +174,11 @@ private[spoonbill] object StorageProtocol {
   /** Only the reserving epoch may publish. Cleanup can still name the
     * exact reservation after the lease or its original receipt expires.
     */
-  final case class RenderToken private[ownership] (page: PageRef, reservation: OperationId, lease: Lease) {
+  final case class RenderToken(page: PageRef, reservation: OperationId, lease: Lease) {
     require(page != null && reservation != null && lease != null)
     require(page.store == reservation.store && page.store == lease.store)
   }
-  final case class Owner private[ownership] (page: PageRef, lease: Lease, acquisition: Long) {
+  final case class Owner(page: PageRef, lease: Lease, acquisition: Long) {
     require(page != null && lease != null && page.store == lease.store && acquisition > 0)
   }
 
@@ -223,8 +236,10 @@ private[spoonbill] object StorageProtocol {
     case Release(owner: Owner, retention: Retention)
     case Expire(candidate: ExpiryCandidate)
 
-    /** Check before sending bytes to a remote store or retaining them in a pending receipt. */
-    private[ownership] def payloadRejection(limits: Limits): Option[Rejection] = this match {
+    /** After checking valid, call this before sending bytes to a remote
+      * store or retaining them in a pending receipt.
+      */
+    def payloadRejection(limits: Limits): Option[Rejection] = this match {
       case Publish(_, bytes, _) if limits.namespace == Namespace.Projected && bytes.nonEmpty => Some(Rejection.Stale)
       case _: Write | _: Delete if limits.namespace == Namespace.Projected => Some(Rejection.Stale)
       case Publish(_, bytes, _) if bytes.size > limits.bytesPerPage        => Some(Rejection.Capacity)
