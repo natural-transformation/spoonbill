@@ -21,6 +21,12 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
   private def lost(future: Future[?]): Unit =
     intercept[StateRepository.Rejected](await(future)).reason shouldBe Rejection.Lost
 
+  private def lostBy(view: View, future: Future[?]): Unit = {
+    val error = intercept[StateRepository.Rejected](await(future))
+    error.reason shouldBe Rejection.Lost
+    view.cell.attachedManager.lostOwner(error) shouldBe true
+  }
+
   private final class CallError(override val invalidatesLease: Boolean = false)
       extends RuntimeException with StateRepository.CallFailure {
     def retryableBeforeSubmission: Boolean = true
@@ -678,7 +684,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       bad.view.live shouldBe false
       val cause = await(stopped.future)
       if (phase == "delete" || phase == "receipt") cause shouldBe a[TimeoutException]
-      await(pending.failed)
+      if (phase == "receipt") lostBy(bad.view, pending) else await(pending.failed)
       if (phase == "receipt") f.lease.metrics.staleOperations shouldBe 1L
       if (phase == "overflow") StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(capacity = 1, pending = 1)
       f.release.run()
@@ -764,7 +770,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     f.release.run()
     StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(uncertain = 1)
     receipt.run()
-    lost(edit)
+    lostBy(scope.view, edit)
     StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(uncertain = 1, stale = 1)
     f.lease.close()
   }
@@ -825,13 +831,20 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       val scope = new f.Scope(f.open(), f.fresh())
       f.acquire.run()
       val drain = scope.view.cell.attachedManager.componentEdits.get
+      val started = Promise[Unit]()
+      val held = Promise[Unit]()
+      val waiting = Promise[Unit]()
+      drain.enqueue({ started.success(()); held.future }, deleting = false)(r => waiting.complete(r.toTry))
+      await(started.future)
       if (ending == "shutdown") f.lease.close()
       scope.finish()
       if (ending == "release") f.release.run()
+      lostBy(scope.view, waiting.future)
+      held.success(())
       f.lease.metrics.staleOperations shouldBe 0L
       val result = Promise[Unit]()
       drain.enqueue(fail("ran a retired edit"), deleting = false)(r => result.complete(r.toTry))
-      lost(result.future)
+      lostBy(scope.view, result.future)
       f.lease.metrics.staleOperations shouldBe 1L
       f.lease.close()
     }

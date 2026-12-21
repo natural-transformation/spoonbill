@@ -16,8 +16,9 @@ import spoonbill.effect.{Effect, Queue, Scheduler}
 import spoonbill.internal.TimerTestSupport.{Reports, Worker}
 import spoonbill.server.*
 import spoonbill.snapshot.{ViewSnapshotError, ViewSnapshotException, ViewSnapshotSession}
-import spoonbill.state.{StateDeserializer, StateSerializer}
+import spoonbill.state.{StateDeserializer, StateManager, StateSerializer}
 import spoonbill.state.ownership.{InMemoryLease, InMemoryPageStore, PageStoreClock}
+import spoonbill.state.ownership.{RemotePageStore, RemoteServiceFixture, StateRepository}
 import spoonbill.state.ownership.StorageProtocol.*
 import spoonbill.testExecution.defaultExecutor
 import spoonbill.web.{PathAndQuery, Request}
@@ -85,7 +86,7 @@ class ProjectedPageServiceSpec extends AnyFlatSpec with Matchers {
       Some(Future.successful(guard(connection)))
     }
 
-    private val config = SpoonbillServiceConfig[Future, Screen, Unit](
+    val config = SpoonbillServiceConfig[Future, Screen, Unit](
       stateLoader = (_, head) => Future.successful(Screen(head.cookie("marker").getOrElse("old"), 0)),
       document = state => Html(body(p(s"${state.marker} ${state.count}"))),
       sessionMode = SessionMode.CustomGuard(this),
@@ -236,6 +237,58 @@ class ProjectedPageServiceSpec extends AnyFlatSpec with Matchers {
     given StateDeserializer[Array[Byte]] = bytes => Some(bytes)
     val marker = await(pages.recover(ref, Retention.Discard)(_.manager.read[Array[Byte]](Id.TopLevel)))
     marker.toOption.flatten.get shouldBe empty
+  }
+
+  it should "refuse a transition quietly when its local marker has expired" in withHost { host =>
+    import host.*
+    val live = attach(first, render())
+    try {
+      val app = await(first.getApp(qsid)).get.topLevelComponentInstance.browserAccess
+      clock.now = limits.leaseFor.value
+      drainAndAwait(app.transition(_ => fail("Ran a transition after expiry")))
+      val error = intercept[StateRepository.Rejected](drainAndAwait(app.transitionForce(state => state)))
+      error.reason shouldBe Rejection.Lost
+      persisted shouldBe empty
+      reports.errors shouldBe empty
+    } finally drainAndAwait(live.release())
+  }
+
+  it should "refuse a transition quietly if the remote host closes after validating the marker" in withHost { host =>
+    scala.util.Using.resource(new RemoteServiceFixture(namespace = Namespace.Projected)) { f =>
+      // Stop after the snapshot succeeds, before the projected manager
+      // checks its lease again to access the local screen.
+      var afterSnapshot = () => ()
+      val effect = new Effect[Future] {
+        export Effect.futureEffect.{blocking, delay, fail, fork, fromTry, map, never, promise, promiseF, pure,
+          recover, recoverF, run, runAsync, sequence, start, toFuture, uncancelable, unit}
+        def flatMap[A, B](task: Future[A])(next: A => Future[B]): Future[B] =
+          Effect.futureEffect.flatMap(task) { value =>
+            if (value.isInstanceOf[StateManager.Snapshot]) afterSnapshot()
+            next(value)
+          }
+      }
+      val pages = f.keep(RemotePageStore.open(f.clients, f.workers, f.settings, f.timer, host.reports,
+        nanoTime = () => f.now.millis.toNanos, guarded = true, notifications = host.worker)(identity)(using effect))
+      await(pages.registration)
+      val config = host.config.copy()(defaultExecutor)
+      val service = new SessionsService(config, new PageService(config),
+        guardedPages = Some(new ManagedPageService.GuardedPages(pages, keep, projected = true)))
+      val ref = await(service.renderPage(qsid, http)((_, ref) => Future.successful(ref.get)))
+      val live = await(host.start(service, ref)).asInstanceOf[SessionStart.Attached[Future]]
+      try {
+        val app = await(service.getApp(qsid)).get.topLevelComponentInstance.browserAccess
+        await(app.state) shouldBe Screen("new", 8)
+        afterSnapshot = () => pages.close()
+        await(app.transition(_ => fail("Ran a transition after shutdown")))
+        await(pages.termination)
+        // The next read is refused at the snapshot itself.
+        await(app.transition(_ => fail("Read a retired screen")))
+        intercept[StateRepository.Rejected](await(app.transitionForce(state => state))).reason shouldBe Rejection.Lost
+        host.persisted shouldBe empty
+        host.closed shouldBe 0
+        host.reports.errors shouldBe empty
+      } finally await(live.release())
+    }
   }
 
   it should "drain an admitted save without letting its late reply publish to the old owner" in withHost { host =>

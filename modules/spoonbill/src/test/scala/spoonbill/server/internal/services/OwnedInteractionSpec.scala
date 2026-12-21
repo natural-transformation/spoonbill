@@ -12,6 +12,7 @@ import spoonbill.effect.{Queue, Reporter, Scheduler}
 import spoonbill.internal.{ApplicationInstance, Frontend}
 import spoonbill.internal.TimerTestSupport.{Deadlines, Reports, Worker}
 import spoonbill.server.SpoonbillServiceConfig
+import spoonbill.state.StateSerializer
 import spoonbill.state.javaSerialization.*
 import spoonbill.state.ownership.{InMemoryLease, InMemoryPageStore, PageStoreClock, StateRepository}
 import spoonbill.state.ownership.StorageProtocol.*
@@ -50,11 +51,14 @@ final class OwnedInteractionSpec extends AnyFlatSpec with Matchers {
       label: String,
       closes: Boolean = lose,
       router: Router[Future, Int] = Router.empty[Future, Int],
-      observer: Option[ApplicationInstance.Observer[Int, Unit]] = None
+      observer: Option[ApplicationInstance.Observer[Int, Unit]] = None,
+      delayedRender: FiniteDuration = Duration.Zero,
+      writeSerializer: StateSerializer[Int] = serializer[Int]
     )(trigger: ApplicationInstance[Future, Int, Unit] => Unit): Unit =
       try {
         val page = await(pages.render(qsid.viewKey, 7, Millis(30000))(Future.successful(_))).toOption.get
         await(pages.claim(page, Retention.Discard) { view =>
+          given StateSerializer[Int] = writeSerializer
           val owner = new PageOwner[Future](page, view)
           val admitted = input.stream.mapAsync(message => owner(message).map { frame =>
             afterInput()
@@ -69,7 +73,7 @@ final class OwnedInteractionSpec extends AnyFlatSpec with Matchers {
           val app = new ApplicationInstance[Future, Int, Unit](
             qsid, frontend, view.attachedManager, 7, config.document, config.rootPath, router,
             (rc, k) => service.setupStatefulProxy(rc, qsid, k, Some(page)),
-            new Scheduler[Future], reports, PartialFunction.empty, Duration.Zero,
+            Scheduler[Future], reports, PartialFunction.empty, delayedRender,
             timerDeadlines = Some(time), timerClock = () => time.now, observer = observer, allowSessionRenderFiles = false
           )
           try {
@@ -113,6 +117,21 @@ final class OwnedInteractionSpec extends AnyFlatSpec with Matchers {
       }
     }
 
+    "A transition during serialization" should outcome in {
+      val v = new View(lose)
+      val codec: StateSerializer[Int] = value => {
+        if (!lose) v.application()
+        v.revoke()
+        serializer[Int].serialize(value)
+      }
+      v.run(Html(body(p("Test"))), "Transition failed", closes = false, writeSerializer = codec) { app =>
+        val browser = app.topLevelComponentInstance.browserAccess
+        await(browser.transition(_ + 1))
+        if (lose) intercept[StateRepository.Rejected](await(browser.state)).reason shouldBe Rejection.Lost
+        else await(browser.state) shouldBe 7
+      }
+    }
+
     "A render timer" should outcome in {
       val v = new View(lose)
       val timer = ctx.timer.after(ctx.timerId("tick"), tick).update(StateUpdate.Modify[Int](_ => v.application()))
@@ -146,16 +165,25 @@ final class OwnedInteractionSpec extends AnyFlatSpec with Matchers {
       }
     }
 
-    "A render after a state change" should outcome in {
-      val v = new View(lose)
-      var changed = false
-      val observer = new ApplicationInstance.Observer[Int, Unit] {
-        def state(value: Int): Unit = if (value == 8) { changed = true; v.revoke() }
-        def message(value: Unit): Unit = ()
-      }
-      def document: ctx.Node = if (changed) v.application() else Html(body(p("Test")))
-      v.run(document, "Unable to process state update", closes = false, observer = Some(observer)) { app =>
-        await(app.topLevelComponentInstance.browserAccess.transition(_ + 1))
+    for (delay <- List(Duration.Zero, 1.millis)) {
+      val mode = if (delay == Duration.Zero) "" else "buffered "
+      s"A ${mode}render after a state change" should outcome in {
+        val v = new View(lose)
+        var changed = false
+        val observer = new ApplicationInstance.Observer[Int, Unit] {
+          def state(value: Int): Unit = if (value == 8) { changed = true; v.revoke() }
+          def message(value: Unit): Unit = ()
+        }
+        def document: ctx.Node = if (changed) v.application() else Html(body(p("Test")))
+        v.run(document, s"Unable to process ${mode}state update", closes = false, observer = Some(observer),
+          delayedRender = delay) { app =>
+          val result = app.topLevelComponentInstance.browserAccess.transitionForce(_ + 1)
+          val error = intercept[StateRepository.Rejected](await(result))
+          if (lose) error.reason shouldBe Rejection.Lost else error should be theSameInstanceAs v.error
+          // The render promise fails just before the report. Wait behind the
+          // buffer callback on the same single-threaded scheduler.
+          if (delay > Duration.Zero) await(Scheduler[Future].unsafeScheduleOnce(Duration.Zero)(Future.unit).result)
+        }
       }
     }
 

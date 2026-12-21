@@ -1413,13 +1413,18 @@ Failures from the extension's own callbacks keep their usual reporting,
 even when the callback encounters a lost owner during shutdown.
 
 The store can fence a view before its shutdown notification arrives.
-Queued transitions, renders, timers and browser input can reach the
-owner check during that interval. The runtime skips the extra error
-report when the view's own check or state manager refuses the work with
-`Lost`. Failed input still closes a resumable view, and `transitionForce`
-still returns the refusal to its caller. An application throwing
+Queued transitions, renders, timers, component loads and unguarded browser
+input can reach the owner check during that interval. For these operations
+the runtime skips the extra error report when the view's own check or
+state manager refuses the work with `Lost`. A remote view's component
+edit queue can refuse a late load before the state manager sees it, so
+both identify refusals from the same owner.
+
+Failed input still closes a resumable view, and `transitionForce` still
+returns the refusal to its caller. An application throwing
 `StateRepository.Rejected(Lost)`, a refusal from another view and a
-capacity failure still produce their usual reports.
+capacity failure still produce their usual reports. Guarded input
+denials and component cleanup failures keep their own reporting rules.
 
 ### Remote page service
 

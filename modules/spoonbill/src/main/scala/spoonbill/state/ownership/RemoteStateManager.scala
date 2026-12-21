@@ -15,6 +15,9 @@ private[spoonbill] object RemoteStateManager {
       extends IllegalStateException("The state edit needs reconciliation", cause)
 
   private[ownership] trait Supervisor[F[_]] extends StateManager.ComponentEdits[F] {
+    // The per-view queue can refuse a component edit before it reaches
+    // the cell. Both must identify the same owner to the waiting loader.
+    final val refusals = new StateRepository.OwnerRefusals
     def resolve(pending: () => Boolean, attempt: () => F[Result]): Unit
     def refresh(): Unit
     def failed(error: Throwable): Unit
@@ -37,7 +40,7 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
 
   require(repository != null && claim != null && claim.owner != null && claim.revision > 0 && maxQueued >= 0)
   val owner: Owner = claim.owner
-  private[ownership] val refusals = new StateRepository.OwnerRefusals
+  private[ownership] val refusals = edits.fold(new StateRepository.OwnerRefusals)(_.refusals)
   private val metrics = supervision.fold(spoonbill.Metrics.storage)(_.metrics)
 
   import StateEditMachine.{Admission, Answer, Failure, State, Step, Submission, Turn}
@@ -99,7 +102,7 @@ private[spoonbill] final class RemoteStateManager[F[_]] private[ownership] (
     }
     if (retired) {
       supervision.foreach(_.forget(this))
-      if (!explicit) edits.foreach(_.failed(new Rejected(Rejection.Lost)))
+      if (!explicit) edits.foreach(_.failed(refusals.reject(Rejection.Lost)))
     }
     abandoned.foreach(_.result.tryFailure(refusals.reject(metrics.rejected(Rejection.Lost))))
     wake.foreach { case (resume, result) =>

@@ -10,8 +10,8 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import scala.util.Using
-import spoonbill.{Extension, Qsid}
-import spoonbill.effect.{Queue, Scheduler}
+import spoonbill.{Component, Context, Extension, Qsid}
+import spoonbill.effect.{Effect, Queue, Scheduler}
 import spoonbill.internal.TimerTestSupport.{Reports, Worker}
 import spoonbill.server.{SessionMode, SpoonbillServiceConfig}
 import spoonbill.state.StateStorage
@@ -306,6 +306,70 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  private final class PendingShutdown(f: RemoteServiceFixture, local: Boolean) {
+    val callbacks = new Notifications
+    val reports = new Reports
+    val remote = Option.unless(local) {
+      val store = f.keep(RemotePageStore.open(f.clients, f.workers, f.settings, f.timer, reports,
+        nanoTime = () => f.now.millis.toNanos, notifications = callbacks)(identity))
+      await(store.registration)
+      store
+    }
+    val pages: PageStore[Future] = remote.getOrElse {
+      f.keep(InMemoryPageStore.open[Future](f.clock.store, InMemoryLease.Settings(Millis(5000), 4), f.timer,
+        reporter = reports, shutdownExecutor = callbacks).toOption.get)
+    }
+    val page = await(pages.renderLoaded(qsid.viewKey, Millis(30000))(Future.successful(7))(
+      (ref, _) => Future.successful(ref))).toOption.get
+  }
+
+  for (local <- List(false, true); failed <- List(false, true)) {
+    "A nested loader" should s"report only its own error after shutdown (local=$local, failed=$failed)" in withFixture { f =>
+      val store = new PendingShutdown(f, local)
+      import store.*
+      val loading = Promise[String]()
+      val observed = Promise[Unit]()
+      val rendered = new AtomicInteger()
+      val ctx = Context[Future, Int, Unit]
+      import ctx.*
+      val child = new Component[Future, String, Unit, Unit]((_: Unit) => loading.future) {
+        def render(parameters: Unit, state: String): context.Node = {
+          rendered.incrementAndGet()
+          div(state)
+        }
+      }
+      // Only the child uses this effect. Its pending loader completes before
+      // the component lane ends. Wait until the callback has reported any
+      // failure, including a refusal dispatched by the remote edit queue.
+      val watched = new Effect[Future] {
+        export Effect.futureEffect.{blocking, delay, fail, flatMap, fork, fromTry, map, never, promise, promiseF, pure,
+          recover, recoverF, run, sequence, start, toFuture, uncancelable, unit}
+        def runAsync[A](task: Future[A])(callback: Effect.Promise[A]): Unit =
+          Effect.futureEffect.runAsync(task) { result =>
+            callback(result)
+            observed.trySuccess(())
+          }
+      }
+      val app = config.copy(reporter = reports, document = _ => {
+        given Effect[Future] = watched
+        Html(body(child(())))
+      })(ExecutionContext.global)
+      val service = sessions(app, pages, new LongPollingFixture.ManualTime(new Worker))
+      val input = Queue[Future, String]()
+      await(service.createAppIfNeeded(qsid, head, input.stream, PollAdmissionMachine.Transport.Poll,
+        Some(UUID.randomUUID()), Some(Queue[Future, Unit]().stream), Some(page))) shouldBe a[SessionStart.Owned[?]]
+      pages.close()
+      observed.isCompleted shouldBe false
+      val failure = new StateRepository.Rejected(Rejection.Lost)
+      if (failed) loading.failure(failure) else loading.success("late")
+      await(observed.future)
+      rendered.get() shouldBe 0
+      callbacks.deliver()
+      await(input.cancelSignal)
+      reports.errors shouldBe (if (failed) Vector("Unhandled error" -> failure) else Vector.empty)
+    }
+  }
+
   for (lost <- List(true, false)) {
     "An owned poll" should s"close on failed input and report only a malformed frame (lost=$lost)" in withFixture { f =>
       val callbacks = new Notifications
@@ -336,21 +400,9 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers {
     ending <- List("remote expiry", "remote close", "local expiry", "local close", "live")
   } {
     "An unguarded extension" should s"check a queued $delivery without an extra error ($ending)" in withFixture { f =>
-      val callbacks = new Notifications
+      val store = new PendingShutdown(f, ending.startsWith("local"))
+      import store.*
       val tasks = new Notifications
-      val reports = new Reports
-      val remote = Option.unless(ending.startsWith("local")) {
-        val pages = f.keep(RemotePageStore.open(f.clients, f.workers, f.settings, f.timer, reports,
-          nanoTime = () => f.now.millis.toNanos, notifications = callbacks)(identity))
-        await(pages.registration)
-        pages
-      }
-      val pages: PageStore[Future] = remote.getOrElse {
-        f.keep(InMemoryPageStore.open[Future](f.clock.store, InMemoryLease.Settings(Millis(5000), 4), f.timer,
-          reporter = reports, shutdownExecutor = callbacks).toOption.get)
-      }
-      val page = await(pages.renderLoaded(qsid.viewKey, Millis(30000))(Future.successful(7))(
-        (ref, _) => Future.successful(ref))).toOption.get
       var setup = false
       var delivered = Vector.empty[String]
       val extension = Extension.pure[Future, Int, Unit]("view") { _ =>

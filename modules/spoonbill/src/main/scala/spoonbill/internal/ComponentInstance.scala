@@ -390,7 +390,9 @@ final class ComponentInstance[
             component.maybeUpdateState(parameters, value) match {
               case None => ()
               case Some(effect) =>
-                effect.flatMap(newState => writeLoaded(newState, establishBaseline = false)).runAsyncForget
+                effect.flatMap(newState => writeLoaded(newState, establishBaseline = false))
+                  .recover { case error if stateManager.lostOwner(error) => () }
+                  .runAsyncForget
             }
           }
           val rendered = component.render(parameters, value)
@@ -491,7 +493,7 @@ final class ComponentInstance[
         writeLoaded(value)
       }.recoverF { case error =>
         loadFailed(owner.isOpen)
-        Effect[F].fail(error)
+        if (stateManager.lostOwner(error)) Effect[F].unit else Effect[F].fail(error)
       }.runAsyncForget
     catch {
       case NonFatal(error) =>
@@ -528,7 +530,7 @@ final class ComponentInstance[
         // A failed ownership gate cannot recover on another render. Keep this
         // loader settled until remount instead of reporting the same failure.
         loadFailed(owner.isOpen)
-        reporter.error("Component initialization failed", error)
+        if (!stateManager.lostOwner(error)) reporter.error("Component initialization failed", error)
       }
       .runAsyncForget
   }
