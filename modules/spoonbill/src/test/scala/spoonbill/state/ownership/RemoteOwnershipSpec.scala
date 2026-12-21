@@ -534,6 +534,21 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "count each claim of a replaced page on the same service" in {
+    val f = new Fixture()
+    val page = f.fresh()
+    f.storeTime = 50
+    await(f.db.sweep[Future](1)) shouldBe 1
+    f.fresh().generation should be > page.generation
+    val views = f.open()
+    for (expected <- List(1L, 2L)) {
+      f.run(views.claim(page, Discard)(_ => fail("stale claim entered setup"))) shouldBe Left(Rejection.Stale)
+      StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(stale = expected)
+    }
+    f.reads.commits.distinct should have size 2
+    f.lease.close()
+  }
+
   it should "count a claim refused for lease loss and fence the epoch" in {
     val f = new Fixture()
     f.storeTime = 90
@@ -1586,6 +1601,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
           f.renew.run()
       }
       await(pending.result) shouldBe Left(Rejection.Capacity)
+      StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(capacity = 1)
       if (f.renew.size > 0) f.renew.run()
       if (f.acquire.size > 0) f.acquire.run()
       f.reads.commands should have size 1
@@ -1611,6 +1627,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       val pending = new f.Scope(f.open(in), f.fresh())
       f.acquire.run()
       await(pending.result) shouldBe Left(Rejection.Capacity)
+      StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(capacity = 1)
       in.commits shouldBe empty
       f.db.acquire(Claim(f.epoch, pending.page, Discard)) shouldBe a[Claimed]
       f.lease.current shouldBe Some(f.epoch)
