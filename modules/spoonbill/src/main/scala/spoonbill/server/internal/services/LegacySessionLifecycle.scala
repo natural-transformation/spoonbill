@@ -27,6 +27,7 @@ import java.util.concurrent.CancellationException
 import spoonbill.Metrics
 import spoonbill.effect.{AsyncTable, Effect, Hub, Scheduler, StateCell, Stream}
 import spoonbill.internal.{ApplicationInstance, DevMode, ExtensionRuntime, Frontend}
+import spoonbill.server.SessionAccessDenied
 import spoonbill.state.{StateDeserializer, StateManager, StateSerializer, StateStorage}
 import spoonbill.state.ownership.{PageStore, StateRepository}
 import spoonbill.state.ownership.StorageProtocol.{PageRef, Rejection}
@@ -258,8 +259,14 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
       extensions = Option.when(config.extensions.nonEmpty) {
                      val checks = owner.map { check =>
                        new ExtensionRuntime.Checks[F, S, M] {
-                         def state(value: S): F[Unit]   = check(())
-                         def message(value: M): F[Unit] = check(())
+                         // A queued delivery can outlive its owner. Stop the
+                         // extension without reporting the loss a second time.
+                         private def requireOwner(): F[Unit] = check(()).recoverF {
+                           case error: StateRepository.Rejected if error.reason == Rejection.Lost =>
+                             Effect[F].fail(new SessionAccessDenied)
+                         }
+                         def state(value: S): F[Unit]   = requireOwner()
+                         def message(value: M): F[Unit] = requireOwner()
                        }
                      }
                      // Extension callbacks have their own scheduling and rejection contract.
