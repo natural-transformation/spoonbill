@@ -1406,6 +1406,12 @@ download chunk. A failed owner check closes the frontend and ends its
 output. Ordinary retirement can still deliver a final reload frame.
 A replacement lease never revives an earlier view.
 
+The service checks the owner before each extension state or message
+delivery. If the owner has gone, the queued delivery stops without an
+extension error. A remote epoch failure still produces one service error.
+Failures from the extension's own callbacks keep their usual reporting,
+even when the callback encounters a lost owner during shutdown.
+
 ### Remote page service
 
 The private `ManagedPageService.openRemote` factory builds one

@@ -16,7 +16,7 @@ import spoonbill.internal.TimerTestSupport.{Reports, Worker}
 import spoonbill.server.{SessionMode, SpoonbillServiceConfig}
 import spoonbill.state.StateStorage
 import spoonbill.state.javaSerialization.*
-import spoonbill.state.ownership.{InMemoryLease, PageStore, RemotePageStore, RemoteServiceFixture, StateRepository}
+import spoonbill.state.ownership.{InMemoryLease, InMemoryPageStore, PageStore, RemotePageStore, RemoteServiceFixture, StateRepository}
 import spoonbill.state.ownership.StorageProtocol.*
 import spoonbill.web.{PathAndQuery, Request}
 
@@ -40,10 +40,18 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers {
     private val pending = new LinkedBlockingQueue[Runnable]()
     def execute(task: Runnable): Unit = { pending.add(task); () }
     def reportFailure(error: Throwable): Unit = throw error
-    def deliver(): Unit = {
-      Option(pending.poll(10, TimeUnit.SECONDS)).getOrElse(fail("No notification")).run()
-      while (!pending.isEmpty) pending.remove().run()
+    def one(): Unit = Option(pending.poll(10, TimeUnit.SECONDS)).getOrElse(fail("No notification")).run()
+    def drain(): Unit = while (!pending.isEmpty) pending.remove().run()
+    def deliver(): Unit = { one(); drain() }
+  }
+
+  private def sessions(app: SpoonbillServiceConfig[Future, Int, Unit], pages: PageStore[Future],
+                       time: LongPollingFixture.ManualTime) = {
+    val deadline = new SessionsService.RequiredTiming[Future] {
+      def scheduleOnce(delay: FiniteDuration)(job: => Future[Unit]): Future[Scheduler.JobHandler[Future, Unit]] =
+        time.poll.scheduleOnce(delay)(job)
     }
+    new SessionsService(app, new PageService(app), Some(deadline), Some(time.idle), pageStore = Some(pages))
   }
 
   private final class Attach(
@@ -61,17 +69,13 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers {
     val page = render(qsid)
     private val worker = new Worker
     private val time = new LongPollingFixture.ManualTime(worker)
-    private val deadline = new SessionsService.RequiredTiming[Future] {
-      def scheduleOnce(delay: FiniteDuration)(job: => Future[Unit]): Future[Scheduler.JobHandler[Future, Unit]] =
-        time.poll.scheduleOnce(delay)(job)
-    }
     val builds = new AtomicInteger()
     private val base = config
     private val app = base.copy(reporter = reports, extensions = List(Extension.pure[Future, Int, Unit]("view") { _ =>
       builds.incrementAndGet()
       Extension.Handlers[Future, Int, Unit]()
     }))(base.executionContext)
-    val service = new SessionsService(app, new PageService(app), Some(deadline), Some(time.idle), pageStore = Some(pages))
+    val service = sessions(app, pages, time)
     val input = Queue[Future, String]()
     val result = service.createAppIfNeeded(qsid, head, input.stream, PollAdmissionMachine.Transport.Poll,
       Some(UUID.randomUUID()), Some(Queue[Future, Unit]().stream), Some(page))
@@ -275,6 +279,75 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers {
       callbacks.deliver()
       await(attach.input.cancelSignal)
       attach.reports.errors shouldBe expected
+    }
+  }
+
+  for {
+    delivery <- List("state", "message")
+    ending <- List("remote expiry", "remote close", "local expiry", "local close", "live")
+  } {
+    "An unguarded extension" should s"check a queued $delivery without an extra error ($ending)" in withFixture { f =>
+      val callbacks = new Notifications
+      val tasks = new Notifications
+      val reports = new Reports
+      val remote = Option.unless(ending.startsWith("local")) {
+        val pages = f.keep(RemotePageStore.open(f.clients, f.workers, f.settings, f.timer, reports,
+          nanoTime = () => f.now.millis.toNanos, notifications = callbacks)(identity))
+        await(pages.registration)
+        pages
+      }
+      val pages: PageStore[Future] = remote.getOrElse {
+        f.keep(InMemoryPageStore.open[Future](f.clock.store, InMemoryLease.Settings(Millis(5000), 4), f.timer,
+          reporter = reports, shutdownExecutor = callbacks).toOption.get)
+      }
+      val page = await(pages.renderLoaded(qsid.viewKey, Millis(30000))(Future.successful(7))(
+        (ref, _) => Future.successful(ref))).toOption.get
+      var setup = false
+      var delivered = Vector.empty[String]
+      val extension = Extension.pure[Future, Int, Unit]("view") { _ =>
+        setup = true
+        Extension.Handlers[Future, Int, Unit](
+          onState = _ => { delivered :+= "state"; Future.unit },
+          onMessage = _ => { delivered :+= "message"; Future.unit }
+        )
+      }
+      val app = config.copy(reporter = reports, extensions = List(extension))(tasks)
+      val service = sessions(app, pages, new LongPollingFixture.ManualTime(new Worker))
+      val input = Queue[Future, String]()
+      val result = service.createAppIfNeeded(qsid, head, input.stream, PollAdmissionMachine.Transport.Poll,
+        Some(UUID.randomUUID()), Some(Queue[Future, Unit]().stream), Some(page))
+      // Stop after setup, before the first state check runs. For a message,
+      // let the initial state through and publish while the owner is live.
+      while (!setup) tasks.one()
+      await(result) shouldBe a[SessionStart.Owned[?]]
+      if (delivery == "message") {
+        tasks.deliver()
+        await(service.ownedApps(page)._2.topLevelComponentInstance.browserAccess.publish(()))
+      }
+      val before = if (delivery == "state") Vector.empty else Vector("state")
+      delivered shouldBe before
+      val expected = ending match {
+        case "remote expiry" =>
+          f.now = 9500
+          f.timer.fire()
+          val error = intercept[StateRepository.Rejected](await(remote.get.termination))
+          Vector("Remote page service stopped" -> error)
+        case "local expiry" =>
+          f.clock.now = f.clock.store.limits.leaseFor.value
+          f.timer.fire()
+          reports.warnings should have size 1
+          Vector.empty
+        case "live" => Vector.empty
+        case _ => pages.close(); Vector.empty
+      }
+      // The service's shutdown notifications cannot stop the lane first.
+      tasks.deliver()
+      delivered shouldBe (if (ending == "live") before :+ delivery else before)
+      if (ending == "live" || ending == "local expiry") pages.close()
+      callbacks.deliver()
+      tasks.drain()
+      await(input.cancelSignal)
+      reports.errors shouldBe expected
     }
   }
 

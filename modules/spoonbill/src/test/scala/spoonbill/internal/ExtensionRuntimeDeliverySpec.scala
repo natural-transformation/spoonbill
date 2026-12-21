@@ -5,6 +5,8 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Future, Promise}
 import spoonbill.server.SessionAccessDenied
 import spoonbill.snapshot.{ViewSnapshotError, ViewSnapshotException}
+import spoonbill.state.ownership.StateRepository
+import spoonbill.state.ownership.StorageProtocol.Rejection
 
 /** What an extension receives, and in which order. */
 class ExtensionRuntimeDeliverySpec extends AnyFlatSpec with Matchers {
@@ -275,5 +277,17 @@ class ExtensionRuntimeDeliverySpec extends AnyFlatSpec with Matchers {
     gate.failure(new SessionAccessDenied)
     f.taken()
     f.errors shouldBe empty
+  }
+
+  it should "report an extension callback's own storage failure even after stop" in {
+    val gate = Promise[Unit]()
+    val f = new ExtensionRuntimeFixture()(f => List(f.recorder("a", onState = _ => gate.future)))
+    f.attach()
+    f.taken() shouldBe Vector("a.setup", "a.onState(0)")
+    f.runtime.stop()
+    val failure = new StateRepository.Rejected(Rejection.Lost)
+    gate.failure(failure)
+    f.taken()
+    f.errors shouldBe Vector("Extension a: onState failed" -> failure)
   }
 }
