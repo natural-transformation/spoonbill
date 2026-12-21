@@ -1604,6 +1604,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(capacity = 1)
       if (f.renew.size > 0) f.renew.run()
       if (f.acquire.size > 0) f.acquire.run()
+      StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(capacity = 1)
       f.reads.commands should have size 1
       pending.entered.isCompleted shouldBe false
       first.view.live shouldBe true
