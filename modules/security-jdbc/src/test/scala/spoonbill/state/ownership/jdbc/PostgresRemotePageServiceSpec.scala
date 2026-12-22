@@ -1,6 +1,7 @@
 package spoonbill.state.ownership.jdbc
 
 import avocet.Id
+import java.util.UUID
 import java.util.concurrent.{Executors, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
 import org.scalatest.flatspec.AnyFlatSpec
@@ -11,10 +12,10 @@ import scala.util.Using
 import spoonbill.{Context, Extension, Qsid}
 import spoonbill.data.Bytes
 import spoonbill.effect.{Queue, Reporter, Stream}
-import spoonbill.server.{SpoonbillService, SpoonbillServiceConfig, WebSocketRequest, WebSocketResponse}
+import spoonbill.server.{PageStorage, SpoonbillService, SpoonbillServiceConfig, WebSocketRequest, WebSocketResponse}
 import spoonbill.server.internal.services.ManagedPageService
 import spoonbill.state.javaSerialization.*
-import spoonbill.state.ownership.{InMemoryLease, PageStore, RemoteLease, RemoteOwnership, RemotePageStore, RemoteRender, StateRepository}
+import spoonbill.state.ownership.{InMemoryLease, PageStore, RemotePageStore, RemoteStorage, StateRepository}
 import spoonbill.state.ownership.StorageProtocol.*
 import spoonbill.web.{PathAndQuery, Request}
 
@@ -23,10 +24,10 @@ final class PostgresRemotePageServiceSpec extends AnyFlatSpec with Matchers {
 
   private val limits = Limits(Millis(120000), Millis(60000), Millis(30000), Millis(60000),
     2, 2, 2, 64, 4, 4096, renewals = 40, releases = 8)
-  private val settings = RemotePageStore.Settings(
-    RemoteLease.Settings(Millis(5000), Millis(5000)),
-    RemoteRender.Settings(2, Millis(30000), 2),
-    RemoteOwnership.Settings(2, 1, Millis(30000), Millis(30000))
+  private val settings = RemoteStorage.Settings(
+    RemoteStorage.LeaseSettings(Millis(5000), Millis(5000)),
+    RemoteStorage.RenderSettings(2, Millis(30000), 2),
+    RemoteStorage.OwnershipSettings(2, 1, Millis(30000), Millis(30000))
   )
 
   private final class Fixture(use: Using.Manager) {
@@ -43,7 +44,7 @@ final class PostgresRemotePageServiceSpec extends AnyFlatSpec with Matchers {
       })
       ExecutionContext.fromExecutor(executor)
     }
-    def workers() = RemotePageStore.Workers(worker(), worker(), worker(), worker(), worker())
+    def workers() = RemoteStorage.Workers(worker(), worker(), worker(), worker(), worker())
   }
 
   "Remote service construction" should "reject mixed store identities and an unguarded host on a guarded store" in {
@@ -73,6 +74,43 @@ final class PostgresRemotePageServiceSpec extends AnyFlatSpec with Matchers {
           RemotePageStore.open(clients, fixture.workers(), settings, timer, Reporter.PrintReporter)(identity)
         }
       }
+    }.get
+  }
+
+  it should "refuse a duplicate instance without stopping the first service or its host timer" in {
+    Using.Manager { use =>
+      val fixture = new Fixture(use)
+      import fixture.{open, worker, workers}
+      val timer = use(Executors.newSingleThreadScheduledExecutor())
+      val instance = InstanceId(UUID.randomUUID())
+      val reported = Promise[Throwable]()
+      val reports = new Reporter {
+        export Reporter.PrintReporter.{debug, info, warning}
+        def error(message: String): Unit = error(message, new IllegalStateException(message))
+        def error(message: String, cause: Throwable): Unit = { reported.trySuccess(cause); () }
+      }
+      val config = SpoonbillServiceConfig[Future, Int, Unit](
+        stateLoader = (_, _) => Future.successful(7), reporter = reports)(ExecutionContext.global)
+      def start() = {
+        val clients = RemoteStorage.Clients[Future](open(), open(), open(), open(), open(),
+          open().client[Future](worker(), ExecutionContext.global))
+        val storage = PageStorage.remote[Future, Int](clients, workers(), settings, instance = Some(instance))
+        use(storage.open(config, timer))
+      }
+
+      val first = start()
+      await(first.started)
+      val duplicate = start()
+      val refusal = intercept[StateRepository.Rejected](await(duplicate.started))
+      refusal.reason shouldBe Rejection.AlreadyActive
+      await(duplicate.termination.failed) should be theSameInstanceAs refusal
+      await(reported.future) should be theSameInstanceAs refusal
+      duplicate.isReady shouldBe false
+      first.isReady shouldBe true
+      first.close()
+      await(first.termination)
+      first.isReady shouldBe false
+      timer.isShutdown shouldBe false
     }.get
   }
 

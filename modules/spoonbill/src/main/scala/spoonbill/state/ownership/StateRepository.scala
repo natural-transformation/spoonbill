@@ -26,8 +26,8 @@ trait StateRepository[F[_]] {
    */
   def limits: Limits
 
-  /** Provisioned identity shared by all clients. Guarded and projected
-    * namespaces require it before the service can start.
+  /** Provisioned identity shared by all clients. The public remote service
+    * requires it on all six clients for every namespace.
     */
   def storeId: Option[StoreId] = None
 

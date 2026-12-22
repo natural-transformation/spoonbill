@@ -2,6 +2,7 @@ package spoonbill.state.ownership.jdbc
 
 import avocet.dsl.*
 import avocet.dsl.html.{Html, body, p}
+import java.util.UUID
 import java.util.concurrent.{Executors, LinkedBlockingQueue, TimeUnit}
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong, AtomicReference}
 import org.scalatest.flatspec.AnyFlatSpec
@@ -9,6 +10,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import scala.util.Using
+import sessionconsumer.RemotePageHost
 import spoonbill.{Context, Extension, Qsid}
 import spoonbill.core.auth.BrowserPolicy
 import spoonbill.core.security.Identifiers.ConnectionId
@@ -17,10 +19,9 @@ import spoonbill.data.Bytes
 import spoonbill.effect.{Queue, Stream}
 import spoonbill.server.*
 import spoonbill.server.internal.BadRequestException
-import spoonbill.server.internal.services.ManagedPageService
 import spoonbill.snapshot.ViewSnapshotSession
 import spoonbill.state.{javaSerialization, StateDeserializer, StateSerializer}
-import spoonbill.state.ownership.{InMemoryLease, RemoteLease, RemoteOwnership, RemotePageStore, RemoteRender, StateRepository}
+import spoonbill.state.ownership.StateRepository
 import spoonbill.state.ownership.StorageProtocol.*
 import spoonbill.web.{PathAndQuery, Request}
 
@@ -33,17 +34,10 @@ final class PostgresGuardedPageServiceSpec extends AnyFlatSpec with Matchers {
     deliver = (_, _) => Future.successful(None),
     logout = (_, _) => Future.unit
   )
-  private val settings = RemotePageStore.Settings(
-    RemoteLease.Settings(Millis(5000), Millis(5000)),
-    RemoteRender.Settings(2, Millis(30000), 2),
-    RemoteOwnership.Settings(2, 1, Millis(30000), Millis(30000))
-  )
-  private val timer = new InMemoryLease.Timer {
-    def every(period: Millis)(tick: () => Unit): () => Unit = () => ()
-  }
 
-  private final class Pair(use: Using.Manager, mode: Namespace) {
+  private final class Pair(use: Using.Manager, mode: Namespace, sourceId: Option[InstanceId] = None) {
     private val db = use(new StateDatabase())
+    private val timer = use(Executors.newSingleThreadScheduledExecutor())
     private val limits = Limits(Millis(120000), Millis(60000), Millis(30000), Millis(60000),
       2, 2, 2, 192, 4, 4096, renewals = 40, releases = 16, namespace = mode)
     private val store = PostgresStateRepository.create(db.source, limits)
@@ -66,7 +60,7 @@ final class PostgresGuardedPageServiceSpec extends AnyFlatSpec with Matchers {
 
     val snapshot = new AtomicReference(Option.empty[Int])
     private val epochs = new AtomicLong()
-    final class Host extends SessionAccessControl[Future, Int] {
+    final class Host(instance: Option[InstanceId] = None) extends SessionAccessControl[Future, Int] {
       @volatile var allowResume = true
       @volatile var denied = Option.empty[Int]
       @volatile var beforeResume: () => Future[Unit] = () => Future.unit
@@ -129,16 +123,14 @@ final class PostgresGuardedPageServiceSpec extends AnyFlatSpec with Matchers {
           result
         }
       }
-      private val clients = RemotePageStore.Clients[Future](client(), client(), client(), client(), release,
-        client().client[Future](worker(), ExecutionContext.global))
-      private val workers = RemotePageStore.Workers(worker(), worker(), worker(), worker(), worker())
-      private val host = use(ManagedPageService.openRemoteGuarded(config, clients, workers, settings, timer,
-        Retention.KeepFor(Millis(30000))))
-      await(host.registration)
+      private val application = new RemotePageHost(client, worker, release)
+      private val host = use(application.open(config, timer, instance))
+      await(host.started)
+      host.isReady shouldBe true
       val service = host.service
       def released(): Unit = {
         releases.poll(15, TimeUnit.SECONDS) shouldBe Result.Released
-        await(Future(())(workers.release))
+        await(Future(())(application.releaseWorker))
       }
 
       def attach(start: Int = 7, from: String = origin): Future[WebSocketResponse[Future]] = {
@@ -171,14 +163,20 @@ final class PostgresGuardedPageServiceSpec extends AnyFlatSpec with Matchers {
       }
     }
 
-    val source = new Host
-    val peer = new Host
+    val source = new Host(sourceId)
+    val peer = new Host()
     private val page = await(source.service.http(Request(Request.Method.Get, PathAndQuery.Root, Nil, None, Stream.empty)))
     private val cookie = page.header("Set-Cookie").map(_.takeWhile(_ != ';'))
     private val html = await(page.body.fold(Bytes.empty)(_ ++ _)).asUtf8String
     html should include("count 7")
     private val session = "sid:'([^']+)'".r.findFirstMatchIn(html).get.group(1)
     private val render = "render:'([^']+)'".r.findFirstMatchIn(html).get.group(1)
+
+    def register(instance: InstanceId): Result = {
+      val repo = client()
+      val id = repo.admit(Command.Register(instance)).fold(reason => fail(reason.toString), identity)
+      repo.commit(id)
+    }
 
     def checkMarker(): Unit = Using.resource(db.source.getConnection) { connection =>
       Using.resource(connection.prepareStatement("SELECT payload FROM spoonbill_state_node WHERE store_id = ?")) { query =>
@@ -218,6 +216,14 @@ final class PostgresGuardedPageServiceSpec extends AnyFlatSpec with Matchers {
       source.opens.get() shouldBe 0
       peer.opens.get() shouldBe 1
     }
+
+  it should "reserve the guarded host's configured instance id in PostgreSQL" in {
+    Using.Manager { use =>
+      val instance = InstanceId(UUID.randomUUID())
+      val pair = new Pair(use, Namespace.Guarded, Some(instance))
+      pair.register(instance) shouldBe Result.Rejected(Rejection.AlreadyActive)
+    }.get
+  }
 
   it should "reject a delayed resume when a peer acquired and retired the same generation again" in
     withPair(Namespace.Guarded) { pair =>
