@@ -77,6 +77,14 @@ the new patch before confirming navigation, and the next click must run
 the stage 0 handler. A second case holds a real `evalJs` response across
 Back to check that the reply can still release the guarded action queue.
 
+The rolling restart case edits a guarded view on one remote service,
+holds its store retirement, then routes new sockets to a peer. The server
+has 20 seconds to retire the lease and advertises a three-second browser
+retry budget. Two refusals must leave the document in place even if shutdown
+interrupts the close handshake. Once retirement completes, the peer must
+authorize a new baseline, restore the edit and receive no
+clicks from the interval without a live view.
+
 Three more cases edit a child component at stage 1 and disconnect the
 guarded socket. Retained recovery must restore stage 1. For reconstruction
 the fixture changes the location to stage 2 and sets a cookie while
@@ -85,6 +93,15 @@ the new root once. The projected case also moves to stage 2, restoring
 only the click count from the previous view. The snapshot session supplies
 the new epoch. All three cases keep the same document, reset the child
 and exercise the new click handler.
+
+The capacity cases use one view slot and four unclaimed page slots.
+While the first tab owns the view, a second guarded tab must show the
+connection notice and stop reloading. A separate visitor must still get
+HTML. The test captures the client's reload timer and fires it after
+the first tab disconnects. The second tab must then become ready. Run
+this with working tab storage, blocked access and a failed storage write.
+Then reconnect that tab. With discard on disconnect, the refused reconnect
+must reload immediately and become usable again without advancing a timer.
 
 ## Sensitive acknowledgement against the Scala service
 

@@ -1,5 +1,5 @@
 import {renderQuery} from './utils.js';
-import {ConnectionType, initialConnection, connectionStep, connectionOpened, connectionReady,
+import {ConnectionType, RELOAD_WINDOW, initialConnection, connectionStep, connectionOpened, connectionReady,
   currentTransport, currentSchedule, authenticationPending, nextTransport, socketSenderStep, resumingSocket,
   linkUp, noticeShown, pollDelay, pollAnswer, reloadWait, transportNote, frameKind, afterFrame,
   reloadStarted, messageSent, repollsAfterMessage, resumes, connectStarts, socketState, outgoingMessage,
@@ -89,6 +89,9 @@ export class Connection {
     this._guarded = options && options['auth'] === true;
     this._resumeSocket = !this._guarded && Boolean(options && options['wsr'] === true);
     this._replacementEnabled = this._guarded && options['replacement'] === true;
+    const guardRetry = options && options['guardRetry'];
+    this._guardRetry = this._guarded && this._renderQuery && !this._replacementEnabled &&
+      Number.isSafeInteger(guardRetry) && guardRetry > 0 ? Math.min(3000, guardRetry) : 0;
     this._replacementAbort = null;
     if (this._replacementEnabled) {
       // WebKit can close a socket and disallow new fetches before pagehide.
@@ -153,6 +156,7 @@ export class Connection {
   get dispatcher() { return this._dispatcher }
   get authenticationPending() { return authenticationPending(this._lifecycle) }
   get renderQuery() { return this._renderQuery; }
+  get wasReady() { return this._lifecycle.wasReady; }
 
   /**
    * @param {string} type
@@ -665,15 +669,16 @@ export class Connection {
   }
 
   /**
-   * A reload that the framework starts for an unguarded page. The guard allows
-   * one in its window for this tab; a second one shows the notice and waits for
-   * the end of the window. Without sessionStorage the page reloads at once.
+   * Allow one reload per window for this tab. If a refused managed guard
+   * cannot remember the reload across documents, wait a full window even
+   * on the first attempt. Unguarded pages keep their immediate fallback.
    */
-  reloadPage() {
+  reloadPage(guardedRefusal = false) {
     // A page reloads once: another word to reload while one waits changes nothing.
     if (reloadStarted(this._lifecycle)) return;
     const storage = sessionStore();
-    let wait = 0;
+    const fallback = guardedRefusal ? RELOAD_WINDOW : 0;
+    let wait = fallback;
     // The note and the time of the last reload, each in a try of its own.
     try {
       if (storage !== null) {
@@ -682,13 +687,22 @@ export class Connection {
         else if (note === 'remove') storage.removeItem(this._transportKey);
       }
     } catch (_) {}
+    const remember = () => {
+      if (storage === null) return false;
+      try {
+        const stamp = String(Date.now());
+        storage.setItem(this._reloadKey, stamp);
+        return !guardedRefusal || storage.getItem(this._reloadKey) === stamp;
+      } catch (_) { return false; }
+    };
     try {
       if (storage !== null) {
         const stored = storage.getItem(this._reloadKey);
         wait = reloadWait(stored === null ? null : Number(stored), Date.now());
+        if (wait === 0 && !remember()) wait = fallback;
       }
     } catch (_) {
-      wait = 0;
+      wait = fallback;
     }
     const shown = noticeShown(this._lifecycle);
     // From now on no transport is current: nothing is sent, polled or reconnected.
@@ -703,13 +717,9 @@ export class Connection {
     this._kept.length = 0;
     this._historyQueue.length = 0;
     if (!shown && noticeShown(this._lifecycle)) this._dispatcher.dispatchEvent(this._createEvent('interrupt'));
-    const reload = () => {
-      try { if (storage !== null) storage.setItem(this._reloadKey, String(Date.now())); } catch (_) {}
-      window.location.reload();
-    };
     // The timer is only the handle of the wait; the machine knows that the page waits.
-    if (wait === 0) reload();
-    else setTimeout(reload, wait);
+    if (wait === 0) window.location.reload();
+    else setTimeout(() => { remember(); window.location.reload(); }, wait);
   }
 
   /** @private */
@@ -731,13 +741,28 @@ export class Connection {
     this._onReady();
   }
 
+  /** A replacement socket can reach the peer before its store has retired
+   * the old epoch. Use the usual close path, fresh cookies and the same
+   * render reference. Never replay a message from the old bridge.
+   */
+  retryGuardedAttach() {
+    const state = this._lifecycle;
+    if (state.guardRetry && state.guardRetry.epoch === state.epoch && state.epoch !== null) return true;
+    const next = connectionStep(state, {type: 'guard-refused', now: Date.now()});
+    if (state === next) return false;
+    this._lifecycle = next;
+    this.disconnect(true);
+    return true;
+  }
+
   /** @private */
   _onReady() {
     if (connectionReady(this._lifecycle)) {
       return;
     }
     let event = this._createEvent('ready');
-    this._lifecycle = connectionStep(this._lifecycle, {type: 'ready', epoch: this._lifecycle.epoch});
+    this._lifecycle = connectionStep(this._lifecycle, {type: 'ready', epoch: this._lifecycle.epoch,
+      guardRetry: this._guardRetry});
     this._dispatcher.dispatchEvent(event);
   }
 
@@ -750,6 +775,7 @@ export class Connection {
 
   /** @private */
   async _onClose() {
+    const now = Date.now();
     const disconnectedSocket = this._webSocket;
     const disconnectedEpoch = this._lifecycle.epoch;
     // The close lifecycle has started: a connect() waits for its end (socketState).
@@ -774,7 +800,7 @@ export class Connection {
     }
 
     // Allow reconnect to re-emit open and reinitialize the bridge.
-    this._lifecycle = connectionStep(this._lifecycle, {type: 'close', epoch: disconnectedEpoch});
+    this._lifecycle = connectionStep(this._lifecycle, {type: 'close', epoch: disconnectedEpoch, now});
     let event = this._createEvent('close');
     this._dispatcher.dispatchEvent(event);
     if (this._lifecycle.reconnect) {

@@ -4,10 +4,37 @@
 
 ### 15.0 development
 
+- **Managed storage for Akka HTTP and Pekko HTTP.** Open one page service
+  per application with `managedAkkaHttpService` or `managedPekkoHttpService`.
+  The simple apps' `service` can now return a route function or a managed
+  handle. Scala 3 can infer that union even on concrete apps. If callers
+  apply `service` directly, declare its type as `AkkaHttpService` or
+  `PekkoHttpService`. See [actor HTTP hosting](docs/state-storage-ownership-design.md#akka-http-and-pekko-http).
+- **Standalone managed storage.** Override `SpoonbillApp.openPages` to
+  open a page service for each run. The server waits for registration
+  before binding and awaits retirement on shutdown. Use `runServer()`
+  to run the server in the application's effect. `channelGroup` is now
+  a method backed by a lazy default. An existing `override val` still
+  works. Code needing a stable path can bind the group to a local `val`.
+  The default storage and borrowing behavior of `buildServer` are unchanged. See
+  [standalone hosting](docs/state-storage-ownership-design.md#host-shutdown).
+- **Remote page shutdown.** The managed PostgreSQL service can retire
+  its exact registration and hand retained pages to a peer on normal
+  shutdown. Keep the timer and control worker alive while awaiting
+  `termination`. Earlier development schemas need the new
+  `spoonbill_state_retire_v1` function. See
+  [graceful remote shutdown](docs/state-storage-ownership-design.md#graceful-remote-shutdown)
+  and [provisioning](docs/state-storage-ownership-design.md#provisioning).
+- **Managed page services.** Hosts can opt in to page ownership with
+  `PageStorage.inMemory` or `PageStorage.remote`. Open a
+  `ManagedSpoonbillService` once per host to share it across listeners,
+  check readiness and stop renewal on shutdown. See
+  [managed service construction](docs/state-storage-ownership-design.md#managed-service-construction)
+  for capacity limits and remote restart behavior. The default
+  `spoonbillService(config)` still uses `StateStorage`.
 - **Page storage adapters.** The repository protocol and PostgreSQL
   adapter are public. Use `spoonbill-storage-testkit` in test scope to
   [check an adapter against the shared storage laws](docs/state-storage-ownership-design.md#qualifying-a-page-storage-adapter).
-  The public service factory still uses `StateStorage`.
 - **Page storage metrics.** `Metrics.storage` exposes process-wide counters
   for expirations, stale operations, uncertain outcomes, renewal failures
   and capacity refusals, plus a gauge of pending owner releases.
@@ -47,6 +74,12 @@
 
 ### Fixes
 
+- **Scheduler shutdown.** Spoonbill's timer threads are now daemons.
+  After the last listener stops, a timer created for an earlier view
+  can no longer keep the JVM alive. Applications that need a delayed
+  job to finish before exit should await its result. If your own `main`
+  starts a standalone server with `buildServer`, wait for the returned
+  handler's `awaitShutdown()` before returning from `main`.
 - **Akka HTTP and Pekko HTTP startup.** The simple applications now log
   failed HTTP binds and terminate the actor system they created. A
   synchronous route construction error still reaches the caller. A
@@ -56,7 +89,10 @@
   reports the failure instead of waiting indefinitely. `SpoonbillApp`
   removes its hook and stops its listener on startup failure. Its default
   channel group now uses a separate pool so `main` can shut it down
-  without interrupting application cleanup.
+  without interrupting application cleanup. After a failed start or run,
+  `main` reports the failure and exits the JVM with status 1. Applications
+  and tests sharing a JVM should use `runServer()` and handle its result.
+  Each run keeps the JVM alive until it ends, even with no visitors.
 - **Cancelled guarded connections.** Cancelling a reconnect just as the
   default in-memory store restored a retired view could leave its state
   in memory indefinitely. Cleanup now returns it to the bounded cache.

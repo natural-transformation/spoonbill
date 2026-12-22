@@ -14,13 +14,16 @@ final class PostgresStateRepositorySpec extends StorageConformance {
       super.withFixture(test)
     }
 
-  def open(limits: StorageProtocol.Limits): StorageConformance.Store = {
+  def open(limits: StorageProtocol.Limits): StorageConformance.RetiringStore = {
     val db = database
     val id = PostgresStateRepository.create(db.source, limits)
-    new StorageConformance.Store {
-      val first = PostgresStateRepository.open(db.source, id)
+    new StorageConformance.RetiringStore {
+      val first: PostgresStateRepository = PostgresStateRepository.open(db.source, id)
       val second = PostgresStateRepository.open(StateDatabase.source(db.schema), id)
+      def control = first
       def at(millis: Long): Unit = db.at(millis)
     }
   }
+
+  checkLeaseRetirement(open)
 }

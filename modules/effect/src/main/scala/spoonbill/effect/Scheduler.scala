@@ -155,10 +155,15 @@ object Scheduler {
 
   private val cache = TrieMap.empty[AnyRef, Scheduler[List]]
 
-  // Non-daemon, as the java.util.Timer thread it replaces.
+  // The timer can outlive every application using it. Never inherit
+  // process ownership from the thread that schedules the first job.
   private val timerThreads: ThreadFactory = new ThreadFactory {
-    private val count                     = new AtomicInteger(0)
-    def newThread(task: Runnable): Thread = new Thread(task, s"spoonbill-scheduler-${count.incrementAndGet()}")
+    private val count = new AtomicInteger(0)
+    def newThread(task: Runnable): Thread = {
+      val thread = new Thread(task, s"spoonbill-scheduler-${count.incrementAndGet()}")
+      thread.setDaemon(true)
+      thread
+    }
   }
 
   implicit def schedulerF[F[_]: Effect]: Scheduler[F] = cache

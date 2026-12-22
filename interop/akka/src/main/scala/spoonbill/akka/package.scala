@@ -33,7 +33,8 @@ import spoonbill.effect.syntax.*
 import spoonbill.server.{HttpRequest as SpoonbillHttpRequest, SpoonbillService, SpoonbillServiceConfig}
 import spoonbill.server.{WebSocketRequest as SpoonbillWebSocketRequest, WebSocketResponse as SpoonbillWebSocketResponse}
 import spoonbill.server.internal.BadRequestException
-import spoonbill.server.internal.services.{ManagedHttpService, ManagedPageService}
+import spoonbill.server.{ManagedHttpRoutes, ManagedSpoonbillService}
+import spoonbill.server.internal.services.ManagedHttpService
 import spoonbill.state.{StateDeserializer, StateSerializer}
 import spoonbill.web.{PathAndQuery, Request as SpoonbillRequest, Response as SpoonbillResponse}
 import java.util.concurrent.TimeoutException
@@ -62,15 +63,16 @@ package object akka {
       routes(spoonbill.server.spoonbillService(actual), actual, httpConfig, wsLoggingEnabled)
   }
 
-  /** Open once per application. Applying the returned routes only borrows
-    * the already constructed service, including for WebSocket upgrades.
+  /** Open once per application with managedAkkaHttpService(config)(storage.open(_, timer)).
+    * The opener must create a fresh service with the supplied configuration.
+    * Applying routes to a listener only borrows that service.
     */
-  private[spoonbill] def managedAkkaHttpService[F[_]: Effect, S, M](
+  def managedAkkaHttpService[F[_]: Effect, S, M](
     config: SpoonbillServiceConfig[F, S, M],
     wsLoggingEnabled: Boolean = false
-  )(open: SpoonbillServiceConfig[F, S, M] => ManagedPageService[F])(implicit
+  )(open: SpoonbillServiceConfig[F, S, M] => ManagedSpoonbillService[F])(implicit
     actorSystem: ActorSystem, materializer: Materializer, ec: ExecutionContext
-  ): ManagedHttpService[AkkaHttpService] = {
+  ): ManagedHttpRoutes[AkkaHttpService] = {
     val actual = withReporter(config)(actorSystem, config.executionContext)
     ManagedHttpService(open(actual)) { (server, sockets) =>
       httpConfig => routes(server, actual, httpConfig, wsLoggingEnabled, Some(sockets))
@@ -99,7 +101,16 @@ package object akka {
     val wsRouter      = configureWsRoute(spoonbillServer, akkaHttpConfig, actualConfig.reporter, wsLoggingEnabled, sockets)
     val httpRoute     = configureHttpRoute(spoonbillServer, pollRequestTimeout)
 
-    wsRouter ~ httpRoute
+    val route = wsRouter ~ httpRoute
+    sockets.fold(route) { gate =>
+      extractRequest { request =>
+        if (gate.accepting) route
+        else {
+          request.discardEntityBytes()
+          complete(StatusCodes.ServiceUnavailable)
+        }
+      }
+    }
   }
 
   private[akka] def configureWsRoute[F[_]: Effect](

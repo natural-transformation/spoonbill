@@ -33,20 +33,32 @@ def buildServer[F[_]: Effect, B: BytesLike](
   maxTrailerBytes: Int = 16 * 1024,
   maxConnections: Int = 1024,
   closeNotificationWorkers: Int = 2
-)(implicit ec: ExecutionContext): F[ServerSocket.ServerSocketHandler[F]] = {
-  require(wsSetupTimeout > Duration.Zero, "wsSetupTimeout must be positive")
-  require(wsMessageTimeout > Duration.Zero, "wsMessageTimeout must be positive")
-  val webSocketProtocol = new WebSocketProtocol[B](wsMaxMessageBytes)
+)(implicit ec: ExecutionContext): F[ServerSocket.ServerSocketHandler[F]] =
   HttpServer.withConnection[F, B](address, group = group, gracefulShutdown = gracefulShutdown,
     maxRequestHeaderBytes = maxRequestHeaderBytes, requestHeaderTimeout = requestHeaderTimeout,
     requestBodyTimeout = requestBodyTimeout, maxChunkLineBytes = maxChunkLineBytes, maxTrailerBytes = maxTrailerBytes,
-    maxConnections = maxConnections, closeNotificationWorkers = closeNotificationWorkers) { (request, client, upgradeInput) =>
+    maxConnections = maxConnections, closeNotificationWorkers = closeNotificationWorkers)(
+    serveRequests(service, () => true, wsSetupTimeout, wsMaxMessageBytes, wsMessageTimeout))
+
+private[standalone] def serveRequests[F[_]: Effect, B: BytesLike](
+  service: SpoonbillService[F],
+  accepting: () => Boolean,
+  wsSetupTimeout: FiniteDuration = 30.seconds,
+  wsMaxMessageBytes: Int = spoonbill.web.WebSocketLimits.DefaultMaxMessageBytes,
+  wsMessageTimeout: FiniteDuration = 30.seconds
+)(implicit ec: ExecutionContext): (Request[Stream[F, B]], RawDataSocket[F, B], Stream[F, B]) => F[Response[Stream[F, B]]] = {
+  require(wsSetupTimeout > Duration.Zero, "wsSetupTimeout must be positive")
+  require(wsMessageTimeout > Duration.Zero, "wsMessageTimeout must be positive")
+  val webSocketProtocol = new WebSocketProtocol[B](wsMaxMessageBytes)
+  (request, client, upgradeInput) => {
     val protocols = request
       .header(Headers.SecWebSocketProtocol)
       .toSeq
       .flatMap(_.split(','))
       .filterNot(_.isBlank)
-    webSocketProtocol.findIntention(request) match {
+    if (!accepting())
+      Effect[F].pure(Response(Response.Status(503, "Service Unavailable"), Stream.empty[F, B], Nil, Some(0L)))
+    else webSocketProtocol.findIntention(request) match {
       case Some(_) if request.contentLength.exists(_ > 0) || request.header(Headers.TransferEncoding).nonEmpty =>
         Effect[F].pure(Response(Response.Status.BadRequest, Stream.empty[F, B], Nil, Some(0L)))
       case Some(intention) =>
