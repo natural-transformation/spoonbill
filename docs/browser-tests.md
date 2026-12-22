@@ -198,7 +198,7 @@ The runner uses Chromium and WebKit and disables WebSocket for polling cases.
 | `owned-replace`, `owned-replace-ws` | After the same key is rendered again, the old document reloads and the newer generation remains claimable with its own state |
 | `owned-idle`, `owned-idle-ws` | A pause keeps the owner until the idle callback fires. The view then retires, releases its state and reloads on reconnect |
 | `owned-peer`, `owned-peer-ws` | A reconnect to the host without the live view reloads the document and leaves the original owner in place |
-| `owned-restart`, `owned-restart-ws` | Replacing the service wakes a waiting poll or closes a live socket. A new render and cursor take over at the same route |
+| `owned-restart`, `owned-restart-ws` | Shutdown answers a waiting poll with 503 or closes a live socket. The tab keeps its document through a poll retry. The replacement requests one reload at the same route with a new render and cursor |
 | `owned-lost-frame`, `owned-lost-frame-ws` | A short break preserves the claim and replays the missing frame without reloading |
 | `lost-frame` | A DOM frame is lost: the page stays ready, keeps its bridge, gets the lost frame and the frame after it, and does not reload |
 | `stale-dropped`, `stale-held` | The DOM patch is lost, or held, and the user clicks before the retry: no handler runs. After the catch-up the click runs the handler of the new stage |

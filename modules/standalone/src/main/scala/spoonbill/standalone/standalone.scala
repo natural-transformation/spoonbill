@@ -50,6 +50,12 @@ private[standalone] def serveRequests[F[_]: Effect, B: BytesLike](
   require(wsSetupTimeout > Duration.Zero, "wsSetupTimeout must be positive")
   require(wsMessageTimeout > Duration.Zero, "wsMessageTimeout must be positive")
   val webSocketProtocol = new WebSocketProtocol[B](wsMaxMessageBytes)
+  // Further requests on a persistent connection would restart its header
+  // timeout indefinitely while the managed host waits for graceful drain.
+  def lastResponse[A](response: Response[A]): Response[A] = {
+    val headers = response.headers.filterNot(_._1.equalsIgnoreCase(Headers.Connection))
+    response.copy(headers = (Headers.Connection -> "close") +: headers)
+  }
   (request, client, upgradeInput) => {
     val protocols = request
       .header(Headers.SecWebSocketProtocol)
@@ -57,7 +63,7 @@ private[standalone] def serveRequests[F[_]: Effect, B: BytesLike](
       .flatMap(_.split(','))
       .filterNot(_.isBlank)
     if (!accepting())
-      Effect[F].pure(Response(Response.Status(503, "Service Unavailable"), Stream.empty[F, B], Nil, Some(0L)))
+      Effect[F].pure(lastResponse(Response(Response.Status(503, "Service Unavailable"), Stream.empty[F, B], Nil, Some(0L))))
     else webSocketProtocol.findIntention(request) match {
       case Some(_) if request.contentLength.exists(_ > 0) || request.header(Headers.TransferEncoding).nonEmpty =>
         Effect[F].pure(Response(Response.Status.BadRequest, Stream.empty[F, B], Nil, Some(0L)))
@@ -76,7 +82,10 @@ private[standalone] def serveRequests[F[_]: Effect, B: BytesLike](
         // This is just HTTP query
         service
           .http(request.copy(body = request.body.map(Bytes.wrap(_))))
-          .map(response => response.copy(body = response.body.map(_.as[B])))
+          .map { response =>
+            val result = response.copy(body = response.body.map(_.as[B]))
+            if (accepting()) result else lastResponse(result)
+          }
     }
   }
 }
