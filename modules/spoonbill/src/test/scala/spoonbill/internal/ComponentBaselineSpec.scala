@@ -11,7 +11,7 @@ import spoonbill.effect.{Effect, Queue, Reporter, Scheduler}
 import spoonbill.state.{StateDeserializer, StateManager}
 import spoonbill.state.javaSerialization.*
 import spoonbill.state.ownership.{InMemoryLease, InMemoryPageStore, InMemoryStateRepository, PageStoreClock}
-import spoonbill.state.ownership.StorageProtocol.{Limits, Millis, Retention}
+import spoonbill.state.ownership.StorageProtocol.{Limits, Millis, Rejection, Retention}
 
 class ComponentBaselineSpec extends AnyFlatSpec with Matchers {
   import avocet.dsl.*
@@ -85,14 +85,54 @@ class ComponentBaselineSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  it should "keep an unreadable stored child from repeatedly starting its loader" in {
-    import ctx.*
+  private def withPage(test: (InMemoryPageStore[Future], StateManager[Future]) => Unit): Unit = {
     val clock = new PageStoreClock(
       Limits(Millis(10000), Millis(30000), Millis(1000), Millis(5000), 1, 1, 1, 16, 8, 4096)
     )
     val pages = InMemoryPageStore.open[Future](clock.store, InMemoryLease.Settings(Millis(5000), 4),
       new clock.Timer, reporter = new Reports).toOption.get
-    val key = Qsid.of("component", "unreadable").viewKey
+    try {
+      val key = Qsid.of("component", "baseline").viewKey
+      val ref = result(pages.render(key, 0, Millis(30000))(Future.successful)).toOption.get
+      result(pages.claim(ref, Retention.Discard) { view =>
+        test(pages, view.attachedManager)
+        Future.unit
+      }) shouldBe Right(())
+    } finally pages.close()
+  }
+
+  for (replace <- List(false, true); lost <- List(false, true)) {
+    val operation = if (replace) "reused address loader" else "parameter update"
+    it should s"report only an application rejection during a $operation (lost=$lost)" in withPage { (pages, storage) =>
+      import ctx.*
+      val pending = Promise[Int]()
+      val failure = new InMemoryStateRepository.Rejected(Rejection.Lost)
+      var started = false
+      def load(): Future[Int] = { started = true; pending.future }
+      val original = new Component[Future, Int, Int, Unit](0) {
+        override def maybeUpdateState(parameters: Int, state: Int) = Option.when(parameters == 1)(load())
+        def render(parameters: Int, state: Int): context.Node = div(state.toString)
+      }
+      val replacement = new Component[Future, Int, Int, Unit]((_: Int) => load()) {
+        def render(parameters: Int, state: Int): context.Node = div(state.toString)
+      }
+      val f = new App(state => Html(body(if (replace && state == 1) replacement(state) else original(state))), storage)
+      try {
+        f.start()
+        started shouldBe false
+        f.change(1)
+        started shouldBe true
+        if (lost) { pages.close(); pending.success(2) }
+        else pending.failure(failure)
+        f.worker.drain()
+        val message = if (replace) "Component initialization failed" else "Unhandled error"
+        f.reports.errors shouldBe (if (lost) Vector.empty else Vector(message -> failure))
+      } finally f.close()
+    }
+  }
+
+  it should "keep an unreadable stored child from repeatedly starting its loader" in {
+    import ctx.*
     var readable = false
     given StateDeserializer[String] = bytes =>
       if (readable) spoonbill.state.javaSerialization.deserializer[String].deserialize(bytes) else None
@@ -111,9 +151,8 @@ class ComponentBaselineSpec extends AnyFlatSpec with Matchers {
       }
     }
     try {
-      val ref = result(pages.render(key, 0, Millis(30000))(Future.successful)).toOption.get
-      result(pages.claim(ref, Retention.Discard) { view =>
-        val f = new App(state => Html(body(child(state))), view.attachedManager)
+      withPage { (_, storage) =>
+        val f = new App(state => Html(body(child(state))), storage)
         try {
           f.start()
           loaded.success("stored")
@@ -126,12 +165,10 @@ class ComponentBaselineSpec extends AnyFlatSpec with Matchers {
           f.change(1)
           rendered shouldBe Vector("stored")
           starts shouldBe 1
-          Future.unit
         } finally f.close()
-      }) shouldBe Right(())
+      }
     } finally {
       retry.trySuccess("retry")
-      pages.close()
     }
   }
 

@@ -347,7 +347,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
       // The managed service already stops every registered input on
       // termination and reports the epoch failure once. A normal host
       // shutdown must not report a storage error for each open view.
-      drain.detach(Option.when(onLoss.isEmpty)(new StateRepository.Rejected(Rejection.Lost)))()
+      drain.detach(Option.when(onLoss.isEmpty)(drain.refusals.reject(Rejection.Lost)))()
       onLoss = None
       offered.trySuccess(Left(Rejection.Lost))
       ExecutionContext.global.execute(() => settled.tryFailure(new StateRepository.Rejected(Rejection.Lost)))

@@ -1530,6 +1530,20 @@ extension error. A remote epoch failure still produces one service error.
 Failures from the extension's own callbacks keep their usual reporting,
 even when the callback encounters a lost owner during shutdown.
 
+The store can fence a view before its shutdown notification arrives.
+Queued transitions, renders, timers, component loads and unguarded browser
+input can reach the owner check during that interval. For these operations
+the runtime skips the extra error report when the view's own check or
+state manager refuses the work with `Lost`. A remote view's component
+edit queue can refuse a late load before the state manager sees it, so
+both identify refusals from the same owner.
+
+Failed input still closes a resumable view, and `transitionForce` still
+returns the refusal to its caller. An application throwing
+`StateRepository.Rejected(Lost)`, a refusal from another view and a
+capacity failure still produce their usual reports. Guarded input
+denials and component cleanup failures keep their own reporting rules.
+
 ### Remote page service
 
 The private `ManagedPageService.openRemote` factory builds one
@@ -1644,6 +1658,13 @@ executor. It closes the handle once it stops serving that application,
 before taking down the executors or effect runtime. Stopping an individual
 listener need not mean that the application is stopping.
 
+When a managed page store closes or permanently loses its lease, a
+long poll that would order a reload gets HTTP 503 instead. The old
+document keeps its retry loop and can reach a replacement host. A reload
+at shutdown could replace that document with an error page. Losing a
+single view or temporarily replacing a local lease does not stop the
+store. The usual reload rules still apply in those cases.
+
 Each unguarded first attach registers a shutdown callback before dispatch, including
 while it is waiting to claim a page. A failed or timed-out attach drops the
 callback. A published view keeps it across transport breaks until retirement.
@@ -1706,21 +1727,24 @@ owns the handle, listener and JVM hook for one run. A failed start or
 cancelled run releases what it acquired in reverse order. A resource
 that arrives after cancellation releases itself, including on Cats
 Effect 2 and Monix where cancellation can race a masked acquisition.
-The hook and the application share one stop. For a managed run, shutdown
-rejects new HTTP requests and WebSocket upgrades on existing connections
-with HTTP 503. Requests already admitted can finish. Both callers wait
-for page service termination before graceful client disconnection.
+The hook and the application share one stop. A managed run lets admitted
+requests finish. If shutdown has begun when the host returns an HTTP
+response, it sends `Connection: close` and closes after the body. It
+does not dispatch buffered requests after that response. On a connection
+still waiting for a request, a new request or upgrade gets HTTP 503 and
+the connection closes. Both callers wait for page service termination
+before waiting for the graceful drain.
 If the accept loop fails first, the application still stops renewal while
 requests drain. If a failed connection also interrupts the drain, the
 failure that triggered shutdown remains primary.
-A client can still delay graceful shutdown by keeping its connection open.
+An idle connection with no pending request can still wait for the header
+timeout. An active response stream can also delay shutdown.
 
 `SpoonbillApp.main` owns the JVM. After a failed start or run, including
 terminal page loss, it shuts down its default channel group, reports the
 error and exits with status 1. This allows a supervisor to restart the
-process even when an application worker is still running. With graceful
-shutdown, a client sending more requests can keep the connection open
-and delay exit indefinitely. The JVM can exit before a view even starts
+process even when an application worker is still running. A graceful
+drain can delay exit. The JVM can exit before a view even starts
 `onDestroy`. To give views time, register a JVM shutdown hook that waits
 for application cleanup signals up to a deadline. Keep the executors
 needed for cleanup available during that wait.
@@ -2299,7 +2323,10 @@ and a working click handler.
 
 The [standalone cases](../modules/standalone/src/test/scala/spoonbill/standalone/StandaloneHostSpec.scala)
 cover delayed startup and retirement, failure before and after bind,
-shutdown during hook installation and dispatch on a persistent connection.
+shutdown during hook installation, a waiting poll and persistent connections.
+The [HTTP framing cases](../modules/http/src/test/scala/spoonbill/http/HttpServerBodyFramingSpec.scala)
+check that a response with a close token finishes before disconnection
+and that no buffered request runs after it.
 The [external application](../modules/standalone/src/test/scala/sessionconsumer/StandalonePageStorageSpec.scala)
 reuses the only registration after a failed bind and shares one service
 across two listeners.

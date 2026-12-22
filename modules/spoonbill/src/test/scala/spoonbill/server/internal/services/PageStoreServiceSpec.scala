@@ -36,6 +36,7 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
   private val field   = "__spoonbill_render"
   private val cookie  = Some("deviceId=device")
   private val fileInput = new spoonbill.Context.ElementId(Some("upload"))
+  private val retryPoll = LongPollingFixture.Answer(503, None, None, "", Some("no-cache"))
 
   /** One service renders, another claims the same stored page with an independent lease. */
   private final class Pair {
@@ -318,7 +319,7 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
     time.activeTimers shouldBe 0
   }
 
-  it should "wake a waiting poll, retire without idle time and fence the closed host" in withPair { pair =>
+  it should "ask a waiting poll to retry, retire without idle time and fence the closed host" in withPair { pair =>
     import pair.*
     val old = loadPage()
     poll(old).frame shouldBe Some(1L)
@@ -328,11 +329,11 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
     target.close()
     receiveTimer.fire()
     pair.run(target.active) shouldBe false
-    read(pair.run(pending)).body shouldBe "[1]"
+    read(pair.run(pending)) shouldBe retryPoll
     destroyed shouldBe Vector(7)
     time.activeTimers shouldBe 0
     val next = loadPage()
-    poll(next).body shouldBe "[1]"
+    poll(next) shouldBe retryPoll
     get(renderer, pollPath(next)).frame shouldBe Some(1L)
     time.advance(31.seconds)
     destroyed shouldBe Vector(7, 7)
@@ -363,7 +364,7 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
     val first = pendingPoll(page, drain = false)
     first.isCompleted shouldBe false
     target.close()
-    read(await(first)).body shouldBe "[1]"
+    read(await(first)) shouldBe retryPoll
     time.activeTimers shouldBe 0
     get(renderer, pollPath(page)).frame shouldBe Some(1L)
     states shouldBe Vector(7)
@@ -377,7 +378,7 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
     access.isCompleted shouldBe true
     first.isCompleted shouldBe false
     target.close()
-    read(pair.run(first)).body shouldBe "[1]"
+    read(pair.run(first)) shouldBe retryPoll
     val next = loadPage()
     setup = () => Future.unit
     val frame = get(renderer, pollPath(next))

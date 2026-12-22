@@ -103,6 +103,9 @@ private[spoonbill] final class RemoteLease private (
   /** Normal close succeeds. Expiry, rejection and backend failures fail this signal. */
   def termination: Future[Unit] = done.future
 
+  // A waiter can observe the lost lease before cleanup completes the termination signal.
+  private[ownership] def isStopped: Boolean = lock.synchronized(state == State.Stopped)
+
   private def begin(instance: InstanceId): Unit = dispatch(Event.Start(instance))
   def current: Option[Lease] = advance(Event.Check).state.current
   def close(): Unit = { advance(Event.Close); () }
@@ -157,7 +160,7 @@ private[spoonbill] final class RemoteLease private (
   // Never run a codec, user callback or storage operation under this lock.
   private[ownership] def whileTracked[A](cell: RemoteStateManager[?])(operation: => A): A =
     within((_, _) => Option.when(managers.contains(cell))(attempt(operation))).flatten
-      .getOrElse(throw new StateRepository.Rejected(metrics.rejected(Rejection.Lost))).get
+      .getOrElse(throw cell.refusals.reject(metrics.rejected(Rejection.Lost))).get
 
   private[ownership] def forget(cell: RemoteStateManager[?]): Unit =
     lock.synchronized { managers -= cell }

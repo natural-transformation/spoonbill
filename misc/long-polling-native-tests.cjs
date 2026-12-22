@@ -1421,13 +1421,15 @@ async function refusedHistory(browser) {
 }
 
 /**
- * Replace the service with a poll waiting or a socket still open. The browser
- * gets no input until the replacement is ready. The 10 s bound is shorter
- * than both the 15 s poll wait and the 30 s idle timeout of resume-long.
+ * Replace the service with a poll waiting or a socket still open. Hold the
+ * retry to verify the tab keeps its document until a replacement answers.
+ * The 10 s bound is shorter than both the 15 s poll wait and the 30 s
+ * idle timeout of resume-long.
  */
 async function ownedRestart(browser, polling) {
   const path = '/orders/42', scenario = 'resume-long';
   const {context, page, state} = await open(browser, path, {scenario, polling, owned: true});
+  let release = () => {};
   try {
     const render = await page.evaluate(() => window.kfg.render);
     if (polling)
@@ -1435,11 +1437,23 @@ async function ownedRestart(browser, polling) {
     const attempts = polling ? state.polled : state.connections;
     const first = attempts.at(-1);
     if (!polling) assert.equal(first.closed, false);
-    const answered = state.answers.length;
-    await Promise.all([
-      control(context, `start/${scenario}/plain/none?owned=1`),
-      waitFor(() => state.loads === 2, 'Service shutdown did not promptly reload the page')
-    ]);
+    const sent = attempts.length;
+    if (polling) state.hang = new Promise(resolve => { release = resolve; });
+    await control(context, `start/${scenario}/plain/none?owned=1`);
+    if (polling) {
+      await waitFor(() => attempts.length > sent, 'The waiting poll did not retry after shutdown');
+      const answer = state.answers.find(value => value.poll === first);
+      assert.ok(answer, 'The old service did not answer the waiting poll');
+      assert.equal(answer.status, 503);
+      assert.equal(answer.frame, undefined);
+      assert.equal(answer.body, '');
+      assert.deepEqual(attempts[sent], first, 'The retry changed the page, render or cursor');
+      assert.equal(state.loads, 1, 'The page reloaded before the replacement answered');
+      assert.equal(await page.evaluate(() => window.kfg.render), render);
+      state.hang = null;
+      release();
+    }
+    await waitFor(() => state.loads === 2, 'The replacement did not promptly reload the page');
     await usable(page, state, polling, 'The replacement service never became ready to take a click');
     assert.equal(page.url(), origin + path);
     assert.equal(await stage(page), 'stage 42');
@@ -1448,8 +1462,8 @@ async function ownedRestart(browser, polling) {
     assert.notEqual(replacement, render, 'The new service reused the old render');
     assert.notEqual(attempts.at(-1).page, first.page, 'The new document reused the old cursor');
     if (polling) {
-      const {page: id, status: code, body} = state.answers[answered];
-      assert.deepEqual({id, code, body}, {id: first.page, code: 200, body: '[1]'}, 'The waiting poll did not get a reload');
+      assert.ok(state.answers.some(answer => answer.poll === attempts[sent] && answer.status === 200 &&
+        answer.frame === undefined && answer.body === '[1]'), 'The replacement did not request a reload on retry');
     } else {
       assert.equal(first.closed, true, 'Shutdown left the original socket open');
       assert.ok(state.connections.some(socket => socket.page === first.page && socket.frames.includes('[1]')),
@@ -1460,7 +1474,7 @@ async function ownedRestart(browser, polling) {
     await waitFor(async () => (await status(context)).clicks.length === 1, 'The new service ran no handler');
     assert.deepEqual((await status(context)).clicks, [42]);
     assert.equal(state.loads, 2, 'The page reloaded more than once');
-  } finally { state.finished = true; await context.close(); }
+  } finally { state.finished = true; release(); await context.close(); }
   return state;
 }
 

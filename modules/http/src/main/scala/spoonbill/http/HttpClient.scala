@@ -101,13 +101,10 @@ class HttpClient[F[_]: Effect, B: BytesLike] private (
       else {
         var count = 0L
         val finished = new AtomicBoolean()
-        val closes = response.headers.exists { case (name, value) =>
-          name.equalsIgnoreCase(Headers.Connection) && value.split(',').exists(_.trim.equalsIgnoreCase("close"))
-        }
         val upgraded = response.status.code == 101
         val bodyless = Http11.isBodylessResponse(request.method, response.status)
         val expectedLength = if (upgraded) None else if (bodyless) Some(0L) else response.contentLength
-        val reusable = !closes && !upgraded &&
+        val reusable = !upgraded && !Http11.closesConnection(response) &&
           (bodyless || response.contentLength.isDefined || response.header(Headers.TransferEncoding).contains("chunked"))
         response.copy(body = new Stream[F, B] {
           def pull(): F[Option[B]] = Effect[F].delayAsync {
