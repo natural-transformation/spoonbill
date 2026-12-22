@@ -1780,10 +1780,32 @@ before binding and before returning the listener. Failed startup waits
 for page retirement and preserves the startup error. Shutdown can
 interrupt pending registration and terminates any late listener.
 Terminal page loss stops the listener and the app's default actor
-system. A supplied system stays up. Dedicated non-daemon threads can
-keep the process alive without a listener. The example uses an executor
+system. A supplied system stays up. The example uses an executor
 independent of the actor system to start graceful shutdown of the
 dedicated pools. Leave shared pools to their owner until all users finish.
+
+After a browser connects, Spoonbill's scheduler can keep the JVM alive
+without a listener. A storage worker waiting for a database reply can
+also outlive shutdown. Set database timeouts and monitor the listener.
+
+For a supervised JVM dedicated to one simple app **using its default
+actor system**, you can have coordinated shutdown exit the JVM with a
+failure status. Put the following in `application.conf`. For Pekko use
+`pekko.coordinated-shutdown` instead.
+
+```hocon
+akka.coordinated-shutdown {
+  exit-jvm = on
+  exit-code = 1
+}
+```
+
+With these settings, terminal page loss, a failed start and even a
+programmatic stop can trigger a supervisor restart. Leave `exit-jvm`
+off for in-process tests, shared JVMs and apps that supply an actor
+system. A simple app with a supplied system terminates its unused
+default system during startup. Enabling JVM exit there can end the
+process before the listener binds.
 
 During coordinated shutdown the service unbind task starts page retirement
 and asks the HTTP binding to terminate with a three-second deadline. It
@@ -1794,6 +1816,11 @@ drain failures. The actor system's phase timeout still applies. If coordinated
 shutdown is disabled, system termination only initiates cleanup. Keep
 the timer and workers available through the handle's `termination` and
 the effect runtime available for any remaining application finalizers.
+After SIGTERM or a configured JVM exit, the process can end before a
+view runs `onDestroy`. To give views time to finish, register a task
+in `before-actor-system-terminate` that waits for the application's own
+cleanup signals up to a deadline. A blocked storage call can outlast
+that wait. Avoid relying on `onDestroy` for guaranteed cleanup.
 The [limits on closing during registration](#graceful-remote-shutdown) apply.
 
 An embedding host can open the same handle directly. Install cleanup
