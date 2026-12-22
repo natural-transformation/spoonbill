@@ -145,6 +145,11 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
       }
     }
 
+  def pageStoreStopped: Boolean = stores match {
+    case OwnedStore(pages, _, _) => pages.isStopped
+    case _                       => false
+  }
+
   def ifLive[A](target: SessionPage)(gone: => F[A])(run: => F[A]): F[A] = target.reference match {
     case None      => run
     case Some(ref) => withOwner(ref)(gone)(_ => run)

@@ -2,6 +2,7 @@ package spoonbill.standalone
 
 import avocet.dsl.*
 import avocet.dsl.html.*
+import java.io.{BufferedReader, InputStreamReader}
 import java.net.{BindException, InetSocketAddress, ServerSocket, Socket, SocketAddress, URI}
 import java.net.http.{HttpClient, HttpRequest, HttpResponse as ClientResponse}
 import java.nio.channels.{AsynchronousChannelGroup, ClosedChannelException, ShutdownChannelGroupException}
@@ -12,7 +13,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.effect.{Effect, Reporter}
-import spoonbill.server.{HttpResponse, ManagedSpoonbillService, SpoonbillServiceConfig}
+import spoonbill.server.{HttpResponse, ManagedSpoonbillService, SpoonbillService, SpoonbillServiceConfig}
 import spoonbill.server.internal.services.ManagedPageService
 import spoonbill.state.javaSerialization.*
 import spoonbill.state.ownership.{InMemoryLease, InMemoryStateRepository}
@@ -146,8 +147,10 @@ final class StandaloneHostSpec extends AnyFlatSpec with Matchers {
       stopping.isCompleted shouldBe false
       // Only one registration fits. Reuse it while the old client is still draining.
       app.open().close()
-      app.response.completeWith(HttpResponse.ok[Future]("done"))
-      pending.get(5, TimeUnit.SECONDS).body() shouldBe "done"
+      app.response.completeWith(HttpResponse.ok[Future]("done", Seq("connection" -> "keep-alive")))
+      val result = pending.get(5, TimeUnit.SECONDS)
+      result.body() shouldBe "done"
+      result.headers().allValues("Connection") shouldBe java.util.List.of("close")
       stopping
     } finally {
       app.response.completeWith(HttpResponse.ok[Future]("done"))
@@ -271,38 +274,85 @@ final class StandaloneHostSpec extends AnyFlatSpec with Matchers {
     app.removals.get() shouldBe 1
   }
 
-  it should "finish an admitted request and refuse new work on the same connection after stop" in withApp() { app =>
-    val running = app.start()
-    val (address, hook) = await(app.installed.future)
-    val socket = new Socket()
-    val stopping = try {
-      socket.connect(address, 3000)
-      socket.setSoTimeout(5000)
-      val get = "GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes("US-ASCII")
-      socket.getOutputStream.write(get)
-      await(app.holding.future)
-      val stopping = Future(hook.run())(ExecutionContext.global)
-      await(app.cancelled.future)
-      // Queue both a normal request and an upgrade on this exact socket.
-      socket.getOutputStream.write(get)
-      val upgrade = "GET /bridge/web-socket/retired HTTP/1.1\r\nHost: localhost\r\n" +
-        "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" +
-        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
-      socket.getOutputStream.write(upgrade.getBytes("US-ASCII"))
-      socket.shutdownOutput()
-      app.response.completeWith(HttpResponse.ok[Future]("done"))
-      val replies = new String(socket.getInputStream.readAllBytes(), "US-ASCII")
-      replies should startWith("HTTP/1.1 200 ")
-      replies should include("\r\n\r\ndoneHTTP/1.1 503 ")
-      replies.sliding("HTTP/1.1 503 ".length).count(_ == "HTTP/1.1 503 ") shouldBe 2
-      app.requests.get() shouldBe 1
-      stopping
-    } finally {
-      app.response.completeWith(HttpResponse.ok[Future]("done"))
-      socket.close()
+  private val get = "GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n"
+  private val upgrade = "GET /bridge/web-socket/retired HTTP/1.1\r\nHost: localhost\r\n" +
+    "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" +
+    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+
+  Seq("request" -> get, "upgrade" -> upgrade).foreach { (kind, late) =>
+    it should s"refuse a new $kind on an existing connection and close it after stop" in withApp() { app =>
+      val running = app.start()
+      val (address, hook) = await(app.installed.future)
+      val socket = new Socket()
+      try {
+        socket.connect(address, 3000)
+        socket.setSoTimeout(5000)
+        val reader = new BufferedReader(new InputStreamReader(socket.getInputStream, "US-ASCII"))
+        def headers() = Iterator.continually(reader.readLine()).takeWhile(line => line != null && line.nonEmpty).toList
+        app.response.completeWith(HttpResponse.ok[Future](""))
+        socket.getOutputStream.write(get.getBytes("US-ASCII"))
+        headers().head should startWith("HTTP/1.1 200 ")
+        val stopping = Future(hook.run())(ExecutionContext.global)
+        await(app.cancelled.future)
+        socket.getOutputStream.write(late.getBytes("US-ASCII"))
+        val refusal = headers()
+        refusal.head should startWith("HTTP/1.1 503 ")
+        refusal should contain("Connection: close")
+        reader.read() shouldBe -1
+        app.requests.get() shouldBe 1
+        await(stopping)
+        await(running)
+      } finally socket.close()
     }
-    await(stopping)
-    await(running)
+  }
+
+  it should "let a waiting long poll retry on the next host and close its connection" in {
+    // Signal only after dispatch to the real page service, so the 503
+    // cannot come from the admission check on a request sent too late.
+    val pollEntered = Promise[Boolean]()
+    val app = new App(local, managed = true) {
+      override def open(): ManagedSpoonbillService[Future] = {
+        val pages = super.open()
+        val delegate = pages.service
+        new ManagedSpoonbillService[Future] {
+          export pages.{started, isReady, termination, close}
+          val service = new SpoonbillService[Future] {
+            export delegate.ws
+            def http(request: spoonbill.server.HttpRequest[Future]): Future[HttpResponse[Future]] = {
+              val answer = delegate.http(request)
+              if (request.param("seen").contains("1")) pollEntered.trySuccess(!answer.isCompleted)
+              answer
+            }
+          }
+        }
+      }
+    }
+    withHost(app) { server =>
+      val running = server.start()
+      val (address, hook) = await(server.installed.future)
+      val client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build()
+      val shutdown = try {
+        def ask(path: String) = HttpRequest.newBuilder(request(address, path), (_, _) => true)
+          .header("Cookie", "deviceId=waiting").build()
+        val html = client.send(ask("/"), ClientResponse.BodyHandlers.ofString()).body()
+        def field(name: String) = s"$name:'([^']+)'".r.findFirstMatchIn(html).get.group(1)
+        val page = java.util.UUID.randomUUID()
+        def poll(seen: Int) = client.sendAsync(
+          ask(s"/bridge/long-polling/${field("sid")}/subscribe?page=$page&seen=$seen&__spoonbill_render=${field("render")}"),
+          ClientResponse.BodyHandlers.ofString())
+        poll(0).get(5, TimeUnit.SECONDS).headers().firstValue("spoonbill-frame").orElse("") shouldBe "1"
+        val waiting = poll(1)
+        await(pollEntered.future) shouldBe true
+        val stopping = Future(hook.run())(ExecutionContext.global)
+        val result = waiting.get(5, TimeUnit.SECONDS)
+        result.statusCode() shouldBe 503
+        result.body() shouldBe ""
+        result.headers().firstValue("Connection").orElse("") shouldBe "close"
+        stopping
+      } finally client.close()
+      await(shutdown)
+      await(running)
+    }
   }
 
   it should "keep the public storage default and leave a borrowed service running" in withApp(managed = false) { app =>

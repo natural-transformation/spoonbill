@@ -310,6 +310,42 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers with Eventua
     await(host.started)
   }
 
+  it should "ask a poll to retry once the lease is lost, before termination completes" in withFixture { f =>
+    import spoonbill.data.Bytes
+    import spoonbill.effect.Stream
+
+    // Hold shutdown after requests have lost authority but before any termination notification.
+    val cancelling = Promise[Unit]()
+    val resume = Promise[Unit]()
+    val timer = new InMemoryLease.Timer {
+      def every(period: Millis)(tick: () => Unit): () => Unit = {
+        val cancel = f.timer.every(period)(tick)
+        () => { cancel(); cancelling.success(()); await(resume.future) }
+      }
+    }
+    val pages = f.keep(RemotePageStore.open(f.clients, f.workers, f.settings, timer, new Reports,
+      nanoTime = () => f.now.millis.toNanos)(identity))
+    await(pages.registration)
+    val page = await(pages.renderLoaded(qsid.viewKey, Millis(30000))(Future.successful(7))(
+      (ref, _) => Future.successful(ref))).toOption.get
+    val server = spoonbill.server.buildSpoonbillService(config, Some(pages))
+    val path = PathAndQuery.fromString(s"/bridge/long-polling/session/subscribe?page=${UUID.randomUUID()}&seen=0")
+      .withParam(RenderReference.Parameter, RenderReference.encode(qsid, page))
+    def poll() =
+      await(server.http(Request(Request.Method.Get, path, Nil, None, Stream.empty[Future, Bytes], Some("deviceId=device"))))
+    try {
+      poll().header("spoonbill-frame") shouldBe Some("1")
+      f.now = f.client.limits.leaseFor.value - f.settings.lease.margin.value
+      val expiry = Future(f.timer.fire())(f.workers.control)
+      await(cancelling.future)
+      pages.termination.isCompleted shouldBe false
+      poll().status.code shouldBe 503
+      resume.success(())
+      await(expiry)
+      intercept[StateRepository.Rejected](await(pages.termination)).reason shouldBe Rejection.Lost
+    } finally resume.trySuccess(())
+  }
+
   it should "reject a shared receipt window before scheduling registration" in {
     Using.resource(new RemoteServiceFixture(renewals = 0, releases = 0)) { f =>
       val error = intercept[IllegalArgumentException](f.open(config))
