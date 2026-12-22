@@ -86,6 +86,7 @@
   without interrupting application cleanup. After a failed start or run,
   `main` reports the failure and exits the JVM with status 1. Applications
   and tests sharing a JVM should use `runServer()` and handle its result.
+  Each run keeps the JVM alive until it ends, even with no visitors.
 - **Cancelled guarded connections.** Cancelling a reconnect just as the
   default in-memory store restored a retired view could leave its state
   in memory indefinitely. Cleanup now returns it to the bounded cache.

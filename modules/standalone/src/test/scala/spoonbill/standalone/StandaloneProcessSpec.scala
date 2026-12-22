@@ -5,12 +5,13 @@ import avocet.dsl.html.{Html, body, p}
 import java.io.File
 import java.net.{InetSocketAddress, ServerSocket, URI}
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
+import java.nio.channels.AsynchronousChannelGroup
 import java.nio.file.{Files, Path}
 import java.util.UUID
-import java.util.concurrent.{ScheduledThreadPoolExecutor, TimeUnit}
+import java.util.concurrent.{Executors, ScheduledThreadPoolExecutor, ThreadFactory, TimeUnit}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.concurrent.{ExecutionContext, ExecutionContextExecutorService, Future, Promise}
 import scala.util.Using
 import spoonbill.effect.{Effect, Reporter}
 import spoonbill.server.{ManagedSpoonbillService, PageStorage, SpoonbillServiceConfig}
@@ -52,6 +53,7 @@ final class StandaloneProcessSpec extends AnyFlatSpec with Matchers {
     output should include("View attached")
     output should include("Pages retired")
     output should include("Simulated lease loss")
+    output should include("Application shutdown hook ran")
   }
 
   it should "retire pages and exit with a failure when the port is occupied" in {
@@ -64,6 +66,12 @@ final class StandaloneProcessSpec extends AnyFlatSpec with Matchers {
     runChild("runtime") should include("Failed to run the effect")
   }
 
+  it should "report a missing class at startup and run application shutdown hooks" in {
+    val output = runChild("missing")
+    output should include("java.lang.NoClassDefFoundError: org/postgresql/Driver")
+    output should include("Application shutdown hook ran")
+  }
+
   it should "report an interruption returned as a failed effect" in {
     runChild("interrupted") should include("Effect returned an interruption")
   }
@@ -72,6 +80,13 @@ final class StandaloneProcessSpec extends AnyFlatSpec with Matchers {
     val output = runChild("stop", status = 0)
     output should include("Pages retired")
     output should include("Returned from main")
+  }
+
+  "SpoonbillApp.runServer" should "serve after the caller's main returns and release the JVM on stop" in {
+    val output = runChild("embedded", status = 0)
+    output should include("Returned from main")
+    output should include("Served after main returned")
+    output should include("Pages retired")
   }
 }
 
@@ -84,14 +99,30 @@ object StandaloneProcessWorker {
     } else local
     // Keep an application-owned non-daemon thread alive even on a runtime
     // failure. Returning from main or throwing an uncaught error cannot pass.
+    val embedded = args.head == "embedded"
+    val mainThread = Thread.currentThread()
+    val daemons: ThreadFactory = task => { val thread = new Thread(task); thread.setDaemon(true); thread }
     val timer = new ScheduledThreadPoolExecutor(1)
+    if (embedded) timer.setThreadFactory(daemons)
     timer.prestartCoreThread()
+    Runtime.getRuntime.addShutdownHook(new Thread(() => println("Application shutdown hook ran")))
     val terminationSignal = Promise[Unit]()
     val reporter = new Reporter {
       export Reporter.PrintReporter.{debug, warning, error}
       def info(message: String): Unit = if (message.startsWith("Server started at ")) {
         val port = message.substring(message.lastIndexOf(':') + 1).toInt
         if (args.head == "stop") terminationSignal.success(())
+        else if (embedded) timer.execute(() => {
+          mainThread.join()
+          // A real request after main returns. No browser view or scheduler
+          // job can accidentally keep the process alive before this point.
+          terminationSignal.complete(scala.util.Try {
+            Using.resource(HttpClient.newHttpClient()) { client =>
+              require(get(client, port, "/").body().contains("count 7"))
+            }
+            println("Served after main returned")
+          })
+        })
         else terminationSignal.completeWith(Future {
           attach(port)
           println("View attached")
@@ -100,7 +131,7 @@ object StandaloneProcessWorker {
       }
     }
 
-    val customRuntime = args.head == "runtime" || args.head == "interrupted"
+    val customRuntime = Set("runtime", "interrupted", "missing")(args.head)
     given Effect[Future] = if (!customRuntime) Effect.futureEffect else new Effect[Future] {
       export Effect.futureEffect.{
         pure, delay, uncancelable, fail, unit, never, fromTry, promise, promiseF, flatMap,
@@ -108,10 +139,15 @@ object StandaloneProcessWorker {
       }
       def run[A](task: Future[A]): Either[Throwable, A] =
         if (args.head == "interrupted") Left(new InterruptedException("Effect returned an interruption"))
+        else if (args.head == "missing") throw new NoClassDefFoundError("org/postgresql/Driver")
         else throw new IllegalStateException("Failed to run the effect")
     }
 
     val app = new SpoonbillApp[Future, Array[Byte], Int, Unit](address) {
+      override implicit lazy val executionContext: ExecutionContextExecutorService =
+        ExecutionContext.fromExecutorService(if (embedded) Executors.newCachedThreadPool(daemons) else Executors.newCachedThreadPool())
+      private lazy val daemonChannels = AsynchronousChannelGroup.withThreadPool(executionContext)
+      override def channelGroup: AsynchronousChannelGroup = if (embedded) daemonChannels else super.channelGroup
       val config: Future[SpoonbillServiceConfig[Future, Int, Unit]] =
         if (customRuntime) Future.never
         else Future.successful(SpoonbillServiceConfig[Future, Int, Unit](
@@ -133,7 +169,7 @@ object StandaloneProcessWorker {
         })
       }
     }
-    app.main(Array.empty)
+    if (embedded) app.runServer() else app.main(Array.empty)
     println("Returned from main")
     if (args.head == "stop") {
       timer.shutdown()
@@ -141,18 +177,19 @@ object StandaloneProcessWorker {
     }
   }
 
+  private def get(client: HttpClient, port: Int, path: String): HttpResponse[String] = {
+    val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port$path"))
+      .header("Cookie", "deviceId=process").timeout(java.time.Duration.ofSeconds(8)).build()
+    val response = client.send(request, HttpResponse.BodyHandlers.ofString())
+    require(response.statusCode() == 200, s"HTTP ${response.statusCode()}")
+    response
+  }
+
   private def attach(port: Int): Unit = Using.resource(HttpClient.newHttpClient()) { client =>
-    def get(path: String): HttpResponse[String] = {
-      val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port$path"))
-        .header("Cookie", "deviceId=process").timeout(java.time.Duration.ofSeconds(8)).build()
-      val response = client.send(request, HttpResponse.BodyHandlers.ofString())
-      require(response.statusCode() == 200, s"HTTP ${response.statusCode()}")
-      response
-    }
-    val html = get("/").body()
+    val html = get(client, port, "/").body()
     def field(name: String) = s"$name:'([^']+)'".r.findFirstMatchIn(html).get.group(1)
     val cursor = s"page=${UUID.randomUUID()}&seen=0&__spoonbill_render=${field("render")}"
-    val first = get(s"/bridge/long-polling/${field("sid")}/subscribe?$cursor")
+    val first = get(client, port, s"/bridge/long-polling/${field("sid")}/subscribe?$cursor")
     require(first.headers().firstValue("spoonbill-frame").orElse("") == "1", "Expected the first view frame")
   }
 }

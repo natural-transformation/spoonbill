@@ -3,7 +3,7 @@ package spoonbill.standalone
 import java.net.InetSocketAddress
 import java.net.SocketAddress
 import java.nio.channels.AsynchronousChannelGroup
-import java.util.concurrent.Executors
+import java.util.concurrent.{CountDownLatch, Executors}
 import spoonbill.Context
 import spoonbill.data.BytesLike
 import spoonbill.effect.Effect
@@ -71,9 +71,23 @@ abstract class SpoonbillApp[F[_]: Effect, B: BytesLike, S: StateSerializer: Stat
 
   /** Run with a JVM shutdown hook. The caller owns the channel group and
     * effect runtime across evaluations. Cancellation releases this run's
-    * listener and any page service opened by openPages.
+    * listener and any page service opened by openPages. Each evaluation
+    * keeps the JVM alive until the run ends, even with no connections.
     */
-  final def runServer(): F[Unit] =
+  final def runServer(): F[Unit] = Effect[F].delayAsync {
+    val F = Effect[F]
+    val ended = new CountDownLatch(1)
+    // The channel group can wait for clients on daemon threads. Start
+    // the keeper inside the guarantee so cancellation cannot strand it.
+    F.guarantee(F.delayAsync {
+      val keeper = new Thread(() => ended.await(), "spoonbill-server")
+      keeper.setDaemon(false)
+      keeper.start()
+      serveWithHook()
+    })(F.delay(ended.countDown()))
+  }
+
+  private def serveWithHook(): F[Unit] =
     runServer { (_, hook) =>
       val runtime = Runtime.getRuntime
       runtime.addShutdownHook(hook)
@@ -98,16 +112,18 @@ abstract class SpoonbillApp[F[_]: Effect, B: BytesLike, S: StateSerializer: Stat
     // Keep returned errors as values. An effect can return an interruption
     // that would escape a NonFatal handler if rethrown.
     var result: Either[Throwable, Unit] = Right(())
-    try result = Effect[F].run(runServer())
+    // The main thread itself keeps this run alive.
+    try result = Effect[F].run(serveWithHook())
     catch {
       case interrupted: InterruptedException =>
         Thread.currentThread().interrupt()
         result = Left(interrupted)
-      case NonFatal(error) => result = Left(error)
+      // Some runtimes throw linkage failures such as a missing driver.
+      case error if NonFatal(error) || error.isInstanceOf[LinkageError] => result = Left(error)
     } finally {
       try defaultChannels.shutdown()
       catch {
-        case NonFatal(cleanup) => result match {
+        case cleanup if NonFatal(cleanup) || cleanup.isInstanceOf[LinkageError] => result match {
           case Left(error) => if (cleanup ne error) error.addSuppressed(cleanup)
           case Right(_)    => result = Left(cleanup)
         }
