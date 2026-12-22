@@ -52,7 +52,7 @@ export class Bridge {
 
       this._intervalId = setInterval(() => {
         // The bounded cookie handoff temporarily suspends socket callbacks.
-        if (this._connection.authenticationPending) return;
+        if (this._destroyed || this._connection.authenticationPending) return;
         // The machine decides: a heartbeat, a re-poll, a reload, or nothing
         // once a reload has started. The heartbeat goes on while long polling
         // is interrupted: its reply answers the poll that the server holds,
@@ -76,8 +76,7 @@ export class Bridge {
           case 'reload':
             console.log('Too many lost heartbeats, reloading');
             this._connection.disconnect(false);
-            // A guarded page reloads in flows of its own; an unguarded page
-            // passes the reload guard, as on the reload frame.
+            // A guarded heartbeat has its own recovery path.
             if (this._guarded) window.location.reload();
             else this._connection.reloadPage();
             break;
@@ -110,6 +109,9 @@ export class Bridge {
    * @param {string} [args]
    */
   _onCallback(type, args) {
+    // A replacement bridge shares the connection and can reuse an RPC
+    // descriptor while a Promise from the old view is still outstanding.
+    if (this._destroyed) return;
     if (type === CallbackType.HISTORY) this._sensitive.clearAll();
     const userEvent = type === CallbackType.DOM_EVENT || type === CallbackType.CUSTOM_CALLBACK || type === CallbackType.HISTORY;
     if (userEvent) {
@@ -240,11 +242,15 @@ export class Bridge {
         case Procedure.SET_EVENT_COUNTER: k.setEventCounter.apply(k, commands); break;
         case Procedure.RELOAD:
           this._sensitive.clearAll();
+          if (this._guarded && this._connection.renderQuery && this._lifecycle.view === null &&
+              this._lifecycle.gate === 'waiting' && this._connection.retryGuardedAttach()) break;
           this._connection.disconnect(false);
-          // A guarded page reloads in flows of its own. An unguarded page
-          // passes the reload guard, on both transports.
-          if (this._guarded) window.location.reload();
-          else this._connection.reloadPage();
+          // A capacity loop only involves documents that never became ready.
+          // A reconnect gets a fresh bridge even after a successful sign-in.
+          if (this._guarded && (!this._connection.renderQuery || this._connection.wasReady ||
+              this._lifecycle.view !== null || this._lifecycle.gate !== 'waiting'))
+            window.location.reload();
+          else this._connection.reloadPage(this._guarded);
           break;
         case Procedure.LISTEN_EVENT: k.listenEvent.apply(k, commands); break;
         case Procedure.EXTRACT_PROPERTY: k.extractProperty.apply(k, commands); break;

@@ -110,7 +110,7 @@ package object server {
 
     val commonService   = new CommonService[F]()
     val filesService    = new FilesService[F](commonService, config.staticResourceLimits)
-    val pageService     = new PageService[F, S, M](config)
+    val pageService     = new PageService[F, S, M](config, guardedPages.fold(0L)(_.retryMillis))
     val sessionsService =
       new SessionsService[F, S, M](config, pageService, requiredTiming, idleTiming,
         pageStore = pageStore, guardedPages = guardedPages)

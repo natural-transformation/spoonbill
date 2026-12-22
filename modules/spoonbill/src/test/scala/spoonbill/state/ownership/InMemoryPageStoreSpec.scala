@@ -706,12 +706,16 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
     f.now.set(10)
     await(old.live) shouldBe false
     await(f.service.active) shouldBe false
+    f.service.isReady shouldBe false
+    f.service.termination.isCompleted shouldBe false
     await(f.service.render(pageKey, Array[Byte](9), fresh)(_ => fail("late render"))) shouldBe Left(Rejection.Lost)
     await(f.read(page)) shouldBe Left(Rejection.Lost)
     await(f.service.recover(page, Discard)(_ => fail("late recovery"))) shouldBe Left(Rejection.Lost)
     f.timer.fire()
     f.reports.warnings.size shouldBe 1
     await(f.service.active) shouldBe true
+    f.service.isReady shouldBe true
+    f.service.termination.isCompleted shouldBe false
     await(f.read(page)) shouldBe Left(Rejection.NotFresh)
     await(f.service.recover(page, Discard) { next =>
       done.success(())
@@ -821,6 +825,28 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "let only the caller that stops renewal signal termination" in {
+    val cancelling = Promise[Unit]()
+    val finish = Promise[Unit]()
+    val timer = new InMemoryLease.Timer {
+      def every(period: Millis)(tick: () => Unit): () => Unit = () => {
+        cancelling.success(())
+        await(finish.future)
+      }
+    }
+    val store = new InMemoryStateRepository(limits, () => 0L)
+    val pages = InMemoryPageStore.open[Future](store, settings, timer, stable, new Reports).toOption.get
+    val closing = Future(pages.close())(ExecutionContext.global)
+    try {
+      await(cancelling.future)
+      pages.close()
+      pages.isReady shouldBe false
+      pages.termination.isCompleted shouldBe false
+    } finally finish.success(())
+    await(closing)
+    await(pages.termination)
+  }
+
   it should "signal each remaining listener after fencing even if cancellation and reporting fail" in {
     val stopped = new IllegalStateException("timer cancellation")
     val badView = new IllegalStateException("view shutdown")
@@ -841,6 +867,7 @@ class InMemoryPageStoreSpec extends AnyFlatSpec with Matchers {
     pages.onShutdown(() => signals :+= 2) shouldBe true
     intercept[IllegalStateException](pages.close()) should be theSameInstanceAs stopped
     pages.close()
+    await(pages.termination.failed) should be theSameInstanceAs stopped
     pages.onShutdown(retired) shouldBe false
     signals shouldBe empty
     // The same instance can restart before the first callback even begins.

@@ -9,38 +9,7 @@ import spoonbill.state.StateSerializer
 import StorageProtocol.*
 
 private[spoonbill] object RemotePageStore {
-  /** All six clients must address the same namespace. Reserve connections
-    * and workers independently so a stuck application cannot delay renewal
-    * or keep the service from resolving a cancelled claim.
-    */
-  final case class Clients[F[_]](
-    control: StateRepository[[A] =>> A],
-    renders: RenderRepository,
-    cleanup: StateRepository[[A] =>> A],
-    acquisitions: StateRepository[[A] =>> A],
-    releases: StateRepository[[A] =>> A],
-    pages: StateRepository[F]
-  ) {
-    require(control != null && renders != null && cleanup != null && acquisitions != null && releases != null && pages != null)
-    require(control.limits == renders.limits && control.limits == cleanup.limits &&
-      control.limits == acquisitions.limits && control.limits == releases.limits && control.limits == pages.limits,
-      "Remote page clients must share the same limits")
-    private val ids = List(control.storeId, renders.storeId, cleanup.storeId, acquisitions.storeId,
-      releases.storeId, pages.storeId)
-    require(ids.flatten.distinct.size <= 1, "Remote page clients must share a store id")
-    require(control.limits.namespace == Namespace.Unguarded || ids.forall(_.isDefined),
-      "Guarded clients must identify their namespace")
-  }
-
-  final case class Workers(
-    control: ExecutionContext,
-    render: ExecutionContext,
-    cleanup: ExecutionContext,
-    acquire: ExecutionContext,
-    release: ExecutionContext
-  )
-
-  final case class Settings(lease: RemoteLease.Settings, render: RemoteRender.Settings, ownership: RemoteOwnership.Settings)
+  export RemoteStorage.{Clients, Workers, Settings}
 
   def open[F[_]: Effect, A](
     clients: Clients[F],
@@ -65,9 +34,11 @@ private[spoonbill] object RemotePageStore {
     val window = limits.commitWithin.value + limits.retryFor.value
     val perInstance = (window - 1) / settings.lease.period.value + 2
     require(limits.protectedReceipts && limits.renewals / limits.instances >= perInstance,
-      "Reserve renewal receipts for every instance, including one queued renewal per instance")
+      s"Reserve at least ${BigInt(perInstance) * limits.instances} renewal receipts for ${limits.instances} instances " +
+        s"including one queued renewal each (configured ${limits.renewals})")
     require(limits.releases / 2 >= settings.ownership.maxViews,
-      "Reserve two release receipts per view up to this host's maxViews")
+      s"Reserve at least ${2L * settings.ownership.maxViews} release receipts for maxViews " +
+        s"${settings.ownership.maxViews} (configured ${limits.releases})")
     RemoteLease.install(clients.control, settings.lease, timer, workers.control, instance, nanoTime, metrics) { lease =>
       val renders = new RemoteRender[F](lease, clients.renders, clients.cleanup, workers.render, workers.cleanup,
         settings.render, reporter)
@@ -92,6 +63,8 @@ private[spoonbill] final class RemotePageStore[F[_]] private (
     owners.guarded(page, retention)
 
   def registration: Future[Lease] = lease.registration
+  def isReady: Boolean = lease.current.nonEmpty
+  def isStopped: Boolean = lease.isStopped
   def termination: Future[Unit] = lease.termination
   def close(): Unit = lease.close()
 

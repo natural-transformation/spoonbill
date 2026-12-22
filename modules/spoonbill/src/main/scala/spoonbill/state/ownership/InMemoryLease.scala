@@ -173,7 +173,8 @@ private[spoonbill] final class InMemoryLease[F[_]] private (
     }
   }
 
-  def active: F[Boolean] = F.delay(running && store.active(lease))
+  private[ownership] def isReady: Boolean = running && store.active(lease)
+  def active: F[Boolean] = F.delay(isReady)
 
   // The finalizer can run before reserve or while rendering. Serialize
   // only the store decisions and cleanup, never a codec or application.

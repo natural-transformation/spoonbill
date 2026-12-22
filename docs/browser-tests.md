@@ -77,6 +77,14 @@ the new patch before confirming navigation, and the next click must run
 the stage 0 handler. A second case holds a real `evalJs` response across
 Back to check that the reply can still release the guarded action queue.
 
+The rolling restart case edits a guarded view on one remote service,
+holds its store retirement, then routes new sockets to a peer. The server
+has 20 seconds to retire the lease and advertises a three-second browser
+retry budget. Two refusals must leave the document in place even if shutdown
+interrupts the close handshake. Once retirement completes, the peer must
+authorize a new baseline, restore the edit and receive no
+clicks from the interval without a live view.
+
 Three more cases edit a child component at stage 1 and disconnect the
 guarded socket. Retained recovery must restore stage 1. For reconstruction
 the fixture changes the location to stage 2 and sets a cookie while
@@ -85,6 +93,15 @@ the new root once. The projected case also moves to stage 2, restoring
 only the click count from the previous view. The snapshot session supplies
 the new epoch. All three cases keep the same document, reset the child
 and exercise the new click handler.
+
+The capacity cases use one view slot and four unclaimed page slots.
+While the first tab owns the view, a second guarded tab must show the
+connection notice and stop reloading. A separate visitor must still get
+HTML. The test captures the client's reload timer and fires it after
+the first tab disconnects. The second tab must then become ready. Run
+this with working tab storage, blocked access and a failed storage write.
+Then reconnect that tab. With discard on disconnect, the refused reconnect
+must reload immediately and become usable again without advancing a timer.
 
 ## Sensitive acknowledgement against the Scala service
 
@@ -181,7 +198,7 @@ The runner uses Chromium and WebKit and disables WebSocket for polling cases.
 | `owned-replace`, `owned-replace-ws` | After the same key is rendered again, the old document reloads and the newer generation remains claimable with its own state |
 | `owned-idle`, `owned-idle-ws` | A pause keeps the owner until the idle callback fires. The view then retires, releases its state and reloads on reconnect |
 | `owned-peer`, `owned-peer-ws` | A reconnect to the host without the live view reloads the document and leaves the original owner in place |
-| `owned-restart`, `owned-restart-ws` | Replacing the service wakes a waiting poll or closes a live socket. A new render and cursor take over at the same route |
+| `owned-restart`, `owned-restart-ws` | Shutdown answers a waiting poll with 503 or closes a live socket. The tab keeps its document through a poll retry. The replacement requests one reload at the same route with a new render and cursor |
 | `owned-lost-frame`, `owned-lost-frame-ws` | A short break preserves the claim and replays the missing frame without reloading |
 | `lost-frame` | A DOM frame is lost: the page stays ready, keeps its bridge, gets the lost frame and the frame after it, and does not reload |
 | `stale-dropped`, `stale-held` | The DOM patch is lost, or held, and the user clicks before the retry: no handler runs. After the catch-up the click runs the handler of the new stage |

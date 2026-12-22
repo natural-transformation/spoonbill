@@ -113,7 +113,11 @@ For a separate application project, create `build.sbt` with:
 ----
 scalaVersion := "{scala-version}"
 libraryDependencies += "com.natural-transformation" %% "spoonbill-standalone" % "{version}"
+run / fork := true
 ----
+
+`run / fork := true` gives the application its own JVM. Without it, a
+failed start, such as a port already in use, can end the sbt session.
 
 Use `sbt.version=2.1.2` in `project/build.properties`, matching this release's
 build. Save an application below under `src/main/scala/`. Enter that application's
@@ -172,6 +176,31 @@ object Counter extends SpoonbillApp[Future, Array[Byte], Int, Any] {
 Run `sbt 'runMain Counter'` inside the managed environment and open
 http://localhost:8080[localhost:8080]. Each page has its own presentation state.
 The reducer receives the current queued state when it executes.
+
+`SpoonbillApp.main` owns the process. A failed start or run exits the JVM
+with status 1 after server cleanup. In a shared JVM, including an in-process
+test or launcher, call `runServer()` and handle failure in your effect.
+Each run keeps the JVM alive until it ends, even while the server is idle.
+Close the channel group after the last run. If your own `main` uses the
+lower-level `buildServer`, wait for the handler's `awaitShutdown()` before
+returning.
+
+For managed page storage, override `SpoonbillApp.openPages` to return
+`Some(storage.open(cfg, timer))` with a fresh handle for each run.
+The server waits for registration before binding and closes the handle
+on shutdown. Keep the timer and any remote workers running until the
+server effect returned by `runServer()` finishes. Shut down any executors
+dedicated to that run. The
+link:state-storage-ownership-design.md#host-shutdown[standalone hosting guide]
+describes startup failure, cancellation and sharing a service.
+
+For Akka HTTP or Pekko HTTP, return a fresh handle from the simple app's
+`service` with `managedAkkaHttpService(cfg)(storage.open(_, timer))` or
+`managedPekkoHttpService(cfg)(storage.open(_, timer))`. The app closes the
+handle on shutdown. Keep the timer and storage workers running through
+`termination`, then shut down any executors dedicated to this run.
+See the link:state-storage-ownership-design.md#akka-http-and-pekko-http[actor HTTP hosting guide]
+for cleanup and how to type `service` when callers use it as a route function.
 
 For an existing server, construct `spoonbillService(config)` and use an HTTP
 adapter. For explicit standalone lifecycle ownership, use
@@ -826,6 +855,9 @@ effect type, with one difference for ZIO that is listed below:
   that a callback forks when the callback returns. Start long work with
   `.forkDaemon`, or in a scope that the extension closes in `onDestroy`.
 * `onDestroy(lastState)` runs once when the view ends, in reverse setup order.
+  A process can exit before these callbacks even start. See the
+  link:state-storage-ownership-design.md#host-shutdown[standalone hosting guide]
+  for how to give them time during shutdown.
   The view is closed by then: a state read on `access` fails, and nothing can
   be written or published any more. Use `lastState`: the last state that was
   passed to `onState`, or the state the view was accepted with.

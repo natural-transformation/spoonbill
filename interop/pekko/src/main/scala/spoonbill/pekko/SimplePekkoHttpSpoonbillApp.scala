@@ -22,17 +22,17 @@ import org.apache.pekko.http.scaladsl.Http
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.util.control.NonFatal
-import spoonbill.server.internal.services.ManagedHttpService
+import spoonbill.server.ManagedHttpRoutes
 
 abstract class SimplePekkoHttpSpoonbillApp(config: Option[PekkoHttpServerConfig] = None) {
 
   private val defaultSystem = ActorSystem()
   implicit val actorSystem: ActorSystem = defaultSystem
 
-  def service: PekkoHttpService
-
-  /** Only a fresh application-owned handle participates in host shutdown. */
-  private[spoonbill] def openManagedService(): Option[ManagedHttpService[PekkoHttpService]] = None
+  /** Return borrowed routes or open a fresh managed handle for this run.
+    * The app owns the handle and stops its listener on page service loss.
+    */
+  def service: PekkoHttpService | ManagedHttpRoutes[PekkoHttpService]
 
   private def bindService(host: String, port: Int): Future[Http.ServerBinding] = {
     def listen(routes: PekkoHttpService): Future[Http.ServerBinding] = {
@@ -41,21 +41,28 @@ abstract class SimplePekkoHttpSpoonbillApp(config: Option[PekkoHttpServerConfig]
     }
 
     if (actorSystem ne defaultSystem) defaultSystem.terminate()
-    openManagedService() match {
-      case None => listen(service)
-      case Some(owned) =>
-        owned.bind { stop =>
+    service match {
+      case owned: ManagedHttpRoutes[PekkoHttpService] =>
+        val binding = owned.bind { stop =>
           val shutdown = CoordinatedShutdown(actorSystem)
           shutdown.addTask(CoordinatedShutdown.PhaseServiceUnbind, "stop-spoonbill") { () =>
-            stop().map(_ => Done)(ExecutionContext.parasitic)
+            stop.unbind().map(_ => Done)(ExecutionContext.parasitic)
           }
           actorSystem.whenTerminated.onComplete(_ => stop())(ExecutionContext.parasitic)
           if (shutdown.shutdownReason().isDefined || actorSystem.whenTerminated.isCompleted) stop()
         }(listen)(binding => binding.terminate(3.seconds).map(_ => ())(ExecutionContext.parasitic))
+        if (actorSystem eq defaultSystem) binding.foreach { _ =>
+          owned.termination.onComplete(_ => defaultSystem.terminate())(ExecutionContext.parasitic)
+        }(ExecutionContext.parasitic)
+        binding
+      case routes: PekkoHttpService => listen(routes)
     }
   }
 
-  private[spoonbill] final def bind(host: String, port: Int): Future[Http.ServerBinding] = {
+  /** Start this application at a custom address. Terminating just the
+    * binding leaves the service owned by the application.
+    */
+  protected[spoonbill] final def bind(host: String, port: Int): Future[Http.ServerBinding] = {
     val binding = try bindService(host, port)
     catch {
       case NonFatal(error) =>

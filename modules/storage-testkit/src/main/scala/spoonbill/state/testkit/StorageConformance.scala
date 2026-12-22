@@ -6,7 +6,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import spoonbill.Qsid
 import spoonbill.core.security.ViewKey
-import spoonbill.state.ownership.{GuardedRepository, StorageProtocol}
+import spoonbill.state.ownership.{GuardedRepository, LeaseRetirement, StorageProtocol}
 import StorageProtocol.*
 import StorageProtocol.Command.*
 import StorageProtocol.Result.*
@@ -26,6 +26,13 @@ object StorageConformance {
       * Start at zero and keep time fixed between calls.
       */
     def at(millis: Long): Unit
+  }
+
+  /** Optional fixture for checkLeaseRetirement. The synchronous control
+    * client shares this store and clock and can be one of the two clients.
+    */
+  trait RetiringStore extends Store {
+    def control: LeaseRetirement
   }
 }
 
@@ -80,6 +87,104 @@ trait StorageConformance extends AnyFlatSpec with Matchers {
   private def claimed(result: Result): (Owner, Long) = result match {
     case Claimed(owner, revision) => owner -> revision
     case _                        => fail(s"Acquisition failed: $result")
+  }
+
+  /** If the control client supports graceful shutdown, return a RetiringStore
+    * from open and call checkLeaseRetirement(open) in the suite body.
+    */
+  protected final def checkLeaseRetirement(fixture: Limits => RetiringStore): Unit = {
+    "Lease retirement" should "match the exact store, instance and epoch" in {
+      val db = fixture(limits)
+      val beside = fixture(limits)
+      val lease = db.first.register()
+      val foreign = beside.first.register()
+      // Another store can use the same instance and epoch numbers.
+      val neighbours = for ((view, retention) <- List(pageKey -> Discard, other -> keep))
+        yield claimed(beside.first.send(Claim(foreign, beside.first.publish(foreign, view), retention)))
+      val peer = db.second.register(InstanceId(new UUID(0, 2)))
+      val (owner, rev) = claimed(db.first.send(Claim(lease, db.first.publish(lease), Discard)))
+      val pending = db.second.reserve(peer, other)
+
+      // A client may reject a foreign store id locally or ignore the call.
+      try db.control.retire(lease.copy(store = foreign.store))
+      catch { case _: IllegalArgumentException => () }
+      db.control.retire(lease.copy(instance = peer.instance))
+      db.control.retire(lease.copy(epoch = peer.epoch))
+      db.second.read(owner, None) shouldBe ReadResult.Snapshot(rev, Map(Id.TopLevel -> initial))
+      db.control.retire(lease)
+      db.second.read(owner, None) shouldBe ReadResult.Lost
+      db.first.renderRejection(pending, published = false) shouldBe None
+      beside.second.send(Renew(foreign)) shouldBe Renewed
+      for ((page, revision) <- neighbours)
+        beside.second.read(page, None) shouldBe ReadResult.Snapshot(revision, Map(Id.TopLevel -> initial))
+    }
+
+    it should "fence pending work, free unfinished renders and preserve fresh pages and successors" in {
+      val db = fixture(limits.copy(instances = 1))
+      val lease = db.first.register()
+      val (owner, rev) = claimed(db.first.send(Claim(lease, db.first.publish(lease), Discard)))
+      val fresh = db.first.publish(lease, other)
+      val rendering = db.first.reserve(lease, Qsid.of("device", "pending").viewKey)
+      val publish = db.first.queue(Publish(rendering, initial, Millis(4)))
+      val write = db.first.queue(Write(owner, rev, Id.TopLevel, edit))
+      val renewal = db.first.queue(Renew(lease))
+
+      db.control.retire(lease)
+      for (id <- List(publish, write, renewal)) db.second.commit(id) shouldBe Rejected(Rejection.Lost)
+      db.second.commit(OperationId(lease.store, lease.epoch)) shouldBe Registered(lease)
+      val next = db.second.register()
+      val (successor, revision) = claimed(db.second.send(Claim(next, fresh, Discard)))
+      db.second.reserve(next).page should not be owner.page
+      val restarted = db.second.reserve(next, rendering.page.key)
+      db.control.retire(lease)
+      db.first.read(successor, None) shouldBe ReadResult.Snapshot(revision, Map(Id.TopLevel -> initial))
+      db.first.renderRejection(restarted, published = false) shouldBe None
+    }
+
+    for (mode <- List(Namespace.Guarded, Namespace.Projected)) {
+      it should s"keep confirmed $mode roots and discard provisional ones" in {
+        val db = fixture(guarded.copy(namespace = mode))
+        val lease = db.first.register()
+        val root = if (mode == Namespace.Projected) Vector.empty[Byte] else initial
+        def acquire(key: ViewKey): (Owner, Long) = {
+          val token = db.first.reserve(lease, key)
+          db.first.send(Publish(token, root, Millis(4))) shouldBe Published(token.page)
+          claimed(db.first.send(AcquireGuarded(lease, token.page, GuardedSource.Initial, keep, provisional = true)))
+        }
+        val (confirmed, rev) = acquire(pageKey)
+        val (provisional, _) = acquire(other)
+        db.first.send(Confirm(confirmed)) shouldBe Confirmed
+        val write = Option.when(mode == Namespace.Guarded)(db.first.queue(Write(confirmed, rev, Id.TopLevel, edit)))
+        write.foreach(id => db.first.commit(id) shouldBe Changed(rev + 1))
+        db.at(2)
+        db.control.retire(lease)
+        write.foreach(id => db.second.commit(id) shouldBe Changed(rev + 1))
+        val next = db.second.register()
+        db.second.reserve(next, other).page should not be provisional.page
+        val (latest, expected) = if (write.isDefined) (rev + 1, edit) else (rev, root)
+        val source = GuardedSource.Recovery(latest)
+        db.second.observe(next, confirmed.page) shouldBe Some(source)
+        val recover = AcquireGuarded(next, confirmed.page, source, keep, provisional = true)
+        val (owner, revision) = claimed(db.second.send(recover))
+        db.first.read(owner, None) shouldBe ReadResult.Snapshot(revision, Map(Id.TopLevel -> expected))
+      }
+    }
+
+    for ((stop, deadline) <- List(2L -> 6L, 12L -> 14L)) {
+      it should s"start retention at the earlier of stop ($stop) and lease expiry (10) even on replay" in {
+        val db = fixture(limits)
+        val lease = db.first.register()
+        val page = db.first.publish(lease)
+        val (_, rev) = claimed(db.first.send(Claim(lease, page, keep)))
+        db.at(stop)
+        db.control.retire(lease)
+        db.at(deadline - 1)
+        db.control.retire(lease)
+        db.second.expiredCandidates(1) shouldBe empty
+        db.at(deadline)
+        db.second.expiredCandidates(1) shouldBe List(ExpiryCandidate.Retained(page, rev, deadline))
+      }
+    }
   }
 
   for (mode <- Namespace.values) {

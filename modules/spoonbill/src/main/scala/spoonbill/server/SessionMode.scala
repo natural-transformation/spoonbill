@@ -25,7 +25,12 @@ object SessionMode {
   }
 
   /**
-   * Each service allocates an ephemeral bootstrap store when none is supplied.
+   * With `PageStorage.open`, omit bootstrap storage and supply a completion
+   * policy for allowed origins. The managed store enforces the fresh page
+   * deadline even for registered pages, and its retention governs recovery.
+   *
+   * With `spoonbillService(config)`, each service allocates an ephemeral
+   * bootstrap store when none is supplied.
    * The service marks acquired state for removal on teardown and retries a
    * failed removal before restoring that view. The host owns external resources.
    *

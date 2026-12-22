@@ -189,7 +189,7 @@ final class PageStoreCancellationSpec extends AnyFlatSpec with Matchers {
     } finally pages.close()
   }
 
-  it should "reload a waiting poll and destroy its view once on host shutdown without an idle timeout" in {
+  it should "ask a waiting poll to retry and destroy its view once on shutdown without an idle timeout" in {
     val worker = new Worker
     val pages  = openPages()
     try {
@@ -222,8 +222,10 @@ final class PageStoreCancellationSpec extends AnyFlatSpec with Matchers {
         extra    <- destroyed.tryTake
       } yield {
         first.header("spoonbill-frame") shouldBe Some("1")
+        response.status.code shouldBe 503
         response.header("spoonbill-frame") shouldBe None
-        payload.asUtf8String shouldBe "[1]"
+        response.header("spoonbill-dom") shouldBe None
+        payload.asUtf8String shouldBe ""
         worker.refused.get() shouldBe true
         last shouldBe 7
         extra shouldBe None
