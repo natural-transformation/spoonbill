@@ -25,7 +25,7 @@ final class ManagedHttpRoutes[+A] private[spoonbill] (owner: ManagedHttpService[
     */
   def termination: Future[Unit] = owner.termination
 
-  private[spoonbill] def bind[B](install: (() => Future[Unit]) => Unit)(
+  private[spoonbill] def bind[B](install: ManagedHttpService.Shutdown => Unit)(
     listen: A => Future[B]
   )(terminate: B => Future[Unit]): Future[B] = owner.bind(install)(listen)(terminate)
 }

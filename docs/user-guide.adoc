@@ -181,6 +181,14 @@ server effect returned by `runServer()` finishes. The
 link:state-storage-ownership-design.md#host-shutdown[standalone hosting guide]
 describes startup failure, cancellation and sharing a service.
 
+For Akka HTTP or Pekko HTTP, return a fresh handle from the simple app's
+`service` with `managedAkkaHttpService(cfg)(storage.open(_, timer))` or
+`managedPekkoHttpService(cfg)(storage.open(_, timer))`. The app closes the
+handle on shutdown. Keep the timer and storage workers running through
+`termination`, then shut down any executors dedicated to this run.
+See the link:state-storage-ownership-design.md#akka-http-and-pekko-http[actor HTTP hosting guide]
+for cleanup and how to type `service` when callers use it as a route function.
+
 For an existing server, construct `spoonbillService(config)` and use an HTTP
 adapter. For explicit standalone lifecycle ownership, use
 `standalone.buildServer`; it returns a handler with `localAddress`,

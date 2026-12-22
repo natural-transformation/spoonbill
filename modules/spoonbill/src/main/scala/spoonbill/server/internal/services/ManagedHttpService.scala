@@ -12,10 +12,10 @@ import spoonbill.state.ownership.InMemoryLease
 private[spoonbill] final class ManagedHttpService[+A] private (
   val routes: A,
   pages: ManagedSpoonbillService[?],
+  val started: Future[Unit],
+  val termination: Future[Unit],
   sockets: ManagedHttpService.Sockets
 ) extends AutoCloseable {
-  def started: Future[Unit] = pages.started
-  def termination: Future[Unit] = pages.termination
   def isReady: Boolean = sockets.accepting
 
   termination.onComplete(_ => sockets.close())(ExecutionContext.parasitic)
@@ -29,16 +29,17 @@ private[spoonbill] final class ManagedHttpService[+A] private (
     * Install shutdown before binding. The actor dispatcher may already be
     * unavailable when a failed or late bind completes.
     */
-  def bind[B](install: (() => Future[Unit]) => Unit)(
+  def bind[B](install: ManagedHttpService.Shutdown => Unit)(
     listen: A => Future[B]
   )(terminate: B => Future[Unit]): Future[B] = {
     given ExecutionContext = ExecutionContext.parasitic
     val binding = Promise[B]()
     val pending = new AtomicBoolean(true)
+    val drained = Promise[Unit]()
 
     // Claim a pending startup before closing pages. Even a reentrant bind
     // completion from a cleanup callback must dispose of its listener.
-    val shutdown = new ManagedHttpService.Shutdown({ failure =>
+    val shutdown = new ManagedHttpService.Shutdown(termination, drained.future)({ failure =>
       val starting = pending.getAndSet(false)
       val retired = Try(close()).fold(Future.failed, _ => termination)
       if (starting) {
@@ -57,6 +58,7 @@ private[spoonbill] final class ManagedHttpService[+A] private (
       } else {
         binding.future.flatMap(terminate).transformWith { drain =>
           sockets.drained.flatMap { _ =>
+            drained.complete(drain)
             retired.transform {
               case Success(_) => drain
               case failed @ Failure(error) =>
@@ -101,9 +103,12 @@ private[spoonbill] final class ManagedHttpService[+A] private (
 private[spoonbill] object ManagedHttpService {
   def apply[F[_], A](pages: ManagedSpoonbillService[F])(build: (SpoonbillService[F], Sockets) => A): ManagedHttpRoutes[A] =
     try {
-      val sockets = new Sockets(() =>
-        pages.started.value.exists(_.isSuccess) && !pages.termination.isCompleted && pages.isReady)
-      new ManagedHttpRoutes(new ManagedHttpService(build(pages.service, sockets), pages, sockets))
+      // Wrappers can compute a new future on every call. Read each signal
+      // once, but check current lease authority on every admission.
+      val started = pages.started
+      val termination = pages.termination
+      val sockets = new Sockets(() => started.value.exists(_.isSuccess) && !termination.isCompleted && pages.isReady)
+      new ManagedHttpRoutes(new ManagedHttpService(build(pages.service, sockets), pages, started, termination, sockets))
     } catch {
       case error: Throwable =>
         InMemoryLease.cleanupAfter(error)(pages.close())
@@ -149,12 +154,24 @@ private[spoonbill] object ManagedHttpService {
 
   // An actor system retains its termination callback until it exits. Detach
   // the application on failed startup, and share one drain between callers.
-  private final class Shutdown(stop: Option[Throwable] => Future[Unit]) extends (() => Future[Unit]) {
+  final class Shutdown private[ManagedHttpService] (termination: Future[Unit], drained: Future[Unit])(
+    stop: Option[Throwable] => Future[Unit]
+  ) extends (() => Future[Unit]) {
     private val action  = new AtomicReference(Option(stop))
     private val stopped = Promise[Unit]()
 
     def apply(): Future[Unit] = finish(None)
     def failed(error: Throwable): Unit = { finish(Some(error)); () }
+
+    // An earlier page loss has already stopped this application. Replaying
+    // it can abort an unrelated actor system shutdown with phase recovery
+    // disabled. Still wait for the full drain and propagate its own error.
+    def unbind(): Future[Unit] = {
+      val prior = termination.value.flatMap(_.failed.toOption)
+      apply().recoverWith {
+        case error if prior.exists(_ eq error) => drained
+      }(ExecutionContext.parasitic)
+    }
 
     private def finish(failure: Option[Throwable]): Future[Unit] = {
       action.getAndSet(None).foreach { run =>

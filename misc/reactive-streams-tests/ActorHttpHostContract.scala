@@ -7,15 +7,17 @@ import java.net.http.{HttpClient, HttpRequest, HttpResponse, WebSocket}
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.util.UUID
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.{TimeUnit, TimeoutException}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.Extension
-import spoonbill.effect.Reporter
-import spoonbill.server.{ManagedSpoonbillService, PageStorage, SpoonbillServiceConfig}
+import spoonbill.data.Bytes
+import spoonbill.effect.{Reporter, Stream}
+import spoonbill.server.{ManagedSpoonbillService, PageStorage, SpoonbillService, SpoonbillServiceConfig}
+import spoonbill.server.{WebSocketRequest, WebSocketResponse}
 import spoonbill.server.internal.services.ManagedPageService
 import spoonbill.state.javaSerialization.*
 import spoonbill.state.ownership.{InMemoryLease, InMemoryStateRepository}
@@ -28,6 +30,7 @@ abstract class ActorHttpHostContract extends AnyFlatSpec with Matchers {
     def borrow(): Future[(Int, () => Future[Unit])]
     def closePages(): Unit
     def terminated: Future[?]
+    def runCoordinatedShutdown(): Future[?]
     def shutdown(): Future[Unit]
   }
   protected def host(fixture: Fixture, coordinated: Boolean = true): Host
@@ -35,7 +38,12 @@ abstract class ActorHttpHostContract extends AnyFlatSpec with Matchers {
   private val limits = Limits(Millis(60000), Millis(30000), Millis(1000), Millis(5000), 1, 4, 4, 32, 8, 65536)
   protected def localStorage(): PageStorage[Future, Int] = PageStorage.inMemory(limits, Millis(5000), 4)
 
-  protected final class Fixture(val allowExit: Future[Unit] = Future.unit, registration: Future[Unit] = Future.unit) {
+  protected final class Fixture(
+    val allowExit: Future[Unit] = Future.unit,
+    registration: Future[Unit] = Future.unit,
+    terminalSignal: Option[Future[Unit]] = None,
+    output: Option[Stream[Future, Bytes]] = None
+  ) {
     private given ExecutionContext = ExecutionContext.global
     val registrations = new AtomicInteger()
     val cancellations = new AtomicInteger()
@@ -65,8 +73,17 @@ abstract class ActorHttpHostContract extends AnyFlatSpec with Matchers {
       actual.executionContext should be theSameInstanceAs config.executionContext
       val pages = ManagedPageService.open(actual, store, InMemoryLease.Settings(Millis(5000), 4), timer)
       new ManagedSpoonbillService[Future] {
-        export pages.{service, isReady, termination, close}
+        export pages.{isReady, close}
+        val termination = terminalSignal.getOrElse(pages.termination)
         def started = registration
+        // A held output can outlive page retirement, unlike a normal live view.
+        val service = output.fold(pages.service) { held =>
+          new SpoonbillService[Future] {
+            def http(request: spoonbill.server.HttpRequest[Future]) = pages.service.http(request)
+            def ws(request: WebSocketRequest[Future]) =
+              Future.successful(WebSocketResponse.Duplex(held, "json", () => request.httpRequest.body.cancel()))
+          }
+        }
       }
     }
   }
@@ -77,6 +94,16 @@ abstract class ActorHttpHostContract extends AnyFlatSpec with Matchers {
     val response = client.send(request, HttpResponse.BodyHandlers.ofString())
     response.statusCode() shouldBe 200
     response.body()
+  }
+
+  private final class FirstFrame extends WebSocket.Listener {
+    val first = Promise[String]()
+    override def onBinary(ws: WebSocket, bytes: ByteBuffer, last: Boolean) = {
+      first.trySuccess(StandardCharsets.UTF_8.decode(bytes).toString)
+      ws.request(1)
+      null
+    }
+    override def onError(ws: WebSocket, error: Throwable): Unit = { first.tryFailure(error); () }
   }
 
   for (ws <- Seq(false, true)) {
@@ -99,18 +126,10 @@ abstract class ActorHttpHostContract extends AnyFlatSpec with Matchers {
         val cursor = s"page=${UUID.randomUUID()}&seen=0&__spoonbill_render=${field("render")}"
         if (ws) {
           val uri = URI.create(s"ws://127.0.0.1:$port/bridge/web-socket/$session?$cursor&resume=1")
-          val first = Promise[String]()
-          val listener = new WebSocket.Listener {
-            override def onBinary(ws: WebSocket, bytes: ByteBuffer, last: Boolean) = {
-              first.trySuccess(StandardCharsets.UTF_8.decode(bytes).toString)
-              ws.request(1)
-              null
-            }
-            override def onError(ws: WebSocket, error: Throwable): Unit = { first.tryFailure(error); () }
-          }
+          val listener = new FirstFrame
           socket = Some(client.newWebSocketBuilder().header("Cookie", "deviceId=actor-host").subprotocols("json")
             .buildAsync(uri, listener).get(8, TimeUnit.SECONDS))
-          await(first.future) shouldBe "@0"
+          await(listener.first.future) shouldBe "@0"
         } else {
           get(client, port, s"/bridge/long-polling/$session/subscribe?$cursor")
         }
@@ -184,6 +203,58 @@ abstract class ActorHttpHostContract extends AnyFlatSpec with Matchers {
       app.closePages()
       await(app.terminated)
     } finally await(app.shutdown())
+  }
+
+  it should "allow a supplied system to shut down after lease loss with phase recovery disabled" in {
+    val signal = Promise[Unit]()
+    val fixture = new Fixture(terminalSignal = Some(signal.future))
+    // Run the phases explicitly so direct termination can clean up even
+    // when an unexpected failure aborts the unbind phase.
+    val app = host(fixture, coordinated = false)
+    try {
+      await(app.start(0))
+      signal.failure(new IllegalStateException("Lease lost"))
+      await(fixture.cancelled.future)
+      app.terminated.isCompleted shouldBe false
+      await(app.runCoordinatedShutdown())
+      await(fixture.beforeSystemExit.future) shouldBe 1
+      await(app.terminated)
+    } finally await(app.shutdown())
+  }
+
+  it should "wait for an attached WebSocket to finish after page retirement" in {
+    val end = Promise[Option[Bytes]]()
+    val held = new Stream[Future, Bytes] {
+      private val first = new AtomicBoolean(true)
+      def pull(): Future[Option[Bytes]] =
+        if (first.getAndSet(false)) Future.successful(Some(Bytes.wrap("held".getBytes(StandardCharsets.UTF_8))))
+        else end.future
+      def cancel() = { end.trySuccess(None); Future.unit }
+    }
+    val fixture = new Fixture(output = Some(held))
+    val app = host(fixture)
+    val client = HttpClient.newHttpClient()
+    var socket = Option.empty[WebSocket]
+    try {
+      val port = await(app.start(0))
+      val listener = new FirstFrame
+      val uri = URI.create(s"ws://127.0.0.1:$port/bridge/web-socket/held")
+      socket = Some(client.newWebSocketBuilder().subprotocols("json").buildAsync(uri, listener).get(8, TimeUnit.SECONDS))
+      await(listener.first.future) shouldBe "held"
+      val stopping = app.shutdown()
+      await(fixture.cancelled.future)
+      // The next shutdown phase must wait for the stream and then start
+      // before the five-second unbind phase timeout could force progress.
+      intercept[TimeoutException](Await.ready(fixture.beforeSystemExit.future, 500.millis))
+      end.success(None)
+      Await.result(fixture.beforeSystemExit.future, 3.seconds) shouldBe 1
+      await(stopping)
+    } finally {
+      end.trySuccess(None)
+      socket.foreach(_.abort())
+      client.close()
+      await(app.shutdown())
+    }
   }
 
   it should "cancel registration before the actor system exits without waiting for a grant" in {

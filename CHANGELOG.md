@@ -4,6 +4,12 @@
 
 ### 15.0 development
 
+- **Managed storage for Akka HTTP and Pekko HTTP.** Open one page service
+  per application with `managedAkkaHttpService` or `managedPekkoHttpService`.
+  The simple apps' `service` can now return a route function or a managed
+  handle. Scala 3 can infer that union even on concrete apps. If callers
+  apply `service` directly, declare its type as `AkkaHttpService` or
+  `PekkoHttpService`. See [actor HTTP hosting](docs/state-storage-ownership-design.md#akka-http-and-pekko-http).
 - **Standalone managed storage.** Override `SpoonbillApp.openPages` to
   open a page service for each run. The server waits for registration
   before binding and awaits retirement on shutdown. Use `runServer()`

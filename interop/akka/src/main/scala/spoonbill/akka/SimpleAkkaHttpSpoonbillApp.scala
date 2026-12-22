@@ -46,7 +46,7 @@ abstract class SimpleAkkaHttpSpoonbillApp(config: Option[AkkaHttpServerConfig] =
         val binding = owned.bind { stop =>
           val shutdown = CoordinatedShutdown(actorSystem)
           shutdown.addTask(CoordinatedShutdown.PhaseServiceUnbind, "stop-spoonbill") { () =>
-            stop().map(_ => Done)(ExecutionContext.parasitic)
+            stop.unbind().map(_ => Done)(ExecutionContext.parasitic)
           }
           actorSystem.whenTerminated.onComplete(_ => stop())(ExecutionContext.parasitic)
           if (shutdown.shutdownReason().isDefined || actorSystem.whenTerminated.isCompleted) stop()

@@ -29,9 +29,10 @@ final class ManagedHttpServiceSpec extends AnyFlatSpec with Matchers {
       timer
     )
     def service = ManagedHttpService(pages)((server, _) => server)
-    private val installed = Promise[() => Future[Unit]]()
-    def install(stop: () => Future[Unit]): Unit = { installed.success(stop); () }
+    private val installed = Promise[ManagedHttpService.Shutdown]()
+    def install(stop: ManagedHttpService.Shutdown): Unit = { installed.success(stop); () }
     def stop(): Future[Unit] = await(installed.future)()
+    def unbind(): Future[Unit] = await(installed.future).unbind()
   }
 
   // Keep the real service but control the independent registration, bind
@@ -51,13 +52,14 @@ final class ManagedHttpServiceSpec extends AnyFlatSpec with Matchers {
     val termination = retirement.future
     def close(): Unit = host.pages.close()
     def stop(): Future[Unit] = host.stop()
+    def unbind(): Future[Unit] = host.unbind()
 
-    def bind(): Future[Int] = ManagedHttpService(this)((server, _) => server).bind(host.install) { _ =>
+    def bind(drain: Future[Unit] = Future.unit): Future[Int] = ManagedHttpService(this)((server, _) => server).bind(host.install) { _ =>
       listening.success(())
       listener.future
     } { port =>
       terminated.success(port)
-      Future.unit
+      drain
     }
   }
 
@@ -164,7 +166,7 @@ final class ManagedHttpServiceSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  it should "stop a published listener on terminal page loss and preserve the failure for shutdown" in {
+  it should "stop on page loss without replaying it to a later actor unbind phase" in {
     val pages = new Delayed
     val binding = pages.bind()
     pages.registration.success(())
@@ -173,7 +175,41 @@ final class ManagedHttpServiceSpec extends AnyFlatSpec with Matchers {
     val lost = new IllegalStateException("Lease lost")
     pages.retirement.failure(lost)
     await(pages.terminated.future) shouldBe 7
+    await(pages.unbind())
+    await(pages.termination.failed) should be theSameInstanceAs lost
     await(pages.stop().failed) should be theSameInstanceAs lost
+  }
+
+  it should "still wait for a failed listener drain on unbind after page loss" in {
+    val pages = new Delayed
+    val drain = Promise[Unit]()
+    val binding = pages.bind(drain.future)
+    pages.registration.success(())
+    pages.listener.success(7)
+    await(binding) shouldBe 7
+    val lost = new IllegalStateException("Lease lost")
+    pages.retirement.failure(lost)
+    await(pages.terminated.future) shouldBe 7
+    val unbinding = pages.unbind()
+    unbinding.isCompleted shouldBe false
+    val failure = new IllegalStateException("Listener failed")
+    drain.failure(failure)
+    await(unbinding.failed) should be theSameInstanceAs failure
+    await(pages.stop().failed) should be theSameInstanceAs lost
+    lost.getSuppressed.toSeq shouldBe Seq(failure)
+  }
+
+  it should "report remote retirement failure when unbind initiated shutdown" in {
+    val pages = new Delayed
+    val binding = pages.bind()
+    pages.registration.success(())
+    pages.listener.success(7)
+    await(binding) shouldBe 7
+    val unbinding = pages.unbind()
+    await(pages.closed.future)
+    val failure = new IllegalStateException("Retirement failed")
+    pages.retirement.failure(failure)
+    await(unbinding.failed) should be theSameInstanceAs failure
   }
 
   it should "surface a lease failure delivered after the readiness check discovers expiry" in {
@@ -281,6 +317,42 @@ final class ManagedHttpServiceSpec extends AnyFlatSpec with Matchers {
     stopped.isCompleted shouldBe false
     socket.success(())
     intercept[IllegalStateException](await(stopped)) should be theSameInstanceAs cleanup
+  }
+
+  it should "keep the page failure first when the listener also fails to drain" in {
+    val cleanup = new IllegalStateException("timer cancellation")
+    val drain = new IllegalStateException("drain")
+    val host = new Host(() => throw cleanup)
+    await(host.service.bind(host.install)(_ => Future.unit)(_ => Future.failed(drain)))
+    await(host.unbind().failed) should be theSameInstanceAs cleanup
+    await(host.stop().failed) should be theSameInstanceAs cleanup
+    cleanup.getSuppressed.toSeq shouldBe Seq(drain)
+  }
+
+  it should "observe a wrapper's registration and termination signals once across readiness checks" in {
+    val host = new Host()
+    val grants = new AtomicInteger()
+    val stops = new AtomicInteger()
+    val wrapped = new ManagedSpoonbillService[Future] {
+      export host.pages.{service, isReady, close}
+      def started = {
+        grants.incrementAndGet()
+        host.pages.started.map(identity)
+      }
+      def termination = {
+        stops.incrementAndGet()
+        host.pages.termination.map(identity)
+      }
+    }
+    val routes = ManagedHttpService(wrapped)((server, _) => server)
+    await(routes.bind(host.install)(_ => Future.successful(7))(_ => Future.unit)) shouldBe 7
+    await(routes.started)
+    routes.isReady shouldBe true
+    await(host.stop())
+    await(routes.termination)
+    routes.isReady shouldBe false
+    grants.get() shouldBe 1
+    stops.get() shouldBe 1
   }
 
   it should "retire pages before draining and share the drain failure with every stop caller" in {

@@ -1733,20 +1733,46 @@ with actor logging. The existing `akkaHttpService` and `pekkoHttpService`
 factories keep their storage behavior. BrowserAuth owns its own storage.
 
 In a [simple Akka app](../interop/akka/src/main/scala/spoonbill/akka/SimpleAkkaHttpSpoonbillApp.scala)
-with an application configuration `cfg`, a matching `PageStorage` and a
-host-supplied maintenance timer, return a fresh handle from `service`.
+return a fresh handle from `service`. This example assumes the state
+codecs are in scope and uses a configuration `cfg` with a matching
+`PageStorage` named `storage`. This run owns
+`timer` (a `ScheduledExecutorService`) and `workerPools` (a
+`Seq[ExecutorService]` of storage workers, empty for local storage).
 
 ```scala
+import scala.concurrent.ExecutionContext
+import spoonbill.akka.{AkkaHttpService, managedAkkaHttpService}
+import spoonbill.server.ManagedHttpRoutes
+
 private given ExecutionContext = actorSystem.dispatcher
-def service = managedAkkaHttpService(cfg)(storage.open(_, timer))
+
+def service: ManagedHttpRoutes[AkkaHttpService] = {
+  def stopExecutors(): Unit = {
+    timer.shutdown()
+    workerPools.foreach(_.shutdown())
+  }
+  val pages = try managedAkkaHttpService(cfg)(storage.open(_, timer))
+  catch {
+    case scala.util.control.NonFatal(error) =>
+      stopExecutors()
+      throw error
+  }
+  pages.termination.onComplete(_ => stopExecutors())(ExecutionContext.global)
+  pages
+}
 ```
 
 In a [simple Pekko app](../interop/pekko/src/main/scala/spoonbill/pekko/SimplePekkoHttpSpoonbillApp.scala)
-use `managedPekkoHttpService` in the same way. Existing implementations
-returning a route function still work. Code reading `service` through
-the abstract app type must now handle both the function and the managed
-handle. Calling `service` can open a registration. Use `main` or the
-protected `bind(host, port)` to give the app ownership of that run.
+use `managedPekkoHttpService` and `ManagedHttpRoutes[PekkoHttpService]`.
+Use `main` or the protected `bind(host, port)` to give the app ownership
+of that run. Calling `service` again can open another registration.
+
+Existing apps returning route functions still run. Scala 3 can infer
+the new union type for an unannotated `service` even on a concrete app.
+If callers use `MyApp.service(httpConfig)`, declare
+`val service: AkkaHttpService = akkaHttpService(cfg)` or
+`val service: PekkoHttpService = pekkoHttpService(cfg)`. Callers using
+the abstract app type must handle both a route function and a managed handle.
 
 The [host](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/ManagedHttpService.scala)
 installs shutdown before waiting for registration. It checks readiness
@@ -1754,12 +1780,17 @@ before binding and before returning the listener. Failed startup waits
 for page retirement and preserves the startup error. Shutdown can
 interrupt pending registration and terminates any late listener.
 Terminal page loss stops the listener and the app's default actor
-system. A supplied system stays up.
+system. A supplied system stays up. Dedicated non-daemon threads can
+keep the process alive without a listener. The example uses an executor
+independent of the actor system to start graceful shutdown of the
+dedicated pools. Leave shared pools to their owner until all users finish.
 
 During coordinated shutdown the service unbind task starts page retirement
 and asks the HTTP binding to terminate with a three-second deadline. It
 waits for retirement and attached WebSocket streams, which can outlive
-the binding. The actor system's phase timeout still applies. If coordinated
+the binding. An earlier page loss remains visible on `termination` and
+does not fail a later unbind task. The task reports new retirement or
+drain failures. The actor system's phase timeout still applies. If coordinated
 shutdown is disabled, system termination only initiates cleanup. Keep
 the timer and workers available through the handle's `termination` and
 the effect runtime available for any remaining application finalizers.

@@ -79,7 +79,10 @@ final class AkkaHttpHostSpec extends ActorHttpHostContract {
       if (coordinated) new App(fixture)
       else new App(fixture) {
         override implicit val actorSystem: ActorSystem = ActorSystem("direct-termination",
-          ConfigFactory.parseString("akka.coordinated-shutdown.run-by-actor-system-terminate = off")
+          ConfigFactory.parseString("""
+            akka.coordinated-shutdown.run-by-actor-system-terminate = off
+            akka.coordinated-shutdown.phases.service-unbind.recover = off
+          """)
             .withFallback(ConfigFactory.load()))
       }
     CoordinatedShutdown(app.actorSystem).addTask(CoordinatedShutdown.PhaseServiceRequestsDone, "observe-shutdown") { () =>
@@ -100,6 +103,9 @@ final class AkkaHttpHostSpec extends ActorHttpHostContract {
       bind("127.0.0.1", port).map(_.localAddress.getPort)(ExecutionContext.parasitic)
 
     def terminated: Future[?] = actorSystem.whenTerminated
+
+    def runCoordinatedShutdown(): Future[?] =
+      CoordinatedShutdown(actorSystem).run(CoordinatedShutdown.UnknownReason)
 
     def borrow(): Future[(Int, () => Future[Unit])] =
       Http().newServerAt("127.0.0.1", 0).bindFlow(owned.routes(AkkaHttpServerConfig())).map { binding =>
