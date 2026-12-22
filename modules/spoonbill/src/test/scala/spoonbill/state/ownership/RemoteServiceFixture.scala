@@ -11,16 +11,20 @@ import StorageProtocol.*
 /** Real dispatch, with both storage time and the local lease clock under
   * test control. Each role can be paused independently.
   */
-private[spoonbill] final class RemoteServiceFixture(renewals: Int = 24, releases: Int = 12) extends AutoCloseable {
+private[spoonbill] final class RemoteServiceFixture(
+  renewals: Int = 24, releases: Int = 12, namespace: Namespace = Namespace.Unguarded
+) extends AutoCloseable {
   private val limits = Limits(Millis(10000), Millis(30000), Millis(5000), Millis(5000), 2, 4, 4, 128, 16, 8192,
-    renewals = renewals, releases = releases)
+    renewals = renewals, releases = releases, namespace = namespace)
   val clock = new PageStoreClock(limits)
   val client = clock.store.client[Future]
   val timer = new clock.Timer
   @volatile var now = 0L
 
   private def await[A](future: Future[A]): A = Await.result(future, 10.seconds)
-  class Repository extends RenderRepository {
+  class Repository extends GuardedRepository {
+    override def storeId = client.storeId
+    def observe(lease: Lease, page: PageRef) = clock.store.observe(lease, page)
     def limits = clock.store.limits
     def admit(command: Command) = await(client.admit(command))
     def commit(id: OperationId) = await(client.commit(id))

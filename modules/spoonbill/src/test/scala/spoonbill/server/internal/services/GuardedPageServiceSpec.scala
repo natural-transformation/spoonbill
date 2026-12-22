@@ -24,6 +24,7 @@ import spoonbill.snapshot.ViewSnapshotSession
 import spoonbill.state.{IdGenerator, StateDeserializer, StateManager, StateSerializer}
 import spoonbill.state.javaSerialization.*
 import spoonbill.state.ownership.{GuardedPage, InMemoryLease, InMemoryPageStore, InMemoryStateRepository, PageStoreClock}
+import spoonbill.state.ownership.{RemotePageStore, RemoteServiceFixture, StateRepository}
 import spoonbill.state.ownership.StorageProtocol.*
 import spoonbill.testExecution.defaultExecutor
 import spoonbill.web.{PathAndQuery, Request}
@@ -282,6 +283,63 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
       delivered shouldBe false
       host.closes.get() shouldBe 1
       host.reports.errors shouldBe empty
+    }
+  }
+
+  for (ending <- List("lease expiry", "host close")) {
+    it should s"refuse transitions quietly before retirement after $ending" in withHost() { host =>
+      import host.*
+      val attached = attach()
+      try {
+        val browser = await(service.getApp(qsid)).get.topLevelComponentInstance.browserAccess
+        drainAndAwait(browser.transition(_ + 1))
+        drainAndAwait(browser.state) shouldBe 9
+        if (ending == "lease expiry") clock.now = limits.leaseFor.value
+        else {
+          // The read succeeds but the store shuts down before the write.
+          drainAndAwait(browser.transition { state => pages.close(); state + 1 })
+          shutdown.pending shouldBe 1
+        }
+        var ran = false
+        drainAndAwait(browser.transition { state => ran = true; state + 1 })
+        val error = intercept[StateRepository.Rejected](drainAndAwait(browser.transitionForce(_ + 1)))
+        error.reason shouldBe Rejection.Lost
+        ran shouldBe false
+        closes.get() shouldBe 0
+        shutdown.drain()
+      } finally drainAndAwait(attached.release())
+      closes.get() shouldBe 1
+      reports.errors shouldBe empty
+      if (ending == "host close")
+        await(peer.recover(ref, Retention.Discard)(_.manager.read[Int](avocet.Id.TopLevel))) shouldBe Right(Some(9))
+    }
+  }
+
+  it should "refuse transitions quietly while remote shutdown is queued" in {
+    scala.util.Using.resource(new RemoteServiceFixture(namespace = Namespace.Guarded)) { f =>
+      val guard = new Access
+      val shutdown = new Worker
+      val pages = f.keep(RemotePageStore.open(f.clients, f.workers, f.settings, f.timer, guard.reports,
+        nanoTime = () => f.now.millis.toNanos, guarded = true, notifications = shutdown)(identity))
+      await(pages.registration)
+      val ref = await(pages.renderLoaded(qsid.viewKey, Millis(30000))(Future.successful(7))(
+        (page, _) => Future.successful(page))).toOption.get
+      val service = new SessionsService(guard.config, new PageService(guard.config),
+        guardedPages = Some(new ManagedPageService.GuardedPages(pages, Retention.Discard)))
+      val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
+      val attached = await(service.createAppIfNeeded(qsid, request, Queue[Future, String]().stream,
+        reference = Some(ref))).asInstanceOf[SessionStart.Attached[Future]]
+      try {
+        val browser = await(service.getApp(qsid)).get.topLevelComponentInstance.browserAccess
+        pages.close()
+        await(pages.termination)
+        await(browser.transition(_ + 1))
+        // The forced turn waits behind the ordinary one, and its caller still sees the refusal.
+        intercept[StateRepository.Rejected](await(browser.transitionForce(_ + 1))).reason shouldBe Rejection.Lost
+        guard.closes.get() shouldBe 0
+      } finally await(attached.release())
+      guard.closes.get() shouldBe 1
+      guard.reports.errors shouldBe empty
     }
   }
 

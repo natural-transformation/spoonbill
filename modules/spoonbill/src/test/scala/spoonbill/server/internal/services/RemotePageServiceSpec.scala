@@ -13,8 +13,8 @@ import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
-import spoonbill.{Extension, Qsid}
-import spoonbill.effect.{Queue, Scheduler}
+import spoonbill.{Component, Context, Extension, Qsid}
+import spoonbill.effect.{Effect, Queue, Scheduler}
 import spoonbill.internal.TimerTestSupport.{Reports, Worker}
 import spoonbill.server.{PageStorage, SessionMode, SpoonbillServiceConfig}
 import spoonbill.state.javaSerialization.*
@@ -162,8 +162,9 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers with Eventua
       def retire(lease: Lease): Unit = { retirements.incrementAndGet(); () }
     }
     val clients = RemotePageStore.Clients[Future](identified, identified, identified, identified, identified, f.client)
+    val unidentified = new f.Repository { override def storeId = None }
     intercept[IllegalArgumentException] {
-      PageStorage.remote[Future, Int](clients.copy(cleanup = new f.Repository), workers, f.settings)
+      PageStorage.remote[Future, Int](clients.copy(cleanup = unidentified), workers, f.settings)
     }
     val storage = PageStorage.remote[Future, Int](clients, workers, f.settings)
     val timer = new ScheduledThreadPoolExecutor(1)
@@ -407,6 +408,11 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers with Eventua
     await(view.live) shouldBe true
     val edit = view.attachedManager.write(avocet.Id.TopLevel, 8)
     intercept[StateRepository.Rejected](await(edit)).reason shouldBe Rejection.Capacity
+    val browser = attach.service.ownedApps(attach.page)._2.topLevelComponentInstance.browserAccess
+    await(browser.transition(_ + 1))
+    intercept[StateRepository.Rejected](await(browser.transitionForce(_ + 1))).reason shouldBe Rejection.Capacity
+    attach.reports.errors.map(_._1) shouldBe Vector("Transition failed")
+    attach.reports.errors.head._2.asInstanceOf[StateRepository.Rejected].reason shouldBe Rejection.Capacity
     await(view.attachedManager.read[Int](avocet.Id.TopLevel)) shouldBe Some(7)
     await(start.release())
     await(released.future) shouldBe Result.Released
@@ -450,15 +456,19 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers with Eventua
     val release = Command.Release(await(observed.future), Retention.Discard)
     await(f.client.commit(await(f.client.admit(release)).toOption.get)) shouldBe Result.Released
     val stale = owner.view.attachedManager.write(avocet.Id.TopLevel, 8)
-    intercept[StateRepository.Rejected](await(stale)).reason shouldBe Rejection.Lost
+    val failure = intercept[StateRepository.Rejected](await(stale))
+    failure.reason shouldBe Rejection.Lost
     // Both the loss notification and application observer are still queued.
     apps.contains(attach.page) shouldBe true
     await(attach.service.getApp(target)) shouldBe None
     callbacks.deliver()
     await(attach.input.cancelSignal)
     val access = apps(sibling)._2.topLevelComponentInstance.browserAccess
+    // Even a genuine refusal from another page is an application error here.
+    await(access.transition(_ => throw failure))
     await(access.transitionForce(_ + 1))
     await(access.state) shouldBe 8
+    attach.reports.errors should contain("Transition failed" -> failure)
     attach.pages.close()
     await(attach.pages.termination)
     callbacks.deliver()
@@ -471,6 +481,16 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers with Eventua
       await(attach.result) shouldBe a[SessionStart.Owned[?]]
       attach.sibling()
       attach.service.ownedApps.size shouldBe 2
+      val browser = attach.service.ownedApps(attach.page)._2.topLevelComponentInstance.browserAccess
+      val started = Promise[Unit]()
+      val resume = Promise[Int]()
+      var secondRan = false
+      await(browser.transitionAsync { _ =>
+        started.success(())
+        resume.future
+      })
+      await(started.future)
+      await(browser.transition { state => secondRan = true; state + 1 })
       val expected = if (expire) {
         f.now = 9500
         f.timer.fire()
@@ -481,6 +501,11 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers with Eventua
         await(attach.pages.termination)
         Vector.empty
       }
+      // The first write and the second read must both fail. The forced
+      // transition waits behind them and still returns its own refusal.
+      resume.success(8)
+      intercept[StateRepository.Rejected](await(browser.transitionForce(_ + 1))).reason shouldBe Rejection.Lost
+      secondRan shouldBe false
       // The termination future can complete before its observer is enqueued.
       // Any per-view reports are queued before that observer.
       callbacks.deliver()
@@ -489,26 +514,103 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers with Eventua
     }
   }
 
+  private final class PendingShutdown(f: RemoteServiceFixture, local: Boolean) {
+    val callbacks = new Notifications
+    val reports = new Reports
+    val remote = Option.unless(local) {
+      val store = f.keep(RemotePageStore.open(f.clients, f.workers, f.settings, f.timer, reports,
+        nanoTime = () => f.now.millis.toNanos, notifications = callbacks)(identity))
+      await(store.registration)
+      store
+    }
+    val pages: PageStore[Future] = remote.getOrElse {
+      f.keep(InMemoryPageStore.open[Future](f.clock.store, InMemoryLease.Settings(Millis(5000), 4), f.timer,
+        reporter = reports, shutdownExecutor = callbacks).toOption.get)
+    }
+    val page = await(pages.renderLoaded(qsid.viewKey, Millis(30000))(Future.successful(7))(
+      (ref, _) => Future.successful(ref))).toOption.get
+  }
+
+  for (local <- List(false, true); failed <- List(false, true)) {
+    "A nested loader" should s"report only its own error after shutdown (local=$local, failed=$failed)" in withFixture { f =>
+      val store = new PendingShutdown(f, local)
+      import store.*
+      val loading = Promise[String]()
+      val observed = Promise[Unit]()
+      val rendered = new AtomicInteger()
+      val ctx = Context[Future, Int, Unit]
+      import ctx.*
+      val child = new Component[Future, String, Unit, Unit]((_: Unit) => loading.future) {
+        def render(parameters: Unit, state: String): context.Node = {
+          rendered.incrementAndGet()
+          div(state)
+        }
+      }
+      // Only the child uses this effect. Its pending loader completes before
+      // the component lane ends. Wait until the callback has reported any
+      // failure, including a refusal dispatched by the remote edit queue.
+      val watched = new Effect[Future] {
+        export Effect.futureEffect.{blocking, delay, fail, flatMap, fork, fromTry, map, never, promise, promiseF, pure,
+          recover, recoverF, run, sequence, start, toFuture, uncancelable, unit}
+        def runAsync[A](task: Future[A])(callback: Effect.Promise[A]): Unit =
+          Effect.futureEffect.runAsync(task) { result =>
+            callback(result)
+            observed.trySuccess(())
+          }
+      }
+      val app = config.copy(reporter = reports, document = _ => {
+        given Effect[Future] = watched
+        Html(body(child(())))
+      })(ExecutionContext.global)
+      val service = sessions(app, pages, new LongPollingFixture.ManualTime(new Worker))
+      val input = Queue[Future, String]()
+      await(service.createAppIfNeeded(qsid, head, input.stream, PollAdmissionMachine.Transport.Poll,
+        Some(UUID.randomUUID()), Some(Queue[Future, Unit]().stream), Some(page))) shouldBe a[SessionStart.Owned[?]]
+      pages.close()
+      observed.isCompleted shouldBe false
+      val failure = new StateRepository.Rejected(Rejection.Lost)
+      if (failed) loading.failure(failure) else loading.success("late")
+      await(observed.future)
+      rendered.get() shouldBe 0
+      callbacks.deliver()
+      await(input.cancelSignal)
+      reports.errors shouldBe (if (failed) Vector("Unhandled error" -> failure) else Vector.empty)
+    }
+  }
+
+  for (lost <- List(true, false)) {
+    "An owned poll" should s"close on failed input and report only a malformed frame (lost=$lost)" in withFixture { f =>
+      val callbacks = new Notifications
+      val attach = new Attach(f, f.clients, f.workers, callbacks)
+      await(attach.result) shouldBe a[SessionStart.Owned[?]]
+      val app = attach.service.ownedApps(attach.page)._2
+      if (lost) {
+        attach.pages.close()
+        await(attach.pages.termination)
+      }
+      // Future delivers the waiting pull inline, with store notifications held.
+      app.frontend.interactionIsLive shouldBe true
+      await(attach.input.enqueue("not a frame"))
+      app.frontend.interactionIsLive shouldBe false
+      if (!lost) attach.pages.close()
+      callbacks.deliver()
+      await(attach.input.cancelSignal)
+      if (lost) attach.reports.errors shouldBe empty
+      else {
+        attach.reports.errors.map(_._1) shouldBe Vector("Unhandled error")
+        attach.reports.errors.last._2.getMessage shouldBe "Invalid protocol frame"
+      }
+    }
+  }
+
   for {
     delivery <- List("state", "message")
     ending <- List("remote expiry", "remote close", "local expiry", "local close", "live")
   } {
     "An unguarded extension" should s"check a queued $delivery without an extra error ($ending)" in withFixture { f =>
-      val callbacks = new Notifications
+      val store = new PendingShutdown(f, ending.startsWith("local"))
+      import store.*
       val tasks = new Notifications
-      val reports = new Reports
-      val remote = Option.unless(ending.startsWith("local")) {
-        val pages = f.keep(RemotePageStore.open(f.clients, f.workers, f.settings, f.timer, reports,
-          nanoTime = () => f.now.millis.toNanos, notifications = callbacks)(identity))
-        await(pages.registration)
-        pages
-      }
-      val pages: PageStore[Future] = remote.getOrElse {
-        f.keep(InMemoryPageStore.open[Future](f.clock.store, InMemoryLease.Settings(Millis(5000), 4), f.timer,
-          reporter = reports, shutdownExecutor = callbacks).toOption.get)
-      }
-      val page = await(pages.renderLoaded(qsid.viewKey, Millis(30000))(Future.successful(7))(
-        (ref, _) => Future.successful(ref))).toOption.get
       var setup = false
       var delivered = Vector.empty[String]
       val extension = Extension.pure[Future, Int, Unit]("view") { _ =>
