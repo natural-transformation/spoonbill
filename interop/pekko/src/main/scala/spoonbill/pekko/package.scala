@@ -24,7 +24,8 @@ import spoonbill.pekko.util.LoggingReporter
 import spoonbill.server.{HttpRequest as SpoonbillHttpRequest, SpoonbillService, SpoonbillServiceConfig}
 import spoonbill.server.{WebSocketRequest as SpoonbillWebSocketRequest, WebSocketResponse as SpoonbillWebSocketResponse}
 import spoonbill.server.internal.BadRequestException
-import spoonbill.server.internal.services.{ManagedHttpService, ManagedPageService}
+import spoonbill.server.{ManagedHttpRoutes, ManagedSpoonbillService}
+import spoonbill.server.internal.services.ManagedHttpService
 import spoonbill.state.{StateDeserializer, StateSerializer}
 import spoonbill.web.{PathAndQuery, Request as SpoonbillRequest, Response as SpoonbillResponse}
 import org.apache.pekko.actor.ActorSystem
@@ -62,15 +63,16 @@ package object pekko {
       routes(spoonbill.server.spoonbillService(actual), actual, httpConfig, wsLoggingEnabled)
   }
 
-  /** Open once per application. Applying the returned routes only borrows
-    * the already constructed service, including for WebSocket upgrades.
+  /** Open once per application with managedPekkoHttpService(config)(storage.open(_, timer)).
+    * The opener must create a fresh service with the supplied configuration.
+    * Applying routes to a listener only borrows that service.
     */
-  private[spoonbill] def managedPekkoHttpService[F[_]: Effect, S, M](
+  def managedPekkoHttpService[F[_]: Effect, S, M](
     config: SpoonbillServiceConfig[F, S, M],
     wsLoggingEnabled: Boolean = false
-  )(open: SpoonbillServiceConfig[F, S, M] => ManagedPageService[F])(implicit
+  )(open: SpoonbillServiceConfig[F, S, M] => ManagedSpoonbillService[F])(implicit
     actorSystem: ActorSystem, materializer: Materializer, ec: ExecutionContext
-  ): ManagedHttpService[PekkoHttpService] = {
+  ): ManagedHttpRoutes[PekkoHttpService] = {
     val actual = withReporter(config)(actorSystem, config.executionContext)
     ManagedHttpService(open(actual)) { (server, sockets) =>
       httpConfig => routes(server, actual, httpConfig, wsLoggingEnabled, Some(sockets))
@@ -99,7 +101,16 @@ package object pekko {
     val wsRouter      = configureWsRoute(spoonbillServer, pekkoHttpConfig, actualConfig.reporter, wsLoggingEnabled, sockets)
     val httpRoute     = configureHttpRoute(spoonbillServer, pollRequestTimeout)
 
-    wsRouter ~ httpRoute
+    val route = wsRouter ~ httpRoute
+    sockets.fold(route) { gate =>
+      extractRequest { request =>
+        if (gate.accepting) route
+        else {
+          request.discardEntityBytes()
+          complete(StatusCodes.ServiceUnavailable)
+        }
+      }
+    }
   }
 
   private[pekko] def configureWsRoute[F[_]: Effect](

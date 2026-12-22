@@ -1,12 +1,16 @@
-package spoonbill.pekko
+package sessionconsumer
 
 import org.apache.pekko.Done
 import org.apache.pekko.actor.{ActorSystem, CoordinatedShutdown}
 import org.apache.pekko.http.scaladsl.Http
 import com.typesafe.config.ConfigFactory
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
+import spoonbill.pekko.*
 import spoonbill.reactivestreams.ActorHttpHostContract
+import spoonbill.server.ManagedHttpRoutes
+import spoonbill.state.javaSerialization.*
 
 final class PekkoHttpHostSpec extends ActorHttpHostContract {
   "The simple app" should "propagate route construction failure and terminate only its own actor system" in {
@@ -37,12 +41,48 @@ final class PekkoHttpHostSpec extends ActorHttpHostContract {
     } finally Await.result(shared.terminate(), 10.seconds)
   }
 
+  it should "stop its listener while leaving a supplied system and timer available" in {
+    val shared = ActorSystem()
+    val timer = new ScheduledThreadPoolExecutor(1)
+    timer.setRemoveOnCancelPolicy(true)
+    val storage = localStorage()
+    val fixture = new Fixture
+    class Application extends SimplePekkoHttpSpoonbillApp() {
+      override implicit val actorSystem: ActorSystem = shared
+      private given ExecutionContext = actorSystem.dispatcher
+      lazy val service: ManagedHttpRoutes[PekkoHttpService] =
+        managedPekkoHttpService(fixture.config)(storage.open(_, timer))
+      def start() = bind("127.0.0.1", 0)
+    }
+    try {
+      val app = new Application
+      val listener = Await.result(app.start(), 10.seconds)
+      val routes = app.service
+      try {
+        Await.result(routes.started, 10.seconds)
+        routes.isReady shouldBe true
+      } finally routes.close()
+      Await.result(routes.termination, 10.seconds)
+      Await.result(listener.whenTerminated, 10.seconds)
+      routes.isReady shouldBe false
+      CoordinatedShutdown(shared).shutdownReason() shouldBe empty
+      timer.isShutdown shouldBe false
+      timer.getQueue.isEmpty shouldBe true
+    } finally {
+      try Await.result(shared.terminate(), 10.seconds)
+      finally timer.shutdownNow()
+    }
+  }
+
   protected def host(fixture: Fixture, coordinated: Boolean): Host = {
     val app =
       if (coordinated) new App(fixture)
       else new App(fixture) {
         override implicit val actorSystem: ActorSystem = ActorSystem("direct-termination",
-          ConfigFactory.parseString("pekko.coordinated-shutdown.run-by-actor-system-terminate = off")
+          ConfigFactory.parseString("""
+            pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+            pekko.coordinated-shutdown.phases.service-unbind.recover = off
+          """)
             .withFallback(ConfigFactory.load()))
       }
     CoordinatedShutdown(app.actorSystem).addTask(CoordinatedShutdown.PhaseServiceRequestsDone, "observe-shutdown") { () =>
@@ -55,8 +95,7 @@ final class PekkoHttpHostSpec extends ActorHttpHostContract {
   private class App(fixture: Fixture) extends SimplePekkoHttpSpoonbillApp() with Host {
     private given ExecutionContext = actorSystem.dispatcher
     private lazy val owned = managedPekkoHttpService(fixture.config)(fixture.open)
-    override private[spoonbill] def openManagedService() = Some(owned)
-    def service: PekkoHttpService = fail("Unexpected public service construction")
+    def service = owned
 
     def closePages(): Unit = owned.close()
 
@@ -64,6 +103,9 @@ final class PekkoHttpHostSpec extends ActorHttpHostContract {
       bind("127.0.0.1", port).map(_.localAddress.getPort)(ExecutionContext.parasitic)
 
     def terminated: Future[?] = actorSystem.whenTerminated
+
+    def runCoordinatedShutdown(): Future[?] =
+      CoordinatedShutdown(actorSystem).run(CoordinatedShutdown.UnknownReason)
 
     def borrow(): Future[(Int, () => Future[Unit])] =
       Http().newServerAt("127.0.0.1", 0).bindFlow(owned.routes(PekkoHttpServerConfig())).map { binding =>
