@@ -1724,34 +1724,55 @@ executor and the effect runtime remain their respective owners' responsibility.
 
 ### Akka HTTP and Pekko HTTP
 
-The private [Akka HTTP](../interop/akka/src/main/scala/spoonbill/akka/package.scala)
-and [Pekko HTTP](../interop/pekko/src/main/scala/spoonbill/pekko/package.scala)
-factories open one [managed service](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/ManagedHttpService.scala)
-per application. Its route builders share the same service for HTTP and
-WebSocket requests. An embedding host can lend those routes to several
-listeners. It closes the handle when the application stops. Unbinding a
-borrower leaves the registration and live views available to its peers.
-The public route factories retain the existing storage and construction
-behavior. Browser authentication providers keep their own lifetimes.
+Use [`managedAkkaHttpService`](../interop/akka/src/main/scala/spoonbill/akka/package.scala)
+or [`managedPekkoHttpService`](../interop/pekko/src/main/scala/spoonbill/pekko/package.scala)
+to open one [managed handle](../modules/spoonbill/src/main/scala/spoonbill/server/ManagedHttpRoutes.scala)
+per application. Pass the supplied configuration to `PageStorage.open`.
+The adapters preserve its executor and replace only the default reporter
+with actor logging. The existing `akkaHttpService` and `pekkoHttpService`
+factories keep their storage behavior. BrowserAuth owns its own storage.
 
-The [simple Akka app](../interop/akka/src/main/scala/spoonbill/akka/SimpleAkkaHttpSpoonbillApp.scala)
-and [simple Pekko app](../interop/pekko/src/main/scala/spoonbill/pekko/SimplePekkoHttpSpoonbillApp.scala)
-can take ownership of a fresh handle through `openManagedService`.
-They register a coordinated shutdown task before binding. Failed startup
-releases the registration before reporting the error. Shutdown during
-startup refuses publication and terminates any late listener. The actor
-system termination callback also releases the pages if coordinated
-shutdown was skipped.
+In a [simple Akka app](../interop/akka/src/main/scala/spoonbill/akka/SimpleAkkaHttpSpoonbillApp.scala)
+with an application configuration `cfg`, a matching `PageStorage` and a
+host-supplied maintenance timer, return a fresh handle from `service`.
 
-During the service unbind phase, the host stops accepting WebSocket
-handoffs and retires the pages. It asks the HTTP binding to terminate
-with a three-second deadline. Upgraded streams can outlive that binding,
-so the task also waits for attached streams to end, subject to the actor
-system's phase timeout. A late upgrade releases its prepared response.
-Stream completion does not guarantee completion of application finalizers.
-Keep the application executor and effect runtime available for that work.
-The managed factories preserve the configuration's executor when they
-install the actor logging reporter.
+```scala
+private given ExecutionContext = actorSystem.dispatcher
+def service = managedAkkaHttpService(cfg)(storage.open(_, timer))
+```
+
+In a [simple Pekko app](../interop/pekko/src/main/scala/spoonbill/pekko/SimplePekkoHttpSpoonbillApp.scala)
+use `managedPekkoHttpService` in the same way. Existing implementations
+returning a route function still work. Code reading `service` through
+the abstract app type must now handle both the function and the managed
+handle. Calling `service` can open a registration. Use `main` or the
+protected `bind(host, port)` to give the app ownership of that run.
+
+The [host](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/ManagedHttpService.scala)
+installs shutdown before waiting for registration. It checks readiness
+before binding and before returning the listener. Failed startup waits
+for page retirement and preserves the startup error. Shutdown can
+interrupt pending registration and terminates any late listener.
+Terminal page loss stops the listener and the app's default actor
+system. A supplied system stays up.
+
+During coordinated shutdown the service unbind task starts page retirement
+and asks the HTTP binding to terminate with a three-second deadline. It
+waits for retirement and attached WebSocket streams, which can outlive
+the binding. The actor system's phase timeout still applies. If coordinated
+shutdown is disabled, system termination only initiates cleanup. Keep
+the timer and workers available through the handle's `termination` and
+the effect runtime available for any remaining application finalizers.
+The [limits on closing during registration](#graceful-remote-shutdown) apply.
+
+An embedding host can open the same handle directly. Install cleanup
+before waiting for `started`, check `isReady`, observe `termination` and
+lend `handle.routes(httpConfig)` to each listener. Unbinding one listener
+leaves the registration and live views available to the others. Close
+the handle when the application stops. While registration is pending,
+during a temporary loss of readiness or after close, the routes return
+HTTP 503 for new requests and WebSocket upgrades. A late handoff
+releases its prepared response.
 
 ### ZIO HTTP
 
@@ -2219,9 +2240,12 @@ check failed bind cleanup, a rejected accept loop and graceful handler drain.
 The [actor HTTP contract](../misc/reactive-streams-tests/ActorHttpHostContract.scala)
 renders a page on one listener, stops it, and attaches on the other by
 long polling or WebSocket. Both runtimes must retire the live view during
-shutdown and release a registration on bind failure. The [binding tests](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/ManagedHttpServiceSpec.scala)
-control late completion, failed cleanup and concurrent shutdown with
-promises, including a listener returned by a page cleanup callback.
+shutdown, reject requests on stopped routes and release a registration
+on bind failure. The [Akka](../interop/akka/src/test/scala/AkkaHttpHostSpec.scala)
+and [Pekko](../interop/pekko/src/test/scala/PekkoHttpHostSpec.scala) applications
+also exercise public storage with a shared actor system. The [binding tests](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/ManagedHttpServiceSpec.scala)
+control registration, stale readiness, delayed retirement, terminal loss
+and concurrent shutdown, including a listener returned by a cleanup callback.
 
 The [ZIO HTTP listener tests](../interop/zio-http/src/test/scala/spoonbill/zio/http/ZioHttpPageHostSpec.scala)
 share a registration across two loopback listeners for each transport.

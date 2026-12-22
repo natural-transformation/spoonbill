@@ -5,15 +5,21 @@ import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
 import spoonbill.effect.{DrainGateMachine, StateCell}
-import spoonbill.server.SpoonbillService
+import spoonbill.server.{ManagedHttpRoutes, ManagedSpoonbillService, SpoonbillService}
 import spoonbill.state.ownership.InMemoryLease
 
 /** A host owns the page service. Any number of listeners can borrow its routes. */
 private[spoonbill] final class ManagedHttpService[+A] private (
   val routes: A,
-  pages: AutoCloseable,
+  pages: ManagedSpoonbillService[?],
   sockets: ManagedHttpService.Sockets
 ) extends AutoCloseable {
+  def started: Future[Unit] = pages.started
+  def termination: Future[Unit] = pages.termination
+  def isReady: Boolean = sockets.accepting
+
+  termination.onComplete(_ => sockets.close())(ExecutionContext.parasitic)
+
   def close(): Unit = {
     sockets.close()
     pages.close()
@@ -33,26 +39,59 @@ private[spoonbill] final class ManagedHttpService[+A] private (
     // Claim a pending startup before closing pages. Even a reentrant bind
     // completion from a cleanup callback must dispose of its listener.
     val shutdown = new ManagedHttpService.Shutdown({ failure =>
-      if (pending.getAndSet(false)) {
-        val error = failure.getOrElse(new IllegalStateException("HTTP host stopped during startup"))
-        InMemoryLease.cleanupAfter(error)(close())
-        binding.failure(error)
-        Future.unit
+      val starting = pending.getAndSet(false)
+      val retired = Try(close()).fold(Future.failed, _ => termination)
+      if (starting) {
+        // A readiness check can discover an expired lease before the
+        // terminal error arrives. Keep an actual bind or startup failure
+        // primary, otherwise use the terminal error when available.
+        retired.transform { result =>
+          val error = failure.orElse(result.failed.toOption)
+            .getOrElse(new IllegalStateException("HTTP host stopped during startup"))
+          result.failed.foreach(other => if (other ne error) error.addSuppressed(other))
+          binding.failure(error)
+          // A failed startup has already reported its failure to the
+          // caller. Leave no failed task behind on a shared actor system.
+          Success(())
+        }
       } else {
-        val retired = Try(close())
-        binding.future.flatMap(terminate).transformWith { result =>
-          sockets.drained.flatMap(_ => Future.fromTry(result.flatMap(_ => retired)))
+        binding.future.flatMap(terminate).transformWith { drain =>
+          sockets.drained.flatMap { _ =>
+            retired.transform {
+              case Success(_) => drain
+              case failed @ Failure(error) =>
+                drain.failed.foreach(other => if (other ne error) error.addSuppressed(other))
+                failed
+            }
+          }
         }
       }
     })
 
+    // Registration is historical. Check authority both before opening a
+    // port and after the asynchronous bind, even on a successful grant.
+    def ready(): Boolean = pending.get() && (Try(isReady) match {
+      case Success(true)  => true
+      case Success(false) => shutdown(); false
+      case Failure(error) => shutdown.failed(error); false
+    })
+
     try {
       install(shutdown)
-      if (pending.get()) listen(routes).onComplete {
+      termination.onComplete {
         case Failure(error) => shutdown.failed(error)
-        case Success(listener) =>
-          if (pending.getAndSet(false)) binding.success(listener)
-          else terminate(listener).failed.foreach(ExecutionContext.parasitic.reportFailure)
+        case Success(_)     => shutdown()
+      }
+      started.onComplete {
+        case Failure(error) => shutdown.failed(error)
+        case Success(_) if ready() =>
+          Try(listen(routes)).fold(Future.failed, identity).onComplete {
+            case Failure(error) => shutdown.failed(error)
+            case Success(listener) =>
+              if (ready() && pending.getAndSet(false)) binding.success(listener)
+              else terminate(listener).failed.foreach(ExecutionContext.parasitic.reportFailure)
+          }
+        case _ => ()
       }
     } catch { case NonFatal(error) => shutdown.failed(error) }
     binding.future
@@ -60,10 +99,11 @@ private[spoonbill] final class ManagedHttpService[+A] private (
 }
 
 private[spoonbill] object ManagedHttpService {
-  def apply[F[_], A](pages: ManagedPageService[F])(build: (SpoonbillService[F], Sockets) => A): ManagedHttpService[A] =
+  def apply[F[_], A](pages: ManagedSpoonbillService[F])(build: (SpoonbillService[F], Sockets) => A): ManagedHttpRoutes[A] =
     try {
-      val sockets = new Sockets
-      new ManagedHttpService(build(pages.service, sockets), pages, sockets)
+      val sockets = new Sockets(() =>
+        pages.started.value.exists(_.isSuccess) && !pages.termination.isCompleted && pages.isReady)
+      new ManagedHttpRoutes(new ManagedHttpService(build(pages.service, sockets), pages, sockets))
     } catch {
       case error: Throwable =>
         InMemoryLease.cleanupAfter(error)(pages.close())
@@ -72,14 +112,16 @@ private[spoonbill] object ManagedHttpService {
 
   // Listener termination can complete while upgraded connections are still
   // materialized. Keep only a count and wait inside the actor shutdown phase.
-  final class Sockets {
+  final class Sockets(ready: () => Boolean = () => true) {
     private val gate = new StateCell(DrainGateMachine.initial)
     private val done = Promise[Unit]()
+
+    def accepting: Boolean = DrainGateMachine.phase(gate.get) == DrainGateMachine.Phase.Open && ready()
 
     // Reserve before transferring setup ownership. A failed transfer has
     // no live stream whose completion could return the reservation.
     def attach(terminated: Future[?])(transfer: => Unit): Boolean = {
-      val admitted = gate.modify { before =>
+      val admitted = accepting && gate.modify { before =>
         val next = DrainGateMachine.entered(before)
         (next, DrainGateMachine.changed(before, next))
       }
