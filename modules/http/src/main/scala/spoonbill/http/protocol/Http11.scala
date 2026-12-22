@@ -422,6 +422,11 @@ object Http11 {
 
   final class InvalidFraming(message: String) extends IllegalArgumentException(message)
 
+  private[http] def closesConnection(response: Response[?]): Boolean =
+    response.headers.exists { case (name, value) =>
+      name.equalsIgnoreCase(Headers.Connection) && value.split(',').exists(_.trim.equalsIgnoreCase("close"))
+    }
+
   // Content-Length on HEAD and 304 describes the representation, not bytes on
   // this connection (RFC 9112, section 6.3). 101 exposes the upgraded stream.
   def isBodylessResponse(method: Request.Method, status: Status): Boolean =

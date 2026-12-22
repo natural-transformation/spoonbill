@@ -156,9 +156,10 @@ object HttpServer {
             bodyDeadline.close()
             detach()
           } *> client.shutdown()
-          val serving = requests
-            .foreach { request =>
-              for {
+          def serve(): F[Unit] = requests.pull().flatMap {
+            case None => Effect[F].unit
+            case Some(request) =>
+              val sent = for {
                 response <- f(request, client, input).recoverF {
                             case NonFatal(error) if (request.body match {
                               case body: RequestInputFailure => body.causedByInput(error)
@@ -179,7 +180,6 @@ object HttpServer {
                   val sending = for {
                     byteStream <- http11.renderResponse(response)
                     _          <- byteStream.foreach(client.write)
-                    _          <- endWebSocket(response, client)
                   } yield ()
                   // A failed render, pull, or write still owns the response body.
                   sending.recoverF { case NonFatal(error) =>
@@ -188,8 +188,12 @@ object HttpServer {
                       Effect[F].fail(error)
                   }
                 }
-              } yield ()
-            }.recoverF { case NonFatal(error) => finish() *> Effect[F].fail(error) } *> finish()
+              } yield response.status.code == 101 || Http11.closesConnection(response)
+              // The decoder may already hold another request. Finish the
+              // last response without dispatching anything after it.
+              sent.flatMap(last => if (last) Effect[F].unit else serve())
+          }
+          val serving = serve().recoverF { case NonFatal(error) => finish() *> Effect[F].fail(error) } *> finish()
           def settled(): F[Unit] = Effect[F].delay(reservation.connectionFinished()) *> reservation.awaitReleased[F]()
           serving.recoverF { case NonFatal(error) => settled() *> Effect[F].fail(error) } *> settled()
       }
@@ -200,8 +204,4 @@ object HttpServer {
     }
     }
   }
-
-  private def endWebSocket[F[_]: Effect, B](response: Response[_], client: RawDataSocket[F, B]): F[Unit] =
-    if (response.status == Response.Status.SwitchingProtocols) client.shutdown()
-    else Effect[F].unit
 }
