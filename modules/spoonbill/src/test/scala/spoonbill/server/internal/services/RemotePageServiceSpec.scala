@@ -163,8 +163,9 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers with Eventua
       def retire(lease: Lease): Unit = { retirements.incrementAndGet(); () }
     }
     val clients = RemotePageStore.Clients[Future](identified, identified, identified, identified, identified, f.client)
+    val unidentified = new f.Repository { override def storeId = None }
     intercept[IllegalArgumentException] {
-      PageStorage.remote[Future, Int](clients.copy(cleanup = new f.Repository), workers, f.settings)
+      PageStorage.remote[Future, Int](clients.copy(cleanup = unidentified), workers, f.settings)
     }
     val storage = PageStorage.remote[Future, Int](clients, workers, f.settings)
     val timer = new ScheduledThreadPoolExecutor(1)
