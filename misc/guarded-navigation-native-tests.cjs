@@ -74,7 +74,7 @@ async function exercise(browser, engine, scenario, round) {
         document.cookie = 'fixture-marker=fresh; Path=/';
         return {render: window.kfg.render, sid: window.kfg.sid, retry: window.kfg.guardRetry};
       });
-      assert.ok(ref.retry > 0);
+      assert.equal(ref.retry, 5000, 'Cap the browser wait even with a 20-second store deadline');
       assert.match(ref.render, /^[0-9a-f-]{36}\.[1-9][0-9]*$/);
       await control(context, 'restart');
       await until(() => sockets.length >= 3 && sockets.slice(1, 3).every(s => s.received.includes(1)),

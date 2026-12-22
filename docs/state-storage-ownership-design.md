@@ -376,28 +376,42 @@ a replacement. Historical operation receipts remain available for replay.
 
 [`RemoteRetirement`](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/RemoteRetirement.scala)
 uses the control worker and one `releaseWithin` budget for dispatch and
-at most one retry of the same epoch. A timeout fails `termination`. An
-already submitted request can still commit. Size the store for a transaction
+at most one retry of the same epoch. A final retirement failure, including
+a timeout, fails `termination` and is reported once to the service reporter.
+An already submitted request can still commit. Size the store for a transaction
 that can touch all pages and nodes still attached to that epoch.
 
-With an unsupported control client, a registration whose reply was lost
-during startup, or a failed stop, the store can keep the registration
+With an unsupported control client, an unconfirmed registration or a
+failed stop, the store can keep the registration
 until its last committed lease expires. During that interval the stable
 id can be refused and the host counts against `instances`. Abandoned
 owners require an expiry sweep before a peer can recover them. The
 retention window still runs from expiry even if the sweep is late.
 
+For example, the host may close after a port bind fails while registration
+is still in flight. Local shutdown can succeed before the store replies.
+The store may have committed the registration even if the reply arrives
+later or is lost. After this kind of startup failure, allow for
+`AlreadyActive` on a restart with the same stable id until the lease expires.
+
 For remote guarded or projected pages using this capability and `KeepFor`,
-the HTTP document carries a retry budget. After an application has become
-ready, a replacement socket can receive a reload before the store has
-settled its owner. The browser retries the same render and session with
-fresh credentials and the current URL. The first wait is 200 ms. Each
-wait doubles up to five seconds, spending at most `releaseWithin` in
-scheduled waits, capped at one minute. Socket setup and network latency
-add to that time. Only renewed application readiness restores this budget.
-The browser drops late replies from the retired view. First attachment,
-live reloads and guards with authentication replacement enabled keep
-their existing behavior.
+the HTTP document carries a retry budget. If a ready view's WebSocket
+closes cleanly, a peer may refuse the replacement socket while the store
+is settling the old owner. The browser retries the same render and session
+with fresh credentials and the current URL. It waits 200 ms after the
+first refusal and doubles each delay, spending at most `releaseWithin`
+or five seconds in total, whichever is shorter. Socket setup and network
+latency add to that time. Only renewed application readiness restores
+this budget. Late replies from the retired view are dropped.
+
+A clean close is a hint. Refusals reveal no ownership information, so a
+permanent refusal after a clean close can also consume the budget. Stop
+the managed handle while the server can still send close frames. If the
+connection breaks abruptly, the browser still attempts to reconnect but
+reloads on the first refusal. A slow handoff can then lose the previous
+view. Reconnects after successful sign-in also skip the extra retries.
+First attachment, live reloads and guards with authentication replacement
+enabled keep their existing behavior.
 After the budget runs out, the next refusal reloads the document. Recovery
 still requires the retained state to be available and authorized. Provide
 a resume hook and a fresh guard epoch, and allow time in `KeepFor` for
@@ -522,6 +536,15 @@ two independent `GuardedRepository` clients and a shared clock that
 starts at zero. `at(millis)` sets absolute store time. A test can keep
 multiple stores open, so give each a distinct id. Release all resources
 in `withFixture`. Keep clock controls confined to disposable test stores.
+
+If the control client implements [`LeaseRetirement`](#graceful-remote-shutdown),
+return a `StorageConformance.RetiringStore` from `open`. Supply the control
+client for the same store and clock through `control`, then call
+`checkLeaseRetirement(open)` in the suite body. These optional laws cover
+exact epoch matching, pending commands, unfinished and published renders,
+retention deadlines, guarded and projected recovery, and repeated calls
+after a replacement registers. Test reply loss and races with real
+transactions separately.
 
 The laws see the replies of the clients you supply. They cannot tell
 which layer refused a projected payload. Verify that the client sends no

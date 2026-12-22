@@ -391,7 +391,10 @@ export function connectionStep(state, event) {
     case 'close-started':
       return currentTransport(state, event.epoch) ? {...state, closing: true} : state;
     case 'close':
-      return currentTransport(state, event.epoch) ? {...state, phase: 'dormant', socketSync: null, closing: false} : state;
+      // Only a clean end of a live view suggests a handoff. How a refused
+      // socket closes says nothing about the original view.
+      return currentTransport(state, event.epoch) ? {...state, phase: 'dormant', socketSync: null, closing: false,
+        guardRetry: connectionReady(state) && !event.clean ? null : state.guardRetry} : state;
     case 'disconnect':
       // Long polling has no socket whose close ends it: the disconnect ends
       // its transport here, so nothing of it is current any more, and it
@@ -444,7 +447,8 @@ export function connectionStep(state, event) {
     case 'begin-authentication':
       return authenticationPending(state) ? state : {...state, authentication: {epoch: state.epoch}};
     case 'authentication-delivered':
-      return currentTransport(state, event.epoch) ? {...state, deliveredEpoch: event.epoch} : state;
+      // This reconnect is for new credentials, even when the socket closes cleanly.
+      return currentTransport(state, event.epoch) ? {...state, deliveredEpoch: event.epoch, guardRetry: null} : state;
     case 'finish-authentication':
       return state.authentication && state.authentication.epoch === event.epoch ? {...state, authentication: null} : state;
     case 'page':

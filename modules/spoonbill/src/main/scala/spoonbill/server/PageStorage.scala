@@ -36,8 +36,10 @@ trait ManagedSpoonbillService[F[_]] extends AutoCloseable {
     * The host stops dispatch to all routes and closes its own resources.
     * Local close settles the lease and its pages immediately. Remote close
     * fences local access immediately and requests retirement asynchronously
-    * when supported. An unknown registration, an unsupported adapter or a
-    * failed retirement can leave ownership in the store until expiry and sweep.
+    * when supported. Closing before registration returns can leave the stable
+    * id in use until expiry even if termination succeeds. An unsupported
+    * adapter or a failed retirement can also leave ownership in the store
+    * until expiry and sweep.
     */
   def close(): Unit
 }

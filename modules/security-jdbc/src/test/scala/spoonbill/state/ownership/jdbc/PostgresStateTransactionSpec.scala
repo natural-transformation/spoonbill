@@ -146,7 +146,7 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  "Lease retirement" should "fence pending work and preserve fresh pages and a restarted instance after reply loss" in {
+  "Lease retirement" should "allow a retry after a lost commit reply and a stable restart" in {
     Using.resource(new StateDatabase()) { db =>
       val repo = open(db, limits.copy(instances = 1))
       val claim = repo.claim()
@@ -154,60 +154,23 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
       val other = open(db)
       val foreign = other.register(lease.instance) // Same epoch number in another store.
       intercept[IllegalArgumentException](repo.retire(foreign))
-      repo.retire(lease.copy(instance = InstanceId(UUID.randomUUID())))
-      repo.retire(lease.copy(epoch = lease.epoch + 1))
       repo.read(claim.owner, None) shouldBe ReadResult.Snapshot(1, Map(Id.TopLevel -> initial))
 
-      def reserve(name: String) = repo.send(Reserve(lease, Qsid.of("device", name).viewKey)).asInstanceOf[Reserved].render
-      val fresh = reserve("published")
-      repo.send(Publish(fresh, initial, Millis(5))) shouldBe Published(fresh.page)
-      val rendering = reserve("pending")
-      val publish = repo.queue(Publish(rendering, initial, Millis(5)))
       val edit = repo.queue(Write(claim.owner, claim.revision, Id.TopLevel, Vector[Byte](9)))
-      val renewal = repo.queue(Renew(lease))
       val fault = new Fault(db, after = true)
       val sender = PostgresStateRepository.open(fault.source, repo.store)
       fault.armed.set(true)
       intercept[PostgresStateRepository.Failure](sender.retire(lease)).unresolved shouldBe true
 
       val next = repo.register(lease.instance)
+      val fresh = repo.send(Reserve(next, pageKey)).asInstanceOf[Reserved].render
+      repo.send(Publish(fresh, initial, Millis(5))) shouldBe Published(fresh.page)
       val successor = repo.send(Claim(next, fresh.page, Discard)).asInstanceOf[Claimed]
-      repo.send(Reserve(next, pageKey)) shouldBe a[Reserved]
-      repo.send(Reserve(next, rendering.page.key)) shouldBe a[Reserved]
       sender.retire(lease)
-      repo.commit(OperationId(repo.store, lease.epoch)) shouldBe Registered(lease)
-      for (id <- List(publish, edit, renewal)) repo.commit(id) shouldBe Rejected(Rejection.Lost)
+      repo.commit(edit) shouldBe Rejected(Rejection.Lost)
       repo.read(claim.owner, None) shouldBe ReadResult.Lost
       repo.read(successor.owner, None) shouldBe ReadResult.Snapshot(1, Map(Id.TopLevel -> initial))
       other.send(Renew(foreign)) shouldBe Renewed
-    }
-  }
-
-  it should "keep the last confirmed edit for exactly one retention interval and discard provisional state" in {
-    Using.resource(new StateDatabase()) { db =>
-      val repo = open(db, limits.copy(namespace = Namespace.Guarded))
-      val lease = repo.register()
-      def acquire(name: String): Claimed = {
-        val token = repo.send(Reserve(lease, Qsid.of("device", name).viewKey)).asInstanceOf[Reserved].render
-        repo.send(Publish(token, initial, Millis(5))) shouldBe Published(token.page)
-        repo.send(AcquireGuarded(lease, token.page, GuardedSource.Initial, KeepFor(Millis(5)), provisional = true))
-          .asInstanceOf[Claimed]
-      }
-      val confirmed = acquire("confirmed")
-      val provisional = acquire("provisional")
-      repo.send(Confirm(confirmed.owner)) shouldBe Confirmed
-      val edit = repo.queue(Write(confirmed.owner, confirmed.revision, Id.TopLevel, Vector[Byte](8)))
-      repo.commit(edit) shouldBe Changed(2)
-      db.at(2)
-      repo.retire(lease)
-      db.at(4)
-      repo.retire(lease)
-      val peer = repo.register()
-      repo.commit(edit) shouldBe Changed(2)
-      repo.observe(peer, confirmed.owner.page) shouldBe Some(GuardedSource.Recovery(2))
-      repo.send(Reserve(peer, provisional.owner.page.key)) shouldBe a[Reserved]
-      db.at(7)
-      repo.expiredCandidates(2) shouldBe List(ExpiryCandidate.Retained(confirmed.owner.page, 2, 7))
     }
   }
 

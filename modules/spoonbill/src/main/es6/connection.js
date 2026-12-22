@@ -91,7 +91,7 @@ export class Connection {
     this._replacementEnabled = this._guarded && options['replacement'] === true;
     const guardRetry = options && options['guardRetry'];
     this._guardRetry = this._guarded && this._renderQuery && !this._replacementEnabled &&
-      Number.isSafeInteger(guardRetry) && guardRetry > 0 ? Math.min(60000, guardRetry) : 0;
+      Number.isSafeInteger(guardRetry) && guardRetry > 0 ? Math.min(5000, guardRetry) : 0;
     this._replacementAbort = null;
     if (this._replacementEnabled) {
       // WebKit can close a socket and disallow new fetches before pagehide.
@@ -316,7 +316,7 @@ export class Connection {
     });
     this._webSocket.addEventListener('close', (event) => {
       clearPendingSends();
-      if (isCurrent()) this._onClose();
+      if (isCurrent()) this._onClose(event.wasClean === true);
     });
     this._webSocket.addEventListener('error', (event) => {
       clearPendingSends();
@@ -766,8 +766,11 @@ export class Connection {
     this._dispatcher.dispatchEvent(event);
   }
 
-  /** @private */
-  async _onClose() {
+  /**
+   * @param {boolean} clean whether the WebSocket close handshake completed
+   * @private
+   */
+  async _onClose(clean) {
     const disconnectedSocket = this._webSocket;
     const disconnectedEpoch = this._lifecycle.epoch;
     // The close lifecycle has started: a connect() waits for its end (socketState).
@@ -792,7 +795,7 @@ export class Connection {
     }
 
     // Allow reconnect to re-emit open and reinitialize the bridge.
-    this._lifecycle = connectionStep(this._lifecycle, {type: 'close', epoch: disconnectedEpoch});
+    this._lifecycle = connectionStep(this._lifecycle, {type: 'close', epoch: disconnectedEpoch, clean});
     let event = this._createEvent('close');
     this._dispatcher.dispatchEvent(event);
     if (this._lifecycle.reconnect) {

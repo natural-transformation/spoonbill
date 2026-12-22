@@ -78,8 +78,10 @@ the stage 0 handler. A second case holds a real `evalJs` response across
 Back to check that the reply can still release the guarded action queue.
 
 The rolling restart case edits a guarded view on one remote service,
-holds its store retirement, then routes new sockets to a peer. Two
-refusals must leave the document in place. Once retirement completes,
+holds its store retirement, then routes new sockets to a peer. The server
+has 20 seconds to retire the lease and advertises a five-second browser
+retry budget. Two refusals after a clean close must leave the document
+in place. Once retirement completes,
 the peer must authorize a new baseline, restore the edit and receive no
 clicks from the interval without a live view.
 

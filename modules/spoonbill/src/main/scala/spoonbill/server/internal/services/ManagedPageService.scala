@@ -24,7 +24,7 @@ private[spoonbill] object ManagedPageService {
     * and attach check authority again on each request.
     */
   final class Remote[F[_]] private[ManagedPageService] (
-    service: SpoonbillService[F], pages: RemotePageStore[F], retire: Option[Lease => Future[Unit]]
+    service: SpoonbillService[F], pages: RemotePageStore[F], retire: Option[Lease => Future[Unit]], reporter: SessionReporter
   )
       extends ManagedPageService[F](service, pages) {
     def registration: Future[Lease] = pages.registration
@@ -34,10 +34,16 @@ private[spoonbill] object ManagedPageService {
     // A close can also win before registration returns a known epoch.
     val termination: Future[Unit] = retire.fold(pages.termination) { finish =>
       given ExecutionContext = ExecutionContext.parasitic
-      pages.termination.flatMap(_ => registration.transformWith {
-        case Success(lease) => finish(lease)
-        case Failure(_)     => Future.unit
-      })
+      pages.termination.flatMap { _ =>
+        val retirement = registration.transformWith {
+          case Success(lease) => finish(lease)
+          case Failure(_)     => Future.unit
+        }
+        // The page store reports lease loss itself. Observe only the final
+        // retirement failure and never make termination wait for the reporter.
+        retirement.failed.foreach(error => reporter.error("Remote lease retirement failed", error))(ExecutionContext.global)
+        retirement
+      }
     }
   }
 
@@ -52,8 +58,9 @@ private[spoonbill] object ManagedPageService {
     retire: Option[Lease => Future[Unit]] = None
   ): Remote[F] = {
     require(config.reporter != null, "A page service needs a reporter")
-    RemotePageStore.open(clients, workers, settings, timer, SessionReporter(config.reporter), instance, nanoTime) { pages =>
-      new Remote(buildSpoonbillService(config, Some(pages)), pages, retire)
+    val reporter = SessionReporter(config.reporter)
+    RemotePageStore.open(clients, workers, settings, timer, reporter, instance, nanoTime) { pages =>
+      new Remote(buildSpoonbillService(config, Some(pages)), pages, retire, reporter)
     }
   }
 
@@ -72,14 +79,15 @@ private[spoonbill] object ManagedPageService {
     retire: Option[Lease => Future[Unit]] = None
   ): Remote[F] = {
     require(config.reporter != null && retention != null && retention.valid)
-    RemotePageStore.open(clients, workers, settings, timer, SessionReporter(config.reporter), instance, nanoTime,
+    val reporter = SessionReporter(config.reporter)
+    RemotePageStore.open(clients, workers, settings, timer, reporter, instance, nanoTime,
       guarded = true) { pages =>
       // One static budget for the application. An individual refusal must
       // never tell a browser whether another host still owns its page.
       val retry = if (retire.isDefined && retention != Retention.Discard)
-        math.min(60000L, settings.ownership.releaseWithin.value) else 0L
+        math.min(5000L, settings.ownership.releaseWithin.value) else 0L
       val guarded = new GuardedPages(pages, retention, clients.control.limits.namespace == Namespace.Projected, retry)
-      new Remote(buildSpoonbillService(config, None, guardedPages = Some(guarded)), pages, retire)
+      new Remote(buildSpoonbillService(config, None, guardedPages = Some(guarded)), pages, retire, reporter)
     }
   }
 

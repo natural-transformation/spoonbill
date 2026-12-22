@@ -30,9 +30,12 @@ async function environment(check, {session = new Map()} = {}) {
       if (this.readyState === Socket.CLOSED) return;
       // A socket that lingers stays CLOSING until its close handshake ends, as in a browser.
       if (this.lingers) { this.readyState = Socket.CLOSING; return; }
-      this.readyState = Socket.CLOSED; this.dispatchEvent(new Event('close'));
+      this.finishClose();
     }
-    finishClose() { this.readyState = Socket.CLOSED; this.dispatchEvent(new Event('close')); }
+    finishClose(wasClean = true) {
+      this.readyState = Socket.CLOSED;
+      this.dispatchEvent(Object.assign(new Event('close'), {wasClean}));
+    }
     send(value) { this.sent.push(value); }
     message(value) { this.dispatchEvent(new MessageEvent('message', {data: value})); }
   }
@@ -352,12 +355,16 @@ test('a remote guarded handoff retries the same page with bounded backoff until 
   assert.equal(connection.retryGuardedAttach(), false, 'live reload');
   first.close();
   await env.flush();
-  for (const delay of [200, 200, 400, 800]) {
-    open(delay);
+  for (const delay of [200, 200, 400, 800, 1600]) {
+    const refused = open(delay);
+    // A broken close handshake on a refused socket is not a new loss of a live view.
+    refused.lingers = delay === 400;
     assert.equal(connection.retryGuardedAttach(), true);
+    if (refused.lingers) refused.finishClose(false);
     await env.flush();
   }
-  const recovered = open(1600);
+  const recovered = open(2000);
+  assert.equal(connection.retryGuardedAttach(), false, 'at most five seconds of retry delays');
   connection.applicationReady();
   recovered.close();
   await env.flush();
@@ -369,6 +376,38 @@ test('a remote guarded handoff retries the same page with bounded backoff until 
   assert.equal(connection.retryGuardedAttach(), false);
   assert.equal(env.timers.size, 0);
   assert.ok(env.sockets.every(s => s.sent.length === 0));
+}));
+
+test('a broken link leaves no handoff retry on a refused guarded reconnect', () => environment(async env => {
+  const connection = env.create({auth: true, render: RENDER, guardRetry: 5000});
+  connection.connect(); env.nextTimer(); env.sockets[0].open();
+  connection.applicationReady();
+  env.sockets[0].finishClose(false);
+  await env.flush();
+  assert.equal(env.nextTimer(), 200);
+  env.sockets[1].open();
+  assert.equal(connection.retryGuardedAttach(), false);
+  assert.equal(env.timers.size, 0);
+}));
+
+test('a successful sign-in on a retained page skips handoff retries even after a clean close', () => environment(async env => {
+  const connection = env.create({auth: true, render: RENDER, guardRetry: 5000});
+  connection.connect(); env.nextTimer(); env.sockets[0].open();
+  connection.applicationReady();
+  env.sockets[0].lingers = true;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({status: 204});
+  try {
+    await connection.commitAuthentication('123e4567-e89b-12d3-a456-426614174000');
+  } finally { globalThis.fetch = originalFetch; }
+  assert.equal(env.sockets[0].readyState, WebSocket.CLOSING);
+  env.sockets[0].finishClose();
+  await env.flush();
+  assert.equal(env.nextTimer(), 200);
+  env.sockets[1].open();
+  assert.equal(connection.retryGuardedAttach(), false);
+  assert.equal(env.timers.size, 0);
+  assert.deepEqual(env.sockets[1].sent, []);
 }));
 
 test('only a configured remote guard can retry and the retry budget runs out', () => environment(async env => {
