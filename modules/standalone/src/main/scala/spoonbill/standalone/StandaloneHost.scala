@@ -49,7 +49,7 @@ private[standalone] final class StandaloneHost[F[_]](reporter: Reporter)(using F
   // Closing a listener still leaves existing HTTP connections able to
   // send another request. A local lease replacement alone is temporary.
   def accepting(handle: ManagedSpoonbillService[F]): Boolean =
-    releases.get.isDefined && !handle.termination.isCompleted
+    releases.get.isDefined && handle.isReady && !handle.termination.isCompleted
 
   def serve(pages: ManagedSpoonbillService[F], listener: => F[Unit], drain: => F[Unit]): F[Unit] = {
     // Either end wakes the host. Stop both before waiting for long-lived

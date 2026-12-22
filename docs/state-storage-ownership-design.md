@@ -1657,12 +1657,12 @@ executor. It closes the handle once it stops serving that application,
 before taking down the executors or effect runtime. Stopping an individual
 listener need not mean that the application is stopping.
 
-When a managed page store closes or permanently loses its lease, a
-long poll that would order a reload gets HTTP 503 instead. The old
-document keeps its retry loop and can reach a replacement host. A reload
-at shutdown could replace that document with an error page. Losing a
-single view or temporarily replacing a local lease does not stop the
-store. The usual reload rules still apply in those cases.
+When a managed page store cannot serve a new render, a long poll that
+would order a reload gets HTTP 503. The document keeps its retry loop
+and can reach a replacement host. This includes the interval between a
+local lease expiring and maintenance replacing it. The usual reload
+rules apply again when the service is ready. Losing a single view on a
+ready service still triggers a reload.
 
 Each unguarded first attach registers a shutdown callback before dispatch, including
 while it is waiting to claim a page. A failed or timed-out attach drops the
@@ -1703,7 +1703,8 @@ The host registers cleanup before waiting for `started`. Registration
 must succeed and the handle must be ready before binding. Readiness is
 checked again before announcing startup. A terminal storage failure
 stops the listener and fails the run. A temporary loss of readiness
-during local lease replacement does not end a running server.
+during local lease replacement returns HTTP 503 to new requests while
+the server remains running.
 
 Use `runServer()` to obtain the server effect with its JVM shutdown
 hook. Cancelling a cancelable run releases the listener and closes the

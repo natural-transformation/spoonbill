@@ -622,16 +622,18 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
     poll(loadPage()).frame shouldBe Some(1L)
   }
 
-  it should "refuse a cached frame at lease expiry even before maintenance" in withPair { pair =>
+  it should "refuse a cached frame at expiry and defer reload until the lease is replaced" in withPair { pair =>
     import pair.*
     val old = loadPage()
     poll(old).frame shouldBe Some(1L)
     val selected = pair.run(pendingPoll(old))
     clock.now = 10000
-    poll(old).body shouldBe "[1]"
+    poll(old) shouldBe retryPoll
     pair.run(selected.body.pull().failed) shouldBe SessionsService.MissingLocalView
     loadState = () => fail("No admission while expired")
     intercept[InMemoryStateRepository.Rejected](loadPage()).reason shouldBe Rejection.Lost
+    replaceLeases()
+    poll(old).body shouldBe "[1]"
   }
 
   it should "retire the view on an acknowledgement after expiry without needing an output pull" in withPair { pair =>

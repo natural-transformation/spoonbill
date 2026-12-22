@@ -17,8 +17,8 @@ private[spoonbill] trait PageStore[F[_]] extends AutoCloseable {
   def onShutdown(stop: () => Unit): Boolean
   def removeShutdownListener(stop: () => Unit): Unit
 
-  /** True once this store has permanently stopped. Local lease replacement is temporary. */
-  def isStopped: Boolean
+  /** Can this host serve a new render now? Local lease replacement can restore readiness. */
+  def isReady: Boolean
 }
 
 /** Only the guard may proceed from observing a source to taking ownership. */

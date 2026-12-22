@@ -91,7 +91,7 @@ private[spoonbill] final class MessagingService[F[_]: Effect](
   /**
    * One poll. The page names itself and the last frame that it applied, and
    * the delivery answers with the frame after it. When a reload is needed,
-   * a stopped host asks the browser to retry until a host can serve the page.
+   * an unready host asks the browser to retry until a host can serve the page.
    * See [[PollAdmissionMachine.route]].
    */
   def longPollingSubscribe(qsid: Qsid, rh: Head): F[HttpResponse[F]] =
@@ -187,10 +187,11 @@ private[spoonbill] final class MessagingService[F[_]: Effect](
         headers = commonResponseHeaders ++ Seq(FrameHeader -> number.toString, DomHeader -> dom.toString)
       )
     case LongPollingDelivery.PollAnswer.Reload => Effect[F].delayAsync {
-      // Reloading into a closed listener would replace the document and its retry loop.
-      if (sessionsService.pageStoreStopped)
-        HttpResponse(status = Status(503, "Service Unavailable"), text = "", headers = commonResponseHeaders)
-      else HttpResponse(status = Status.Ok, text = Frontend.ReloadMessage, headers = commonResponseHeaders)
+      // Check current authority, including the gap before local renewal
+      // and remote loss before the termination notification arrives.
+      if (sessionsService.canReload)
+        HttpResponse(status = Status.Ok, text = Frontend.ReloadMessage, headers = commonResponseHeaders)
+      else HttpResponse(status = Status(503, "Service Unavailable"), text = "", headers = commonResponseHeaders)
     }
     case LongPollingDelivery.PollAnswer.Stale     => Effect[F].pure(commonGoneResponse)
     case LongPollingDelivery.PollAnswer.NoContent => Effect[F].pure(commonNoContentResponse)

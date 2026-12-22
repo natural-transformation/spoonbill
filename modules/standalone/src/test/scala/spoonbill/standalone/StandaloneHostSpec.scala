@@ -188,6 +188,29 @@ final class StandaloneHostSpec extends AnyFlatSpec with Matchers {
     } finally occupied.close()
   }
 
+  it should "refuse new requests only while the local service is unready" in withHost(new Delayed()) { app =>
+    app.registration.success(())
+    val running = app.start()
+    val (address, hook) = await(app.installed.future)
+    await(app.announced.future)
+    val client = HttpClient.newHttpClient()
+    try {
+      def getPage() = client.send(request(address, "/"), ClientResponse.BodyHandlers.ofString())
+      app.ready = false
+      getPage().statusCode() shouldBe 503
+      app.closes.get() shouldBe 0
+      app.ready = true
+      getPage().body() should include("count 7")
+    } finally {
+      client.close()
+      val stop = Future(hook.run())(ExecutionContext.global)
+      try await(app.cancelled.future)
+      finally app.retirement.trySuccess(())
+      await(stop)
+      await(running)
+    }
+  }
+
   it should "close a failed registration and preserve the original startup error" in withHost(new Delayed()) { app =>
     val running = app.start()
     val failure = new IllegalStateException("Registration refused")
