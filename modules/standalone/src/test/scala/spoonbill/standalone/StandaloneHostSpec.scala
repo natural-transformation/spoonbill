@@ -369,13 +369,10 @@ final class StandaloneHostSpec extends AnyFlatSpec with Matchers {
           override val channelGroup = AsynchronousChannelGroup.withFixedThreadPool(1, Executors.defaultThreadFactory())
         }
         else new App(local, managed = true)
-      val printed = Promise[Unit]()
-      app.startupFailure = Some(new IllegalStateException("Startup failed") {
-        override def printStackTrace(): Unit = { printed.success(()); () }
-      })
+      val failure = new IllegalStateException("Startup failed")
+      app.startupFailure = Some(failure)
       try {
-        app.main(Array.empty)
-        printed.isCompleted shouldBe true
+        app.runToEnd() shouldBe Left(failure)
         app.cancelled.isCompleted shouldBe true
         app.channelGroup.isShutdown shouldBe !supplied
         if (supplied) app.channelGroup.shutdown()
