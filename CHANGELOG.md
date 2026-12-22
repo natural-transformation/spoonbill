@@ -74,6 +74,10 @@
 
 ### Fixes
 
+- **Scheduler shutdown.** Spoonbill's timer threads are now daemons.
+  After the last listener stops, a timer created for an earlier view
+  can no longer keep the JVM alive. Applications that need a delayed
+  job to finish before exit should await its result.
 - **Akka HTTP and Pekko HTTP startup.** The simple applications now log
   failed HTTP binds and terminate the actor system they created. A
   synchronous route construction error still reaches the caller. A

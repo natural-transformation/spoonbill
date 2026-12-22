@@ -122,4 +122,18 @@ class SchedulerJobSpec extends AnyFlatSpec with Matchers {
     result.isCompleted shouldBe false
     job.result.isCompleted shouldBe false
   }
+
+  "A scheduler" should "use a daemon timer even when a non-daemon thread schedules first" in {
+    val daemon = Promise[Boolean]()
+    val application = new Thread(() => {
+      new Scheduler[Future].unsafeScheduleOnce(Duration.Zero) {
+        daemon.success(Thread.currentThread().isDaemon)
+        Future.unit
+      }
+      ()
+    })
+    application.setDaemon(false)
+    application.start()
+    await(daemon.future) shouldBe true
+  }
 }
