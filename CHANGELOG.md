@@ -78,6 +78,12 @@
 
 ### Fixes
 
+- **Scheduler shutdown.** Spoonbill's timer threads are now daemons.
+  After the last listener stops, a timer created for an earlier view
+  can no longer keep the JVM alive. Applications that need a delayed
+  job to finish before exit should await its result. If your own `main`
+  starts a standalone server with `buildServer`, wait for the returned
+  handler's `awaitShutdown()` before returning from `main`.
 - **Akka HTTP and Pekko HTTP startup.** The simple applications now log
   failed HTTP binds and terminate the actor system they created. A
   synchronous route construction error still reaches the caller. A
@@ -87,7 +93,10 @@
   reports the failure instead of waiting indefinitely. `SpoonbillApp`
   removes its hook and stops its listener on startup failure. Its default
   channel group now uses a separate pool so `main` can shut it down
-  without interrupting application cleanup.
+  without interrupting application cleanup. After a failed start or run,
+  `main` reports the failure and exits the JVM with status 1. Applications
+  and tests sharing a JVM should use `runServer()` and handle its result.
+  Each run keeps the JVM alive until it ends, even with no visitors.
 - **Cancelled guarded connections.** Cancelling a reconnect just as the
   default in-memory store restored a retired view could leave its state
   in memory indefinitely. Cleanup now returns it to the bounded cache.

@@ -78,6 +78,7 @@ final class StandaloneHostCancellationSpec extends AnyFlatSpec with Matchers {
     val closes = new AtomicInteger()
     val app = new SpoonbillApp[IO, Array[Byte], Int, Unit](new InetSocketAddress("127.0.0.1", 0)) {
       val config = IO.pure(SpoonbillServiceConfig[IO, Int, Unit](stateLoader = (_, _) => IO.pure(1)))
+      override def channelGroup = fail("Registration is still pending")
       override protected def openPages(cfg: SpoonbillServiceConfig[IO, Int, Unit]) =
         Some(new ManagedSpoonbillService[IO] {
           lazy val service = spoonbillService(cfg)
@@ -88,7 +89,7 @@ final class StandaloneHostCancellationSpec extends AnyFlatSpec with Matchers {
         })
     }
     try {
-      val fiber = run(app.runServer((_, _) => fail("Registration is still pending")).start)
+      val fiber = run(app.runServer().start)
       try {
         Await.result(waiting.future, 5.seconds)
         val cancelled = fiber.cancel.unsafeToFuture()
@@ -103,9 +104,6 @@ final class StandaloneHostCancellationSpec extends AnyFlatSpec with Matchers {
         retired.trySuccess(())
         run(fiber.cancel)
       }
-    } finally {
-      app.channelGroup.shutdownNow()
-      app.executionContext.shutdown()
-    }
+    } finally app.executionContext.shutdown()
   }
 }

@@ -1715,12 +1715,26 @@ requests drain. If a failed connection also interrupts the drain, the
 failure that triggered shutdown remains primary.
 A client can still delay graceful shutdown by keeping its connection open.
 
-`main` shuts down its default channel group on exit. An application
-that calls `runServer()` directly closes its channel group after the
-last run. The default group has its own thread pool so closing it
-leaves the application executor available
-for pending view cleanup. A supplied channel group, the maintenance timer
-executor and the effect runtime remain their respective owners' responsibility.
+`SpoonbillApp.main` owns the JVM. After a failed start or run, including
+terminal page loss, it shuts down its default channel group, reports the
+error and exits with status 1. This allows a supervisor to restart the
+process even when an application worker is still running. With graceful
+shutdown, a client sending more requests can keep the connection open
+and delay exit indefinitely. The JVM can exit before a view even starts
+`onDestroy`. To give views time, register a JVM shutdown hook that waits
+for application cleanup signals up to a deadline. Keep the executors
+needed for cleanup available during that wait.
+
+In a shared JVM use `runServer()` and handle its result in the caller's
+effect. This also applies to tests and in-process launchers. Each evaluation
+keeps one non-daemon thread alive until the run succeeds, fails or is
+cancelled. A caller of `buildServer` owns the process lifetime and should
+wait for the listener's `awaitShutdown()` before returning from `main`.
+Close the channel group after the last run. The default group has its own thread
+pool so closing it leaves the application executor available for pending
+view cleanup. The host owns any supplied channel group, maintenance timer,
+storage workers and effect runtime. Shut down dedicated executors when
+their work finishes and leave shared pools available to other users.
 
 ### Akka HTTP and Pekko HTTP
 
@@ -1784,9 +1798,9 @@ system. A supplied system stays up. The example uses an executor
 independent of the actor system to start graceful shutdown of the
 dedicated pools. Leave shared pools to their owner until all users finish.
 
-After a browser connects, Spoonbill's scheduler can keep the JVM alive
-without a listener. A storage worker waiting for a database reply can
-also outlive shutdown. Set database timeouts and monitor the listener.
+Spoonbill's scheduler uses daemon threads. A pending timer alone cannot
+keep the JVM alive. A storage worker waiting for a database reply can
+still outlive shutdown. Set database timeouts and monitor the listener.
 
 For a supervised JVM dedicated to one simple app **using its default
 actor system**, you can have coordinated shutdown exit the JVM with a
