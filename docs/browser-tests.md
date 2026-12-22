@@ -86,6 +86,13 @@ only the click count from the previous view. The snapshot session supplies
 the new epoch. All three cases keep the same document, reset the child
 and exercise the new click handler.
 
+The capacity cases use one view slot and four unclaimed page slots.
+While the first tab owns the view, a second guarded tab must show the
+connection notice and stop reloading. A separate visitor must still get
+HTML. The test captures the client's reload timer and fires it after
+the first tab disconnects. The second tab must then become ready. Run
+this with working tab storage, blocked access and a failed storage write.
+
 ## Sensitive acknowledgement against the Scala service
 
 Spoonbill 7.0.0's explicit `NoUpdate` behavior and 8.0.1's handling of obsolete

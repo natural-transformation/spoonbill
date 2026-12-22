@@ -76,8 +76,7 @@ export class Bridge {
           case 'reload':
             console.log('Too many lost heartbeats, reloading');
             this._connection.disconnect(false);
-            // A guarded page reloads in flows of its own; an unguarded page
-            // passes the reload guard, as on the reload frame.
+            // A guarded heartbeat has its own recovery path.
             if (this._guarded) window.location.reload();
             else this._connection.reloadPage();
             break;
@@ -241,10 +240,12 @@ export class Bridge {
         case Procedure.RELOAD:
           this._sensitive.clearAll();
           this._connection.disconnect(false);
-          // A guarded page reloads in flows of its own. An unguarded page
-          // passes the reload guard, on both transports.
-          if (this._guarded) window.location.reload();
-          else this._connection.reloadPage();
+          // A refused managed attach can leave a fresh page in the store on
+          // each reload. Keep key-only guards and live view reloads immediate.
+          if (this._guarded && (!this._connection.renderQuery || this._lifecycle.view !== null ||
+              this._lifecycle.gate !== 'waiting'))
+            window.location.reload();
+          else this._connection.reloadPage(this._guarded);
           break;
         case Procedure.LISTEN_EVENT: k.listenEvent.apply(k, commands); break;
         case Procedure.EXTRACT_PROPERTY: k.extractProperty.apply(k, commands); break;

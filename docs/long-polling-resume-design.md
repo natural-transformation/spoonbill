@@ -637,8 +637,12 @@ bridge and holds for both transports of an unguarded page.
   rate. It decides nothing about a view, so it may use a clock. It matters
   more than in revision 3: with rule 8 a WebSocket page is told to reload in
   cases where `main` builds a state, and two such reloads can come close
-  together. A guarded page is not changed: its reloads belong to flows of
-  its own (read: `bridge.js` reloads in four places).
+  together. A guarded page with a render reference also uses this limit
+  when the server tells it to reload before sending a view baseline.
+  At view capacity, each rejected attach can otherwise cause a new HTTP
+  render and consume another unclaimed page slot. Guarded pages without
+  a render reference, live guarded views, heartbeat recovery and sign-in
+  handoffs keep their own reload behavior.
 - **The transport is remembered when it has to be.** A proxy can pass a
   WebSocket request on to the server and then break the socket. The server
   has then built a view that the page never had, and that view has taken the
@@ -654,7 +658,8 @@ bridge and holds for both transports of an unguarded page.
     path of the application, so that two applications on one origin do not
     share them, and the time of the last reload is read in a `try` of its
     own.
-- **Without `sessionStorage`** the page can note nothing. It then reloads as
+- **Without writable `sessionStorage`** a refused managed guard waits the
+  full 30 seconds before each automatic reload. An unguarded page reloads as
   `main` does on a reload frame, without a guard and without the remembered
   transport.
 
@@ -749,7 +754,7 @@ Each case is written first and must fail without its part of the change.
 | | A `204` after an interruption hides the notice, and the heartbeat goes on | Node client tests |
 | | Repeated `503`: retries with the back-off, the notice shows | Node client tests |
 | Reload | A view ends while a poll waits: the reload frame | service spec |
-| | An unguarded page is told to reload twice within the window, on long polling and on a WebSocket: one reload at once, the second when the window is over, the notice in between. A guarded page reloads as before | Node client tests |
+| | An unguarded page or a refused managed guard gets one immediate reload per window. A key-only guard still reloads immediately. | Node client tests and [guarded browser tests](browser-tests.md#guarded-navigation) |
 | | A page that fell back and is told to reload starts with long polling after the reload | Node client tests |
 | A page without a view | A claim and the expiry of one record: exactly one wins, in both orders. A claimed record cannot expire. A claim while the record is `Releasing`: Reload, and the storage is not read | table of the machine; service spec with a storage that holds its `remove` |
 | | **Held deletion.** A repository whose `removeRepository` is held. Pages expire, a poll is told to reload, an attach fails before it has a view: `removeRepository` is not called | service spec |
@@ -814,8 +819,8 @@ that `ApplicationInstance` has, or a lazy effect.
 - **The deletion at a retirement with a repository.** It still returns before
   it has ended. That is a known defect on `main`.
   This change adds no way into it.
-- **A browser without `sessionStorage`:** no reload guard and no remembered
-  transport.
+- **A browser without `sessionStorage`** cannot remember the transport
+  or last reload. A refused managed guard always waits one window.
 
 ## Decisions
 
@@ -876,7 +881,8 @@ Each is the user's. The recommendation is first. Changed against revision 3:
     nothing more, as revision 4 said (a dead link gives no sign, and a deaf
     page never recovers).
 14. **The reload guard allows one framework reload in 30 seconds for a tab,
-    on both transports of an unguarded page. A second one waits, with the
+    on both transports of an unguarded page and on a refused managed
+    guarded WebSocket attach. A second one waits, with the
     notice, until the window is over.** *Alternative:* the second one does
     not happen and the page stops, as in revision 3. Then two honest reloads
     close together leave a dead page, and with decision 25 that can happen:
