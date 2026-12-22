@@ -173,6 +173,14 @@ Run `sbt 'runMain Counter'` inside the managed environment and open
 http://localhost:8080[localhost:8080]. Each page has its own presentation state.
 The reducer receives the current queued state when it executes.
 
+For managed page storage, override `SpoonbillApp.openPages` to return
+`Some(storage.open(cfg, timer))` with a fresh handle for each run.
+The server waits for registration before binding and closes the handle
+on shutdown. Keep the timer and any remote workers running until the
+server effect returned by `runServer()` finishes. The
+link:state-storage-ownership-design.md#host-shutdown[standalone hosting guide]
+describes startup failure, cancellation and sharing a service.
+
 For an existing server, construct `spoonbillService(config)` and use an HTTP
 adapter. For explicit standalone lifecycle ownership, use
 `standalone.buildServer`; it returns a handler with `localAddress`,

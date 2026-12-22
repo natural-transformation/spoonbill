@@ -1668,25 +1668,57 @@ The [standalone browser fixture](../modules/standalone/src/test/scala/spoonbill/
 closes the old handle on replacement and the final one on shutdown.
 
 The [standalone application](../modules/standalone/src/main/scala/spoonbill/standalone/SpoonbillApp.scala)
-can open a fresh handle for each run through its internal `openPages`
-factory. The public default still uses `spoonbillService(config)`.
-The application supplies the repository and maintenance timer. A call to
+uses `spoonbillService(config)` by default. Override `openPages` to transfer
+a fresh managed service to each run. For example, in a
+`SpoonbillApp[Future, Array[Byte], Int, Unit]` with a
+`PageStorage[Future, Int]` named `storage` and a host-supplied
+`ScheduledExecutorService` named `timer`, use
+
+```scala
+override protected def openPages(cfg: SpoonbillServiceConfig[Future, Int, Unit]) =
+  Some(storage.open(cfg, timer))
+```
+
+The host registers cleanup before waiting for `started`. Registration
+must succeed and the handle must be ready before binding. Readiness is
+checked again before announcing startup. A terminal storage failure
+stops the listener and fails the run. A temporary loss of readiness
+during local lease replacement does not end a running server.
+
+Use `runServer()` to obtain the server effect with its JVM shutdown
+hook. Cancelling a cancelable run releases the listener and closes the
+handle, including while registration is pending. Keep the timer and
+remote workers available until the run ends. On Cats Effect 2 and Monix,
+cancellation can return before a pending acquisition finishes releasing
+its resources. Keep the borrowed pools available through that cleanup. See
+[graceful remote shutdown](#graceful-remote-shutdown) for the limits of
+closing during registration.
+
+To share one service across listeners, open it outside the app, await
+startup and check readiness. A call to
 [`buildServer`](../modules/standalone/src/main/scala/spoonbill/standalone/standalone.scala)
 only borrows a service, so stopping one listener leaves other listeners
-free to use the same service.
+free to use the same service. The owner closes the handle and awaits
+`termination` after stopping dispatch on all listeners.
 
 The [standalone host](../modules/standalone/src/main/scala/spoonbill/standalone/StandaloneHost.scala)
 owns the handle, listener and JVM hook for one run. A failed start or
 cancelled run releases what it acquired in reverse order. A resource
 that arrives after cancellation releases itself, including on Cats
 Effect 2 and Monix where cancellation can race a masked acquisition.
-The hook and the application share one stop. Both wait for page retirement
-to start before waiting for graceful client disconnection. If the accept
-loop fails first, the application still stops renewal while requests drain.
+The hook and the application share one stop. For a managed run, shutdown
+rejects new HTTP requests and WebSocket upgrades on existing connections
+with HTTP 503. Requests already admitted can finish. Both callers wait
+for page service termination before graceful client disconnection.
+If the accept loop fails first, the application still stops renewal while
+requests drain. If a failed connection also interrupts the drain, the
+failure that triggered shutdown remains primary.
 A client can still delay graceful shutdown by keeping its connection open.
 
-`main` shuts down its default channel group on exit. The group has its
-own thread pool so closing it leaves the application executor available
+`main` shuts down its default channel group on exit. An application
+that calls `runServer()` directly closes its channel group after the
+last run. The default group has its own thread pool so closing it
+leaves the application executor available
 for pending view cleanup. A supplied channel group, the maintenance timer
 executor and the effect runtime remain their respective owners' responsibility.
 
@@ -2173,10 +2205,14 @@ a socket open must reload the current route once with a new render reference
 and a working click handler.
 
 The [standalone cases](../modules/standalone/src/test/scala/spoonbill/standalone/StandaloneHostSpec.scala)
-reuse a single registration slot while a client is still draining and cover
-failure before and after bind, including shutdown during hook installation.
+cover delayed startup and retirement, failure before and after bind,
+shutdown during hook installation and dispatch on a persistent connection.
+The [external application](../modules/standalone/src/test/scala/sessionconsumer/StandalonePageStorageSpec.scala)
+reuses the only registration after a failed bind and shares one service
+across two listeners.
 The [cancellation case](../modules/standalone/src/test/scala/spoonbill/standalone/StandaloneHostCancellationSpec.scala)
-runs one Cats Effect program twice and rebinds its port after each stop.
+cancels pending registration, runs one Cats Effect program twice and
+rebinds its port after each stop.
 The [listener tests](../modules/http/src/test/scala/spoonbill/http/io/ServerSocketLifecycleSpec.scala)
 check failed bind cleanup, a rejected accept loop and graceful handler drain.
 
