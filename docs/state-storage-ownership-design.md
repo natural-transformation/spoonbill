@@ -1808,9 +1808,9 @@ system. A supplied system stays up. The example uses an executor
 independent of the actor system to start graceful shutdown of the
 dedicated pools. Leave shared pools to their owner until all users finish.
 
-After a browser connects, Spoonbill's scheduler can keep the JVM alive
-without a listener. A storage worker waiting for a database reply can
-also outlive shutdown. Set database timeouts and monitor the listener.
+Spoonbill's scheduler uses daemon threads. A pending timer alone cannot
+keep the JVM alive. A storage worker waiting for a database reply can
+still outlive shutdown. Set database timeouts and monitor the listener.
 
 For a supervised JVM dedicated to one simple app **using its default
 actor system**, you can have coordinated shutdown exit the JVM with a
