@@ -1,6 +1,6 @@
 package spoonbill.zio.http
 
-import _root_.zio.{Chunk, Promise, RIO, Scope, ZIO}
+import _root_.zio.{Chunk, Exit, Promise, RIO, Scope, Task, UIO, ZIO}
 import _root_.zio.http.*
 import _root_.zio.http.codec.PathCodec
 import _root_.zio.stream.ZStream
@@ -8,20 +8,34 @@ import spoonbill.data.{Bytes, BytesLike}
 import spoonbill.effect.{Queue, Reporter, Stream as KStream}
 import spoonbill.server.{
   HttpRequest as SpoonbillHttpRequest,
+  ManagedSpoonbillService,
   SpoonbillService,
   SpoonbillServiceConfig,
   WebSocketRequest,
   WebSocketResponse
 }
 import spoonbill.server.internal.Cookies
-import spoonbill.server.internal.services.{ManagedPageService, RenderReference}
+import spoonbill.server.internal.services.RenderReference
 import spoonbill.state.{StateDeserializer, StateSerializer}
 import spoonbill.web.{PathAndQuery as PQ, Request as SpoonbillRequest, Response as SpoonbillResponse}
 import spoonbill.web.WebSocketLimits
 import spoonbill.zio.ChunkBytesLike
 import spoonbill.zio.Zio2Effect
 import spoonbill.zio.streams.*
+import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.*
+
+object ZioHttpSpoonbill {
+  /** One registration shared by all listeners in the application scope.
+    * Readiness can recover after a local lease replacement. Termination is
+    * permanent and fails with the underlying page service's error on loss.
+    */
+  final class ManagedRoutes[R] private[http] (
+    val routes: Routes[R, Response],
+    val isReady: Task[Boolean],
+    val awaitTermination: Task[Unit]
+  )
+}
 
 class ZioHttpSpoonbill[R] {
 
@@ -37,29 +51,71 @@ class ZioHttpSpoonbill[R] {
     routes(config, spoonbill.server.spoonbillService(config), wsSetupTimeout, wsMaxMessageBytes, wsMaxQueuedMessages, None)
   }
 
-  /** Acquire once in the application scope. Listeners borrow the resulting routes.
-    * Provide the Server layer outside that scope so pages retire before listener shutdown.
+  /** Open a fresh page service once per application scope. Wait for registration
+    * before lending the routes to listeners. Provide the Server layer outside
+    * that scope so page retirement starts before listener shutdown. Race the
+    * serving effect against awaitTermination with raceFirst to surface loss.
     */
-  private[spoonbill] def managedService[S, M](
+  def managedService[S, M](
     config: SpoonbillServiceConfig[RIO[R, *], S, M],
     wsSetupTimeout: FiniteDuration = 30.seconds,
     wsMaxMessageBytes: Int = WebSocketLimits.DefaultMaxMessageBytes,
     wsMaxQueuedMessages: Int = 16
-  )(open: SpoonbillServiceConfig[RIO[R, *], S, M] => ManagedPageService[RIO[R, *]])(implicit
+  )(open: SpoonbillServiceConfig[RIO[R, *], S, M] => ManagedSpoonbillService[RIO[R, *]])(implicit
     eff: ZEffect
-  ): ZIO[Scope, Throwable, Routes[R, Response]] =
+  ): ZIO[Scope, Throwable, ZioHttpSpoonbill.ManagedRoutes[R]] = {
+    def report(error: Throwable): UIO[Unit] =
+      ZIO.attempt(config.reporter.error("ZIO HTTP page service cleanup failed", error)).ignore
+
     for {
       _ <- ZIO.attempt(validate(wsSetupTimeout, wsMaxMessageBytes, wsMaxQueuedMessages))
       stopped <- Promise.make[Nothing, Unit]
-      service <- ZIO.acquireRelease {
+      // On failed startup close and detach the child immediately, even
+      // when the caller recovers inside a longer-lived scope.
+      owner <- ZIO.scope.flatMap(_.fork)
+      handle <- owner.extend[Any] {
         for {
-          pages <- ZIO.attempt(open(config))
+          registration <- ZIO.acquireRelease {
+            ZIO.attempt(open(config)).flatMap { pages =>
+              ZIO.attempt((pages, pages.termination)).onError(_ => ZIO.attempt(pages.close()).catchAll(report))
+            }
+          } { case (pages, done) =>
+            // Stop admission before closing. Acknowledged retirement may
+            // still need the caller's control worker after close returns.
+            stopped.succeed(()) *> ZIO.attempt(pages.close()).catchAll(report) *> ZIO.fromFuture(_ => done).ignore
+          }
+          (pages, done) = registration
+          // Only acquisition is masked. A pending remote registration must
+          // remain interruptible, including when termination gets there first.
+          started <- ZIO.attempt(pages.started)
+          _ <- ZIO.fromFuture(_ => Future.firstCompletedOf(List(started, done))(ExecutionContext.parasitic))
+          termination = ZIO.fromFuture(_ => done)
+          // A readiness check can itself discover terminal lease loss.
+          currentLease = ZIO.attempt(!done.isCompleted && pages.isReady && !done.isCompleted)
+          ready = accepting(Some(stopped), currentLease)
+          checkReady = ready.flatMap {
+            case true => ZIO.unit
+            case false =>
+              ZIO.when(done.isCompleted)(termination) *> ZIO.fail(new IllegalStateException("Page service is not ready"))
+          }
+          _ <- checkReady
+          _ <- (termination.exit *> stopped.succeed(())).interruptible.forkScoped
           borrowed <- ZIO.attempt {
-            routes(config, pages.service, wsSetupTimeout, wsMaxMessageBytes, wsMaxQueuedMessages, Some(stopped))
-          }.onError(_ => ZIO.succeed(pages.close()))
-        } yield (pages, borrowed)
-      } { case (pages, _) => stopped.succeed(()) *> ZIO.succeed(pages.close()) }
-    } yield service._2
+            routes(config, pages.service, wsSetupTimeout, wsMaxMessageBytes, wsMaxQueuedMessages, Some(stopped), currentLease)
+          }
+          _ <- checkReady
+        } yield new ZioHttpSpoonbill.ManagedRoutes(borrowed, ready, termination)
+      }.onError(_ => owner.close(Exit.unit))
+    } yield handle
+  }
+
+  private def accepting(stopped: Option[Promise[Nothing, Unit]], ready: Task[Boolean]): Task[Boolean] =
+    stopped.fold(ready) { stop =>
+      stop.isDone.flatMap {
+        case true  => ZIO.succeed(false)
+        case false => ready.zipWith(stop.isDone)((current, closing) => current && !closing)
+      }
+    }
 
   private def validate(wsSetupTimeout: FiniteDuration, wsMaxMessageBytes: Int, wsMaxQueuedMessages: Int): Unit = {
     require(wsSetupTimeout > Duration.Zero, "wsSetupTimeout must be positive")
@@ -74,10 +130,12 @@ class ZioHttpSpoonbill[R] {
     wsSetupTimeout: FiniteDuration,
     wsMaxMessageBytes: Int,
     wsMaxQueuedMessages: Int,
-    stopped: Option[Promise[Nothing, Unit]]
+    stopped: Option[Promise[Nothing, Unit]],
+    ready: Task[Boolean] = ZIO.succeed(true)
   )(implicit eff: ZEffect): Routes[R, Response] = {
 
     val rootPath = Path.decode(config.rootPath.mkString)
+    val admit = accepting(stopped, ready)
 
     def dispatch(path: Path, req: Request): ZIO[R, Response, Response] = {
       val subPath = path.encode
@@ -99,7 +157,8 @@ class ZioHttpSpoonbill[R] {
             wsSetupTimeout,
             wsMaxMessageBytes,
             wsMaxQueuedMessages,
-            stopped
+            stopped,
+            admit
           )
         else routeHttpRequest(subPath, req, spoonbillServer)
       response.mapError(Response.fromThrowable)
@@ -108,9 +167,9 @@ class ZioHttpSpoonbill[R] {
     val handler = Handler.fromFunctionZIO[(Path, Request)] { case (path, req) =>
       stopped match {
         case None => dispatch(path, req)
-        case Some(stop) => stop.isDone.flatMap {
-          case true  => ZIO.succeed(Response(status = Status.ServiceUnavailable))
-          case false => dispatch(path, req)
+        case Some(_) => admit.mapError(Response.fromThrowable).flatMap {
+          case true  => dispatch(path, req)
+          case false => ZIO.succeed(Response(status = Status.ServiceUnavailable))
         }
       }
     }
@@ -196,7 +255,8 @@ class ZioHttpSpoonbill[R] {
     wsSetupTimeout: FiniteDuration,
     wsMaxMessageBytes: Int,
     wsMaxQueuedMessages: Int,
-    stopped: Option[Promise[Nothing, Unit]]
+    stopped: Option[Promise[Nothing, Unit]],
+    accepting: Task[Boolean]
   )(implicit eff: ZEffect): ZIO[R, Throwable, Response] = {
 
     // The retained payload budget is maxQueuedMessages * maxMessageBytes.
@@ -224,11 +284,10 @@ class ZioHttpSpoonbill[R] {
         route <- ZIO.uninterruptibleMask { restore =>
           restore(spoonbillServer.ws(WebSocketRequest(spoonbillRequest, sanitizedProtocols))).flatMap { response =>
             // Shutdown may already be visible before the deadline fiber abandons setup.
-            val stopping = stopped.fold(ZIO.succeed(false))(_.isDone)
-            setup.prepare(response.release).zip(stopping).flatMap {
-              case (_, true) => setup.abandon.ignore.as(Response(status = Status.ServiceUnavailable))
-              case (false, false) => ZIO.fail(new java.util.concurrent.TimeoutException("WebSocket setup expired"))
-              case (true, false) => restore {
+            setup.prepare(response.release).zip(accepting).flatMap {
+              case (_, false) => setup.abandon.ignore.as(Response(status = Status.ServiceUnavailable))
+              case (false, true) => ZIO.fail(new java.util.concurrent.TimeoutException("WebSocket setup expired"))
+              case (true, true) => restore {
                 for {
                   // Cancel the unused application input without coupling it to terminal output.
                   discardInbound <- response match {
@@ -245,7 +304,10 @@ class ZioHttpSpoonbill[R] {
                              discardInbound = discardInbound,
                              release = response.release,
                              inputCancelled = Some(inputCancelled),
-                             attach = setup.attach,
+                             attach = accepting.orElseSucceed(false).flatMap {
+                               case true  => setup.attach
+                               case false => setup.abandon.ignore.as(false)
+                             },
                              stopped = stopped,
                              maxMessageBytes = wsMaxMessageBytes
                            )

@@ -10,7 +10,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.Promise
 import spoonbill.Extension
-import spoonbill.server.SpoonbillServiceConfig
+import spoonbill.server.{ManagedSpoonbillService, SpoonbillServiceConfig}
 import spoonbill.server.internal.services.ManagedPageService
 import spoonbill.state.javaSerialization.*
 import spoonbill.state.ownership.{InMemoryLease, InMemoryStateRepository}
@@ -72,13 +72,26 @@ final class ZioHttpPageHostSpec extends AnyFlatSpec with Matchers {
       _ <- ZIO.attempt(frame._1 shouldBe "@0")
     } yield frame._2.awaitShutdown.unit
 
-  for (ws <- Seq(false, true)) {
-    "A managed ZIO HTTP application" should s"share pages across listeners and retire a live view before server shutdown (ws=$ws)" in {
+  for ((ws, loss) <- Seq((false, false), (true, false), (true, true))) {
+    val stop = if (loss) "lease loss" else "scope exit"
+    "A managed ZIO HTTP application" should s"share pages across listeners and retire a live view on $stop (ws=$ws)" in {
       val fixture = new ManagedPageFixture
+      val lost = Promise[Unit]()
+      val failure = new IllegalStateException("Lease lost")
+      val acquire = new ZioHttpSpoonbill[Any].managedService(fixture.config) { config =>
+        val pages = fixture.open(config)
+        if (!loss) pages
+        else new ManagedSpoonbillService[AppTask] {
+          export pages.{service, started, isReady}
+          def termination = lost.future
+          def close(): Unit = { pages.close(); lost.trySuccess(()) }
+        }
+      }
       val program = ZIO.scoped {
         for {
           owner <- ZIO.acquireRelease(Scope.make)(_.close(Exit.unit))
-          routes <- owner.extend[Any](new ZioHttpSpoonbill[Any].managedService(fixture.config)(fixture.open))
+          handle <- owner.extend[Any](acquire)
+          routes = handle.routes
           port <- Server.install(routes)
           // The rendering listener and its request scope both end before attachment.
           page <- withServer(routes)(other => get(other, "/"))
@@ -100,16 +113,23 @@ final class ZioHttpPageHostSpec extends AnyFlatSpec with Matchers {
                     }
           _ <- ZIO.fromFuture(_ => fixture.attached.future)
           _ <- ZIO.attempt(fixture.destroyed.isCompleted shouldBe false)
-          _ <- owner.close(Exit.unit)
+          // On lease loss the scope and the underlying service remain live.
+          // The adapter must abort the socket and refuse new work itself.
+          _ <- if (loss) ZIO.succeed(lost.failure(failure)) else owner.close(Exit.unit)
+          result <- handle.awaitTermination.either
+          ready <- handle.isReady
           _ <- closed
-          state <- ZIO.fromFuture(_ => fixture.destroyed.future)
           stale <- get(port, "/")
           // A missing view could still send a reload independently of the closed store.
           upgrade <- RawHttpConnection.open(port).flatMap(_.exchange("GET", "/bridge/web-socket/missing-view", Seq(
             cookie, "Connection" -> "Upgrade", "Upgrade" -> "websocket",
             "Sec-WebSocket-Version" -> "13", "Sec-WebSocket-Key" -> "dGhlIHNhbXBsZSBub25jZQ=="
           )))
+          _ <- owner.close(Exit.unit)
+          state <- ZIO.fromFuture(_ => fixture.destroyed.future)
         } yield {
+          result shouldBe (if (loss) Left(failure) else Right(()))
+          ready shouldBe false
           state shouldBe 7
           stale.status shouldBe 503
           upgrade.status shouldBe 503

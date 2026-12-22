@@ -4,6 +4,10 @@
 
 ### 15.0 development
 
+- **Managed storage for ZIO HTTP.** Acquire `ZioHttpSpoonbill.managedService`
+  in an application scope. It waits for registration, shares routes across
+  listeners and waits for retirement on scope exit. Observe terminal lease
+  loss with `handle.awaitTermination`. See [ZIO HTTP hosting](docs/state-storage-ownership-design.md#zio-http).
 - **Managed storage for Akka HTTP and Pekko HTTP.** Open one page service
   per application with `managedAkkaHttpService` or `managedPekkoHttpService`.
   The simple apps' `service` can now return a route function or a managed

@@ -16,14 +16,14 @@ final class ZioHttpUpgradeShutdownSpec extends AnyFlatSpec with Matchers {
     Unsafe.unsafe(implicit unsafe => runtime.unsafe.run(bounded).getOrThrowFiberFailure())
   }
 
-  private def upgrade(stopped: Promise[Nothing, Unit], timeout: FiniteDuration = 1.hour)(
+  private def upgrade(stopped: Promise[Nothing, Unit], timeout: FiniteDuration = 1.hour, ready: Task[Boolean] = ZIO.succeed(true))(
     respond: WebSocketRequest[AppTask] => Task[WebSocketResponse[AppTask]]
   ): Task[Response] = {
     val service = new SpoonbillService[AppTask] {
       def http(request: HttpRequest[AppTask]): Task[HttpResponse[AppTask]] = ZIO.dieMessage("Expected an upgrade")
       def ws(request: WebSocketRequest[AppTask]): Task[WebSocketResponse[AppTask]] = respond(request)
     }
-    val routes = new ZioHttpSpoonbill[Any].routes(ZioHttpKeepAliveFixture.config(), service, timeout, 1024, 4, Some(stopped))
+    val routes = new ZioHttpSpoonbill[Any].routes(ZioHttpKeepAliveFixture.config(), service, timeout, 1024, 4, Some(stopped), ready)
     val request = Request.get(URL(Path.decode("/bridge/web-socket/view")))
       .addHeader(Header.Custom("Connection", "Upgrade"))
       .addHeader(Header.Custom("Upgrade", "websocket"))
@@ -61,6 +61,27 @@ final class ZioHttpUpgradeShutdownSpec extends AnyFlatSpec with Matchers {
       }
       result shouldBe (true, attached, 1)
     }
+  }
+
+  it should "release a prepared socket when readiness is lost before attachment" in {
+    run {
+      for {
+        stopped <- Promise.make[Nothing, Unit]
+        closed <- Promise.make[Nothing, Unit]
+        ready <- Ref.make(true)
+        releases <- Ref.make(0)
+        output = new Stream[AppTask, Bytes] {
+          def pull(): Task[Option[Bytes]] = ZIO.dieMessage("An unready handler must not pull output")
+          def cancel(): Task[Unit] = ZIO.unit
+        }
+        response <- upgrade(stopped, ready = ready.get)(_ => ZIO.succeed(
+          WebSocketResponse.Duplex[AppTask](output, "json", () => releases.update(_ + 1))))
+        _ <- ready.set(false)
+        _ <- TestWebSocket.run(response, closed)
+        aborted <- closed.isDone
+        count <- releases.get
+      } yield (aborted, count)
+    } shouldBe (true, 1)
   }
 
   for ((shutdown, waitForInput) <- Seq((true, true), (true, false), (false, true))) {
