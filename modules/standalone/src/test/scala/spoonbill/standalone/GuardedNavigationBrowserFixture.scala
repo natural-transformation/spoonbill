@@ -190,9 +190,12 @@ object GuardedNavigationBrowserFixture {
         sessionIdleTimeout = 1.minute
       )
       private val managed = Option.when(owned) {
-        val limits = Limits(Millis(60000), Millis(30000), Millis(5000), Millis(5000), 1, 4, 4, 64, 32, 65536)
-        val repo = new ManagedPageService.GuardedRepository(limits, Retention.KeepFor(Millis(30000)),
-          projected = projected)
+        // The capacity case fills the only view and frees it when the first tab disconnects.
+        val capacity = recovery.contains("capacity")
+        val limits = Limits(Millis(60000), Millis(30000), Millis(5000), Millis(5000), 1, 4,
+          if (capacity) 1 else 4, 64, 32, 65536)
+        val retention = if (capacity) Retention.Discard else Retention.KeepFor(Millis(30000))
+        val repo = new ManagedPageService.GuardedRepository(limits, retention, projected = projected)
         repo.open(config, InMemoryLease.Settings(Millis(5000), 4), maintenance)
       }
       val hosts = Option.when(rolling)(new RollingGuardedHosts(config, hostTimer))
