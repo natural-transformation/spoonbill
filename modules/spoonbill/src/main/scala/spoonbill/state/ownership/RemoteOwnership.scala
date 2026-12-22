@@ -11,22 +11,7 @@ import spoonbill.state.StateManager
 import StorageProtocol.*
 
 private[spoonbill] object RemoteOwnership {
-  final case class Settings(maxViews: Int, maxQueued: Int, acquireWithin: Millis, releaseWithin: Millis,
-                            maxComponentEdits: Int = 1024) {
-    require(maxViews > 0 && maxQueued >= 0 && maxComponentEdits > 0)
-    require(List(acquireWithin, releaseWithin).forall(d => d != null && d.value <= Long.MaxValue / 1000000))
-
-    private[ownership] def validate(period: Millis, acquisition: Limits, release: Limits, pages: Limits): Unit = {
-      def check(budget: Millis, limits: Limits): Unit = {
-        require(2 * period.value < budget.value, "Allow two ticks before the ownership deadline")
-        require(budget.value <= limits.commitWithin.value + limits.retryFor.value,
-          "The ownership deadline must fit in the receipt window")
-      }
-      check(acquireWithin, acquisition)
-      check(releaseWithin, release)
-      check(releaseWithin, pages)
-    }
-  }
+  export RemoteStorage.{OwnershipSettings as Settings}
 
   trait View[F[_]] {
     def cell: RemoteStateManager[F]

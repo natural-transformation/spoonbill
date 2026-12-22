@@ -2,7 +2,8 @@ package spoonbill.state.ownership
 
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
-import scala.concurrent.ExecutionContext
+import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.util.Try
 import scala.util.control.NonFatal
 import spoonbill.core.security.ViewKey
 import spoonbill.effect.{Effect, Reporter}
@@ -117,7 +118,18 @@ private[spoonbill] final class InMemoryPageStore[F[_]] private (
 
   def removeShutdownListener(stop: () => Unit): Unit = monitor.synchronized { listeners -= stop }
 
+  private val stopped = Promise[Unit]()
+  def termination: Future[Unit] = stopped.future
+  def isReady: Boolean = current.get().exists(_.isReady)
+
   def close(): Unit = current.getAndSet(None).foreach { lease =>
+    // Only the call that took the lease may report that shutdown finished.
+    val result = Try(stop(lease))
+    stopped.complete(result)
+    result.get
+  }
+
+  private def stop(lease: InMemoryLease[F]): Unit = {
     val pending = monitor.synchronized {
       val all = listeners
       listeners = Set.empty
@@ -137,7 +149,7 @@ private[spoonbill] final class InMemoryPageStore[F[_]] private (
     }
   }
 
-  def active: F[Boolean] = F.delayAsync(current.get().fold(F.pure(false))(_.active))
+  def active: F[Boolean] = F.delay(isReady)
 
   // Select an epoch on each evaluation. The lease checks it inside the
   // actual storage transaction. No in-flight operation follows a replacement.

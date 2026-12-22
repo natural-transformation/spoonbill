@@ -3,7 +3,7 @@ package spoonbill.server.internal.services
 import avocet.dsl.*
 import avocet.dsl.html.*
 import java.util.UUID
-import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
+import java.util.concurrent.{LinkedBlockingQueue, ScheduledThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -13,7 +13,7 @@ import scala.util.Using
 import spoonbill.{Extension, Qsid}
 import spoonbill.effect.{Queue, Scheduler}
 import spoonbill.internal.TimerTestSupport.{Reports, Worker}
-import spoonbill.server.{SessionMode, SpoonbillServiceConfig}
+import spoonbill.server.{PageStorage, SessionMode, SpoonbillServiceConfig}
 import spoonbill.state.StateStorage
 import spoonbill.state.javaSerialization.*
 import spoonbill.state.ownership.{InMemoryLease, InMemoryPageStore, PageStore, RemotePageStore, RemoteServiceFixture, StateRepository}
@@ -139,17 +139,55 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers {
     await(host.termination.failed) should be theSameInstanceAs error
   }
 
+  it should "cancel public startup before the registration worker runs" in withFixture { f =>
+    val control = new Worker
+    val workers = f.workers.copy(control = control)
+    val identified = new f.Repository {
+      override def storeId = f.client.storeId
+    }
+    val clients = RemotePageStore.Clients[Future](identified, identified, identified, identified, identified, f.client)
+    intercept[IllegalArgumentException] {
+      PageStorage.remote[Future, Int](clients.copy(cleanup = new f.Repository), workers, f.settings)
+    }
+    val storage = PageStorage.remote[Future, Int](clients, workers, f.settings)
+    val timer = new ScheduledThreadPoolExecutor(1)
+    timer.setRemoveOnCancelPolicy(true)
+    try {
+      val host = f.keep(storage.open(config, timer))
+      control.pending shouldBe 1
+      host.started.isCompleted shouldBe false
+      host.isReady shouldBe false
+      host.close()
+      await(host.termination)
+      intercept[StateRepository.Rejected](await(host.started)).reason shouldBe Rejection.Lost
+      control.drain()
+      host.isReady shouldBe false
+      timer.getQueue.isEmpty shouldBe true
+      timer.isShutdown shouldBe false
+    } finally timer.shutdownNow()
+  }
+
+  it should "check the current deadline even after successful startup without a timer tick" in withFixture { f =>
+    val host = f.open(config)
+    await(host.started)
+    host.isReady shouldBe true
+    f.now = f.client.limits.leaseFor.value - f.settings.lease.margin.value
+    host.isReady shouldBe false
+    intercept[StateRepository.Rejected](await(host.termination)).reason shouldBe Rejection.Lost
+    await(host.started)
+  }
+
   it should "reject a shared receipt window before scheduling registration" in {
     Using.resource(new RemoteServiceFixture(renewals = 0, releases = 0)) { f =>
       val error = intercept[IllegalArgumentException](f.open(config))
-      error.getMessage should include("renewal receipts")
+      error.getMessage should include("at least 22 renewal receipts")
     }
   }
 
   it should "require two release receipts per view up to the host's own limit" in {
     Using.resource(new RemoteServiceFixture(releases = 7)) { f =>
       val error = intercept[IllegalArgumentException](f.open(config))
-      error.getMessage should include("release receipts")
+      error.getMessage should include("at least 8 release receipts")
     }
     Using.resource(new RemoteServiceFixture(releases = 6)) { f =>
       // The store allows four views, but this host only needs room for three.
@@ -165,7 +203,7 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers {
     }
     // Two hosts, 24 slots. A 10 s window spans 12 ticks at 909 ms,
     // and 11 ticks at 910 ms, plus a request already in flight.
-    intercept[IllegalArgumentException](open(909))
+    intercept[IllegalArgumentException](open(909)).getMessage should include("at least 26 renewal receipts")
     await(open(910).registration)
   }
 

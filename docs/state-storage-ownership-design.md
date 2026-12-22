@@ -15,16 +15,17 @@ tracks claims and releases even after cancellation and supervises
 [component cleanup](#remote-component-cleanup). The in-memory path has owner-bound state managers,
 [local lease supervision](#local-lease-supervision)
 and a [page store](#local-page-lifecycle) that replaces lost leases.
-The [internal unguarded service](#unguarded-service-integration) uses
+The [unguarded service](#unguarded-service-integration) uses
 the [browser reference](#render-reference-on-the-wire) from render to
 retirement with either local storage or a [remote service](#remote-page-service).
 Both repositories enforce [guarded acquisition and retention](#guarded-repository-commands).
-The internal [custom guard path](#guarded-retirement) supports local and
+The [custom guard path](#guarded-retirement) supports local and
 [remote storage](#remote-guarded-service). It releases
 the exact owner while local writes drain. It supports retained state,
 [reconstruction](#guarded-reconstruction) and a separate namespace for
-[projected snapshots](#projected-snapshots). The public
-factory still uses the existing `StateStorage` API
+[projected snapshots](#projected-snapshots). Hosts can opt in through
+[managed service construction](#managed-service-construction).
+The default factory still uses the existing `StateStorage` API
 and emits the original HTML. Existing applications need no schema changes.
 
 **Proposal.** Give each rendered page a unique generation and
@@ -260,62 +261,107 @@ absence and capacity and install the exact snapshot and fresh deadline.
 A conflict discards the buffered response. The user may then wait through
 a full render before seeing the failure.
 
-## Service API sketch
+## Managed service construction
 
-This Scala sketch describes the future service integration. It omits the
-result definitions and validation code. A service tracks its request before
-admission and records the store-issued operation id before requesting commit.
-Adapters can reconstruct checked tokens from store replies. Durations and capacity limits must be
-positive and bounded. Ordinary contention is a result value. Backend failures
-remain failed effects.
+Use [PageStorage](../modules/spoonbill/src/main/scala/spoonbill/server/PageStorage.scala)
+to opt in to page ownership in a host that manages its own listeners.
+The existing `spoonbillService(config)` and the standard adapter entry
+points keep their current storage behavior. Choose one API per deployment
+and follow the [wire rollout](#render-reference-on-the-wire).
+
+An in-memory store belongs to one application, state codec and authority.
+Reuse the same value to share pages within one process. Calling
+`PageStorage.inMemory` again creates a different namespace. The numbers
+below illustrate the units and capacity bounds. Size them for the
+application's page sizes and traffic.
 
 ```scala
-trait StateStorage[F[_], S] {
-  def register(instance: InstanceId, request: RequestId): F[RegistrationResult[F]]
-  def publish(render: RenderToken, state: S,
-              freshFor: FiniteDuration, request: RequestId): F[PublishResult]
-  def abort(render: RenderToken, request: RequestId): F[ReleaseResult]
+import java.util.concurrent.ScheduledExecutorService
+import scala.concurrent.Future
+import spoonbill.server.*
+import spoonbill.state.javaSerialization.*
+import spoonbill.state.ownership.StorageProtocol.*
 
-  def expire(limit: Int): F[ExpiryResult]
-}
+val limits = Limits(
+  leaseFor = Millis(60000), renderFor = Millis(30000),
+  commitWithin = Millis(5000), retryFor = Millis(10000),
+  instances = 2, unclaimed = 100, views = 100, operations = 2000,
+  nodesPerPage = 128, bytesPerPage = 1048576
+)
+val pages = PageStorage.inMemory[Future, Int](limits, period = Millis(5000), sweepLimit = 32)
 
-trait InstanceLease[F[_]] {
-  def instance: InstanceId
-  def epoch: Epoch
-  def renew(request: RequestId): F[RenewResult]
-  def reserve(key: ViewKey, request: RequestId): F[ReserveResult]
-  def claim(page: PageRef, onCrash: Retention,
-            request: RequestId): F[ClaimResult[F]]
-  def recover(page: PageRef, onCrash: Retention,
-              request: RequestId): F[ClaimResult[F]]
-}
-
-// register: Registered(instanceLease, leaseBudget) | AlreadyActive | Capacity
-// renew: Renewed(leaseBudget) | Lost
-// PageRef = (StoreId, ViewKey, Generation)
-// RenderToken = (PageRef, ReservationId, Lease)
-// OwnerToken = (PageRef, Lease, AcquisitionId)
-// reserve: Reserved(token) | Lost | Conflict | Capacity
-// publish: Published(PageRef) | Lost | Stale | Expired | Capacity
-// claim: Claimed(view) | Missing | Expired | AlreadyOwned | NotFresh | Lost | Capacity
-// recover: Claimed(view) | Missing | Expired | AlreadyOwned | NotRetained | Lost | Capacity
-// release/abort: Released | AlreadyReleased | Stale
-
-trait OwnedView[F[_]] {
-  def page: PageRef
-  def owner: OwnerToken
-  def manager: StateManager[F]
-  def release(retention: Retention,
-              request: RequestId): F[ReleaseResult]
-}
+def open(config: SpoonbillServiceConfig[Future, Int, Unit], timer: ScheduledExecutorService)
+    : ManagedSpoonbillService[Future] = pages.open(config, timer)
 ```
+
+| Namespace in the store limits | Configuration without a separate storage override | Contents |
+| --- | --- | --- |
+| `Unguarded` | `SessionMode.Legacy()` | Full state, discarded on retirement |
+| `Guarded` | `SessionMode.CustomGuard` with a completion policy | Full state, with optional guarded recovery |
+| `Projected` | Same custom guard configuration, with a snapshot session on each guard | An empty marker, with presentation data in the snapshot provider |
+
+A custom guard needs an origin policy and uncompressed WebSocket support.
+Choose `Retention.KeepFor(duration)` explicitly to allow recovery. The
+default is `Retention.Discard`. A successful `prepareHttp` does not extend
+the deadline for a fresh page. BrowserAuth owns its presentation store
+and must keep using its coordinator. The managed factory rejects attempts
+to combine it or a separate `StateStorage` with page ownership.
+
+Size `views` for the peak number of owned **and retained** pages,
+including pages left behind by a refresh during `KeepFor`. Allow room
+for rows awaiting an expiry sweep. A remote host also has its own
+`maxViews`. Reaching either limit can make a new guarded tab reload.
+Each new render takes an `unclaimed` slot. An unattached page occupies
+it for `sessionIdleTimeout` and until cleanup runs. Repeated reloads can
+exhaust this separate pool and prevent other visitors from loading pages.
+`isReady` checks the lease and does not measure spare capacity.
+
+The in-memory factory uses the full `operations` budget for ordinary
+receipts. It ignores the remote `renewals` and `releases` reservations
+because it performs both operations directly under the store lock.
+
+For [remote deployment](#remote-page-service), provision the store first.
+Pass [RemoteStorage](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/RemoteStorage.scala)
+clients, workers and settings to `PageStorage.remote`. The clients supply
+the namespace policy and must all report the same store id and limits.
+The acquisition client for a protected store must implement `GuardedRepository`.
+The [PostgreSQL example in the integration suite](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresGuardedPageServiceSpec.scala)
+connects two application hosts to one store.
+
+1. Open once per application host. Keep the handle and install cleanup
+   **before** waiting on `started`. Close it even if registration, binding
+   or application startup fails. Memory registration is synchronous.
+   Remote registration runs on the control worker and can be stopped while
+   queued or waiting on a reply. Each open generates a new instance id
+   unless a remote host supplied a [stable identity](#proposed-identities-and-state-transitions).
+2. Wait for `started`, then check `isReady` before advertising the borrowed
+   `service`. Registration records a past decision and can succeed after
+   shutdown. Readiness checks current lease time, including between ticks.
+   Each operation checks ownership again. A local host can regain readiness
+   after replacing an expired lease. A stopped remote host needs a new handle.
+3. Observe `termination` and stop routing on either success or failure.
+   On normal shutdown stop dispatching requests and call `close()` on the
+   handle. Page retirement fences storage access. Static files, custom HTTP
+   routes and authentication callbacks have their own lifetimes.
+   A local close settles owned pages immediately. A remote close stops
+   renewal. The store can still count that registration against `instances`
+   and refuse its stable id until the last committed lease expires.
+4. Keep the maintenance executor, effect runtime and remote workers and
+   clients available through [shutdown](#host-shutdown). The handle cancels
+   its task and never shuts down a borrowed pool. `termination` reports a
+   terminal lease or shutdown failure to the host. It can complete while
+   application finalizers and outstanding storage calls are still draining.
+   For rolling restarts, allow room for overlapping registrations and
+   pages. A remote page still owned at shutdown needs lease expiry and
+   a sweep before a peer can recover it. The `KeepFor` window starts at
+   expiry. A browser that reconnects earlier can receive a reload and
+   abandon the original page even though the store retains its state.
 
 ## Repository contract
 
 The [repository API and command types](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/StateRepository.scala)
 are public in `spoonbill.state.ownership`. Adapter authors can implement
-and test a repository while the public service factory still takes
-`StateStorage`. The
+and test a repository and supply it to `PageStorage.remote`. The
 [pure Scala model](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/StorageMachine.scala)
 defines the observable outcomes. For example, when a write and a release
 overlap, the order in which the store commits them decides whether the
@@ -404,7 +450,8 @@ control calls, `RenderRepository` adds a check on the reservation or
 published page. `GuardedRepository` extends it with a read-only source
 observation. Use the values in `StorageProtocol` to encode commands and
 decode replies. Every client must agree on `limits`. Return the provisioned
-`storeId` on all clients. Only unguarded namespaces allow it to be absent.
+`storeId` on all clients. The low-level unguarded protocol allows an
+omitted id. `PageStorage.remote` requires it for every namespace.
 
 The store allocates increasing operation ids. The registration id becomes
 the lease epoch, the reserve id identifies the reservation, and the
@@ -507,8 +554,8 @@ local service, which renews and releases without allocating receipts.
 
 Choose `Unguarded`, `Guarded` or `Projected` when provisioning a remote
 namespace. Check this policy on all six clients, including the path used
-to render the first HTTP response. Guarded clients also have to identify
-the same store. Only unguarded stores accept `Claim` and `Recover`.
+to render the first HTTP response. All six clients must identify the
+same store. Only unguarded stores accept `Claim` and `Recover`.
 The guard remains responsible for authorization. The repository enforces
 ordering and ownership among trusted servers.
 
@@ -579,7 +626,7 @@ service uses the same decisions directly so local publication and abort
 still work when no receipt slots remain.
 
 The [remote renderer](#remote-render-supervision) checks current eligibility
-around application work. The public service still uses the original factory.
+around application work.
 
 ### Retry, failure, cancellation, and cache rules
 
@@ -637,8 +684,7 @@ Constructing another cell from that receipt would bypass the queue and
 any pending uncertainty. Only the ownership package can construct the
 cell. Use the cell from `RemoteOwnership.View` for an application.
 Direct construction with just a lease or with no supervision is for
-testing the cell in isolation. The public
-factory still uses the existing storage implementation.
+testing the cell in isolation.
 
 The bootstrap and attached handles share the owner, revision, immutable
 bytes and write queue. The attached handle requires a readable root.
@@ -1036,8 +1082,9 @@ This keeps inline continuations on Future and Cats Effect 2 off the JDBC
 workers. Supply distinct asynchronous executors that explicitly reject
 excess work. Avoid policies that silently drop tasks or run them on the
 submitting thread. If the service executor rejects delivery, the global
-executor delivers the original outcome. Public service construction
-still uses the existing storage API.
+executor delivers the original outcome. Supply the clients to
+[`PageStorage.remote`](#managed-service-construction) to serve pages
+from this store.
 
 Cats Effect 3 and ZIO now run JDBC on the supplied pool instead of the
 runtime's blocking pool. Cancelling the asynchronous wait can finish
@@ -1321,8 +1368,8 @@ preserves repeated values for this bridge field. The store must validate
 the full decoded reference at first claim. Each later request needs the
 same reference as the live view. A reference grants no access on its own.
 
-**Rollout.** The public service accepts only requests without this field.
-The internal page store path requires exactly one valid reference. A
+**Rollout.** The default service accepts only requests without this field.
+The managed page store path requires exactly one valid reference. A
 protocol mismatch causes a reload on socket or poll and HTTP 410 on
 publish or transfer. Existing guard and origin checks still run first.
 Keep pre-upgrade servers that ignore the field out of the route for new
@@ -1361,7 +1408,7 @@ whole-document protocol. A future unguarded whole-document feature can use
 The private [service builder](../modules/spoonbill/src/main/scala/spoonbill/server/package.scala)
 accepts a page store owned by the host. This path requires an unguarded
 service with no separately configured storage. In [development mode](#development-mode-and-serialized-state)
-it uses the same configured page store. The public factory retains the old path.
+it uses the same configured page store. The default factory retains the old path.
 
 [SessionsService](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/SessionsService.scala)
 uses the configured session idle timeout for the fresh page lifetime.
@@ -1435,8 +1482,8 @@ host. A claim for a missing page uses the ordinary quota. It cannot
 consume the places reserved for renewal and release.
 
 The factory installs the timer, supervisors and routes before starting
-registration. Keep the handle immediately and wait for `registration`
-before advertising readiness. A request during registration fails closed.
+registration. Keep the handle immediately and wait for `started`, then
+check `isReady`. Page operations during registration fail closed.
 Close can stop a queued or blocked registration. The timer, worker pools
 and connection pools belong to the host. Keep them available for shutdown
 and drain outstanding calls before closing them.
@@ -1777,7 +1824,7 @@ For example, the new parent might put a search box where an editor was.
 Both components can use the same address and both can decode a string.
 The search box must never receive the editor's text.
 
-With full state, the internal guarded service restores the committed root
+With full state, the managed guarded service restores the committed root
 for `Retained` or builds a fresh one for `Reconstructed`. With a projection
 it always builds a fresh root. All modes start **every child** from its
 initial value or loader when acquiring a retained page.
@@ -1789,7 +1836,7 @@ the retained snapshot intact. Once storage recovery commits, a later
 setup failure cannot bring back the discarded children.
 
 This rule applies to a new guarded owner. A short unguarded transport
-break keeps the live component tree and its state. The public factory,
+break keeps the live component tree and its state. The default factory,
 key-only storage and BrowserAuth snapshot policies remain unchanged.
 
 ## Invariants and representative model traces
@@ -1871,7 +1918,7 @@ consume the retained-view allowance.
 
 ### Development mode and serialized state
 
-The internal page stores keep state in memory even when `spoonbill.dev=true`.
+Managed pages keep using their configured store even when `spoonbill.dev=true`.
 The flag still refreshes stylesheets on attachment. A saved render indexed
 by session cannot identify a store, generation or acknowledged browser
 revision. Using that render could install handlers for a different document.
@@ -2030,6 +2077,9 @@ carry a reservation through HTML and decoding to a second store client.
 Separate browser tests check the request URLs. The key-only service tests
 verify that a reference cannot steal a fresh page or join an existing view.
 
+The [public API tests](../modules/spoonbill/src/test/scala/sessionconsumer/PageStorageSpec.scala)
+open two hosts from an application's package, check the namespace and
+codec policy, and verify that shutdown leaves the borrowed timer usable.
 The [unguarded service cases](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/PageStoreServiceSpec.scala)
 exercise two servers, setup timeout, blocked teardown, lease replacement,
 reuse of one session key and shutdown during setup and delivery.

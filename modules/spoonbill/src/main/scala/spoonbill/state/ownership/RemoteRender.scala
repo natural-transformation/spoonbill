@@ -11,10 +11,7 @@ import StorageProtocol.*
 import RemoteRenderMachine.*
 
 private[spoonbill] object RemoteRender {
-  final case class Settings(maxRenders: Int, renderWithin: Millis, sweepLimit: Int) {
-    require(maxRenders > 0 && sweepLimit > 0)
-    require(renderWithin != null && renderWithin.value <= Long.MaxValue / 1000000)
-  }
+  export RemoteStorage.{RenderSettings as Settings}
 
   private final class Refused(val reason: Rejection) extends RuntimeException with NoStackTrace
 }
