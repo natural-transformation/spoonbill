@@ -84,6 +84,29 @@ final class HttpServerBodyFramingSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "flush a response with a close token and skip the pipelined request behind it" in {
+    val calls = new AtomicInteger()
+    val server = await(HttpServer[Future, Bytes](new InetSocketAddress("127.0.0.1", 0), gracefulShutdown = true) { _ =>
+      calls.incrementAndGet()
+      val fields = Seq("Connection" -> "example", "cOnNection" -> "other, ClOsE ")
+      Stream(Bytes.wrap("done".getBytes(US_ASCII))).mat[Future]().map(body => Response(Response.Status.Ok, body, fields, Some(4L)))
+    })
+    val socket = new Socket()
+    try {
+      socket.connect(server.localAddress, 3000)
+      socket.setSoTimeout(2000)
+      write(socket, next + next)
+      headers(socket) should startWith("HTTP/1.1 200")
+      new String(socket.getInputStream.readNBytes(4), US_ASCII) shouldBe "done"
+      closed(socket)
+    } finally {
+      socket.close()
+      await(server.stopServingRequests())
+    }
+    await(server.awaitShutdown())
+    calls.get() shouldBe 1
+  }
+
   it should "close after responding to an ignored or canceled body without dispatching embedded requests" in {
     Seq(false, true).foreach { cancel =>
       val calls = new AtomicInteger()

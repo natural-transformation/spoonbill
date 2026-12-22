@@ -107,6 +107,7 @@ final class RemoteGuardedDeadlineSpec extends AnyFlatSpec with Matchers {
     }
     private val pages = new GuardedPageStore[Future] {
       def remote = true
+      def isStopped = false
       def guarded(page: PageRef, retention: Retention): Future[Option[GuardedPage[Future]]] =
         gate("observe")(Future.successful(Some(owner)))
       def onShutdown(stop: () => Unit) = true
