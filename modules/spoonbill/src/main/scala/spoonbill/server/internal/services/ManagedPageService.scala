@@ -85,7 +85,7 @@ private[spoonbill] object ManagedPageService {
       // One static budget for the application. An individual refusal must
       // never tell a browser whether another host still owns its page.
       val retry = if (retire.isDefined && retention != Retention.Discard)
-        math.min(5000L, settings.ownership.releaseWithin.value) else 0L
+        math.min(3000L, settings.ownership.releaseWithin.value) else 0L
       val guarded = new GuardedPages(pages, retention, clients.control.limits.namespace == Namespace.Projected, retry)
       new Remote(buildSpoonbillService(config, None, guardedPages = Some(guarded)), pages, retire, reporter)
     }

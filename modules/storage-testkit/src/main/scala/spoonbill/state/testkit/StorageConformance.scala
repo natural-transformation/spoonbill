@@ -98,6 +98,9 @@ trait StorageConformance extends AnyFlatSpec with Matchers {
       val beside = fixture(limits)
       val lease = db.first.register()
       val foreign = beside.first.register()
+      // Another store can use the same instance and epoch numbers.
+      val neighbours = for ((view, retention) <- List(pageKey -> Discard, other -> keep))
+        yield claimed(beside.first.send(Claim(foreign, beside.first.publish(foreign, view), retention)))
       val peer = db.second.register(InstanceId(new UUID(0, 2)))
       val (owner, rev) = claimed(db.first.send(Claim(lease, db.first.publish(lease), Discard)))
       val pending = db.second.reserve(peer, other)
@@ -112,6 +115,8 @@ trait StorageConformance extends AnyFlatSpec with Matchers {
       db.second.read(owner, None) shouldBe ReadResult.Lost
       db.first.renderRejection(pending, published = false) shouldBe None
       beside.second.send(Renew(foreign)) shouldBe Renewed
+      for ((page, revision) <- neighbours)
+        beside.second.read(page, None) shouldBe ReadResult.Snapshot(revision, Map(Id.TopLevel -> initial))
     }
 
     it should "fence pending work, free unfinished renders and preserve fresh pages and successors" in {

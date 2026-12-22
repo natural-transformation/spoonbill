@@ -356,7 +356,7 @@ test('a remote guarded handoff retries the same page with bounded backoff until 
   assert.equal(connection.retryGuardedAttach(), false, 'live reload');
   first.close();
   await env.flush();
-  for (const delay of [200, 200, 400, 800, 1600]) {
+  for (const delay of [200, 200, 400, 800]) {
     const refused = open(delay);
     // A broken close handshake on a refused socket is not a new loss of a live view.
     refused.lingers = delay === 400;
@@ -364,8 +364,8 @@ test('a remote guarded handoff retries the same page with bounded backoff until 
     if (refused.lingers) refused.finishClose(false);
     await env.flush();
   }
-  const recovered = open(2000);
-  assert.equal(connection.retryGuardedAttach(), false, 'at most five seconds of retry delays');
+  const recovered = open(1600);
+  assert.equal(connection.retryGuardedAttach(), false, 'at most three seconds of retry delays');
   connection.applicationReady();
   recovered.close();
   await env.flush();
@@ -379,8 +379,8 @@ test('a remote guarded handoff retries the same page with bounded backoff until 
   assert.ok(env.sockets.every(s => s.sent.length === 0));
 }));
 
-for (const [clean, budget, windowMs] of [[false, 5000, 3000], [true, 6000, 5000], [true, 1200, 1200]]) {
-  test(`a live close starts one ${windowMs} ms handoff window across replacement sockets`, t => environment(async env => {
+for (const [clean, budget, windowMs] of [[false, 5000, 3000], [true, 5000, 3000], [true, 1200, 1200]]) {
+  test(`a ${clean ? 'clean' : 'broken'} close starts one ${windowMs} ms handoff window across replacement sockets`, t => environment(async env => {
     let now = 10000;
     t.mock.method(Date, 'now', () => now);
     const connection = env.create({auth: true, render: RENDER, guardRetry: budget});

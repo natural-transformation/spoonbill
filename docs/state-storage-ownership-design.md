@@ -402,10 +402,11 @@ fresh credentials and the current URL. If refused before a new baseline,
 it waits 200 ms and doubles each subsequent delay up to the remaining budget.
 
 The window starts when the browser observes the live socket close.
-It lasts at most `releaseWithin`, capped at five seconds for a clean close
-and three seconds for an abrupt one. A server shutdown can interrupt the
-close handshake, so even an abrupt close allows a short handoff. Time
-already spent disconnected counts. An attempt can finish after the window,
+A browser that first notices the loss on waking can spend the full window
+retrying an expired page. The window lasts at most `releaseWithin`, capped
+at three seconds. A server shutdown can interrupt the close handshake, so
+clean and abrupt closes get the same window. Time spent disconnected after
+the close event counts. An attempt can finish after the window,
 but a refusal then reloads immediately. Only renewed application readiness
 restores the budget. Late replies from the retired view are dropped.
 

@@ -3,8 +3,6 @@ export const ConnectionType = {WEB_SOCKET: 0, LONG_POLLING: 1};
 export const MIN_RECONNECT_TIMEOUT = 200;
 export const MAX_RECONNECT_TIMEOUT = 5000;
 const MAX_RECOVERY_ATTEMPTS = 3;
-// Cancelling input can interrupt the close handshake even on a rolling restart.
-const ABRUPT_HANDOFF_WINDOW = 3000;
 /** The replies to requests of the server that a paused page keeps, at most. */
 export const MAX_KEPT_REPLIES = 128;
 /** One automatic reload per window for unguarded pages and refused managed guards. */
@@ -405,8 +403,7 @@ export function connectionStep(state, event) {
       const closed = {...state, phase: 'dormant', socketSync: null, closing: false};
       const retry = state.guardRetry;
       if (!retry || !connectionReady(state)) return closed;
-      const remaining = event.clean ? retry.remaining : Math.min(retry.remaining, ABRUPT_HANDOFF_WINDOW);
-      return {...closed, guardRetry: {...retry, remaining, until: event.now + remaining}};
+      return {...closed, guardRetry: {...retry, until: event.now + retry.remaining}};
     }
     case 'disconnect':
       // Long polling has no socket whose close ends it: the disconnect ends
