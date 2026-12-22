@@ -4,6 +4,14 @@
 
 ### 15.0 development
 
+- **Standalone managed storage.** Override `SpoonbillApp.openPages` to
+  open a page service for each run. The server waits for registration
+  before binding and awaits retirement on shutdown. Use `runServer()`
+  to run the server in the application's effect. `channelGroup` is now
+  a method backed by a lazy default. An existing `override val` still
+  works. Code needing a stable path can bind the group to a local `val`.
+  The default storage and borrowing behavior of `buildServer` are unchanged. See
+  [standalone hosting](docs/state-storage-ownership-design.md#host-shutdown).
 - **Remote page shutdown.** The managed PostgreSQL service can retire
   its exact registration and hand retained pages to a peer on normal
   shutdown. Keep the timer and control worker alive while awaiting
