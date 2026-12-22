@@ -5,7 +5,6 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 import org.apache.pekko.actor.ActorSystem
-import org.apache.pekko.http.scaladsl.Http
 import org.apache.pekko.http.scaladsl.model.{ContentTypes, HttpEntity}
 import org.apache.pekko.http.scaladsl.model.headers.RawHeader
 import org.apache.pekko.http.scaladsl.server.Directives.*
@@ -15,11 +14,9 @@ import scala.concurrent.duration.*
 import scala.util.Using
 import spoonbill.auth.*
 import spoonbill.core.auth.BrowserConfiguration
-import spoonbill.pekko.*
 import spoonbill.recovery.{PayloadRecovery, PayloadSnapshotBinding, RecoveryStatistics}
 import spoonbill.server.*
 import spoonbill.snapshot.{SchemaId, SchemaVersion, SnapshotFormat, SnapshotLimits, StateSchema}
-import spoonbill.state.javaSerialization.*
 
 /** The projected presentation: the count, plus padding that sets the payload size. */
 final case class CounterSnapshot(count: Int, padding: String) derives StateSchema
@@ -141,7 +138,7 @@ object SnapshotMain {
     // The same attributes the framework gives its binding cookie, for the loopback origin.
     def cookie(name: String, value: String): RawHeader =
       RawHeader("Set-Cookie", s"$name=$value; Path=/; HttpOnly; SameSite=Lax; Max-Age=${configuration.cookieMaxAge}")
-    val route = concat(
+    bindCounter(port, config)(service => concat(
       path("bench-stats")(get(complete(HttpEntity(ContentTypes.`application/json`, stats())))),
       path("bench-login")(post(onSuccess(BenchLogin.provision(persistence)) { provisioned =>
         logins.incrementAndGet()
@@ -149,9 +146,8 @@ object SnapshotMain {
           complete(HttpEntity(ContentTypes.`text/plain(UTF-8)`, provisioned.completionId.toString))
         }
       })),
-      pekkoHttpService(config).apply(PekkoHttpServerConfig())
-    )
-    Http().newServerAt("127.0.0.1", port).bindFlow(route).foreach { _ =>
+      service
+    )).foreach { _ =>
       println(
         s"bench-snapshot-$mode ready on $port rows=${CounterPage.rows} maintenanceMs=${cadence.toMillis} " +
           s"payloadBytes=$payloadBytes payloadDelayMs=$payloadDelayMs"

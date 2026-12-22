@@ -35,6 +35,7 @@
 // envelope with its DOM revision, as the bridge of long polling that resumes
 // does; any other page polls as the bridge before that change did.
 import { readFileSync } from 'node:fs';
+import { transport, socketQuery, pollQuery, readSocket } from './transport.mjs';
 const [base, usersArg = '1', clicksArg = '300', warmupArg = '50', thinkArg = '0'] = process.argv.slice(2);
 const users = Number(usersArg), clicks = Number(clicksArg), warmup = Number(warmupArg), think = Number(thinkArg);
 const login = process.env.BENCH_LOGIN === '1';
@@ -76,23 +77,31 @@ async function loadPage(cookie) {
   const html = await response.text();
   if (response.status !== 200) throw new Error(`page status ${response.status}`);
   const sid = /sid:'([^']+)'/.exec(html)[1];
-  // Unguarded apps are ready at open; guarded apps announce readiness (21).
-  return { sid, cookie: withCookies(cookie, response), guarded: html.includes(',auth:true'), resumes: /lpw:\d+/.test(html) };
+  return { sid, cookie: withCookies(cookie, response), ...transport(html), counters: new Map() };
 }
 
 // A reconnect tells the server the page's current location, as the bridge
 // does; without it a view whose local presentation is gone can only be reloaded.
 async function connect(page, reconnecting = false) {
-  const location = reconnecting ? '?__spoonbill_location=' + encodeURIComponent('/') : '';
-  const ws = new WebSocket(base.replace(/^http/, 'ws') + '/bridge/web-socket/' + page.sid + location,
+  const ws = new WebSocket(base.replace(/^http/, 'ws') + '/bridge/web-socket/' + page.sid + socketQuery(page, reconnecting),
     { protocols: ['json'], headers: { Cookie: page.cookie, Origin: base } });
   ws.binaryType = 'arraybuffer';
-  const session = { ws, counters: new Map(), view: null, revision: null, ready: false, waiters: [], closed: false,
+  const session = { ws, counters: page.socket ? page.counters : new Map(), view: page.id, revision: page.revision,
+    ready: false, waiters: [], closed: false,
     lastText: '', shownCount: null, send: text => ws.send(text), close: () => ws.close() };
-  ws.onmessage = event => receive(session, typeof event.data === 'string' ? event.data : decoder.decode(event.data));
+  ws.onmessage = event => {
+    const text = readSocket(page, ws, typeof event.data === 'string' ? event.data : decoder.decode(event.data));
+    if (text === null) {
+      session.ready = true;
+      for (const waiter of session.waiters.splice(0)) waiter();
+    } else {
+      if (page.socket) session.revision = page.revision;
+      receive(session, text);
+    }
+  };
   ws.onclose = () => ended(session);
   await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = () => reject(new Error('socket error')); });
-  if (page.guarded) await until(session, () => session.ready, 10000);
+  if (page.guarded || page.socket) await until(session, () => session.ready, 10000);
   return session;
 }
 
@@ -123,10 +132,10 @@ function ended(session) {
 async function connectPolling(page) {
   const prefix = `${base}/bridge/long-polling/${page.sid}/`;
   const headers = { Cookie: page.cookie, Origin: base };
-  const id = page.resumes ? crypto.randomUUID() : null;
+  const id = page.poll ? page.id ?? crypto.randomUUID() : null;
   const session = { counters: new Map(), view: id, revision: id ? 0 : null, ready: false, waiters: [], closed: false,
     lastText: '', shownCount: null, seen: 0, frames: 0 };
-  const cursor = () => (id ? `?page=${id}&seen=${session.seen}` : '');
+  const cursor = () => pollQuery(page, id, session.seen);
   session.send = text => fetch(prefix + 'publish' + cursor(),
     { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: text })
     .then(response => response.arrayBuffer());
