@@ -1715,12 +1715,19 @@ requests drain. If a failed connection also interrupts the drain, the
 failure that triggered shutdown remains primary.
 A client can still delay graceful shutdown by keeping its connection open.
 
-`main` shuts down its default channel group on exit. An application
-that calls `runServer()` directly closes its channel group after the
-last run. The default group has its own thread pool so closing it
-leaves the application executor available
-for pending view cleanup. A supplied channel group, the maintenance timer
-executor and the effect runtime remain their respective owners' responsibility.
+`SpoonbillApp.main` owns the JVM. After a failed start or run, including
+terminal page loss, it shuts down its default channel group, reports the
+error and exits with status 1. This allows a supervisor to restart the
+process even when an application worker is still running. A graceful drain
+can delay exit. View finalizers may still be running when the JVM exits.
+
+In a shared JVM use `runServer()` and handle its result in the caller's
+effect. This also applies to tests and in-process launchers. Close the
+channel group after the last run. The default group has its own thread
+pool so closing it leaves the application executor available for pending
+view cleanup. The host owns any supplied channel group, maintenance timer,
+storage workers and effect runtime. Shut down dedicated executors when
+their work finishes and leave shared pools available to other users.
 
 ### Akka HTTP and Pekko HTTP
 

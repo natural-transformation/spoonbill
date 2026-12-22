@@ -83,10 +83,36 @@ abstract class SpoonbillApp[F[_]: Effect, B: BytesLike, S: StateSerializer: Stat
       }
     }
 
-  def main(args: Array[String]): Unit = try {
-    Effect[F].run(runServer()) match {
-      case Left(e)  => e.printStackTrace()
-      case Right(_) =>
+  /** Process entry point. A failed start or run exits the JVM with status 1.
+    * Use runServer() instead when sharing the JVM with other applications.
+    */
+  def main(args: Array[String]): Unit =
+    runToEnd() match {
+      case Left(error) =>
+        try error.printStackTrace()
+        finally sys.exit(1)
+      case Right(_) => ()
     }
-  } finally defaultChannels.shutdown()
+
+  private[standalone] final def runToEnd(): Either[Throwable, Unit] = {
+    // Keep returned errors as values. An effect can return an interruption
+    // that would escape a NonFatal handler if rethrown.
+    var result: Either[Throwable, Unit] = Right(())
+    try result = Effect[F].run(runServer())
+    catch {
+      case interrupted: InterruptedException =>
+        Thread.currentThread().interrupt()
+        result = Left(interrupted)
+      case NonFatal(error) => result = Left(error)
+    } finally {
+      try defaultChannels.shutdown()
+      catch {
+        case NonFatal(cleanup) => result match {
+          case Left(error) => if (cleanup ne error) error.addSuppressed(cleanup)
+          case Right(_)    => result = Left(cleanup)
+        }
+      }
+    }
+    result
+  }
 }

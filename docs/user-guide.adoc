@@ -173,11 +173,17 @@ Run `sbt 'runMain Counter'` inside the managed environment and open
 http://localhost:8080[localhost:8080]. Each page has its own presentation state.
 The reducer receives the current queued state when it executes.
 
+`SpoonbillApp.main` owns the process. A failed start or run exits the JVM
+with status 1 after server cleanup. In a shared JVM, including an in-process
+test or launcher, call `runServer()` and handle failure in your effect.
+Close the channel group after the last run.
+
 For managed page storage, override `SpoonbillApp.openPages` to return
 `Some(storage.open(cfg, timer))` with a fresh handle for each run.
 The server waits for registration before binding and closes the handle
 on shutdown. Keep the timer and any remote workers running until the
-server effect returned by `runServer()` finishes. The
+server effect returned by `runServer()` finishes. Shut down any executors
+dedicated to that run. The
 link:state-storage-ownership-design.md#host-shutdown[standalone hosting guide]
 describes startup failure, cancellation and sharing a service.
 
