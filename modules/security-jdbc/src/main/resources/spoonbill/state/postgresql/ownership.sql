@@ -134,6 +134,34 @@ BEGIN
 END
 $$;
 
+-- Stop an exact epoch under the same lock as renewal, publication and edits.
+-- Repeating the call after a lost reply cannot extend retention or touch a
+-- successor. The original registration and command receipts remain replayable.
+CREATE FUNCTION spoonbill_state_retire_v1(sid uuid, inst uuid, lease_epoch bigint)
+RETURNS void LANGUAGE plpgsql AS $$
+DECLARE
+  s spoonbill_state_store := spoonbill_state_tick(sid);
+  ended bigint;
+BEGIN
+  UPDATE spoonbill_state_epoch SET deadline = least(deadline, s.observed_ms)
+    WHERE store_id = sid AND instance_id = inst AND epoch = lease_epoch
+    RETURNING deadline INTO ended;
+  IF NOT FOUND THEN RETURN; END IF;
+
+  -- Apply the recorded crash policy from the earlier of expiry and stop.
+  -- A retained page detaches from the epoch, just as on individual release.
+  UPDATE spoonbill_state_page SET phase = 'Retained', deadline = ended + keep_ms,
+      epoch = NULL, acquisition = NULL, keep_ms = NULL
+    WHERE store_id = sid AND epoch = lease_epoch AND phase = 'Owned'
+      AND NOT provisional AND keep_ms > 0 AND s.observed_ms < ended + keep_ms;
+
+  -- Only unfinished renders and owners that cannot be kept remain attached.
+  -- Publication detaches a fresh page before another host can claim it.
+  DELETE FROM spoonbill_state_page WHERE store_id = sid AND epoch = lease_epoch
+    AND phase IN ('Rendering', 'Owned');
+END
+$$;
+
 -- Observation and admission must agree on eligibility. Both run with the
 -- store locked, using the counts returned by the current clock sample.
 CREATE FUNCTION spoonbill_state_can_admit(s spoonbill_state_store, cmd text)

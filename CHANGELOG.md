@@ -4,6 +4,13 @@
 
 ### 15.0 development
 
+- **Remote page shutdown.** The managed PostgreSQL service can retire
+  its exact registration and hand retained pages to a peer on normal
+  shutdown. Keep the timer and control worker alive while awaiting
+  `termination`. Earlier development schemas need the new
+  `spoonbill_state_retire_v1` function. See
+  [graceful remote shutdown](docs/state-storage-ownership-design.md#graceful-remote-shutdown)
+  and [provisioning](docs/state-storage-ownership-design.md#provisioning).
 - **Managed page services.** Hosts can opt in to page ownership with
   `PageStorage.inMemory` or `PageStorage.remote`. Open a
   `ManagedSpoonbillService` once per host to share it across listeners,

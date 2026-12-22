@@ -25,6 +25,9 @@ export function initialConnection() {
     authentication: null,
     deliveredEpoch: null,
     recoveryAttempts: 0,
+    // A confirmed guarded document can outlive its remote host. Only a
+    // fresh application readiness event replenishes the retry budget.
+    guardRetry: null,
     reconnectDelay: MIN_RECONNECT_TIMEOUT,
     // The close handler of the WebSocket has started and has not ended: it
     // waits for the last frame to decode before it tears the bridge down.
@@ -374,11 +377,34 @@ export function connectionStep(state, event) {
     case 'ready':
       if (!currentTransport(state, event.epoch) || connectionReady(state)) return state;
       return {...state, wasReady: true, phase: connectionOpened(state) ? 'ready' : 'ready-before-open',
+        guardRetry: event.guardRetry > 0 ? {remaining: event.guardRetry, until: null, delay: MIN_RECONNECT_TIMEOUT, epoch: null} : null,
         recoveryAttempts: 0, presence: state.presence === 'departed' ? 'departed' : 'active'};
+    case 'guard-refused': {
+      const retry = state.guardRetry;
+      if (!retry || retry.until === null || state.phase !== 'opened' || !state.reconnect ||
+          state.transport !== ConnectionType.WEB_SOCKET || state.presence !== 'active' ||
+          authenticationPending(state) || state.reloading !== null || retry.epoch === state.epoch) return state;
+      // The physical socket opens successfully even while the old owner
+      // is retiring. Keep this backoff across opens, separate from outages.
+      // An outage or a slow handshake already spent part of this window.
+      // Bound scheduled waits as well, even if the clock goes backwards.
+      const remaining = Math.min(retry.remaining, retry.until - event.now);
+      if (!(remaining > 0)) return state;
+      const delay = Math.min(retry.delay, remaining);
+      return {...state, reconnectDelay: delay, guardRetry: {remaining: remaining - delay, until: retry.until,
+        delay: Math.min(MAX_RECONNECT_TIMEOUT, retry.delay * 2), epoch: state.epoch}};
+    }
     case 'close-started':
       return currentTransport(state, event.epoch) ? {...state, closing: true} : state;
-    case 'close':
-      return currentTransport(state, event.epoch) ? {...state, phase: 'dormant', socketSync: null, closing: false} : state;
+    case 'close': {
+      if (!currentTransport(state, event.epoch)) return state;
+      // Only the loss of a ready socket starts the window. A refusal
+      // or a failed connection attempt must never extend it.
+      const closed = {...state, phase: 'dormant', socketSync: null, closing: false};
+      const retry = state.guardRetry;
+      if (!retry || !connectionReady(state)) return closed;
+      return {...closed, guardRetry: {...retry, until: event.now + retry.remaining}};
+    }
     case 'disconnect':
       // Long polling has no socket whose close ends it: the disconnect ends
       // its transport here, so nothing of it is current any more, and it
@@ -431,7 +457,8 @@ export function connectionStep(state, event) {
     case 'begin-authentication':
       return authenticationPending(state) ? state : {...state, authentication: {epoch: state.epoch}};
     case 'authentication-delivered':
-      return currentTransport(state, event.epoch) ? {...state, deliveredEpoch: event.epoch} : state;
+      // This reconnect is for new credentials, even when the socket closes cleanly.
+      return currentTransport(state, event.epoch) ? {...state, deliveredEpoch: event.epoch, guardRetry: null} : state;
     case 'finish-authentication':
       return state.authentication && state.authentication.epoch === event.epoch ? {...state, authentication: null} : state;
     case 'page':

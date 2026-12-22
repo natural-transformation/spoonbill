@@ -77,6 +77,14 @@ the new patch before confirming navigation, and the next click must run
 the stage 0 handler. A second case holds a real `evalJs` response across
 Back to check that the reply can still release the guarded action queue.
 
+The rolling restart case edits a guarded view on one remote service,
+holds its store retirement, then routes new sockets to a peer. The server
+has 20 seconds to retire the lease and advertises a three-second browser
+retry budget. Two refusals must leave the document in place even if shutdown
+interrupts the close handshake. Once retirement completes, the peer must
+authorize a new baseline, restore the edit and receive no
+clicks from the interval without a live view.
+
 Three more cases edit a child component at stage 1 and disconnect the
 guarded socket. Retained recovery must restore stage 1. For reconstruction
 the fixture changes the location to stage 2 and sets a cookie while

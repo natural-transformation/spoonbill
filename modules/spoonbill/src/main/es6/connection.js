@@ -89,6 +89,9 @@ export class Connection {
     this._guarded = options && options['auth'] === true;
     this._resumeSocket = !this._guarded && Boolean(options && options['wsr'] === true);
     this._replacementEnabled = this._guarded && options['replacement'] === true;
+    const guardRetry = options && options['guardRetry'];
+    this._guardRetry = this._guarded && this._renderQuery && !this._replacementEnabled &&
+      Number.isSafeInteger(guardRetry) && guardRetry > 0 ? Math.min(3000, guardRetry) : 0;
     this._replacementAbort = null;
     if (this._replacementEnabled) {
       // WebKit can close a socket and disallow new fetches before pagehide.
@@ -738,13 +741,28 @@ export class Connection {
     this._onReady();
   }
 
+  /** A replacement socket can reach the peer before its store has retired
+   * the old epoch. Use the usual close path, fresh cookies and the same
+   * render reference. Never replay a message from the old bridge.
+   */
+  retryGuardedAttach() {
+    const state = this._lifecycle;
+    if (state.guardRetry && state.guardRetry.epoch === state.epoch && state.epoch !== null) return true;
+    const next = connectionStep(state, {type: 'guard-refused', now: Date.now()});
+    if (state === next) return false;
+    this._lifecycle = next;
+    this.disconnect(true);
+    return true;
+  }
+
   /** @private */
   _onReady() {
     if (connectionReady(this._lifecycle)) {
       return;
     }
     let event = this._createEvent('ready');
-    this._lifecycle = connectionStep(this._lifecycle, {type: 'ready', epoch: this._lifecycle.epoch});
+    this._lifecycle = connectionStep(this._lifecycle, {type: 'ready', epoch: this._lifecycle.epoch,
+      guardRetry: this._guardRetry});
     this._dispatcher.dispatchEvent(event);
   }
 
@@ -757,6 +775,7 @@ export class Connection {
 
   /** @private */
   async _onClose() {
+    const now = Date.now();
     const disconnectedSocket = this._webSocket;
     const disconnectedEpoch = this._lifecycle.epoch;
     // The close lifecycle has started: a connect() waits for its end (socketState).
@@ -781,7 +800,7 @@ export class Connection {
     }
 
     // Allow reconnect to re-emit open and reinitialize the bridge.
-    this._lifecycle = connectionStep(this._lifecycle, {type: 'close', epoch: disconnectedEpoch});
+    this._lifecycle = connectionStep(this._lifecycle, {type: 'close', epoch: disconnectedEpoch, now});
     let event = this._createEvent('close');
     this._dispatcher.dispatchEvent(event);
     if (this._lifecycle.reconnect) {

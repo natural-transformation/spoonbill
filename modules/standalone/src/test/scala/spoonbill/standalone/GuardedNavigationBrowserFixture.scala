@@ -20,7 +20,7 @@ import spoonbill.server.*
 import spoonbill.server.internal.services.ManagedPageService
 import spoonbill.snapshot.{SnapshotLoad, ViewSnapshotError, ViewSnapshotSession, ViewSnapshotStore}
 import spoonbill.state.javaSerialization.*
-import spoonbill.state.ownership.InMemoryLease
+import spoonbill.state.ownership.{InMemoryLease, RollingGuardedHosts}
 import spoonbill.state.ownership.StorageProtocol.{Limits, Millis, Retention}
 import spoonbill.web.{PathAndQuery, Request}
 
@@ -35,13 +35,13 @@ object GuardedNavigationBrowserFixture {
     require(args.length == 1, "Pass the readiness file path")
     val executor = Executors.newFixedThreadPool(6)
     implicit val ec: ExecutionContext = ExecutionContext.fromExecutor(executor)
-    val timer = Executors.newSingleThreadScheduledExecutor()
-    val maintenance = InMemoryLease.timer(timer)
+    val hostTimer = Executors.newSingleThreadScheduledExecutor()
+    val maintenance = InMemoryLease.timer(hostTimer)
     val group = AsynchronousChannelGroup.withFixedThreadPool(4, Executors.defaultThreadFactory())
     val origin = new AtomicReference("")
     def bounded[A](future: Future[A]): Future[A] = {
       val result = Promise[A]()
-      val timeout = timer.schedule(new Runnable {
+      val timeout = hostTimer.schedule(new Runnable {
         def run(): Unit = { result.tryFailure(new TimeoutException("Fixture operation timed out")); () }
       }, 9, TimeUnit.SECONDS)
       future.onComplete { value => timeout.cancel(false); result.tryComplete(value); () }
@@ -49,7 +49,8 @@ object GuardedNavigationBrowserFixture {
     }
 
     final class Run(recovery: Option[String]) {
-      private val owned = recovery.nonEmpty
+      private val rolling = recovery.contains("rolling")
+      private val owned = recovery.nonEmpty && !rolling
       private val reconstruct = recovery.contains("reconstruct")
       private val projected = recovery.contains("projected")
       val armed = new AtomicBoolean()
@@ -98,7 +99,11 @@ object GuardedNavigationBrowserFixture {
         def authorizeHttp(request: Request.Head, state: Screen): Future[Unit] = Future.unit
         def open(qsid: Qsid, request: Request.Head, connection: ConnectionId) = guard(ViewOwnershipEpoch.initial)
         override def resume(qsid: Qsid, request: Request.Head, connection: ConnectionId) = Run.this.synchronized {
-          Option.when(owned && closed.isCompleted)(guard(activeEpoch, reconstruct))
+          if (rolling) {
+            require(request.cookie("fixture-marker").contains("fresh"))
+            record("""{"kind":"peer-resume"}""")
+          }
+          Option.when(recovery.nonEmpty && closed.isCompleted)(guard(activeEpoch, reconstruct))
         }
         private def guard(epoch: ViewOwnershipEpoch, rebuild: Boolean = false): Future[SessionGuard[Future, Screen]] =
           Future.successful(new SessionGuard[Future, Screen] {
@@ -154,11 +159,12 @@ object GuardedNavigationBrowserFixture {
           }
           Html(head(title("Guarded navigation fixture")), body(
             p(id := "stage", stage.toString),
-            Option.when(projected)(p(id := "next-clicks", screen.nextClicks.toString)).toList,
+            Option.when(projected || rolling)(p(id := "next-clicks", screen.nextClicks.toString)).toList,
             Option.when(owned)(div(color(()))).toList,
             button(id := "next", "Next", event("click")(access =>
               access.transition(s => Screen(1, s.nextClicks + 1)))),
             button(id := "record", "Record stage", event("click")(access => access.state.map { current =>
+              if (rolling) record(s"""{"kind":"click-count","value":${current.nextClicks}}""")
               record(s"""{"kind":"handler","renderedStage":$stage,"currentStage":${current.stage},""" +
                 s""""renders":${renders.get()},"patches":${patches.get()}}""")
               clicked.trySuccess(())
@@ -192,7 +198,8 @@ object GuardedNavigationBrowserFixture {
         val repo = new ManagedPageService.GuardedRepository(limits, retention, projected = projected)
         repo.open(config, InMemoryLease.Settings(Millis(5000), 4), maintenance)
       }
-      val service = managed.fold(spoonbillService(config))(_.service)
+      val hosts = Option.when(rolling)(new RollingGuardedHosts(config, hostTimer))
+      val service = hosts.getOrElse(managed.fold(spoonbillService(config))(_.service))
       def observeInput(bytes: Bytes): Bytes = {
         if (armed.get() && bytes.asUtf8String.startsWith("[7,") && bytes.asUtf8String.split(":", 4).lift(2).contains("3")) record("""{"kind":"history-input"}""")
         bytes
@@ -207,7 +214,8 @@ object GuardedNavigationBrowserFixture {
       }
       def close(): Future[Unit] = {
         managed.foreach(_.close())
-        release.get().fold(Future.unit)(_().flatMap(_ => closed.future))
+        val stopped = hosts.fold(Future.unit)(_.close())
+        stopped.flatMap(_ => release.get().fold(Future.unit)(_().flatMap(_ => closed.future)))
       }
     }
 
@@ -230,6 +238,8 @@ object GuardedNavigationBrowserFixture {
             case "/fixture/await-click" => run.clicked.future
             case "/fixture/await-rpc-start" => run.rpcStarted.future
             case "/fixture/await-rpc" => run.rpcDone.future
+            case "/fixture/restart" => run.hosts.get.restart(); run.closed.future
+            case "/fixture/retire" => run.hosts.get.retire()
             case "/fixture/release" => run.close()
             case "/fixture/status" => Future.unit
             case _ => Future.failed(new IllegalArgumentException("Unknown fixture control"))
@@ -253,7 +263,7 @@ object GuardedNavigationBrowserFixture {
       try Await.result(bounded(current.get().fold(Future.unit)(_.close())), 10.seconds)
       finally {
         try Await.result(server.get().fold(Future.unit)(_.stopServingRequests()), 10.seconds)
-        finally { group.shutdownNow(); timer.shutdownNow(); executor.shutdownNow() }
+        finally { group.shutdownNow(); hostTimer.shutdownNow(); executor.shutdownNow() }
       }
     }
     Runtime.getRuntime.addShutdownHook(new Thread(() => cleanup(), "guarded-navigation-fixture-cleanup"))
