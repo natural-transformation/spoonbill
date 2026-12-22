@@ -638,7 +638,9 @@ bridge and holds for both transports of an unguarded page.
   more than in revision 3: with rule 8 a WebSocket page is told to reload in
   cases where `main` builds a state, and two such reloads can come close
   together. A guarded page with a render reference also uses this limit
-  when the server tells it to reload before sending a view baseline.
+  for a refusal before its first view baseline, provided the document
+  has never been ready. The browser remembers readiness across sockets,
+  so a refused reconnect after a network break or sign-in can reload immediately.
   At view capacity, each rejected attach can otherwise cause a new HTTP
   render and consume another unclaimed page slot. Guarded pages without
   a render reference, live guarded views, heartbeat recovery and sign-in
@@ -658,8 +660,8 @@ bridge and holds for both transports of an unguarded page.
     path of the application, so that two applications on one origin do not
     share them, and the time of the last reload is read in a `try` of its
     own.
-- **Without writable `sessionStorage`** a refused managed guard waits the
-  full 30 seconds before each automatic reload. An unguarded page reloads as
+- **Without writable `sessionStorage`** a refused first managed attach waits
+  the full 30 seconds before each automatic reload. An unguarded page reloads as
   `main` does on a reload frame, without a guard and without the remembered
   transport.
 
@@ -754,7 +756,7 @@ Each case is written first and must fail without its part of the change.
 | | A `204` after an interruption hides the notice, and the heartbeat goes on | Node client tests |
 | | Repeated `503`: retries with the back-off, the notice shows | Node client tests |
 | Reload | A view ends while a poll waits: the reload frame | service spec |
-| | An unguarded page or a refused managed guard gets one immediate reload per window. A key-only guard still reloads immediately. | Node client tests and [guarded browser tests](browser-tests.md#guarded-navigation) |
+| | An unguarded page or a refused first managed attach gets one immediate reload per window with writable storage. A key-only guard or a previously ready guarded document can reload immediately. | Node client tests and [guarded browser tests](browser-tests.md#guarded-navigation) |
 | | A page that fell back and is told to reload starts with long polling after the reload | Node client tests |
 | A page without a view | A claim and the expiry of one record: exactly one wins, in both orders. A claimed record cannot expire. A claim while the record is `Releasing`: Reload, and the storage is not read | table of the machine; service spec with a storage that holds its `remove` |
 | | **Held deletion.** A repository whose `removeRepository` is held. Pages expire, a poll is told to reload, an attach fails before it has a view: `removeRepository` is not called | service spec |
@@ -820,7 +822,7 @@ that `ApplicationInstance` has, or a lazy effect.
   it has ended. That is a known defect on `main`.
   This change adds no way into it.
 - **A browser without `sessionStorage`** cannot remember the transport
-  or last reload. A refused managed guard always waits one window.
+  or last reload. A refused first managed attach waits one window.
 
 ## Decisions
 
@@ -881,7 +883,7 @@ Each is the user's. The recommendation is first. Changed against revision 3:
     nothing more, as revision 4 said (a dead link gives no sign, and a deaf
     page never recovers).
 14. **The reload guard allows one framework reload in 30 seconds for a tab,
-    on both transports of an unguarded page and on a refused managed
+    on both transports of an unguarded page and on a refused initial managed
     guarded WebSocket attach. A second one waits, with the
     notice, until the window is over.** *Alternative:* the second one does
     not happen and the page stops, as in revision 3. Then two honest reloads

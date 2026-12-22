@@ -92,6 +92,8 @@ connection notice and stop reloading. A separate visitor must still get
 HTML. The test captures the client's reload timer and fires it after
 the first tab disconnects. The second tab must then become ready. Run
 this with working tab storage, blocked access and a failed storage write.
+Then reconnect that tab. With discard on disconnect, the refused reconnect
+must reload immediately and become usable again without advancing a timer.
 
 ## Sensitive acknowledgement against the Scala service
 

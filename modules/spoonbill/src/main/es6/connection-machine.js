@@ -14,6 +14,8 @@ const COUNT_PATTERN = /^(0|[1-9][0-9]{0,15})$/;
 export function initialConnection() {
   return {
     phase: 'dormant',
+    // The document outlives each socket and its guarded view.
+    wasReady: false,
     transport: ConnectionType.LONG_POLLING,
     selected: null,
     epoch: null,
@@ -371,7 +373,7 @@ export function connectionStep(state, event) {
         reconnectDelay: MIN_RECONNECT_TIMEOUT, selected: state.transport};
     case 'ready':
       if (!currentTransport(state, event.epoch) || connectionReady(state)) return state;
-      return {...state, phase: connectionOpened(state) ? 'ready' : 'ready-before-open',
+      return {...state, wasReady: true, phase: connectionOpened(state) ? 'ready' : 'ready-before-open',
         recoveryAttempts: 0, presence: state.presence === 'departed' ? 'departed' : 'active'};
     case 'close-started':
       return currentTransport(state, event.epoch) ? {...state, closing: true} : state;

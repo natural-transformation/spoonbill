@@ -76,6 +76,14 @@ async function exerciseCapacity(browser, engine, storage) {
     await tab.evaluate(() => setTimeout(window.fixtureReload.run, 0));
     await tab.waitForFunction(() => window.Spoonbill?.ready === true);
     assert.equal(loads, expected + 1);
+    // Discard ends the page with its socket. A refused reconnect must
+    // reload without waiting on the previous tab timestamp or storage.
+    await Promise.all([
+      tab.waitForEvent('framenavigated', frame => frame === tab.mainFrame()),
+      tab.evaluate(() => window.Spoonbill.disconnect(true)),
+    ]);
+    await tab.waitForFunction(() => window.Spoonbill?.ready === true);
+    assert.equal(loads, expected + 2);
     assert.deepEqual(errors, []);
     console.log(JSON.stringify({engine, scenario: 'guarded-capacity', storage, delay, loads, recovered: true}));
   } finally {

@@ -2219,6 +2219,41 @@ test('redesign client regressions against real source modules', { timeout: 10000
       }
     });
 
+    await t.test('a refused reconnect after sign-in reloads even without tab storage', async () => {
+      const { window } = browser();
+      const saved = keepTiming();
+      const originalFetch = globalThis.fetch;
+      const config = {auth: true, render, heartbeat: {interval: '0'}};
+      const connection = new Connection('synthetic-session', '/', window.location, config);
+      let reloads = 0;
+      window.location.reload = () => { reloads++; };
+      globalThis.fetch = async () => ({status: 204});
+      const delays = [];
+      globalThis.setTimeout = (_, delay) => delays.push(delay);
+      globalThis.clearTimeout = () => {};
+      connection.connect = () => connection._connectUsingWebSocket();
+      try {
+        connection.connect();
+        const first = WebSocketFake.instances.at(-1);
+        first.dispatchEvent({type: 'open'});
+        connection.applicationReady();
+        await connection.commitAuthentication('123e4567-e89b-12d3-a456-426614174000');
+        first.dispatchEvent({type: 'close', wasClean: true});
+        const next = WebSocketFake.instances.at(-1);
+        assert.notEqual(next, first);
+        next.dispatchEvent({type: 'open'});
+        const bridge = new Bridge(config, connection);
+        try {
+          connection.dispatcher.dispatchEvent({type: 'message', data: '[1]'});
+          assert.equal(reloads, 1);
+          assert.equal(delays.includes(30000), false);
+        } finally { bridge.destroy(); }
+      } finally {
+        globalThis.fetch = originalFetch;
+        restoreTiming(saved);
+      }
+    });
+
     await t.test('a live managed guard without a durable baseline still reloads immediately', () => {
       const { window } = browser();
       let reloads = 0;

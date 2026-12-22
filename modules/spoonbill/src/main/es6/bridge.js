@@ -240,10 +240,10 @@ export class Bridge {
         case Procedure.RELOAD:
           this._sensitive.clearAll();
           this._connection.disconnect(false);
-          // A refused managed attach can leave a fresh page in the store on
-          // each reload. Keep key-only guards and live view reloads immediate.
-          if (this._guarded && (!this._connection.renderQuery || this._lifecycle.view !== null ||
-              this._lifecycle.gate !== 'waiting'))
+          // A capacity loop only involves documents that never became ready.
+          // A reconnect gets a fresh bridge even after a successful sign-in.
+          if (this._guarded && (!this._connection.renderQuery || this._connection.wasReady ||
+              this._lifecycle.view !== null || this._lifecycle.gate !== 'waiting'))
             window.location.reload();
           else this._connection.reloadPage(this._guarded);
           break;

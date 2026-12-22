@@ -153,6 +153,7 @@ export class Connection {
   get dispatcher() { return this._dispatcher }
   get authenticationPending() { return authenticationPending(this._lifecycle) }
   get renderQuery() { return this._renderQuery; }
+  get wasReady() { return this._lifecycle.wasReady; }
 
   /**
    * @param {string} type
