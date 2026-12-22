@@ -1729,9 +1729,8 @@ timeout. An active response stream can also delay shutdown.
 `SpoonbillApp.main` owns the JVM. After a failed start or run, including
 terminal page loss, it shuts down its default channel group, reports the
 error and exits with status 1. This allows a supervisor to restart the
-process even when an application worker is still running. With graceful
-shutdown, a client sending more requests can keep the connection open
-and delay exit indefinitely. The JVM can exit before a view even starts
+process even when an application worker is still running. A graceful
+drain can delay exit. The JVM can exit before a view even starts
 `onDestroy`. To give views time, register a JVM shutdown hook that waits
 for application cleanup signals up to a deadline. Keep the executors
 needed for cleanup available during that wait.
