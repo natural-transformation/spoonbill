@@ -1,18 +1,18 @@
 package spoonbill.server.internal.services
 
 import java.util.UUID
-import scala.concurrent.Future
+import scala.concurrent.{ExecutionContext, Future}
 import spoonbill.effect.Effect
-import spoonbill.server.{buildSpoonbillService, SpoonbillService, SpoonbillServiceConfig}
+import spoonbill.server.{buildSpoonbillService, ManagedSpoonbillService, SpoonbillService, SpoonbillServiceConfig}
 import spoonbill.state.{StateDeserializer, StateSerializer}
 import spoonbill.state.ownership.{GuardedPageStore, InMemoryLease, InMemoryPageStore, InMemoryStateRepository, PageStore, RemotePageStore}
 import spoonbill.state.ownership.StorageProtocol.{InstanceId, Lease, Limits, Namespace, Retention}
 
 /** One host owns the registration and lends the service to its listeners. */
-private[spoonbill] sealed class ManagedPageService[F[_]] private (
+private[spoonbill] sealed abstract class ManagedPageService[F[_]] private (
   val service: SpoonbillService[F],
   pages: PageStore[F]
-) extends AutoCloseable {
+) extends ManagedSpoonbillService[F] {
   /** Stop renewal and initiate retirement. Application teardown can finish later. */
   def close(): Unit = pages.close()
 }
@@ -25,6 +25,8 @@ private[spoonbill] object ManagedPageService {
   final class Remote[F[_]] private[ManagedPageService] (service: SpoonbillService[F], pages: RemotePageStore[F])
       extends ManagedPageService[F](service, pages) {
     def registration: Future[Lease] = pages.registration
+    val started: Future[Unit] = registration.map(_ => ())(ExecutionContext.parasitic)
+    def isReady: Boolean = pages.isReady
     def termination: Future[Unit] = pages.termination
   }
 
@@ -106,7 +108,11 @@ private[spoonbill] object ManagedPageService {
     require(config.reporter != null, "A page service needs a reporter")
     val pages = InMemoryPageStore.open[F](store, settings, timer, reporter = SessionReporter(config.reporter))
       .fold(reason => throw new InMemoryStateRepository.Rejected(reason), identity)
-    try new ManagedPageService(build(pages), pages)
+    try new ManagedPageService(build(pages), pages) {
+      def started: Future[Unit] = Future.unit
+      def isReady: Boolean = pages.isReady
+      def termination: Future[Unit] = pages.termination
+    }
     catch {
       case error: Throwable =>
         InMemoryLease.cleanupAfter(error)(pages.close())

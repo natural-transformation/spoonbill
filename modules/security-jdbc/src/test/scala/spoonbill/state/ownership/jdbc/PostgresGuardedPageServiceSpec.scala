@@ -17,10 +17,9 @@ import spoonbill.data.Bytes
 import spoonbill.effect.{Queue, Stream}
 import spoonbill.server.*
 import spoonbill.server.internal.BadRequestException
-import spoonbill.server.internal.services.ManagedPageService
 import spoonbill.snapshot.ViewSnapshotSession
 import spoonbill.state.{javaSerialization, StateDeserializer, StateSerializer}
-import spoonbill.state.ownership.{InMemoryLease, RemoteLease, RemoteOwnership, RemotePageStore, RemoteRender, StateRepository}
+import spoonbill.state.ownership.{RemoteStorage, StateRepository}
 import spoonbill.state.ownership.StorageProtocol.*
 import spoonbill.web.{PathAndQuery, Request}
 
@@ -33,17 +32,15 @@ final class PostgresGuardedPageServiceSpec extends AnyFlatSpec with Matchers {
     deliver = (_, _) => Future.successful(None),
     logout = (_, _) => Future.unit
   )
-  private val settings = RemotePageStore.Settings(
-    RemoteLease.Settings(Millis(5000), Millis(5000)),
-    RemoteRender.Settings(2, Millis(30000), 2),
-    RemoteOwnership.Settings(2, 1, Millis(30000), Millis(30000))
+  private val settings = RemoteStorage.Settings(
+    RemoteStorage.LeaseSettings(Millis(5000), Millis(5000)),
+    RemoteStorage.RenderSettings(2, Millis(30000), 2),
+    RemoteStorage.OwnershipSettings(2, 1, Millis(30000), Millis(30000))
   )
-  private val timer = new InMemoryLease.Timer {
-    def every(period: Millis)(tick: () => Unit): () => Unit = () => ()
-  }
 
   private final class Pair(use: Using.Manager, mode: Namespace) {
     private val db = use(new StateDatabase())
+    private val timer = use(Executors.newSingleThreadScheduledExecutor())
     private val limits = Limits(Millis(120000), Millis(60000), Millis(30000), Millis(60000),
       2, 2, 2, 192, 4, 4096, renewals = 40, releases = 16, namespace = mode)
     private val store = PostgresStateRepository.create(db.source, limits)
@@ -129,12 +126,13 @@ final class PostgresGuardedPageServiceSpec extends AnyFlatSpec with Matchers {
           result
         }
       }
-      private val clients = RemotePageStore.Clients[Future](client(), client(), client(), client(), release,
+      private val clients = RemoteStorage.Clients[Future](client(), client(), client(), client(), release,
         client().client[Future](worker(), ExecutionContext.global))
-      private val workers = RemotePageStore.Workers(worker(), worker(), worker(), worker(), worker())
-      private val host = use(ManagedPageService.openRemoteGuarded(config, clients, workers, settings, timer,
-        Retention.KeepFor(Millis(30000))))
-      await(host.registration)
+      private val workers = RemoteStorage.Workers(worker(), worker(), worker(), worker(), worker())
+      private val storage = PageStorage.remote[Future, Int](clients, workers, settings, Retention.KeepFor(Millis(30000)))
+      private val host = use(storage.open(config, timer))
+      await(host.started)
+      host.isReady shouldBe true
       val service = host.service
       def released(): Unit = {
         releases.poll(15, TimeUnit.SECONDS) shouldBe Result.Released

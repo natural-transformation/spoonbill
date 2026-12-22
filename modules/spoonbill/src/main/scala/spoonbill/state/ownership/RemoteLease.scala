@@ -22,16 +22,7 @@ private[spoonbill] object RemoteLease {
     def stopped(): Unit
   }
 
-  final case class Settings(period: Millis, margin: Millis) {
-    require(period != null && margin != null)
-
-    private[ownership] def budget(leaseFor: Millis): Long = {
-      val millis = leaseFor.value - margin.value
-      require(2 * period.value < millis, "Allow two renewal ticks before the local lease deadline")
-      require(millis <= Long.MaxValue / 1000000, "Lease budget must fit in monotonic nanoseconds")
-      millis * 1000000
-    }
-  }
+  export RemoteStorage.{LeaseSettings as Settings}
 
   /** Reserve a worker and database connections apart from page traffic.
     * The timer must run independently of both. The host owns all three.
