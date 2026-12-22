@@ -12,7 +12,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.effect.{Effect, Reporter}
-import spoonbill.server.{HttpResponse, SpoonbillServiceConfig}
+import spoonbill.server.{HttpResponse, ManagedSpoonbillService, SpoonbillServiceConfig}
 import spoonbill.server.internal.services.ManagedPageService
 import spoonbill.state.javaSerialization.*
 import spoonbill.state.ownership.{InMemoryLease, InMemoryStateRepository}
@@ -26,9 +26,11 @@ final class StandaloneHostSpec extends AnyFlatSpec with Matchers {
   private class App(bind: SocketAddress, managed: Boolean)
       extends SpoonbillApp[Future, Array[Byte], Int, Unit](bind, gracefulShutdown = true) {
     val installed = Promise[(SocketAddress, Thread)]()
+    val announced = Promise[Unit]()
     val removals = new AtomicInteger()
     val cancelled = Promise[Unit]()
     val holding = Promise[Unit]()
+    val requests = new AtomicInteger()
     val response = Promise[HttpResponse[Future]]()
     var startupFailure = Option.empty[Throwable]
     val reported = Promise[Throwable]()
@@ -41,7 +43,10 @@ final class StandaloneHostSpec extends AnyFlatSpec with Matchers {
       }
       def info(message: String): Unit =
         if (message.startsWith("Shutdown")) throw new IllegalStateException("Shutdown logging failed")
-        else startupFailure.foreach(throw _)
+        else {
+          startupFailure.foreach(throw _)
+          if (message.startsWith("Server started")) announced.trySuccess(())
+        }
     }
     private val timer = new InMemoryLease.Timer {
       def every(period: Millis)(tick: () => Unit): () => Unit = () => { cancelled.trySuccess(()); () }
@@ -54,15 +59,18 @@ final class StandaloneHostSpec extends AnyFlatSpec with Matchers {
       document = n => Html(body(p(s"count $n"))),
       reporter = reports,
       http = { case request if request.pq.mkString == "/hold" =>
+        requests.incrementAndGet()
         holding.trySuccess(())
         response.future
       }
     )
     val config = Future.successful(cfg)
-    def open(): ManagedPageService[Future] =
+    def open(): ManagedSpoonbillService[Future] =
       ManagedPageService.open(cfg, store, InMemoryLease.Settings(Millis(5000), 4), timer)
 
-    override private[spoonbill] def openPages(config: SpoonbillServiceConfig[Future, Int, Unit]) =
+    override protected def openPages(
+      config: SpoonbillServiceConfig[Future, Int, Unit]
+    ): Option[ManagedSpoonbillService[Future]] =
       if (managed) Some(open()) else super.openPages(config)
 
     def start(onRemove: => Unit = ()): Future[Unit] = runServer { (address, hook) =>
@@ -71,8 +79,33 @@ final class StandaloneHostSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  private def withApp(bind: SocketAddress = local, managed: Boolean = true)(test: App => Unit): Unit = {
-    val app = new App(bind, managed)
+  // Keep the real service and local lease. Control only the signals that a
+  // remote registration and retirement can deliver independently of close.
+  private final class Delayed(bind: SocketAddress = local) extends App(bind, managed = true) {
+    val registration = Promise[Unit]()
+    val retirement = Promise[Unit]()
+    val closes = new AtomicInteger()
+    @volatile var ready = true
+
+    override def open(): ManagedSpoonbillService[Future] = {
+      val pages = super.open()
+      new ManagedSpoonbillService[Future] {
+        val service = pages.service
+        val started = registration.future
+        def isReady = ready && !retirement.isCompleted && pages.isReady
+        val termination = retirement.future
+        def close(): Unit = {
+          closes.incrementAndGet()
+          pages.close()
+        }
+      }
+    }
+  }
+
+  private def withApp(bind: SocketAddress = local, managed: Boolean = true)(test: App => Unit): Unit =
+    withHost(new App(bind, managed))(test)
+
+  private def withHost[A <: App](app: A)(test: A => Unit): Unit = {
     try {
       test(app)
       // The app owns the group. Orderly shutdown detects a leaked listener.
@@ -117,6 +150,153 @@ final class StandaloneHostSpec extends AnyFlatSpec with Matchers {
     await(shutdown)
     await(running)
     app.removals.get() shouldBe 1
+  }
+
+  it should "wait for registration before binding and for retirement before the hook returns" in {
+    val occupied = new ServerSocket()
+    try {
+      occupied.bind(local)
+      withHost(new Delayed(occupied.getLocalSocketAddress)) { app =>
+        val running = app.start()
+        running.isCompleted shouldBe false
+        app.installed.isCompleted shouldBe false
+        // Even a tentative bind before registration would fail on this port.
+        occupied.close()
+        app.registration.success(())
+        val (_, hook) = await(app.installed.future)
+        await(app.announced.future)
+        val stopping = Future(hook.run())(ExecutionContext.global)
+        try {
+          await(app.cancelled.future)
+          // There are no connections to keep either caller waiting.
+          stopping.isCompleted shouldBe false
+          running.isCompleted shouldBe false
+        } finally app.retirement.trySuccess(())
+        await(stopping)
+        await(running)
+        app.closes.get() shouldBe 1
+      }
+    } finally occupied.close()
+  }
+
+  it should "close a failed registration and preserve the original startup error" in withHost(new Delayed()) { app =>
+    val running = app.start()
+    val failure = new IllegalStateException("Registration refused")
+    app.registration.failure(failure)
+    await(app.cancelled.future)
+    app.retirement.failure(new IllegalStateException("Cleanup also failed"))
+    await(running.failed) should be theSameInstanceAs failure
+    app.installed.isCompleted shouldBe false
+    app.closes.get() shouldBe 1
+  }
+
+  it should "stop on terminal loss even while the registration reply is pending" in withHost(new Delayed()) { app =>
+    val running = app.start()
+    val lost = new IllegalStateException("Lease lost during startup")
+    app.retirement.failure(lost)
+    await(running.failed) should be theSameInstanceAs lost
+    app.installed.isCompleted shouldBe false
+    app.closes.get() shouldBe 1
+  }
+
+  it should "refuse to publish a successful registration that is no longer ready" in withHost(new Delayed()) { app =>
+    val running = app.start()
+    app.ready = false
+    app.registration.success(())
+    await(app.cancelled.future)
+    app.retirement.success(())
+    await(running.failed) shouldBe a[IllegalStateException]
+    app.installed.isCompleted shouldBe false
+    app.closes.get() shouldBe 1
+  }
+
+  it should "stop the listener and surface terminal storage loss without a hook signal" in withHost(new Delayed()) { app =>
+    val running = app.start()
+    app.registration.success(())
+    val (address, _) = await(app.installed.future)
+    await(app.announced.future)
+    val lost = new IllegalStateException("Page service lost its lease")
+    app.retirement.failure(lost)
+    await(running.failed) should be theSameInstanceAs lost
+    app.removals.get() shouldBe 1
+    app.closes.get() shouldBe 1
+    val probe = new ServerSocket()
+    try probe.bind(address)
+    finally probe.close()
+  }
+
+  it should "keep the lease failure that triggered shutdown when a draining connection also fails" in withHost(new Delayed()) { app =>
+    val host = new StandaloneHost[Future](Reporter.PrintReporter)
+    app.registration.success(())
+    val pages = await(host.open(Some(app.open())))
+    val lost = new IllegalStateException("Lease lost")
+    val drain = Promise[Unit]()
+    val running = host.serve(pages, Future.never, drain.future)
+    app.retirement.failure(lost)
+    await(app.cancelled.future)
+    running.isCompleted shouldBe false
+    val closed = new ClosedChannelException
+    drain.failure(closed)
+    await(running.failed) should be theSameInstanceAs lost
+    lost.getSuppressed.toList shouldBe List(closed)
+  }
+
+  it should "skip the startup announcement when the installed hook already claimed shutdown" in withHost(new Delayed()) { app =>
+    val host = new StandaloneHost[Future](Reporter.PrintReporter)
+    app.registration.success(())
+    val pages = await(host.open(Some(app.open())))
+    val stopping = host.stop()
+    await(app.cancelled.future)
+    try await(host.announce(pages)(fail("Announced a stopped server")))
+    finally app.retirement.trySuccess(())
+    await(stopping)
+  }
+
+  it should "recheck readiness before announcing a bound server" in withHost(new Delayed()) { app =>
+    app.registration.success(())
+    val running = app.runServer { (_, _) =>
+      app.ready = false
+      () => { app.removals.incrementAndGet(); () }
+    }
+    await(app.cancelled.future)
+    app.retirement.success(())
+    await(running.failed) shouldBe a[IllegalStateException]
+    app.announced.isCompleted shouldBe false
+    app.removals.get() shouldBe 1
+  }
+
+  it should "finish an admitted request and refuse new work on the same connection after stop" in withApp() { app =>
+    val running = app.start()
+    val (address, hook) = await(app.installed.future)
+    val socket = new Socket()
+    val stopping = try {
+      socket.connect(address, 3000)
+      socket.setSoTimeout(5000)
+      val get = "GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes("US-ASCII")
+      socket.getOutputStream.write(get)
+      await(app.holding.future)
+      val stopping = Future(hook.run())(ExecutionContext.global)
+      await(app.cancelled.future)
+      // Queue both a normal request and an upgrade on this exact socket.
+      socket.getOutputStream.write(get)
+      val upgrade = "GET /bridge/web-socket/retired HTTP/1.1\r\nHost: localhost\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" +
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+      socket.getOutputStream.write(upgrade.getBytes("US-ASCII"))
+      socket.shutdownOutput()
+      app.response.completeWith(HttpResponse.ok[Future]("done"))
+      val replies = new String(socket.getInputStream.readAllBytes(), "US-ASCII")
+      replies should startWith("HTTP/1.1 200 ")
+      replies should include("\r\n\r\ndoneHTTP/1.1 503 ")
+      replies.sliding("HTTP/1.1 503 ".length).count(_ == "HTTP/1.1 503 ") shouldBe 2
+      app.requests.get() shouldBe 1
+      stopping
+    } finally {
+      app.response.completeWith(HttpResponse.ok[Future]("done"))
+      socket.close()
+    }
+    await(stopping)
+    await(running)
   }
 
   it should "keep the public storage default and leave a borrowed service running" in withApp(managed = false) { app =>
@@ -189,13 +369,10 @@ final class StandaloneHostSpec extends AnyFlatSpec with Matchers {
           override val channelGroup = AsynchronousChannelGroup.withFixedThreadPool(1, Executors.defaultThreadFactory())
         }
         else new App(local, managed = true)
-      val printed = Promise[Unit]()
-      app.startupFailure = Some(new IllegalStateException("Startup failed") {
-        override def printStackTrace(): Unit = { printed.success(()); () }
-      })
+      val failure = new IllegalStateException("Startup failed")
+      app.startupFailure = Some(failure)
       try {
-        app.main(Array.empty)
-        printed.isCompleted shouldBe true
+        app.runToEnd() shouldBe Left(failure)
         app.cancelled.isCompleted shouldBe true
         app.channelGroup.isShutdown shouldBe !supplied
         if (supplied) app.channelGroup.shutdown()

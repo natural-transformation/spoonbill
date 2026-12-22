@@ -15,17 +15,20 @@ tracks claims and releases even after cancellation and supervises
 [component cleanup](#remote-component-cleanup). The in-memory path has owner-bound state managers,
 [local lease supervision](#local-lease-supervision)
 and a [page store](#local-page-lifecycle) that replaces lost leases.
-The [internal unguarded service](#unguarded-service-integration) uses
+The [unguarded service](#unguarded-service-integration) uses
 the [browser reference](#render-reference-on-the-wire) from render to
 retirement with either local storage or a [remote service](#remote-page-service).
 Both repositories enforce [guarded acquisition and retention](#guarded-repository-commands).
-The internal [custom guard path](#guarded-retirement) supports local and
+The [custom guard path](#guarded-retirement) supports local and
 [remote storage](#remote-guarded-service). It releases
 the exact owner while local writes drain. It supports retained state,
 [reconstruction](#guarded-reconstruction) and a separate namespace for
-[projected snapshots](#projected-snapshots). The public
-factory still uses the existing `StateStorage` API
-and emits the original HTML. Existing applications need no schema changes.
+[projected snapshots](#projected-snapshots). Hosts can opt in through
+[managed service construction](#managed-service-construction).
+The default factory still uses the existing `StateStorage` API
+and emits the original HTML. Applications using the default factory need
+no schema changes. PostgreSQL page stores need the
+[current development schema](#provisioning).
 
 **Proposal.** Give each rendered page a unique generation and
 each view a distinct owner token. Renew one lease per service instance
@@ -260,62 +263,166 @@ absence and capacity and install the exact snapshot and fresh deadline.
 A conflict discards the buffered response. The user may then wait through
 a full render before seeing the failure.
 
-## Service API sketch
+## Managed service construction
 
-This Scala sketch describes the future service integration. It omits the
-result definitions and validation code. A service tracks its request before
-admission and records the store-issued operation id before requesting commit.
-Adapters can reconstruct checked tokens from store replies. Durations and capacity limits must be
-positive and bounded. Ordinary contention is a result value. Backend failures
-remain failed effects.
+Use [PageStorage](../modules/spoonbill/src/main/scala/spoonbill/server/PageStorage.scala)
+to opt in to page ownership in a host that manages its own listeners.
+The existing `spoonbillService(config)` and the standard adapter entry
+points keep their current storage behavior. Choose one API per deployment
+and follow the [wire rollout](#render-reference-on-the-wire).
+
+An in-memory store belongs to one application, state codec and authority.
+Reuse the same value to share pages within one process. Calling
+`PageStorage.inMemory` again creates a different namespace. The numbers
+below illustrate the units and capacity bounds. Size them for the
+application's page sizes and traffic.
 
 ```scala
-trait StateStorage[F[_], S] {
-  def register(instance: InstanceId, request: RequestId): F[RegistrationResult[F]]
-  def publish(render: RenderToken, state: S,
-              freshFor: FiniteDuration, request: RequestId): F[PublishResult]
-  def abort(render: RenderToken, request: RequestId): F[ReleaseResult]
+import java.util.concurrent.ScheduledExecutorService
+import scala.concurrent.Future
+import spoonbill.server.*
+import spoonbill.state.javaSerialization.*
+import spoonbill.state.ownership.StorageProtocol.*
 
-  def expire(limit: Int): F[ExpiryResult]
-}
+val limits = Limits(
+  leaseFor = Millis(60000), renderFor = Millis(30000),
+  commitWithin = Millis(5000), retryFor = Millis(10000),
+  instances = 2, unclaimed = 100, views = 100, operations = 2000,
+  nodesPerPage = 128, bytesPerPage = 1048576
+)
+val pages = PageStorage.inMemory[Future, Int](limits, period = Millis(5000), sweepLimit = 32)
 
-trait InstanceLease[F[_]] {
-  def instance: InstanceId
-  def epoch: Epoch
-  def renew(request: RequestId): F[RenewResult]
-  def reserve(key: ViewKey, request: RequestId): F[ReserveResult]
-  def claim(page: PageRef, onCrash: Retention,
-            request: RequestId): F[ClaimResult[F]]
-  def recover(page: PageRef, onCrash: Retention,
-              request: RequestId): F[ClaimResult[F]]
-}
-
-// register: Registered(instanceLease, leaseBudget) | AlreadyActive | Capacity
-// renew: Renewed(leaseBudget) | Lost
-// PageRef = (StoreId, ViewKey, Generation)
-// RenderToken = (PageRef, ReservationId, Lease)
-// OwnerToken = (PageRef, Lease, AcquisitionId)
-// reserve: Reserved(token) | Lost | Conflict | Capacity
-// publish: Published(PageRef) | Lost | Stale | Expired | Capacity
-// claim: Claimed(view) | Missing | Expired | AlreadyOwned | NotFresh | Lost | Capacity
-// recover: Claimed(view) | Missing | Expired | AlreadyOwned | NotRetained | Lost | Capacity
-// release/abort: Released | AlreadyReleased | Stale
-
-trait OwnedView[F[_]] {
-  def page: PageRef
-  def owner: OwnerToken
-  def manager: StateManager[F]
-  def release(retention: Retention,
-              request: RequestId): F[ReleaseResult]
-}
+def open(config: SpoonbillServiceConfig[Future, Int, Unit], timer: ScheduledExecutorService)
+    : ManagedSpoonbillService[Future] = pages.open(config, timer)
 ```
+
+| Namespace in the store limits | Configuration without a separate storage override | Contents |
+| --- | --- | --- |
+| `Unguarded` | `SessionMode.Legacy()` | Full state, discarded on retirement |
+| `Guarded` | `SessionMode.CustomGuard` with a completion policy | Full state, with optional guarded recovery |
+| `Projected` | Same custom guard configuration, with a snapshot session on each guard | An empty marker, with presentation data in the snapshot provider |
+
+A custom guard needs an origin policy and uncompressed WebSocket support.
+Choose `Retention.KeepFor(duration)` explicitly to allow recovery. The
+default is `Retention.Discard`. A successful `prepareHttp` does not extend
+the deadline for a fresh page. BrowserAuth owns its presentation store
+and must keep using its coordinator. The managed factory rejects attempts
+to combine it or a separate `StateStorage` with page ownership.
+
+Size `views` for the peak number of owned **and retained** pages,
+including pages left behind by a refresh during `KeepFor`. Allow room
+for rows awaiting an expiry sweep. A remote host also has its own
+`maxViews`. Reaching either limit can make a new guarded tab reload.
+Each new render takes an `unclaimed` slot. An unattached page occupies
+it for `sessionIdleTimeout` and until cleanup runs. Repeated reloads can
+exhaust this separate pool and prevent other visitors from loading pages.
+`isReady` checks the lease and does not measure spare capacity.
+
+The in-memory factory uses the full `operations` budget for ordinary
+receipts. It ignores the remote `renewals` and `releases` reservations
+because it performs both operations directly under the store lock.
+
+For [remote deployment](#remote-page-service), provision the store first.
+Pass [RemoteStorage](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/RemoteStorage.scala)
+clients, workers and settings to `PageStorage.remote`. The clients supply
+the namespace policy and must all report the same store id and limits.
+The acquisition client for a protected store must implement `GuardedRepository`.
+The [PostgreSQL example in the integration suite](../modules/security-jdbc/src/test/scala/spoonbill/state/ownership/jdbc/PostgresGuardedPageServiceSpec.scala)
+connects two application hosts to one store.
+
+1. Open once per application host. Keep the handle and install cleanup
+   **before** waiting on `started`. Close it even if registration, binding
+   or application startup fails. Memory registration is synchronous.
+   Remote registration runs on the control worker and can be stopped while
+   queued or waiting on a reply. Each open generates a new instance id
+   unless a remote host supplied a [stable identity](#proposed-identities-and-state-transitions).
+2. Wait for `started`, then check `isReady` before advertising the borrowed
+   `service`. Registration records a past decision and can succeed after
+   shutdown. Readiness checks current lease time, including between ticks.
+   Each operation checks ownership again. A local host can regain readiness
+   after replacing an expired lease. A stopped remote host needs a new handle.
+3. Observe `termination` and stop routing on either success or failure.
+   On normal shutdown stop dispatching requests and call `close()` on the
+   handle. Page retirement fences storage access. Static files, custom HTTP
+   routes and authentication callbacks have their own lifetimes.
+   A local close settles owned pages immediately. A remote close stops
+   renewal and fences the local managers before requesting
+   [store retirement](#graceful-remote-shutdown) where supported.
+4. Keep the maintenance executor, effect runtime and remote workers and
+   clients available through [shutdown](#host-shutdown). The handle cancels
+   its task and never shuts down a borrowed pool. `termination` reports a
+   terminal lease or shutdown failure to the host. It can complete while
+   application finalizers and outstanding storage calls are still draining.
+   For a rolling restart with PostgreSQL, wait for successful termination
+   of the registered handle before reusing its stable id. Allow room for
+   overlapping registrations and retained pages.
+
+### Graceful remote shutdown
+
+The synchronous control client can implement
+[`LeaseRetirement`](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/StateRepository.scala).
+The public factory uses this capability on normal shutdown after a confirmed
+registration. PostgreSQL implements it. Wrappers must expose it explicitly.
+Keep the timer and the control worker running until `termination` completes.
+
+The store ends the exact instance epoch under the same lock as renewal,
+acquisition and mutation. It drops unfinished renders, provisional owners
+and pages marked for discard. It preserves fresh published pages and
+settles confirmed owners with their stored retention policy. The retention
+window starts at the earlier of shutdown in the store and lease expiry.
+A peer can then recover a retained root through the usual guard checks.
+Replaying the stop after a lost reply cannot extend the window or affect
+a replacement. Historical operation receipts remain available for replay.
+
+[`RemoteRetirement`](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/RemoteRetirement.scala)
+uses the control worker and one `releaseWithin` budget for dispatch and
+at most one retry of the same epoch. A final retirement failure, including
+a timeout, fails `termination` and is reported once to the service reporter.
+An already submitted request can still commit. Size the store for a transaction
+that can touch all pages and nodes still attached to that epoch.
+
+With an unsupported control client, an unconfirmed registration or a
+failed stop, the store can keep the registration until its last committed
+lease expires. During that interval the stable id can be refused and
+the host counts against `instances`. Abandoned owners require an expiry
+sweep before a peer can recover them. The
+retention window still runs from expiry even if the sweep is late.
+
+For example, the host may close after a port bind fails while registration
+is still in flight. Local shutdown can succeed before the store replies.
+The store may have committed the registration even if the reply arrives
+later or is lost. After this kind of startup failure, allow for
+`AlreadyActive` on a restart with the same stable id until the lease expires.
+
+For remote guarded or projected pages using this capability and `KeepFor`,
+the HTTP document carries a retry budget. A peer may refuse a replacement
+socket while the store is settling the old owner. After a ready view's
+socket closes, the browser reconnects with the same render and session,
+fresh credentials and the current URL. If refused before a new baseline,
+it waits 200 ms and doubles each subsequent delay up to the remaining budget.
+
+The window starts when the browser observes the live socket close.
+A browser that first notices the loss on waking can spend the full window
+retrying an expired page. The window lasts at most `releaseWithin`, capped
+at three seconds. A server shutdown can interrupt the close handshake, so
+clean and abrupt closes get the same window. Time spent disconnected after
+the close event counts. An attempt can finish after the window,
+but a refusal then reloads immediately. Only renewed application readiness
+restores the budget. Late replies from the retired view are dropped.
+
+Refusals reveal no ownership information. A permanent refusal can therefore
+use the whole window and an unusually slow handoff can lose the old view.
+Reconnects after successful sign-in skip the extra retries. First attachment,
+live reloads and guards with authentication replacement enabled keep their
+existing behavior. Recovery still requires the retained state to be
+available and authorized. Provide a resume hook and a fresh guard epoch,
+and allow time in `KeepFor` for the next retry and handshake.
 
 ## Repository contract
 
 The [repository API and command types](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/StateRepository.scala)
 are public in `spoonbill.state.ownership`. Adapter authors can implement
-and test a repository while the public service factory still takes
-`StateStorage`. The
+and test a repository and supply it to `PageStorage.remote`. The
 [pure Scala model](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/StorageMachine.scala)
 defines the observable outcomes. For example, when a write and a release
 overlap, the order in which the store commits them decides whether the
@@ -404,7 +511,8 @@ control calls, `RenderRepository` adds a check on the reservation or
 published page. `GuardedRepository` extends it with a read-only source
 observation. Use the values in `StorageProtocol` to encode commands and
 decode replies. Every client must agree on `limits`. Return the provisioned
-`storeId` on all clients. Only unguarded namespaces allow it to be absent.
+`storeId` on all clients. The low-level unguarded protocol allows an
+omitted id. `PageStorage.remote` requires it for every namespace.
 
 The store allocates increasing operation ids. The registration id becomes
 the lease epoch, the reserve id identifies the reservation, and the
@@ -429,6 +537,15 @@ two independent `GuardedRepository` clients and a shared clock that
 starts at zero. `at(millis)` sets absolute store time. A test can keep
 multiple stores open, so give each a distinct id. Release all resources
 in `withFixture`. Keep clock controls confined to disposable test stores.
+
+If the control client implements [`LeaseRetirement`](#graceful-remote-shutdown),
+return a `StorageConformance.RetiringStore` from `open`. Supply the control
+client for the same store and clock through `control`, then call
+`checkLeaseRetirement(open)` in the suite body. These optional laws cover
+exact epoch matching, pending commands, unfinished and published renders,
+retention deadlines, guarded and projected recovery, and repeated calls
+after a replacement registers. Test reply loss and races with real
+transactions separately.
 
 The laws see the replies of the clients you supply. They cannot tell
 which layer refused a projected payload. Verify that the client sends no
@@ -507,8 +624,8 @@ local service, which renews and releases without allocating receipts.
 
 Choose `Unguarded`, `Guarded` or `Projected` when provisioning a remote
 namespace. Check this policy on all six clients, including the path used
-to render the first HTTP response. Guarded clients also have to identify
-the same store. Only unguarded stores accept `Claim` and `Recover`.
+to render the first HTTP response. All six clients must identify the
+same store. Only unguarded stores accept `Claim` and `Recover`.
 The guard remains responsible for authorization. The repository enforces
 ordering and ownership among trusted servers.
 
@@ -579,7 +696,7 @@ service uses the same decisions directly so local publication and abort
 still work when no receipt slots remain.
 
 The [remote renderer](#remote-render-supervision) checks current eligibility
-around application work. The public service still uses the original factory.
+around application work.
 
 ### Retry, failure, cancellation, and cache rules
 
@@ -637,8 +754,7 @@ Constructing another cell from that receipt would bypass the queue and
 any pending uncertainty. Only the ownership package can construct the
 cell. Use the cell from `RemoteOwnership.View` for an application.
 Direct construction with just a lease or with no supervision is for
-testing the cell in isolation. The public
-factory still uses the existing storage implementation.
+testing the cell in isolation.
 
 The bootstrap and attached handles share the owner, revision, immutable
 bytes and write queue. The attached handle requires a readable root.
@@ -1036,8 +1152,9 @@ This keeps inline continuations on Future and Cats Effect 2 off the JDBC
 workers. Supply distinct asynchronous executors that explicitly reject
 excess work. Avoid policies that silently drop tasks or run them on the
 submitting thread. If the service executor rejects delivery, the global
-executor delivers the original outcome. Public service construction
-still uses the existing storage API.
+executor delivers the original outcome. Supply the clients to
+[`PageStorage.remote`](#managed-service-construction) to serve pages
+from this store.
 
 Cats Effect 3 and ZIO now run JDBC on the supplied pool instead of the
 runtime's blocking pool. Cancelling the asynchronous wait can finish
@@ -1064,7 +1181,8 @@ a server blocked sending results to a stalled client.
 
 The internal schema requires an epoch on rendering rows, the
 `spoonbill_state_render_v1` eligibility function, the
-`spoonbill_state_source_v1` observation function and the
+`spoonbill_state_source_v1` observation function, the
+`spoonbill_state_retire_v1` exact-epoch retirement function and the
 `spoonbill_state_admit_v3` admission function. For an
 earlier development installation, drain the old clients and provision a
 fresh schema and store id. There is no in-place upgrade for that prototype.
@@ -1321,8 +1439,8 @@ preserves repeated values for this bridge field. The store must validate
 the full decoded reference at first claim. Each later request needs the
 same reference as the live view. A reference grants no access on its own.
 
-**Rollout.** The public service accepts only requests without this field.
-The internal page store path requires exactly one valid reference. A
+**Rollout.** The default service accepts only requests without this field.
+The managed page store path requires exactly one valid reference. A
 protocol mismatch causes a reload on socket or poll and HTTP 410 on
 publish or transfer. Existing guard and origin checks still run first.
 Keep pre-upgrade servers that ignore the field out of the route for new
@@ -1361,7 +1479,7 @@ whole-document protocol. A future unguarded whole-document feature can use
 The private [service builder](../modules/spoonbill/src/main/scala/spoonbill/server/package.scala)
 accepts a page store owned by the host. This path requires an unguarded
 service with no separately configured storage. In [development mode](#development-mode-and-serialized-state)
-it uses the same configured page store. The public factory retains the old path.
+it uses the same configured page store. The default factory retains the old path.
 
 [SessionsService](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/SessionsService.scala)
 uses the configured session idle timeout for the fresh page lifetime.
@@ -1435,8 +1553,8 @@ host. A claim for a missing page uses the ordinary quota. It cannot
 consume the places reserved for renewal and release.
 
 The factory installs the timer, supervisors and routes before starting
-registration. Keep the handle immediately and wait for `registration`
-before advertising readiness. A request during registration fails closed.
+registration. Keep the handle immediately and wait for `started`, then
+check `isReady`. Page operations during registration fail closed.
 Close can stop a queued or blocked registration. The timer, worker pools
 and connection pools belong to the host. Keep them available for shutdown
 and drain outstanding calls before closing them.
@@ -1446,7 +1564,9 @@ or the reason the lease stopped. It can complete before application
 teardown. On either outcome the service stops renewing, revokes managers
 and signals all pending and published views independently. Start a new
 handle to replace a stopped service. An in-flight command can still commit.
-The store applies `Discard` to an abandoned owner when its epoch expires.
+On [graceful shutdown](#graceful-remote-shutdown), the store can settle
+the whole epoch. On expiry it applies the stored crash policy to each
+abandoned owner. Unguarded views use `Discard`.
 Fresh published pages keep their own deadlines and can reach another host.
 
 The ten-second setup timer takes a cancellation action before remote
@@ -1548,58 +1668,183 @@ The [standalone browser fixture](../modules/standalone/src/test/scala/spoonbill/
 closes the old handle on replacement and the final one on shutdown.
 
 The [standalone application](../modules/standalone/src/main/scala/spoonbill/standalone/SpoonbillApp.scala)
-can open a fresh handle for each run through its internal `openPages`
-factory. The public default still uses `spoonbillService(config)`.
-The application supplies the repository and maintenance timer. A call to
+uses `spoonbillService(config)` by default. Override `openPages` to transfer
+a fresh managed service to each run. For example, in a
+`SpoonbillApp[Future, Array[Byte], Int, Unit]` with a
+`PageStorage[Future, Int]` named `storage` and a host-supplied
+`ScheduledExecutorService` named `timer`, use
+
+```scala
+override protected def openPages(cfg: SpoonbillServiceConfig[Future, Int, Unit]) =
+  Some(storage.open(cfg, timer))
+```
+
+The host registers cleanup before waiting for `started`. Registration
+must succeed and the handle must be ready before binding. Readiness is
+checked again before announcing startup. A terminal storage failure
+stops the listener and fails the run. A temporary loss of readiness
+during local lease replacement does not end a running server.
+
+Use `runServer()` to obtain the server effect with its JVM shutdown
+hook. Cancelling a cancelable run releases the listener and closes the
+handle, including while registration is pending. Keep the timer and
+remote workers available until the run ends. On Cats Effect 2 and Monix,
+cancellation can return before a pending acquisition finishes releasing
+its resources. Keep the borrowed pools available through that cleanup. See
+[graceful remote shutdown](#graceful-remote-shutdown) for the limits of
+closing during registration.
+
+To share one service across listeners, open it outside the app, await
+startup and check readiness. A call to
 [`buildServer`](../modules/standalone/src/main/scala/spoonbill/standalone/standalone.scala)
 only borrows a service, so stopping one listener leaves other listeners
-free to use the same service.
+free to use the same service. The owner closes the handle and awaits
+`termination` after stopping dispatch on all listeners.
 
 The [standalone host](../modules/standalone/src/main/scala/spoonbill/standalone/StandaloneHost.scala)
 owns the handle, listener and JVM hook for one run. A failed start or
 cancelled run releases what it acquired in reverse order. A resource
 that arrives after cancellation releases itself, including on Cats
 Effect 2 and Monix where cancellation can race a masked acquisition.
-The hook and the application share one stop. Both wait for page retirement
-to start before waiting for graceful client disconnection. If the accept
-loop fails first, the application still stops renewal while requests drain.
+The hook and the application share one stop. For a managed run, shutdown
+rejects new HTTP requests and WebSocket upgrades on existing connections
+with HTTP 503. Requests already admitted can finish. Both callers wait
+for page service termination before graceful client disconnection.
+If the accept loop fails first, the application still stops renewal while
+requests drain. If a failed connection also interrupts the drain, the
+failure that triggered shutdown remains primary.
 A client can still delay graceful shutdown by keeping its connection open.
 
-`main` shuts down its default channel group on exit. The group has its
-own thread pool so closing it leaves the application executor available
-for pending view cleanup. A supplied channel group, the maintenance timer
-executor and the effect runtime remain their respective owners' responsibility.
+`SpoonbillApp.main` owns the JVM. After a failed start or run, including
+terminal page loss, it shuts down its default channel group, reports the
+error and exits with status 1. This allows a supervisor to restart the
+process even when an application worker is still running. With graceful
+shutdown, a client sending more requests can keep the connection open
+and delay exit indefinitely. The JVM can exit before a view even starts
+`onDestroy`. To give views time, register a JVM shutdown hook that waits
+for application cleanup signals up to a deadline. Keep the executors
+needed for cleanup available during that wait.
+
+In a shared JVM use `runServer()` and handle its result in the caller's
+effect. This also applies to tests and in-process launchers. Each evaluation
+keeps one non-daemon thread alive until the run succeeds, fails or is
+cancelled. A caller of `buildServer` owns the process lifetime and should
+wait for the listener's `awaitShutdown()` before returning from `main`.
+Close the channel group after the last run. The default group has its own thread
+pool so closing it leaves the application executor available for pending
+view cleanup. The host owns any supplied channel group, maintenance timer,
+storage workers and effect runtime. Shut down dedicated executors when
+their work finishes and leave shared pools available to other users.
 
 ### Akka HTTP and Pekko HTTP
 
-The private [Akka HTTP](../interop/akka/src/main/scala/spoonbill/akka/package.scala)
-and [Pekko HTTP](../interop/pekko/src/main/scala/spoonbill/pekko/package.scala)
-factories open one [managed service](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/ManagedHttpService.scala)
-per application. Its route builders share the same service for HTTP and
-WebSocket requests. An embedding host can lend those routes to several
-listeners. It closes the handle when the application stops. Unbinding a
-borrower leaves the registration and live views available to its peers.
-The public route factories retain the existing storage and construction
-behavior. Browser authentication providers keep their own lifetimes.
+Use [`managedAkkaHttpService`](../interop/akka/src/main/scala/spoonbill/akka/package.scala)
+or [`managedPekkoHttpService`](../interop/pekko/src/main/scala/spoonbill/pekko/package.scala)
+to open one [managed handle](../modules/spoonbill/src/main/scala/spoonbill/server/ManagedHttpRoutes.scala)
+per application. Pass the supplied configuration to `PageStorage.open`.
+The adapters preserve its executor and replace only the default reporter
+with actor logging. The existing `akkaHttpService` and `pekkoHttpService`
+factories keep their storage behavior. BrowserAuth owns its own storage.
 
-The [simple Akka app](../interop/akka/src/main/scala/spoonbill/akka/SimpleAkkaHttpSpoonbillApp.scala)
-and [simple Pekko app](../interop/pekko/src/main/scala/spoonbill/pekko/SimplePekkoHttpSpoonbillApp.scala)
-can take ownership of a fresh handle through `openManagedService`.
-They register a coordinated shutdown task before binding. Failed startup
-releases the registration before reporting the error. Shutdown during
-startup refuses publication and terminates any late listener. The actor
-system termination callback also releases the pages if coordinated
-shutdown was skipped.
+In a [simple Akka app](../interop/akka/src/main/scala/spoonbill/akka/SimpleAkkaHttpSpoonbillApp.scala)
+return a fresh handle from `service`. This example assumes the state
+codecs are in scope and uses a configuration `cfg` with a matching
+`PageStorage` named `storage`. This run owns
+`timer` (a `ScheduledExecutorService`) and `workerPools` (a
+`Seq[ExecutorService]` of storage workers, empty for local storage).
 
-During the service unbind phase, the host stops accepting WebSocket
-handoffs and retires the pages. It asks the HTTP binding to terminate
-with a three-second deadline. Upgraded streams can outlive that binding,
-so the task also waits for attached streams to end, subject to the actor
-system's phase timeout. A late upgrade releases its prepared response.
-Stream completion does not guarantee completion of application finalizers.
-Keep the application executor and effect runtime available for that work.
-The managed factories preserve the configuration's executor when they
-install the actor logging reporter.
+```scala
+import scala.concurrent.ExecutionContext
+import spoonbill.akka.{AkkaHttpService, managedAkkaHttpService}
+import spoonbill.server.ManagedHttpRoutes
+
+private given ExecutionContext = actorSystem.dispatcher
+
+def service: ManagedHttpRoutes[AkkaHttpService] = {
+  def stopExecutors(): Unit = {
+    timer.shutdown()
+    workerPools.foreach(_.shutdown())
+  }
+  val pages = try managedAkkaHttpService(cfg)(storage.open(_, timer))
+  catch {
+    case scala.util.control.NonFatal(error) =>
+      stopExecutors()
+      throw error
+  }
+  pages.termination.onComplete(_ => stopExecutors())(ExecutionContext.global)
+  pages
+}
+```
+
+In a [simple Pekko app](../interop/pekko/src/main/scala/spoonbill/pekko/SimplePekkoHttpSpoonbillApp.scala)
+use `managedPekkoHttpService` and `ManagedHttpRoutes[PekkoHttpService]`.
+Use `main` or the protected `bind(host, port)` to give the app ownership
+of that run. Calling `service` again can open another registration.
+
+Existing apps returning route functions still run. Scala 3 can infer
+the new union type for an unannotated `service` even on a concrete app.
+If callers use `MyApp.service(httpConfig)`, declare
+`val service: AkkaHttpService = akkaHttpService(cfg)` or
+`val service: PekkoHttpService = pekkoHttpService(cfg)`. Callers using
+the abstract app type must handle both a route function and a managed handle.
+
+The [host](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/ManagedHttpService.scala)
+installs shutdown before waiting for registration. It checks readiness
+before binding and before returning the listener. Failed startup waits
+for page retirement and preserves the startup error. Shutdown can
+interrupt pending registration and terminates any late listener.
+Terminal page loss stops the listener and the app's default actor
+system. A supplied system stays up. The example uses an executor
+independent of the actor system to start graceful shutdown of the
+dedicated pools. Leave shared pools to their owner until all users finish.
+
+Spoonbill's scheduler uses daemon threads. A pending timer alone cannot
+keep the JVM alive. A storage worker waiting for a database reply can
+still outlive shutdown. Set database timeouts and monitor the listener.
+
+For a supervised JVM dedicated to one simple app **using its default
+actor system**, you can have coordinated shutdown exit the JVM with a
+failure status. Put the following in `application.conf`. For Pekko use
+`pekko.coordinated-shutdown` instead.
+
+```hocon
+akka.coordinated-shutdown {
+  exit-jvm = on
+  exit-code = 1
+}
+```
+
+With these settings, terminal page loss, a failed start and even a
+programmatic stop can trigger a supervisor restart. Leave `exit-jvm`
+off for in-process tests, shared JVMs and apps that supply an actor
+system. A simple app with a supplied system terminates its unused
+default system during startup. Enabling JVM exit there can end the
+process before the listener binds.
+
+During coordinated shutdown the service unbind task starts page retirement
+and asks the HTTP binding to terminate with a three-second deadline. It
+waits for retirement and attached WebSocket streams, which can outlive
+the binding. An earlier page loss remains visible on `termination` and
+does not fail a later unbind task. The task reports new retirement or
+drain failures. The actor system's phase timeout still applies. If coordinated
+shutdown is disabled, system termination only initiates cleanup. Keep
+the timer and workers available through the handle's `termination` and
+the effect runtime available for any remaining application finalizers.
+After SIGTERM or a configured JVM exit, the process can end before a
+view runs `onDestroy`. To give views time to finish, register a task
+in `before-actor-system-terminate` that waits for the application's own
+cleanup signals up to a deadline. A blocked storage call can outlast
+that wait. Avoid relying on `onDestroy` for guaranteed cleanup.
+The [limits on closing during registration](#graceful-remote-shutdown) apply.
+
+An embedding host can open the same handle directly. Install cleanup
+before waiting for `started`, check `isReady`, observe `termination` and
+lend `handle.routes(httpConfig)` to each listener. Unbinding one listener
+leaves the registration and live views available to the others. Close
+the handle when the application stops. While registration is pending,
+during a temporary loss of readiness or after close, the routes return
+HTTP 503 for new requests and WebSocket upgrades. A late handoff
+releases its prepared response.
 
 ### ZIO HTTP
 
@@ -1777,7 +2022,7 @@ For example, the new parent might put a search box where an editor was.
 Both components can use the same address and both can decode a string.
 The search box must never receive the editor's text.
 
-With full state, the internal guarded service restores the committed root
+With full state, the managed guarded service restores the committed root
 for `Retained` or builds a fresh one for `Reconstructed`. With a projection
 it always builds a fresh root. All modes start **every child** from its
 initial value or loader when acquiring a retained page.
@@ -1789,7 +2034,7 @@ the retained snapshot intact. Once storage recovery commits, a later
 setup failure cannot bring back the discarded children.
 
 This rule applies to a new guarded owner. A short unguarded transport
-break keeps the live component tree and its state. The public factory,
+break keeps the live component tree and its state. The default factory,
 key-only storage and BrowserAuth snapshot policies remain unchanged.
 
 ## Invariants and representative model traces
@@ -1871,7 +2116,7 @@ consume the retained-view allowance.
 
 ### Development mode and serialized state
 
-The internal page stores keep state in memory even when `spoonbill.dev=true`.
+Managed pages keep using their configured store even when `spoonbill.dev=true`.
 The flag still refreshes stylesheets on attachment. A saved render indexed
 by session cannot identify a store, generation or acknowledged browser
 revision. Using that render could install handlers for a different document.
@@ -2030,6 +2275,9 @@ carry a reservation through HTML and decoding to a second store client.
 Separate browser tests check the request URLs. The key-only service tests
 verify that a reference cannot steal a fresh page or join an existing view.
 
+The [public API tests](../modules/spoonbill/src/test/scala/sessionconsumer/PageStorageSpec.scala)
+open two hosts from an application's package, check the namespace and
+codec policy, and verify that shutdown leaves the borrowed timer usable.
 The [unguarded service cases](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/PageStoreServiceSpec.scala)
 exercise two servers, setup timeout, blocked teardown, lease replacement,
 reuse of one session key and shutdown during setup and delivery.
@@ -2050,19 +2298,26 @@ a socket open must reload the current route once with a new render reference
 and a working click handler.
 
 The [standalone cases](../modules/standalone/src/test/scala/spoonbill/standalone/StandaloneHostSpec.scala)
-reuse a single registration slot while a client is still draining and cover
-failure before and after bind, including shutdown during hook installation.
+cover delayed startup and retirement, failure before and after bind,
+shutdown during hook installation and dispatch on a persistent connection.
+The [external application](../modules/standalone/src/test/scala/sessionconsumer/StandalonePageStorageSpec.scala)
+reuses the only registration after a failed bind and shares one service
+across two listeners.
 The [cancellation case](../modules/standalone/src/test/scala/spoonbill/standalone/StandaloneHostCancellationSpec.scala)
-runs one Cats Effect program twice and rebinds its port after each stop.
+cancels pending registration, runs one Cats Effect program twice and
+rebinds its port after each stop.
 The [listener tests](../modules/http/src/test/scala/spoonbill/http/io/ServerSocketLifecycleSpec.scala)
 check failed bind cleanup, a rejected accept loop and graceful handler drain.
 
 The [actor HTTP contract](../misc/reactive-streams-tests/ActorHttpHostContract.scala)
 renders a page on one listener, stops it, and attaches on the other by
 long polling or WebSocket. Both runtimes must retire the live view during
-shutdown and release a registration on bind failure. The [binding tests](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/ManagedHttpServiceSpec.scala)
-control late completion, failed cleanup and concurrent shutdown with
-promises, including a listener returned by a page cleanup callback.
+shutdown, reject requests on stopped routes and release a registration
+on bind failure. The [Akka](../interop/akka/src/test/scala/AkkaHttpHostSpec.scala)
+and [Pekko](../interop/pekko/src/test/scala/PekkoHttpHostSpec.scala) applications
+also exercise public storage with a shared actor system. The [binding tests](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/ManagedHttpServiceSpec.scala)
+control registration, stale readiness, delayed retirement, terminal loss
+and concurrent shutdown, including a listener returned by a cleanup callback.
 
 The [ZIO HTTP listener tests](../interop/zio-http/src/test/scala/spoonbill/zio/http/ZioHttpPageHostSpec.scala)
 share a registration across two loopback listeners for each transport.

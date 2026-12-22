@@ -116,6 +116,26 @@ class SessionsServiceSpec extends AnyFlatSpec with Matchers {
     finally fixture.close()
   }
 
+  "Managed page storage" should "leave presentation ownership with the browser coordinator" in withAnonymous { f =>
+    import spoonbill.server.PageStorage
+    import spoonbill.state.ownership.StorageProtocol.{Limits, Millis, Namespace}
+
+    f.seed("/help")
+    val timer = new java.util.concurrent.ScheduledThreadPoolExecutor(1)
+    try {
+      for (mode <- Namespace.values) {
+        val limits = Limits(Millis(60000), Millis(30000), Millis(1000), Millis(1000),
+          1, 2, 2, 16, 4, 4096, namespace = mode)
+        val storage = PageStorage.inMemory[Future, String](limits, Millis(10000), 2)
+        intercept[IllegalArgumentException](storage.open(f.config, timer))
+        timer.getQueue.isEmpty shouldBe true
+      }
+      val attached = f.attach("/help")
+      try f.state shouldBe "help:loaded:http"
+      finally await(attached.release())
+    } finally timer.shutdownNow()
+  }
+
   "createAppIfNeeded" should "tell a session without a stored state to reload" in {
     val config = SpoonbillServiceConfig[Future, String, Any](
       stateLoader = StateLoader.default[Future, String]("initial-state")

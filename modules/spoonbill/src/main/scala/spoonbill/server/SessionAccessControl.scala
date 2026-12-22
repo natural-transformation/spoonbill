@@ -15,9 +15,10 @@ trait SessionAccessControl[F[_], S] {
 
   /**
    * Optional durable registration of the server-generated bootstrap before the
-   * HTTP response can direct its first socket to another serving node. With
-   * `SessionMode.CustomGuard`, a page that is registered keeps its stored state
-   * on this server until it connects here: this server does not expire it.
+   * HTTP response can direct its first socket to another serving node.
+   * The default custom-guard bootstrap store keeps registered pages until
+   * they connect here. With `PageStorage`, the shared store still enforces
+   * the fresh page deadline after registration.
    */
   def prepareHttp(qsid: Qsid, request: Request.Head, state: S): Option[F[Unit]] = None
   def open(qsid: Qsid, request: Request.Head, connectionId: ConnectionId): F[SessionGuard[F, S]]

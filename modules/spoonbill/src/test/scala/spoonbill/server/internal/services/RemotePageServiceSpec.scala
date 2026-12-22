@@ -3,24 +3,27 @@ package spoonbill.server.internal.services
 import avocet.dsl.*
 import avocet.dsl.html.*
 import java.util.UUID
-import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
+import java.util.concurrent.{LinkedBlockingQueue, RejectedExecutionException, ScheduledThreadPoolExecutor, TimeUnit, TimeoutException}
 import java.util.concurrent.atomic.AtomicInteger
+import org.scalatest.concurrent.Eventually
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+import org.scalatest.time.{Seconds, Span}
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 import scala.util.Using
 import spoonbill.{Extension, Qsid}
 import spoonbill.effect.{Queue, Scheduler}
 import spoonbill.internal.TimerTestSupport.{Reports, Worker}
-import spoonbill.server.{SessionMode, SpoonbillServiceConfig}
+import spoonbill.server.{PageStorage, SessionMode, SpoonbillServiceConfig}
 import spoonbill.state.StateStorage
 import spoonbill.state.javaSerialization.*
-import spoonbill.state.ownership.{InMemoryLease, InMemoryPageStore, PageStore, RemotePageStore, RemoteServiceFixture, StateRepository}
+import spoonbill.state.ownership.{InMemoryLease, InMemoryPageStore, LeaseRetirement, PageStore, RemotePageStore, RemoteServiceFixture, StateRepository}
 import spoonbill.state.ownership.StorageProtocol.*
 import spoonbill.web.{PathAndQuery, Request}
 
-final class RemotePageServiceSpec extends AnyFlatSpec with Matchers {
+final class RemotePageServiceSpec extends AnyFlatSpec with Matchers with Eventually {
   private def await[A](future: Future[A]): A = Await.result(future, 10.seconds)
   private def withFixture(test: RemoteServiceFixture => Unit): Unit = {
     val f = new RemoteServiceFixture
@@ -38,9 +41,15 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers {
 
   private final class Notifications extends ExecutionContext {
     private val pending = new LinkedBlockingQueue[Runnable]()
-    def execute(task: Runnable): Unit = { pending.add(task); () }
+    @volatile var stopped = false
+    def execute(task: Runnable): Unit = {
+      if (stopped) throw new RejectedExecutionException("worker stopped")
+      pending.add(task)
+      ()
+    }
     def reportFailure(error: Throwable): Unit = throw error
-    def one(): Unit = Option(pending.poll(10, TimeUnit.SECONDS)).getOrElse(fail("No notification")).run()
+    def take(): Runnable = Option(pending.poll(10, TimeUnit.SECONDS)).getOrElse(fail("No task"))
+    def one(): Unit = take().run()
     def drain(): Unit = while (!pending.isEmpty) pending.remove().run()
     def deliver(): Unit = { one(); drain() }
   }
@@ -133,23 +142,186 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers {
   it should "preserve a registration refusal even if the worker fails immediately" in withFixture { f =>
     val error = new IllegalStateException("registration refused")
     val refusing = ExecutionContext.fromExecutor(_ => throw error)
-    val host = f.keep(ManagedPageService.openRemote(config, f.clients, f.workers.copy(control = refusing),
-      f.settings, f.timer))
+    val reports = new Reports
+    val base = config
+    val host = f.keep(ManagedPageService.openRemote(base.copy(reporter = reports)(base.executionContext),
+      f.clients, f.workers.copy(control = refusing), f.settings, f.timer,
+      retire = Some(_ => fail("No epoch to retire"))))
     await(host.registration.failed) should be theSameInstanceAs error
     await(host.termination.failed) should be theSameInstanceAs error
+    eventually(timeout(Span(5, Seconds))) {
+      reports.errors shouldBe Vector("Remote page service stopped" -> error)
+    }
+  }
+
+  it should "cancel public startup before the registration worker runs" in withFixture { f =>
+    val control = new Worker
+    val workers = f.workers.copy(control = control)
+    val retirements = new AtomicInteger()
+    val identified = new f.Repository with LeaseRetirement {
+      override def storeId = f.client.storeId
+      def retire(lease: Lease): Unit = { retirements.incrementAndGet(); () }
+    }
+    val clients = RemotePageStore.Clients[Future](identified, identified, identified, identified, identified, f.client)
+    intercept[IllegalArgumentException] {
+      PageStorage.remote[Future, Int](clients.copy(cleanup = new f.Repository), workers, f.settings)
+    }
+    val storage = PageStorage.remote[Future, Int](clients, workers, f.settings)
+    val timer = new ScheduledThreadPoolExecutor(1)
+    timer.setRemoveOnCancelPolicy(true)
+    try {
+      val host = f.keep(storage.open(config, timer))
+      control.pending shouldBe 1
+      host.started.isCompleted shouldBe false
+      host.isReady shouldBe false
+      host.close()
+      await(host.termination)
+      intercept[StateRepository.Rejected](await(host.started)).reason shouldBe Rejection.Lost
+      control.drain()
+      retirements.get() shouldBe 0
+      host.isReady shouldBe false
+      timer.getQueue.isEmpty shouldBe true
+      timer.isShutdown shouldBe false
+    } finally timer.shutdownNow()
+  }
+
+  private final class RetiringHost(f: RemoteServiceFixture, failures: List[Throwable] = Nil) {
+    val control = new Notifications
+    val deadline = Promise[(Long, Runnable)]()
+    val attempts = new LinkedBlockingQueue[Lease]()
+    private val grant = Promise[Lease]()
+    // Keep renewal dormant and let the test deliver the one-shot deadline.
+    val timer = new ScheduledThreadPoolExecutor(1) {
+      override def scheduleWithFixedDelay(task: Runnable, initial: Long, delay: Long, unit: TimeUnit) =
+        super.scheduleWithFixedDelay(task, 1, 1, TimeUnit.DAYS)
+      override def schedule(task: Runnable, delay: Long, unit: TimeUnit) = {
+        deadline.success(unit.toMillis(delay) -> task)
+        super.schedule(task, 1, TimeUnit.DAYS)
+      }
+    }
+    timer.setRemoveOnCancelPolicy(true)
+    f.keep(new AutoCloseable { def close(): Unit = { timer.shutdownNow(); () } })
+    private val backend = new f.Repository with LeaseRetirement {
+      override def storeId = f.client.storeId
+      override def commit(id: OperationId): Result = {
+        val result = super.commit(id)
+        result match {
+          case Result.Registered(lease) => grant.success(lease)
+          case _ => ()
+        }
+        result
+      }
+      def retire(lease: Lease): Unit = {
+        attempts.add(lease)
+        failures.lift(attempts.size() - 1).foreach(error => throw error)
+      }
+    }
+    private val other = new f.Repository { override def storeId = f.client.storeId }
+    private val clients = RemotePageStore.Clients[Future](backend, other, other, other, other, f.client)
+    private val storage = PageStorage.remote[Future, Int](clients, f.workers.copy(control = control), f.settings)
+    val reports = new Reports
+    private val base = config
+    val host = f.keep(storage.open(base.copy(reporter = reports)(base.executionContext), timer))
+    control.one()
+    await(host.started)
+    val lease = await(grant.future)
+
+    def reportedOnce(error: Throwable): Unit = eventually(timeout(Span(5, Seconds))) {
+      reports.errors shouldBe Vector("Remote lease retirement failed" -> error)
+    }
+  }
+
+  it should "fence requests immediately and retire the confirmed epoch once across concurrent closes" in withFixture { f =>
+    import spoonbill.data.Bytes
+    import spoonbill.effect.Stream
+
+    val h = new RetiringHost(f)
+    val first = Future(h.host.close())(f.workers.acquire)
+    h.host.close()
+    await(first)
+    val retire = h.control.take()
+    h.host.isReady shouldBe false
+    val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, Stream.empty[Future, Bytes])
+    intercept[StateRepository.Rejected](await(h.host.service.http(request))).reason shouldBe Rejection.Lost
+    h.attempts.isEmpty shouldBe true
+    h.host.termination.isCompleted shouldBe false
+    retire.run()
+    await(h.host.termination)
+    h.host.close()
+    h.control.drain()
+    h.attempts.asScala.toList shouldBe List(h.lease)
+    h.timer.getQueue.isEmpty shouldBe true
+  }
+
+  for (success <- List(true, false)) {
+    it should s"retry only the same retirement and expose its result through termination (success=$success)" in withFixture { f =>
+      val last = new IllegalStateException("retirement failed")
+      val failures = new IllegalStateException("lost reply") :: Option.unless(success)(last).toList
+      val h = new RetiringHost(f, failures)
+      h.host.close()
+      h.control.one()
+      if (success) {
+        await(h.host.termination)
+        h.reports.errors shouldBe empty
+      } else {
+        await(h.host.termination.failed) should be theSameInstanceAs last
+        h.reportedOnce(last)
+      }
+      h.attempts.asScala.toList shouldBe List(h.lease, h.lease)
+      h.timer.getQueue.isEmpty shouldBe true
+    }
+  }
+
+  it should "time out a queued retirement without sending it when the control worker resumes" in withFixture { f =>
+    val h = new RetiringHost(f)
+    h.host.close()
+    val queued = h.control.take()
+    val (delay, expire) = await(h.deadline.future)
+    delay shouldBe f.settings.ownership.releaseWithin.value
+    h.host.termination.isCompleted shouldBe false
+    expire.run()
+    val error = await(h.host.termination.failed)
+    error shouldBe a[TimeoutException]
+    queued.run()
+    h.attempts.isEmpty shouldBe true
+    h.reportedOnce(error)
+  }
+
+  for (stop <- List("timer", "control worker")) {
+    it should s"report one retirement failure when the $stop rejects dispatch even if reporting throws" in withFixture { f =>
+      val h = new RetiringHost(f)
+      h.reports.failing = true
+      if (stop == "timer") h.timer.shutdown() else h.control.stopped = true
+      h.host.close()
+      h.host.close()
+      val error = await(h.host.termination.failed)
+      error shouldBe a[RejectedExecutionException]
+      h.attempts.isEmpty shouldBe true
+      h.reportedOnce(error)
+    }
+  }
+
+  it should "check the current deadline even after successful startup without a timer tick" in withFixture { f =>
+    val host = f.open(config)
+    await(host.started)
+    host.isReady shouldBe true
+    f.now = f.client.limits.leaseFor.value - f.settings.lease.margin.value
+    host.isReady shouldBe false
+    intercept[StateRepository.Rejected](await(host.termination)).reason shouldBe Rejection.Lost
+    await(host.started)
   }
 
   it should "reject a shared receipt window before scheduling registration" in {
     Using.resource(new RemoteServiceFixture(renewals = 0, releases = 0)) { f =>
       val error = intercept[IllegalArgumentException](f.open(config))
-      error.getMessage should include("renewal receipts")
+      error.getMessage should include("at least 22 renewal receipts")
     }
   }
 
   it should "require two release receipts per view up to the host's own limit" in {
     Using.resource(new RemoteServiceFixture(releases = 7)) { f =>
       val error = intercept[IllegalArgumentException](f.open(config))
-      error.getMessage should include("release receipts")
+      error.getMessage should include("at least 8 release receipts")
     }
     Using.resource(new RemoteServiceFixture(releases = 6)) { f =>
       // The store allows four views, but this host only needs room for three.
@@ -165,7 +337,7 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers {
     }
     // Two hosts, 24 slots. A 10 s window spans 12 ticks at 909 ms,
     // and 11 ticks at 910 ms, plus a request already in flight.
-    intercept[IllegalArgumentException](open(909))
+    intercept[IllegalArgumentException](open(909)).getMessage should include("at least 26 renewal receipts")
     await(open(910).registration)
   }
 
