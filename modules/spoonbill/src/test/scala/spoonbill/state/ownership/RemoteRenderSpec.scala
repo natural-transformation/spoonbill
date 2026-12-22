@@ -481,6 +481,20 @@ final class RemoteRenderSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "count each reservation refused by a full store on the same service" in {
+    val f = new Fixture
+    (1 to limits.unclaimed).foreach(i => f.freshPage(s"full-$i"))
+    val render = f.open()
+    for (expected <- List(1L, 2L)) {
+      val result = f.rendered(render)
+      f.primary.run()
+      await(result) shouldBe Left(Rejection.Capacity)
+      StorageCounts.read(f.lease.metrics) shouldBe StorageCounts(capacity = expected)
+    }
+    f.in.commits.distinct should have size 2
+    f.lease.close()
+  }
+
   for (cancelFirst <- List(false, true)) {
     it should s"count a full store once when the render deadline races its reply (cancel first=$cancelFirst)" in {
       val f = new Fixture
