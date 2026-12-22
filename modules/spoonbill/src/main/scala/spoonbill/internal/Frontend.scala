@@ -1222,8 +1222,14 @@ final class Frontend[F[_]: Effect](
       }
     }.flatMap(_ => close())
       .recoverF { case error =>
-        queues.foreach(_.failUnsafe(error))
-        close().flatMap(_ => Effect[F].fail(error))
+        // The input loop reports this failure. Preserve it for DOM and
+        // history readers, but stop the private client loop without asking
+        // its own error handler to report the same failure again.
+        queues.last.unsafeClose()
+        queues.init.foreach(_.failUnsafe(error))
+        close().recover { case NonFatal(cleanup) =>
+          if (cleanup ne error) error.addSuppressed(cleanup)
+        }.flatMap(_ => Effect[F].fail(error))
       }
       .runAsyncForget
   }

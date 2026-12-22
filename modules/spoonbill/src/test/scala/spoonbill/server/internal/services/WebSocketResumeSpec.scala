@@ -40,7 +40,12 @@ class WebSocketResumeSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  "An unguarded WebSocket" should "continue the same view and replay only its unconfirmed suffix" in {
+  // Development mode inserts a CSS reload before the event registration
+  // frame. Keep the exact replay sequence independent of concurrent suites.
+  private def withoutDevMode[A](test: => A): A =
+    spoonbill.SystemPropertyFixture.withSystemProperty("spoonbill.dev", "false")(test)
+
+  "An unguarded WebSocket" should "continue the same view and replay only its unconfirmed suffix" in withoutDevMode {
     val server = new Server()
     import server.*
     val first = new Socket(1, 0)

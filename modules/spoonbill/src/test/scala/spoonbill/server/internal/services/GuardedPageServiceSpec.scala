@@ -315,32 +315,54 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  it should "refuse transitions quietly while remote shutdown is queued" in {
+  private val heartbeat = """[6,"0:x"]"""
+
+  private final class RemoteHost(f: RemoteServiceFixture) extends Access {
+    val shutdown = new Worker
+    val pages = f.keep(RemotePageStore.open(f.clients, f.workers, f.settings, f.timer, reports,
+      nanoTime = () => f.now.millis.toNanos, guarded = true, notifications = shutdown)(identity))
+    await(pages.registration)
+    val ref = await(pages.renderLoaded(qsid.viewKey, Millis(30000))(Future.successful(7))(
+      (page, _) => Future.successful(page))).toOption.get
+    val service = new SessionsService(config, new PageService(config),
+      guardedPages = Some(new ManagedPageService.GuardedPages(pages, Retention.Discard)))
+    val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
+    val input = Queue[Future, String]()
+    val attached = await(service.createAppIfNeeded(qsid, request, input.stream,
+      reference = Some(ref))).asInstanceOf[SessionStart.Attached[Future]]
+  }
+
+  private def withRemoteHost(check: RemoteHost => Unit): Unit =
     scala.util.Using.resource(new RemoteServiceFixture(namespace = Namespace.Guarded)) { f =>
-      val guard = new Access
-      val shutdown = new Worker
-      val pages = f.keep(RemotePageStore.open(f.clients, f.workers, f.settings, f.timer, guard.reports,
-        nanoTime = () => f.now.millis.toNanos, guarded = true, notifications = shutdown)(identity))
-      await(pages.registration)
-      val ref = await(pages.renderLoaded(qsid.viewKey, Millis(30000))(Future.successful(7))(
-        (page, _) => Future.successful(page))).toOption.get
-      val service = new SessionsService(guard.config, new PageService(guard.config),
-        guardedPages = Some(new ManagedPageService.GuardedPages(pages, Retention.Discard)))
-      val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
-      val attached = await(service.createAppIfNeeded(qsid, request, Queue[Future, String]().stream,
-        reference = Some(ref))).asInstanceOf[SessionStart.Attached[Future]]
-      try {
-        val browser = await(service.getApp(qsid)).get.topLevelComponentInstance.browserAccess
-        pages.close()
-        await(pages.termination)
-        await(browser.transition(_ + 1))
-        // The forced turn waits behind the ordinary one, and its caller still sees the refusal.
-        intercept[StateRepository.Rejected](await(browser.transitionForce(_ + 1))).reason shouldBe Rejection.Lost
-        guard.closes.get() shouldBe 0
-      } finally await(attached.release())
-      guard.closes.get() shouldBe 1
-      guard.reports.errors shouldBe empty
+      val host = new RemoteHost(f)
+      try check(host) finally await(host.attached.release())
+      host.closes.get() shouldBe 1
+      host.reports.errors shouldBe empty
     }
+
+  it should "refuse transitions quietly while remote shutdown is queued" in withRemoteHost { host =>
+    import host.*
+    val browser = await(service.getApp(qsid)).get.topLevelComponentInstance.browserAccess
+    pages.close()
+    await(pages.termination)
+    await(browser.transition(_ + 1))
+    // The forced turn waits behind the ordinary one, and its caller still sees the refusal.
+    intercept[StateRepository.Rejected](await(browser.transitionForce(_ + 1))).reason shouldBe Rejection.Lost
+    closes.get() shouldBe 0
+  }
+
+  it should "retire quietly on a heartbeat while remote shutdown is queued" in withRemoteHost { host =>
+    import host.*
+    await(input.enqueue(heartbeat))
+    await(attached.outgoing.collect { case "[16]" => () }.pull()) shouldBe Some(())
+    pages.close()
+    await(pages.termination)
+    closes.get() shouldBe 0
+    await(input.enqueue(heartbeat))
+    // The heartbeat must retire the view without the queued shutdown notification.
+    await(input.cancelSignal)
+    await(closed.future)
+    shutdown.drain()
   }
 
   it should "preserve a guarded read failure unrelated to lease loss" in withHost() { host =>
@@ -744,20 +766,70 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
     drainAndAwait(live.release())
   }
 
-  it should "retire on an incoming heartbeat at lease expiry without pulling output" in withHost() { host =>
+  for (ending <- List("lease expiry", "host close")) {
+    it should s"retire quietly on a heartbeat after $ending without another output pull" in withHost() { host =>
+      import host.*
+      val live = attach()
+      drainAndAwait(live.outgoing.pull()).map(_.replace(" ", "")) shouldBe Some("[17]")
+      // Heartbeats need no state read or user callback and cannot fail a
+      // separate guard check. The same input keeps a live connection open.
+      drainAndAwait(input.enqueue(heartbeat))
+      drainAndAwait(live.outgoing.collect { case "[16]" => () }.pull()) shouldBe Some(())
+      if (ending == "lease expiry") clock.now = limits.leaseFor.value
+      else pages.close()
+      closes.get() shouldBe 0
+      drainAndAwait(input.enqueue(heartbeat))
+      closes.get() shouldBe 1
+      await(input.cancelSignal)
+      await(service.getApp(qsid)) shouldBe None
+      time.activeTimers shouldBe 0
+      shutdown.drain()
+      drainAndAwait(live.release())
+      reports.errors shouldBe empty
+    }
+  }
+
+  it should "report a malformed guarded frame once and retire the view" in withHost() { host =>
     import host.*
     val live = attach()
-    drainAndAwait(live.outgoing.pull()).map(_.replace(" ", "")) shouldBe Some("[17]")
-    // Heartbeats need no state read or user callback and cannot fail a
-    // separate guard check. The same input keeps a live connection open.
-    val heartbeat = """[6,"0"]"""
-    drainAndAwait(input.enqueue(heartbeat))
-    closes.get() shouldBe 0
-    clock.now = limits.leaseFor.value
-    drainAndAwait(input.enqueue(heartbeat))
+    drainAndAwait(input.enqueue("not a frame"))
+    await(input.cancelSignal)
     closes.get() shouldBe 1
-    await(service.getApp(qsid)) shouldBe None
-    time.activeTimers shouldBe 0
+    drainAndAwait(live.release())
+    reports.errors.map(_._1) shouldBe Vector("Unhandled error")
+    reports.errors.head._2.getMessage shouldBe "Invalid protocol frame"
+  }
+
+  it should "preserve a denial from the transport while the owner is live" in withHost() { host =>
+    import host.*
+    val live = attach()
+    val denied = new SessionAccessDenied
+    drainAndAwait(input.fail(denied))
+    await(input.cancelSignal)
+    closes.get() shouldBe 1
+    drainAndAwait(live.release())
+    reports.errors shouldBe Vector("Unhandled error" -> denied)
+  }
+
+  it should "preserve a denial from rearming the idle timer after a live owner check" in {
+    val timers = new LongPollingFixture.ManualTime(new Worker)
+    val denied = new SessionAccessDenied
+    var refuse = false
+    val idle = new SessionsService.IdleTiming[Future] {
+      export timers.idle.scheduleOnce
+      def unsafeScheduleOnce(delay: FiniteDuration)(job: => Future[Unit]): Scheduler.JobHandler[Future, Unit] =
+        if (refuse) throw denied else timers.idle.unsafeScheduleOnce(delay)(job)
+    }
+    withHost(idle = Some(idle)) { host =>
+      import host.*
+      val live = attach()
+      refuse = true
+      drainAndAwait(input.enqueue(heartbeat))
+      await(input.cancelSignal)
+      drainAndAwait(live.release())
+      timers.activeTimers shouldBe 0
+      reports.errors shouldBe Vector("Unhandled error" -> denied)
+    }
   }
 
   it should "release the page on setup expiry while connected is still waiting" in withHost() { host =>

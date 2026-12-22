@@ -7,11 +7,60 @@ import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.effect.{Effect, Hub, Queue, Reporter, Stream, StreamSortOverflowException}
 import spoonbill.effect.syntax.*
+import spoonbill.server.SessionAccessDenied
 
 final class FrontendRoutingOverflowSpec extends AnyFlatSpec with Matchers {
   private given Effect[Future]              = Effect.futureEffect
   private given ExecutionContext            = ExecutionContext.parasitic
   private def await[A](value: Future[A]): A = Await.result(value, 3.seconds)
+
+  "Guarded routing" should "report a full event queue once and fail both event streams with the denial" in {
+    val reports = new TimerTestSupport.Reports
+    given Reporter = reports
+    val input = Queue[Future, String]()
+    val frontend = new Frontend[Future](input.stream, None, authorize = Some(() => Future.unit))
+    val history = frontend.browserHistoryMessages.pull()
+    for (_ <- 0 until 128) await(input.enqueue("""[0,"0:1:click"]"""))
+    frontend.interactionIsLive shouldBe true
+    await(input.enqueue("""[0,"0:1:click"]"""))
+    val error = await(history.failed)
+    error shouldBe a[SessionAccessDenied]
+    await(frontend.domEventMessages.pull().failed) should be theSameInstanceAs error
+    await(input.cancelSignal)
+    await(frontend.outgoingMessages.pull()) shouldBe None
+    reports.errors shouldBe Vector("Unhandled error" -> error)
+  }
+
+  it should "preserve a malformed frame error when input cancellation also fails" in {
+    val reports = new TimerTestSupport.Reports
+    given Reporter = reports
+    val input = Queue[Future, String]()
+    val cleanup = new IllegalStateException("cancel failed")
+    val source = new Stream[Future, String] {
+      def pull() = input.stream.pull()
+      def cancel() = input.stream.cancel().flatMap(_ => Future.failed(cleanup))
+    }
+    val frontend = new Frontend[Future](source, None, authorize = Some(() => Future.unit))
+    await(input.enqueue("not a frame"))
+    await(input.cancelSignal)
+    val error = await(frontend.domEventMessages.pull().failed)
+    error.getMessage shouldBe "Invalid protocol frame"
+    await(frontend.browserHistoryMessages.pull().failed) should be theSameInstanceAs error
+    reports.errors shouldBe Vector("Unhandled error" -> error)
+    error.getSuppressed.toList shouldBe List(cleanup)
+  }
+
+  it should "still report a failure in the client message handler" in {
+    val reports = new TimerTestSupport.Reports
+    given Reporter = reports
+    val input = Queue[Future, String]()
+    val frontend = new Frontend[Future](input.stream, None, authorize = Some(() => Future.unit))
+    await(input.enqueue("[99]"))
+    await(input.cancelSignal)
+    frontend.interactionIsLive shouldBe false
+    reports.errors.map(_._1) shouldBe Vector("Unhandled error")
+    reports.errors.head._2 shouldBe a[Frontend.UnknownCallbackException]
+  }
 
   private final class Fixture(failFrontendCancel: Boolean) {
     val unknown = Promise[Throwable]()
