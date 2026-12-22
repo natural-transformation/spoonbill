@@ -100,6 +100,7 @@ private[spoonbill] final class GuardedStateManager[F[_]: Effect, S: StateDeseria
     admitted.flatMap(_ => Effect[F].delayAsync(underlying.write(nodeId, value)))
   })
 
+  override private[spoonbill] def lostOwner(error: Throwable): Boolean = underlying.lostOwner(error)
   override private[spoonbill] def componentEdits = underlying.componentEdits
 
   override private[spoonbill] def writeComponent[T: StateSerializer](node: Id, value: T): F[Unit] = {

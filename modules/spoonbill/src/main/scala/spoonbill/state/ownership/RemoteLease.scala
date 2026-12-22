@@ -160,7 +160,7 @@ private[spoonbill] final class RemoteLease private (
   // Never run a codec, user callback or storage operation under this lock.
   private[ownership] def whileTracked[A](cell: RemoteStateManager[?])(operation: => A): A =
     within((_, _) => Option.when(managers.contains(cell))(attempt(operation))).flatten
-      .getOrElse(throw new StateRepository.Rejected(metrics.rejected(Rejection.Lost))).get
+      .getOrElse(throw cell.refusals.reject(metrics.rejected(Rejection.Lost))).get
 
   private[ownership] def forget(cell: RemoteStateManager[?]): Unit =
     lock.synchronized { managers -= cell }

@@ -78,7 +78,7 @@ private[ownership] final class RemoteEdits[F[_]](
           onFailure = Some(failed)
         }
         closed
-      }.getOrElse(Some(new StateRepository.Rejected(Rejection.Lost)))
+      }.getOrElse(Some(refusals.reject(Rejection.Lost)))
       error.foreach(cause => notifications.execute(() => failed(cause)))
     }
 
@@ -108,7 +108,7 @@ private[ownership] final class RemoteEdits[F[_]](
             if (jobs.size == 1) schedule(job, now) else () => ()
         }
       }
-      action.fold(refuse(new StateRepository.Rejected(lease.metrics.rejected(Rejection.Lost))))(_())
+      action.fold(refuse(refusals.reject(lease.metrics.rejected(Rejection.Lost))))(_())
     }
 
     private def schedule(job: Job, now: Long): () => Unit = {
@@ -185,7 +185,7 @@ private[ownership] final class RemoteEdits[F[_]](
         Option.when(lookup.contains(work)) {
           answer match {
             case Right(Result.Unknown | Result.Rejected(Rejection.Lost)) =>
-              fence(now, new StateRepository.Rejected(Rejection.Lost))
+              fence(now, refusals.reject(Rejection.Lost))
             case Right(_) =>
               forgetLookup()
               () => ()
@@ -207,7 +207,7 @@ private[ownership] final class RemoteEdits[F[_]](
 
     /** Detach under the epoch lock. No user or storage work runs here. */
     def detach(failure: Option[Throwable]): () => Unit = {
-      val error = failure.getOrElse(new StateRepository.Rejected(Rejection.Lost))
+      val error = failure.getOrElse(refusals.reject(Rejection.Lost))
       closed = Some(error)
       forgetLookup()
       jobs.headOption.foreach { job => deadlines.remove(job); retries.remove(job) }
