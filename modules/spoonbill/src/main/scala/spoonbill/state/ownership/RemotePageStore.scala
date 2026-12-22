@@ -64,6 +64,7 @@ private[spoonbill] final class RemotePageStore[F[_]] private (
 
   def registration: Future[Lease] = lease.registration
   def isReady: Boolean = lease.current.nonEmpty
+  def isStopped: Boolean = lease.isStopped
   def termination: Future[Unit] = lease.termination
   def close(): Unit = lease.close()
 

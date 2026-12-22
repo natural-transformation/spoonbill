@@ -78,6 +78,10 @@
   failed HTTP binds and terminate the actor system they created. A
   synchronous route construction error still reaches the caller. A
   caller-supplied actor system stays open.
+- **Long polling during shutdown.** A stopped page service tells waiting
+  tabs to retry so they can reconnect after a restart. The standalone
+  managed host closes persistent connections after its final response.
+  Further requests can no longer keep a graceful shutdown waiting forever.
 - **Standalone shutdown.** A failed bind now closes the socket channel.
   If the executor refuses to start the accept loop, graceful shutdown
   reports the failure instead of waiting indefinitely. `SpoonbillApp`
