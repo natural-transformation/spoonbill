@@ -15,7 +15,7 @@ object RoutingExample extends SimpleAkkaHttpSpoonbillApp {
 
   val inputId = elementId()
 
-  val service = akkaHttpService {
+  def service: ManagedHttpRoutes[AkkaHttpService] = akkaHttpService {
     SpoonbillServiceConfig[Future, State, Any](
       stateLoader = StateLoader.default(State()),
       document = state =>

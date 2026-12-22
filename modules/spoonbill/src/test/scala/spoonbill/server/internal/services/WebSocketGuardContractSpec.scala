@@ -140,30 +140,32 @@ final class WebSocketGuardContractSpec extends AnyFlatSpec with Matchers {
         logout = (_, _) => Future.unit
       )))
     )
-    val server = spoonbill.server.spoonbillService(config)
-    val request = Request(
-      Request.Method.Get,
-      PathAndQuery.fromString("/bridge/web-socket/missing-view"),
-      Seq("Origin" -> "http://evil.example", "Sec-Fetch-Site" -> "cross-site"),
-      None,
-      Stream.endless[Future, Bytes],
-      renderedCookie = Some("deviceId=device")
-    )
-    // A render reference would normally elicit a reload on this service.
-    // A disallowed origin must still fail before the transport is selected.
-    def bound(origin: String) = request
-      .copy(headers = Seq("Origin" -> origin), body = Stream.empty[Future, Bytes])
-      .withParam(RenderReference.Parameter, "34b15d4d-a152-44b2-a0db-be6b4b1f0042.1")
-    for (attempt <- Seq(request, bound("http://evil.example"))) {
-      val failure = Await.result(server.ws(WebSocketRequest(attempt, Seq("json"))).failed, 3.seconds)
-      failure shouldBe a[BadRequestException]
-      failure.getMessage shouldBe "WebSocket origin rejected"
+    scala.util.Using.resource(spoonbill.server.spoonbillService(config)) { owner =>
+      val server = owner.service
+      val request = Request(
+        Request.Method.Get,
+        PathAndQuery.fromString("/bridge/web-socket/missing-view"),
+        Seq("Origin" -> "http://evil.example", "Sec-Fetch-Site" -> "cross-site"),
+        None,
+        Stream.endless[Future, Bytes],
+        renderedCookie = Some("deviceId=device")
+      )
+      // A render reference would normally elicit a reload on this service.
+      // A disallowed origin must still fail before the transport is selected.
+      def bound(origin: String) = request
+        .copy(headers = Seq("Origin" -> origin), body = Stream.empty[Future, Bytes])
+        .withParam(RenderReference.Parameter, "34b15d4d-a152-44b2-a0db-be6b4b1f0042.1")
+      for (attempt <- Seq(request, bound("http://evil.example"))) {
+        val failure = Await.result(server.ws(WebSocketRequest(attempt, Seq("json"))).failed, 3.seconds)
+        failure shouldBe a[BadRequestException]
+        failure.getMessage shouldBe "WebSocket origin rejected"
+      }
+      val allowed = Await.result(server.ws(WebSocketRequest(bound("http://localhost"), Seq("json"))), 3.seconds)
+      allowed shouldBe a[WebSocketResponse.SendThenClose[?]]
+      Await.result(allowed.output.pull(), 3.seconds).get.asUtf8String shouldBe "[1]"
+      Await.result(allowed.release(), 3.seconds)
+      control.opened.get() shouldBe 0
+      control.resumed.get() shouldBe 0
     }
-    val allowed = Await.result(server.ws(WebSocketRequest(bound("http://localhost"), Seq("json"))), 3.seconds)
-    allowed shouldBe a[WebSocketResponse.SendThenClose[?]]
-    Await.result(allowed.output.pull(), 3.seconds).get.asUtf8String shouldBe "[1]"
-    Await.result(allowed.release(), 3.seconds)
-    control.opened.get() shouldBe 0
-    control.resumed.get() shouldBe 0
   }
 }

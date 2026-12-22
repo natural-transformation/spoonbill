@@ -16,9 +16,8 @@ trait SessionAccessControl[F[_], S] {
   /**
    * Optional durable registration of the server-generated bootstrap before the
    * HTTP response can direct its first socket to another serving node.
-   * The default custom-guard bootstrap store keeps registered pages until
-   * they connect here. With `PageStorage`, the shared store still enforces
-   * the fresh page deadline after registration.
+   * Registration does not extend the fresh page deadline. Use shared
+   * page storage for an attachment on a different node.
    */
   def prepareHttp(qsid: Qsid, request: Request.Head, state: S): Option[F[Unit]] = None
   def open(qsid: Qsid, request: Request.Head, connectionId: ConnectionId): F[SessionGuard[F, S]]
@@ -81,9 +80,9 @@ trait SessionGuard[F[_], S] {
   /**
    * Opt-in, non-sensitive presentation persistence bound to this guard's
    * freshly resolved identity and exclusive view owner. Never derive this
-   * binding from restored presentation or browser-supplied authority. Live
-   * state uses a fresh in-memory manager. Any explicitly configured legacy
-   * StateStorage is still used for HTTP bootstrap and must itself be transient.
+   * binding from restored presentation or browser-supplied authority.
+   * Custom guards need an explicit projected PageStorage namespace. Its
+   * bootstrap stores only a marker. BrowserAuth owns its separate policy.
    */
   def viewSnapshots: Option[spoonbill.snapshot.ViewSnapshotSession[F, S]] = None
 

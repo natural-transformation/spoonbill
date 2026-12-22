@@ -52,7 +52,9 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
   // The storage that the service makes for a custom guard that brings none. Only tests pass it.
   ownStorage: Option[StateStorage.DefaultStateStorage[F, S]] = None,
   pageStore: Option[PageStore[F]] = None,
-  guardedPages: Option[ManagedPageService.GuardedPages[F]] = None
+  guardedPages: Option[ManagedPageService.GuardedPages[F]] = None,
+  // Only key-only lifecycle fixtures can inject a store by session id.
+  suppliedStorage: Option[StateStorage[F, S]] = None
 ) {
 
   private[services] val reporter = SessionReporter(config.reporter)
@@ -94,9 +96,11 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
   // The storage that the service made for a custom guard, and the records of its pages.
   private final case class OwnStorage(storage: StateStorage.DefaultStateStorage[F, S], pages: FreshPageRegistry[F, S])
 
+  require(suppliedStorage.isEmpty || (!ownsPages && !config.sessionMode.isInstanceOf[SessionMode.BrowserAuth[?, ?]]),
+    "A managed page service or browser coordinator owns its storage")
   private val stores: SessionStores = (pageStore, guardedPages) match {
     case (None, Some(guarded)) => config.sessionMode match {
-      case SessionMode.CustomGuard(access, _, None) =>
+      case SessionMode.CustomGuard(access, _) =>
         OwnedStore(guarded.pages, Millis(config.sessionIdleTimeout.toMillis), Some(access -> guarded))
       case _ => throw new IllegalArgumentException("Guarded pages require a custom guard without separate bootstrap storage")
     }
@@ -109,11 +113,10 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
   }
 
   private def configuredStores(): SessionStores = config.sessionMode match {
-    case SessionMode.Legacy(storage) => LegacyStore(storage.getOrElse(StateStorage[F, S]()))
-    // A storage that the application brings can have other users, which may
-    // have a view over a page of this service. So nothing expires in it.
-    case SessionMode.CustomGuard(access, _, Some(storage)) => GuardedStore(access, storage, Some(storage))
-    case SessionMode.CustomGuard(access, _, None) =>
+    case SessionMode.Legacy() => LegacyStore(suppliedStorage.getOrElse(StateStorage[F, S]()))
+    case SessionMode.CustomGuard(access, _) if suppliedStorage.isDefined =>
+      GuardedStore(access, suppliedStorage.get, suppliedStorage)
+    case SessionMode.CustomGuard(access, _) =>
       // As StateStorage.ephemeral makes it: in memory, also in development mode.
       val storage = ownStorage.getOrElse(new StateStorage.DefaultStateStorage[F, S](5000, allowDevMode = false))
       val pages =
@@ -467,9 +470,9 @@ private[spoonbill] final class SessionsService[F[_]: Effect, S: StateSerializer:
         required(operation, Some(late), () => new ExtensionRuntime.TimedOut)
     }
 
-  // An owned service can be replaced while its last extension still has a
-  // deadline. Borrow the runtime scheduler instead of leaving a thread per host.
-  private[services] val scheduler = if (ownsPages) Scheduler[F] else new Scheduler[F]()
+  // Both page hosts and BrowserAuth services can be replaced while an
+  // extension still has a deadline. Borrow the runtime timer across runs.
+  private[services] val scheduler = Scheduler[F]
 }
 
 private[spoonbill] object SessionsService {

@@ -18,7 +18,6 @@ import spoonbill.server.{
   StateLoader,
   WebSocketResponse
 }
-import spoonbill.state.StateStorage
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.{Request => SpoonbillRequest}
 import spoonbill.zio.Zio2Effect
@@ -210,15 +209,13 @@ final class ZioHttpLifecycleSpec extends AnyFlatSpec with Matchers {
     )
     val config = SpoonbillServiceConfig[AppTask, String, Any](
       stateLoader = StateLoader[AppTask, String]((_, _) => ZIO.fail(new IllegalStateException("no rebuild"))),
-      sessionMode = SessionMode.CustomGuard(
-        control, Some(completion), bootstrapStorage = Some(StateStorage.ephemeral[AppTask, String](16))
-      ),
+      sessionMode = SessionMode.CustomGuard(control, Some(completion)),
       webSocketProtocolsEnabled = false
     )
-    val routes = new ZioHttpSpoonbill[Any].service(config)
     val program = ZIO.scoped {
       for {
-        port <- Server.install(routes)
+        handle <- new ZioHttpSpoonbill[Any].service(config)
+        port <- Server.install(handle.routes)
         frames <- zio.Ref.make(Vector.empty[String])
         terminated <- zio.Promise.make[Nothing, Unit]
         socket = Handler.webSocket { channel =>
@@ -251,7 +248,7 @@ final class ZioHttpLifecycleSpec extends AnyFlatSpec with Matchers {
       case Exit.Success(received) =>
         received shouldBe Vector("[1]")
         opened.get() shouldBe 0
-        resumed.get() shouldBe 1
+        resumed.get() shouldBe 0
       case Exit.Failure(cause) =>
         fail(cause.prettyPrint)
     }

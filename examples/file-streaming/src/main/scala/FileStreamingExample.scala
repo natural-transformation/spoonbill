@@ -6,7 +6,7 @@ import spoonbill.akka._
 import spoonbill.data.Bytes
 import spoonbill.effect.io.FileIO
 import spoonbill.monix._
-import spoonbill.server.{SpoonbillServiceConfig, StateLoader}
+import spoonbill.server.{ManagedHttpRoutes, SpoonbillServiceConfig, StateLoader}
 import spoonbill.state.javaSerialization._
 import spoonbill.web.MimeTypes
 import monix.eval.Task
@@ -71,7 +71,7 @@ object FileStreamingExample extends SimpleAkkaHttpSpoonbillApp {
     } yield ()
   }
 
-  val service = akkaHttpService {
+  def service: ManagedHttpRoutes[AkkaHttpService] = akkaHttpService {
     SpoonbillServiceConfig[Task, State, Any](
       stateLoader = StateLoader.default(State(aliveIndicator = false, Map.empty, inProgress = false)),
       document = { case State(aliveIndicator, progress, inProgress) =>

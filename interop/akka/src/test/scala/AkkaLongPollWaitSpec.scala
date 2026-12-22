@@ -14,8 +14,7 @@ import org.scalatest.freespec.AnyFreeSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
-import spoonbill.server.{SessionMode, SpoonbillServiceConfig, StateLoader}
-import spoonbill.state.StateStorage
+import spoonbill.server.{SpoonbillServiceConfig, StateLoader}
 import spoonbill.state.javaSerialization.*
 
 /**
@@ -49,24 +48,22 @@ final class AkkaLongPollWaitSpec extends AnyFreeSpec with Matchers with BeforeAn
       val config = SpoonbillServiceConfig[Future, String, Any](
         stateLoader = StateLoader.default("quiet"),
         document = state => Html(body(p(state))),
-        sessionMode = SessionMode.Legacy(Some(StateStorage.ephemeral[Future, String](16))),
         // A poll waits at most half the idle timeout: 2 s here, above the 1 s
         // request timeout of this server.
         sessionIdleTimeout = 4.seconds,
         heartbeatLimit = None
       )
-      val route   = akkaHttpService(config).apply(AkkaHttpServerConfig())
-      val binding = Await.result(Http().newServerAt("127.0.0.1", 0).bind(route), timeout)
-      try {
-        val base          = s"http://127.0.0.1:${binding.localAddress.getPort}"
+      TestHttpServer.withPort(akkaHttpService(config), timeout) { port =>
+        val base = s"http://127.0.0.1:$port"
         val (rendered, html, _) = get(base + "/")
         val session = "sid:'([^']+)'".r.findFirstMatchIn(html).map(_.group(1))
           .getOrElse(fail(s"No session id in the page: ${rendered.status} ${html.take(300)}"))
-        val page          = UUID.randomUUID()
+        val render = "render:'([^']+)'".r.findFirstMatchIn(html).getOrElse(fail("Missing render reference")).group(1)
+        val query = s"page=${UUID.randomUUID()}&__spoonbill_render=$render"
         var seen          = 0L
         var quiet         = Option.empty[(Int, Long)]
         while (quiet.isEmpty && seen < 20) {
-          val (response, _, elapsed) = get(s"$base/bridge/long-polling/$session/subscribe?page=$page&seen=$seen")
+          val (response, _, elapsed) = get(s"$base/bridge/long-polling/$session/subscribe?$query&seen=$seen")
           val frame = response.headers.find(_.is("spoonbill-frame")).map(_.value().toLong)
           if (response.status.intValue == 200 && frame.nonEmpty) seen = frame.get
           else quiet = Some(response.status.intValue -> elapsed)
@@ -78,12 +75,12 @@ final class AkkaLongPollWaitSpec extends AnyFreeSpec with Matchers with BeforeAn
         }
         // The service routes a trailing slash to the same handler, so it gets
         // the same timeout (the review at b6194262).
-        val (slashed, _, slashElapsed) = get(s"$base/bridge/long-polling/$session/subscribe/?page=$page&seen=$seen")
+        val (slashed, _, slashElapsed) = get(s"$base/bridge/long-polling/$session/subscribe/?$query&seen=$seen")
         withClue(s"the quiet poll with a trailing slash after $slashElapsed ms: ") {
           slashed.status.intValue shouldBe 204
           slashElapsed should be >= 1500L
         }
-      } finally Await.result(binding.unbind(), timeout)
+      }
     }
   }
 
@@ -101,17 +98,14 @@ final class AkkaLongPollWaitSpec extends AnyFreeSpec with Matchers with BeforeAn
           }
         ),
         document = state => Html(body(p(state))),
-        sessionMode = SessionMode.Legacy(Some(StateStorage.ephemeral[Future, String](16))),
         sessionIdleTimeout = 4.seconds,
         heartbeatLimit = None
       )
-      val route   = akkaHttpService(config).apply(AkkaHttpServerConfig())
-      val binding = Await.result(Http().newServerAt("127.0.0.1", 0).bind(route), timeout)
-      try {
-        val base             = s"http://127.0.0.1:${binding.localAddress.getPort}"
+      TestHttpServer.withPort(akkaHttpService(config), timeout) { port =>
+        val base = s"http://127.0.0.1:$port"
         val (response, _, _) = get(base + "/reports/bridge/long-polling/archive/subscribe")
         response.status.intValue shouldBe 503
-      } finally Await.result(binding.unbind(), timeout)
+      }
     }
   }
 }

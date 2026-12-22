@@ -53,9 +53,9 @@ class DurableRestoreSpec extends AsyncFlatSpec with Matchers {
     val config = SpoonbillServiceConfig[Future, State, Any](
       stateLoader = StateLoader.default(State("anonymous", 0)),
       document = state => Html(body(div(state.subject), div(state.counter.toString))),
-      sessionMode = SessionMode.CustomGuard(control, bootstrapStorage = Some(storage))
+      sessionMode = SessionMode.CustomGuard(control)
     )(executionContext)
-    val service = new SessionsService(config, new PageService(config))
+    val service = new SessionsService(config, new PageService(config), suppliedStorage = Some(storage))
     val incoming = Queue[Future, String]()
     def initializationFrames(frontend: spoonbill.internal.Frontend[Future], remaining: Int = 8,
       seen: Vector[String] = Vector.empty): Future[Vector[String]] =

@@ -22,9 +22,9 @@ import org.apache.pekko.stream.Materializer
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import scala.util.{Failure, Success, Try, Using}
-import spoonbill.pekko.{pekkoHttpService, PekkoHttpServerConfig}
+import spoonbill.pekko.{pekkoHttpService, PekkoHttpServerConfig, PekkoHttpService}
 import spoonbill.security.CredentialVault
-import spoonbill.server.{ContentSecurityPolicy, SessionAccessDenied}
+import spoonbill.server.{ContentSecurityPolicy, ManagedHttpRoutes, SessionAccessDenied}
 import spoonbill.state.javaSerialization.*
 
 /**
@@ -136,6 +136,15 @@ object Main {
     val shutdown      = CoordinatedShutdown(summon[ActorSystem])
     val owned         = new AtomicReference[Option[Accounts[Future]]](None)
     val initialized   = Promise[Unit]()
+    val routes        = Promise[Option[ManagedHttpRoutes[PekkoHttpService]]]()
+    shutdown.addTask(CoordinatedShutdown.PhaseServiceUnbind, "close-browser-auth-routes") { () =>
+      routes.future.flatMap {
+        case Some(handle) =>
+          handle.close()
+          handle.termination.map(_ => Done)(ExecutionContext.parasitic)
+        case None => Future.successful(Done)
+      }(ExecutionContext.parasitic)
+    }
     shutdown.addTask(CoordinatedShutdown.PhaseBeforeActorSystemTerminate, "close-browser-auth-example") { () =>
       val settlement = initialized.future
         .transform(_ => Success(()))(ExecutionContext.parasitic)
@@ -200,7 +209,9 @@ object Main {
             ContentSecurityPolicy.enforced(s"script-src ${nonce.source} 'strict-dynamic'")
           })
         else application.config
-      val service = pekkoHttpService(config).apply(PekkoHttpServerConfig(maxRequestBodySize = 64 * 1024))
+      val handle = pekkoHttpService(config)
+      routes.success(Some(handle))
+      val service = handle.routes(PekkoHttpServerConfig(maxRequestBodySize = 64 * 1024))
       val denied = ExceptionHandler { case _: SessionAccessDenied =>
         complete(
           HttpResponse(
@@ -223,7 +234,10 @@ object Main {
           } ~
           service
       }
-      initialize.flatMap(_ => Http().newServerAt("127.0.0.1", port).bindFlow(route)).onComplete {
+      initialize.flatMap(_ => handle.started).flatMap { _ =>
+        require(handle.isReady, "Browser-auth routes stopped during startup")
+        Http().newServerAt("127.0.0.1", port).bindFlow(route)
+      }.onComplete {
         case Success(binding) =>
           val active  = new AtomicBoolean()
           val stopped = new AtomicBoolean()
@@ -246,6 +260,11 @@ object Main {
           println(s"Synthetic $provider browser-auth example ready at $origin")
         case Failure(_) => startupFailed()
       }
-    } catch { case scala.util.control.NonFatal(error) => initialized.tryFailure(error); startupFailed() }
+    } catch {
+      case scala.util.control.NonFatal(error) =>
+        routes.trySuccess(None)
+        initialized.tryFailure(error)
+        startupFailed()
+    }
   }
 }

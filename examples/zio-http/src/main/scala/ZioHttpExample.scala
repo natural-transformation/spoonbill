@@ -5,9 +5,7 @@ import spoonbill.web.PathAndQuery
 import spoonbill.zio.Zio2Effect
 import spoonbill.zio.http.ZioHttpSpoonbill
 import scala.concurrent.ExecutionContext
-import zio.{ExitCode as ZExitCode, RIO, Runtime, ZIO, ZIOAppDefault}
-import zio.http.Response
-import zio.http.Routes
+import zio.{RIO, Runtime, ZIO, ZIOAppDefault}
 import zio.http.Server
 
 object ZioHttpExample extends ZIOAppDefault {
@@ -71,23 +69,16 @@ object ZioHttpExample extends ZIOAppDefault {
       document = document
     )
 
-    def route(): Routes[Any, Response] =
-      new ZioHttpSpoonbill[Any].service(config)
-
+    def serve: ZIO[Server, Throwable, Unit] =
+      ZIO.scoped[Server] {
+        new ZioHttpSpoonbill[Any].service(config).flatMap { handle =>
+          Server.serve(handle.routes).raceFirst(handle.awaitTermination)
+        }
+      }
   }
 
-  private def getAppRoute(): ZIO[Any, Nothing, Routes[Any, Response]] =
-    ZIO.runtime[Any].map { implicit rts =>
-      new Service().route()
+  override def run: ZIO[Any, Throwable, Unit] =
+    ZIO.runtime[Any].flatMap { implicit rts =>
+      new Service().serve.provide(Server.defaultWithPort(8088))
     }
-
-  override def run: ZIO[Any, Nothing, ZExitCode] =
-    for {
-      routes <- getAppRoute()
-      _ <- Server
-             .serve(routes)
-             .provide(Server.defaultWithPort(8088))
-             .orDie
-    } yield ZExitCode.success
-
 }

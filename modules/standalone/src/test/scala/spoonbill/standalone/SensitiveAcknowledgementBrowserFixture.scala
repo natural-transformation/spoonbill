@@ -179,7 +179,7 @@ object SensitiveAcknowledgementBrowserFixture {
       private val rejected: ActionRejection => StateUpdate[Int] = _ =>
         throw new AssertionError("Unexpected typed action rejection")
       private type Binding = Context.Binding[Future, Int, Any]
-      val service = spoonbillService(
+      private val pages = spoonbillService(
         SpoonbillServiceConfig[Future, Int, Any](
           stateLoader = StateLoader.default(0),
           document = state =>
@@ -216,6 +216,7 @@ object SensitiveAcknowledgementBrowserFixture {
           reporter = silentReporter
         )
       )
+      val service = pages.service
       private val reset   = """^\[19,"[0-9]+","([0-9a-f-]{36})","([0-9]+)",.*""".r
       private val patch   = """^\[20,"[0-9a-f-]{36}","[0-9]+","([0-9]+)",.*""".r
       private val counter = """^\[0,"[^"]+","submit",[0-9]+\s*\]$""".r
@@ -291,6 +292,7 @@ object SensitiveAcknowledgementBrowserFixture {
       def close(): Future[Unit] = {
         cancelled.set(true)
         gateReleased.trySuccess(())
+        pages.close()
         releaseResponse.get().fold(Future.unit)(release => release().flatMap(_ => guardClosed.future))
       }
     }

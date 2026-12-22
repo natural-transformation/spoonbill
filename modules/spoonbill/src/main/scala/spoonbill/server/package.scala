@@ -88,17 +88,23 @@ package object server {
 
   type StateLoader[F[_], S] = (DeviceId, Head) => F[S]
 
+  /** Open one application with bounded, process-local page ownership.
+    * Lend its service to listeners and close the handle when the application
+    * stops. BrowserAuth keeps its coordinator-owned presentation storage.
+    * For shared pages or custom limits use PageStorage.open instead.
+    */
   def spoonbillService[F[_]: Effect, S: StateSerializer: StateDeserializer, M](
     config: SpoonbillServiceConfig[F, S, M]
-  ): SpoonbillService[F] = buildSpoonbillService(config, None)
+  ): ManagedSpoonbillService[F] = PageStorage.openDefault(config)
 
-  /** The host owns the page store and its executor. Keep the existing public default during migration. */
+  /** Internal assembly for managed pages, BrowserAuth and key-only test fixtures. */
   private[spoonbill] def buildSpoonbillService[F[_]: Effect, S: StateSerializer: StateDeserializer, M](
     config: SpoonbillServiceConfig[F, S, M],
     pageStore: Option[PageStore[F]],
     idleTiming: Option[SessionsService.IdleTiming[F]] = None,
     requiredTiming: Option[SessionsService.RequiredTiming[F]] = None,
-    guardedPages: Option[ManagedPageService.GuardedPages[F]] = None
+    guardedPages: Option[ManagedPageService.GuardedPages[F]] = None,
+    suppliedStorage: Option[spoonbill.state.StateStorage[F, S]] = None
   ): SpoonbillService[F] = {
 
     require(
@@ -113,7 +119,7 @@ package object server {
     val pageService     = new PageService[F, S, M](config, guardedPages.fold(0L)(_.retryMillis))
     val sessionsService =
       new SessionsService[F, S, M](config, pageService, requiredTiming, idleTiming,
-        pageStore = pageStore, guardedPages = guardedPages)
+        pageStore = pageStore, guardedPages = guardedPages, suppliedStorage = suppliedStorage)
     val messagingService =
       new MessagingService[F](
         config.reporter,

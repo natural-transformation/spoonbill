@@ -26,6 +26,7 @@ final class StandaloneHostSpec extends AnyFlatSpec with Matchers {
   private class App(bind: SocketAddress, managed: Boolean)
       extends SpoonbillApp[Future, Array[Byte], Int, Unit](bind, gracefulShutdown = true) {
     val installed = Promise[(SocketAddress, Thread)]()
+    val destroyed = Promise[Int]()
     val announced = Promise[Unit]()
     val removals = new AtomicInteger()
     val cancelled = Promise[Unit]()
@@ -58,6 +59,11 @@ final class StandaloneHostSpec extends AnyFlatSpec with Matchers {
       stateLoader = (_, _) => Future.successful(7),
       document = n => Html(body(p(s"count $n"))),
       reporter = reports,
+      extensions = List(spoonbill.Extension.pure[Future, Int, Unit]("shutdown") { _ =>
+        spoonbill.Extension.Handlers[Future, Int, Unit](
+          onDestroy = state => { destroyed.trySuccess(state); Future.unit }
+        )
+      }),
       http = { case request if request.pq.mkString == "/hold" =>
         requests.incrementAndGet()
         holding.trySuccess(())
@@ -228,7 +234,7 @@ final class StandaloneHostSpec extends AnyFlatSpec with Matchers {
   it should "keep the lease failure that triggered shutdown when a draining connection also fails" in withHost(new Delayed()) { app =>
     val host = new StandaloneHost[Future](Reporter.PrintReporter)
     app.registration.success(())
-    val pages = await(host.open(Some(app.open())))
+    val pages = await(host.open(app.open()))
     val lost = new IllegalStateException("Lease lost")
     val drain = Promise[Unit]()
     val running = host.serve(pages, Future.never, drain.future)
@@ -244,7 +250,7 @@ final class StandaloneHostSpec extends AnyFlatSpec with Matchers {
   it should "skip the startup announcement when the installed hook already claimed shutdown" in withHost(new Delayed()) { app =>
     val host = new StandaloneHost[Future](Reporter.PrintReporter)
     app.registration.success(())
-    val pages = await(host.open(Some(app.open())))
+    val pages = await(host.open(app.open()))
     val stopping = host.stop()
     await(app.cancelled.future)
     try await(host.announce(pages)(fail("Announced a stopped server")))
@@ -306,15 +312,26 @@ final class StandaloneHostSpec extends AnyFlatSpec with Matchers {
     val client = HttpClient.newHttpClient()
     val pages = app.open()
     try {
-      val html = client.send(request(address, "/"), ClientResponse.BodyHandlers.ofString()).body()
+      def get(path: String) = {
+        val req = HttpRequest.newBuilder(request(address, path), (_, _) => true)
+          .header("Cookie", "deviceId=default").build()
+        client.send(req, ClientResponse.BodyHandlers.ofString())
+      }
+      val html = get("/").body()
       html should include("count 7")
-      html should not include ",render:'"
+      html should include(",render:'")
+      def field(name: String) = s"$name:'([^']+)'".r.findFirstMatchIn(html).get.group(1)
+      val cursor = s"page=${java.util.UUID.randomUUID()}&seen=0&__spoonbill_render=${field("render")}"
+      val attached = get(s"/bridge/long-polling/${field("sid")}/subscribe?$cursor")
+      attached.headers().firstValue("spoonbill-frame").orElse("") shouldBe "1"
       val listener = await(buildServer[Future, Array[Byte]](pages.service, local, Some(app.channelGroup), false))
       await(listener.stopServingRequests())
       await(listener.awaitShutdown())
       client.close()
+      app.destroyed.isCompleted shouldBe false
       await(Future(hook.run())(ExecutionContext.global))
       await(job)
+      await(app.destroyed.future) shouldBe 7
       app.cancelled.isCompleted shouldBe false
     } finally {
       client.close()

@@ -1397,7 +1397,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
               sessionMode = SessionMode.BrowserAuth(browser.bundle()),
               document = _ => Html(body(div("denied")))
             )
-          )
+          ).service
           (1 to 50).foreach { _ =>
             val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, Stream.empty[Future, Bytes])
             intercept[SessionAccessDenied](await(service.http(request)))
@@ -4261,7 +4261,7 @@ class JdbcBrowserPersistenceSpec extends BrowserReplacementConformance {
         stateLoader = StateLoader.default(0),
         sessionMode = SessionMode.BrowserAuth(browser.bundle()),
         document = _ => Html(body(div("public")))
-      ))
+      )).service
     }
     def get(index: Int): Double = {
       val started = System.nanoTime()

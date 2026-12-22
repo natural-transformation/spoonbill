@@ -19,7 +19,7 @@ object EvalJsExample extends SimpleAkkaHttpSpoonbillApp {
       _      <- access.transition(s => result.toString)
     } yield ()
 
-  val service = akkaHttpService {
+  def service: ManagedHttpRoutes[AkkaHttpService] = akkaHttpService {
     SpoonbillServiceConfig[Future, String, Any](
       stateLoader = StateLoader.default("nothing"),
       document = { s =>

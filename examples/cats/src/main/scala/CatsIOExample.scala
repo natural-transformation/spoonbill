@@ -1,16 +1,12 @@
-import akka.actor.ActorSystem
-import akka.http.scaladsl.Http
 import cats.effect.IO
 import spoonbill.Context
-import spoonbill.akka.{akkaHttpService, AkkaHttpServerConfig}
+import spoonbill.akka.{akkaHttpService, AkkaHttpService, SimpleAkkaHttpSpoonbillApp}
 import spoonbill.cats._
-import spoonbill.server.{SpoonbillServiceConfig, StateLoader}
+import spoonbill.server.{ManagedHttpRoutes, SpoonbillServiceConfig, StateLoader}
 import spoonbill.state.javaSerialization._
 import scala.concurrent.ExecutionContext.Implicits.global
 
-object CatsIOExample extends App {
-
-  private implicit val actorSystem: ActorSystem = ActorSystem()
+object CatsIOExample extends SimpleAkkaHttpSpoonbillApp {
 
   val applicationContext: Context[IO, State, Any] = {
     Context[IO, State, Any]
@@ -113,9 +109,7 @@ object CatsIOExample extends App {
     }
   )
 
-  private val route = akkaHttpService(config).apply(AkkaHttpServerConfig())
-
-  Http().newServerAt("0.0.0.0", 8080).bindFlow(route)
+  def service: ManagedHttpRoutes[AkkaHttpService] = akkaHttpService(config)
 }
 
 case class State(

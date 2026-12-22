@@ -25,7 +25,6 @@ import spoonbill.server.{
   SpoonbillServiceConfig,
   StateLoader
 }
-import spoonbill.state.StateStorage
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.Request
 
@@ -62,9 +61,6 @@ final class PekkoMissingLocalViewReloadSpec extends AnyFreeSpec with Matchers wi
   }
 
   private def expectReload(control: Option[NoResumeControl], wsLoggingEnabled: Boolean = false): Unit = {
-    // Explicitly disable development-mode disk persistence: the synthetic view
-    // must be absent regardless of how the test process was launched.
-    val storage = StateStorage.ephemeral[Future, String](16)
     val rebuilds = new AtomicInteger(0)
     // Guarded public WebSocket routes require an allowed Origin. These
     // callbacks do no authentication work and require no database or secrets.
@@ -82,14 +78,16 @@ final class PekkoMissingLocalViewReloadSpec extends AnyFreeSpec with Matchers wi
         Future.failed(new IllegalStateException("Synthetic view cannot be rebuilt"))
       },
       sessionMode = control match {
-        case Some(access) => SessionMode.CustomGuard(access, Some(completion), Some(storage))
-        case None         => SessionMode.Legacy(Some(storage))
+        case Some(access) => SessionMode.CustomGuard(access, Some(completion))
+        case None         => SessionMode.Legacy()
       }
     )
-    val service = pekkoHttpService(config, wsLoggingEnabled = wsLoggingEnabled)
-    val route = service(PekkoHttpServerConfig())
-    val binding = Await.result(Http().newServerAt("127.0.0.1", 0).bind(route), timeout)
-    def exchange(): (Int, Either[String, Seq[String]]) = {
+    val cursor =
+      if (control.isDefined) "__spoonbill_location=%2F"
+      else "resume=1&page=34b15d4d-a152-44b2-a0db-be6b4b1f0042&seen=0"
+    // A valid reference from another store cannot authorize a recovery attempt.
+    val foreign = s"?$cursor&__spoonbill_render=00000000-0000-0000-0000-000000000000.1"
+    def exchange(port: Int, query: String): (Int, Either[String, Seq[String]]) = {
       // Collect until the server completes. take(1) would let the client end
       // the exchange before server closure is observable.
       val receive = Flow[Message]
@@ -101,7 +99,7 @@ final class PekkoMissingLocalViewReloadSpec extends AnyFreeSpec with Matchers wi
       val client = Flow.fromSinkAndSourceMat(receive, Source.maybe[Message])(Keep.both)
       val (upgrade, (received, outgoing)) = Http().singleWebSocketRequest(
         WebSocketRequest(
-          uri = s"ws://127.0.0.1:${binding.localAddress.getPort}/bridge/web-socket/missing-view",
+          uri = s"ws://127.0.0.1:$port/bridge/web-socket/missing-view$query",
           extraHeaders = List(Cookie("deviceId" -> "test-device"), RawHeader("Origin", "http://localhost")),
           subprotocol = Some("json")
         ),
@@ -120,27 +118,20 @@ final class PekkoMissingLocalViewReloadSpec extends AnyFreeSpec with Matchers wi
         outgoing.trySuccess(None)
       }
     }
-    try {
-      val (status, outcome) = exchange()
-      status shouldBe StatusCodes.SwitchingProtocols.intValue
-      // An attach never builds a state, so the state loader is not called.
-      rebuilds.get() shouldBe 0
-      control.foreach { probe =>
-        probe.opened.get() shouldBe 0
-        probe.resumed.get() shouldBe 1
+    val service = pekkoHttpService(config, wsLoggingEnabled = wsLoggingEnabled)
+    TestHttpServer.withPort(service, timeout) { port =>
+      for (query <- List("", foreign, foreign)) {
+        val (status, outcome) = exchange(port, query)
+        status shouldBe StatusCodes.SwitchingProtocols.intValue
+        rebuilds.get() shouldBe 0
+        control.foreach { probe =>
+          probe.opened.get() shouldBe 0
+          probe.resumed.get() shouldBe 0
+        }
+        withClue(s"WebSocket upgrade=$status; query=$query; received frames or terminal failure=$outcome: ") {
+          outcome shouldBe Right(Seq("[1]"))
+        }
       }
-      withClue(s"WebSocket upgrade=$status; received frames or terminal failure=$outcome: ") {
-        outcome shouldBe Right(Seq("[1]"))
-      }
-      control.foreach { probe =>
-        val (againStatus, again) = exchange()
-        againStatus shouldBe StatusCodes.SwitchingProtocols.intValue
-        again shouldBe Right(Seq("[1]"))
-        probe.opened.get() shouldBe 0
-        probe.resumed.get() shouldBe 2
-      }
-    } finally {
-      Await.result(binding.terminate(2.seconds), timeout)
     }
   }
 
@@ -149,7 +140,7 @@ final class PekkoMissingLocalViewReloadSpec extends AnyFreeSpec with Matchers wi
       expectReload(None)
     }
 
-    "sends reload when guarded recovery declines the missing view" in {
+    "sends reload before guard recovery for a missing or foreign render" in {
       expectReload(Some(new NoResumeControl))
     }
 

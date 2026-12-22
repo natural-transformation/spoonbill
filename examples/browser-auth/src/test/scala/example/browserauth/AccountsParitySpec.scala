@@ -79,7 +79,7 @@ class AccountsParitySpec extends AnyFlatSpec with Matchers {
   private final class Fixture(val accounts: Accounts[Future], val clock: AtomicReference[Instant]) {
     val provider             = accounts.browser.persistence
     val replacement          = provider.replacement.getOrElse(fail("Missing session replacement support"))
-    private lazy val service = spoonbillService(new Application[Future](accounts).config)
+    private lazy val service = spoonbillService(new Application[Future](accounts).config).service
 
     private def cookie(completion: UUID): BrowserSessionToken = await {
       Stream(Bytes.wrap(completion.toString.getBytes(UTF_8)))

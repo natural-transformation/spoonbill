@@ -259,11 +259,12 @@ class SessionLifetimeSpec extends AnyFlatSpec with Matchers {
         stateLoader = StateLoader.default(0),
         reporter = reporter,
         document = state => Html(body(div(state.toString))),
-        sessionMode = SessionMode.CustomGuard(control, bootstrapStorage = Some(storage)),
+        sessionMode = SessionMode.CustomGuard(control),
         extensions = List(Extension.pure[Future, Int, Unit]("record")(_ =>
           Extension.Handlers[Future, Int, Unit](onDestroy = _ => { order :+= "extension"; Future.unit })))
       )
-      val service = new SessionsService(config, new PageService(config), drainTiming = Some(drainTiming))
+      val service = new SessionsService(config, new PageService(config), drainTiming = Some(drainTiming),
+        suppliedStorage = Some(storage))
       val qsid = Qsid.of("lifetime", if (holdWrite) "write" else "guard")
       val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
       val incoming = Queue[Future, String]()

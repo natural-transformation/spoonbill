@@ -25,7 +25,9 @@ import spoonbill.internal.DevMode
 import avocet.Id
 import scala.collection.concurrent.TrieMap
 
-abstract class StateStorage[F[_]: Effect, S] extends PresentationStore[F, S] {
+// Internal key-only fixtures. Applications use server.PageStorage, which
+// checks the exact render and owner on every operation.
+private[spoonbill] abstract class StateStorage[F[_]: Effect, S] extends PresentationStore[F, S] {
 
   /**
    * Marks a session for removal. Implementations must tolerate retries: a
@@ -64,7 +66,7 @@ abstract class StateStorage[F[_]: Effect, S] extends PresentationStore[F, S] {
   private[spoonbill] def evict(deviceId: DeviceId, sessionId: SessionId, manager: StateManager[F]): Unit = ()
 }
 
-object StateStorage {
+private[spoonbill] object StateStorage {
 
   private[spoonbill] class DefaultStateStorage[F[_]: Effect, S: StateSerializer](
     forDeletionCacheCapacity: Int, allowDevMode: Boolean = true)

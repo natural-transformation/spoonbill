@@ -94,7 +94,7 @@ private[services] final class GuardedPageFixture(
     stateLoader = StateLoader.default(0),
     document = state => Html(body(p(s"count $state"))),
     reporter = reports,
-    sessionMode = SessionMode.CustomGuard(control, bootstrapStorage = brought),
+    sessionMode = SessionMode.CustomGuard(control),
     sessionIdleTimeout = lifetime
   )(worker)
   val sessions = new SessionsService(
@@ -104,7 +104,8 @@ private[services] final class GuardedPageFixture(
     idleTiming = Some(NoTimer),
     nanoTime = () => { readingClock(); nanos.get() },
     drainTiming = Some(NoTimer),
-    ownStorage = storage
+    ownStorage = storage,
+    suppliedStorage = brought
   )
 
   private def request(path: String): Request[Unit] =

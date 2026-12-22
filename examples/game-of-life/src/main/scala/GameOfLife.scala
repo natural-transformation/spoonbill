@@ -57,7 +57,7 @@ object GameOfLife extends SimpleAkkaHttpSpoonbillApp {
 
   import avocet.dsl.html._
 
-  val service = akkaHttpService {
+  def service: ManagedHttpRoutes[AkkaHttpService] = akkaHttpService {
     SpoonbillServiceConfig[Future, Universe, Any](
       stateLoader = StateLoader.default(Universe(universeSize)),
       document = universe =>

@@ -29,7 +29,6 @@ import org.apache.pekko.http.scaladsl.Http
 import org.apache.pekko.http.scaladsl.model.*
 import org.apache.pekko.http.scaladsl.model.{headers => pekkoHeaders}
 import org.apache.pekko.http.scaladsl.model.ws.*
-import org.apache.pekko.http.scaladsl.server.Route
 import org.apache.pekko.stream.Materializer
 import org.apache.pekko.stream.scaladsl.*
 import org.scalatest.BeforeAndAfterAll
@@ -90,7 +89,23 @@ final class PekkoHttpIntegrationSpec extends AnyFreeSpec with Matchers with Scal
     reporter = silentReporter
   )
 
-  private val pekkoHttpConfig = PekkoHttpServerConfig()
+  private def withServer[A](config: SpoonbillServiceConfig[Future, String, Any])(check: Int => Future[A]): A =
+    TestHttpServer.withPort(pekkoHttpService(config), 10.seconds, "localhost")(port => check(port).futureValue)
+
+  private def socketUri(port: Int, html: String): String = {
+    val sessionId = extractSessionId(html).get
+    val render = "render:'([^']+)'".r.findFirstMatchIn(html).getOrElse(fail("Missing render reference")).group(1)
+    val page = java.util.UUID.randomUUID()
+    s"ws://localhost:$port/bridge/web-socket/$sessionId?resume=1&page=$page&seen=0&__spoonbill_render=$render"
+  }
+
+  private def decode(message: Message): Future[String] = message match {
+    case TextMessage.Strict(text)       => Future.successful(text)
+    case TextMessage.Streamed(stream)   => stream.runFold("")(_ + _)
+    case BinaryMessage.Strict(data)     => Future.successful(data.utf8String)
+    case BinaryMessage.Streamed(stream) =>
+      stream.runFold(org.apache.pekko.util.ByteString.empty)(_ ++ _).map(_.utf8String)
+  }
 
   private val sessionIdRegex = "window\\['kfg'\\]=\\{sid:'([^']+)'".r
   private val deviceIdRegex  = "deviceId=([^;]+)".r
@@ -111,23 +126,17 @@ final class PekkoHttpIntegrationSpec extends AnyFreeSpec with Matchers with Scal
   "PekkoHttpService" - {
 
     "should serve the root page with session information" in {
-      val service = pekkoHttpService(simpleConfig)
-      val route: Route = service(pekkoHttpConfig)
-      val bindingFuture = Http().newServerAt("localhost", 0).bind(route)
-
-      val result = for {
-        binding <- bindingFuture
-        port = binding.localAddress.getPort
+      def result(port: Int) = for {
         response <- Http().singleRequest(HttpRequest(uri = s"http://localhost:$port/"))
         body     <- response.entity.toStrict(5.seconds).map(_.data.utf8String)
-        _        <- binding.unbind()
       } yield (response.status, body)
 
-      val (status, body) = result.futureValue
+      val (status, body) = withServer(simpleConfig)(result)
 
       status shouldBe StatusCodes.OK
       body should include("State: initial")
       extractSessionId(body) should not be empty
+      body should include("render:'")
     }
 
     "should stream request and response bodies" in {
@@ -162,19 +171,11 @@ final class PekkoHttpIntegrationSpec extends AnyFreeSpec with Matchers with Scal
               }
         }
       )
-      val service = pekkoHttpService(streamConfig)
-      val route: Route = service(pekkoHttpConfig)
-      val bindingFuture = Http().newServerAt("localhost", 0).bind(route)
-
-      val result = for {
-        binding <- bindingFuture
-        port = binding.localAddress.getPort
-        requestEntity = HttpEntity(
-                          ContentTypes.`text/plain(UTF-8)`,
-                          Source(
-                            List("hello ", "from ", "stream").map(org.apache.pekko.util.ByteString(_))
-                          )
-                        )
+      val requestEntity = HttpEntity(
+        ContentTypes.`text/plain(UTF-8)`,
+        Source(List("hello ", "from ", "stream").map(org.apache.pekko.util.ByteString(_)))
+      )
+      def result(port: Int) = for {
         readResponse <- Http().singleRequest(
                           HttpRequest(
                             method = HttpMethods.POST,
@@ -185,10 +186,9 @@ final class PekkoHttpIntegrationSpec extends AnyFreeSpec with Matchers with Scal
         readBody <- readResponse.entity.dataBytes.runFold(Vector.empty[String])(_ :+ _.utf8String)
         writeResponse <- Http().singleRequest(HttpRequest(uri = s"http://localhost:$port/stream-write"))
         writeBody     <- writeResponse.entity.dataBytes.runFold(Vector.empty[String])(_ :+ _.utf8String)
-        _             <- binding.unbind()
       } yield (readResponse.status, readBody, writeResponse.status, writeBody)
 
-      val (readStatus, readBody, writeStatus, writeBody) = result.futureValue
+      val (readStatus, readBody, writeStatus, writeBody) = withServer(streamConfig)(result)
 
       readStatus shouldBe StatusCodes.OK
       readBody.mkString shouldBe "HELLO FROM STREAM"
@@ -197,27 +197,20 @@ final class PekkoHttpIntegrationSpec extends AnyFreeSpec with Matchers with Scal
     }
 
     "should establish WebSocket connection and receive server frames" in {
-      val service = pekkoHttpService(simpleConfig)
-      val route: Route = service(pekkoHttpConfig)
-      val bindingFuture = Http().newServerAt("localhost", 0).bind(route)
-
-      val result = for {
-        binding <- bindingFuture
-        port = binding.localAddress.getPort
-
+      def result(port: Int) = for {
         // Step 1: Get session ID and device ID from the initial page
         response <- Http().singleRequest(HttpRequest(uri = s"http://localhost:$port/"))
         body     <- response.entity.toStrict(5.seconds).map(_.data.utf8String)
-        sessionId = extractSessionId(body).get
         deviceId  = extractDeviceId(response.headers.toSeq).get
 
         // Step 2: Create WebSocket connection
-        receivedMessage = Promise[Message]()
+        receivedMessage = Promise[String]()
         sentResponse    = Promise[Unit]()
 
         // WebSocket flow: receive first message, send heartbeat response, complete
         wsFlow = Flow[Message]
                    .take(1)
+                   .mapAsync(1)(decode)
                    .map { msg =>
                      receivedMessage.success(msg)
                      // Send heartbeat callback: JSON array [CallbackType.Heartbeat]
@@ -229,7 +222,7 @@ final class PekkoHttpIntegrationSpec extends AnyFreeSpec with Matchers with Scal
                    }
 
         wsRequest = WebSocketRequest(
-                      uri = s"ws://localhost:$port/bridge/web-socket/$sessionId",
+                      uri = socketUri(port, body),
                       extraHeaders = List(
                         pekkoHeaders.Cookie("deviceId" -> deviceId),
                         pekkoHeaders.RawHeader("Sec-WebSocket-Protocol", "json")
@@ -242,67 +235,40 @@ final class PekkoHttpIntegrationSpec extends AnyFreeSpec with Matchers with Scal
 
         // Wait for message to be received
         message <- receivedMessage.future
-
-        _ <- binding.unbind()
       } yield (upgrade.response.status, message)
 
-      val (status, message) = result.futureValue
+      val (status, message) = withServer(simpleConfig)(result)
 
       // WebSocket upgrade should succeed
       status shouldBe StatusCodes.SwitchingProtocols
 
-      // Should receive a binary or text message from the server
-      message match {
-        case TextMessage.Strict(text)   => text.nonEmpty shouldBe true
-        case BinaryMessage.Strict(data) => data.nonEmpty shouldBe true
-        case _: TextMessage.Streamed    => succeed // streamed is also valid
-        case _: BinaryMessage.Streamed  => succeed // streamed is also valid
-      }
+      message shouldBe "@0" // The socket acknowledges the initial replay cursor.
     }
 
     "should support bidirectional WebSocket communication" in {
-      val service = pekkoHttpService(simpleConfig)
-      val route: Route = service(pekkoHttpConfig)
-      val bindingFuture = Http().newServerAt("localhost", 0).bind(route)
-
-      val result = for {
-        binding <- bindingFuture
-        port = binding.localAddress.getPort
-
+      def result(port: Int) = for {
         // Get session
         response <- Http().singleRequest(HttpRequest(uri = s"http://localhost:$port/"))
         body     <- response.entity.toStrict(5.seconds).map(_.data.utf8String)
-        sessionId = extractSessionId(body).get
         deviceId  = extractDeviceId(response.headers.toSeq).get
 
-        // Track received messages and sent status
+        // Wait for the cursor acknowledgement and the first application frame.
         receivedMessages = scala.collection.mutable.ListBuffer[String]()
-        sentHeartbeat    = Promise[Unit]()
+        firstFrame       = Promise[Unit]()
 
         // WebSocket flow: collect messages, send heartbeat after first message
         wsFlow = Flow[Message]
-                   .mapAsync(1) {
-                     case TextMessage.Strict(text) =>
-                       Future.successful(text)
-                     case TextMessage.Streamed(stream) =>
-                       stream.runFold("")(_ + _)
-                     case BinaryMessage.Strict(data) =>
-                       Future.successful(data.utf8String)
-                     case BinaryMessage.Streamed(stream) =>
-                       stream.runFold(org.apache.pekko.util.ByteString.empty)(_ ++ _).map(_.utf8String)
-                   }
+                   .mapAsync(1)(decode)
                    .take(2) // Take up to 2 messages then complete
                    .map { text =>
                      receivedMessages += text
-                     if (receivedMessages.size == 1) {
-                       sentHeartbeat.success(())
-                     }
+                     if (receivedMessages.size == 2) firstFrame.success(())
                      // Send heartbeat response
                      TextMessage("[6]")
                    }
 
         wsRequest = WebSocketRequest(
-                      uri = s"ws://localhost:$port/bridge/web-socket/$sessionId",
+                      uri = socketUri(port, body),
                       extraHeaders = List(
                         pekkoHeaders.Cookie("deviceId" -> deviceId),
                         pekkoHeaders.RawHeader("Sec-WebSocket-Protocol", "json")
@@ -313,40 +279,28 @@ final class PekkoHttpIntegrationSpec extends AnyFreeSpec with Matchers with Scal
         wsResult = Http().singleWebSocketRequest(wsRequest, wsFlow)
         upgrade <- wsResult._1
 
-        // Wait for heartbeat to be sent (confirms bidirectional communication)
-        _ <- sentHeartbeat.future
-
-        _ <- binding.unbind()
+        _ <- firstFrame.future
       } yield (upgrade.response.status, receivedMessages.toList)
 
-      val (status, messages) = result.futureValue
+      val (status, messages) = withServer(simpleConfig)(result)
 
       status shouldBe StatusCodes.SwitchingProtocols
-      assert(messages.nonEmpty, "Expected to receive at least one message")
-      // First message should contain server commands (non-empty JSON array)
-      assert(messages.head.nonEmpty, "First message should not be empty")
+      messages.head shouldBe "@0"
+      messages(1) should startWith("1:0:")
     }
 
     "should reject WebSocket connections with unsupported protocols" in {
-      val service = pekkoHttpService(simpleConfig)
-      val route: Route = service(pekkoHttpConfig)
-      val bindingFuture = Http().newServerAt("localhost", 0).bind(route)
-
-      val result = for {
-        binding <- bindingFuture
-        port = binding.localAddress.getPort
-
+      def result(port: Int) = for {
         // Get session first
         response <- Http().singleRequest(HttpRequest(uri = s"http://localhost:$port/"))
         body     <- response.entity.toStrict(5.seconds).map(_.data.utf8String)
-        sessionId = extractSessionId(body).get
         deviceId  = extractDeviceId(response.headers.toSeq).get
 
         // Try to connect with unsupported protocol
         wsFlow = Flow[Message].map(identity)
 
         wsRequest = WebSocketRequest(
-                      uri = s"ws://localhost:$port/bridge/web-socket/$sessionId",
+                      uri = socketUri(port, body),
                       extraHeaders = List(
                         pekkoHeaders.Cookie("deviceId" -> deviceId),
                         pekkoHeaders.RawHeader("Sec-WebSocket-Protocol", "unsupported-protocol")
@@ -356,11 +310,9 @@ final class PekkoHttpIntegrationSpec extends AnyFreeSpec with Matchers with Scal
 
         wsResult = Http().singleWebSocketRequest(wsRequest, wsFlow)
         upgrade <- wsResult._1
-
-        _ <- binding.unbind()
       } yield upgrade.response.status
 
-      val status = result.futureValue
+      val status = withServer(simpleConfig)(result)
 
       // Should reject with BadRequest since protocol is not supported
       status shouldBe StatusCodes.BadRequest

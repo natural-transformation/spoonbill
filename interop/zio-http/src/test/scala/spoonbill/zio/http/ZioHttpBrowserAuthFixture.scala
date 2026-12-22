@@ -1,6 +1,6 @@
 package spoonbill.zio.http
 
-import ZioHttpKeepAliveFixture.{ec, effect, runtime, AppTask}
+import ZioHttpKeepAliveFixture.{ec, effect, AppTask}
 import avocet.Document
 import avocet.dsl.*
 import avocet.dsl.html.*
@@ -24,7 +24,7 @@ import spoonbill.server.{
 }
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.PathAndQuery.{/, Root}
-import zio.ZIO
+import zio.{ZIO, ZIOAppDefault}
 import zio.http.Server
 
 /**
@@ -32,7 +32,7 @@ import zio.http.Server
  * `scripts/test-zio-http-browser-auth.sh`. One in-memory account (alice /
  * password); no database, external account or real credential.
  */
-object ZioHttpBrowserAuthFixture {
+object ZioHttpBrowserAuthFixture extends ZIOAppDefault {
   final case class Principal(subject: UUID, name: String)
   final case class Page(
     account: Option[String] = None,
@@ -57,8 +57,11 @@ object ZioHttpBrowserAuthFixture {
   private def name(value: String)  = ActionName.parse(value).toOption.get
   private def field(value: String) = FieldName.parse(value).toOption.get
 
-  final class Application(origin: String) {
-    private val provider = new InMemoryBrowserPersistence[AppTask, Host, Principal](
+  private type Provider = InMemoryBrowserPersistence[AppTask, Host, Principal]
+  private type Browser = BrowserAuthentication[AppTask, Page, Principal]
+
+  private def openProvider(): Provider =
+    new InMemoryBrowserPersistence[AppTask, Host, Principal](
       Host(),
       new InMemoryBrowserPersistence.Host[Host, Principal] {
         def resolve(state: Host, sessionId: UUID, now: Instant): Option[HostPrincipal[Principal]] =
@@ -71,12 +74,14 @@ object ZioHttpBrowserAuthFixture {
       () => UUID.randomUUID(),
       scope = BrowserProviderScope("zio-http-fixture", "session")
     )
-    private val sensitive = new SensitiveAccess[AppTask, Page] {
+
+  private def openBrowser(origin: String, provider: Provider): Browser = {
+    val sensitive = new SensitiveAccess[AppTask, Page] {
       def authorize(requested: Purpose, page: Page): AppTask[Audience] =
         if (requested == purpose && page.account.contains(alice.name)) ZIO.succeed(Audience.fromUuid(alice.subject))
         else ZIO.fail(new SessionAccessDenied)
     }
-    val browser = new BrowserAuthentication[AppTask, Page, Principal](
+    new BrowserAuthentication[AppTask, Page, Principal](
       provider,
       BrowserPresentation(
         () => Page(),
@@ -94,7 +99,9 @@ object ZioHttpBrowserAuthFixture {
       sensitiveAccess = view => Option.when(view.principal.nonEmpty)(sensitive),
       reporter = ZioHttpKeepAliveFixture.silentReporter
     )
+  }
 
+  private final class Application(provider: Provider, browser: Browser) {
     private val actions = new Actions[AppTask, Page, Principal]
     private val onRejected: ActionRejection => StateUpdate[Page] = _ =>
       StateUpdate.Modify(_.copy(message = "Rejected."))
@@ -357,18 +364,25 @@ object ZioHttpBrowserAuthFixture {
    * Usage: ZioHttpBrowserAuthFixture PORT. The origin defaults to
    * http://localhost:PORT.
    */
-  def main(args: Array[String]): Unit = {
-    val port   = args.headOption.map(_.toInt).getOrElse(throw new IllegalArgumentException("Pass a loopback port"))
-    val origin = sys.env.getOrElse("SPOONBILL_AUTH_ORIGIN", s"http://localhost:$port")
-    val app    = new Application(origin)
-    val routes = new ZioHttpSpoonbill[Any].service(app.config)
-    zio.Unsafe.unsafe { implicit unsafe =>
-      runtime.unsafe
-        .run(
-          ZIO.succeed(println(s"Synthetic ZIO HTTP browser-auth fixture starting at $origin")) *>
-            Server.serve(routes).provide(Server.defaultWith(_.binding("127.0.0.1", port)))
-        )
-        .getOrThrowFiberFailure()
-    }
-  }
+  override def run =
+    for {
+      args <- getArgs
+      port <- ZIO.attempt(args.headOption.map(_.toInt).getOrElse(throw new IllegalArgumentException("Pass a loopback port")))
+      origin = sys.env.getOrElse("SPOONBILL_AUTH_ORIGIN", s"http://localhost:$port")
+      _ <- ZIO.acquireReleaseWith {
+        ZIO.attempt(openProvider()).flatMap { provider =>
+          // Once constructed the coordinator owns the provider.
+          ZIO.attempt(openBrowser(origin, provider)).onError(_ => provider.close().orDie).map((provider, _))
+        }
+      } { case (_, browser) => browser.close().orDie } { case (provider, browser) =>
+        ZIO.scoped[Server] {
+          for {
+            app <- ZIO.attempt(new Application(provider, browser))
+            handle <- new ZioHttpSpoonbill[Any].service(app.config)
+            _ <- ZIO.logInfo(s"Synthetic ZIO HTTP browser-auth fixture starting at $origin")
+            _ <- Server.serve(handle.routes).raceFirst(handle.awaitTermination)
+          } yield ()
+        }.provide(Server.defaultWith(_.binding("127.0.0.1", port)))
+      }
+    } yield ()
 }

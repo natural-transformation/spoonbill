@@ -14,7 +14,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import spoonbill.Context
-import spoonbill.server.{SpoonbillServiceConfig, StateLoader}
+import spoonbill.server.{ManagedHttpRoutes, SpoonbillServiceConfig, StateLoader}
 import spoonbill.state.javaSerialization.*
 
 /**
@@ -36,20 +36,21 @@ final class NativeScala3PekkoSpec extends AnyFreeSpec with Matchers {
     )
     try {
       Persistence(classic) should not be null
-      val binding = Await.result(
-        Http()
-          .newServerAt("127.0.0.1", 0)
-          .bind(pekkoHttpService(config).apply(PekkoHttpServerConfig())),
-        10.seconds
-      )
-      try {
-        val response = Await.result(
-          Http().singleRequest(HttpRequest(uri = s"http://127.0.0.1:${binding.localAddress.getPort}/")),
-          10.seconds
-        )
+      val handle: ManagedHttpRoutes[PekkoHttpService] = pekkoHttpService(config)
+      TestHttpServer.withPort(handle, 10.seconds) { port =>
+        def request() = Await.result(Http().singleRequest(HttpRequest(uri = s"http://127.0.0.1:$port/")), 10.seconds)
+        val response = request()
         response.status shouldBe StatusCodes.OK
-        Await.result(response.entity.toStrict(5.seconds), 10.seconds).data.utf8String should include("native Scala 3")
-      } finally Await.result(binding.terminate(2.seconds), 10.seconds)
+        val html = Await.result(response.entity.toStrict(5.seconds), 10.seconds).data.utf8String
+        html should include("native Scala 3")
+        html should include("render:'")
+        handle.close()
+        Await.result(handle.termination, 10.seconds)
+        handle.isReady shouldBe false
+        val stopped = request()
+        stopped.discardEntityBytes()
+        stopped.status shouldBe StatusCodes.ServiceUnavailable
+      }
     } finally {
       typed.terminate()
       Await.result(typed.whenTerminated, 10.seconds)

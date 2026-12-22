@@ -1,5 +1,3 @@
-import org.apache.pekko.actor.ActorSystem
-import org.apache.pekko.http.scaladsl.Http
 import spoonbill._
 import spoonbill.pekko._
 import spoonbill.server._
@@ -8,9 +6,7 @@ import spoonbill.state.javaSerialization._
 import scala.concurrent.ExecutionContext.Implicits.global
 import scala.concurrent.Future
 
-object PekkoHttpExample extends App {
-
-  private implicit val actorSystem: ActorSystem = ActorSystem()
+object PekkoHttpExample extends SimplePekkoHttpSpoonbillApp {
 
   val applicationContext = Context[Future, Boolean, Any]
 
@@ -32,7 +28,5 @@ object PekkoHttpExample extends App {
     }
   )
 
-  private val route = pekkoHttpService(config).apply(PekkoHttpServerConfig())
-
-  Http().newServerAt("0.0.0.0", 8080).bindFlow(route)
+  def service: ManagedHttpRoutes[PekkoHttpService] = pekkoHttpService(config)
 }

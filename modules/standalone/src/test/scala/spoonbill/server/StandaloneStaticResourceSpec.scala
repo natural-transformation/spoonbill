@@ -11,6 +11,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
+import scala.util.Using
 import spoonbill.auth.*
 import spoonbill.core.auth.{BrowserConfiguration, BrowserProviderScope, HostPrincipal}
 import spoonbill.effect.Effect
@@ -124,13 +125,15 @@ final class StandaloneStaticResourceSpec extends AnyFlatSpec with Matchers {
         stateLoader = StateLoader.default[Future, String]("public"),
         staticResourceLimits = StaticResourceLimits(maxCacheEntries = 2, maxCacheBytes = 32)
       )
-      try serving(spoonbillService(config)) { address =>
-        for (index <- 0 until 40) get(address, s"/static/absent-$index") shouldBe (404 -> "Not found")
-        val clientAsset = get(address, "/static/spoonbill-client.min.js")
-        clientAsset._1 shouldBe 200
-        clientAsset._2.length should be > 32
-        await(provider.resources).bindings shouldBe 0
-        await(provider.resources).views shouldBe 0
+      try Using.resource(spoonbillService(config)) { pages =>
+        serving(pages.service) { address =>
+          for (index <- 0 until 40) get(address, s"/static/absent-$index") shouldBe (404 -> "Not found")
+          val clientAsset = get(address, "/static/spoonbill-client.min.js")
+          clientAsset._1 shouldBe 200
+          clientAsset._2.length should be > 32
+          await(provider.resources).bindings shouldBe 0
+          await(provider.resources).views shouldBe 0
+        }
       } finally await(browser.close())
     }
   }

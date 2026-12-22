@@ -11,7 +11,7 @@ import scala.concurrent.{Await, Promise}
 import scala.concurrent.duration.*
 import spoonbill.cats.IO3Effect
 import spoonbill.effect.Effect
-import spoonbill.server.{ManagedSpoonbillService, spoonbillService, SpoonbillServiceConfig}
+import spoonbill.server.{ManagedSpoonbillService, SpoonbillServiceConfig}
 import spoonbill.server.internal.services.ManagedPageService
 import spoonbill.state.javaSerialization.*
 import spoonbill.state.ownership.{InMemoryLease, InMemoryStateRepository}
@@ -81,7 +81,7 @@ final class StandaloneHostCancellationSpec extends AnyFlatSpec with Matchers {
       override def channelGroup = fail("Registration is still pending")
       override protected def openPages(cfg: SpoonbillServiceConfig[IO, Int, Unit]) =
         Some(new ManagedSpoonbillService[IO] {
-          lazy val service = spoonbillService(cfg)
+          def service = fail("Registration is still pending")
           def started = { waiting.trySuccess(()); registration.future }
           def isReady = false
           def termination = retired.future

@@ -8,8 +8,8 @@ import org.apache.pekko.http.scaladsl.model.{HttpRequest, StatusCodes}
 import org.apache.pekko.persistence.Persistence
 import org.apache.pekko.stream.{Materializer, SystemMaterializer}
 import spoonbill.Context
-import spoonbill.pekko.{PekkoHttpServerConfig, pekkoHttpService}
-import spoonbill.server.{SpoonbillServiceConfig, StateLoader}
+import spoonbill.pekko.{PekkoHttpServerConfig, PekkoHttpService, pekkoHttpService}
+import spoonbill.server.{ManagedHttpRoutes, SpoonbillServiceConfig, StateLoader}
 import spoonbill.state.javaSerialization.*
 
 import scala.concurrent.{Await, ExecutionContext, Future}
@@ -37,14 +37,24 @@ object NativePekkoConsumer {
     )
     try {
       require(Persistence(classic) != null)
-      val binding = Await.result(Http().newServerAt("127.0.0.1", 0)
-        .bind(pekkoHttpService(config).apply(PekkoHttpServerConfig())), 10.seconds)
+      val handle: ManagedHttpRoutes[PekkoHttpService] = pekkoHttpService(config)
       try {
-        val response = Await.result(Http().singleRequest(HttpRequest(uri = s"http://127.0.0.1:${binding.localAddress.getPort}/")), 10.seconds)
-        require(response.status == StatusCodes.OK)
-        val html = Await.result(response.entity.toStrict(5.seconds), 10.seconds).data.utf8String
-        require(html.contains("published native Scala 3"))
-      } finally Await.result(binding.terminate(2.seconds), 10.seconds)
+        Await.result(handle.started, 10.seconds)
+        require(handle.isReady)
+        val binding = Await.result(Http().newServerAt("127.0.0.1", 0)
+          .bind(handle.routes(PekkoHttpServerConfig())), 10.seconds)
+        try {
+          val response = Await.result(Http().singleRequest(HttpRequest(uri = s"http://127.0.0.1:${binding.localAddress.getPort}/")), 10.seconds)
+          require(response.status == StatusCodes.OK)
+          val html = Await.result(response.entity.toStrict(5.seconds), 10.seconds).data.utf8String
+          require(html.contains("published native Scala 3"))
+          require(html.contains("render:'"))
+        } finally Await.result(binding.terminate(2.seconds), 10.seconds)
+      } finally {
+        handle.close()
+        Await.result(handle.termination, 10.seconds)
+      }
+      require(!handle.isReady)
     } finally {
       typed.terminate()
       Await.result(typed.whenTerminated, 10.seconds)

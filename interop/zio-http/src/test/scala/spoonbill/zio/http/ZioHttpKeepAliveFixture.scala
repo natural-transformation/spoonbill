@@ -173,18 +173,18 @@ object ZioHttpKeepAliveFixture {
       sessionMode = SessionMode.CustomGuard(permissiveControl, Some(completion(logoutRedirect, onDelivery)))
     )
 
-  def routes(config: SpoonbillServiceConfig[AppTask, String, Any]): Routes[Any, Response] =
-    new ZioHttpSpoonbill[Any].service(config)
+  def routes(config: SpoonbillServiceConfig[AppTask, String, Any]): ZIO[Scope, Throwable, Routes[Any, Response]] =
+    new ZioHttpSpoonbill[Any].service(config).map(_.routes)
 
   /**
    * Run `use` against a loopback server on an OS-assigned port, with a bounded
    * overall duration.
    */
-  def withServer[A](routes: Routes[Any, Response], limit: Duration = Duration.fromSeconds(20))(
+  def withServer[A](routes: ZIO[Scope, Throwable, Routes[Any, Response]], limit: Duration = Duration.fromSeconds(20))(
     use: Int => ZIO[Scope, Throwable, A]
   ): Task[A] =
     ZIO
-      .scoped(Server.install(routes).flatMap(use))
+      .scoped[Server](routes.flatMap(r => Server.install(r)).flatMap(use))
       .provide(Server.defaultWith(_.binding("127.0.0.1", 0)))
       .timeoutFail(new java.util.concurrent.TimeoutException(s"Scenario exceeded $limit"))(limit)
 

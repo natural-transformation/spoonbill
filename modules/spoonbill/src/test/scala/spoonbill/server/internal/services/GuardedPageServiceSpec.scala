@@ -21,7 +21,7 @@ import spoonbill.internal.TimerTestSupport.{Reports, Worker}
 import spoonbill.server.*
 import spoonbill.server.internal.BadRequestException
 import spoonbill.snapshot.ViewSnapshotSession
-import spoonbill.state.{IdGenerator, StateDeserializer, StateManager, StateSerializer, StateStorage}
+import spoonbill.state.{IdGenerator, StateDeserializer, StateManager, StateSerializer}
 import spoonbill.state.javaSerialization.*
 import spoonbill.state.ownership.{GuardedPage, InMemoryLease, InMemoryPageStore, InMemoryStateRepository, PageStoreClock}
 import spoonbill.state.ownership.StorageProtocol.*
@@ -655,13 +655,11 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
     adopted.asScala.toList shouldBe List(7, 8)
   }
 
-  it should "isolate its namespace from unguarded services and key-only bootstrap storage" in withPair { pair =>
+  it should "isolate its namespace from unguarded services" in withPair { pair =>
     val repo = new ManagedPageService.GuardedRepository(limits, Retention.Discard)
-    val guard = SessionMode.CustomGuard(pair, bootstrapStorage = Some(StateStorage.ephemeral[Future, Int]()))
-    for (mode <- List(SessionMode.Legacy[Future, Int](), guard))
-      intercept[IllegalArgumentException] {
-        repo.open(pair.config.copy(sessionMode = mode), settings, timer)
-      }
+    intercept[IllegalArgumentException] {
+      repo.open(pair.config.copy(sessionMode = SessionMode.Legacy[Future, Int]()), settings, timer)
+    }
   }
 
   it should "skip a queued guard open after setup expires and leave the page fresh" in withHost() { host =>

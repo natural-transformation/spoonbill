@@ -16,7 +16,7 @@ object FocusExample extends SimpleAkkaHttpSpoonbillApp {
   // Handler to input
   val inputId = elementId()
 
-  val service: AkkaHttpService = akkaHttpService {
+  def service: ManagedHttpRoutes[AkkaHttpService] = akkaHttpService {
     SpoonbillServiceConfig[Future, Boolean, Any](
       stateLoader = StateLoader.default(false),
       document = _ =>

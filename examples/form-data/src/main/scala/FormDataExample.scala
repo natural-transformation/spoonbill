@@ -23,7 +23,7 @@ object FormDataExample extends SimpleAkkaHttpSpoonbillApp(
   val textFieldName    = "text"
   val multiLineText    = "multiLineText"
 
-  val service = akkaHttpService {
+  def service: ManagedHttpRoutes[AkkaHttpService] = akkaHttpService {
     SpoonbillServiceConfig[Future, State, Any](
       stateLoader = StateLoader.default(State()),
       document = { state =>

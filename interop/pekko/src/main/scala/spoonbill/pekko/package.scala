@@ -54,14 +54,14 @@ package object pekko {
   private[pekko] def acceptsProtocols(protocols: Seq[String]): Boolean =
     protocols.exists(SupportedProtocols.contains)
 
+  /** Open one service per application. Lend its routes to listeners and close
+    * the handle on shutdown or failed startup. A simple app owns it for you.
+    */
   def pekkoHttpService[F[_]: Effect, S: StateSerializer: StateDeserializer, M](
     config: SpoonbillServiceConfig[F, S, M],
     wsLoggingEnabled: Boolean = false
-  )(implicit actorSystem: ActorSystem, materializer: Materializer, ec: ExecutionContext): PekkoHttpService = {
-    httpConfig =>
-      val actual = withReporter(config)
-      routes(spoonbill.server.spoonbillService(actual), actual, httpConfig, wsLoggingEnabled)
-  }
+  )(implicit actorSystem: ActorSystem, materializer: Materializer, ec: ExecutionContext): ManagedHttpRoutes[PekkoHttpService] =
+    managedPekkoHttpService(config, wsLoggingEnabled)(actual => spoonbill.server.spoonbillService(actual))
 
   /** Open once per application with managedPekkoHttpService(config)(storage.open(_, timer)).
     * The opener must create a fresh service with the supplied configuration.

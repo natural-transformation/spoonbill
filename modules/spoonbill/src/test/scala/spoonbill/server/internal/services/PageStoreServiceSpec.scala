@@ -199,11 +199,11 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
   "An owned service" should "refuse separate state storage and guarded sessions" in withPair { pair =>
     val base = pair.receiveConfig
     val storage = StateStorage.ephemeral[Future, Int]()
-    val supplied = base.copy(sessionMode = SessionMode.Legacy(Some(storage)))(base.executionContext)
     val guarded = new GuardedPageFixture(None).sessions.config
-    for (invalid <- List(supplied, guarded)) {
-      intercept[IllegalArgumentException] { buildSpoonbillService(invalid, Some(pair.target)) }
+    intercept[IllegalArgumentException] {
+      buildSpoonbillService(base, Some(pair.target), suppliedStorage = Some(storage))
     }
+    intercept[IllegalArgumentException] { buildSpoonbillService(guarded, Some(pair.target)) }
   }
 
   it should "reload on an unreadable first root and never substitute the initial value for an unreadable edit" in

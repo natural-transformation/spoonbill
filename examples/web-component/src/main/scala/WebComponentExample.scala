@@ -23,7 +23,7 @@ object WebComponentExample extends SimpleAkkaHttpSpoonbillApp {
   val longitude  = AttrDef("longitude")
   val zoom       = AttrDef("zoom")
 
-  val service = akkaHttpService {
+  def service: ManagedHttpRoutes[AkkaHttpService] = akkaHttpService {
     SpoonbillServiceConfig[Future, State, Any](
       stateLoader = StateLoader.default(State()),
       document = state =>

@@ -65,7 +65,7 @@ private[services] final class LongPollingFixture(
       Html(body(button("Add", event("click")(access => access.transition(_ + 1))), p(s"count $state")))
     },
     reporter = reports,
-    sessionMode = SessionMode.Legacy(storage),
+    sessionMode = SessionMode.Legacy(),
     sessionIdleTimeout = idleTimeout,
     heartbeatLimit = Option.when(heartbeats)(2),
     router = router,
@@ -75,7 +75,8 @@ private[services] final class LongPollingFixture(
     config,
     new PageService(config),
     idleTiming = Some(time.idle),
-    nanoTime = () => time.nanos
+    nanoTime = () => time.nanos,
+    suppliedStorage = storage
   )
   val messaging = new MessagingService[Future](
     reporter = reports,

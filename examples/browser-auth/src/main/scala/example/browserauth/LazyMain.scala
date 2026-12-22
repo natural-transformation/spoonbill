@@ -63,13 +63,19 @@ object LazyMain extends IOApp {
                   )
                 )(_.close())
     _ <- Resource.eval(accounts.initialize())
+    handle <- Resource.make(IO {
+                given ActorSystem      = system
+                given ExecutionContext = system.dispatcher
+                given Materializer     = Materializer(system)
+                pekkoHttpService(new Application[IO](accounts).config)
+              })(handle => IO(handle.close()) *> IO.fromFuture(IO(handle.termination)))
+    _ <- Resource.eval(IO.fromFuture(IO(handle.started)))
     _ <- Resource.make(IO.defer {
            given ActorSystem      = system
            given ExecutionContext = system.dispatcher
            given Materializer     = Materializer(system)
-           val application        = new Application[IO](accounts)
-           val service =
-             pekkoHttpService(application.config).apply(PekkoHttpServerConfig(maxRequestBodySize = 64 * 1024))
+           require(handle.isReady, "Browser-auth routes stopped during startup")
+           val service = handle.routes(PekkoHttpServerConfig(maxRequestBodySize = 64 * 1024))
            val denied = ExceptionHandler { case _: SessionAccessDenied =>
              complete(
                HttpResponse(

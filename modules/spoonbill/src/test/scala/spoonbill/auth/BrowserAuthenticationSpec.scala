@@ -184,7 +184,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
   it should "reject the coordinator's guard in the JVM constructor for a custom guard" in withFixture { f =>
     val constructor = classOf[SessionMode.CustomGuard[Future, Page]].getConstructors.head
     val failure = intercept[java.lang.reflect.InvocationTargetException] {
-      constructor.newInstance(f.bundle.access, None, None)
+      constructor.newInstance(f.bundle.access, None)
     }.getCause
     failure shouldBe a[IllegalArgumentException]
     failure.getMessage should include("browser security bundle")
@@ -198,7 +198,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       seenCredential.set(request.cookie(f.configuration.policy.sessionCookieName.value))
       f.browser.currentPrincipal(request).map(result => Page(label = "initial public page", user = right(result)))
     }
-    val service  = spoonbillService(f.configured.copy(stateLoader = loader))
+    val service  = spoonbillService(f.configured.copy(stateLoader = loader)).service
     val response = await(service.http(f.request(token = Some("s" * 43), binding = None)))
     response.status.code shouldBe 200
     val cookie = response.headers.collectFirst {
@@ -214,14 +214,14 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
 
   it should "serve repeated cookie-free pages and deny protected pages without retaining admissions" in withFixture {
     f =>
-      val service = spoonbillService(f.configured)
+      val service = spoonbillService(f.configured).service
       (1 to 100).foreach { _ =>
         val response = await(service.http(f.request(binding = None)))
         response.status.code shouldBe 200
         await(response.body.cancel())
       }
       val deniedService =
-        spoonbillService(f.configured.copy(stateLoader = StateLoader.default(Page(protectedPage = true))))
+        spoonbillService(f.configured.copy(stateLoader = StateLoader.default(Page(protectedPage = true)))).service
       (1 to 100).foreach { _ =>
         intercept[SessionAccessDenied](await(deniedService.http(f.request(binding = None))))
       }
@@ -627,7 +627,11 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       browserReports.warnings.head should include("retainedBindings")
 
       val configured = f.base.copy(reporter = serviceReports, sessionMode = SessionMode.BrowserAuth(f.bundle))
-      spoonbillService(configured)
+      val host = spoonbillService(configured)
+      host.isReady shouldBe true
+      host.close()
+      await(host.termination)
+      host.isReady shouldBe false
       (configured.reporter eq serviceReports) shouldBe true
       val second = right(BrowserBindingSecret.fromString("c" * 43))
       right(await(f.provider.capture(second, None, activate = false)))
@@ -813,7 +817,7 @@ final class BrowserAuthenticationSpec extends AnyFlatSpec with Matchers {
       val loads = new AtomicInteger()
       val service = spoonbillService(f.configured.copy(stateLoader = (_, _) => {
         loads.incrementAndGet(); Future.successful(Page())
-      }))
+      })).service
       def responseText(response: HttpResponse[Future]): String =
         await(response.body.fold(Bytes.empty)(_ ++ _).map(_.asUtf8String))
       val page = await(service.http(f.request(Some(predecessorToken))))

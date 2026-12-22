@@ -142,7 +142,7 @@ class JdbcAccountsSpec extends AnyFlatSpec with Matchers {
       deliveryLimit = 1
     )
     val initialized          = accounts.initialize()
-    private lazy val service = spoonbillService(new Application[Future](accounts).config)
+    private lazy val service = spoonbillService(new Application[Future](accounts).config).service
 
     def cookie(completion: UUID): BrowserSessionToken = await("deliver completion cookie") {
       Stream(Bytes.wrap(completion.toString.getBytes("UTF-8")))

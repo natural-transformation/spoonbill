@@ -86,7 +86,7 @@ object ComponentExample extends SimpleAkkaHttpSpoonbillApp {
       div(s"Render without state")
   }
 
-  val service: AkkaHttpService = akkaHttpService {
+  def service: ManagedHttpRoutes[AkkaHttpService] = akkaHttpService {
     SpoonbillServiceConfig[Future, String, Any](
       stateLoader = StateLoader.default("a"),
       document = { state =>
