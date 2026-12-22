@@ -73,7 +73,7 @@ private[spoonbill] object RemoteLease {
   */
 private[spoonbill] final class RemoteLease private (
   control: StateRepository[[A] =>> A],
-  settings: RemoteLease.Settings,
+  settings: RemoteStorage.LeaseSettings,
   timer: InMemoryLease.Timer,
   worker: ExecutionContext,
   nanoTime: () => Long,

@@ -34,7 +34,7 @@ private[spoonbill] final class RemoteOwnership[F[_]](
   releases: StateRepository[[A] =>> A],
   acquireWorker: ExecutionContext,
   releaseWorker: ExecutionContext,
-  settings: RemoteOwnership.Settings,
+  settings: RemoteStorage.OwnershipSettings,
   notifications: ExecutionContext = ExecutionContext.global
 )(using F: Effect[F]) {
   import RemoteOwnership.*
