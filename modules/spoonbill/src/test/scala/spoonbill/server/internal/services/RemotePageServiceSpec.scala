@@ -180,14 +180,14 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers {
   it should "reject a shared receipt window before scheduling registration" in {
     Using.resource(new RemoteServiceFixture(renewals = 0, releases = 0)) { f =>
       val error = intercept[IllegalArgumentException](f.open(config))
-      error.getMessage should include("renewal receipts")
+      error.getMessage should include("at least 22 renewal receipts")
     }
   }
 
   it should "require two release receipts per view up to the host's own limit" in {
     Using.resource(new RemoteServiceFixture(releases = 7)) { f =>
       val error = intercept[IllegalArgumentException](f.open(config))
-      error.getMessage should include("release receipts")
+      error.getMessage should include("at least 8 release receipts")
     }
     Using.resource(new RemoteServiceFixture(releases = 6)) { f =>
       // The store allows four views, but this host only needs room for three.
@@ -203,7 +203,7 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers {
     }
     // Two hosts, 24 slots. A 10 s window spans 12 ticks at 909 ms,
     // and 11 ticks at 910 ms, plus a request already in flight.
-    intercept[IllegalArgumentException](open(909))
+    intercept[IllegalArgumentException](open(909)).getMessage should include("at least 26 renewal receipts")
     await(open(910).registration)
   }
 

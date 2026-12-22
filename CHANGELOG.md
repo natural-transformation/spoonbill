@@ -4,10 +4,16 @@
 
 ### 15.0 development
 
+- **Managed page services.** Hosts can opt in to page ownership with
+  `PageStorage.inMemory` or `PageStorage.remote`. Open a
+  `ManagedSpoonbillService` once per host to share it across listeners,
+  check readiness and stop renewal on shutdown. See
+  [managed service construction](docs/state-storage-ownership-design.md#managed-service-construction)
+  for capacity limits and remote restart behavior. The default
+  `spoonbillService(config)` still uses `StateStorage`.
 - **Page storage adapters.** The repository protocol and PostgreSQL
   adapter are public. Use `spoonbill-storage-testkit` in test scope to
   [check an adapter against the shared storage laws](docs/state-storage-ownership-design.md#qualifying-a-page-storage-adapter).
-  The public service factory still uses `StateStorage`.
 - **Page storage metrics.** `Metrics.storage` exposes process-wide counters
   for expirations, stale operations, uncertain outcomes, renewal failures
   and capacity refusals, plus a gauge of pending owner releases.

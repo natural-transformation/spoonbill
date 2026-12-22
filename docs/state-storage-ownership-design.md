@@ -307,6 +307,19 @@ the deadline for a fresh page. BrowserAuth owns its presentation store
 and must keep using its coordinator. The managed factory rejects attempts
 to combine it or a separate `StateStorage` with page ownership.
 
+Size `views` for the peak number of owned **and retained** pages,
+including pages left behind by a refresh during `KeepFor`. Allow room
+for rows awaiting an expiry sweep. A remote host also has its own
+`maxViews`. Reaching either limit can make a new guarded tab reload.
+Each new render takes an `unclaimed` slot. An unattached page occupies
+it for `sessionIdleTimeout` and until cleanup runs. Repeated reloads can
+exhaust this separate pool and prevent other visitors from loading pages.
+`isReady` checks the lease and does not measure spare capacity.
+
+The in-memory factory uses the full `operations` budget for ordinary
+receipts. It ignores the remote `renewals` and `releases` reservations
+because it performs both operations directly under the store lock.
+
 For [remote deployment](#remote-page-service), provision the store first.
 Pass [RemoteStorage](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/RemoteStorage.scala)
 clients, workers and settings to `PageStorage.remote`. The clients supply
@@ -330,11 +343,19 @@ connects two application hosts to one store.
    On normal shutdown stop dispatching requests and call `close()` on the
    handle. Page retirement fences storage access. Static files, custom HTTP
    routes and authentication callbacks have their own lifetimes.
+   A local close settles owned pages immediately. A remote close stops
+   renewal. The store can still count that registration against `instances`
+   and refuse its stable id until the last committed lease expires.
 4. Keep the maintenance executor, effect runtime and remote workers and
    clients available through [shutdown](#host-shutdown). The handle cancels
    its task and never shuts down a borrowed pool. `termination` reports a
    terminal lease or shutdown failure to the host. It can complete while
    application finalizers and outstanding storage calls are still draining.
+   For rolling restarts, allow room for overlapping registrations and
+   pages. A remote page still owned at shutdown needs lease expiry and
+   a sweep before a peer can recover it. The `KeepFor` window starts at
+   expiry. A browser that reconnects earlier can receive a reload and
+   abandon the original page even though the store retains its state.
 
 ## Repository contract
 
@@ -1061,8 +1082,9 @@ This keeps inline continuations on Future and Cats Effect 2 off the JDBC
 workers. Supply distinct asynchronous executors that explicitly reject
 excess work. Avoid policies that silently drop tasks or run them on the
 submitting thread. If the service executor rejects delivery, the global
-executor delivers the original outcome. Public service construction
-still uses the existing storage API.
+executor delivers the original outcome. Supply the clients to
+[`PageStorage.remote`](#managed-service-construction) to serve pages
+from this store.
 
 Cats Effect 3 and ZIO now run JDBC on the supplied pool instead of the
 runtime's blocking pool. Cancelling the asynchronous wait can finish

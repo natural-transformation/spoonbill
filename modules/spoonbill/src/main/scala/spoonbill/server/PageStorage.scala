@@ -31,6 +31,10 @@ trait ManagedSpoonbillService[F[_]] extends AutoCloseable {
 
   /** Stop renewal and initiate page retirement, even during startup. Idempotent.
     * The host stops dispatch to all routes and closes its own resources.
+    * Local close settles the lease and its pages immediately. Remote close
+    * leaves the registration until lease expiry. A peer can recover a page
+    * still owned at shutdown only after expiry and a sweep. A browser that
+    * reconnects earlier can reload and lose its reference to the retained state.
     */
   def close(): Unit
 }
@@ -79,6 +83,8 @@ object PageStorage {
   /** Allocate a fresh process-local namespace. All hosts using this value
     * share its bounds, guard policy and retention. Use a period shorter
     * than the lease lifetime and leave room for pauses between ticks.
+    * Renewal and release need no local receipts, so their remote quotas
+    * are ignored. The full operations limit is available for ordinary work.
     */
   def inMemory[F[_], S](
     limits: Limits,
@@ -91,10 +97,10 @@ object PageStorage {
     new PageStorage[F, S](limits.namespace, retention) {
       // The local guard checks the source under the same lock as its ordinary
       // claim. Only this guard can access the private backing repository.
+      private val local = limits.copy(renewals = 0, releases = 0, namespace = Namespace.Unguarded)
       private val store = limits.namespace match {
-        case Namespace.Unguarded => Left(InMemoryStateRepository(limits))
-        case mode => Right(new ManagedPageService.GuardedRepository(
-          limits.copy(namespace = Namespace.Unguarded), retention, projected = mode == Namespace.Projected))
+        case Namespace.Unguarded => Left(InMemoryStateRepository(local))
+        case mode => Right(new ManagedPageService.GuardedRepository(local, retention, projected = mode == Namespace.Projected))
       }
 
       private[server] def openPages[M](

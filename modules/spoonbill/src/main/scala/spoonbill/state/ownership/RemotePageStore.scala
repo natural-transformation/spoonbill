@@ -34,9 +34,11 @@ private[spoonbill] object RemotePageStore {
     val window = limits.commitWithin.value + limits.retryFor.value
     val perInstance = (window - 1) / settings.lease.period.value + 2
     require(limits.protectedReceipts && limits.renewals / limits.instances >= perInstance,
-      "Reserve renewal receipts for every instance, including one queued renewal per instance")
+      s"Reserve at least ${BigInt(perInstance) * limits.instances} renewal receipts for ${limits.instances} instances " +
+        s"including one queued renewal each (configured ${limits.renewals})")
     require(limits.releases / 2 >= settings.ownership.maxViews,
-      "Reserve two release receipts per view up to this host's maxViews")
+      s"Reserve at least ${2L * settings.ownership.maxViews} release receipts for maxViews " +
+        s"${settings.ownership.maxViews} (configured ${limits.releases})")
     RemoteLease.install(clients.control, settings.lease, timer, workers.control, instance, nanoTime, metrics) { lease =>
       val renders = new RemoteRender[F](lease, clients.renders, clients.cleanup, workers.render, workers.cleanup,
         settings.render, reporter)
