@@ -24,6 +24,74 @@ async function until(test, message) {
     await pause(20);
   }
 }
+
+// A refused attach leaves its fresh render in the store. A tab that keeps reloading
+// would exhaust all four fresh places before another visitor could load a page.
+async function exerciseCapacity(browser, engine, storage) {
+  const context = await browser.newContext();
+  context.setDefaultTimeout(10000);
+  const url = `${origin}/stage/0`;
+  const errors = [];
+  let loads = 0;
+  try {
+    await control(context, 'start?owned=capacity');
+    const owner = await context.newPage();
+    await owner.goto(url);
+    await owner.waitForFunction(() => window.Spoonbill?.ready === true);
+
+    const tab = await context.newPage();
+    tab.on('pageerror', error => errors.push(error.message));
+    tab.on('request', request => {
+      if (request.isNavigationRequest() && request.frame() === tab.mainFrame()) loads++;
+    });
+    await tab.addInitScript(mode => {
+      if (mode === 'blocked') Object.defineProperty(window, 'sessionStorage', {
+        get() { throw new DOMException('Storage blocked', 'SecurityError'); },
+      });
+      if (mode === 'full') Storage.prototype.setItem = () => {
+        throw new DOMException('Storage full', 'QuotaExceededError');
+      };
+      // Hold only the reload wait. Real navigation, handshake and reload frames still run.
+      const schedule = window.setTimeout.bind(window);
+      window.setTimeout = (callback, delay, ...args) => {
+        if (!(delay >= 20000 && delay <= 30000)) return schedule(callback, delay, ...args);
+        window.fixtureReload = {delay, run: () => callback(...args)};
+        return 0;
+      };
+    }, storage);
+    await tab.goto(url, {waitUntil: 'commit'});
+    await tab.waitForFunction(() => window.fixtureReload !== undefined);
+    const delay = await tab.evaluate(() => window.fixtureReload.delay);
+    if (storage !== 'available') assert.equal(delay, 30000);
+    await tab.getByText('Connection lost. Waiting to resume.', {exact: true}).waitFor();
+    assert.equal(await tab.evaluate(() => window.Spoonbill.ready), false);
+    const visitor = await fetch(url, {signal: AbortSignal.timeout(10000)});
+    assert.equal(visitor.status, 200);
+    assert.match(await visitor.text(), /render:'/);
+    const expected = storage === 'available' ? 2 : 1;
+    assert.equal(loads, expected, 'The blocked tab must stop requesting fresh renders');
+
+    await owner.evaluate(() => window.Spoonbill.disconnect());
+    await until(async () => (await control(context, 'status')).closed, 'The only view did not retire');
+    await tab.evaluate(() => setTimeout(window.fixtureReload.run, 0));
+    await tab.waitForFunction(() => window.Spoonbill?.ready === true);
+    assert.equal(loads, expected + 1);
+    // Discard ends the page with its socket. A refused reconnect must
+    // reload without waiting on the previous tab timestamp or storage.
+    await Promise.all([
+      tab.waitForEvent('framenavigated', frame => frame === tab.mainFrame()),
+      tab.evaluate(() => window.Spoonbill.disconnect(true)),
+    ]);
+    await tab.waitForFunction(() => window.Spoonbill?.ready === true);
+    assert.equal(loads, expected + 2);
+    assert.deepEqual(errors, []);
+    console.log(JSON.stringify({engine, scenario: 'guarded-capacity', storage, delay, loads, recovered: true}));
+  } finally {
+    try { await control(context, 'release'); }
+    finally { await context.close(); }
+  }
+}
+
 async function exercise(browser, engine, scenario, round) {
   const context = await browser.newContext();
   const errors = [], sockets = [];
@@ -183,6 +251,7 @@ async function exercise(browser, engine, scenario, round) {
     let browser;
     try {
       browser = await ({chromium, webkit})[engine].launch({headless: true, timeout: 15000, env});
+      for (const storage of ['available', 'blocked', 'full']) await exerciseCapacity(browser, engine, storage);
       for (let round = 1; round <= rounds; round++) {
         for (const scenario of ['delayed-render', 'rpc-progress', 'owned-recovery', 'owned-reconstruction', 'owned-projection']) {
           await exercise(browser, engine, scenario, round);

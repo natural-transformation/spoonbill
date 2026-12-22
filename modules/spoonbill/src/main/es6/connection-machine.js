@@ -5,7 +5,7 @@ export const MAX_RECONNECT_TIMEOUT = 5000;
 const MAX_RECOVERY_ATTEMPTS = 3;
 /** The replies to requests of the server that a paused page keeps, at most. */
 export const MAX_KEPT_REPLIES = 128;
-/** One framework reload of an unguarded page in this many milliseconds; a second one waits. */
+/** One automatic reload per window for unguarded pages and refused managed guards. */
 export const RELOAD_WINDOW = 30000;
 const PAGE_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const COUNT_PATTERN = /^(0|[1-9][0-9]{0,15})$/;
@@ -14,6 +14,8 @@ const COUNT_PATTERN = /^(0|[1-9][0-9]{0,15})$/;
 export function initialConnection() {
   return {
     phase: 'dormant',
+    // The document outlives each socket and its guarded view.
+    wasReady: false,
     transport: ConnectionType.LONG_POLLING,
     selected: null,
     epoch: null,
@@ -58,7 +60,7 @@ export function initialConnection() {
     // A view went away while a navigation of the document waited for its
     // confirmation: the page reloads instead of connecting again.
     navigationUnresolved: false,
-    // A framework reload of an unguarded page has started: 'now', or 'waiting'
+    // A rate-limited framework reload has started: 'now', or 'waiting'
     // for the end of the reload window. From then on no transport is current.
     reloading: null,
     // For the note "start with long polling": this document tried a WebSocket,
@@ -295,7 +297,7 @@ export function afterFrame(state, applied, domFrame) {
 }
 
 /**
- * The wait before a framework reload of an unguarded page: none for the first
+ * The wait before a rate-limited framework reload: none for the first
  * one in a window, the rest of the window for a second one. `last` is the time
  * of the last such reload in this tab, or null.
  */
@@ -371,7 +373,7 @@ export function connectionStep(state, event) {
         reconnectDelay: MIN_RECONNECT_TIMEOUT, selected: state.transport};
     case 'ready':
       if (!currentTransport(state, event.epoch) || connectionReady(state)) return state;
-      return {...state, phase: connectionOpened(state) ? 'ready' : 'ready-before-open',
+      return {...state, wasReady: true, phase: connectionOpened(state) ? 'ready' : 'ready-before-open',
         recoveryAttempts: 0, presence: state.presence === 'departed' ? 'departed' : 'active'};
     case 'close-started':
       return currentTransport(state, event.epoch) ? {...state, closing: true} : state;

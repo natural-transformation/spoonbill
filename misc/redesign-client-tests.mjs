@@ -2186,8 +2186,9 @@ test('redesign client regressions against real source modules', { timeout: 10000
       } finally { restoreTiming(saved); }
     });
 
-    await t.test('the reload frame of an unguarded WebSocket page passes the reload guard; a guarded page reloads as before', () => {
-      for (const guarded of [false, true]) {
+    await t.test('a refused managed guard uses the reload limit while a key-only guard still reloads immediately', () => {
+      for (const options of [{}, {auth: true}, {auth: true, render: '34b15d4d-a152-44b2-a0db-be6b4b1f0042.1'}]) {
+        const immediate = options.auth && !options.render;
         const saved = keepTiming();
         const { window } = browser();
         const session = new Map();
@@ -2199,17 +2200,102 @@ test('redesign client regressions against real source modules', { timeout: 10000
         globalThis.clearTimeout = () => {};
         try {
           for (let attempt = 0; attempt < 2; attempt++) {
-            const connection = new Connection('synthetic-session', '/', window.location, guarded ? {auth: true} : {});
+            const connection = new Connection('synthetic-session', '/', window.location, options);
             connection._connectUsingWebSocket();
             WebSocketFake.instances.at(-1).protocol = 'json';
-            const bridge = new Bridge(guarded ? {auth: true, heartbeat: {interval: '0'}} : {heartbeat: {interval: '0'}}, connection);
+            const bridge = new Bridge({...options, heartbeat: {interval: '0'}}, connection);
             connection.dispatcher.dispatchEvent({type: 'message', data: '[1]'});
+            if (attempt === 0) assert.equal(reloads, 1);
             bridge.destroy();
           }
-          assert.equal(reloads, guarded ? 2 : 1, `guarded: ${guarded}`);
-          if (!guarded) assert.ok(timers.some(timer => timer.delay > 25000 && timer.delay <= 30000));
+          assert.equal(reloads, immediate ? 2 : 1, JSON.stringify(options));
+          if (!immediate) {
+            const waits = timers.filter(timer => timer.delay > 25000 && timer.delay <= 30000);
+            assert.equal(waits.length, 1);
+            waits[0].callback();
+            assert.equal(reloads, 2);
+          }
         } finally { restoreTiming(saved); }
       }
+    });
+
+    await t.test('a refused reconnect after sign-in reloads even without tab storage', async () => {
+      const { window } = browser();
+      const saved = keepTiming();
+      const originalFetch = globalThis.fetch;
+      const config = {auth: true, render, heartbeat: {interval: '0'}};
+      const connection = new Connection('synthetic-session', '/', window.location, config);
+      let reloads = 0;
+      window.location.reload = () => { reloads++; };
+      globalThis.fetch = async () => ({status: 204});
+      const delays = [];
+      globalThis.setTimeout = (_, delay) => delays.push(delay);
+      globalThis.clearTimeout = () => {};
+      connection.connect = () => connection._connectUsingWebSocket();
+      try {
+        connection.connect();
+        const first = WebSocketFake.instances.at(-1);
+        first.dispatchEvent({type: 'open'});
+        connection.applicationReady();
+        await connection.commitAuthentication('123e4567-e89b-12d3-a456-426614174000');
+        first.dispatchEvent({type: 'close', wasClean: true});
+        const next = WebSocketFake.instances.at(-1);
+        assert.notEqual(next, first);
+        next.dispatchEvent({type: 'open'});
+        const bridge = new Bridge(config, connection);
+        try {
+          connection.dispatcher.dispatchEvent({type: 'message', data: '[1]'});
+          assert.equal(reloads, 1);
+          assert.equal(delays.includes(30000), false);
+        } finally { bridge.destroy(); }
+      } finally {
+        globalThis.fetch = originalFetch;
+        restoreTiming(saved);
+      }
+    });
+
+    await t.test('a live managed guard without a durable baseline still reloads immediately', () => {
+      const { window } = browser();
+      let reloads = 0;
+      window.location.reload = () => { reloads++; };
+      const config = {auth: true, render: '34b15d4d-a152-44b2-a0db-be6b4b1f0042.1', heartbeat: {interval: '0'}};
+      const connection = new Connection('synthetic-session', '/', window.location, config);
+      connection._connectUsingWebSocket();
+      const bridge = new Bridge(config, connection);
+      try {
+        connection.dispatcher.dispatchEvent({type: 'message', data: '[21,false]'});
+        connection.dispatcher.dispatchEvent({type: 'message', data: '[1]'});
+        assert.equal(reloads, 1);
+      } finally { bridge.destroy(); }
+    });
+
+    await t.test('a refused managed guard waits even when the tab cannot remember a reload', () => {
+      const saved = keepTiming();
+      try {
+        for (const storage of [undefined, {getItem() { throw Error('blocked'); }},
+          {getItem: () => null, setItem() { throw Error('full'); }}, {getItem: () => null, setItem() {}}]) {
+          const { window } = browser();
+          window.sessionStorage = storage;
+          let reloads = 0, notices = 0;
+          window.location.reload = () => { reloads++; };
+          const timers = [];
+          globalThis.setTimeout = (callback, delay) => { timers.push({callback, delay}); };
+          globalThis.clearTimeout = () => {};
+          const config = {auth: true, render: '34b15d4d-a152-44b2-a0db-be6b4b1f0042.1', heartbeat: {interval: '0'}};
+          const connection = new Connection('synthetic-session', '/', window.location, config);
+          connection._connectUsingWebSocket();
+          connection.dispatcher.addEventListener('interrupt', () => { notices++; });
+          const bridge = new Bridge(config, connection);
+          try {
+            for (let i = 0; i < 2; i++) connection.dispatcher.dispatchEvent({type: 'message', data: '[1]'});
+            assert.equal(reloads, 0);
+            assert.equal(notices, 1);
+            assert.deepEqual(timers.map(timer => timer.delay), [30000]);
+            timers[0].callback();
+            assert.equal(reloads, 1);
+          } finally { bridge.destroy(); }
+        }
+      } finally { restoreTiming(saved); }
     });
   } finally {
     for (const [name, descriptor] of originalGlobals) {
