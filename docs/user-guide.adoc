@@ -972,6 +972,13 @@ Sources and examples:
 |ZIO HTTP |`spoonbill-zio-http` |`new ZioHttpSpoonbill[R].service(config)` with a compatible ZIO 2 effect/runtime.
 |===
 
+For managed page storage on ZIO HTTP, acquire
+`new ZioHttpSpoonbill[R].managedService(config)(storage.open(_, timer))`
+once in the application scope. Share `handle.routes` across listeners
+and observe `handle.awaitTermination` for terminal lease loss.
+The link:state-storage-ownership-design.md#zio-http[scoped example] shows
+how to keep the timer and server available through page retirement.
+
 The release's ZIO HTTP integration targets ZIO HTTP 3.11.6 and ZIO 2.1.27.
 Use `ZIOAppDefault`, a `Runtime[R]`, and `Zio2Effect`; old `ZEnv` and
 `DefaultRuntime` examples are not the ZIO 2 setup. The complete

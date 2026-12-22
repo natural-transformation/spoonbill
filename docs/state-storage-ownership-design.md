@@ -1834,22 +1834,48 @@ releases its prepared response.
 
 ### ZIO HTTP
 
-The private [ZioHttpSpoonbill.managedService](../interop/zio-http/src/main/scala/spoonbill/zio/http/ZioHttpSpoonbill.scala)
+The public [ZioHttpSpoonbill.managedService](../interop/zio-http/src/main/scala/spoonbill/zio/http/ZioHttpSpoonbill.scala)
 opens one page service per evaluation. Acquire it once in the application
-scope and share the resulting routes across listeners. For one listener,
-keep `Server.serve` inside that scope and provide the server layer outside
-it. This starts page retirement before the server drains. A listener with
-a shorter lifetime can borrow the routes without closing the application.
+scope and share `handle.routes` across listeners. A listener with a shorter
+lifetime can borrow the routes without closing the application.
 
-Validation runs before registration. Acquisition and finalizer registration
-are uninterruptible. If route construction fails, the adapter closes the
-handle immediately, even when the caller recovers inside the same scope.
+For example, given a ZIO 2 `Task` application with an implicit
+`Zio2Effect[Any, Throwable]`, a configuration, a `PageStorage` and a timer,
+keep the server layer outside the application scope. That way the pages
+start retiring before the server drains.
+
+```scala
+import spoonbill.zio.http.ZioHttpSpoonbill
+import zio.ZIO
+import zio.http.Server
+
+ZIO.scoped[Server] {
+  new ZioHttpSpoonbill[Any].managedService(config)(storage.open(_, timer)).flatMap { handle =>
+    Server.serve(handle.routes).raceFirst(handle.awaitTermination)
+  }
+}.provide(Server.defaultWithPort(8080))
+```
+
+`raceFirst` ends the serving effect on either success or failure of
+`awaitTermination`. This lets the caller observe terminal lease loss even
+when the listener is still healthy. An application sharing a server can
+observe the same effect independently. Check `handle.isReady` before
+advertising readiness. A temporary local lease replacement can clear
+readiness and return HTTP 503 without ending the application.
+
+Validation runs before registration. The adapter installs cleanup before
+the interruptible wait for registration. A failed or interrupted startup
+releases the handle even if the caller recovers inside the same scope.
 A failed bind or interruption that ends the application scope also releases
-the handle. The public `service(config)` keeps its existing storage behavior.
-The host retains ownership of its timer, executor, runtime and browser
-authentication providers.
+the handle. Scope cleanup waits for page retirement. Keep the borrowed
+timer, workers and runtime available until it finishes. The host still
+owns these resources. A custom wrapper must complete `termination` on
+shutdown, even if `close()` throws. `service(config)` keeps its existing
+storage behavior and browser authentication providers keep their separate
+lifetime.
 
-Closing the scope signals shutdown and closes the page service. Requests
+Closing the scope signals shutdown and closes the page service. Terminal
+service loss also signals the sockets while the scope is open. Requests
 that reach the installed routes after shutdown receive HTTP 503. ZIO HTTP
 keeps installed routes, so replacing an application at the same path needs
 a fresh server or a dispatcher that the host can switch. A pending
@@ -2310,8 +2336,10 @@ share a registration across two loopback listeners for each transport.
 They close the application while one listener is still running and check
 view retirement, socket shutdown and rejection of late requests.
 The [scope tests](../interop/zio-http/src/test/scala/spoonbill/zio/http/ZioHttpManagedServiceSpec.scala)
-cover interruption during acquisition, replay on a single registration
-slot, route construction failure and an occupied port.
+cover interruption during acquisition and registration, delayed retirement,
+terminal failure, readiness changes, route construction failure and an occupied port.
+An [external application](../interop/zio-http/src/test/scala/sessionconsumer/ZioHttpPageStorageSpec.scala)
+reuses the only registration slot and the same timer in two successive scopes.
 The [setup](../interop/zio-http/src/test/scala/spoonbill/zio/http/WebSocketSetupSpec.scala)
 and [handler tests](../interop/zio-http/src/test/scala/spoonbill/zio/http/ZioHttpSocketOwnershipSpec.scala)
 check masked startup, deadline expiry and independent or concurrent
