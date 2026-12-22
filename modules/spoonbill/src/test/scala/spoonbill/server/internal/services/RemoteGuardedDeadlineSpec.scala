@@ -41,6 +41,7 @@ final class RemoteGuardedDeadlineSpec extends AnyFlatSpec with Matchers {
     var closes = 0
     var opens = 0
     var released = false
+    var checkOwner: () => Future[Boolean] = () => Future.successful(!released)
     var deny = false
     val deletion = Promise[() => Future[Unit]]()
     var loss: () => Unit = () => fail("Missing loss callback")
@@ -99,10 +100,10 @@ final class RemoteGuardedDeadlineSpec extends AnyFlatSpec with Matchers {
         if (block == "claim reply") hold(claimReply) else gate("claim")(Future.successful(Right(manager)))
       def acquireProjected() = fail("Unexpected projected acquisition")
       def confirmReconstruction() = gate("confirm")(Future.successful(true))
-      def live = Future.successful(!released)
+      def live = checkOwner()
       def release() = {
         if (!released) { released = true; onRelease() }
-        Future.unit
+        gate("release")(Future.unit)
       }
     }
     private val pages = new GuardedPageStore[Future] {
@@ -282,6 +283,37 @@ final class RemoteGuardedDeadlineSpec extends AnyFlatSpec with Matchers {
     host.released shouldBe true
     host.closes shouldBe 1
     host.finish()
+  }
+
+  "A stopped view" should "drop input before the pending release revokes its owner" in {
+    val host = new Host("release")
+    val attached = await(host.pending).asInstanceOf[SessionStart.Attached[Future]]
+    host.loss()
+    host.worker.drain()
+    await(host.entered.future)
+    // The local view has denied admission. The store can still report
+    // a live owner until release completes. A malformed frame makes
+    // accidental delivery to the frontend observable in the reporter.
+    var checks = 0
+    host.checkOwner = () => { checks += 1; Future.successful(true) }
+    try {
+      await(host.input.enqueue("not a frame"))
+      host.worker.drain()
+      checks should be > 0
+    } finally host.finish()
+    await(attached.release())
+    host.fixture.reports.errors shouldBe empty
+  }
+
+  "A failed input owner check" should "report the failure even if its type is a denial" in {
+    val host = new Host("input")
+    val attached = await(host.pending).asInstanceOf[SessionStart.Attached[Future]]
+    val failure = new SessionAccessDenied
+    host.checkOwner = () => Future.failed(failure)
+    await(host.input.enqueue("""[6,"0:x"]"""))
+    host.finish()
+    await(attached.release())
+    host.fixture.reports.errors shouldBe Vector("Unhandled error" -> failure)
   }
 
   "A denied child deletion" should "let the supervisor discard before ordinary guard retirement" in {
