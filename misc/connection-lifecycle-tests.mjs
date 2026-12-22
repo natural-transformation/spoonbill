@@ -338,7 +338,8 @@ test('guarded reconnect backoff is capped and resets on transport open', () => e
   assert.equal(env.nextTimer(), 200);
 }));
 
-test('a remote guarded handoff retries the same page with bounded backoff until application readiness', () => environment(async env => {
+test('a remote guarded handoff retries the same page with bounded backoff until application readiness', t => environment(async env => {
+  t.mock.method(Date, 'now', () => 10000);
   const connection = env.create({auth: true, render: RENDER, guardRetry: 6000});
   const open = delay => {
     assert.equal(env.timers.size, 1);
@@ -378,14 +379,42 @@ test('a remote guarded handoff retries the same page with bounded backoff until 
   assert.ok(env.sockets.every(s => s.sent.length === 0));
 }));
 
-test('a broken link leaves no handoff retry on a refused guarded reconnect', () => environment(async env => {
+for (const [clean, budget, windowMs] of [[false, 5000, 3000], [true, 6000, 5000], [true, 1200, 1200]]) {
+  test(`a live close starts one ${windowMs} ms handoff window across replacement sockets`, t => environment(async env => {
+    let now = 10000;
+    t.mock.method(Date, 'now', () => now);
+    const connection = env.create({auth: true, render: RENDER, guardRetry: budget});
+    connection.connect(); env.nextTimer(); env.sockets[0].open();
+    connection.applicationReady();
+    env.sockets[0].finishClose(clean);
+    await env.flush();
+    assert.equal(env.nextTimer(), 200);
+    now += windowMs - 75;
+    env.sockets[1].open();
+    // Input cancellation during a normal shutdown can also close the socket abruptly.
+    assert.equal(connection.retryGuardedAttach(), true);
+    await env.flush();
+    assert.equal(env.nextTimer(), 75);
+    now += 75;
+    env.sockets[2].open();
+    assert.equal(connection.retryGuardedAttach(), false);
+    assert.equal(env.timers.size, 0);
+  }));
+}
+
+test('a long outage consumes the retry window before the first refusal', t => environment(async env => {
+  let now = 10000;
+  t.mock.method(Date, 'now', () => now);
   const connection = env.create({auth: true, render: RENDER, guardRetry: 5000});
   connection.connect(); env.nextTimer(); env.sockets[0].open();
   connection.applicationReady();
   env.sockets[0].finishClose(false);
   await env.flush();
-  assert.equal(env.nextTimer(), 200);
-  env.sockets[1].open();
+  now += 1500;
+  env.nextTimer(); env.sockets[1].finishClose(false);
+  await env.flush();
+  now += 1500;
+  env.nextTimer(); env.sockets[2].open();
   assert.equal(connection.retryGuardedAttach(), false);
   assert.equal(env.timers.size, 0);
 }));
@@ -410,7 +439,8 @@ test('a successful sign-in on a retained page skips handoff retries even after a
   assert.deepEqual(env.sockets[1].sent, []);
 }));
 
-test('only a configured remote guard can retry and the retry budget runs out', () => environment(async env => {
+test('only a configured remote guard can retry and the retry budget runs out', t => environment(async env => {
+  t.mock.method(Date, 'now', () => 10000);
   for (const options of [{auth: true, render: RENDER}, {auth: true, guardRetry: 200},
     {auth: true, render: RENDER, replacement: true, guardRetry: 200}, {auth: true, render: RENDER, guardRetry: 200}]) {
     const connection = env.create(options);

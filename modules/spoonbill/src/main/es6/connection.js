@@ -748,7 +748,7 @@ export class Connection {
   retryGuardedAttach() {
     const state = this._lifecycle;
     if (state.guardRetry && state.guardRetry.epoch === state.epoch && state.epoch !== null) return true;
-    const next = connectionStep(state, {type: 'guard-refused'});
+    const next = connectionStep(state, {type: 'guard-refused', now: Date.now()});
     if (state === next) return false;
     this._lifecycle = next;
     this.disconnect(true);
@@ -778,6 +778,7 @@ export class Connection {
    * @private
    */
   async _onClose(clean) {
+    const now = Date.now();
     const disconnectedSocket = this._webSocket;
     const disconnectedEpoch = this._lifecycle.epoch;
     // The close lifecycle has started: a connect() waits for its end (socketState).
@@ -802,7 +803,7 @@ export class Connection {
     }
 
     // Allow reconnect to re-emit open and reinitialize the bridge.
-    this._lifecycle = connectionStep(this._lifecycle, {type: 'close', epoch: disconnectedEpoch, clean});
+    this._lifecycle = connectionStep(this._lifecycle, {type: 'close', epoch: disconnectedEpoch, clean, now});
     let event = this._createEvent('close');
     this._dispatcher.dispatchEvent(event);
     if (this._lifecycle.reconnect) {

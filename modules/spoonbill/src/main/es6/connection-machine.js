@@ -3,6 +3,8 @@ export const ConnectionType = {WEB_SOCKET: 0, LONG_POLLING: 1};
 export const MIN_RECONNECT_TIMEOUT = 200;
 export const MAX_RECONNECT_TIMEOUT = 5000;
 const MAX_RECOVERY_ATTEMPTS = 3;
+// Cancelling input can interrupt the close handshake even on a rolling restart.
+const ABRUPT_HANDOFF_WINDOW = 3000;
 /** The replies to requests of the server that a paused page keeps, at most. */
 export const MAX_KEPT_REPLIES = 128;
 /** One automatic reload per window for unguarded pages and refused managed guards. */
@@ -377,26 +379,35 @@ export function connectionStep(state, event) {
     case 'ready':
       if (!currentTransport(state, event.epoch) || connectionReady(state)) return state;
       return {...state, wasReady: true, phase: connectionOpened(state) ? 'ready' : 'ready-before-open',
-        guardRetry: event.guardRetry > 0 ? {remaining: event.guardRetry, delay: MIN_RECONNECT_TIMEOUT, epoch: null} : null,
+        guardRetry: event.guardRetry > 0 ? {remaining: event.guardRetry, until: null, delay: MIN_RECONNECT_TIMEOUT, epoch: null} : null,
         recoveryAttempts: 0, presence: state.presence === 'departed' ? 'departed' : 'active'};
     case 'guard-refused': {
       const retry = state.guardRetry;
-      if (!retry || retry.remaining <= 0 || state.phase !== 'opened' || !state.reconnect ||
+      if (!retry || retry.until === null || state.phase !== 'opened' || !state.reconnect ||
           state.transport !== ConnectionType.WEB_SOCKET || state.presence !== 'active' ||
           authenticationPending(state) || state.reloading !== null || retry.epoch === state.epoch) return state;
       // The physical socket opens successfully even while the old owner
       // is retiring. Keep this backoff across opens, separate from outages.
-      const delay = Math.min(retry.delay, retry.remaining);
-      return {...state, reconnectDelay: delay, guardRetry: {remaining: retry.remaining - delay,
+      // An outage or a slow handshake already spent part of this window.
+      // Bound scheduled waits as well, even if the clock goes backwards.
+      const remaining = Math.min(retry.remaining, retry.until - event.now);
+      if (!(remaining > 0)) return state;
+      const delay = Math.min(retry.delay, remaining);
+      return {...state, reconnectDelay: delay, guardRetry: {remaining: remaining - delay, until: retry.until,
         delay: Math.min(MAX_RECONNECT_TIMEOUT, retry.delay * 2), epoch: state.epoch}};
     }
     case 'close-started':
       return currentTransport(state, event.epoch) ? {...state, closing: true} : state;
-    case 'close':
-      // Only a clean end of a live view suggests a handoff. How a refused
-      // socket closes says nothing about the original view.
-      return currentTransport(state, event.epoch) ? {...state, phase: 'dormant', socketSync: null, closing: false,
-        guardRetry: connectionReady(state) && !event.clean ? null : state.guardRetry} : state;
+    case 'close': {
+      if (!currentTransport(state, event.epoch)) return state;
+      // Only the loss of a ready socket starts the window. A refusal
+      // or a failed connection attempt must never extend it.
+      const closed = {...state, phase: 'dormant', socketSync: null, closing: false};
+      const retry = state.guardRetry;
+      if (!retry || !connectionReady(state)) return closed;
+      const remaining = event.clean ? retry.remaining : Math.min(retry.remaining, ABRUPT_HANDOFF_WINDOW);
+      return {...closed, guardRetry: {...retry, remaining, until: event.now + remaining}};
+    }
     case 'disconnect':
       // Long polling has no socket whose close ends it: the disconnect ends
       // its transport here, so nothing of it is current any more, and it

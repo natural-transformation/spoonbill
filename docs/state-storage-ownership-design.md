@@ -382,10 +382,10 @@ An already submitted request can still commit. Size the store for a transaction
 that can touch all pages and nodes still attached to that epoch.
 
 With an unsupported control client, an unconfirmed registration or a
-failed stop, the store can keep the registration
-until its last committed lease expires. During that interval the stable
-id can be refused and the host counts against `instances`. Abandoned
-owners require an expiry sweep before a peer can recover them. The
+failed stop, the store can keep the registration until its last committed
+lease expires. During that interval the stable id can be refused and
+the host counts against `instances`. Abandoned owners require an expiry
+sweep before a peer can recover them. The
 retention window still runs from expiry even if the sweep is late.
 
 For example, the host may close after a port bind fails while registration
@@ -395,27 +395,27 @@ later or is lost. After this kind of startup failure, allow for
 `AlreadyActive` on a restart with the same stable id until the lease expires.
 
 For remote guarded or projected pages using this capability and `KeepFor`,
-the HTTP document carries a retry budget. If a ready view's WebSocket
-closes cleanly, a peer may refuse the replacement socket while the store
-is settling the old owner. The browser retries the same render and session
-with fresh credentials and the current URL. It waits 200 ms after the
-first refusal and doubles each delay, spending at most `releaseWithin`
-or five seconds in total, whichever is shorter. Socket setup and network
-latency add to that time. Only renewed application readiness restores
-this budget. Late replies from the retired view are dropped.
+the HTTP document carries a retry budget. A peer may refuse a replacement
+socket while the store is settling the old owner. After a ready view's
+socket closes, the browser reconnects with the same render and session,
+fresh credentials and the current URL. If refused before a new baseline,
+it waits 200 ms and doubles each subsequent delay up to the remaining budget.
 
-A clean close is a hint. Refusals reveal no ownership information, so a
-permanent refusal after a clean close can also consume the budget. Stop
-the managed handle while the server can still send close frames. If the
-connection breaks abruptly, the browser still attempts to reconnect but
-reloads on the first refusal. A slow handoff can then lose the previous
-view. Reconnects after successful sign-in also skip the extra retries.
-First attachment, live reloads and guards with authentication replacement
-enabled keep their existing behavior.
-After the budget runs out, the next refusal reloads the document. Recovery
-still requires the retained state to be available and authorized. Provide
-a resume hook and a fresh guard epoch, and allow time in `KeepFor` for
-the next retry and handshake.
+The window starts when the browser observes the live socket close.
+It lasts at most `releaseWithin`, capped at five seconds for a clean close
+and three seconds for an abrupt one. A server shutdown can interrupt the
+close handshake, so even an abrupt close allows a short handoff. Time
+already spent disconnected counts. An attempt can finish after the window,
+but a refusal then reloads immediately. Only renewed application readiness
+restores the budget. Late replies from the retired view are dropped.
+
+Refusals reveal no ownership information. A permanent refusal can therefore
+use the whole window and an unusually slow handoff can lose the old view.
+Reconnects after successful sign-in skip the extra retries. First attachment,
+live reloads and guards with authentication replacement enabled keep their
+existing behavior. Recovery still requires the retained state to be
+available and authorized. Provide a resume hook and a fresh guard epoch,
+and allow time in `KeepFor` for the next retry and handshake.
 
 ## Repository contract
 
