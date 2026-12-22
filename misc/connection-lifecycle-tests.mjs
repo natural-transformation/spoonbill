@@ -335,6 +335,65 @@ test('guarded reconnect backoff is capped and resets on transport open', () => e
   assert.equal(env.nextTimer(), 200);
 }));
 
+test('a remote guarded handoff retries the same page with bounded backoff until application readiness', () => environment(async env => {
+  const connection = env.create({auth: true, render: RENDER, guardRetry: 6000});
+  const open = delay => {
+    assert.equal(env.timers.size, 1);
+    assert.equal(env.nextTimer(), delay);
+    const socket = env.sockets.at(-1);
+    assert.equal(query(socket.url).__spoonbill_render, RENDER);
+    socket.open();
+    return socket;
+  };
+  connection.connect();
+  const first = open(200);
+  assert.equal(connection.retryGuardedAttach(), false, 'initial refusal');
+  connection.applicationReady();
+  assert.equal(connection.retryGuardedAttach(), false, 'live reload');
+  first.close();
+  await env.flush();
+  for (const delay of [200, 200, 400, 800]) {
+    open(delay);
+    assert.equal(connection.retryGuardedAttach(), true);
+    await env.flush();
+  }
+  const recovered = open(1600);
+  connection.applicationReady();
+  recovered.close();
+  await env.flush();
+  open(200);
+  assert.equal(connection.retryGuardedAttach(), true);
+  await env.flush();
+  open(200);
+  await connection.disconnect(false);
+  assert.equal(connection.retryGuardedAttach(), false);
+  assert.equal(env.timers.size, 0);
+  assert.ok(env.sockets.every(s => s.sent.length === 0));
+}));
+
+test('only a configured remote guard can retry and the retry budget runs out', () => environment(async env => {
+  for (const options of [{auth: true, render: RENDER}, {auth: true, guardRetry: 200},
+    {auth: true, render: RENDER, replacement: true, guardRetry: 200}, {auth: true, render: RENDER, guardRetry: 200}]) {
+    const connection = env.create(options);
+    connection.connect(); env.nextTimer();
+    env.sockets.at(-1).open();
+    connection.applicationReady();
+    await connection.disconnect(false);
+    await env.flush();
+    connection.connect(); env.nextTimer(); env.sockets.at(-1).open();
+    if (options.render && options.guardRetry && !options.replacement) {
+      assert.equal(connection.retryGuardedAttach(), true);
+      await env.flush();
+      assert.equal(env.nextTimer(), 200);
+      env.sockets.at(-1).open();
+    }
+    assert.equal(connection.retryGuardedAttach(), false);
+    await connection.disconnect(false);
+    await env.flush();
+    assert.equal(env.timers.size, 0);
+  }
+}));
+
 test('permanent disconnect cancels a legacy connection attempt that has not started', () => environment(async env => {
   const connection = env.create();
   connection.connect();

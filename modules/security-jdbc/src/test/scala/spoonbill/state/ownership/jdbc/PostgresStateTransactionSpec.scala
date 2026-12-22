@@ -146,6 +146,93 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  "Lease retirement" should "fence pending work and preserve fresh pages and a restarted instance after reply loss" in {
+    Using.resource(new StateDatabase()) { db =>
+      val repo = open(db, limits.copy(instances = 1))
+      val claim = repo.claim()
+      val lease = claim.owner.lease
+      val other = open(db)
+      val foreign = other.register(lease.instance) // Same epoch number in another store.
+      intercept[IllegalArgumentException](repo.retire(foreign))
+      repo.retire(lease.copy(instance = InstanceId(UUID.randomUUID())))
+      repo.retire(lease.copy(epoch = lease.epoch + 1))
+      repo.read(claim.owner, None) shouldBe ReadResult.Snapshot(1, Map(Id.TopLevel -> initial))
+
+      def reserve(name: String) = repo.send(Reserve(lease, Qsid.of("device", name).viewKey)).asInstanceOf[Reserved].render
+      val fresh = reserve("published")
+      repo.send(Publish(fresh, initial, Millis(5))) shouldBe Published(fresh.page)
+      val rendering = reserve("pending")
+      val publish = repo.queue(Publish(rendering, initial, Millis(5)))
+      val edit = repo.queue(Write(claim.owner, claim.revision, Id.TopLevel, Vector[Byte](9)))
+      val renewal = repo.queue(Renew(lease))
+      val fault = new Fault(db, after = true)
+      val sender = PostgresStateRepository.open(fault.source, repo.store)
+      fault.armed.set(true)
+      intercept[PostgresStateRepository.Failure](sender.retire(lease)).unresolved shouldBe true
+
+      val next = repo.register(lease.instance)
+      val successor = repo.send(Claim(next, fresh.page, Discard)).asInstanceOf[Claimed]
+      repo.send(Reserve(next, pageKey)) shouldBe a[Reserved]
+      repo.send(Reserve(next, rendering.page.key)) shouldBe a[Reserved]
+      sender.retire(lease)
+      repo.commit(OperationId(repo.store, lease.epoch)) shouldBe Registered(lease)
+      for (id <- List(publish, edit, renewal)) repo.commit(id) shouldBe Rejected(Rejection.Lost)
+      repo.read(claim.owner, None) shouldBe ReadResult.Lost
+      repo.read(successor.owner, None) shouldBe ReadResult.Snapshot(1, Map(Id.TopLevel -> initial))
+      other.send(Renew(foreign)) shouldBe Renewed
+    }
+  }
+
+  it should "keep the last confirmed edit for exactly one retention interval and discard provisional state" in {
+    Using.resource(new StateDatabase()) { db =>
+      val repo = open(db, limits.copy(namespace = Namespace.Guarded))
+      val lease = repo.register()
+      def acquire(name: String): Claimed = {
+        val token = repo.send(Reserve(lease, Qsid.of("device", name).viewKey)).asInstanceOf[Reserved].render
+        repo.send(Publish(token, initial, Millis(5))) shouldBe Published(token.page)
+        repo.send(AcquireGuarded(lease, token.page, GuardedSource.Initial, KeepFor(Millis(5)), provisional = true))
+          .asInstanceOf[Claimed]
+      }
+      val confirmed = acquire("confirmed")
+      val provisional = acquire("provisional")
+      repo.send(Confirm(confirmed.owner)) shouldBe Confirmed
+      val edit = repo.queue(Write(confirmed.owner, confirmed.revision, Id.TopLevel, Vector[Byte](8)))
+      repo.commit(edit) shouldBe Changed(2)
+      db.at(2)
+      repo.retire(lease)
+      db.at(4)
+      repo.retire(lease)
+      val peer = repo.register()
+      repo.commit(edit) shouldBe Changed(2)
+      repo.observe(peer, confirmed.owner.page) shouldBe Some(GuardedSource.Recovery(2))
+      repo.send(Reserve(peer, provisional.owner.page.key)) shouldBe a[Reserved]
+      db.at(7)
+      repo.expiredCandidates(2) shouldBe List(ExpiryCandidate.Retained(confirmed.owner.page, 2, 7))
+    }
+  }
+
+  it should "settle a late stop from the original expiry after waiting for the store lock" in {
+    Using.resource(new StateDatabase()) { db =>
+      val repo = open(db)
+      val lease = repo.register()
+      def own(name: String, keep: Long): PageRef = {
+        val token = repo.send(Reserve(lease, Qsid.of("device", name).viewKey)).asInstanceOf[Reserved].render
+        repo.send(Publish(token, initial, Millis(5))) shouldBe Published(token.page)
+        repo.send(Claim(lease, token.page, KeepFor(Millis(keep)))) shouldBe a[Claimed]
+        token.page
+      }
+      val expired = own("expired", 2)
+      val retained = own("retained", 5)
+      // The lease expires at 10 while retirement waits for the store lock.
+      Using.resource(Executors.newSingleThreadExecutor()) { worker =>
+        blocked(db, repo.store, 12)(Future(repo.retire(lease))(ExecutionContext.fromExecutor(worker)))
+      }
+      repo.send(Reserve(repo.register(), expired.key)) shouldBe a[Reserved]
+      db.at(15)
+      repo.expiredCandidates(2) shouldBe List(ExpiryCandidate.Retained(retained, 1, 15))
+    }
+  }
+
   "A render check" should "sample setup, freshness and lease deadlines after waiting for the store lock" in {
     Using.resource(new StateDatabase()) { db =>
       val repo = open(db)
@@ -773,15 +860,17 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  for (protocol <- List("admission", "observation")) {
+  for (protocol <- List("admission", "observation", "retirement")) {
     it should s"reject an old $protocol protocol at open and on an existing client" in {
       Using.resource(new StateDatabase()) { db =>
         val repo = open(db, limits.copy(namespace = Namespace.Guarded))
         val lease = repo.register()
         val page = repo.send(Reserve(lease, pageKey)).asInstanceOf[Reserved].render.page
-        val alter = if (protocol == "admission")
-          "ALTER FUNCTION spoonbill_state_admit_v3 RENAME TO spoonbill_state_admit_v2"
-        else "DROP FUNCTION spoonbill_state_source_v1"
+        val alter = protocol match {
+          case "admission"   => "ALTER FUNCTION spoonbill_state_admit_v3 RENAME TO spoonbill_state_admit_v2"
+          case "observation" => "DROP FUNCTION spoonbill_state_source_v1"
+          case "retirement"  => "DROP FUNCTION spoonbill_state_retire_v1"
+        }
         Using.resource(db.source.getConnection) { connection =>
           Using.resource(connection.createStatement())(_.executeUpdate(alter))
         }
@@ -792,8 +881,11 @@ class PostgresStateTransactionSpec extends AnyFlatSpec with Matchers {
           error.getCause.asInstanceOf[SQLException].getSQLState shouldBe "42883"
         }
         incompatible(PostgresStateRepository.open(db.source, repo.store))
-        if (protocol == "admission") incompatible(repo.admit(Renew(lease)))
-        else incompatible(repo.observe(lease, page))
+        protocol match {
+          case "admission"   => incompatible(repo.admit(Renew(lease)))
+          case "observation" => incompatible(repo.observe(lease, page))
+          case "retirement"  => incompatible(repo.retire(lease))
+        }
       }
     }
   }

@@ -4,7 +4,7 @@ import java.util.UUID
 import java.util.concurrent.ScheduledExecutorService
 import scala.concurrent.Future
 import spoonbill.effect.Effect
-import spoonbill.server.internal.services.ManagedPageService
+import spoonbill.server.internal.services.{ManagedPageService, RemoteRetirement}
 import spoonbill.state.{StateDeserializer, StateSerializer}
 import spoonbill.state.ownership.{InMemoryLease, InMemoryStateRepository, RemoteStorage}
 import spoonbill.state.ownership.StorageProtocol.{InstanceId, Limits, Millis, Namespace, Retention}
@@ -24,6 +24,9 @@ trait ManagedSpoonbillService[F[_]] extends AutoCloseable {
   def isReady: Boolean
 
   /** Completes on close and fails on terminal storage loss or shutdown failure.
+    * For a confirmed registration with a LeaseRetirement control client
+    * (including PostgreSQL), successful close includes store acknowledgement.
+    * Keep the timer and control worker available until this future completes.
     * Local lease replacement can temporarily clear readiness without terminating.
     * Application callbacks and backend operations may still be draining.
     */
@@ -32,9 +35,9 @@ trait ManagedSpoonbillService[F[_]] extends AutoCloseable {
   /** Stop renewal and initiate page retirement, even during startup. Idempotent.
     * The host stops dispatch to all routes and closes its own resources.
     * Local close settles the lease and its pages immediately. Remote close
-    * leaves the registration until lease expiry. A peer can recover a page
-    * still owned at shutdown only after expiry and a sweep. A browser that
-    * reconnects earlier can reload and lose its reference to the retained state.
+    * fences local access immediately and requests retirement asynchronously
+    * when supported. An unknown registration, an unsupported adapter or a
+    * failed retirement can leave ownership in the store until expiry and sweep.
     */
   def close(): Unit
 }
@@ -70,12 +73,12 @@ sealed abstract class PageStorage[F[_], S] private (namespace: Namespace, retent
         throw new IllegalArgumentException("Browser authentication owns its presentation storage")
       case _ => throw new IllegalArgumentException("A page service cannot also use separate state or bootstrap storage")
     }
-    openPages(config, InMemoryLease.timer(timer))
+    openPages(config, timer)
   }
 
   private[server] def openPages[M](
     config: SpoonbillServiceConfig[F, S, M],
-    timer: InMemoryLease.Timer
+    timer: ScheduledExecutorService
   )(using Effect[F], StateSerializer[S], StateDeserializer[S]): ManagedPageService[F]
 }
 
@@ -105,12 +108,14 @@ object PageStorage {
 
       private[server] def openPages[M](
         config: SpoonbillServiceConfig[F, S, M],
-        timer: InMemoryLease.Timer
-      )(using Effect[F], StateSerializer[S], StateDeserializer[S]): ManagedPageService[F] =
+        executor: ScheduledExecutorService
+      )(using Effect[F], StateSerializer[S], StateDeserializer[S]): ManagedPageService[F] = {
+        val timer = InMemoryLease.timer(executor)
         store match {
           case Left(repository)  => ManagedPageService.open(config, repository, settings, timer)
           case Right(repository) => repository.open(config, settings, timer)
         }
+      }
     }
   }
 
@@ -132,12 +137,14 @@ object PageStorage {
     new PageStorage[F, S](policy, retention) {
       private[server] def openPages[M](
         config: SpoonbillServiceConfig[F, S, M],
-        timer: InMemoryLease.Timer
+        executor: ScheduledExecutorService
       )(using Effect[F], StateSerializer[S], StateDeserializer[S]): ManagedPageService[F] = {
         val id = instance.getOrElse(InstanceId(UUID.randomUUID()))
+        val timer = InMemoryLease.timer(executor)
+        val retire = RemoteRetirement(clients.control, workers.control, executor, settings.ownership.releaseWithin)
         if (policy == Namespace.Unguarded)
-          ManagedPageService.openRemote(config, clients, workers, settings, timer, id)
-        else ManagedPageService.openRemoteGuarded(config, clients, workers, settings, timer, retention, id)
+          ManagedPageService.openRemote(config, clients, workers, settings, timer, id, retire = retire)
+        else ManagedPageService.openRemoteGuarded(config, clients, workers, settings, timer, retention, id, retire = retire)
       }
     }
   }

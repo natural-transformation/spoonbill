@@ -77,7 +77,7 @@ final class PostgresRemotePageServiceSpec extends AnyFlatSpec with Matchers {
     }.get
   }
 
-  it should "refuse a duplicate instance without stopping the first service or its host timer" in {
+  it should "refuse a duplicate instance until the first service stops and leave the host timer running" in {
     Using.Manager { use =>
       val fixture = new Fixture(use)
       import fixture.{open, worker, workers}
@@ -95,7 +95,14 @@ final class PostgresRemotePageServiceSpec extends AnyFlatSpec with Matchers {
         val clients = RemoteStorage.Clients[Future](open(), open(), open(), open(), open(),
           open().client[Future](worker(), ExecutionContext.global))
         val storage = PageStorage.remote[Future, Int](clients, workers(), settings, instance = Some(instance))
-        use(storage.open(config, timer))
+        val host = storage.open(config, timer)
+        use(new AutoCloseable {
+          def close(): Unit = {
+            host.close()
+            Await.ready(host.termination, 15.seconds)
+          }
+        })
+        host
       }
 
       val first = start()
@@ -110,6 +117,11 @@ final class PostgresRemotePageServiceSpec extends AnyFlatSpec with Matchers {
       first.close()
       await(first.termination)
       first.isReady shouldBe false
+      val replacement = start()
+      await(replacement.started)
+      replacement.isReady shouldBe true
+      replacement.close()
+      await(replacement.termination)
       timer.isShutdown shouldBe false
     }.get
   }

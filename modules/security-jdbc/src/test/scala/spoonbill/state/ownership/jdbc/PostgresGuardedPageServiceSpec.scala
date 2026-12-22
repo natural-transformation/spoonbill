@@ -124,10 +124,16 @@ final class PostgresGuardedPageServiceSpec extends AnyFlatSpec with Matchers {
         }
       }
       private val application = new RemotePageHost(client, worker, release)
-      private val host = use(application.open(config, timer, instance))
+      private val host = application.open(config, timer, instance)
+      use(new AutoCloseable { def close(): Unit = stop() })
       await(host.started)
       host.isReady shouldBe true
       val service = host.service
+      def stop(): Unit = {
+        host.close()
+        await(host.termination)
+      }
+
       def released(): Unit = {
         releases.poll(15, TimeUnit.SECONDS) shouldBe Result.Released
         await(Future(())(application.releaseWorker))
@@ -139,7 +145,7 @@ final class PostgresGuardedPageServiceSpec extends AnyFlatSpec with Matchers {
         val request = Request(Request.Method.Get, path, Seq("Origin" -> from), None, Queue[Future, Bytes]().stream, cookie)
         service.ws(WebSocketRequest(request, Seq("json")))
       }
-      def live(expected: Int, reset: Boolean, start: Int = 7)(check: Context.BaseAccess[Future, Int, Unit] => Unit): Unit = {
+      def withSocket(expected: Int, reset: Boolean, start: Int)(check: Context.BaseAccess[Future, Int, Unit] => Unit): Unit = {
         val response = await(attach(start))
         try {
           response shouldBe a[WebSocketResponse.Duplex[?]]
@@ -152,6 +158,9 @@ final class PostgresGuardedPageServiceSpec extends AnyFlatSpec with Matchers {
           }
           check(view)
         } finally await(response.release())
+      }
+      def live(expected: Int, reset: Boolean, start: Int = 7)(check: Context.BaseAccess[Future, Int, Unit] => Unit): Unit = {
+        withSocket(expected, reset, start)(check)
         released()
       }
       def reload(response: WebSocketResponse[Future]): Unit = {
@@ -223,6 +232,28 @@ final class PostgresGuardedPageServiceSpec extends AnyFlatSpec with Matchers {
       val pair = new Pair(use, Namespace.Guarded, Some(instance))
       pair.register(instance) shouldBe Result.Rejected(Rejection.AlreadyActive)
     }.get
+  }
+
+  for (mode <- List(Namespace.Guarded, Namespace.Projected)) {
+    it should s"let a peer recover a live $mode edit and reuse the instance id at shutdown" in {
+      Using.Manager { use =>
+        val instance = InstanceId(UUID.randomUUID())
+        val pair = new Pair(use, mode, Some(instance))
+        import pair.*
+        source.reconstruct = mode == Namespace.Guarded
+        source.withSocket(13, reset = true, start = 13) { view =>
+          await(view.transitionForce(_ + 2))
+          // Keep the socket unreleased and the database clock at zero.
+          // Neither a transport release nor lease expiry can help the peer.
+          source.stop()
+          peer.live(15, reset = true, start = 27)(_ => ())
+          peer.resumes.get() shouldBe 1
+          if (mode == Namespace.Projected) checkMarker()
+          val restarted = new Host(Some(instance))
+          restarted.live(15, reset = true, start = 31)(_ => ())
+        }
+      }.get
+    }
   }
 
   it should "reject a delayed resume when a peer acquired and retired the same generation again" in

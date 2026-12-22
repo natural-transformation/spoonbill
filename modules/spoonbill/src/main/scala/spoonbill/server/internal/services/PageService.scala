@@ -9,7 +9,7 @@ import spoonbill.server.internal.NoticeRenderContext
 import spoonbill.server.internal.services.PageService.UpgradeHeadRenderContextProxy
 import spoonbill.state.ownership.StorageProtocol.PageRef
 
-final class PageService[F[_]: Effect, S, M](config: SpoonbillServiceConfig[F, S, M]) {
+final class PageService[F[_]: Effect, S, M](config: SpoonbillServiceConfig[F, S, M], retryMillis: Long = 0L) {
 
   type B = Binding[F, S, M]
 
@@ -53,9 +53,10 @@ final class PageService[F[_]: Effect, S, M](config: SpoonbillServiceConfig[F, S,
     val pollWait = s",lpw:${PollAdmissionMachine.pollWaitMillis(config.longPollingWait.toMillis, config.sessionIdleTimeout.toMillis)}"
     // Keep the generation as text even beyond JavaScript's safe integer range.
     val render = page.fold("")(ref => s",render:'${RenderReference.encode(qsid, ref)}'")
+    val retry = if (page.nonEmpty && retryMillis > 0) s",guardRetry:$retryMillis" else ""
     val kfg =
       s"window['kfg']={sid:'${qsid.sessionId.value}',r:'$mount',clw:'$clw',heartbeat:$heartbeat" +
-        s"$presetIds$wsFlag$wsResume$wsProtocolsFlag$wsCompressionFlag$authFlag$replacementFlag$pollWait$render}"
+        s"$presetIds$wsFlag$wsResume$wsProtocolsFlag$wsCompressionFlag$authFlag$replacementFlag$pollWait$render$retry}"
 
     rc.openNode(XmlNs.html, "script")
     nonce.foreach(n => rc.setAttr(XmlNs.html, "nonce", n.value))

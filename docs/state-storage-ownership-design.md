@@ -26,7 +26,9 @@ the exact owner while local writes drain. It supports retained state,
 [projected snapshots](#projected-snapshots). Hosts can opt in through
 [managed service construction](#managed-service-construction).
 The default factory still uses the existing `StateStorage` API
-and emits the original HTML. Existing applications need no schema changes.
+and emits the original HTML. Applications using the default factory need
+no schema changes. PostgreSQL page stores need the
+[current development schema](#provisioning).
 
 **Proposal.** Give each rendered page a unique generation and
 each view a distinct owner token. Renew one lease per service instance
@@ -344,18 +346,62 @@ connects two application hosts to one store.
    handle. Page retirement fences storage access. Static files, custom HTTP
    routes and authentication callbacks have their own lifetimes.
    A local close settles owned pages immediately. A remote close stops
-   renewal. The store can still count that registration against `instances`
-   and refuse its stable id until the last committed lease expires.
+   renewal and fences the local managers before requesting
+   [store retirement](#graceful-remote-shutdown) where supported.
 4. Keep the maintenance executor, effect runtime and remote workers and
    clients available through [shutdown](#host-shutdown). The handle cancels
    its task and never shuts down a borrowed pool. `termination` reports a
    terminal lease or shutdown failure to the host. It can complete while
    application finalizers and outstanding storage calls are still draining.
-   For rolling restarts, allow room for overlapping registrations and
-   pages. A remote page still owned at shutdown needs lease expiry and
-   a sweep before a peer can recover it. The `KeepFor` window starts at
-   expiry. A browser that reconnects earlier can receive a reload and
-   abandon the original page even though the store retains its state.
+   For a rolling restart with PostgreSQL, wait for successful termination
+   of the registered handle before reusing its stable id. Allow room for
+   overlapping registrations and retained pages.
+
+### Graceful remote shutdown
+
+The synchronous control client can implement
+[`LeaseRetirement`](../modules/spoonbill/src/main/scala/spoonbill/state/ownership/StateRepository.scala).
+The public factory uses this capability on normal shutdown after a confirmed
+registration. PostgreSQL implements it. Wrappers must expose it explicitly.
+Keep the timer and the control worker running until `termination` completes.
+
+The store ends the exact instance epoch under the same lock as renewal,
+acquisition and mutation. It drops unfinished renders, provisional owners
+and pages marked for discard. It preserves fresh published pages and
+settles confirmed owners with their stored retention policy. The retention
+window starts at the earlier of shutdown in the store and lease expiry.
+A peer can then recover a retained root through the usual guard checks.
+Replaying the stop after a lost reply cannot extend the window or affect
+a replacement. Historical operation receipts remain available for replay.
+
+[`RemoteRetirement`](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/RemoteRetirement.scala)
+uses the control worker and one `releaseWithin` budget for dispatch and
+at most one retry of the same epoch. A timeout fails `termination`. An
+already submitted request can still commit. Size the store for a transaction
+that can touch all pages and nodes still attached to that epoch.
+
+With an unsupported control client, a registration whose reply was lost
+during startup, or a failed stop, the store can keep the registration
+until its last committed lease expires. During that interval the stable
+id can be refused and the host counts against `instances`. Abandoned
+owners require an expiry sweep before a peer can recover them. The
+retention window still runs from expiry even if the sweep is late.
+
+For remote guarded or projected pages using this capability and `KeepFor`,
+the HTTP document carries a retry budget. After an application has become
+ready, a replacement socket can receive a reload before the store has
+settled its owner. The browser retries the same render and session with
+fresh credentials and the current URL. The first wait is 200 ms. Each
+wait doubles up to five seconds, spending at most `releaseWithin` in
+scheduled waits, capped at one minute. Socket setup and network latency
+add to that time. Only renewed application readiness restores this budget.
+The browser drops late replies from the retired view. First attachment,
+live reloads and guards with authentication replacement enabled keep
+their existing behavior.
+After the budget runs out, the next refusal reloads the document. Recovery
+still requires the retained state to be available and authorized. Provide
+a resume hook and a fresh guard epoch, and allow time in `KeepFor` for
+the next retry and handshake.
 
 ## Repository contract
 
@@ -1111,7 +1157,8 @@ a server blocked sending results to a stalled client.
 
 The internal schema requires an epoch on rendering rows, the
 `spoonbill_state_render_v1` eligibility function, the
-`spoonbill_state_source_v1` observation function and the
+`spoonbill_state_source_v1` observation function, the
+`spoonbill_state_retire_v1` exact-epoch retirement function and the
 `spoonbill_state_admit_v3` admission function. For an
 earlier development installation, drain the old clients and provision a
 fresh schema and store id. There is no in-place upgrade for that prototype.
@@ -1493,7 +1540,9 @@ or the reason the lease stopped. It can complete before application
 teardown. On either outcome the service stops renewing, revokes managers
 and signals all pending and published views independently. Start a new
 handle to replace a stopped service. An in-flight command can still commit.
-The store applies `Discard` to an abandoned owner when its epoch expires.
+On [graceful shutdown](#graceful-remote-shutdown), the store can settle
+the whole epoch. On expiry it applies the stored crash policy to each
+abandoned owner. Unguarded views use `Discard`.
 Fresh published pages keep their own deadlines and can reach another host.
 
 The ten-second setup timer takes a cancellation action before remote

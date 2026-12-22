@@ -55,6 +55,17 @@ trait StateRepository[F[_]] {
   def expiredCandidates(limit: Int): F[List[ExpiryCandidate]]
 }
 
+/** Optional capability of the synchronous control client for graceful shutdown.
+  * Atomically fence the exact store, instance and epoch against every operation.
+  * Settle its unfinished renders and owners using their recorded crash policies.
+  * Retention runs from the earlier of shutdown and expiry. Preserve published
+  * fresh pages and historical receipts. Repeating a call after a lost reply,
+  * including after a replacement registers, must be safe and idempotent.
+  */
+trait LeaseRetirement extends StateRepository[[A] =>> A] {
+  def retire(lease: Lease): Unit
+}
+
 /** Check the exact reservation before application work and the fresh
   * page before releasing the response. A receipt records only history.
   */

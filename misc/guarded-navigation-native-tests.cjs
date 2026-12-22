@@ -33,6 +33,7 @@ async function exercise(browser, engine, scenario, round) {
       'owned-recovery': '1',
       'owned-reconstruction': 'reconstruct',
       'owned-projection': 'projected',
+      'rolling-restart': 'rolling',
     }[scenario];
     const projected = owned === 'projected';
     const freshRoute = projected || owned === 'reconstruct';
@@ -42,7 +43,8 @@ async function exercise(browser, engine, scenario, round) {
     page.setDefaultNavigationTimeout(10000);
     page.on('pageerror', error => errors.push(error.message));
     page.on('websocket', socket => {
-      const observed = {received: [], closed: false, epochs: [], render: new URL(socket.url()).searchParams.get('__spoonbill_render')};
+      const url = new URL(socket.url());
+      const observed = {received: [], closed: false, epochs: [], path: url.pathname, render: url.searchParams.get('__spoonbill_render')};
       sockets.push(observed);
       socket.on('framereceived', event => {
         const frame = JSON.parse(Buffer.isBuffer(event.payload) ? event.payload.toString('utf8') : event.payload);
@@ -64,6 +66,41 @@ async function exercise(browser, engine, scenario, round) {
     if (projected) assert.equal(await page.locator('#next-clicks').textContent(), '1');
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
     await control(context, 'arm');
+    if (owned === 'rolling') {
+      phase = 'restart';
+      assert.equal(await page.locator('#next-clicks').textContent(), '1');
+      const ref = await page.evaluate(() => {
+        window.fixtureDocument = true;
+        document.cookie = 'fixture-marker=fresh; Path=/';
+        return {render: window.kfg.render, sid: window.kfg.sid, retry: window.kfg.guardRetry};
+      });
+      assert.ok(ref.retry > 0);
+      assert.match(ref.render, /^[0-9a-f-]{36}\.[1-9][0-9]*$/);
+      await control(context, 'restart');
+      await until(() => sockets.length >= 3 && sockets.slice(1, 3).every(s => s.received.includes(1)),
+        'The browser must retry the same page while the peer sees the retiring owner');
+      assert.equal(await page.evaluate(() => window.Spoonbill.ready), false);
+      // This click must never reach the replacement guard, even after its baseline is published.
+      await page.getByRole('button', {name: 'Next', exact: true}).click();
+      phase = 'peer-recovery';
+      await control(context, 'retire');
+      await until(() => sockets.length === 4 && sockets[3].received.includes(21), 'The peer never became ready');
+      await page.waitForFunction(() => window.Spoonbill?.ready === true);
+      assert.equal(await page.evaluate(() => window.fixtureDocument), true, 'Restart reloaded the document');
+      assert.equal(page.url(), origin + '/stage/1');
+      assert.deepEqual(sockets.map(s => s.path), Array(4).fill('/bridge/web-socket/' + ref.sid));
+      assert.deepEqual(sockets.map(s => s.render), Array(4).fill(ref.render));
+      assert.deepEqual(sockets.slice(1, 3).map(s => s.received), [[1], [1]]);
+      assert.deepEqual(sockets.map(s => s.epochs), [['0'], [], [], ['1']]);
+      await page.getByRole('button', {name: 'Record stage', exact: true}).click();
+      const {events} = await control(context, 'await-click');
+      assert.equal(events.filter(e => e.kind === 'peer-resume').length, 1);
+      assert.deepEqual(events.filter(e => e.kind === 'click-count').map(e => e.value), [1]);
+      assert.deepEqual(events.filter(e => e.kind === 'handler').map(e => [e.renderedStage, e.currentStage]), [[1, 1]]);
+      assert.deepEqual(errors, []);
+      console.log(JSON.stringify({engine, scenario, round, refused: 2, recovered: true}));
+      return;
+    }
     if (owned) {
       async function editChild() {
         assert.equal(await page.locator('#color').textContent(), '(0,0,0)');
@@ -184,7 +221,7 @@ async function exercise(browser, engine, scenario, round) {
     try {
       browser = await ({chromium, webkit})[engine].launch({headless: true, timeout: 15000, env});
       for (let round = 1; round <= rounds; round++) {
-        for (const scenario of ['delayed-render', 'rpc-progress', 'owned-recovery', 'owned-reconstruction', 'owned-projection']) {
+        for (const scenario of ['delayed-render', 'rpc-progress', 'owned-recovery', 'owned-reconstruction', 'owned-projection', 'rolling-restart']) {
           await exercise(browser, engine, scenario, round);
         }
       }

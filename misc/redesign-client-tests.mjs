@@ -1429,6 +1429,26 @@ test('redesign client regressions against real source modules', { timeout: 10000
       }
     });
 
+    await t.test('a reply from the retired bridge cannot complete a reused descriptor on the peer', async () => {
+      const {window} = browser();
+      const config = {auth: true, heartbeat: {interval: '0'}, render: '34b15d4d-a152-44b2-a0db-be6b4b1f0042.1', guardRetry: 5000};
+      const connection = new Connection('session', '/', window.location, config);
+      const sent = [];
+      connection.send = message => sent.push(JSON.parse(message));
+      const old = new Bridge(config, connection);
+      const delayed = deferred();
+      window.oldResult = delayed.promise;
+      old._spoonbill.evalJs(0, 'window.oldResult');
+      old.destroy();
+      const peer = new Bridge(config, connection);
+      try {
+        delayed.resolve('old');
+        await delayed.promise;
+        peer._spoonbill.evalJs(0, '"peer"');
+        assert.deepEqual(sent, [[CallbackType.EVALJS_RESPONSE, '0:0:"peer"']]);
+      } finally { peer.destroy(); }
+    });
+
     await t.test('authentication completion sends only its handle over HTTP and reconnects the guarded socket', async () => {
       const { window } = browser();
       const completionId = '123e4567-e89b-12d3-a456-426614174000';

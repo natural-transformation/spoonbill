@@ -13,7 +13,7 @@ import scala.util.control.NonFatal
 import spoonbill.core.security.ViewKey
 import spoonbill.effect.Effect
 import spoonbill.security.jdbc.{JdbcIsolation, JdbcTransactions}
-import spoonbill.state.ownership.{GuardedRepository, StateRepository}
+import spoonbill.state.ownership.{GuardedRepository, LeaseRetirement, StateRepository}
 import spoonbill.state.ownership.StorageProtocol.*
 
 /** Provision and open page storage in a dedicated PostgreSQL schema.
@@ -139,6 +139,7 @@ object PostgresStateRepository {
   private val openSql = """SELECT *,
     'spoonbill_state_render_v1(uuid,text,bigint,uuid,bigint,bigint,boolean)'::regprocedure,
     'spoonbill_state_source_v1(uuid,text,bigint,uuid,bigint)'::regprocedure,
+    'spoonbill_state_retire_v1(uuid,uuid,bigint)'::regprocedure,
     'spoonbill_state_admit_v3(uuid,text,uuid,uuid,bigint,uuid,text,bigint,bigint,bigint,bigint,text,bytea,bigint,bigint)'::regprocedure
     FROM spoonbill_state_store WHERE store_id = ?"""
 
@@ -289,10 +290,20 @@ final class PostgresStateRepository private (
   source: DataSource,
   val store: StoreId,
   val limits: Limits
-) extends GuardedRepository { self =>
+) extends GuardedRepository with LeaseRetirement { self =>
   import PostgresStateRepository.*
 
   override def storeId: Option[StoreId] = Some(store)
+
+  /** One autocommitted decision. An uncertain reply can be retried with the exact same lease. */
+  def retire(lease: Lease): Unit = {
+    require(lease != null && lease.store == store, "The retiring lease must belong to this store")
+    statement(source, store, "SELECT spoonbill_state_retire_v1(?, ?, ?)") { query =>
+      query.setObject(2, lease.instance.value)
+      query.setLong(3, lease.epoch)
+      results(query)(rows => require(rows.next()))
+    }
+  }
 
   /** Supply a dedicated JDBC pool and a separate asynchronous service executor.
     * Both must reject excess work explicitly and stay available through drain.
