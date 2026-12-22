@@ -178,9 +178,11 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
     */
   private[ownership] def projectedManager[F[_]](owner: Owner)(using F: Effect[F]): StateManager[F] =
     new ProjectedStateManager[F](limits.nodesPerPage, metrics) {
+      private val refusals = new StateRepository.OwnerRefusals
+      override private[spoonbill] def lostOwner(error: Throwable): Boolean = refusals.lost(error)
       protected def access[A](operation: => A): F[A] = F.delay {
         query { current =>
-          if (current.read(owner, None) == ReadResult.Lost) throw new Rejected(metrics.rejected(Rejection.Lost))
+          if (current.read(owner, None) == ReadResult.Lost) throw refusals.reject(metrics.rejected(Rejection.Lost))
           operation
         }
       }
@@ -195,9 +197,12 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
    * that started earlier finishes later. Release never waits for a codec.
    */
   def manager[F[_]](owner: Owner, requireRoot: Boolean = false)(using F: Effect[F]): StateManager[F] = new StateManager[F] {
+    private val refusals = new StateRepository.OwnerRefusals
+    override private[spoonbill] def lostOwner(error: Throwable): Boolean = refusals.lost(error)
+
     private def current(): Nodes = query(_.read(owner, None)) match {
       case ReadResult.Snapshot(_, nodes) => nodes
-      case ReadResult.Lost               => throw new Rejected(metrics.rejected(Rejection.Lost))
+      case ReadResult.Lost               => throw refusals.reject(metrics.rejected(Rejection.Lost))
       case ReadResult.Unchanged(_)       => throw new IllegalStateException("Missing requested snapshot")
     }
 
@@ -208,7 +213,7 @@ private[spoonbill] final class InMemoryStateRepository private[ownership] (
     private def edit(node: Id, bytes: Option[Vector[Byte]]): Unit =
       decision(_.edit(owner, node, bytes)) match {
         case Result.Changed(_)       => ()
-        case Result.Rejected(reason) => throw new Rejected(reason)
+        case Result.Rejected(reason) => throw refusals.reject(reason)
         case _                       => throw new IllegalStateException("Unexpected local mutation result")
       }
 

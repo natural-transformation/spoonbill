@@ -201,6 +201,12 @@ final class ApplicationInstance[
     case _                             => Effect[F].unit
   }
 
+  // Refused work still follows the normal failure path, including failing
+  // render promises and retiring failed navigations. The service reports
+  // the loss of its epoch once, independently of these individual tasks.
+  private def reportInteractionFailure(message: => String, error: Throwable): Unit =
+    if (!stateManager.lostOwner(error) && !frontend.lostOwner(error)) reporter.error(message, error)
+
   private def onState(maybeRenderCallback: Seq[Effect.Promise[Unit]]): F[Unit] = {
     // Both kinds of view confirm navigation after publication. An unguarded
     // render sends its own URL with the number of the last navigation.
@@ -332,7 +338,7 @@ final class ApplicationInstance[
         case _: spoonbill.server.SessionAccessDenied if tearingDown => Effect[F].unit
         case error if frontend.guarded => frontend.close().flatMap(_ => Effect[F].fail(error))
         case error =>
-          reporter.error("Unable to route a history event", error)
+          reportInteractionFailure("Unable to route a history event", error)
           Effect[F]
             .delay {
               lifecycle.modify(ApplicationLifecycleMachine.retire)
@@ -400,7 +406,7 @@ final class ApplicationInstance[
         // A newer render won during authorization. The event was discarded and
         // counted by the frontend; it is not an application error.
         case Frontend.ObsoleteBrowserEvent => ()
-        case error                         => reporter.error(s"Unable to process event $dem", error)
+        case error                         => reportInteractionFailure(s"Unable to process event $dem", error)
       })
     if (frontend.guarded) frontend.runBrowserAction(process, dem.renderRevision, dem.sensitiveDeparture) else process.start.unit
   }
@@ -574,7 +580,7 @@ final class ApplicationInstance[
                  .buffer(delayedRender)
                  .foreach { xs =>
                    onState(xs.flatMap(_._3)).recover { case error =>
-                     reporter.error("Unable to process buffered state update", error)
+                     reportInteractionFailure("Unable to process buffered state update", error)
                      ()
                    }
                  }
@@ -582,7 +588,7 @@ final class ApplicationInstance[
              } else {
                internalStateStream.foreach { x =>
                  onState(x._3.toSeq).recover { case error =>
-                   reporter.error("Unable to process state update", error)
+                   reportInteractionFailure("Unable to process state update", error)
                    ()
                  }
                }.start
@@ -610,7 +616,7 @@ final class ApplicationInstance[
                  .buffer(delayedRender)
                  .foreach { xs =>
                    onState(xs.flatMap(_._3)).recover { case error =>
-                     reporter.error("Unable to process buffered state update", error)
+                     reportInteractionFailure("Unable to process buffered state update", error)
                      ()
                    }
                  }
@@ -618,7 +624,7 @@ final class ApplicationInstance[
              } else {
                internalStateStream.foreach { x =>
                  onState(x._3.toSeq).recover { case error =>
-                   reporter.error("Unable to process state update", error)
+                   reportInteractionFailure("Unable to process state update", error)
                    ()
                  }
                }.start

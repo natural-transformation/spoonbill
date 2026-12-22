@@ -1530,6 +1530,27 @@ extension error. A remote epoch failure still produces one service error.
 Failures from the extension's own callbacks keep their usual reporting,
 even when the callback encounters a lost owner during shutdown.
 
+The store can fence a view before its shutdown notification arrives.
+Queued transitions, renders, timers, component loads and unguarded browser
+input can reach the owner check during that interval. For these operations
+the runtime skips the extra error report when the view's own check or
+state manager refuses the work with `Lost`. A remote view's component
+edit queue can refuse a late load before the state manager sees it, so
+both identify refusals from the same owner.
+
+Failed input still closes a resumable view, and `transitionForce` still
+returns the refusal to its caller. An application throwing
+`StateRepository.Rejected(Lost)`, a refusal from another view and a
+capacity failure still produce their usual reports. Component cleanup
+failures keep their own reporting rules.
+
+A guarded view checks its page owner before accepting each incoming
+message. If ownership has ended or the view has stopped, it drops the
+message and disconnects as on transport EOF. Failures of the check,
+transport or idle timer still propagate. The guarded input loop reports
+a malformed frame or a full queue once. DOM and history readers receive
+the original error, and the private client message loop stops quietly.
+
 ### Remote page service
 
 The private `ManagedPageService.openRemote` factory builds one

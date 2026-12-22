@@ -161,6 +161,10 @@ final class Frontend[F[_]: Effect](
   // access to any of the guarded frontend operations.
   private[spoonbill] def authorizeInteraction(): F[Unit] = authorizeWith(authorize.orElse(beforeUserCallback))
 
+  // An owned unguarded view uses the same claim for input, callbacks and
+  // output. Its shutdown notification may still be waiting for delivery.
+  private[internal] def lostOwner(error: Throwable): Boolean = outputAdmission.exists(_.lostOwner(error))
+
   /** Whether the view starts application work: false once closed, replaced or retired. */
   private[spoonbill] def interactionIsLive: Boolean = Connection.admitsWork(connection)
 
@@ -195,6 +199,8 @@ final class Frontend[F[_]: Effect](
   private[spoonbill] def admitDelay(): F[Unit] =
     authorizeInteraction().flatMap { _ =>
       if (guarded || interactionIsLive) Effect[F].unit else Effect[F].fail(new SessionAccessDenied)
+    }.recoverF {
+      case error if lostOwner(error) => Effect[F].fail(new SessionAccessDenied)
     }
 
   private[spoonbill] def selectLiveInteraction[A](select: => A): Option[A] = renderPublication.synchronized {
@@ -1216,8 +1222,14 @@ final class Frontend[F[_]: Effect](
       }
     }.flatMap(_ => close())
       .recoverF { case error =>
-        queues.foreach(_.failUnsafe(error))
-        close().flatMap(_ => Effect[F].fail(error))
+        // The input loop reports this failure. Preserve it for DOM and
+        // history readers, but stop the private client loop without asking
+        // its own error handler to report the same failure again.
+        queues.last.unsafeClose()
+        queues.init.foreach(_.failUnsafe(error))
+        close().recover { case NonFatal(cleanup) =>
+          if (cleanup ne error) error.addSuppressed(cleanup)
+        }.flatMap(_ => Effect[F].fail(error))
       }
       .runAsyncForget
   }
@@ -1266,14 +1278,17 @@ final class Frontend[F[_]: Effect](
         case Some(f) =>
           // Enqueue without awaiting here: a subsequent transport reply may be
           // needed by the user action currently owning the execution queue.
-          Effect[F].delay(runBrowserAction(f(arg), revision, departure).runAsyncForget)
+          Effect[F].delay {
+            runBrowserAction(f(arg), revision, departure).recover { case error if lostOwner(error) => () }.runAsyncForget
+          }
         case None => Effect[F].unit
       }
     case Incoming(callbackType, args, _, _) =>
       Effect[F].fail(UnknownCallbackException(callbackType, "<redacted>"))
   }.recoverF { case error =>
-    if (Connection.closesOnFailedInput(guarded, resumes)) close().flatMap(_ => Effect[F].fail(error))
-    else Effect[F].fail(error)
+    def finish: F[Unit] = if (lostOwner(error)) Effect[F].unit else Effect[F].fail(error)
+    if (Connection.closesOnFailedInput(guarded, resumes)) close().flatMap(_ => finish)
+    else finish
   }.runAsyncForget
 
   private def departureCounter(args: String): Long = {
@@ -1373,6 +1388,7 @@ object Frontend {
   /** Receives one materialized output; never a reusable permission. */
   trait OutputAdmission[F[_]] {
     def apply[A](output: A): F[A]
+    private[spoonbill] def lostOwner(error: Throwable): Boolean = false
   }
 
   /**

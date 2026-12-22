@@ -27,6 +27,8 @@ abstract class StateManager[F[_]: Effect] { self =>
   def delete(nodeId: Id): F[Unit]
   def write[T: StateSerializer](nodeId: Id, value: T): F[Unit]
 
+  private[spoonbill] def lostOwner(error: Throwable): Boolean = false
+
   // Only a supervised remote view has a separate component drain. Keep
   // operations on this handle so a wrapper can still authorize each one.
   private[spoonbill] def componentEdits: Option[StateManager.ComponentEdits[F]] = None
