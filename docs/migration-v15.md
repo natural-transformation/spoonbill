@@ -31,6 +31,12 @@ There is no public compatibility wrapper for callbacks that read or
 remove state by key. A delayed write or deletion from a previous owner
 could otherwise affect a newer page using the same key.
 
+If the Scala compiler says `StateStorage` is inaccessible, replace the
+old implementation or `fromRepository` call with a
+[page storage adapter](#remote-stores). If it rejects `storage` or
+`bootstrapStorage` on a session mode, move the store choice to the
+service opener. Recompiling against 15.0 alone cannot migrate those calls.
+
 ### Standalone and custom hosts
 
 Prefer `SpoonbillApp` when it owns the listener. Override `openPages(cfg)`
@@ -81,9 +87,19 @@ A long-running host needs to supervise the handle as well.
    `termination`. Propagate a failed result. Keep supplied timers, workers
    and clients available through retirement. Allow outstanding calls and
    application finalizers to drain before closing their resources.
-4. If you use `buildServer`, call `stopServingRequests()` on each listener
-   and wait for `awaitShutdown()` before returning from `main`. Spoonbill's
-   scheduler threads are daemons. Await any delayed work that must finish.
+4. With `buildServer`, `stopServingRequests()` stops new connections.
+   Existing connections can still submit requests to the borrowed
+   service. Gate dispatch yourself before stopping the listener.
+   `awaitShutdown()` waits for the accept loop and, only with graceful
+   shutdown enabled, for active connections. Await it before returning
+   from `main`. Spoonbill's scheduler threads are daemons. Await any
+   delayed work that must finish.
+
+Give the connection drain a deadline in the hosting process or supervisor.
+With graceful standalone shutdown, a live BrowserAuth WebSocket can keep
+the drain waiting indefinitely. Closing the service handle leaves the
+coordinator under application control. Keep its dependencies available
+until the connections are finished and the coordinator closes.
 
 See [standalone shutdown](state-storage-ownership-design.md#host-shutdown)
 for cancellation, connection drain and the limits of `onDestroy`.

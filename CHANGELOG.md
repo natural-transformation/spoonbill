@@ -2,11 +2,15 @@
 
 ## Unreleased
 
-### 15.0 development
+## 15.0.0 — 2026-12-23
 
-- **Breaking changes to storage and hosting.** Read the
-  [15.0 migration guide](docs/migration-v15.md) before upgrading.
-  `spoonbillService(config)` returns a managed handle. Lend its `service`
+This major release changes how applications own page state and stop their
+servers. Upgrade every Spoonbill module together, recompile the application
+and deploy the matching client. Start with the [migration guide](docs/migration-v15.md).
+
+### Storage, hosting and client compatibility
+
+- **Managed services.** `spoonbillService(config)` returns a managed handle. Lend its `service`
   to listeners, then close the handle and await `termination`. Unguarded
   pages and custom guards use a bounded, process-local page store by
   default. BrowserAuth retains its coordinator-owned storage.
@@ -99,9 +103,10 @@
   failed HTTP binds and terminate the actor system they created. A
   synchronous route construction error still reaches the caller. A
   caller-supplied actor system stays open.
-- **Long polling during shutdown.** A stopped page service tells waiting
-  tabs to retry so they can reconnect after a restart. The standalone
-  managed host closes persistent connections after its final response.
+- **Long polling during shutdown.** A stopped or temporarily unready page
+  service tells waiting tabs to retry so they can recover when a host is
+  ready. The standalone managed host closes persistent connections
+  after its final response.
   Further requests can no longer keep a graceful shutdown waiting forever.
 - **Standalone shutdown.** A failed bind now closes the socket channel.
   If the executor refuses to start the accept loop, graceful shutdown
@@ -118,6 +123,11 @@
 - **Form data example.** Submitted fields now survive Java serialization
   in development mode. The example stores the ordered text fields it displays
   and releases its reference to the request buffers.
+- **Lost page ownership.** A late edit or input after ownership ends
+  closes the view without duplicate error reports. Forced transitions
+  still return their failure. A malformed guarded frame or full input
+  queue produces one diagnostic. Transport and application failures
+  remain visible.
 - **Unguarded WebSocket reconnects.** Newly rendered pages resume their
   live view after a short break and receive any missed frames in order.
   If the view has expired or a reconnect reaches another server during a

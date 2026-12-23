@@ -19,26 +19,29 @@ Client and server are combined into a single app without any REST protocol in th
 * Connect to infrastructure (DBMS, Message queue) directly from application
 * Coordinate browser authentication in Scala with atomic memory or PostgreSQL host transactions
 
-The PostgreSQL module and its inline recovery APIs remain the default. Portable
-UI recovery adds generic interfaces for opt-in external snapshot payload
-storage: a small payload adapter
-stores immutable bytes while the configured provider keeps authority, ownership
-and revision checks and publishes references under its fences. Adapter authors
-qualify a store with the published `spoonbill-recovery-testkit`; replacing
-authority storage still uses the full provider extension path, and no named
-database adapter is shipped.
+Each application gets a bounded in-memory page store by default. To share
+pages across processes, configure a PostgreSQL page store or implement
+the repository contract. Browser authentication keeps its own provider.
+
+For PostgreSQL browser authentication, inline snapshots remain the default.
+An optional external payload adapter stores immutable bytes while the
+provider retains authority, ownership and revision checks. Use
+`spoonbill-recovery-testkit` to qualify a payload adapter.
 
 ## Getting Started
 
 ```scala
 // build.sbt
-libraryDependencies += "com.natural-transformation" %% "spoonbill" % "14.0.1"
+libraryDependencies += "com.natural-transformation" %% "spoonbill" % "15.0.0"
 ```
 
-[Spoonbill 14.0.1](https://github.com/natural-transformation/spoonbill/releases/tag/v14.0.1)
-targets Scala 3. See the [patch notes](CHANGELOG.md#1401--2026-12-12)
-for session and storage fixes and the corrected ZIO error mapping.
-Upgrade every Spoonbill module together and recompile consumers.
+[Spoonbill 15.0.0](https://github.com/natural-transformation/spoonbill/releases/tag/v15.0.0)
+targets Scala 3. Upgrade all modules together and recompile. The
+[15.0 migration guide](docs/migration-v15.md) covers the new managed
+service handles, bounded page storage and client rollout. Check state
+serialization and drain older writers before deploying. See the
+[release notes](CHANGELOG.md#1500--2026-12-23).
+
 Version 14 makes the core's ids, keys, names and records check
 themselves and holds the browser settings in one checked policy; follow the
 [14.0 migration guide](docs/migration-v14.md), which also says which states
@@ -64,10 +67,10 @@ the managed IO application.
 | --- | --- |
 | `spoonbill-core` | Pure immutable security and ceremony decisions |
 | `spoonbill` | Application runtime, browser coordinator and memory provider |
-| `spoonbill-security-jdbc` | Optional PostgreSQL browser, transaction and snapshot integration |
+| `spoonbill-security-jdbc` | PostgreSQL page storage, browser authentication, transaction and snapshot integration |
 | `spoonbill-recovery-testkit` | Conformance laws and reference fixtures for portable recovery adapters |
 | `spoonbill-auth-testkit` | Conformance laws and the fixture contract for browser persistence providers |
-| `spoonbill-storage-testkit` (15.0 development) | Conformance laws and the fixture contract for page storage adapters |
+| `spoonbill-storage-testkit` | Conformance laws and the fixture contract for page storage adapters |
 | `spoonbill-pekko` | Native Scala 3 Pekko HTTP/WebSocket adapter |
 
 ## Documentation
@@ -79,7 +82,8 @@ the managed IO application.
 * [Browser authentication](docs/browser-authentication.md)
 * [Shared PostgreSQL browser authentication](docs/clustered-browser-authentication.md)
 * [Qualifying a payload adapter](docs/recovery-adapter-qualification.md) — portable UI recovery for external snapshot storage
-* [Qualifying a page storage adapter](docs/state-storage-ownership-design.md#qualifying-a-page-storage-adapter) — repository protocol and `spoonbill-storage-testkit` in the 15.0 development build
+* [Qualifying a page storage adapter](docs/state-storage-ownership-design.md#qualifying-a-page-storage-adapter) — repository protocol and `spoonbill-storage-testkit`
+* [Migrating to 15.0](docs/migration-v15.md) — managed hosting, page ownership, serialization and wire compatibility
 * [Migrating to 14.0: checked ids and names, one browser policy, browser origins and the heartbeat limit](docs/migration-v14.md)
 * [Migrating to 12.0: packages, value types and the V8 schema](docs/migration-v12.md)
 * [Migrating to 11.0: extensions, Future instances and streams](docs/migration-v11.md)
@@ -110,7 +114,7 @@ The client is responsible for:
 flowchart LR
   Browser["Browser<br/>Spoonbill JS bridge"] <-->|WebSocket| Frontend["Frontend"]
   Frontend --> App["ApplicationInstance<br/>(one session)"]
-  App --> State["StateManager / StateStorage"]
+  App --> State["StateManager / PageStorage"]
   App --> Render["Avocet DiffRenderContext<br/>render + diff"]
   App --> Router["Router (optional)"]
 ```
