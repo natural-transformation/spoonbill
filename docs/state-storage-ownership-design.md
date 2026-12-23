@@ -507,12 +507,12 @@ generation, never a shared path that a successor can reuse.
 
 ### Qualifying a page storage adapter
 
-Use the same Spoonbill version for the runtime and the testkit. For a
-local development build, [publish the snapshots locally](../misc/storage-adapter-consumer/README.md)
-before running a separate sbt project.
+Use the same Spoonbill version for the runtime and the testkit. To test
+a development checkout, [publish the snapshots locally](../misc/storage-adapter-consumer/README.md)
+and use the snapshot version in both places.
 
 ```scala
-val spoonbillVersion = "15.0.0-SNAPSHOT"
+val spoonbillVersion = "15.0.0"
 libraryDependencies ++= Seq(
   "com.natural-transformation" %% "spoonbill"                 % spoonbillVersion,
   "com.natural-transformation" %% "spoonbill-storage-testkit" % spoonbillVersion % Test
@@ -1827,12 +1827,14 @@ use `managedPekkoHttpService` and `ManagedHttpRoutes[PekkoHttpService]`.
 Use `main` or the protected `bind(host, port)` to give the app ownership
 of that run. Calling `service` again can open another registration.
 
-Existing apps returning route functions still run. Scala 3 can infer
-the new union type for an unannotated `service` even on a concrete app.
-If callers use `MyApp.service(httpConfig)`, declare
-`val service: AkkaHttpService = akkaHttpService(cfg)` or
-`val service: PekkoHttpService = pekkoHttpService(cfg)`. Callers using
-the abstract app type must handle both a route function and a managed handle.
+For the default storage, use
+`def service: ManagedHttpRoutes[AkkaHttpService] = akkaHttpService(cfg)`
+or `def service: ManagedHttpRoutes[PekkoHttpService] = pekkoHttpService(cfg)`.
+The simple app can still borrow a route function from a separate owner.
+An embedding host should retain the handle, use `handle.routes(httpConfig)`
+for each listener, and close the handle once all listeners stop dispatch.
+An unannotated `service` may infer the union of a function and a managed
+handle, even on a concrete app.
 
 The [host](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/ManagedHttpService.scala)
 installs shutdown before waiting for registration. It checks readiness
@@ -2216,13 +2218,13 @@ checks repeated field names, UTF-8 text and changes to the original buffer.
 
 ### Migrating a deployment
 
-1. Ship the new trait, local implementation, repository contract, conformance
-   suite, and migration examples together in 15.0. Update service construction
-   so local and supplied stores use the same ownership operations.
-2. Make old `StateStorage` implementations and the callback-based repository
-   builder fail at compile time with migration guidance. Do not provide a
-   shared-store adapter that fabricates fencing from local locks. An explicitly
-   isolated compatibility facility would need its own reviewed contract.
+1. Upgrade all modules together and follow the [15.0 migration guide](migration-v15.md).
+   Update service construction so local and supplied stores use the same
+   ownership operations.
+2. Replace any `StateStorage` implementation or callback-based repository
+   builder that fails to compile. Enforce ownership in the repository
+   transaction. A process-local lock cannot fence a delayed write on a
+   different host.
 3. Put 15.0 rows in a new namespace/schema with generation, owner, revision,
    phase, deadlines, instance epochs and operation receipts. Exclude 14.x
    writers. Drain old views or let them age out on the old deployment.

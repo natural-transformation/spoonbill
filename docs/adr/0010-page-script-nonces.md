@@ -1,6 +1,6 @@
 # ADR 0010 — Only Spoonbill's scripts receive the page nonce
 
-Implemented for the 15.0 development line.
+Implemented in Spoonbill 15.0.0.
 
 ## Context
 
