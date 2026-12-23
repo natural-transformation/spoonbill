@@ -25,7 +25,7 @@ private[spoonbill] final class RemoteRender[F[_]](
   cleanup: StateRepository[[A] =>> A],
   renderWorker: ExecutionContext,
   cleanupWorker: ExecutionContext,
-  settings: RemoteRender.Settings,
+  settings: RemoteStorage.RenderSettings,
   reporter: Reporter
 )(using F: Effect[F]) {
   import RemoteRender.*

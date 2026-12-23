@@ -41,15 +41,17 @@ class ZioHttpSpoonbill[R] {
 
   type ZEffect = Zio2Effect[R, Throwable]
 
+  /** Acquire the default service once in the application scope. Borrow
+    * its routes and observe termination just as for managedService.
+    * The application still owns any browser authentication coordinator.
+    */
   def service[S: StateSerializer: StateDeserializer, M](
     config: SpoonbillServiceConfig[RIO[R, *], S, M],
     wsSetupTimeout: FiniteDuration = 30.seconds,
     wsMaxMessageBytes: Int = WebSocketLimits.DefaultMaxMessageBytes,
     wsMaxQueuedMessages: Int = 16
-  )(implicit eff: ZEffect): Routes[R, Response] = {
-    validate(wsSetupTimeout, wsMaxMessageBytes, wsMaxQueuedMessages)
-    routes(config, spoonbill.server.spoonbillService(config), wsSetupTimeout, wsMaxMessageBytes, wsMaxQueuedMessages, None)
-  }
+  )(implicit eff: ZEffect): ZIO[Scope, Throwable, ZioHttpSpoonbill.ManagedRoutes[R]] =
+    managedService(config, wsSetupTimeout, wsMaxMessageBytes, wsMaxQueuedMessages)(spoonbill.server.spoonbillService(_))
 
   /** Open a fresh page service once per application scope. Wait for registration
     * before lending the routes to listeners. Provide the Server layer outside

@@ -200,11 +200,11 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
   "An owned service" should "refuse separate state storage and guarded sessions" in withPair { pair =>
     val base = pair.receiveConfig
     val storage = StateStorage.ephemeral[Future, Int]()
-    val supplied = base.copy(sessionMode = SessionMode.Legacy(Some(storage)))(base.executionContext)
     val guarded = new GuardedPageFixture(None).sessions.config
-    for (invalid <- List(supplied, guarded)) {
-      intercept[IllegalArgumentException] { buildSpoonbillService(invalid, Some(pair.target)) }
+    intercept[IllegalArgumentException] {
+      buildSpoonbillService(base, Some(pair.target), suppliedStorage = Some(storage))
     }
+    intercept[IllegalArgumentException] { buildSpoonbillService(guarded, Some(pair.target)) }
   }
 
   it should "reload on an unreadable first root and never substitute the initial value for an unreadable edit" in
@@ -622,16 +622,18 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
     poll(loadPage()).frame shouldBe Some(1L)
   }
 
-  it should "refuse a cached frame at lease expiry even before maintenance" in withPair { pair =>
+  it should "refuse a cached frame at expiry and defer reload until the lease is replaced" in withPair { pair =>
     import pair.*
     val old = loadPage()
     poll(old).frame shouldBe Some(1L)
     val selected = pair.run(pendingPoll(old))
     clock.now = 10000
-    poll(old).body shouldBe "[1]"
+    poll(old) shouldBe retryPoll
     pair.run(selected.body.pull().failed) shouldBe SessionsService.MissingLocalView
     loadState = () => fail("No admission while expired")
     intercept[InMemoryStateRepository.Rejected](loadPage()).reason shouldBe Rejection.Lost
+    replaceLeases()
+    poll(old).body shouldBe "[1]"
   }
 
   it should "retire the view on an acknowledgement after expiry without needing an output pull" in withPair { pair =>

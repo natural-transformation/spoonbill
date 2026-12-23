@@ -81,14 +81,15 @@ private[services] object SessionIdleTestSupport {
       reporter = reporter,
       sessionIdleTimeout = 5.seconds,
       sessionMode = if (guarded) SessionMode.CustomGuard(control)
-                    else SessionMode.Legacy(Some(StateStorage.ephemeral[Future, Int]())),
+                    else SessionMode.Legacy(),
       extensions = List(
         Extension.pure[Future, Int, Unit]("lifetime")(_ =>
           Extension.Handlers[Future, Int, Unit](onDestroy = _ => { destroyed += 1; Future.unit })
         )
       )
     )
-    val service = new SessionsService(config, new PageService(config), idleTiming = Some(timing))
+    val service = new SessionsService(config, new PageService(config), idleTiming = Some(timing),
+      suppliedStorage = Option.unless(guarded)(StateStorage.ephemeral[Future, Int]()))
     val qsid    = Qsid.of("idle-timing", if (guarded) "guarded" else "legacy")
     val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
     def attach(incoming: Queue[Future, String]): SessionStart.Attached[Future] = {

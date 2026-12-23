@@ -94,7 +94,7 @@ final class ZioHttpPageHostSpec extends AnyFlatSpec with Matchers {
           routes = handle.routes
           port <- Server.install(routes)
           // The rendering listener and its request scope both end before attachment.
-          page <- withServer(routes)(other => get(other, "/"))
+          page <- withServer(ZIO.succeed(routes))(other => get(other, "/"))
           _ <- ZIO.attempt {
             page.status shouldBe 200
             page.text should include("count 7")

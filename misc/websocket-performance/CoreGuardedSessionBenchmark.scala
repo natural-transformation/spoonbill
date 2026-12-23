@@ -12,7 +12,7 @@ import spoonbill.effect.{Effect, Reporter, Stream}
 import spoonbill.core.security.{DeviceId, SessionId}
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.{SessionAccessControl, SessionGuard, SpoonbillServiceConfig, StateLoader}
-import spoonbill.server.internal.services.{CommonService, MessagingService, PageService, SessionsService}
+import spoonbill.server.internal.services.{CommonService, MessagingService}
 import spoonbill.state.StateStorage
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.{PathAndQuery, Request}
@@ -94,8 +94,7 @@ object CoreGuardedSessionBenchmark {
       reporter = reporter
     )
     // Retain at most one snapshot in either version of the service configuration.
-    val config = configureGuard(base, control, StateStorage.ephemeral[Future, String](1))
-    val sessions = new SessionsService[Future, String, Any](config, new PageService[Future, String, Any](config))
+    val sessions = configureGuard(base, control, StateStorage.ephemeral[Future, String](1))
     val messaging = new MessagingService[Future](reporter, new CommonService[Future], sessions, None, 1.second)
     val qsid = Qsid(DeviceId.fromString("benchmark-device").get, SessionId.fromString("benchmark-view").get)
     val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())

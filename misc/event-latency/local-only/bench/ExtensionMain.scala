@@ -4,16 +4,13 @@ import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import org.apache.pekko.actor.ActorSystem
-import org.apache.pekko.http.scaladsl.Http
 import org.apache.pekko.http.scaladsl.server.Directives.*
 import org.apache.pekko.stream.Materializer
 import scala.concurrent.{ExecutionContext, Future}
 import spoonbill.core.auth.{BrowserConfiguration, HostPrincipal}
 import spoonbill.Extension
 import spoonbill.auth.*
-import spoonbill.pekko.*
 import spoonbill.server.*
-import spoonbill.state.javaSerialization.*
 
 /**
  * The counter app with extensions that observe every state change. Usage:
@@ -66,11 +63,10 @@ object ExtensionMain {
         )
         configureBrowser(browser, base)
     }
-    val route = concat(
+    bindCounter(port, config)(service => concat(
       path("bench-stats")(get(complete(s"""{"statesDelivered":${delivered.get()}}"""))),
-      pekkoHttpService(config).apply(PekkoHttpServerConfig())
-    )
-    Http().newServerAt("127.0.0.1", port).bindFlow(route).foreach { _ =>
+      service
+    )).foreach { _ =>
       println(s"bench-extensions-$mode ready on $port extensions=${extensions.size} rows=${CounterPage.rows}")
     }
   }

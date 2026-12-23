@@ -60,10 +60,10 @@ class GuardedRestoreCleanupSpec extends AsyncFlatSpec with Matchers {
   ) = {
     val config = SpoonbillServiceConfig[Future, String, Any](
       stateLoader = StateLoader.default[Future, String]("public"),
-      sessionMode = SessionMode.CustomGuard(control, bootstrapStorage = Some(storage)),
+      sessionMode = SessionMode.CustomGuard(control),
       reporter = reporter
     )(executionContext)
-    new SessionsService[Future, String, Any](config, new PageService[Future, String, Any](config))
+    new SessionsService[Future, String, Any](config, new PageService[Future, String, Any](config), suppliedStorage = Some(storage))
   }
 
   "Guarded restoration cleanup" should "release a promoted snapshot after denial before wrapper construction on every retry" in {

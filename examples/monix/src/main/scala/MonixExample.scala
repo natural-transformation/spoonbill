@@ -1,7 +1,7 @@
 import spoonbill.Context
 import spoonbill.akka._
 import spoonbill.monix._
-import spoonbill.server.{SpoonbillServiceConfig, StateLoader}
+import spoonbill.server.{ManagedHttpRoutes, SpoonbillServiceConfig, StateLoader}
 import spoonbill.state.javaSerialization._
 import monix.eval.Task
 import monix.execution.Scheduler.Implicits.global
@@ -17,7 +17,7 @@ object MonixExample extends SimpleAkkaHttpSpoonbillApp {
   private val aInput = elementId()
   private val bInput = elementId()
 
-  def service: AkkaHttpService = akkaHttpService {
+  def service: ManagedHttpRoutes[AkkaHttpService] = akkaHttpService {
     SpoonbillServiceConfig[Task, Option[String], Any](
       stateLoader = StateLoader.default(None),
       document = maybeResult =>

@@ -48,9 +48,9 @@ final class GuardedRestoreCancellationSpec extends AnyFlatSpec with Matchers {
     }
     val config = SpoonbillServiceConfig[IO, String, Unit](
       stateLoader = StateLoader.default("fresh"),
-      sessionMode = SessionMode.CustomGuard(control, bootstrapStorage = supplied)
+      sessionMode = SessionMode.CustomGuard(control)
     )
-    new SessionsService(config, new PageService(config), ownStorage = own)
+    new SessionsService(config, new PageService(config), ownStorage = own, suppliedStorage = supplied)
   }
 
   "An unevaluated local read" should "leave the retired manager in the bounded cache" in {

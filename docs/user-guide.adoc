@@ -1,9 +1,9 @@
-= Spoonbill 14 User Guide
+= Spoonbill 15 User Guide
 Aleksey Fomkin <a@fomkin.org>
 :source-highlighter: highlight.js
 :sectnums:
 :toc:
-:version: 14.0.1
+:version: 15.0.0
 :scala-version: 3.3.9
 :code: https://github.com/natural-transformation/spoonbill/blob/v{version}/
 // The {code} links follow the release tag. When :version: changes, check that every
@@ -22,13 +22,20 @@ This guide describes *Spoonbill {version}*, built with Scala {scala-version}.
 The repository's Nix environment supplies JDK 21. Maven coordinates use the
 organization `com.natural-transformation` and Scala 3 artifacts. Scala packages
 and source directories are named `spoonbill`. Source links below are pinned to
-the release tag. The section on <<content-security-policy,Content Security Policy>>
-describes the upcoming 15.0 release.
+the release tag.
 
 Presentation state is distinct from domain storage and authentication authority.
 The browser remains an untrusted input source. For account-bearing applications,
 use the guarded authentication integration described in <<authentication>>.
 The small public examples below intentionally have no accounts.
+
+Version 15 gives each application a managed service. Unguarded applications
+and custom guards use bounded page storage by default. This changes service
+construction, serialization and the client protocol. Upgrade all modules
+together, recompile consumers and serve matching HTML, client assets and
+bridge endpoints. Follow the link:migration-v15.md[15.0 migration guide]
+before deploying. It covers old tabs, fresh storage namespaces, custom guards
+and the new <<content-security-policy,Content Security Policy>> option.
 
 Version 14 makes the core's ids, keys, names and records check themselves and
 holds the browser settings in one checked `BrowserPolicy`. It refuses at start
@@ -185,27 +192,23 @@ Close the channel group after the last run. If your own `main` uses the
 lower-level `buildServer`, wait for the handler's `awaitShutdown()` before
 returning.
 
-For managed page storage, override `SpoonbillApp.openPages` to return
-`Some(storage.open(cfg, timer))` with a fresh handle for each run.
-The server waits for registration before binding and closes the handle
-on shutdown. Keep the timer and any remote workers running until the
-server effect returned by `runServer()` finishes. Shut down any executors
-dedicated to that run. The
+`SpoonbillApp` opens the default service once per run, waits for registration
+before binding and closes the handle on shutdown or failed startup.
+To choose a different <<presentation-storage,page store>>, override
+`openPages` to return `Some(storage.open(cfg, timer))` with a fresh handle
+for each run. Keep the supplied timer and any remote workers running until
+`runServer()` finishes. Shut down dedicated executors after their work drains. The
 link:state-storage-ownership-design.md#host-shutdown[standalone hosting guide]
 describes startup failure, cancellation and sharing a service.
 
-For Akka HTTP or Pekko HTTP, return a fresh handle from the simple app's
-`service` with `managedAkkaHttpService(cfg)(storage.open(_, timer))` or
-`managedPekkoHttpService(cfg)(storage.open(_, timer))`. The app closes the
-handle on shutdown. Keep the timer and storage workers running through
-`termination`, then shut down any executors dedicated to this run.
-See the link:state-storage-ownership-design.md#akka-http-and-pekko-http[actor HTTP hosting guide]
-for cleanup and how to type `service` when callers use it as a route function.
-
-For an existing server, construct `spoonbillService(config)` and use an HTTP
-adapter. For explicit standalone lifecycle ownership, use
-`standalone.buildServer`; it returns a handler with `localAddress`,
-`stopServingRequests()` and `awaitShutdown()`.
+For an existing server, choose an <<http-adapters,HTTP adapter>> or open
+`spoonbill.server.spoonbillService(config)` once. The result is a
+`ManagedSpoonbillService[F]`. Install cleanup before waiting for `started`.
+Check `isReady` and lend `handle.service` to each listener. Stop routing if
+`termination` completes, including on failure. On shutdown stop dispatch,
+call `handle.close()` and await `handle.termination` while the runtime is
+available. The lower-level `standalone.buildServer` borrows `handle.service`.
+Its listener has `localAddress`, `stopServingRequests()` and `awaitShutdown()`.
 See {code}modules/standalone/src/main/scala/spoonbill/standalone/standalone.scala[the standalone adapter]
 and {code}modules/standalone/src/main/scala/spoonbill/standalone/SpoonbillApp.scala[SpoonbillApp].
 
@@ -553,6 +556,13 @@ link:clustered-browser-authentication.md[shared PostgreSQL setup and recovery].
 
 === Custom guards and the version 6 initialization contract
 
+Use `SessionMode.CustomGuard(access, Some(completion))` with an
+`AuthenticationCompletionConfig` that allows the exact browser origins.
+Service startup requires this policy, WebSocket support and disabled
+WebSocket compression. Choose the <<presentation-storage,storage namespace>>
+before serving HTML. A guard supplying `viewSnapshots` needs
+`Namespace.Projected`. The default custom guard store serializes full state.
+
 Applications implementing `SessionGuard` directly must implement
 `applicationStateInitialization: ApplicationStateInitialization[F]`:
 
@@ -570,7 +580,9 @@ A reconstructed guard must discard unfinished presentation on close until its
 acknowledgement completes. Its callback runs after baseline adoption, including
 snapshot restoration when configured.
 
-This contract is already part of version 6 and remains required in version 7.
+For a custom guard, reconstruction requires an ownership epoch even at first
+attachment. Recovery of a retired page requires explicit bounded retention
+and a fresh `resume` decision. A stored page alone grants no authority.
 See {code}modules/spoonbill/src/main/scala/spoonbill/server/SessionAccessControl.scala[the guard API]
 and link:clustered-browser-authentication.md#custom-session-guard-initialization[custom guard initialization].
 
@@ -977,30 +989,40 @@ Sources and examples:
 {code}examples/zio/src/main/scala/ZioExample.scala[ZIO application], and
 {code}examples/monix/src/main/scala/MonixExample.scala[Monix application].
 
+[[http-adapters]]
 === HTTP adapters
 
 [cols="1,1,2",options="header"]
 |===
 |Server |Artifact |Entry point
 |Standalone |`spoonbill-standalone` |`spoonbill.standalone.buildServer` or `SpoonbillApp`.
-|Pekko HTTP |`spoonbill-pekko` |`spoonbill.pekko.pekkoHttpService(config)` with `PekkoHttpServerConfig`.
-|Akka HTTP |`spoonbill-akka` |`spoonbill.akka.akkaHttpService(config)` with `AkkaHttpServerConfig`.
-|ZIO HTTP |`spoonbill-zio-http` |`new ZioHttpSpoonbill[R].service(config)` with a compatible ZIO 2 effect/runtime.
+|Pekko HTTP |`spoonbill-pekko` |`spoonbill.pekko.pekkoHttpService(config)` returns `ManagedHttpRoutes[PekkoHttpService]`.
+|Akka HTTP |`spoonbill-akka` |`spoonbill.akka.akkaHttpService(config)` returns `ManagedHttpRoutes[AkkaHttpService]`.
+|ZIO HTTP |`spoonbill-zio-http` |`new ZioHttpSpoonbill[R].service(config)` acquires `ManagedRoutes[R]` in a ZIO scope.
 |===
 
-For managed page storage on ZIO HTTP, acquire
-`new ZioHttpSpoonbill[R].managedService(config)(storage.open(_, timer))`
-once in the application scope. Share `handle.routes` across listeners
-and observe `handle.awaitTermination` for terminal lease loss.
+In a simple Akka HTTP or Pekko HTTP app, return a fresh handle from
+`def service`. The app manages registration and shutdown. An embedding
+host owns the handle and lends `handle.routes(httpConfig)` to listeners.
+To select an explicit store, use
+`managedAkkaHttpService(cfg)(storage.open(_, timer))` or
+`managedPekkoHttpService(cfg)(storage.open(_, timer))`.
+See the link:state-storage-ownership-design.md#akka-http-and-pekko-http[actor HTTP hosting guide].
+
+On ZIO HTTP acquire the handle once in the application scope. Share
+`handle.routes` across listeners and run
+`Server.serve(handle.routes).raceFirst(handle.awaitTermination)`.
+Provide the server layer outside that scope so the page service can
+retire before the server drains. To select an explicit store, use
+`new ZioHttpSpoonbill[R].managedService(config)(storage.open(_, timer))`.
 The link:state-storage-ownership-design.md#zio-http[scoped example] shows
-how to keep the timer and server available through page retirement.
+the acquisition and layer order.
 
 The release's ZIO HTTP integration targets ZIO HTTP 3.11.6 and ZIO 2.1.27.
 Use `ZIOAppDefault`, a `Runtime[R]`, and `Zio2Effect`; old `ZEnv` and
 `DefaultRuntime` examples are not the ZIO 2 setup. The complete
 {code}examples/zio-http/src/main/scala/ZioHttpExample.scala[ZIO HTTP application]
-constructs `Routes[Any, Response]` and runs `Server.serve(routes)` with a server
-layer. Complete examples also exist for
+uses the scoped default service. Complete examples also exist for
 {code}examples/pekko-http/src/main/scala/PekkoHttpExample.scala[Pekko HTTP] and
 {code}examples/akka-http/src/main/scala/AkkaHttpExample.scala[Akka HTTP].
 
@@ -1067,82 +1089,66 @@ link:browser-tests.md[browser test setup and additional provider gates].
 
 == Storage, development and deployment
 
+[[presentation-storage]]
 === Presentation storage
 
-`StateStorage` and its serializers support framework presentation. The
-`spoonbill.state.javaSerialization.*` import in the introductory applications
-supplies the Java object serialization codecs (`StateSerializer` and
-`StateDeserializer`). The default unguarded store normally keeps state values
-in memory without calling these codecs. Development mode enables file-backed
-state serialization, as described below. This codec is not a durable, versioned
-business-data format.
+Each default unguarded or custom guard service owns a fresh in-memory
+namespace and a maintenance timer. It reserves a key before rendering,
+publishes the page with a unique generation, and checks that generation
+when the browser connects. Reusing an occupied key fails the new render
+and leaves the original page intact. A service lease covers all its live
+views. If it expires, the old views lose access even if the local service
+later acquires a new lease.
 
-For a custom unguarded integration, `StateStorage.fromRepository` accepts
-existence, snapshot load/create, node write/delete and repository removal
-operations. Lower-level `StateManager.cached` and `serialized` expose reusable
-storage mechanics. Guarded authentication instead owns its installed storage
-bundle and explicit snapshot projection; do not replace it with a generic
-repository adapter. See
-{code}modules/spoonbill/src/main/scala/spoonbill/state/StateStorage.scala[state storage].
+A render has 30 seconds by default to load, route, encode and build its
+response. After publication the browser has `sessionIdleTimeout` (60 seconds
+by default) to claim the page. A failed attachment or a custom guard's
+`prepareHttp` does not extend that deadline. Periodic sweeps reclaim expired
+rows even if no new page renders. The default store allows 5,000 unclaimed
+pages and 5,000 views, with up to 4,096 nodes and 16 MiB of serialized state
+per page. It discards retired pages. Measure the application's memory use
+and capacity refusals under load before choosing limits.
 
-When a view retires, a storage over a repository starts `removeRepository`
-and does not wait for it. A new attach that needs to read the same key
-waits for that deletion. If the state is gone, the page reloads. If the
-deletion fails while the first connection of the page waits, and the state is
-still there, the page gets its view instead. The storage sets no limit to this
-wait, but a server ends a WebSocket handshake that takes too long. The page then
-connects again, and it can reload also after a deletion that failed. At most 16
-such connections wait for one state; a further one makes the oldest of them
-fail.
+Use {code}modules/spoonbill/src/main/scala/spoonbill/server/PageStorage.scala[PageStorage]
+for different limits, guarded recovery or shared storage. Reuse a single
+`PageStorage.inMemory` value to share a namespace in one JVM. For a provisioned
+remote store use `PageStorage.remote`. Open a separate registration for each
+independently supervised host. Supply a maintenance timer and keep it and
+any remote workers available through termination.
 
-So `removeRepository` has to end, and only when the repository has stopped
-deleting. Do not give it a time limit after which the deletion can still happen:
-it would take the state away under the new view. And do not call the storage in
-it for the same state: that call would wait for the deletion, and the deletion
-for the call. All this holds for a repository
-that one storage in one process uses alone. A deletion that another server has
-started is not waited for.
+[cols="1,1,2",options="header"]
+|===
+|Session mode |Namespace |Stored presentation
+|`Legacy()` (default) |`Unguarded` |Serialized state, discarded on retirement.
+|`CustomGuard` |`Guarded` |Serialized state, optionally retained for bounded recovery.
+|`CustomGuard` with `viewSnapshots` |`Projected` |A marker in page storage. The snapshot provider stores selected presentation fields.
+|`BrowserAuth` |Coordinator's own store |The coordinator manages presentation and provider leases. Close it separately on shutdown and failed startup.
+|===
 
-A page can be rendered and never connect, for example when a crawler loads it.
-Two kinds of services do not keep the state of such a page in memory for good:
-an unguarded one with a store of `StateStorage.apply`, which is the default, or
-`StateStorage.ephemeral`, and one with a custom guard and no `bootstrapStorage`
-of your own. Once the page has waited for `sessionIdleTimeout`, 60 seconds by
-default, a later page render removes its state. If the page connects after that,
-it reloads. In development mode an unguarded page can still find its state in a
-file.
-
-With a custom guard, the timeout starts when the HTTP response is ready.
-Time spent rendering the document and checking access does not count towards
-it. The timeout restarts whenever a connection ends without acquiring the
-state, for example when the guard refuses to open the page.
-
-The server remembers the newest 5000 guarded pages whose state it removed.
-It tells those pages to reload without calling the guard. For an older page,
-the guard's `resume` decides, as after a restart. If it refuses the page, the
-browser keeps trying to connect until the user reloads it. If the guard has
-no `resume` hook, the server tells the page to reload directly. This also
-works with a custom ZIO error mapping that wraps Spoonbill exceptions.
-
-Any other storage keeps the states of pages that never connect. So does one that
-you pass as `bootstrapStorage`, since other services can use it too. A page that
-a custom guard has registered in `prepareHttp` keeps its state as well, since its
-view can be on another server. Browser authentication has its own store and its
-own limits.
+For both custom guard policies, `Retention.KeepFor(duration)` permits
+recovery of an eligible page with fresh authority and a whole-document
+reset. Child components start from their initial values or loaders.
+A projected store's byte limit covers only the marker. Bound the external
+projection and application memory separately. See the
+link:migration-v15.md[15.0 migration guide] and
+link:state-storage-ownership-design.md#managed-service-construction[configuration examples].
 
 === Development and render scheduling
 
-For the default unguarded store, the JVM property `-Dspoonbill.dev=true` or the
-environment variable `spoonbill.dev` set to `true` enables file-backed state storage.
-With the imported Java codecs, writes use `ObjectOutputStream`, so the state and
-its reachable field values must be serializable. The typed starter's Scala 3
-`GreetingPage` case class and its `String` fields already satisfy this requirement.
-Custom storage and the guarded coordinator's installed storage have their own
-policies. A process restart is not a production recovery mechanism. If using
-sbt-revolver in your application, run
-its restart commands inside the managed environment. Keep domain durability and
-authentication in their own integrations; development presentation retention
-cannot preserve arbitrary external mutable objects or authorize old sessions.
+Full-state stores serialize the root before returning HTML and encode node
+updates before committing them, including in memory. The introductory
+applications import `spoonbill.state.javaSerialization.*` for their
+`StateSerializer` and `StateDeserializer`. Every reachable value in the
+serialized state must support the codec. Test populated fields and child
+components after interaction. Copy the values you need from request buffers
+into immutable state. Keep streams, live requests and authority outside it.
+
+The JVM property `-Dspoonbill.dev=true` or environment variable
+`spoonbill.dev=true` still enables stylesheet refresh on attachment.
+It leaves the chosen page store in place. The service no longer reads or
+writes the old session and render files. Restarting a default service
+creates a fresh namespace, so reload the page and expect unsaved edits
+to be lost.
 
 `delayedRender` can coalesce queued render work. Its default is zero; use it only
 after measuring your application. It does not change the meaning of `NoUpdate`,
@@ -1275,9 +1281,11 @@ After the view's idle timeout, a restart, or a break during an unconfirmed
 navigation, the page reloads. See link:websocket-resume-design.md[WebSocket resume]
 for the protocol, bounds and mixed-version behavior.
 
-An older client and a guarded view without a recovery baseline can still
-miss a patch on disconnect. A recovered guarded view starts from the whole
-document. Long polling keeps its existing replay protocol.
+Long polling also replays frames for the same live unguarded view.
+For unguarded pages and custom guards, preserve the single
+`__spoonbill_render` query parameter on bridge requests. An older client
+that omits it must reload. A recovered guarded view starts from the whole
+document. Browser authentication keeps its own attachment protocol.
 
 Configure proxies for WebSocket upgrades, the correct mount path, and idle/drain
 timeouts consistent with your service. Test rolling shutdown and reconnects
@@ -1292,6 +1300,11 @@ and performance reports are evidence for their recorded versions and workloads,
 not a claim that every deployment has been tested.
 
 === Troubleshooting
+
+If pages reload or new renders fail, inspect `Metrics.storage` for
+expirations, stale operations, uncertain outcomes, renewal failures,
+capacity refusals and pending releases. A ready service can still be full.
+See the link:state-storage-ownership-design.md#operating-metrics[metric definitions].
 
 First identify whether a failure is input validation, action policy, current
 authority/ownership, stale view admission, transport setup, or application logic.

@@ -10,11 +10,13 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
+import scala.util.Using
 import spoonbill.auth.*
 import spoonbill.core.auth.{BrowserConfiguration, BrowserProviderScope, HostPrincipal}
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Stream}
 import spoonbill.server.{
+  buildSpoonbillService,
   HttpRequest,
   HttpResponse,
   spoonbillService,
@@ -26,6 +28,7 @@ import spoonbill.server.{
   WebSocketResponse
 }
 import spoonbill.state.javaSerialization.*
+import spoonbill.state.StateStorage
 import spoonbill.web.Response
 
 /**
@@ -88,23 +91,34 @@ final class StandaloneHeaderSafetySpec extends AnyFlatSpec with Matchers {
     } finally socket.close()
   }
 
-  "A refused render-bound transfer" should "send a complete empty 410 response over HTTP/1.1" in {
-    val config = SpoonbillServiceConfig[Future, String, Any](stateLoader = StateLoader.default("public"))
+  private def serving(service: SpoonbillService[Future])(run: SocketAddress => Unit): Unit = {
     val handler = Await.result(
       buildServer[Future, Array[Byte]](
-        spoonbillService(config), new InetSocketAddress("127.0.0.1", 0), gracefulShutdown = false
+        service, new InetSocketAddress("127.0.0.1", 0), gracefulShutdown = false
       ),
       10.seconds
     )
-    try {
+    try run(handler.localAddress)
+    finally Await.result(handler.stopServingRequests(), 10.seconds)
+  }
+
+  private def serving(config: SpoonbillServiceConfig[Future, String, Any])(run: SocketAddress => Unit): Unit =
+    Using.resource(spoonbillService(config))(pages => serving(pages.service)(run))
+
+  "A refused render-bound transfer" should "send a complete empty 410 response over HTTP/1.1" in {
+    val config = SpoonbillServiceConfig[Future, String, Any](stateLoader = StateLoader.default("public"))
+    def check(address: SocketAddress): Unit = {
       val query = "?__spoonbill_render=34b15d4d-a152-44b2-a0db-be6b4b1f0042.1"
       for (route <- Seq("POST /bridge/session/form-data/1", "GET /bridge/session/file/4/download")) {
-        val raw = rawHeaders(handler.localAddress, Seq("deviceId=device"), route + query)
+        val raw = rawHeaders(address, Seq("deviceId=device"), route + query)
         raw should startWith("HTTP/1.1 410 Gone\r\n")
         raw should include("\r\nContent-Length: 0\r\n")
         raw should endWith("\r\n\r\n")
       }
-    } finally Await.result(handler.stopServingRequests(), 10.seconds)
+    }
+    serving(config)(check)
+    val storage = StateStorage.ephemeral[Future, String](16)
+    serving(buildSpoonbillService(config, None, suppliedStorage = Some(storage)))(check)
   }
 
   Seq(false, true).foreach { guarded =>
@@ -133,15 +147,7 @@ final class StandaloneHeaderSafetySpec extends AnyFlatSpec with Matchers {
         stateLoader = StateLoader.default[Future, String]("public"),
         document = state => Html(body(div(state)))
       )
-      val handler = Await.result(
-        buildServer[Future, Array[Byte]](
-          spoonbillService(config),
-          new InetSocketAddress("127.0.0.1", 0),
-          gracefulShutdown = false
-        ),
-        10.seconds
-      )
-      try {
+      try serving(config) { address =>
         val cases = Seq(
           Seq("deviceId=canary%0D%0AX-Spoonbill-Canary%3A%20present"),
           Seq("deviceId=canary%0d%0aX-Spoonbill-Canary%3a+present"),
@@ -152,7 +158,7 @@ final class StandaloneHeaderSafetySpec extends AnyFlatSpec with Matchers {
           Seq("deviceId=first", "deviceId=second")
         )
         cases.foreach { cookies =>
-          val raw = rawHeaders(handler.localAddress, cookies)
+          val raw = rawHeaders(address, cookies)
           raw should startWith("HTTP/1.1 200 ")
           raw should not include "X-Spoonbill-Canary"
           val fields = raw.split("\r\n").filter(_.startsWith("Set-Cookie: "))
@@ -166,13 +172,10 @@ final class StandaloneHeaderSafetySpec extends AnyFlatSpec with Matchers {
           val binding = configuration.policy.bindingCookieName.value
           if (guarded) fields.count(_.startsWith(s"Set-Cookie: $binding=")) shouldBe 1
         }
-        val valid = rawHeaders(handler.localAddress, Seq("deviceId=custom_0123-UUID.id"))
+        val valid = rawHeaders(address, Seq("deviceId=custom_0123-UUID.id"))
         valid should startWith("HTTP/1.1 200 ")
         valid should include("Set-Cookie: deviceId=custom_0123-UUID.id;")
-      } finally {
-        Await.result(handler.stopServingRequests(), 10.seconds)
-        Await.result(browser.close(), 10.seconds)
-      }
+      } finally Await.result(browser.close(), 10.seconds)
     }
   }
 }

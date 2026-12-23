@@ -2,7 +2,7 @@
 
 **Implementation status.** The [repository contract](#repository-contract)
 has [in-memory](#in-memory-repository) and [PostgreSQL](#postgresql-repository)
-implementations. The 15.0 development build exposes the adapter API,
+implementations. Spoonbill 15 exposes the adapter API,
 the PostgreSQL implementation and a [conformance testkit](#qualifying-a-page-storage-adapter).
 Both stores [check the render lease](#render-reservations)
 at reservation and publication. A private [remote renderer](#remote-render-supervision)
@@ -23,14 +23,13 @@ The [custom guard path](#guarded-retirement) supports local and
 [remote storage](#remote-guarded-service). It releases
 the exact owner while local writes drain. It supports retained state,
 [reconstruction](#guarded-reconstruction) and a separate namespace for
-[projected snapshots](#projected-snapshots). Hosts can opt in through
-[managed service construction](#managed-service-construction).
-The default factory still uses the existing `StateStorage` API
-and emits the original HTML. Applications using the default factory need
-no schema changes. PostgreSQL page stores need the
-[current development schema](#provisioning).
+[projected snapshots](#projected-snapshots). The default service and
+standard adapters use [managed services](#managed-service-construction).
+BrowserAuth keeps its coordinator-owned storage. Applications moving
+from key-only storage should read the [migration guide](migration-v15.md).
+PostgreSQL page stores require the [15.0 schema](#provisioning).
 
-**Proposal.** Give each rendered page a unique generation and
+**Contract.** Give each rendered page a unique generation and
 each view a distinct owner token. Renew one lease per service instance
 using the store. At commit the store checks the instance lease and the
 specific view's ownership. A late cleanup can release only its own state.
@@ -49,6 +48,9 @@ browser-auth ownership, typed recovery snapshots, or the delivery protocol.
 Persistent state is not evidence that the browser displays that state.
 
 ## Existing behavior and WebSocket resume
+
+The following table describes the 14.x implementation and the problems
+addressed by the 15.0 storage contract.
 
 The following observations refer to commit `8d715f97`.
 
@@ -69,7 +71,7 @@ releases only the transport attachment. A reconnect must reach the live
 view and demonstrate which frames it has applied.
 
 The controlling compatibility rules are in [ADR 0006](adr/0006-legacy-attach-needs-stored-state.md).
-The current implementation is in [StateStorage](../modules/spoonbill/src/main/scala/spoonbill/state/StateStorage.scala),
+The internal key-only test fixtures exercise [StateStorage](../modules/spoonbill/src/main/scala/spoonbill/state/StateStorage.scala),
 [FreshPageRegistry](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/FreshPageRegistry.scala),
 and [LegacySessionLifecycle](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/LegacySessionLifecycle.scala).
 
@@ -265,11 +267,22 @@ a full render before seeing the failure.
 
 ## Managed service construction
 
-Use [PageStorage](../modules/spoonbill/src/main/scala/spoonbill/server/PageStorage.scala)
-to opt in to page ownership in a host that manages its own listeners.
-The existing `spoonbillService(config)` and the standard adapter entry
-points keep their current storage behavior. Choose one API per deployment
-and follow the [wire rollout](#render-reference-on-the-wire).
+`spoonbillService(config)` returns a `ManagedSpoonbillService`. Open it once,
+lend `handle.service` to listeners and close it when the application stops.
+The standard adapters handle this for their application lifetimes. See
+[host shutdown](#host-shutdown) and the [wire rollout](#render-reference-on-the-wire).
+
+The default for unguarded sessions and custom guards is a fresh in-memory
+namespace per application. The handle owns a daemon maintenance thread.
+It renews a 60-second lease and sweeps up to 512 rows every five seconds.
+Each render has 30 seconds. A published fresh page has the configured
+session idle timeout to attach. Retirement discards the page. The limits
+are 5,000 unclaimed pages, 5,000 views, 65,536 operation receipts and
+4,096 nodes and 16 MiB of serialized state per page. Receipt timing uses
+a five-second commit window and ten-second retry window. Configure
+[PageStorage](../modules/spoonbill/src/main/scala/spoonbill/server/PageStorage.scala)
+explicitly for different limits, recovery, projected snapshots or shared pages.
+BrowserAuth uses its own coordinator and needs no page maintenance thread.
 
 An in-memory store belongs to one application, state codec and authority.
 Reuse the same value to share pages within one process. Calling
@@ -306,8 +319,8 @@ A custom guard needs an origin policy and uncompressed WebSocket support.
 Choose `Retention.KeepFor(duration)` explicitly to allow recovery. The
 default is `Retention.Discard`. A successful `prepareHttp` does not extend
 the deadline for a fresh page. BrowserAuth owns its presentation store
-and must keep using its coordinator. The managed factory rejects attempts
-to combine it or a separate `StateStorage` with page ownership.
+and must keep using its coordinator. `PageStorage.open` rejects BrowserAuth.
+Session modes no longer accept a separate `StateStorage`.
 
 Size `views` for the peak number of owned **and retained** pages,
 including pages left behind by a refresh during `KeepFor`. Allow room
@@ -1439,8 +1452,8 @@ preserves repeated values for this bridge field. The store must validate
 the full decoded reference at first claim. Each later request needs the
 same reference as the live view. A reference grants no access on its own.
 
-**Rollout.** The default service accepts only requests without this field.
-The managed page store path requires exactly one valid reference. A
+**Rollout.** BrowserAuth continues to use its coordinator's own binding.
+The default and explicit page stores require exactly one valid reference. A
 protocol mismatch causes a reload on socket or poll and HTTP 410 on
 publish or transfer. Existing guard and origin checks still run first.
 Keep pre-upgrade servers that ignore the field out of the route for new
@@ -1479,7 +1492,7 @@ whole-document protocol. A future unguarded whole-document feature can use
 The private [service builder](../modules/spoonbill/src/main/scala/spoonbill/server/package.scala)
 accepts a page store owned by the host. This path requires an unguarded
 service with no separately configured storage. In [development mode](#development-mode-and-serialized-state)
-it uses the same configured page store. The default factory retains the old path.
+it uses the same configured page store, including for the public default.
 
 [SessionsService](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/SessionsService.scala)
 uses the configured session idle timeout for the fresh page lifetime.
@@ -1665,12 +1678,12 @@ executor. It closes the handle once it stops serving that application,
 before taking down the executors or effect runtime. Stopping an individual
 listener need not mean that the application is stopping.
 
-When a managed page store closes or permanently loses its lease, a
-long poll that would order a reload gets HTTP 503 instead. The old
-document keeps its retry loop and can reach a replacement host. A reload
-at shutdown could replace that document with an error page. Losing a
-single view or temporarily replacing a local lease does not stop the
-store. The usual reload rules still apply in those cases.
+When a managed page store cannot serve a new render, a long poll that
+would order a reload gets HTTP 503. The document keeps its retry loop
+and can reach a replacement host. This includes the interval between a
+local lease expiring and maintenance replacing it. The usual reload
+rules apply again when the service is ready. Losing a single view on a
+ready service still triggers a reload.
 
 Each unguarded first attach registers a shutdown callback before dispatch, including
 while it is waiting to claim a page. A failed or timed-out attach drops the
@@ -1711,7 +1724,8 @@ The host registers cleanup before waiting for `started`. Registration
 must succeed and the handle must be ready before binding. Readiness is
 checked again before announcing startup. A terminal storage failure
 stops the listener and fails the run. A temporary loss of readiness
-during local lease replacement does not end a running server.
+during local lease replacement returns HTTP 503 to new requests while
+the server remains running.
 
 Use `runServer()` to obtain the server effect with its JVM shutdown
 hook. Cancelling a cancelable run releases the listener and closes the
@@ -1774,8 +1788,9 @@ or [`managedPekkoHttpService`](../interop/pekko/src/main/scala/spoonbill/pekko/p
 to open one [managed handle](../modules/spoonbill/src/main/scala/spoonbill/server/ManagedHttpRoutes.scala)
 per application. Pass the supplied configuration to `PageStorage.open`.
 The adapters preserve its executor and replace only the default reporter
-with actor logging. The existing `akkaHttpService` and `pekkoHttpService`
-factories keep their storage behavior. BrowserAuth owns its own storage.
+with actor logging. The `akkaHttpService` and `pekkoHttpService` factories
+return the same kind of handle with the default store. BrowserAuth owns
+its own storage.
 
 In a [simple Akka app](../interop/akka/src/main/scala/spoonbill/akka/SimpleAkkaHttpSpoonbillApp.scala)
 return a fresh handle from `service`. This example assumes the state
@@ -1915,9 +1930,9 @@ A failed bind or interruption that ends the application scope also releases
 the handle. Scope cleanup waits for page retirement. Keep the borrowed
 timer, workers and runtime available until it finishes. The host still
 owns these resources. A custom wrapper must complete `termination` on
-shutdown, even if `close()` throws. `service(config)` keeps its existing
-storage behavior and browser authentication providers keep their separate
-lifetime.
+shutdown, even if `close()` throws. `service(config)` returns the same
+scoped handle using the default store. Browser authentication providers
+keep their separate lifetime.
 
 Closing the scope signals shutdown and closes the page service. Terminal
 service loss also signals the sockets while the scope is open. Requests
@@ -1979,8 +1994,7 @@ admitted writes or application callbacks. A write committed before release
 can survive in the retained row even if its reply is still pending. A
 later commit fails. The local drain still has no timeout. Its ten-second
 warning is diagnostic. Neither release nor lease loss frees the local
-attachment before teardown finishes. The key-only service continues
-to remove its storage after guard and extension destruction.
+attachment before teardown finishes.
 
 The storage transaction governs only this store. It cannot undo a
 separate snapshot save or an external effect that already ran.
@@ -2067,8 +2081,8 @@ still drains the admitted write. A late reply cannot publish into a retired
 or replacement view. The provider must check its own owner and revision
 when saving. An external save that committed before cancellation can be
 visible on a later recovery. Dropping the marker never deletes the provider's
-snapshot. The existing public factory and BrowserAuth coordinator keep
-their own storage paths.
+snapshot. A custom guard using projected state must select the projected
+namespace explicitly. BrowserAuth continues to own its snapshot policy.
 
 ### Component state on recovery
 
@@ -2091,8 +2105,8 @@ the retained snapshot intact. Once storage recovery commits, a later
 setup failure cannot bring back the discarded children.
 
 This rule applies to a new guarded owner. A short unguarded transport
-break keeps the live component tree and its state. The default factory,
-key-only storage and BrowserAuth snapshot policies remain unchanged.
+break keeps the live component tree and its state. BrowserAuth snapshot
+policies remain unchanged.
 
 ## Invariants and representative model traces
 
@@ -2183,8 +2197,7 @@ makes that choice once per view, independently of later changes to the JVM
 flag. Guarded views also skip the file lookup entirely.
 
 Leave the old `sessions` and `render-contexts` directories, including
-`.invalid` markers, to the key-only service. The public default still uses
-its file-backed development behavior. There is no automatic conversion.
+`.invalid` markers, to the 14.x service. There is no automatic conversion.
 With a new in-memory repository, old tabs reload and unsaved edits may be
 lost. With the same repository, recovery still requires the live replay
 window or the [guarded recovery protocol](#guarded-retirement). Any future
@@ -2193,7 +2206,7 @@ and check ownership on every change.
 
 The page store serializes the root before returning HTML and serializes
 each node update before commit in both modes. Applications moving from the
-public in-memory default should test the round trip of populated state,
+14.x in-memory default should test the round trip of populated state,
 including child components and fields filled only after a user action.
 Keep live request objects, streams and mutable buffers out of page state.
 The [form example](../examples/form-data/src/main/scala/FormDataExample.scala)
@@ -2421,10 +2434,9 @@ rejects an unreadable child without starting a second load.
 
 [Development-mode tests](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/OwnedDevelopmentModeSpec.scala)
 check legacy file isolation before attach and during edits, repeated keys
-and a fresh repository after restart. Continue qualifying serialized state
-and application codecs before changing the default. Follow with
-migration examples. Do not publish a 15.0 runtime with
-an adapter that lacks receiver-side conditional mutations.
+and a fresh repository after restart. Qualify serialized state and
+application codecs before deploying 15.0. Use only adapters that enforce
+receiver-side conditional mutations.
 
 Extend the existing repository ordering/copy/deletion specs and unclaimed-page
 specs with every trace above. Test both direct sharing and wrapper sharing, two

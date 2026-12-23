@@ -116,6 +116,17 @@ class SessionsServiceSpec extends AnyFlatSpec with Matchers {
     finally fixture.close()
   }
 
+  "A replacement BrowserAuth service" should "share the runtime timer and leave the coordinator available" in withAnonymous { f =>
+    val replacement = new SessionsService(f.config, new PageService(f.config))
+    replacement.scheduler should be theSameInstanceAs f.service.scheduler
+    val first = spoonbill.server.spoonbillService(f.config)
+    first.close()
+    await(first.termination)
+    first.isReady shouldBe false
+    f.seed("/help")
+    f.state shouldBe "help:loaded:http"
+  }
+
   "Managed page storage" should "leave presentation ownership with the browser coordinator" in withAnonymous { f =>
     import spoonbill.server.PageStorage
     import spoonbill.state.ownership.StorageProtocol.{Limits, Millis, Namespace}
@@ -343,7 +354,6 @@ class SessionsServiceSpec extends AnyFlatSpec with Matchers {
     import context.*
     val child = Component[Future, Int, Unit, Any](10)((_, _, state) => div(state.toString))
     val config = SpoonbillServiceConfig[Future, Int, Any](
-      sessionMode = SessionMode.Legacy(Some(storage)),
       stateLoader = StateLoader.default(0),
       document = state => Html(body(if (state == 0) child(()) else div("removed"))),
       reporter = reports,
@@ -360,7 +370,7 @@ class SessionsServiceSpec extends AnyFlatSpec with Matchers {
         )
       )
     )(worker)
-    val service = new SessionsService(config, new PageService(config))
+    val service = new SessionsService(config, new PageService(config), suppliedStorage = Some(storage))
     val qsid    = Qsid.of("legacy-cleanup", UUID.randomUUID().toString)
     val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
     // A page is rendered before it connects. An attach never builds a state.

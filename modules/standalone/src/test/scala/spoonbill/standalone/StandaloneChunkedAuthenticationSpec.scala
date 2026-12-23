@@ -10,6 +10,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
+import scala.util.Using
 import spoonbill.Qsid
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Stream}
@@ -41,7 +42,7 @@ final class StandaloneChunkedAuthenticationSpec extends AnyFlatSpec with Matcher
   private val binding = "B" * 43
   private val token = "T" * 43
 
-  private final class Fixture(bodyTimeout: FiniteDuration) {
+  private final class Fixture(bodyTimeout: FiniteDuration, resources: Using.Manager) {
     val delivered = new AtomicInteger()
     val deliveredHandle = new AtomicReference[UUID]()
     val bodyBytes = new AtomicInteger()
@@ -68,7 +69,7 @@ final class StandaloneChunkedAuthenticationSpec extends AnyFlatSpec with Matcher
       sessionMode = SessionMode.CustomGuard(control, Some(completion)),
       http = { case request if request.pq == PathAndQuery.fromString("/health") => HttpResponse.ok("healthy") }
     )
-    private val application = spoonbillService(config)
+    private val application = resources(spoonbillService(config)).service
     private val observed = new SpoonbillService[Future] {
       def ws(request: WebSocketRequest[Future]): Future[WebSocketResponse[Future]] = application.ws(request)
       def http(request: HttpRequest[Future]): Future[HttpResponse[Future]] =
@@ -112,11 +113,12 @@ final class StandaloneChunkedAuthenticationSpec extends AnyFlatSpec with Matcher
     }
   }
 
-  private def withServer(bodyTimeout: FiniteDuration = 10.seconds)(run: Fixture => Unit): Unit = {
-    val fixture = new Fixture(bodyTimeout)
-    try run(fixture)
-    finally fixture.close()
-  }
+  private def withServer(bodyTimeout: FiniteDuration = 10.seconds)(run: Fixture => Unit): Unit =
+    Using.Manager { resources =>
+      val fixture = new Fixture(bodyTimeout, resources)
+      try run(fixture)
+      finally fixture.close()
+    }.get
   private def write(socket: Socket, text: String): Unit = {
     socket.getOutputStream.write(text.getBytes(US_ASCII))
     socket.getOutputStream.flush()

@@ -75,77 +75,81 @@ final class DeviceIdSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "treat invalid device IDs as absent on device-bound transport routes" in {
-    val service = spoonbillService(
+    scala.util.Using.resource(spoonbillService(
       SpoonbillServiceConfig[Future, String, Any](
         stateLoader = StateLoader.default[Future, String]("state")
       )
-    )
-    Seq("x%0d%0a", "x%3By", "x" * 129).foreach { value =>
-      val request = Request(
-        Request.Method.Get,
-        PathAndQuery.fromString("/bridge/long-polling/session/subscribe"),
-        Nil,
-        None,
-        Stream.empty[Future, Bytes],
-        Some("deviceId=" + value)
-      )
-      Await.result(service.http(request), 3.seconds).status.code shouldBe 404
-      val websocket =
-        WebSocketRequest(request.copy(pq = PathAndQuery.fromString("/bridge/web-socket/session")), Seq("json"))
-      intercept[BadRequestException](Await.result(service.ws(websocket), 3.seconds))
+    )) { owner =>
+      val service = owner.service
+      Seq("x%0d%0a", "x%3By", "x" * 129).foreach { value =>
+        val request = Request(
+          Request.Method.Get,
+          PathAndQuery.fromString("/bridge/long-polling/session/subscribe"),
+          Nil,
+          None,
+          Stream.empty[Future, Bytes],
+          Some("deviceId=" + value)
+        )
+        Await.result(service.http(request), 3.seconds).status.code shouldBe 404
+        val websocket =
+          WebSocketRequest(request.copy(pq = PathAndQuery.fromString("/bridge/web-socket/session")), Seq("json"))
+        intercept[BadRequestException](Await.result(service.ws(websocket), 3.seconds))
+      }
     }
   }
 
   "session IDs" should "route only valid IDs on the seven session routes" in {
     // A request that matches no session route reaches the application's own
     // handler, which answers 299 here; a session route answers anything else.
-    val service = spoonbillService(
+    scala.util.Using.resource(spoonbillService(
       SpoonbillServiceConfig[Future, String, Any](
         stateLoader = StateLoader.default[Future, String]("state"),
         http = { case _ => HttpResponse[Future](Response.Status(299, "Unrouted"), Nil) }
       )
-    )
-    val routes = Seq(
-      "/bridge/long-polling/<id>/publish",
-      "/bridge/long-polling/<id>/subscribe",
-      "/bridge/<id>/form-data/descriptor",
-      "/bridge/<id>/file/descriptor/info",
-      "/bridge/<id>/file/descriptor/name",
-      "/bridge/<id>/file/descriptor"
-    )
-    def status(route: String, session: String): Int = {
-      val request = Request(
-        Request.Method.Post,
-        PathAndQuery.fromString(route.replace("<id>", session)),
-        Nil,
-        None,
-        Stream.empty[Future, Bytes],
-        Some("deviceId=device")
+    )) { owner =>
+      val service = owner.service
+      val routes = Seq(
+        "/bridge/long-polling/<id>/publish",
+        "/bridge/long-polling/<id>/subscribe",
+        "/bridge/<id>/form-data/descriptor",
+        "/bridge/<id>/file/descriptor/info",
+        "/bridge/<id>/file/descriptor/name",
+        "/bridge/<id>/file/descriptor"
       )
-      // A session route may also fail for a session that does not exist.
-      Await.result(service.http(request).map(_.status.code).recover { case _ => 500 }, 3.seconds)
-    }
-    def websocketRouted(session: String): Boolean = {
-      val request = Request(
-        Request.Method.Get,
-        PathAndQuery.fromString(s"/bridge/web-socket/$session"),
-        Nil,
-        None,
-        Stream.empty[Future, Bytes],
-        Some("deviceId=device")
-      )
-      Await.ready(service.ws(WebSocketRequest(request, Seq("json"))), 3.seconds).value.get match {
-        case scala.util.Failure(error: BadRequestException) => !error.getMessage.startsWith("Malformed request")
-        case _                                              => true
+      def status(route: String, session: String): Int = {
+        val request = Request(
+          Request.Method.Post,
+          PathAndQuery.fromString(route.replace("<id>", session)),
+          Nil,
+          None,
+          Stream.empty[Future, Bytes],
+          Some("deviceId=device")
+        )
+        // A session route may also fail for a session that does not exist.
+        Await.result(service.http(request).map(_.status.code).recover { case _ => 500 }, 3.seconds)
       }
-    }
-    Seq("missing", "x" * 60, "aB_09-.~", "...").foreach { session =>
-      routes.foreach(route => status(route, session) should not be 299)
-      websocketRouted(session) shouldBe true
-    }
-    Seq(".", "..", "x" * 61, "x!y", "x%20y", "%C3%BC").foreach { session =>
-      routes.foreach(route => status(route, session) shouldBe 299)
-      websocketRouted(session) shouldBe false
+      def websocketRouted(session: String): Boolean = {
+        val request = Request(
+          Request.Method.Get,
+          PathAndQuery.fromString(s"/bridge/web-socket/$session"),
+          Nil,
+          None,
+          Stream.empty[Future, Bytes],
+          Some("deviceId=device")
+        )
+        Await.ready(service.ws(WebSocketRequest(request, Seq("json"))), 3.seconds).value.get match {
+          case scala.util.Failure(error: BadRequestException) => !error.getMessage.startsWith("Malformed request")
+          case _                                              => true
+        }
+      }
+      Seq("missing", "x" * 60, "aB_09-.~", "...").foreach { session =>
+        routes.foreach(route => status(route, session) should not be 299)
+        websocketRouted(session) shouldBe true
+      }
+      Seq(".", "..", "x" * 61, "x!y", "x%20y", "%C3%BC").foreach { session =>
+        routes.foreach(route => status(route, session) shouldBe 299)
+        websocketRouted(session) shouldBe false
+      }
     }
   }
 }

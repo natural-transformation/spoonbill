@@ -22,7 +22,7 @@ object ContextScopeExample extends SimpleAkkaHttpSpoonbillApp {
 
   final private val blogView = new BlogView(context.scope(blogLens))
 
-  val service: AkkaHttpService = akkaHttpService {
+  def service: ManagedHttpRoutes[AkkaHttpService] = akkaHttpService {
     SpoonbillServiceConfig[Future, ViewState, Any](
       stateLoader = StateLoader.default(ViewState("My blog", Blog.default)),
       document = { state =>

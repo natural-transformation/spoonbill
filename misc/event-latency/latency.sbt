@@ -8,6 +8,12 @@ val plainSources   = file("shared/plain").getAbsoluteFile
 val guardedSources = file("guarded").getAbsoluteFile
 // Working-tree-only sources: the concurrent-checks opt-in does not exist in 8.0.1.
 val localOnlySources = file("local-only").getAbsoluteFile
+val borrowedRoutes = file("borrowed-routes").getAbsoluteFile
+val localServer = file("../../modules/spoonbill/src/main/scala/spoonbill/server/package.scala")
+val localRoutes =
+  if (localServer.isFile && IO.read(localServer).contains("PageStorage.openDefault"))
+    file("managed-routes").getAbsoluteFile
+  else borrowedRoutes
 // Aliases for the core types that 12.0 moved, so the guarded sources compile
 // against 8.0.1 too. Shared with the other benchmark preparers.
 val before12Aliases = file("../performance-support/before-12/AuthAliases.scala").getAbsoluteFile
@@ -35,12 +41,12 @@ def variant(sources: File*) = Seq(Compile / unmanagedSourceDirectories ++= sourc
 
 lazy val v1 = project
   .in(file("target/v1"))
-  .settings(variant(plainSources)*)
+  .settings(variant(plainSources, borrowedRoutes)*)
   .settings(libraryDependencies += "com.natural-transformation" %% "spoonbill-pekko" % "1.1.1")
 
 lazy val v8 = project
   .in(file("target/v8"))
-  .settings(variant(plainSources, guardedSources)*)
+  .settings(variant(plainSources, guardedSources, borrowedRoutes)*)
   .settings(
     Compile / unmanagedSources ++= Seq(
       before12Aliases,
@@ -58,7 +64,7 @@ lazy val v8 = project
 // Repository classes and their dependency jars, exported by prepare.sh.
 lazy val local = project
   .in(file("target/local"))
-  .settings(variant(plainSources, guardedSources, localOnlySources)*)
+  .settings(variant(plainSources, guardedSources, localOnlySources, localRoutes)*)
   .settings(
     Compile / unmanagedSources ++= Seq(
       localOwnershipLayout / "SerialJdbc.scala",

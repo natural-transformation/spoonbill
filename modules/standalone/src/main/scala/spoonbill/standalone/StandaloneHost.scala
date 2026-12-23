@@ -24,15 +24,13 @@ private[standalone] final class StandaloneHost[F[_]](reporter: Reporter)(using F
 
   // Acquire only the handle under the mask. Waiting for remote registration
   // must remain cancelable, with the release already on the stack.
-  def open(openPages: => Option[ManagedSpoonbillService[F]]): F[Option[ManagedSpoonbillService[F]]] =
-    acquire(F.delay(openPages)) { pages =>
-      pages.fold(F.unit) { handle =>
-        // The remote service reports retirement failures. Preserve any
-        // startup failure and replay termination after a normal listener drain.
-        F.delay(handle.close()) *> await(handle.termination).recover { case NonFatal(_) => () }
-      }
-    }.flatMap { pages =>
-      pages.fold(F.unit)(handle => untilStopped(handle, handle.started) *> checkReady(handle)).as(pages)
+  def open(openPages: => ManagedSpoonbillService[F]): F[ManagedSpoonbillService[F]] =
+    acquire(F.delay(openPages)) { handle =>
+      // The remote service reports retirement failures. Preserve any
+      // startup failure and replay termination after a normal listener drain.
+      F.delay(handle.close()) *> await(handle.termination).recover { case NonFatal(_) => () }
+    }.flatMap { handle =>
+      (untilStopped(handle, handle.started) *> checkReady(handle)).as(handle)
     }
 
   private def checkReady(handle: ManagedSpoonbillService[F]): F[Unit] = F.delayAsync {
@@ -44,22 +42,22 @@ private[standalone] final class StandaloneHost[F[_]](reporter: Reporter)(using F
 
   // The hook can also win just after its installer returns. A stop that
   // already claimed the release stack is a normal shutdown.
-  def announce(pages: Option[ManagedSpoonbillService[F]])(message: => Unit): F[Unit] =
-    pages.fold(F.unit)(checkReady).recover { case NonFatal(_) if releases.get.isEmpty => () } *>
+  def announce(pages: ManagedSpoonbillService[F])(message: => Unit): F[Unit] =
+    checkReady(pages).recover { case NonFatal(_) if releases.get.isEmpty => () } *>
       F.delay { if (releases.get.isDefined) message }
 
   // Closing a listener still leaves existing HTTP connections able to
   // send another request. A local lease replacement alone is temporary.
   def accepting(handle: ManagedSpoonbillService[F]): Boolean =
-    releases.get.isDefined && !handle.termination.isCompleted
+    releases.get.isDefined && handle.isReady && !handle.termination.isCompleted
 
-  def serve(pages: Option[ManagedSpoonbillService[F]], listener: => F[Unit], drain: => F[Unit]): F[Unit] = {
+  def serve(pages: ManagedSpoonbillService[F], listener: => F[Unit], drain: => F[Unit]): F[Unit] = {
     // Either end wakes the host. Stop both before waiting for long-lived
     // clients. The listener and page service retain their original outcomes.
-    val wake = pages.fold(listener)(handle => untilStopped(handle, F.toFuture(listener)))
+    val wake = untilStopped(pages, F.toFuture(listener))
     wake.map(_ => Option.empty[Throwable]).recover { case NonFatal(error) => Some(error) }.flatMap { failure =>
       stop() *> (failure match {
-        case None => drain *> pages.fold(F.unit)(handle => await(handle.termination))
+        case None => drain *> await(pages.termination)
         case Some(cause) =>
           // A connection can fail while draining after lease loss. Preserve
           // the failure that initiated shutdown even when both fail.

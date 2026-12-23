@@ -1,8 +1,8 @@
 package spoonbill.server
 
 import java.util.UUID
-import java.util.concurrent.ScheduledExecutorService
-import scala.concurrent.Future
+import java.util.concurrent.{ScheduledExecutorService, ScheduledThreadPoolExecutor, ThreadFactory}
+import scala.concurrent.{Future, Promise}
 import spoonbill.effect.Effect
 import spoonbill.server.internal.services.{ManagedPageService, RemoteRetirement}
 import spoonbill.state.{StateDeserializer, StateSerializer}
@@ -63,17 +63,15 @@ sealed abstract class PageStorage[F[_], S] private (namespace: Namespace, retent
   )(using Effect[F], StateSerializer[S], StateDeserializer[S]): ManagedSpoonbillService[F] = {
     require(config != null && timer != null, "A page service needs a configuration and maintenance timer")
     config.sessionMode match {
-      case SessionMode.Legacy(None) =>
+      case SessionMode.Legacy() =>
         require(namespace == Namespace.Unguarded, "A guarded namespace requires a custom guard")
-      case SessionMode.CustomGuard(_, Some(_), None) =>
+      case SessionMode.CustomGuard(_, completion) =>
         require(namespace != Namespace.Unguarded, "A custom guard requires a guarded or projected namespace")
         require(config.webSocketEnabled && !config.webSocketCompressionEnabled,
           "Guarded sessions require uncompressed WebSocket transport")
-      case SessionMode.CustomGuard(_, None, _) =>
-        throw new IllegalArgumentException("A custom guard needs a completion policy for WebSocket origins")
+        require(completion.isDefined, "A custom guard needs a completion policy for WebSocket origins")
       case SessionMode.BrowserAuth(_) =>
         throw new IllegalArgumentException("Browser authentication owns its presentation storage")
-      case _ => throw new IllegalArgumentException("A page service cannot also use separate state or bootstrap storage")
     }
     openPages(config, timer)
   }
@@ -85,6 +83,52 @@ sealed abstract class PageStorage[F[_], S] private (namespace: Namespace, retent
 }
 
 object PageStorage {
+  /** Each default application has one namespace. Custom guards need an
+    * explicit projected store if the guard supplies a snapshot session.
+    */
+  private[server] def openDefault[F[_]: Effect, S: StateSerializer: StateDeserializer, M](
+    config: SpoonbillServiceConfig[F, S, M]
+  ): ManagedSpoonbillService[F] = config.sessionMode match {
+    case SessionMode.BrowserAuth(_) =>
+      // The coordinator owns all presentation leases. Only the application's
+      // admission lifetime belongs to this handle.
+      new ManagedSpoonbillService[F] {
+        private val stopped = Promise[Unit]()
+        val service = buildSpoonbillService(config, None)
+        def started = Future.unit
+        def isReady = !stopped.isCompleted
+        def termination = stopped.future
+        def close(): Unit = { stopped.trySuccess(()); () }
+      }
+    case mode =>
+      val limits = Limits(
+        leaseFor = Millis(60000), renderFor = Millis(30000), commitWithin = Millis(5000), retryFor = Millis(10000),
+        instances = 1, unclaimed = 5000, views = 5000, operations = 65536,
+        nodesPerPage = 4096, bytesPerPage = 16 * 1024 * 1024,
+        namespace = if (mode.accessControl.isDefined) Namespace.Guarded else Namespace.Unguarded
+      )
+      val storage = inMemory[F, S](limits, period = Millis(5000), sweepLimit = 512)
+      // One application's blocked maintenance must not expire another
+      // application's pages. Do not inherit caller thread-local state.
+      val threads: ThreadFactory = task => {
+        val thread = new Thread(null, task, "spoonbill-page-maintenance", 0L, false)
+        thread.setDaemon(true)
+        thread
+      }
+      val timer = new ScheduledThreadPoolExecutor(1, threads)
+      try {
+        val pages = storage.open(config, timer)
+        new ManagedSpoonbillService[F] {
+          export pages.{service, started, isReady, termination}
+          def close(): Unit = try pages.close() finally timer.shutdown()
+        }
+      } catch {
+        case error: Throwable =>
+          InMemoryLease.cleanupAfter(error)(timer.shutdown())
+          throw error
+      }
+  }
+
   /** Allocate a fresh process-local namespace. All hosts using this value
     * share its bounds, guard policy and retention. Use a period shorter
     * than the lease lifetime and leave room for pauses between ticks.

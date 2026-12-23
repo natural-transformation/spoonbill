@@ -4,23 +4,36 @@
 
 ### 15.0 development
 
-- **Managed storage for ZIO HTTP.** Acquire `ZioHttpSpoonbill.managedService`
+- **Breaking changes to storage and hosting.** Read the
+  [15.0 migration guide](docs/migration-v15.md) before upgrading.
+  `spoonbillService(config)` returns a managed handle. Lend its `service`
+  to listeners, then close the handle and await `termination`. Unguarded
+  pages and custom guards use a bounded, process-local page store by
+  default. BrowserAuth retains its coordinator-owned storage.
+- **Storage migration.** `StateStorage`, `StateStorage.fromRepository` and
+  the two session-mode storage arguments are no longer public. Use
+  `PageStorage` to configure the store. A tab must present its exact
+  render reference. Drain old writers and serve the matching client.
+  The new store uses a separate namespace and never imports old rows or
+  development files. Old tabs can reload and lose unsaved edits. Test
+  serialization of the complete page and component state before deployment.
+- **Managed storage for ZIO HTTP.** Acquire `ZioHttpSpoonbill.service`
+  for default storage or `ZioHttpSpoonbill.managedService` for a custom store
   in an application scope. It waits for registration, shares routes across
   listeners and waits for retirement on scope exit. Observe terminal lease
   loss with `handle.awaitTermination`. See [ZIO HTTP hosting](docs/state-storage-ownership-design.md#zio-http).
-- **Managed storage for Akka HTTP and Pekko HTTP.** Open one page service
-  per application with `managedAkkaHttpService` or `managedPekkoHttpService`.
-  The simple apps' `service` can now return a route function or a managed
-  handle. Scala 3 can infer that union even on concrete apps. If callers
-  apply `service` directly, declare its type as `AkkaHttpService` or
-  `PekkoHttpService`. See [actor HTTP hosting](docs/state-storage-ownership-design.md#akka-http-and-pekko-http).
+- **Managed storage for Akka HTTP and Pekko HTTP.** `akkaHttpService`
+  and `pekkoHttpService` return managed handles. Pass a fresh handle
+  to the simple app or use `handle.routes(httpConfig)` in a custom host.
+  Select explicit storage with `managedAkkaHttpService` or
+  `managedPekkoHttpService`. See [actor HTTP hosting](docs/state-storage-ownership-design.md#akka-http-and-pekko-http).
 - **Standalone managed storage.** Override `SpoonbillApp.openPages` to
   open a page service for each run. The server waits for registration
   before binding and awaits retirement on shutdown. Use `runServer()`
   to run the server in the application's effect. `channelGroup` is now
   a method backed by a lazy default. An existing `override val` still
   works. Code needing a stable path can bind the group to a local `val`.
-  The default storage and borrowing behavior of `buildServer` are unchanged. See
+  `buildServer` continues to borrow the supplied service. See
   [standalone hosting](docs/state-storage-ownership-design.md#host-shutdown).
 - **Remote page shutdown.** The managed PostgreSQL service can retire
   its exact registration and hand retained pages to a peer on normal
@@ -29,21 +42,19 @@
   `spoonbill_state_retire_v1` function. See
   [graceful remote shutdown](docs/state-storage-ownership-design.md#graceful-remote-shutdown)
   and [provisioning](docs/state-storage-ownership-design.md#provisioning).
-- **Managed page services.** Hosts can opt in to page ownership with
+- **Managed page services.** Configure local or shared storage with
   `PageStorage.inMemory` or `PageStorage.remote`. Open a
   `ManagedSpoonbillService` once per host to share it across listeners,
   check readiness and stop renewal on shutdown. See
   [managed service construction](docs/state-storage-ownership-design.md#managed-service-construction)
-  for capacity limits and remote restart behavior. The default
-  `spoonbillService(config)` still uses `StateStorage`.
+  for capacity limits and remote restart behavior.
 - **Page storage adapters.** The repository protocol and PostgreSQL
   adapter are public. Use `spoonbill-storage-testkit` in test scope to
   [check an adapter against the shared storage laws](docs/state-storage-ownership-design.md#qualifying-a-page-storage-adapter).
 - **Page storage metrics.** `Metrics.storage` exposes process-wide counters
   for expirations, stale operations, uncertain outcomes, renewal failures
   and capacity refusals, plus a gauge of pending owner releases.
-  These readings cover stores that track page ownership. Legacy key-only
-  storage does not report to them.
+  These readings cover stores that track page ownership.
   See [operating metrics](docs/state-storage-ownership-design.md#operating-metrics)
   for how retries and cleanup affect the readings.
 - **Content Security Policy.** Set `SpoonbillServiceConfig.contentSecurityPolicy`
@@ -101,10 +112,9 @@
   `main` reports the failure and exits the JVM with status 1. Applications
   and tests sharing a JVM should use `runServer()` and handle its result.
   Each run keeps the JVM alive until it ends, even with no visitors.
-- **Cancelled guarded connections.** Cancelling a reconnect just as the
-  default in-memory store restored a retired view could leave its state
-  in memory indefinitely. Cleanup now returns it to the bounded cache.
-  A failed repository read still leaves the stored row intact.
+- **Cancelled guarded connections.** Cancellation during restoration
+  releases the acquired owner. A failed read cannot remove a page that
+  was never acquired.
 - **Form data example.** Submitted fields now survive Java serialization
   in development mode. The example stores the ordered text fields it displays
   and releases its reference to the request buffers.
@@ -114,7 +124,7 @@
   rolling restart, the page reloads even when a shared repository still
   holds its state. A reload can lose unsent edits. Route the initial render
   and reconnects to the same service instance to preserve continuity.
-  Guarded pages and older clients keep their existing behavior.
+  Guarded recovery requires the configured policy and guard approval.
 - **Legacy disconnects.** In 14.0.1, a reconnect could attach to a stale
   view if the reporter threw while logging a disconnect or reporting a
   connection error. Spoonbill now retires the view even if either report

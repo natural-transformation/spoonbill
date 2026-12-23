@@ -63,12 +63,12 @@ final class PagePolicyRouteSpec extends AnyFlatSpec with Matchers {
         )
       )
     )
-    private val service = spoonbillService(
+    private val service = spoonbill.server.buildSpoonbillService(
       SpoonbillServiceConfig[Future, Int, Unit](
         stateLoader = (_, _) => { loads.incrementAndGet(); Future.successful(0) },
         sessionMode =
-          if (guarded) SessionMode.CustomGuard(access, Some(completion), Some(storage))
-          else SessionMode.Legacy(Some(storage)),
+          if (guarded) SessionMode.CustomGuard(access, Some(completion))
+          else SessionMode.Legacy(),
         idGenerator = generator,
         router = Router[Future, Int](
           fromState = PartialFunction.empty,
@@ -84,7 +84,7 @@ final class PagePolicyRouteSpec extends AnyFlatSpec with Matchers {
           builds.incrementAndGet()
           build(nonce)
         }
-      )
+      ), None, suppliedStorage = Some(storage)
     )
 
     def get(path: String = "/", cookie: Option[String] = None): Future[HttpResponse[Future]] =

@@ -18,9 +18,8 @@ import spoonbill.server.{
   ContentSecurityPolicy,
   HttpRequest,
   HttpResponse,
-  spoonbillService,
+  buildSpoonbillService,
   SpoonbillService,
-  SessionMode,
   SpoonbillServiceConfig,
   StateLoader,
   WebSocketRequest,
@@ -37,7 +36,7 @@ import spoonbill.web.{PathAndQuery, Request}
  * Synthetic, loopback-only Spoonbill service used by
  * `scripts/test-renderer-acceptance.sh` (follow-up F2 of Avocet 2.0.0).
  *
- * Each run is a fresh, unguarded `spoonbillService` whose page is rendered by
+ * Each run is a fresh, unguarded service whose page is rendered by
  * the real HTML5 SSR path. The browser keeps that parsed page as its baseline,
  * so the first event-driven patch addresses parsed nodes directly. Output is
  * passed through unchanged, except in the explicit `truncate-names` fault
@@ -74,13 +73,13 @@ object RendererAcceptanceBrowserFixture {
   }
 
   /**
-   * The default storage, and the sessions that a control made it forget: a
+   * Key-only test storage and the sessions that a control made it forget: a
    * page whose stored state is gone before it connects. As with a state that
    * was removed, a later `create` of that session stores a new one. A control
    * can also spoil the state of a session: it is there, and its reads answer
    * no state, as the Java codec answers for a stream whose serial version changed.
    */
-  final class ForgettingStorage extends StateStorage[Future, Int] {
+  private final class ForgettingStorage extends StateStorage[Future, Int] {
     val existsCalls = new AtomicInteger()
     val gets        = new AtomicInteger()
     val removals    = new AtomicInteger()
@@ -178,8 +177,8 @@ object RendererAcceptanceBrowserFixture {
     }
   )
 
-  final class Run(val scenario: String, val presetIds: Boolean, val fault: String, timer: Option[InMemoryLease.Timer],
-                  paired: Boolean)(
+  private final class Run(val scenario: String, val presetIds: Boolean, val fault: String, timer: Option[InMemoryLease.Timer],
+                          paired: Boolean)(
     implicit ec: ExecutionContext
   ) {
     val counters  = new RendererAcceptanceDocuments.Counters
@@ -235,7 +234,6 @@ object RendererAcceptanceBrowserFixture {
           if (scenario == "resume-long" || unicode) 30.seconds
           else if (resume) 6.seconds
           else 60.seconds,
-        sessionMode = SessionMode.Legacy(Option.when(timer.isEmpty && !paired)(storage)),
         reporter = silentReporter
       )
     private val pendingPolls = new AtomicInteger()
@@ -246,7 +244,10 @@ object RendererAcceptanceBrowserFixture {
       ManagedPageService.open(config, store, InMemoryLease.Settings(Millis(5000), 8), clock)
     }
     val hosts = Option.when(paired)(new OwnedBrowserHosts(config))
-    val service: SpoonbillService[Future] = hosts.getOrElse(managed.fold(spoonbillService(config))(_.service))
+    val service: SpoonbillService[Future] = hosts.getOrElse(managed.map(_.service).getOrElse {
+      // These scenarios exercise the key-only protocol and inject storage faults.
+      buildSpoonbillService(config, None, suppliedStorage = Some(storage))
+    })
     def close(): Unit = {
       hosts.foreach(_.close())
       managed.foreach(_.close())

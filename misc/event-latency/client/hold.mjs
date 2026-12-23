@@ -2,6 +2,7 @@
 // handled an event), keep them open, write <readyFile>, and wait to be killed.
 // Usage: node hold.mjs <baseUrl> <sessions> <readyFile>
 import { writeFileSync } from 'node:fs';
+import { transport, socketQuery, readSocket } from './transport.mjs';
 const [base, countArg, readyFile] = process.argv.slice(2);
 const decoder = new TextDecoder();
 async function open() {
@@ -9,10 +10,11 @@ async function open() {
   const html = await response.text();
   const sid = /sid:'([^']+)'/.exec(html)[1];
   const cookie = response.headers.getSetCookie().map(v => v.split(';')[0]).filter(v => !v.endsWith('=')).join('; ');
-  const ws = new WebSocket(base.replace(/^http/, 'ws') + '/bridge/web-socket/' + sid,
+  const page = transport(html);
+  const ws = new WebSocket(base.replace(/^http/, 'ws') + '/bridge/web-socket/' + sid + socketQuery(page),
     { protocols: ['json'], headers: { Cookie: cookie, Origin: base } });
   ws.binaryType = 'arraybuffer';
-  let view = null, revision = null, ready = !html.includes(',auth:true'), clicked = false;
+  let view = page.id, revision = page.revision, ready = !page.guarded && !page.socket, clicked = false;
   await new Promise((resolve, reject) => {
     const maybeClick = () => {
       if (!ready || clicked) return;
@@ -23,7 +25,9 @@ async function open() {
     ws.onopen = maybeClick;
     ws.onerror = () => reject(new Error('socket error'));
     ws.onmessage = message => {
-      const frame = JSON.parse(typeof message.data === 'string' ? message.data : decoder.decode(message.data));
+      const text = readSocket(page, ws, typeof message.data === 'string' ? message.data : decoder.decode(message.data));
+      if (text === null) { ready = true; maybeClick(); return; }
+      const frame = JSON.parse(text);
       if (frame[0] === 19) { view = frame[2]; revision = frame[3]; }
       if (frame[0] === 20) revision = frame[3];
       if (frame[0] === 21) { ready = true; maybeClick(); }

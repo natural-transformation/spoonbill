@@ -17,7 +17,6 @@ import spoonbill.{Component, Context, Extension, Qsid}
 import spoonbill.effect.{Effect, Queue, Scheduler}
 import spoonbill.internal.TimerTestSupport.{Reports, Worker}
 import spoonbill.server.{PageStorage, SessionMode, SpoonbillServiceConfig}
-import spoonbill.state.StateStorage
 import spoonbill.state.javaSerialization.*
 import spoonbill.state.ownership.{InMemoryLease, InMemoryPageStore, LeaseRetirement, PageStore, RemotePageStore, RemoteServiceFixture, StateRepository}
 import spoonbill.state.ownership.StorageProtocol.*
@@ -116,7 +115,7 @@ final class RemotePageServiceSpec extends AnyFlatSpec with Matchers with Eventua
     val control = new Worker
     val workers = f.workers.copy(control = control)
     val base = config
-    val invalid = base.copy(sessionMode = SessionMode.Legacy(Some(StateStorage.ephemeral[Future, Int]())))(
+    val invalid = base.copy(sessionIdleTimeout = scala.concurrent.duration.Duration.Zero)(
       base.executionContext)
     val stops = new AtomicInteger()
     val timer = new InMemoryLease.Timer {

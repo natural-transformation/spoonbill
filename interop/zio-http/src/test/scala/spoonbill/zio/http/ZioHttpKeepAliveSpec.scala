@@ -212,9 +212,8 @@ final class ZioHttpKeepAliveSpec extends AnyFlatSpec with Matchers {
       started  <- Promise.make[Nothing, Unit]
       gate     <- Promise.make[Nothing, Unit]
       released <- zio.Ref.make(0)
-      app =
-        routes(single(ZIO.succeed(zeroLength(started.succeed(()) *> gate.await *> released.update(_ + 1))))).toHandler
-      request   <- ZIO.scoped(app.runZIO(zeroRequest)).fork
+      config = single(ZIO.succeed(zeroLength(started.succeed(()) *> gate.await *> released.update(_ + 1))))
+      request   <- ZIO.scoped(routes(config).flatMap(_.toHandler.runZIO(zeroRequest))).fork
       _         <- started.await
       interrupt <- request.interrupt.fork
       early     <- interrupt.join.timeout(Duration.fromMillis(100))
@@ -241,7 +240,7 @@ final class ZioHttpKeepAliveSpec extends AnyFlatSpec with Matchers {
       }
     }
     val program = for {
-      request <- ZIO.scoped(routes(single(handler)).toHandler.runZIO(zeroRequest)).fork
+      request <- ZIO.scoped(routes(single(handler)).flatMap(_.toHandler.runZIO(zeroRequest))).fork
       _       <- ZIO.attemptBlocking(handlerReturning.await(5, TimeUnit.SECONDS))
       // Queue the interruption synchronously before the handler's value is delivered.
       _    <- request.interruptAsFork(zio.FiberId.None)

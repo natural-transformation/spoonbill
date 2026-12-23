@@ -192,14 +192,14 @@ private[services] object ExtensionContractFixture {
       reporter = reports,
       extensions = extensions,
       sessionMode = mode match {
-        case Mode.Legacy => SessionMode.Legacy(storage)
+        case Mode.Legacy => SessionMode.Legacy()
         case Mode.Retained | Mode.Reconstructed | Mode.Snapshots =>
           val guard = control(allowance, commitFailure,
             reconstructed = mode == Mode.Reconstructed, snapshots = mode == Mode.Snapshots)
-          SessionMode.CustomGuard(guard, bootstrapStorage = storage)
+          SessionMode.CustomGuard(guard)
       }
     )(executor)
-    private val service = new SessionsService(config, new PageService(config))
+    private val service = new SessionsService(config, new PageService(config), suppliedStorage = storage)
     private val qsid    = Qsid.of("contract-device", UUID.randomUUID().toString)
 
     /**

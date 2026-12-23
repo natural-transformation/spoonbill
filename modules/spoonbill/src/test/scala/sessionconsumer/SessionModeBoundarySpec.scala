@@ -6,6 +6,34 @@ import scala.compiletime.testing.typeChecks
 
 /** Exercise the service configuration API from an application's package. */
 final class SessionModeBoundarySpec extends AnyFlatSpec with Matchers {
+  "Page ownership" should "reject key-only implementations, builders and session overrides at compile time" in {
+    typeChecks("""
+      import scala.concurrent.Future
+      abstract class OldStorage extends spoonbill.state.StateStorage[Future, Int]
+    """) shouldBe false
+    typeChecks("""
+      import scala.concurrent.Future
+      import spoonbill.state.javaSerialization.*
+      val builder = spoonbill.state.StateStorage.fromRepository[Future, Int] _
+    """) shouldBe false
+    typeChecks("""
+      import spoonbill.server.SessionMode
+      def legacy[F[_], S] = SessionMode.Legacy[F, S](None)
+    """) shouldBe false
+    typeChecks("""
+      import spoonbill.server.SessionMode
+      def legacy[F[_], S](mode: SessionMode.Legacy[F, S]) = mode.copy(storage = None)
+    """) shouldBe false
+    typeChecks("""
+      import spoonbill.server.*
+      def custom[F[_], S](guard: SessionAccessControl[F, S]) = SessionMode.CustomGuard(guard, None, None)
+    """) shouldBe false
+    typeChecks("""
+      import spoonbill.server.SessionMode
+      def custom[F[_], S](mode: SessionMode.CustomGuard[F, S]) = mode.copy(bootstrapStorage = None)
+    """) shouldBe false
+  }
+
   "A browser security bundle" should "let the application select browser authentication as one unit" in {
     typeChecks("""
       import spoonbill.auth.BrowserAuthentication

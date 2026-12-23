@@ -52,7 +52,7 @@ object DelayExample extends SimpleAkkaHttpSpoonbillApp {
       }
   }
 
-  val service = akkaHttpService {
+  def service: ManagedHttpRoutes[AkkaHttpService] = akkaHttpService {
     SpoonbillServiceConfig[Future, Option[Int], Any](
       stateLoader = StateLoader.default(Option.empty[Int]),
       document = document

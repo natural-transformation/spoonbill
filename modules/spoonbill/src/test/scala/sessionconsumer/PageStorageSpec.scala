@@ -15,7 +15,7 @@ import spoonbill.core.security.Versions.ViewOwnershipEpoch
 import spoonbill.data.Bytes
 import spoonbill.effect.{Queue, Stream}
 import spoonbill.server.*
-import spoonbill.state.{StateSerializer, StateStorage}
+import spoonbill.state.StateSerializer
 import spoonbill.state.javaSerialization.*
 import spoonbill.state.ownership.StateRepository
 import spoonbill.state.ownership.StorageProtocol.*
@@ -168,11 +168,9 @@ final class PageStorageSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  it should "reject incompatible session modes and storage overrides" in withTimer { (timer, _) =>
+  it should "reject incompatible session modes and retention" in withTimer { (timer, _) =>
     val plain = PageStorage.inMemory[Future, Int](limits, period, 4)
-    val separate = Some(StateStorage.ephemeral[Future, Int]())
     intercept[IllegalArgumentException](plain.open(guarded, timer))
-    intercept[IllegalArgumentException](plain.open(config.copy(sessionMode = SessionMode.Legacy(separate)), timer))
     intercept[IllegalArgumentException] {
       PageStorage.inMemory[Future, Int](limits, period, 4, Retention.KeepFor(Millis(1000)))
     }
@@ -180,8 +178,27 @@ final class PageStorageSpec extends AnyFlatSpec with Matchers {
       val store = PageStorage.inMemory[Future, Int](limits.copy(namespace = mode), period, 4)
       intercept[IllegalArgumentException](store.open(config, timer))
       intercept[IllegalArgumentException](store.open(config.copy(sessionMode = SessionMode.CustomGuard(access)), timer))
-      val mixed = config.copy(sessionMode = SessionMode.CustomGuard(access, Some(completion), separate))
-      intercept[IllegalArgumentException](store.open(mixed, timer))
+    }
+  }
+
+  for ((app, guardedPage) <- List(config -> false, interactive -> true)) {
+    "The public default" should s"own a fresh namespace and fence a closed service (guarded=$guardedPage)" in {
+      Using.Manager { use =>
+        val first = use(spoonbillService(app))
+        val other = use(spoonbillService(app))
+        await(first.started)
+        first.isReady shouldBe true
+        val html = render(first)
+        html should include("render:'")
+        use(attach(other, html, guardedPage)) shouldBe a[WebSocketResponse.SendThenClose[?]]
+        use(attach(first, html, guardedPage)) shouldBe a[WebSocketResponse.Duplex[?]]
+        first.close()
+        first.close()
+        await(first.termination)
+        first.isReady shouldBe false
+        intercept[StateRepository.Rejected](render(first)).reason shouldBe Rejection.Lost
+        other.isReady shouldBe true
+      }.get
     }
   }
 

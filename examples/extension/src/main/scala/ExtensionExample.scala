@@ -90,6 +90,6 @@ object ExtensionExample extends SimpleAkkaHttpSpoonbillApp {
     }
   )
 
-  val service: AkkaHttpService =
+  def service: ManagedHttpRoutes[AkkaHttpService] =
     akkaHttpService(config)
 }

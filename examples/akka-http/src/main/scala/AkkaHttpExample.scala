@@ -1,5 +1,3 @@
-import akka.actor.ActorSystem
-import akka.http.scaladsl.Http
 import spoonbill._
 import spoonbill.akka._
 import spoonbill.server._
@@ -7,9 +5,7 @@ import spoonbill.state.javaSerialization._
 import scala.concurrent.ExecutionContext.Implicits.global
 import scala.concurrent.Future
 
-object AkkaHttpExample extends App {
-
-  private implicit val actorSystem: ActorSystem = ActorSystem()
+object AkkaHttpExample extends SimpleAkkaHttpSpoonbillApp {
 
   val applicationContext = Context[Future, Boolean, Any]
 
@@ -30,7 +26,5 @@ object AkkaHttpExample extends App {
       }
   )
 
-  private val route = akkaHttpService(config).apply(AkkaHttpServerConfig())
-
-  Http().newServerAt("0.0.0.0", 8080).bindFlow(route)
+  def service: ManagedHttpRoutes[AkkaHttpService] = akkaHttpService(config)
 }

@@ -24,7 +24,7 @@ object PathAndQueryRoutingExample extends SimpleAkkaHttpSpoonbillApp {
   val beginElementId = elementId()
   val endElementId   = elementId()
 
-  val service = akkaHttpService {
+  def service: ManagedHttpRoutes[AkkaHttpService] = akkaHttpService {
     SpoonbillServiceConfig[Future, State, Any](
       stateLoader = StateLoader.default(State()),
       document = state =>

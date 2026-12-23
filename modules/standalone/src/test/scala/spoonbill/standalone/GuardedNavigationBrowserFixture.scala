@@ -189,17 +189,22 @@ object GuardedNavigationBrowserFixture {
         heartbeatInterval = 1.minute,
         sessionIdleTimeout = 1.minute
       )
-      private val managed = Option.when(owned) {
+      private val host: Either[RollingGuardedHosts[Screen], ManagedSpoonbillService[Future]] = recovery match {
+        case Some("rolling") => Left(new RollingGuardedHosts(config, hostTimer))
+        case None            => Right(spoonbillService(config))
+        case Some(mode)      => Right(openGuarded(mode))
+      }
+      private def openGuarded(mode: String): ManagedSpoonbillService[Future] = {
         // The capacity case fills the only view and frees it when the first tab disconnects.
-        val capacity = recovery.contains("capacity")
+        val capacity = mode == "capacity"
         val limits = Limits(Millis(60000), Millis(30000), Millis(5000), Millis(5000), 1, 4,
           if (capacity) 1 else 4, 64, 32, 65536)
         val retention = if (capacity) Retention.Discard else Retention.KeepFor(Millis(30000))
         val repo = new ManagedPageService.GuardedRepository(limits, retention, projected = projected)
         repo.open(config, InMemoryLease.Settings(Millis(5000), 4), maintenance)
       }
-      val hosts = Option.when(rolling)(new RollingGuardedHosts(config, hostTimer))
-      val service = hosts.getOrElse(managed.fold(spoonbillService(config))(_.service))
+      val hosts = host.swap.toOption
+      val service: SpoonbillService[Future] = host.fold(identity, _.service)
       def observeInput(bytes: Bytes): Bytes = {
         if (armed.get() && bytes.asUtf8String.startsWith("[7,") && bytes.asUtf8String.split(":", 4).lift(2).contains("3")) record("""{"kind":"history-input"}""")
         bytes
@@ -213,8 +218,7 @@ object GuardedNavigationBrowserFixture {
         bytes
       }
       def close(): Future[Unit] = {
-        managed.foreach(_.close())
-        val stopped = hosts.fold(Future.unit)(_.close())
+        val stopped = host.fold(_.close(), pages => { pages.close(); pages.termination })
         stopped.flatMap(_ => release.get().fold(Future.unit)(_().flatMap(_ => closed.future)))
       }
     }

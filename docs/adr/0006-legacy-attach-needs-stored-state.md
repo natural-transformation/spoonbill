@@ -7,6 +7,11 @@ state that a repository still deletes. Updated on 2026-12-12 for
 [design of long polling that resumes](../long-polling-resume-design.md), which
 came with this decision, has the full reasoning.
 
+Spoonbill 15 retains the requirement for stored state and adds a render
+generation and owner check. The key-only storage and file lifecycle below
+describe older releases. See [page ownership](../state-storage-ownership-design.md)
+and the [15.0 migration guide](../migration-v15.md).
+
 ## Context
 
 A legacy session, one without session access control, stores its state when

@@ -3,7 +3,10 @@
 `CoreGuardedSessionBenchmark.scala` is compiled unchanged against baseline and
 candidate, with exactly one version of `CoreResponseAccess.scala` adapting the
 response and guard APIs. The matching `configureGuard.scala` installs the guard
-and its ephemeral storage. Every operation creates a real guarded session through
+and its ephemeral storage. On Spoonbill 15 the fixture supplies this store
+directly to the internal session service to keep the historical workload.
+This benchmark does not measure managed page ownership.
+Every operation creates a real guarded session through
 `SessionsService` and `MessagingService`, consumes its first live output frame,
 and completes disposal. Baseline closes application input; candidate executes the
 explicit response finalizer. Both await the guard-close signal and assert the
@@ -18,8 +21,8 @@ network handshake, timer cancellation cost in HTTP adapters, or idle-connection
 memory. The retired-state cache is bounded to one entry. It does not claim total
 heap retention is zero.
 
-After checks and output complete, the executable exits explicitly: the existing
-library-wide Scheduler owns a non-daemon timer with no public shutdown operation.
+After checks and output complete, the executable exits explicitly so the
+same harness can also run on older releases with non-daemon scheduler threads.
 Failures exit nonzero. This does not replace the per-operation cleanup assertions.
 
 Each fresh JVM runs warmup and measured operations and emits one JSON block with
@@ -34,7 +37,7 @@ Compile through each checkout's repository Nix flake; no build-file edits:
 ```sh
 env -u JAVA_HOME SBT_NATIVE_CLIENT=false nix develop --no-write-lock-file --command \
   sbt -Dsbt.server.autostart=false \
-  'set spoonbill / Test / unmanagedSources ++= Seq(file("misc/websocket-performance/CoreGuardedSessionBenchmark.scala"), file("misc/websocket-performance/candidate/CoreResponseAccess.scala"), file("misc/performance-support/session-mode/configureGuard.scala"))' \
+  'set spoonbill / Test / unmanagedSources ++= Seq(file("misc/websocket-performance/CoreGuardedSessionBenchmark.scala"), file("misc/websocket-performance/candidate/CoreResponseAccess.scala"), file("misc/performance-support/managed-pages/configureGuard.scala"))' \
   'spoonbill/Test/compile' \
   'export spoonbill/Test/fullClasspath'
 ```
@@ -46,7 +49,8 @@ sbt 2 prints virtual references there instead of paths.
 Copy this fixture directory unchanged into the baseline export. For baseline use
 that checkout and the `baseline/CoreResponseAccess.scala` factory.
 Copy the matching `configureGuard.scala` from `misc/performance-support/` into
-each export. Use `session-mode/` if the checkout contains
+each export. Use `managed-pages/` for the managed service default in Spoonbill 15.
+On older checkouts, use `session-mode/` if the checkout contains
 `modules/spoonbill/src/main/scala/spoonbill/server/SessionMode.scala`. For
 earlier checkouts, use `separate-session-fields/` in the compile command.
 The fixture uses the package names and the id types of 12.0. When

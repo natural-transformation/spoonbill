@@ -54,7 +54,7 @@ class MemoryAccountsIOSpec extends AnyFlatSpec with Matchers {
   private def cookie(accounts: MemoryAccounts[IO], receipt: CommittedAuthentication): IO[BrowserSessionToken] =
     cookie(accounts, receipt.completionId)
   private def cookie(accounts: MemoryAccounts[IO], completionId: UUID): IO[BrowserSessionToken] = {
-    val service = spoonbillService(new Application[IO](accounts).config)
+    val service = spoonbillService(new Application[IO](accounts).config).service
     Stream(Bytes.wrap(completionId.toString.getBytes(java.nio.charset.StandardCharsets.UTF_8)))
       .mat[IO]()
       .flatMap { body =>

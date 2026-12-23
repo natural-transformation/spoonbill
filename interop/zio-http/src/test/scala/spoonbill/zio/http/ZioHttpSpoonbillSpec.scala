@@ -10,7 +10,7 @@ import spoonbill.server.internal.Cookies
 import spoonbill.server.internal.services.RenderReference
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.PathAndQuery
-import spoonbill.zio.Zio2Effect
+import spoonbill.zio.{ChunkBytesLike, Zio2Effect}
 import avocet.dsl.*
 import avocet.dsl.html.*
 import org.scalatest.flatspec.AnyFlatSpec
@@ -74,13 +74,16 @@ final class ZioHttpSpoonbillSpec extends AnyFlatSpec with Matchers {
     document = simpleDocument
   )
 
-  private val sessionIdRegex = "window\\['kfg'\\]=\\{sid:'([^']+)'".r
-
-  private def extractSessionId(html: String): Either[Throwable, String] =
-    sessionIdRegex
-      .findFirstMatchIn(html)
-      .map(_.group(1))
-      .toRight(new RuntimeException("Unable to find session id in HTML response"))
+  private def socketUrl(port: Int, html: String): Either[Throwable, String] = {
+    def field(name: String): Either[Throwable, String] =
+      (name + ":'([^']+)'").r.findFirstMatchIn(html).map(_.group(1))
+        .toRight(new RuntimeException(s"Unable to find $name in HTML response"))
+    for {
+      session <- field("sid")
+      render  <- field("render")
+      cursor = s"page=${java.util.UUID.randomUUID()}&seen=0&resume=1&${RenderReference.Parameter}=$render"
+    } yield s"ws://localhost:$port/bridge/web-socket/$session?$cursor"
+  }
 
   private def extractDeviceId(headers: Headers): Either[Throwable, String] =
     headers
@@ -89,134 +92,80 @@ final class ZioHttpSpoonbillSpec extends AnyFlatSpec with Matchers {
       .map(_.value.content)
       .toRight(new RuntimeException("Unable to find deviceId cookie in response headers"))
 
-  "ZioHttpSpoonbill.service" should "create routes that serve the root page" in {
-    val spoonbill = new ZioHttpSpoonbill[Any]
-    val routes = spoonbill.service(simpleConfig)
+  private def run[A](program: AppTask[A]): A =
+    Unsafe.unsafe(implicit unsafe => runtime.unsafe.run(program).getOrThrowFiberFailure())
 
-    val testApp = routes.toHandler
+  "ZioHttpSpoonbill.service" should "serve a rendered page and refuse new requests after scope exit" in {
     val request = Request.get(URL(Path.root))
-
-    val result = Unsafe.unsafe { implicit unsafe =>
-      runtime.unsafe.run(
-        ZIO.scoped(testApp.runZIO(request))
-      )
-    }
-
-    result match {
-      case Exit.Success(response) =>
-        response.status shouldBe Status.Ok
-        // The response should contain HTML
-        val bodyResult = Unsafe.unsafe { implicit unsafe =>
-          runtime.unsafe.run(response.body.asString)
+    val handle = run(ZIO.scoped {
+      for {
+        handle <- new ZioHttpSpoonbill[Any].service(simpleConfig)
+        response <- handle.routes.toHandler.runZIO(request)
+        html <- response.body.asString
+        _ <- ZIO.attempt {
+          response.status shouldBe Status.Ok
+          html should include("State: initial")
+          html should include(",render:'")
         }
-        bodyResult match {
-          case Exit.Success(body) =>
-            body should include("State: initial")
-          case Exit.Failure(cause) =>
-            fail(s"Failed to get response body: $cause")
-        }
-      case Exit.Failure(cause) =>
-        fail(s"Request failed: $cause")
-    }
+      } yield handle
+    })
+    run(handle.awaitTermination.timeoutFail(new RuntimeException("Service did not close"))(Duration.fromSeconds(2)))
+    run(handle.isReady) shouldBe false
+    run(ZIO.scoped(handle.routes.toHandler.runZIO(request))).status shouldBe Status.ServiceUnavailable
   }
 
   it should "preserve empty and repeated render references only on bridge requests" in {
     val config = simpleConfig.copy(http = {
       case request => spoonbill.server.HttpResponse.ok[AppTask](request.pq.mkString)
     })
-    val handler = new ZioHttpSpoonbill[Any].service(config).toHandler
-    def forwarded(path: String, query: QueryParams): String = {
-      val request = Request.get(URL(Path.decode(path), queryParams = query))
-      val program = ZIO.scoped(handler.runZIO(request).flatMap(_.body.asString))
-      Unsafe.unsafe(implicit unsafe => runtime.unsafe.run(program).getOrThrowFiberFailure())
-    }
-
     val name = RenderReference.Parameter
     val repeated = QueryParams.decode(s"$name=one&$name=&$name=two")
-    forwarded("/bridge/check", repeated) shouldBe s"/bridge/check?$name=one&$name&$name=two"
-    forwarded("/bridge/check", QueryParams(name -> "")) shouldBe s"/bridge/check?$name"
-    forwarded("/bridge/check", QueryParams.decode("other=one&other=two")) shouldBe "/bridge/check?other=one"
-    forwarded("/app/bridge", repeated) shouldBe s"/app/bridge?$name=one"
+    run(ZIO.scoped {
+      new ZioHttpSpoonbill[Any].service(config).flatMap { handle =>
+        val handler = handle.routes.toHandler
+        def forwarded(path: String, query: QueryParams) =
+          handler.runZIO(Request.get(URL(Path.decode(path), queryParams = query))).flatMap(_.body.asString)
+
+        for {
+          many <- forwarded("/bridge/check", repeated)
+          empty <- forwarded("/bridge/check", QueryParams(name -> ""))
+          other <- forwarded("/bridge/check", QueryParams.decode("other=one&other=two"))
+          nested <- forwarded("/app/bridge", repeated)
+        } yield {
+          many shouldBe s"/bridge/check?$name=one&$name&$name=two"
+          empty shouldBe s"/bridge/check?$name"
+          other shouldBe "/bridge/check?other=one"
+          nested shouldBe s"/app/bridge?$name=one"
+        }
+      }
+    })
   }
 
   it should "handle POST requests to bridge/long-polling without error" in {
-    val spoonbill = new ZioHttpSpoonbill[Any]
-    val routes = spoonbill.service(simpleConfig)
-
-    val testApp = routes.toHandler
-    
-    // First make a GET to get a session
-    val getRequest = Request.get(URL(Path.root))
-    val getResult = Unsafe.unsafe { implicit unsafe =>
-      runtime.unsafe.run(ZIO.scoped(testApp.runZIO(getRequest)))
-    }
-    
-    getResult match {
-      case Exit.Success(response) =>
-        // Extract session ID from the set-cookie or body
-        response.status shouldBe Status.Ok
-        
-        // Try a POST to /bridge/long-polling/session-id
-        // This tests whether the spoonbill service properly handles bridge requests
-        val postRequest = Request.post(
-          URL(Path.decode("/bridge/long-polling/test-session")),
-          Body.empty
-        )
-        
-        val postResult = Unsafe.unsafe { implicit unsafe =>
-          runtime.unsafe.run(ZIO.scoped(testApp.runZIO(postRequest)))
-        }
-        
-        postResult match {
-          case Exit.Success(postResponse) =>
-            // Should NOT be InternalServerError (500)
-            postResponse.status should not be Status.InternalServerError
-          case Exit.Failure(cause) =>
-            // If it fails, it should NOT be because of mapError(Response.fromThrowable) 
-            // creating an error Response that's then logged as unhandled
-            fail(s"Bridge POST request failed unexpectedly: $cause")
-        }
-        
-      case Exit.Failure(cause) =>
-        fail(s"Initial GET request failed: $cause")
-    }
+    run(ZIO.scoped {
+      for {
+        handle <- new ZioHttpSpoonbill[Any].service(simpleConfig)
+        app = handle.routes.toHandler
+        page <- app.runZIO(Request.get(URL(Path.root)))
+        _ <- page.body.asString
+        post <- app.runZIO(Request.post(URL(Path.decode("/bridge/long-polling/test-session")), Body.empty))
+        _ <- post.body.asString
+      } yield {
+        page.status shouldBe Status.Ok
+        post.status should not be Status.InternalServerError
+      }
+    })
   }
 
   it should "properly convert errors to HTTP 500 responses via mapError" in {
-    // Test that errors are properly converted, not left as unhandled
-    val spoonbill = new ZioHttpSpoonbill[Any]
-    
-    // Create a config with a document that throws an exception
-    val failingDocument: ctx.Render = { _ =>
-      throw new RuntimeException("Simulated render failure")
-    }
-    
-    val failingConfig = SpoonbillServiceConfig[AppTask, String, Any](
-      stateLoader = StateLoader.default("initial"),
-      rootPath = PathAndQuery.Root,
-      document = failingDocument
-    )
-    
-    val routes = spoonbill.service(failingConfig)
-    val testApp = routes.toHandler
-    val request = Request.get(URL(Path.root))
-
-    val result = Unsafe.unsafe { implicit unsafe =>
-      runtime.unsafe.run(ZIO.scoped(testApp.runZIO(request)))
-    }
-
-    // When there's an error, mapError(Response.fromThrowable) should convert it
-    // to a Response error, which zio-http should then handle as a 500 response
-    result match {
-      case Exit.Success(response) =>
-        // Should get a 500 response, not crash
-        response.status shouldBe Status.InternalServerError
-      case Exit.Failure(cause) =>
-        // This is the bug: errors shouldn't escape as failures when
-        // mapError(Response.fromThrowable) is used - they should be converted
-        // to InternalServerError responses
-        fail(s"Error escaped as failure instead of being converted to 500 response: $cause")
-    }
+    val failingConfig = simpleConfig.copy(document = _ => throw new RuntimeException("Simulated render failure"))
+    run(ZIO.scoped {
+      for {
+        handle <- new ZioHttpSpoonbill[Any].service(failingConfig)
+        response <- handle.routes.toHandler.runZIO(Request.get(URL(Path.root)))
+        _ <- response.body.asString
+      } yield response.status shouldBe Status.InternalServerError
+    })
   }
 
   it should "parse websocket subprotocol header values" in {
@@ -549,15 +498,15 @@ final class ZioHttpSpoonbillSpec extends AnyFlatSpec with Matchers {
     // When protocols are disabled, the server should accept connections without protocol negotiation
     val protocolDisabledConfig = simpleConfig.copy(webSocketProtocolsEnabled = false)
     val spoonbill = new ZioHttpSpoonbill[Any]
-    val routes = spoonbill.service(protocolDisabledConfig)
 
     val program = ZIO.scoped {
       for {
-        port <- Server.install(routes)
+        handle <- spoonbill.service(protocolDisabledConfig)
+        port <- Server.install(handle.routes)
         baseUrl <- ZIO.fromEither(URL.decode(s"http://localhost:$port"))
         response <- ZClient.batched(Request.get(baseUrl))
         body <- response.body.asString
-        sessionId <- ZIO.fromEither(extractSessionId(body))
+        url <- ZIO.fromEither(socketUrl(port, body))
         deviceId <- ZIO.fromEither(extractDeviceId(response.headers))
         received <- Promise.make[Nothing, WebSocketFrame]
         socketApp = Handler.webSocket { channel =>
@@ -574,10 +523,7 @@ final class ZioHttpSpoonbillSpec extends AnyFlatSpec with Matchers {
                       NonEmptyChunk(Cookie.Request(Cookies.DeviceId, deviceId))
                     )
                   )
-        _ <- socketApp.connect(
-               s"ws://localhost:$port/bridge/web-socket/$sessionId",
-               headers
-             )
+        _ <- socketApp.connect(url, headers)
         frame <- received.await.timeoutFail(new RuntimeException("Timed out waiting for websocket frame"))(
                    Duration.fromSeconds(2)
                  )
@@ -595,9 +541,9 @@ final class ZioHttpSpoonbillSpec extends AnyFlatSpec with Matchers {
       case Exit.Success(frame) =>
         frame match {
           case WebSocketFrame.Binary(bytes) =>
-            bytes.nonEmpty shouldBe true
+            Bytes.wrap(bytes).asUtf8String shouldBe "@0"
           case WebSocketFrame.Text(text) =>
-            text.nonEmpty shouldBe true
+            text shouldBe "@0"
           case other =>
             fail(s"Unexpected websocket frame: $other")
         }
@@ -615,17 +561,17 @@ final class ZioHttpSpoonbillSpec extends AnyFlatSpec with Matchers {
     // Use webSocketProtocolsEnabled = false for simpler test (no protocol negotiation)
     val config = simpleConfig.copy(webSocketProtocolsEnabled = false)
     val spoonbill = new ZioHttpSpoonbill[Any]
-    val routes = spoonbill.service(config)
 
     val program = ZIO.scoped {
       for {
-        port <- Server.install(routes)
+        handle <- spoonbill.service(config)
+        port <- Server.install(handle.routes)
         baseUrl <- ZIO.fromEither(URL.decode(s"http://localhost:$port"))
 
         // Get the initial page to establish a session
         response <- ZClient.batched(Request.get(baseUrl))
         body <- response.body.asString
-        sessionId <- ZIO.fromEither(extractSessionId(body))
+        url <- ZIO.fromEither(socketUrl(port, body))
         deviceId <- ZIO.fromEither(extractDeviceId(response.headers))
 
         // Connect and verify we receive a frame, then send one back
@@ -653,7 +599,7 @@ final class ZioHttpSpoonbillSpec extends AnyFlatSpec with Matchers {
                   )
 
         // Connect - blocks until shutdown
-        _ <- socketApp.connect(s"ws://localhost:$port/bridge/web-socket/$sessionId", headers)
+        _ <- socketApp.connect(url, headers)
 
         // Get results (with timeout to prevent test hanging)
         frame <- receivedFrame.await.timeoutFail(new RuntimeException("Timed out waiting for frame"))(
@@ -676,8 +622,8 @@ final class ZioHttpSpoonbillSpec extends AnyFlatSpec with Matchers {
       case Exit.Success((frame, didSend)) =>
         // Verify we received a server message
         frame match {
-          case WebSocketFrame.Binary(bytes) => bytes.nonEmpty shouldBe true
-          case WebSocketFrame.Text(text)    => text.nonEmpty shouldBe true
+          case WebSocketFrame.Binary(bytes) => Bytes.wrap(bytes).asUtf8String shouldBe "@0"
+          case WebSocketFrame.Text(text)    => text shouldBe "@0"
           case other                        => fail(s"Unexpected frame type: $other")
         }
         // Verify we successfully sent a message back

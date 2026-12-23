@@ -31,10 +31,11 @@ abstract class SpoonbillApp[F[_]: Effect, B: BytesLike, S: StateSerializer: Stat
   private lazy val defaultChannels = AsynchronousChannelGroup.withThreadPool(Executors.newCachedThreadPool())
   def channelGroup: AsynchronousChannelGroup = defaultChannels
 
-  /** Override with Some(storage.open(cfg, timer)) to give each run a fresh
-    * managed service. Keep the borrowed timer and workers alive until the run
-    * ends. For a service shared by several listeners, own the handle outside
-    * the application and lend its service to buildServer instead.
+  /** None opens the default managed service for this run. Override with
+    * Some(storage.open(cfg, timer)) to choose a storage namespace. Keep the
+    * borrowed timer and workers alive until the run ends. For a service shared
+    * by several listeners, own the handle outside the application and lend
+    * its service to buildServer instead.
     */
   protected def openPages(cfg: SpoonbillServiceConfig[F, S, M]): Option[ManagedSpoonbillService[F]] = None
 
@@ -43,14 +44,10 @@ abstract class SpoonbillApp[F[_]: Effect, B: BytesLike, S: StateSerializer: Stat
       val F = Effect[F]
       val host = new StandaloneHost[F](cfg.reporter)
       F.guarantee(for {
-        pages <- host.open(openPages(cfg))
+        pages <- host.open(openPages(cfg).getOrElse(spoonbillService(cfg)))
         handler <- host.acquire {
-          pages match {
-            case None => buildServer[F, B](spoonbillService(cfg), address, Some(channelGroup), gracefulShutdown)
-            case Some(handle) =>
-              HttpServer.withConnection[F, B](address, group = Some(channelGroup), gracefulShutdown = gracefulShutdown)(
-                serveRequests(handle.service, () => host.accepting(handle)))
-          }
+          HttpServer.withConnection[F, B](address, group = Some(channelGroup), gracefulShutdown = gracefulShutdown)(
+            serveRequests(pages.service, () => host.accepting(pages)))
         }(_.stopServingRequests())
         bound <- F.delay(handler.localAddress)
         installed <- host.installHook {
@@ -71,7 +68,7 @@ abstract class SpoonbillApp[F[_]: Effect, B: BytesLike, S: StateSerializer: Stat
 
   /** Run with a JVM shutdown hook. The caller owns the channel group and
     * effect runtime across evaluations. Cancellation releases this run's
-    * listener and any page service opened by openPages. Each evaluation
+    * listener and managed page service. Each evaluation
     * keeps the JVM alive until the run ends, even with no connections.
     */
   final def runServer(): F[Unit] = Effect[F].delayAsync {

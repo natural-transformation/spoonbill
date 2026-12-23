@@ -14,7 +14,7 @@ import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Queue}
 import spoonbill.internal.RemoteDomChangesPerformer
 import spoonbill.internal.TimerTestSupport.Reports
-import spoonbill.server.{ScriptNonce, SpoonbillServiceConfig, StateLoader, WebSocketResponse, spoonbillService}
+import spoonbill.server.{ScriptNonce, SpoonbillServiceConfig, StateLoader, WebSocketResponse}
 import spoonbill.server.internal.Html5RenderContext
 import spoonbill.state.javaSerialization.*
 import spoonbill.state.ownership.{InMemoryLease, InMemoryPageStore, InMemoryStateRepository}
@@ -203,7 +203,7 @@ final class RenderReferenceSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "cancel generation-bound transfers before looking up an application by key" in {
-    val server = spoonbillService(config)
+    val server = spoonbill.server.buildSpoonbillService(config, None)
     for (route <- List("form-data/1", "file/2/info", "file/3", "file/4/download")) {
       val data = Queue[Future, Bytes]()
       val path = PathAndQuery.fromString(s"/bridge/session/$route?$parameter=$maximum")
@@ -218,7 +218,7 @@ final class RenderReferenceSpec extends AnyFlatSpec with Matchers {
   }
 
   "A guarded server" should "hide HTTP bridge routes before handling the render reference" in {
-    val server = spoonbillService(new GuardedPageFixture(None).sessions.config)
+    val server = spoonbill.server.buildSpoonbillService(new GuardedPageFixture(None).sessions.config, None)
     for (route <- List("session/form-data/1", "long-polling/session/publish")) {
       val data = Queue[Future, Bytes]()
       val path = PathAndQuery.fromString(s"/bridge/$route?$parameter=$maximum")

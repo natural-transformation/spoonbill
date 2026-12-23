@@ -121,7 +121,6 @@ private[spoonbill] final class InMemoryPageStore[F[_]] private (
   private val stopped = Promise[Unit]()
   def termination: Future[Unit] = stopped.future
   def isReady: Boolean = current.get().exists(_.isReady)
-  def isStopped: Boolean = current.get().isEmpty
 
   def close(): Unit = current.getAndSet(None).foreach { lease =>
     // Only the call that took the lease may report that shutdown finished.

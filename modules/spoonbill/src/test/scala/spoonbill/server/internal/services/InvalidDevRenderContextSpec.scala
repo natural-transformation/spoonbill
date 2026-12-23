@@ -57,16 +57,15 @@ final class InvalidDevRenderContextSpec extends AnyFlatSpec with Matchers {
   }
 
   private def configuration(
-    control: Option[SessionAccessControl[Future, String]] = None,
-    storage: StateStorage[Future, String] = StateStorage.ephemeral[Future, String]()
+    control: Option[SessionAccessControl[Future, String]] = None
   ) =
     SpoonbillServiceConfig[Future, String, Any](
       stateLoader = StateLoader.default[Future, String]("initial"),
       document = state => Html(body(div(state))),
       reporter = new Reports,
       sessionMode = control match {
-        case Some(access) => SessionMode.CustomGuard(access, bootstrapStorage = Some(storage))
-        case None         => SessionMode.Legacy(Some(storage))
+        case Some(access) => SessionMode.CustomGuard(access)
+        case None         => SessionMode.Legacy()
       }
     )
 
@@ -101,8 +100,8 @@ final class InvalidDevRenderContextSpec extends AnyFlatSpec with Matchers {
   for (stateExists <- Seq(true, false)) {
     "An invalid dev render context" should s"reload every connection when prior state exists=$stateExists" in withDevMode { files =>
       val storage = new DelayedFirstRead
-      val config = configuration(storage = storage)
-      def newService() = new SessionsService(config, new PageService(config))
+      val config = configuration()
+      def newService() = new SessionsService(config, new PageService(config), suppliedStorage = Some(storage))
       val sessions = newService()
       val qsid = Qsid.of("invalid-dev", UUID.randomUUID().toString)
       val file = savedFile(qsid, files)
@@ -245,7 +244,8 @@ final class InvalidDevRenderContextSpec extends AnyFlatSpec with Matchers {
         })
     }
     val config = configuration(Some(control))
-    val sessions = new SessionsService(config, new PageService(config))
+    val sessions = new SessionsService(config, new PageService(config),
+      suppliedStorage = Some(StateStorage.ephemeral[Future, String]()))
     val qsid = Qsid.of("guarded-invalid-dev", UUID.randomUUID().toString)
     val file = savedFile(qsid, files)
     Files.write(file.toPath, corruptBytes)

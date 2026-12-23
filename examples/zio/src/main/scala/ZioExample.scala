@@ -1,9 +1,8 @@
 import java.net.InetSocketAddress
 import spoonbill.Context
 import spoonbill.effect.Effect
-import spoonbill.server
 import spoonbill.server.{SpoonbillServiceConfig, StateLoader}
-import spoonbill.standalone
+import spoonbill.standalone.SpoonbillApp
 import spoonbill.state.javaSerialization.*
 import spoonbill.zio.taskEffectLayer
 import scala.concurrent.ExecutionContext.Implicits.global
@@ -52,7 +51,7 @@ object ZioExample extends ZIOAppDefault {
     } yield ()
 
   final val app = ZIO.service[Effect[Task]].flatMap { implicit taskEffect =>
-    val config =
+    val settings =
       SpoonbillServiceConfig[Task, Option[Int], Any](
         stateLoader = StateLoader.default(None),
         document = maybeResult =>
@@ -62,16 +61,13 @@ object ZioExample extends ZIOAppDefault {
             )
           }
       )
-    for {
-      _ <- ZIO.logInfo(s"Try to start server at $address")
-      handler <- standalone.buildServer[Task, Array[Byte]](
-                   service = server.spoonbillService(config),
-                   address = address,
-                   gracefulShutdown = false
-                 )
-      _ <- ZIO.unit.forkDaemon *> ZIO.logInfo(s"Server started")
-      _ <- handler.awaitShutdown()
-    } yield ()
+    ZIO.acquireReleaseWith(ZIO.attempt {
+      new SpoonbillApp[Task, Array[Byte], Option[Int], Any](address) {
+        override val config = ZIO.succeed(settings)
+      }
+    })(server =>
+      ZIO.succeed(server.channelGroup.shutdown()).ensuring(ZIO.succeed(server.executionContext.shutdown()))
+    )(_.runServer())
   }
 
   override final val run: ZIO[Any, Throwable, Unit] =

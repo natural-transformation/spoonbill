@@ -2,7 +2,6 @@ package spoonbill.pekko
 
 import org.apache.pekko.actor.ActorSystem
 import spoonbill.core.auth.BrowserPolicy
-import org.apache.pekko.http.scaladsl.Http
 import org.apache.pekko.stream.Materializer
 import java.net.{InetSocketAddress, Socket}
 import java.nio.charset.StandardCharsets.US_ASCII
@@ -52,12 +51,10 @@ final class PekkoCookieFieldsSpec extends AnyFlatSpec with Matchers with BeforeA
       stateLoader = StateLoader.default[Future, String]("public"),
       sessionMode = SessionMode.CustomGuard(control, Some(completion))
     )
-    val binding = Await.result(Http().newServerAt("127.0.0.1", 0)
-      .bind(pekkoHttpService(config).apply(PekkoHttpServerConfig())), timeout)
-    def request(cookies: Seq[String]): Int = {
+    def requestAt(port: Int)(cookies: Seq[String]): Int = {
       val socket = new Socket()
       try {
-        socket.connect(new InetSocketAddress("127.0.0.1", binding.localAddress.getPort), 3000)
+        socket.connect(new InetSocketAddress("127.0.0.1", port), 3000)
         socket.setSoTimeout(5000)
         val body = UUID.randomUUID().toString
         val fields = cookies.zipWithIndex.map { case (value, index) =>
@@ -76,7 +73,8 @@ final class PekkoCookieFieldsSpec extends AnyFlatSpec with Matchers with BeforeA
         head.toString.split(' ')(1).toInt
       } finally socket.close()
     }
-    try {
+    TestHttpServer.withPort(pekkoHttpService(config), timeout) { port =>
+      val request = requestAt(port)
       request(Seq(s"binding=$expected")) shouldBe 204
       request(Seq(s"binding=$expected", "session=" + "S" * 43)) shouldBe 204
       Seq(
@@ -89,6 +87,6 @@ final class PekkoCookieFieldsSpec extends AnyFlatSpec with Matchers with BeforeA
         Set(400, 403) should contain(request(fields))
         deliveries.get() shouldBe before
       }
-    } finally Await.result(binding.terminate(2.seconds), timeout)
+    }
   }
 }

@@ -13,11 +13,13 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
+import scala.util.Using
 import spoonbill.Qsid
 import spoonbill.effect.Effect
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.server.{
   AuthenticationCompletionConfig,
+  buildSpoonbillService,
   SessionAccessControl,
   SessionGuard,
   spoonbillService,
@@ -53,8 +55,7 @@ final class StandaloneMissingViewReloadSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  private def expectReload(control: Option[NoResumeControl]): Unit = {
-    val storage = StateStorage.ephemeral[Future, String](16)
+  private def expectReload(control: Option[NoResumeControl], keyOnly: Boolean): Unit = Using.Manager { resources =>
     val rebuilds = new AtomicInteger(0)
     val completion = AuthenticationCompletionConfig[Future](
       policy = BrowserPolicy
@@ -70,13 +71,22 @@ final class StandaloneMissingViewReloadSpec extends AnyFlatSpec with Matchers {
         Future.failed(new IllegalStateException("Synthetic view cannot be rebuilt"))
       },
       sessionMode = control match {
-        case Some(access) => SessionMode.CustomGuard(access, Some(completion), Some(storage))
-        case None         => SessionMode.Legacy(Some(storage))
+        case Some(access) => SessionMode.CustomGuard(access, Some(completion))
+        case None         => SessionMode.Legacy()
       }
     )
+    val service = if (keyOnly) {
+      val storage = StateStorage.ephemeral[Future, String](16)
+      buildSpoonbillService(config, None, suppliedStorage = Some(storage))
+    } else resources(spoonbillService(config)).service
+    // Send a well-formed reference from a different store. Only unguarded
+    // owned sockets also carry the browser's resumable cursor.
+    val reference = "?__spoonbill_render=34b15d4d-a152-44b2-a0db-be6b4b1f0042.1"
+    val query = if (keyOnly) "" else if (control.isDefined) reference
+      else reference + "&page=97ad7d0d-b6f5-4e1f-b620-a75c6f82ede9&seen=0&resume=1"
     val handler = Await.result(
       buildServer[Future, Array[Byte]](
-        spoonbillService(config),
+        service,
         new InetSocketAddress("127.0.0.1", 0),
         None,
         gracefulShutdown = false
@@ -110,7 +120,7 @@ final class StandaloneMissingViewReloadSpec extends AnyFlatSpec with Matchers {
         .header("Cookie", "deviceId=test-device")
         .header("Origin", "http://localhost")
         .subprotocols("json")
-        .buildAsync(URI.create(s"ws://127.0.0.1:$port/bridge/web-socket/missing-view"), listener)
+        .buildAsync(URI.create(s"ws://127.0.0.1:$port/bridge/web-socket/missing-view$query"), listener)
         .join()
       done.get(8, TimeUnit.SECONDS)
       frames.asScala.toList shouldBe List("[1]")
@@ -118,19 +128,27 @@ final class StandaloneMissingViewReloadSpec extends AnyFlatSpec with Matchers {
       rebuilds.get() shouldBe 0
       control.foreach { probe =>
         probe.opened.get() shouldBe 0
-        probe.resumed.get() shouldBe 1
+        probe.resumed.get() shouldBe (if (keyOnly) 1 else 0)
       }
     } finally {
       Await.result(handler.stopServingRequests(), timeout)
       client.close()
     }
+  }.get
+
+  "The default standalone service" should "send reload and close for an unknown render" in {
+    expectReload(None, keyOnly = false)
   }
 
-  "Missing local view over the standalone socket" should "send reload and close when the stored state is missing" in {
-    expectReload(None)
+  it should "reject an unknown render before consulting a custom guard" in {
+    expectReload(Some(new NoResumeControl), keyOnly = false)
+  }
+
+  "A key-only socket" should "send reload and close when the stored state is missing" in {
+    expectReload(None, keyOnly = true)
   }
 
   it should "send reload and close when guarded recovery declines the view" in {
-    expectReload(Some(new NoResumeControl))
+    expectReload(Some(new NoResumeControl), keyOnly = true)
   }
 }

@@ -6,7 +6,6 @@ import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.Executors
 import org.apache.pekko.actor.ActorSystem
-import org.apache.pekko.http.scaladsl.Http
 import org.apache.pekko.http.scaladsl.server.Directives.*
 import org.apache.pekko.stream.Materializer
 import scala.concurrent.{ExecutionContext, Future}
@@ -14,10 +13,8 @@ import scala.concurrent.duration.*
 import scala.util.Using
 import spoonbill.auth.*
 import spoonbill.core.auth.{BrowserConfiguration, BrowserProviderScope, HostPrincipal}
-import spoonbill.pekko.*
 import spoonbill.security.jdbc.*
 import spoonbill.server.*
-import spoonbill.state.javaSerialization.*
 
 /**
  * The counter app behind the real BrowserAuthentication coordinator.
@@ -123,11 +120,10 @@ object GuardedMain {
     )
     val cadence = sys.env.get("BENCH_MAINTENANCE_MS").map(_.toLong.millis).getOrElse(30.seconds)
     system.scheduler.scheduleWithFixedDelay(cadence, cadence)(() => { browser.maintenance(); () })
-    val route = concat(
+    bindCounter(port, config)(service => concat(
       path("bench-stats")(get(complete(stats(browser)))),
-      pekkoHttpService(config).apply(PekkoHttpServerConfig())
-    )
-    Http().newServerAt("127.0.0.1", port).bindFlow(route).foreach { _ =>
+      service
+    )).foreach { _ =>
       println(s"bench-guarded-$label ready on $port rows=${CounterPage.rows} maintenanceMs=${cadence.toMillis}")
     }
   }

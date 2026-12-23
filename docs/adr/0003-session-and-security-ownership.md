@@ -35,9 +35,8 @@ retirement closes admission, it may release that exact owner independently
 of the write drain and application callbacks. A write that committed first
 can be retained. A write that arrives later fails the ownership check.
 Neither storage release nor lease loss completes a drain, frees the local
-attachment or authorizes another connection. The existing key-based
-storage path keeps its current order until the service switches to leases.
-The internal [guarded page path](../state-storage-ownership-design.md#guarded-retirement)
+attachment or authorizes another connection.
+The [guarded page path](../state-storage-ownership-design.md#guarded-retirement)
 implements this exception. A fresh page needs a successful guard opening
 before claim. Recovery of a retained page needs an independent resume
 decision and a guard epoch for the full document reset.
@@ -73,7 +72,13 @@ the slot is sealed is closed, even if its original waiter was canceled. This
 belongs to the resource-owning caller, not a generic timeout helper; see
 [native cancellation tests](../../interop/ce3/src/test/scala/spoonbill/server/internal/services/GuardedOpenCancellationSpec.scala).
 
-On the public custom guard path, the default in-memory store can move a
+### Historical key-only behavior through 14.x
+
+The following describes the old contract, retained in internal tests.
+In 15.0, a published page has a generation. Reusing an id cannot grant
+an earlier tab access to a later render. See the [migration guide](../migration-v15.md).
+
+On the 14.x custom guard path, the default in-memory store can move a
 retired manager out of its bounded cache during restoration. Promotion and
 registration for cleanup share one synchronous step with respect to the
 start of teardown. Cancelling just after that step returns the manager to

@@ -4,7 +4,6 @@ import java.nio.file.Path
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 import org.apache.pekko.actor.ActorSystem
-import org.apache.pekko.http.scaladsl.Http
 import org.apache.pekko.http.scaladsl.model.{ContentTypes, HttpEntity}
 import org.apache.pekko.http.scaladsl.model.headers.RawHeader
 import org.apache.pekko.http.scaladsl.server.Directives.*
@@ -13,9 +12,7 @@ import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.*
 import spoonbill.auth.*
 import spoonbill.core.auth.BrowserConfiguration
-import spoonbill.pekko.*
 import spoonbill.server.*
-import spoonbill.state.javaSerialization.*
 
 /**
  * The counter app runs the shared-view JDBC workload with JdbcOwnershipMode.Shared or
@@ -104,7 +101,7 @@ object SharedMain {
     // The same attributes the framework gives its binding cookie, for the loopback origin.
     def cookie(name: String, value: String): RawHeader =
       RawHeader("Set-Cookie", s"$name=$value; Path=/; HttpOnly; SameSite=Lax; Max-Age=${configuration.cookieMaxAge}")
-    val route = concat(
+    bindCounter(port, config)(service => concat(
       path("bench-stats")(get(complete(HttpEntity(ContentTypes.`application/json`, stats())))),
       path("bench-login")(post(onSuccess(BenchLogin.provision(setup.persistence, hostSession = SharedHost.insert)) {
         provisioned =>
@@ -125,9 +122,8 @@ object SharedMain {
         }(probing)
         onSuccess(report)(json => complete(HttpEntity(ContentTypes.`application/json`, json)))
       })),
-      pekkoHttpService(config).apply(PekkoHttpServerConfig())
-    )
-    Http().newServerAt("127.0.0.1", port).bindFlow(route).foreach { _ =>
+      service
+    )).foreach { _ =>
       println(
         s"bench-shared ready on $port rows=${CounterPage.rows} maintenanceMs=${cadence.toMillis} " +
           s"payloadBytes=${SnapshotMain.payloadBytes} switches=${switches.json}"

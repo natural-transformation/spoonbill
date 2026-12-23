@@ -156,9 +156,9 @@ private[services] object StoredStateFixture {
       ),
       document = state => Html(body(div(state))),
       reporter = reporter,
-      sessionMode = SessionMode.Legacy(storage)
+      sessionMode = SessionMode.Legacy()
     )(worker)
-    val service = new SessionsService(config, new PageService(config))
+    val service = new SessionsService(config, new PageService(config), suppliedStorage = storage)
     private val bridge = Request(Request.Method.Get, PathAndQuery.fromString("/bridge/web-socket/session"), Nil, None, ())
 
     def render(path: String): String = {

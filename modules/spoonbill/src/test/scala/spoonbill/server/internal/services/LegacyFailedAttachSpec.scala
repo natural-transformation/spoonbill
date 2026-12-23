@@ -47,7 +47,7 @@ class LegacyFailedAttachSpec extends AnyFlatSpec with Matchers {
       stateLoader = StateLoader.default(0),
       document = state => Html(body(state.toString)),
       reporter = new Reports,
-      sessionMode = SessionMode.Legacy(storage),
+      sessionMode = SessionMode.Legacy(),
       extensions = List(
         Extension[Future, Int, Any]("first")(_ =>
           summon[Effect[Future]].map(setup())(_ => Extension.Handlers[Future, Int, Any]())
@@ -55,7 +55,7 @@ class LegacyFailedAttachSpec extends AnyFlatSpec with Matchers {
         Extension.pure[Future, Int, Any]("second")(_ => Extension.Handlers[Future, Int, Any]())
       )
     )(worker)
-    private val service = new SessionsService(config, new PageService(config))
+    private val service = new SessionsService(config, new PageService(config), suppliedStorage = storage)
     private val qsid    = Qsid.of("failed-attach", UUID.randomUUID().toString)
     private val request = Request(Request.Method.Get, PathAndQuery.Root, Nil, None, ())
 

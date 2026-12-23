@@ -125,7 +125,10 @@ tree (`local`). Results and their interpretation are in the
   poll instead, as a browser whose WebSocket is blocked does (unguarded modes
   only). A page that names a poll wait (`lpw:`) gets the protocol of long
   polling that resumes, with the page id, the cursor and the DOM revision;
-  any other page gets the protocol before that change.
+  any other page gets the protocol before that change. For Spoonbill 15
+  unguarded pages, the clients pass the render reference on both transports,
+  acknowledge numbered socket frames and include the DOM revision on clicks.
+  BrowserAuth continues to own the guarded presentation.
 - `client/budget.mjs`: the recovery plan's healthy commit budget, asserted from
   the counter deltas of the snapshot modes. Startup (sign-in, page load, session
   open and the initial publication of the empty view) is reported apart from
@@ -146,6 +149,7 @@ Inside the repository's Nix environment, from the repository root:
 
 ```sh
 nix develop --no-write-lock-file --command bash misc/event-latency/prepare.sh
+nix develop --no-write-lock-file --command node --test misc/event-latency/client/transport.test.mjs
 # run.sh <v1|v8|local> <plain|memory|jdbc|jdbc-concurrent|jdbc-snapshot|jdbc-reference|jdbc-shared|plain-extensions|memory-extensions> <users> <clicks> <warmup> [thinkMs]
 nix develop --no-write-lock-file --command bash misc/event-latency/run.sh local memory 1 200 50
 nix develop --no-write-lock-file --command env BENCH_TRANSPORT=long-polling \

@@ -13,7 +13,7 @@ object EventDataExample extends SimpleAkkaHttpSpoonbillApp {
   import avocet.dsl._
   import avocet.dsl.html._
 
-  val service = akkaHttpService {
+  def service: ManagedHttpRoutes[AkkaHttpService] = akkaHttpService {
     SpoonbillServiceConfig[Future, String, Any](
       stateLoader = StateLoader.default("nothing"),
       document = json =>
