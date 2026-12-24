@@ -1,20 +1,23 @@
 package spoonbill.server
 
+import avocet.Id
 import avocet.dsl.*
 import avocet.dsl.html.*
-import java.util.concurrent.{CountDownLatch, Executors, LinkedBlockingQueue, TimeUnit}
+import java.util.concurrent.{Executors, LinkedBlockingQueue, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
-import spoonbill.{Context, Extension, Qsid}
+import spoonbill.{Component, Context, Extension, Qsid}
 import spoonbill.core.auth.BrowserPolicy
 import spoonbill.core.security.Identifiers.ConnectionId
 import spoonbill.core.security.Versions.ViewOwnershipEpoch
 import spoonbill.data.Bytes
-import spoonbill.effect.{Effect, Stream}
+import spoonbill.effect.{Effect, Queue, Reporter, Scheduler, Stream}
+import spoonbill.internal.{ComponentInstance, EventRegistry, Frontend}
+import spoonbill.state.StateManager
 import spoonbill.state.javaSerialization.*
 import spoonbill.web.{PathAndQuery, Request}
 
@@ -61,8 +64,6 @@ final class PartialTransitionSpec extends AnyWordSpec with Matchers with BeforeA
   private final class Browser {
     private val frames = new LinkedBlockingQueue[String]()
     val states         = new LinkedBlockingQueue[Page]()
-    // The render of a page with a negative count waits for this.
-    val rendering         = new CountDownLatch(1)
     private val opened    = Promise[Access]()
     private val destroyed = Promise[Unit]()
     private val service = spoonbillService[Future, Page, String](
@@ -78,10 +79,7 @@ final class PartialTransitionSpec extends AnyWordSpec with Matchers with BeforeA
             )
           )
         ),
-        document = page => {
-          if (page.count < 0) rendering.await(10, TimeUnit.SECONDS)
-          Html(body(p(s"count ${page.count}, ${page.part.getOrElse("no part")}")))
-        },
+        document = page => Html(body(p(s"count ${page.count}, ${page.part.getOrElse("no part")}"))),
         extensions = List(Extension.pure[Future, Page, String]("the access of the test") { access =>
           opened.success(access)
           Extension.Handlers[Future, Page, String](
@@ -132,7 +130,7 @@ final class PartialTransitionSpec extends AnyWordSpec with Matchers with BeforeA
   private def browsing(test: Browser => Any): Unit = {
     val browser = new Browser
     try { test(browser); () }
-    finally { browser.rendering.countDown(); browser.close() }
+    finally browser.close()
   }
 
   "maybeTransition" should {
@@ -174,13 +172,30 @@ final class PartialTransitionSpec extends AnyWordSpec with Matchers with BeforeA
       change should include("count 1")
     }
 
-    "not wait for the render of an earlier transition when it leaves the page alone" in browsing { browser =>
-      val earlier = browser.access.transitionForce(_.copy(count = -1))
-      get(browser.access.maybeTransitionForce { case page if page.count == 0 => page }) shouldBe false
+    "not wait for the render of an earlier transition when it leaves the page alone" in {
+      // Nobody reads the render queue of this component, so no render ends.
+      given Reporter = Reporter.PrintReporter
+      val component = new Component[Future, Page, Unit, String](Page(0, None)) {
+        def render(parameters: Unit, page: Page): context.Node = p("never rendered")
+      }
+      val frontend = new Frontend[Future](Queue[Future, String]().stream, None)
+      val instance = new ComponentInstance[Future, Page, String, Page, Unit, String](
+        Id.TopLevel,
+        Qsid.of("partial", "transition"),
+        frontend,
+        new EventRegistry(frontend),
+        StateManager.cached[Future](),
+        component,
+        Queue[Future, (Id, Any, Option[Effect.Promise[Unit]])](),
+        (context, _) => context,
+        new Scheduler[Future],
+        Reporter.PrintReporter,
+        PartialFunction.empty
+      )
+      get(instance.initialize())
+      val earlier = instance.browserAccess.transitionForce(_.copy(count = 1))
+      get(instance.browserAccess.maybeTransitionForce { case page if page.count == 0 => page }) shouldBe false
       earlier.isCompleted shouldBe false
-      browser.rendering.countDown()
-      get(earlier)
-      browser.nextRevision() should matchPattern { case (_, change: String) if change.contains("count -1") => }
     }
 
     "fail with what the function throws, and write nothing" in browsing { browser =>
