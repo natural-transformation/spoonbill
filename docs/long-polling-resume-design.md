@@ -399,9 +399,12 @@ owns does the same:
   their envelope. When the handler is selected, a revision below the one of
   the last render means the event is discarded and counted
   (`obsolete-browser-events`). A direct property set adds a revision too, but
-  it keeps the handlers. An event from before it is discarded only if its
-  element is the changed one, lies inside it or contains it. A revision above
-  the published one cannot come from an honest page and is refused.
+  it keeps the DOM handlers. A DOM event from before it is discarded only if
+  its element is the changed one, lies inside it or contains it. A custom
+  callback from before it is always discarded: the application can register
+  another function under the same name at any time, and no revision tells
+  when. A revision above the published one cannot come from an honest page and
+  is refused.
 - **An event without the envelope is refused.** The selection skips its
   comparison when an event names no revision (read: `Frontend.scala`, lines
   105 to 118). So a DOM event or a custom callback that comes without the
@@ -670,8 +673,8 @@ bridge and holds for both transports of an unguarded page.
 ## Why it is right
 
 **Claim.** While a page lives, its DOM is what its view believes it to be
-after frame `seen`, and a handler runs only for the display it was published
-with.
+after frame `seen`, and a DOM handler runs only for events on the render it was
+published with.
 
 - **Start.** A poll builds a view only for a page with `seen = 0` whose
   fresh-page record is `Fresh`. The page shows the server render of the
@@ -681,8 +684,11 @@ with.
   knows the number and the revision from the answer and compares both with
   its own counts. The server answers `seen = k` only with frame `k + 1` of
   the view that this page id owns.
-- **Events.** The view runs a handler only when the event names the revision
-  that the handlers were published with. An event that names none runs
+- **Events.** A render replaces all DOM handlers, and nothing else does. So the
+  view runs a DOM handler only when the event names the revision of the last
+  render, or of a property set after it. A property set on the event's element,
+  inside it or around it must not be newer than the event. A custom callback
+  runs only when it names the published revision. An event that names none runs
   nothing.
 - **No state from a bridge request.** A view starts from a state that a page
   render stored, or it does not start.

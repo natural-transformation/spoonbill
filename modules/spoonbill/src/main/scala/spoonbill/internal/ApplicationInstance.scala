@@ -372,14 +372,15 @@ final class ApplicationInstance[
             else aux(xs, admitted = false)
           }
       }
-    val k = (dem.target, dem.eventType)
+    val k     = (dem.target, dem.eventType)
+    val input = FrontendConnectionMachine.Input.DomEvent(dem.target)
     def process: F[Unit] = beforeAdmittedInteraction.flatMap(_ => Effect[F]
       .delay(eventCounters.getOrElse(k, 0))
       .flatMap { eventCounter =>
         if (eventCounter == dem.eventCounter) {
           // Capture bindings for the admitted revision atomically with render
           // publication. Release the lock before any user effect/browser RPC.
-          frontend.selectFromPublishedBrowserView(dem.renderRevision, Some(dem.target)) {
+          frontend.selectFromPublishedBrowserView(dem.renderRevision, input) {
             val propagation = calculateEventPropagation(dem.target, dem.eventType)
             if (frontend.publishesRevisions) {
               val allHandlers = publishedEventHandlers.get()
@@ -408,8 +409,7 @@ final class ApplicationInstance[
         case Frontend.ObsoleteBrowserEvent => ()
         case error                         => reportInteractionFailure(s"Unable to process event $dem", error)
       })
-    if (frontend.guarded)
-      frontend.runBrowserAction(process, dem.renderRevision, dem.sensitiveDeparture, Some(dem.target))
+    if (frontend.guarded) frontend.runBrowserAction(process, dem.renderRevision, dem.sensitiveDeparture, input)
     else process.start.unit
   }
 

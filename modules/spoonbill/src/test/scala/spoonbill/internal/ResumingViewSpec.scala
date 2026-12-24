@@ -243,6 +243,26 @@ class ResumingViewSpec extends AnyFlatSpec with Matchers {
     } finally view.close()
   }
 
+  // Another function can take the name of a callback at any time, and no revision tells when.
+  it should "discard a custom callback from before a property set, so that no other function gets its argument" in {
+    val view = new View
+    view.start()
+    try {
+      @volatile var calls = Vector.empty[String]
+      def confirm(item: String): Unit =
+        result(view.frontend.registerCustomCallback("confirm")(arg => Future.successful { calls :+= s"$item($arg)" }))
+      confirm("A")
+      result(view.frontend.setProperty(Id("1_1_1"), "title", "set"))
+      view.worker.drain()
+      confirm("B")
+      view.send(s"""[7,"$page:0:1:confirm:late"]""")
+      calls shouldBe empty
+      view.reports.discarded shouldBe 1
+      view.send(s"""[7,"$page:1:1:confirm:fresh"]""")
+      calls shouldBe Vector("B(fresh)")
+    } finally view.close()
+  }
+
   it should "handle a history event of an older revision" in {
     val view = new View
     view.start()

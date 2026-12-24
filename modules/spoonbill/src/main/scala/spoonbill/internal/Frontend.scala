@@ -104,7 +104,7 @@ final class Frontend[F[_]: Effect](
   }
 
   private[spoonbill] def selectFromPublishedView[A](expected: Option[Long])(select: => A): F[A] =
-    selectPublishedRevision(expected, None, ObsoleteRevision.Deny)(select)
+    selectPublishedRevision(expected, Connection.Input.History, ObsoleteRevision.Deny)(select)
 
   /**
    * Browser DOM events and custom callbacks can become obsolete while a newer
@@ -112,12 +112,13 @@ final class Frontend[F[_]: Effect](
    * and is discarded: it never runs an old handler, is never rebound to a newer
    * one, and does not close the valid connection.
    */
-  private[spoonbill] def selectFromPublishedBrowserView[A](expected: Option[Long], target: Option[Id] = None)(
-    select: => A
-  ): F[A] =
-    selectPublishedRevision(expected, target, ObsoleteRevision.Discard)(select)
+  private[spoonbill] def selectFromPublishedBrowserView[A](
+    expected: Option[Long],
+    input: Connection.Input = Connection.Input.Callback
+  )(select: => A): F[A] =
+    selectPublishedRevision(expected, input, ObsoleteRevision.Discard)(select)
 
-  private def selectPublishedRevision[A](expected: Option[Long], target: Option[Id], obsolete: ObsoleteRevision)(
+  private def selectPublishedRevision[A](expected: Option[Long], input: Connection.Input, obsolete: ObsoleteRevision)(
     select: => A
   ): F[A] =
     Effect[F].delay {
@@ -128,7 +129,7 @@ final class Frontend[F[_]: Effect](
           throw UnrevisedBrowserEvent
         expected.foreach { value =>
           // This connection never published a future revision to the browser.
-          Connection.revision(connection, value, target) match {
+          Connection.revision(connection, value, input) match {
             case Connection.Revision.Denied => throw new SessionAccessDenied
             case Connection.Revision.Obsolete => obsolete match {
               case ObsoleteRevision.Deny       => throw new SessionAccessDenied
@@ -154,8 +155,11 @@ final class Frontend[F[_]: Effect](
       case error => close().flatMap(_ => Effect[F].fail(error))
     }
 
-  private def checkRenderRevision(expected: Option[Long], target: Option[Id], obsolete: ObsoleteRevision): F[Unit] =
-    selectPublishedRevision(expected, target, obsolete)(())
+  private def checkRenderRevision(
+    expected: Option[Long],
+    input: Connection.Input,
+    obsolete: ObsoleteRevision
+  ): F[Unit] = selectPublishedRevision(expected, input, obsolete)(())
 
   private def requireOpen(): F[Unit] = Effect[F].delay {
     if (Connection.closed(connection)) throw new SessionAccessDenied
@@ -405,7 +409,7 @@ final class Frontend[F[_]: Effect](
    * replies and liveness are processed outside it so a handler can await RPC.
    */
   private[spoonbill] def runUserAction[A](operation: => F[A], expectedRevision: Option[Long] = None): F[A] =
-    enqueueUserAction(operation, expectedRevision, () => None)
+    enqueueUserAction(operation, expectedRevision, Connection.Input.History, () => None)
 
   /**
    * A queued browser action from before departure is discarded before selecting
@@ -418,14 +422,14 @@ final class Frontend[F[_]: Effect](
     operation: => F[Unit],
     expectedRevision: Option[Long],
     departure: Long,
-    target: Option[Id] = None
+    input: Connection.Input = Connection.Input.Callback
   ): F[Unit] =
     enqueueUserAction(
       operation,
       expectedRevision,
+      input,
       () => Option.when(departure != connection.departure)(()),
-      obsoleteResult = Some(()),
-      target
+      obsoleteResult = Some(())
     )
 
   /**
@@ -436,9 +440,9 @@ final class Frontend[F[_]: Effect](
   private def enqueueUserAction[A](
     operation: => F[A],
     expectedRevision: Option[Long],
+    input: Connection.Input,
     staleResult: () => Option[A],
-    obsoleteResult: Option[A] = None,
-    target: Option[Id] = None
+    obsoleteResult: Option[A] = None
   ): F[A] =
     if (!guarded) {
       // Check the owner before selecting the revision. A newer render or
@@ -457,7 +461,7 @@ final class Frontend[F[_]: Effect](
           obsoleteResult match {
             // Check the published revision right before the callback runs.
             case Some(discarded) if Connection.checkedBeforeRun(resumes, browserInput = true) =>
-              checkRenderRevision(expectedRevision, target, ObsoleteRevision.Discard)
+              checkRenderRevision(expectedRevision, input, ObsoleteRevision.Discard)
                 .flatMap(_ => Effect[F].delayAsync(operation))
                 .recover { case ObsoleteBrowserEvent => discarded }
             case _ => Effect[F].delayAsync(operation)
@@ -488,7 +492,7 @@ final class Frontend[F[_]: Effect](
                   .flatMap(_ =>
                     checkRenderRevision(
                       expectedRevision,
-                      target,
+                      input,
                       if (obsoleteResult.nonEmpty) ObsoleteRevision.BoundsOnly else ObsoleteRevision.Deny
                     )
                   )
@@ -496,7 +500,7 @@ final class Frontend[F[_]: Effect](
                   .flatMap(_ =>
                     checkRenderRevision(
                       expectedRevision,
-                      target,
+                      input,
                       if (obsoleteResult.nonEmpty) ObsoleteRevision.Discard else ObsoleteRevision.Deny
                     )
                   )
@@ -1311,7 +1315,9 @@ final class Frontend[F[_]: Effect](
           // Enqueue without awaiting here: a subsequent transport reply may be
           // needed by the user action currently owning the execution queue.
           Effect[F].delay {
-            runBrowserAction(f(arg), revision, departure).recover { case error if lostOwner(error) => () }.runAsyncForget
+            runBrowserAction(f(arg), revision, departure, Connection.Input.Callback)
+              .recover { case error if lostOwner(error) => () }
+              .runAsyncForget
           }
         case None => Effect[F].unit
       }
@@ -1396,7 +1402,7 @@ object Frontend {
       with scala.util.control.NoStackTrace
 
   /**
-   * A browser event stamped with a revision older than the last render. It is
+   * A browser event stamped with a revision that is too old for it. It is
    * discarded, never rebound to the newer DOM. It is distinct from a future
    * or invalid revision and from failed authorization, which close.
    */
@@ -1404,7 +1410,7 @@ object Frontend {
       extends RuntimeException("Obsolete browser event")
       with scala.util.control.NoStackTrace
 
-  /** How a revision older than the last render is handled. */
+  /** How an obsolete revision is handled. */
   private enum ObsoleteRevision {
 
     /** Deny and close: history and programmatic transitions stay strict. */

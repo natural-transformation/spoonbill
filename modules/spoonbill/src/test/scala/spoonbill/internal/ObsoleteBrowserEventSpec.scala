@@ -20,6 +20,8 @@ import spoonbill.server.SessionAccessDenied
  * same connection; invalid revisions and failed authority still close it.
  */
 class ObsoleteBrowserEventSpec extends AsyncFlatSpec with Matchers {
+  import FrontendConnectionMachine.Input
+
   private implicit val effect: Effect[Future] = Effect.futureEffect
   private implicit val reporter: Reporter     = Reporter.PrintReporter
   private val connection                      = ConnectionId.fromUuid(UUID.fromString("22222222-2222-4222-8222-222222222222"))
@@ -208,35 +210,70 @@ class ObsoleteBrowserEventSpec extends AsyncFlatSpec with Matchers {
   }
 
   // A property set is a newer revision, but the handlers are still the ones that the event was made for.
-  "A direct property set" should "keep other events, callbacks and history changes current until the next render" in {
+  "A direct property set" should "keep other DOM events and history changes current until the next render" in {
     val incoming = Queue[Future, String]()
     val frontend = browser(incoming)
     val ran      = new ConcurrentLinkedQueue[String]()
-    val called   = Promise[Unit]()
     def record(what: String): Future[Unit] = Future.successful { ran.add(what); () }
     bounded(for {
-      _ <- frontend.registerCustomCallback("counter")(value => record(value).map(_ => { called.trySuccess(()); () }))
       _ <- frontend.resetDomChangesAuthorized(_ => (), () => Future.unit)
       _ <- frontend.outgoingMessages.pull()
       _ <- frontend.setProperty(Id("1_2"), "title", "one")
       _ <- frontend.setProperty(Id("1_2"), "title", "two")
       _ <- frontend.outgoingMessages.pull()
       _ <- frontend.outgoingMessages.pull()
-      _ <- frontend.runBrowserAction(record("event"), Some(0L), 0L, Some(Id("1_3")))
-      _ <- incoming.enqueue(s"""[7,"$connection:0:1:counter:callback"]""")
-      _ <- called.future
+      _ <- frontend.runBrowserAction(record("event"), Some(0L), 0L, Input.DomEvent(Id("1_3")))
       _ <- frontend.runUserAction(record("history"), Some(0L))
       // The next render replaces the handlers. Then nothing from before it runs.
       _         <- frontend.performDomChangesAuthorized(_ => (), () => Future.unit)
       patch     <- frontend.outgoingMessages.pull()
-      _         <- frontend.runBrowserAction(record("too late"), Some(2L), 0L, Some(Id("1_3")))
-      _         <- frontend.runBrowserAction(record("current"), Some(3L), 0L, Some(Id("1_3")))
+      _         <- frontend.runBrowserAction(record("too late"), Some(2L), 0L, Input.DomEvent(Id("1_3")))
+      _         <- frontend.runBrowserAction(record("current"), Some(3L), 0L, Input.DomEvent(Id("1_3")))
       _         <- incoming.enqueue("[6]")
       heartbeat <- frontend.outgoingMessages.pull()
       _         <- frontend.close()
     } yield {
       patch.getOrElse(fail("No patch")) should startWith(s"""[20,"$connection","2","3",""")
-      ran.asScala.toVector shouldBe Vector("event", "callback", "history", "current")
+      ran.asScala.toVector shouldBe Vector("event", "history", "current")
+      heartbeat shouldBe Some("[16]")
+    })
+  }
+
+  // Another function can take the name of a callback at any time, and no revision tells when.
+  it should "discard an older custom callback, so that no other function gets its argument" in {
+    val incoming = Queue[Future, String]()
+    val frontend = browser(incoming)
+    val entered  = Promise[Unit]()
+    val release  = Promise[Unit]()
+    val fresh    = Promise[Unit]()
+    val ran      = new ConcurrentLinkedQueue[String]()
+    def confirm(item: String): Future[Unit] = frontend.registerCustomCallback("confirm") { value =>
+      Future.successful { ran.add(s"$item($value)"); if (value == "fresh") fresh.trySuccess(()); () }
+    }
+    bounded(for {
+      _      <- confirm("A")
+      _      <- frontend.resetDomChangesAuthorized(_ => (), () => Future.unit)
+      _      <- frontend.outgoingMessages.pull()
+      blocker = frontend.runUserAction { entered.trySuccess(()); release.future }
+      _      <- entered.future
+      // This one waits in the queue. The heartbeat's answer tells that it was read.
+      _ <- incoming.enqueue(s"""[7,"$connection:0:1:confirm:waiting"]""")
+      _ <- incoming.enqueue("[6]")
+      _ <- frontend.outgoingMessages.pull()
+      _ <- frontend.setProperty(Id("1_2"), "title", "B")
+      _ <- frontend.outgoingMessages.pull()
+      _ <- confirm("B")
+      // This one was still on its way when B took the name.
+      _         <- incoming.enqueue(s"""[7,"$connection:0:1:confirm:late"]""")
+      _         <- incoming.enqueue(s"""[7,"$connection:1:1:confirm:fresh"]""")
+      _          = release.success(())
+      _         <- blocker
+      _         <- fresh.future
+      _         <- incoming.enqueue("[6]")
+      heartbeat <- frontend.outgoingMessages.pull()
+      _         <- frontend.close()
+    } yield {
+      ran.asScala.toVector shouldBe Vector("B(fresh)")
       heartbeat shouldBe Some("[16]")
     })
   }
@@ -249,7 +286,7 @@ class ObsoleteBrowserEventSpec extends AsyncFlatSpec with Matchers {
         Future.successful { ran.add(s"$target at $revision"); () },
         Some(revision),
         0L,
-        Some(Id(target))
+        Input.DomEvent(Id(target))
       )
     bounded(for {
       _ <- frontend.resetDomChangesAuthorized(_ => (), () => Future.unit)

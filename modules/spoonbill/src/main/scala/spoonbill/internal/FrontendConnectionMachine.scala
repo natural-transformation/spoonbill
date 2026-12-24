@@ -20,6 +20,19 @@ private[internal] object FrontendConnectionMachine {
   }
   enum Revision { case Current, Obsolete, Denied }
 
+  /** What a message from the page is for. This decides which newer revisions make it obsolete. */
+  enum Input {
+
+    /** The handlers on an element. Only a render replaces them. */
+    case DomEvent(target: Id)
+
+    /** The function under a name. Another one can take the name at any time, and no revision tells when. */
+    case Callback
+
+    /** A history change. It is for no handler of the page. */
+    case History
+  }
+
   /**
    * @param retired
    *   an unguarded view whose route failed: it starts no callback, timer or
@@ -68,18 +81,24 @@ private[internal] object FrontendConnectionMachine {
   }
 
   /**
-   * An event is current while the handlers that it was made for are in force,
-   * unless a property was set since on its target, inside it or around it. So a
-   * handler that first disables its button is safe from a double click. A
-   * custom callback and a history change have no target.
+   * Compares the revision that a message names with the oldest one that is
+   * still good for it. A property set replaces no handler. Still, it makes an
+   * older DOM event obsolete if it is on the event's target, inside it or
+   * around it. So once a set that disables a button is published, older clicks
+   * on the button select no handler. That is no lock: two clicks can both
+   * select theirs before it is published.
    */
-  def revision(state: State, expected: Long, target: Option[Id] = None): Revision = state.view match {
+  def revision(state: State, expected: Long, input: Input): Revision = state.view match {
     case View.Unpublished                                                 => Revision.Denied
     case View.Published(value, _, _) if expected < 0L || expected > value => Revision.Denied
-    case View.Published(_, handlers, sets)
-        if expected < handlers || target.exists(id => sets.exists((set, at) => expected < at && related(set, id))) =>
-      Revision.Obsolete
-    case _ => Revision.Current
+    case View.Published(value, handlers, sets) =>
+      val oldest = input match {
+        case Input.DomEvent(target) =>
+          sets.collect { case (id, at) if related(id, target) => at }.foldLeft(handlers)(_ max _)
+        case Input.Callback => value
+        case Input.History  => handlers
+      }
+      if (expected < oldest) Revision.Obsolete else Revision.Current
   }
 
   /** Whether one element is the other, or lies inside it. */

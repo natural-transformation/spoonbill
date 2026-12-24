@@ -4,16 +4,20 @@
 
 ### Fixes
 
-- **Events from just before a property set.** `access.property(id).set(...)`
+- **DOM events from just before a property set.** `access.property(id).set(...)`
   changes one element and keeps the handlers of the page. Guarded views and
-  unguarded pages that can resume no longer discard every event that was on its
-  way at that moment. Before, a page that set a property every 50 ms lost nearly
-  every click. A browser history change at such a moment no longer reconnects.
-  An event is still discarded if a newer render replaced the handlers, or if the
-  property was set on its element, inside it or around it. So a handler that
-  first sets `disabled` on its button still stops a double click. If you set a
-  property elsewhere to stop events, for example on an overlay, keep that
-  condition in the state and check it in the handler.
+  unguarded pages that can resume no longer discard every DOM event that was on
+  its way at that moment. Before, a page that set a property every 50 ms lost
+  nearly every click. A browser history change at such a moment no longer
+  reconnects. A DOM event is still discarded if a newer render replaced the
+  handlers, or if the property was set on its element, inside it or around it.
+  A custom callback is still discarded after any page change, because another
+  function can take its name at any time.
+- **A property set does not make work run only once.** After the server has
+  published `disabled` on a button, it discards older clicks on that button. Two
+  quick clicks can both start before that. A property set elsewhere, for example
+  on an overlay, no longer discards clicks at all. Claim such work on the server
+  in one atomic step, or make it safe to repeat.
 
 ## 15.0.0 — 2026-12-23
 
