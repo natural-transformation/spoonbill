@@ -1,5 +1,6 @@
 package spoonbill.internal
 
+import avocet.Id
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -29,16 +30,31 @@ final class FrontendConnectionMachineSpec extends AnyFlatSpec with Matchers {
 
   it should "keep the handlers of the last render in force across direct property sets" in {
     val render = published(published(initial, true), false)
-    val sets   = propertySet(propertySet(render))
-    sets.view shouldBe View.Published(3L, 1L)
-    revision(sets, 0L) shouldBe Revision.Obsolete
-    (1L to 3L).foreach(revision(sets, _) shouldBe Revision.Current)
-    revision(sets, 4L) shouldBe Revision.Denied
+    val sets   = propertySet(propertySet(render, Id("1_2")), Id("1_3"))
+    sets.view shouldBe View.Published(3L, 1L, Map(Id("1_2") -> 2L, Id("1_3") -> 3L))
+    // An event on another element, and one that has no target.
+    for (target <- Seq(Some(Id("1_4")), Some(Id("1_4_2")), None)) {
+      revision(sets, 0L, target) shouldBe Revision.Obsolete
+      (1L to 3L).foreach(revision(sets, _, target) shouldBe Revision.Current)
+      revision(sets, 4L, target) shouldBe Revision.Denied
+    }
     // The next render replaces them, for every event that was made before it.
     val next = published(sets, false)
     next.view shouldBe View.Published(4L, 4L)
     (1L to 3L).foreach(revision(next, _) shouldBe Revision.Obsolete)
-    propertySet(initial) shouldBe initial
+    propertySet(initial, Id("1_2")) shouldBe initial
+  }
+
+  it should "make an event obsolete when a property was set on its element, inside it or around it" in {
+    val set = propertySet(propertySet(published(initial, true), Id("1_2_3")), Id("1_5"))
+    // Set as revision 1. An event that names revision 1 or 2 was made after it.
+    for (target <- Seq("1_2_3", "1_2_3_1", "1_2", "1")) {
+      revision(set, 0L, Some(Id(target))) shouldBe Revision.Obsolete
+      revision(set, 2L, Some(Id(target))) shouldBe Revision.Current
+    }
+    revision(set, 1L, Some(Id("1_2_3"))) shouldBe Revision.Current
+    revision(set, 1L, Some(Id("1_5"))) shouldBe Revision.Obsolete
+    for (target <- Seq("1_2_4", "1_2_31", "1_3")) revision(set, 0L, Some(Id(target))) shouldBe Revision.Current
   }
 
   it should "preserve replacement identity across either close ordering" in {

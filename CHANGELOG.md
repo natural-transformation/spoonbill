@@ -5,13 +5,15 @@
 ### Fixes
 
 - **Events from just before a property set.** `access.property(id).set(...)`
-  changes the page but keeps its handlers. Guarded and long-polling views no
-  longer discard an event because a property was set while it was on its way.
-  Before, a page that set a property every 50 ms lost nearly every click. A
-  browser history change at such a moment no longer reconnects. An event from
-  before a newer render is still discarded. If your application relied on a
-  property set to stop earlier events, keep that condition in the state and
-  check it in the handler.
+  changes one element and keeps the handlers of the page. Guarded views and
+  unguarded pages that can resume no longer discard every event that was on its
+  way at that moment. Before, a page that set a property every 50 ms lost nearly
+  every click. A browser history change at such a moment no longer reconnects.
+  An event is still discarded if a newer render replaced the handlers, or if the
+  property was set on its element, inside it or around it. So a handler that
+  first sets `disabled` on its button still stops a double click. If you set a
+  property elsewhere to stop events, for example on an overlay, keep that
+  condition in the state and check it in the handler.
 
 ## 15.0.0 — 2026-12-23
 

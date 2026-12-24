@@ -196,11 +196,12 @@ class ResumingViewSpec extends AnyFlatSpec with Matchers {
     } finally view.close()
   }
 
-  it should "run a click from before a direct property set, until the next render" in {
+  it should "run a click from before a property was set on another element, until the next render" in {
     val view = new View
     view.start()
     try {
-      result(view.frontend.setProperty(Id.TopLevel, "title", "set"))
+      // The paragraph next to the button.
+      result(view.frontend.setProperty(Id("1_1_1"), "title", "set"))
       view.worker.drain()
       view.click(revision = 0L)
       view.ran shouldBe Vector("stage 0")
@@ -211,6 +212,19 @@ class ResumingViewSpec extends AnyFlatSpec with Matchers {
       view.reports.discarded shouldBe 1
       view.click(revision = 2L, counter = 1)
       view.ran shouldBe Vector("stage 0", "stage 1")
+    } finally view.close()
+  }
+
+  // A handler can block a double click by disabling its button first: this view runs its events side by side.
+  it should "discard a click from before a property was set on the clicked button" in {
+    val view = new View
+    view.start()
+    try {
+      result(view.frontend.setProperty(Id(view.target), "disabled", "true"))
+      view.worker.drain()
+      view.click(revision = 0L)
+      view.ran shouldBe empty
+      view.reports.discarded shouldBe 1
     } finally view.close()
   }
 

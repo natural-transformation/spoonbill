@@ -379,7 +379,7 @@ final class ApplicationInstance[
         if (eventCounter == dem.eventCounter) {
           // Capture bindings for the admitted revision atomically with render
           // publication. Release the lock before any user effect/browser RPC.
-          frontend.selectFromPublishedBrowserView(dem.renderRevision) {
+          frontend.selectFromPublishedBrowserView(dem.renderRevision, Some(dem.target)) {
             val propagation = calculateEventPropagation(dem.target, dem.eventType)
             if (frontend.publishesRevisions) {
               val allHandlers = publishedEventHandlers.get()
@@ -408,7 +408,9 @@ final class ApplicationInstance[
         case Frontend.ObsoleteBrowserEvent => ()
         case error                         => reportInteractionFailure(s"Unable to process event $dem", error)
       })
-    if (frontend.guarded) frontend.runBrowserAction(process, dem.renderRevision, dem.sensitiveDeparture) else process.start.unit
+    if (frontend.guarded)
+      frontend.runBrowserAction(process, dem.renderRevision, dem.sensitiveDeparture, Some(dem.target))
+    else process.start.unit
   }
 
   // The render loop is the only reader of the state queue.

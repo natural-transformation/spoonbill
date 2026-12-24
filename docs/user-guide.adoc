@@ -687,9 +687,10 @@ a `Context.ValueDecoder[T]`, and `checked(id)` decodes a boolean property.
 `access.property(id).get("value")` and `.set("value", text)` expose other
 properties. These are asynchronous browser operations; typed form submission is
 preferable when several declared fields must be captured together.
-Setting a property changes the page without a render, so the handlers stay the
-same. An event that the browser sent just before still runs. Keep what must stop
-a handler in the state; a property such as `disabled` is only a hint to the user.
+Setting a property changes one element without a render. An event that the
+browser sent just before still runs, unless its element is that one, lies inside
+it or contains it. So a handler can disable its button first and then do slow
+work: a double click runs it once. Keep a wider condition in the state.
 
 `access.eventData` returns serialized event data. Use `eventDataAs[T]` with an
 application `Context.EventDataDecoder[T]` for its expected shape. Validate data
@@ -1318,8 +1319,8 @@ action frames or weakening stale-view checks.
 
 A DOM event or custom callback that the browser sent before it applied a newer
 guarded render is obsolete. Spoonbill discards it without running a handler and
-keeps the connection open. Setting a property is not a render and makes no event
-obsolete. Each discard is counted in
+keeps the connection open. Setting a property is not a render. It makes only
+those events obsolete that touch the changed element. Each discard is counted in
 `Metrics.ObsoleteBrowserEvents` and logged at debug level without event data.
 The browser does not resend the event. A one-shot event, such as a `change` or a
 form submit, from that moment has no effect and must be repeated, and the

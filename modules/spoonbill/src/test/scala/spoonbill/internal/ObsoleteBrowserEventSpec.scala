@@ -207,8 +207,8 @@ class ObsoleteBrowserEventSpec extends AsyncFlatSpec with Matchers {
     })
   }
 
-  // The property set is a newer revision, but the handlers are still the ones that the event was made for.
-  "A direct property set" should "keep events, callbacks and history changes from before it current until the next render" in {
+  // A property set is a newer revision, but the handlers are still the ones that the event was made for.
+  "A direct property set" should "keep other events, callbacks and history changes current until the next render" in {
     val incoming = Queue[Future, String]()
     val frontend = browser(incoming)
     val ran      = new ConcurrentLinkedQueue[String]()
@@ -218,19 +218,19 @@ class ObsoleteBrowserEventSpec extends AsyncFlatSpec with Matchers {
       _ <- frontend.registerCustomCallback("counter")(value => record(value).map(_ => { called.trySuccess(()); () }))
       _ <- frontend.resetDomChangesAuthorized(_ => (), () => Future.unit)
       _ <- frontend.outgoingMessages.pull()
-      _ <- frontend.setProperty(Id("1"), "title", "one")
-      _ <- frontend.setProperty(Id("1"), "title", "two")
+      _ <- frontend.setProperty(Id("1_2"), "title", "one")
+      _ <- frontend.setProperty(Id("1_2"), "title", "two")
       _ <- frontend.outgoingMessages.pull()
       _ <- frontend.outgoingMessages.pull()
-      _ <- frontend.runBrowserAction(record("event"), Some(0L), 0L)
+      _ <- frontend.runBrowserAction(record("event"), Some(0L), 0L, Some(Id("1_3")))
       _ <- incoming.enqueue(s"""[7,"$connection:0:1:counter:callback"]""")
       _ <- called.future
       _ <- frontend.runUserAction(record("history"), Some(0L))
       // The next render replaces the handlers. Then nothing from before it runs.
       _         <- frontend.performDomChangesAuthorized(_ => (), () => Future.unit)
       patch     <- frontend.outgoingMessages.pull()
-      _         <- frontend.runBrowserAction(record("too late"), Some(2L), 0L)
-      _         <- frontend.runBrowserAction(record("current"), Some(3L), 0L)
+      _         <- frontend.runBrowserAction(record("too late"), Some(2L), 0L, Some(Id("1_3")))
+      _         <- frontend.runBrowserAction(record("current"), Some(3L), 0L, Some(Id("1_3")))
       _         <- incoming.enqueue("[6]")
       heartbeat <- frontend.outgoingMessages.pull()
       _         <- frontend.close()
@@ -239,5 +239,26 @@ class ObsoleteBrowserEventSpec extends AsyncFlatSpec with Matchers {
       ran.asScala.toVector shouldBe Vector("event", "callback", "history", "current")
       heartbeat shouldBe Some("[16]")
     })
+  }
+
+  it should "discard an event on the same element, inside it or around it" in {
+    val frontend = browser(Queue[Future, String]())
+    val ran      = new ConcurrentLinkedQueue[String]()
+    def event(target: String, revision: Long): Future[Unit] =
+      frontend.runBrowserAction(
+        Future.successful { ran.add(s"$target at $revision"); () },
+        Some(revision),
+        0L,
+        Some(Id(target))
+      )
+    bounded(for {
+      _ <- frontend.resetDomChangesAuthorized(_ => (), () => Future.unit)
+      _ <- frontend.setProperty(Id("1_2"), "disabled", "true")
+      _ <- event("1_2", 0L)
+      _ <- event("1_2_1", 0L)
+      _ <- event("1", 0L)
+      _ <- event("1_2", 1L)
+      _ <- frontend.close()
+    } yield ran.asScala.toVector shouldBe Vector("1_2 at 1"))
   }
 }

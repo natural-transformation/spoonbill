@@ -104,7 +104,7 @@ final class Frontend[F[_]: Effect](
   }
 
   private[spoonbill] def selectFromPublishedView[A](expected: Option[Long])(select: => A): F[A] =
-    selectPublishedRevision(expected, ObsoleteRevision.Deny)(select)
+    selectPublishedRevision(expected, None, ObsoleteRevision.Deny)(select)
 
   /**
    * Browser DOM events and custom callbacks can become obsolete while a newer
@@ -112,10 +112,14 @@ final class Frontend[F[_]: Effect](
    * and is discarded: it never runs an old handler, is never rebound to a newer
    * one, and does not close the valid connection.
    */
-  private[spoonbill] def selectFromPublishedBrowserView[A](expected: Option[Long])(select: => A): F[A] =
-    selectPublishedRevision(expected, ObsoleteRevision.Discard)(select)
+  private[spoonbill] def selectFromPublishedBrowserView[A](expected: Option[Long], target: Option[Id] = None)(
+    select: => A
+  ): F[A] =
+    selectPublishedRevision(expected, target, ObsoleteRevision.Discard)(select)
 
-  private def selectPublishedRevision[A](expected: Option[Long], obsolete: ObsoleteRevision)(select: => A): F[A] =
+  private def selectPublishedRevision[A](expected: Option[Long], target: Option[Id], obsolete: ObsoleteRevision)(
+    select: => A
+  ): F[A] =
     Effect[F].delay {
       renderPublication.synchronized {
         // An event that names no revision could run a handler of any display.
@@ -124,7 +128,7 @@ final class Frontend[F[_]: Effect](
           throw UnrevisedBrowserEvent
         expected.foreach { value =>
           // This connection never published a future revision to the browser.
-          Connection.revision(connection, value) match {
+          Connection.revision(connection, value, target) match {
             case Connection.Revision.Denied => throw new SessionAccessDenied
             case Connection.Revision.Obsolete => obsolete match {
               case ObsoleteRevision.Deny       => throw new SessionAccessDenied
@@ -150,8 +154,8 @@ final class Frontend[F[_]: Effect](
       case error => close().flatMap(_ => Effect[F].fail(error))
     }
 
-  private def checkRenderRevision(expected: Option[Long], obsolete: ObsoleteRevision): F[Unit] =
-    selectPublishedRevision(expected, obsolete)(())
+  private def checkRenderRevision(expected: Option[Long], target: Option[Id], obsolete: ObsoleteRevision): F[Unit] =
+    selectPublishedRevision(expected, target, obsolete)(())
 
   private def requireOpen(): F[Unit] = Effect[F].delay {
     if (Connection.closed(connection)) throw new SessionAccessDenied
@@ -413,13 +417,15 @@ final class Frontend[F[_]: Effect](
   private[spoonbill] def runBrowserAction(
     operation: => F[Unit],
     expectedRevision: Option[Long],
-    departure: Long
+    departure: Long,
+    target: Option[Id] = None
   ): F[Unit] =
     enqueueUserAction(
       operation,
       expectedRevision,
       () => Option.when(departure != connection.departure)(()),
-      obsoleteResult = Some(())
+      obsoleteResult = Some(()),
+      target
     )
 
   /**
@@ -431,7 +437,8 @@ final class Frontend[F[_]: Effect](
     operation: => F[A],
     expectedRevision: Option[Long],
     staleResult: () => Option[A],
-    obsoleteResult: Option[A] = None
+    obsoleteResult: Option[A] = None,
+    target: Option[Id] = None
   ): F[A] =
     if (!guarded) {
       // Check the owner before selecting the revision. A newer render or
@@ -450,7 +457,7 @@ final class Frontend[F[_]: Effect](
           obsoleteResult match {
             // Check the published revision right before the callback runs.
             case Some(discarded) if Connection.checkedBeforeRun(resumes, browserInput = true) =>
-              checkRenderRevision(expectedRevision, ObsoleteRevision.Discard)
+              checkRenderRevision(expectedRevision, target, ObsoleteRevision.Discard)
                 .flatMap(_ => Effect[F].delayAsync(operation))
                 .recover { case ObsoleteBrowserEvent => discarded }
             case _ => Effect[F].delayAsync(operation)
@@ -481,6 +488,7 @@ final class Frontend[F[_]: Effect](
                   .flatMap(_ =>
                     checkRenderRevision(
                       expectedRevision,
+                      target,
                       if (obsoleteResult.nonEmpty) ObsoleteRevision.BoundsOnly else ObsoleteRevision.Deny
                     )
                   )
@@ -488,6 +496,7 @@ final class Frontend[F[_]: Effect](
                   .flatMap(_ =>
                     checkRenderRevision(
                       expectedRevision,
+                      target,
                       if (obsoleteResult.nonEmpty) ObsoleteRevision.Discard else ObsoleteRevision.Deny
                     )
                   )
@@ -766,7 +775,7 @@ final class Frontend[F[_]: Effect](
             s"""[19,"${epoch.toLong}","$actionConnectionId","0",$str]"""
           } else {
             val previous = connection.view match {
-              case Connection.View.Published(value, _) => value
+              case Connection.View.Published(value, _, _) => value
               case _ => throw new SessionAccessDenied
             }
             s"""[20,"$actionConnectionId","$previous","${previous + 1L}",$str]"""
@@ -815,12 +824,15 @@ final class Frontend[F[_]: Effect](
 
   /** A render and a direct property set both change the page. Only a render brings new handlers. */
   private enum OutputKind {
-    case Render, PropertySet, Other
+    case Render, Other
+    case PropertySet(id: Id)
     def changesPage: Boolean = this != Other
   }
 
-  private def published(kind: OutputKind, reset: Boolean): Connection.State => Connection.State =
-    if (kind == OutputKind.PropertySet) Connection.propertySet else Connection.published(_, reset)
+  private def published(kind: OutputKind, reset: Boolean): Connection.State => Connection.State = kind match {
+    case OutputKind.PropertySet(id) => Connection.propertySet(_, id)
+    case _                          => Connection.published(_, reset)
+  }
 
   private val alwaysAwaited: () => Boolean = () => true
 
@@ -868,14 +880,16 @@ final class Frontend[F[_]: Effect](
       }.recoverF { case error => denyOrClose[Unit](error) }
     }
 
-  private def send(args: Any*): F[Unit] = sendWithProducer(None, () => true, false, args: _*)
+  private def send(args: Any*): F[Unit] = sendWithProducer(None, () => true, false, OutputKind.Other, args: _*)
 
-  private def sendRequest(pending: () => Boolean, args: Any*): F[Unit] = sendWithProducer(None, pending, true, args: _*)
+  private def sendRequest(pending: () => Boolean, args: Any*): F[Unit] =
+    sendWithProducer(None, pending, true, OutputKind.Other, args: _*)
 
   private def sendWithProducer(
     producer: Option[() => F[Unit]],
     pending: () => Boolean,
     rpc: Boolean,
+    kind: OutputKind,
     args: Any*
   ): F[Unit] = {
 
@@ -897,7 +911,6 @@ final class Frontend[F[_]: Effect](
       case code: Int => ControlProcedureCodes.contains(code)
       case _         => false
     }
-    val kind = if (args.headOption.contains(Procedure.ModifyDom.code)) OutputKind.PropertySet else OutputKind.Other
     sendRaw(sb.result(), kind, protectedOutput = !control, producer = producer, pending = pending, rejectIfFull = rpc)
   }
 
@@ -1008,7 +1021,19 @@ final class Frontend[F[_]: Effect](
     } yield result
 
   def setProperty(id: Id, name: String, value: Any): F[Unit] =
-    send(Procedure.ModifyDom.code, ModifyDomProcedure.SetAttr.code, id.mkString, 0, name, value, true)
+    sendWithProducer(
+      None,
+      () => true,
+      false,
+      OutputKind.PropertySet(id),
+      Procedure.ModifyDom.code,
+      ModifyDomProcedure.SetAttr.code,
+      id.mkString,
+      0,
+      name,
+      value,
+      true
+    )
 
   def evalJs(code: String): F[String] =
     for {
@@ -1027,7 +1052,7 @@ final class Frontend[F[_]: Effect](
     send(Procedure.ChangePageUrl.code, pq.mkString)
 
   private[spoonbill] def changePageUrlAuthorized(pq: PathAndQuery, producer: () => F[Unit]): F[Unit] =
-    sendWithProducer(Some(producer), () => true, false, Procedure.ChangePageUrl.code, pq.mkString)
+    sendWithProducer(Some(producer), () => true, false, OutputKind.Other, Procedure.ChangePageUrl.code, pq.mkString)
 
   def setEventCounter(id: Id, eventType: String, n: Int): F[Unit] =
     send(Procedure.SetEventCounter.code, id.mkString, eventType, n)

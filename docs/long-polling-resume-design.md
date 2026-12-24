@@ -399,8 +399,9 @@ owns does the same:
   their envelope. When the handler is selected, a revision below the one of
   the last render means the event is discarded and counted
   (`obsolete-browser-events`). A direct property set adds a revision too, but
-  it keeps the handlers, so an event from before it still runs. A revision
-  above the published one cannot come from an honest page and is refused.
+  it keeps the handlers. An event from before it is discarded only if its
+  element is the changed one, lies inside it or contains it. A revision above
+  the published one cannot come from an honest page and is refused.
 - **An event without the envelope is refused.** The selection skips its
   comparison when an event names no revision (read: `Frontend.scala`, lines
   105 to 118). So a DOM event or a custom callback that comes without the
