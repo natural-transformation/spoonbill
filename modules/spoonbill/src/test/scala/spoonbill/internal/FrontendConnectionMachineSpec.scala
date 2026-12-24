@@ -1,30 +1,74 @@
 package spoonbill.internal
 
+import avocet.Id
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 final class FrontendConnectionMachineSpec extends AnyFlatSpec with Matchers {
   import FrontendConnectionMachine.*
 
+  private val click  = Input.DomEvent(Id("1_9"))
+  private val inputs = Seq(click, Input.Callback, Input.History)
+
   "Frontend connection" should "publish one baseline and contiguous revisions only while live" in {
     canPublish(initial, false) shouldBe false
     canPublish(initial, true) shouldBe true
     val baseline = published(initial, true)
-    baseline.view shouldBe View.Published(0L)
+    baseline.view shouldBe View.Published(0L, 0L)
     canPublish(baseline, true) shouldBe false
     canPublish(baseline, false) shouldBe true
     val patch = published(baseline, false)
-    patch.view shouldBe View.Published(1L)
-    revision(initial, 0L) shouldBe Revision.Denied
-    revision(patch, -1L) shouldBe Revision.Denied
-    revision(patch, 2L) shouldBe Revision.Denied
-    revision(patch, 0L) shouldBe Revision.Obsolete
-    revision(patch, 1L) shouldBe Revision.Current
-    canPublish(patch.copy(view = View.Published(maxCounter)), false) shouldBe false
+    patch.view shouldBe View.Published(1L, 1L)
+    for (input <- inputs) withClue(input) {
+      revision(initial, 0L, input) shouldBe Revision.Denied
+      revision(patch, -1L, input) shouldBe Revision.Denied
+      revision(patch, 2L, input) shouldBe Revision.Denied
+      revision(patch, 0L, input) shouldBe Revision.Obsolete
+      revision(patch, 1L, input) shouldBe Revision.Current
+    }
+    canPublish(patch.copy(view = View.Published(maxCounter, maxCounter)), false) shouldBe false
     canPublish(close(patch), false) shouldBe false
     canPublish(replace(patch).get, false) shouldBe false
     published(close(patch), false).status shouldBe Status.Closed
-    published(published(patch, false), false).view shouldBe View.Published(3L)
+    published(published(patch, false), false).view shouldBe View.Published(3L, 3L)
+  }
+
+  it should "keep the handlers of the last render in force across direct property sets" in {
+    val render = published(published(initial, true), false)
+    val sets   = propertySet(propertySet(render, Id("1_2")), Id("1_3"))
+    sets.view shouldBe View.Published(3L, 1L, Map(Id("1_2") -> 2L, Id("1_3") -> 3L))
+    // Events on other elements, and a history change.
+    for (input <- Seq(Input.DomEvent(Id("1_4")), Input.DomEvent(Id("1_4_2")), Input.History)) withClue(input) {
+      revision(sets, 0L, input) shouldBe Revision.Obsolete
+      (1L to 3L).foreach(revision(sets, _, input) shouldBe Revision.Current)
+      revision(sets, 4L, input) shouldBe Revision.Denied
+    }
+    // The next render replaces them, for all input from before it.
+    val next = published(sets, false)
+    next.view shouldBe View.Published(4L, 4L)
+    for (input <- inputs; old <- 1L to 3L) withClue(input -> old)(revision(next, old, input) shouldBe Revision.Obsolete)
+    propertySet(initial, Id("1_2")) shouldBe initial
+  }
+
+  // Another function can take the name of a callback at any time, and no revision tells when.
+  it should "accept a custom callback of the current revision only" in {
+    val set = propertySet(propertySet(published(initial, true), Id("1_2")), Id("1_3"))
+    (0L to 1L).foreach(revision(set, _, Input.Callback) shouldBe Revision.Obsolete)
+    revision(set, 2L, Input.Callback) shouldBe Revision.Current
+    revision(set, 3L, Input.Callback) shouldBe Revision.Denied
+  }
+
+  it should "make an event obsolete when a property was set on its element, inside it or around it" in {
+    val set = propertySet(propertySet(published(initial, true), Id("1_2_3")), Id("1_5"))
+    // Set as revision 1. An event that names revision 1 or 2 was made after it.
+    def event(at: Long, target: String) = revision(set, at, Input.DomEvent(Id(target)))
+    for (target <- Seq("1_2_3", "1_2_3_1", "1_2", "1")) {
+      event(0L, target) shouldBe Revision.Obsolete
+      event(2L, target) shouldBe Revision.Current
+    }
+    event(1L, "1_2_3") shouldBe Revision.Current
+    event(1L, "1_5") shouldBe Revision.Obsolete
+    for (target <- Seq("1_2_4", "1_2_31", "1_3")) event(0L, target) shouldBe Revision.Current
   }
 
   it should "preserve replacement identity across either close ordering" in {
@@ -87,19 +131,19 @@ final class FrontendConnectionMachineSpec extends AnyFlatSpec with Matchers {
     // The accepted first render of a view of a long-polling entry is the page's
     // display 0: the page was rendered by the server, and nothing is sent.
     val first = published(initial, reset = true)
-    first.view shouldBe View.Published(0L)
-    revision(first, 0L) shouldBe Revision.Current
+    first.view shouldBe View.Published(0L, 0L)
+    revision(first, 0L, click) shouldBe Revision.Current
     val frames = (1 to 3).scanLeft(first)((state, _) => published(state, reset = false))
-    frames.map(_.view) shouldBe Vector(0L, 1L, 2L, 3L).map(View.Published(_))
+    frames.map(_.view) shouldBe Vector(0L, 1L, 2L, 3L).map(n => View.Published(n, n))
     val third = frames.last
     // A user event names the revision that the page showed.
-    revision(third, 3L) shouldBe Revision.Current
-    revision(third, 2L) shouldBe Revision.Obsolete
-    revision(third, 0L) shouldBe Revision.Obsolete
-    revision(third, 4L) shouldBe Revision.Denied
-    revision(third, -1L) shouldBe Revision.Denied
+    revision(third, 3L, click) shouldBe Revision.Current
+    revision(third, 2L, click) shouldBe Revision.Obsolete
+    revision(third, 0L, click) shouldBe Revision.Obsolete
+    revision(third, 4L, click) shouldBe Revision.Denied
+    revision(third, -1L, click) shouldBe Revision.Denied
     // Before its first render a view has no handlers to select.
-    revision(initial, 0L) shouldBe Revision.Denied
+    revision(initial, 0L, click) shouldBe Revision.Denied
   }
 
   it should "refuse browser input that names no revision, and nothing else" in {

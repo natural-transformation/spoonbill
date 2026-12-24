@@ -687,6 +687,16 @@ a `Context.ValueDecoder[T]`, and `checked(id)` decodes a boolean property.
 `access.property(id).get("value")` and `.set("value", text)` expose other
 properties. These are asynchronous browser operations; typed form submission is
 preferable when several declared fields must be captured together.
+Setting a property changes one element without a render. In releases after
+15.0.0, a DOM event that the browser sent just before still runs, unless its
+element is the changed one, lies inside it or contains it.
+
+Disabling a button through a property does not make its work run only once.
+Guarded views and unguarded pages that can resume discard older clicks on the
+button, but only after the server has published the change. Two quick clicks can
+both start before that. If work must run only once, claim it on the server in one
+atomic step, or make it safe to repeat. Reading the state first and writing it
+afterwards can race as well.
 
 `access.eventData` returns serialized event data. Use `eventDataAs[T]` with an
 application `Context.EventDataDecoder[T]` for its expected shape. Validate data
@@ -1314,8 +1324,10 @@ Inspect connection/revision metadata and completion signals without replaying
 action frames or weakening stale-view checks.
 
 A DOM event or custom callback that the browser sent before it applied a newer
-guarded patch is obsolete. Spoonbill discards it without running a handler and
-keeps the connection open. Each discard is counted in
+guarded render is obsolete. Spoonbill discards it without running a handler and
+keeps the connection open. In releases after 15.0.0, setting a property makes
+only two kinds of input obsolete: DOM events on the changed element, inside it or
+around it, and all custom callbacks. Each discard is counted in
 `Metrics.ObsoleteBrowserEvents` and logged at debug level without event data.
 The browser does not resend the event. A one-shot event, such as a `change` or a
 form submit, from that moment has no effect and must be repeated, and the
