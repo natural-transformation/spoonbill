@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Changes
+
+- **Partial transitions.** `access.maybeTransition` leaves the page alone where
+  its function is not defined. Before, it wrote the same state again: every
+  extension ran `onState`, the page rendered, and a guarded or long-polling view
+  discarded the events that were on their way. A function that returns the same
+  state is still an identity transition and requests a render.
+- **`access.maybeTransitionForce`** is new. It returns `true` after the render,
+  or `false` where the function is not defined. See
+  [transitions in the user guide](docs/user-guide.adoc#low-level-event-handlers-and-transitions).
+- An application class that implements `Context.BaseAccess` itself must add both
+  methods. In the testkit, a partial transition that is not defined records no
+  `Action.Transition`.
+
 ## 15.0.0 — 2026-12-23
 
 This major release changes how applications own page state and stop their

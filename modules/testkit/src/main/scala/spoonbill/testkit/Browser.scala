@@ -270,6 +270,16 @@ case class Browser(
       def transitionForceAsync(f: TransitionAsync[F, S]): F[Unit] =
         transitionAsync(f)
 
+      def maybeTransition(f: PartialFunction[S, S]): F[Unit] =
+        maybeTransitionForce(f).unit
+
+      // An undefined transition leaves the page alone, so it is no action.
+      def maybeTransitionForce(f: PartialFunction[S, S]): F[Boolean] =
+        Effect[F].delay(f.lift(currentState)).flatMap {
+          case Some(next) => transition(_ => next).as(true)
+          case None       => Effect[F].pure(false)
+        }
+
       def afterRender(f: Context.BaseAccess[F, S, M] => F[Unit]): F[Unit] =
         f(this)
 
