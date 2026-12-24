@@ -409,17 +409,22 @@ object Context {
      * Applies transition to current state, where `f` is defined for it.
      *
      * Elsewhere it leaves the page alone: nothing is written or rendered,
-     * `onState` does not run, and a click that is on its way stays valid.
+     * `onState` does not run, and a click that is on its way stays valid. A
+     * scoped access also leaves the page alone where the state has no such
+     * part, or cannot take the new one.
+     *
      * Where `f` returns the same state, it is an identity transition, which
-     * still requests a render. `f` runs once, behind all earlier transitions.
+     * still requests a render. `f` runs at most once, behind all earlier
+     * transitions.
      */
     def maybeTransition(f: PartialFunction[S, S]): F[Unit]
 
     /**
-     * As [[maybeTransition]], and tells whether `f` applied: `true` after the
-     * render, `false` as soon as `f` was found undefined. An earlier transition
-     * can still be rendering then. Use [[afterRender]] for work that needs its
-     * elements.
+     * As [[maybeTransition]], and tells whether this turn requested a write and
+     * a render: `true` after the render, `false` at once where it left the page
+     * alone. So `false` can also mean that `f` ran, but a scoped access could
+     * not write its result. An earlier transition can still be rendering then.
+     * Use [[afterRender]] for work that needs its elements.
      */
     def maybeTransitionForce(f: PartialFunction[S, S]): F[Boolean]
 

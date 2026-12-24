@@ -268,13 +268,16 @@ the transition was queued, not that rendering finished or the browser painted.
 `transitionForce` waits for the server-side transition/render path. Async
 variants are available for existing low-level integrations.
 
-`access.maybeTransition` takes a partial function. Where the function is not
-defined for the current state, the page is left alone: nothing is written or
-rendered, no extension runs `onState`, and an event that is on its way stays
-valid. `access.maybeTransitionForce` also tells whether the function applied.
-Its result is `true` after the render, and `false` as soon as the function was
-found undefined. An earlier transition can still be rendering then, so use
-`afterRender` for work that needs its elements.
+`access.maybeTransition` takes a partial function. In releases after 15.0.0, it
+leaves the page alone where the function is not defined for the current state:
+nothing is written or rendered, no extension runs `onState`, and an event that is
+on its way stays valid. A scoped access also leaves the page alone where the
+state has no such part, or cannot take the new one.
+
+`access.maybeTransitionForce` is new in the same releases. It returns `true`
+after the render, and `false` at once if it left the page alone. An earlier
+transition can still be rendering then, so use `afterRender` for work that needs
+its elements.
 
 [source,scala]
 ----

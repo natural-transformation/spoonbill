@@ -153,8 +153,8 @@ final class PartialTransitionSpec extends AnyWordSpec with Matchers with BeforeA
         case page if { guards.incrementAndGet(); page.count == 7 } => page.copy(count = 8)
       }
       earlier.success(Page(7, None))
-      browser.nextRevision()._2 should include("count 7")
-      browser.nextRevision()._2 should include("count 8")
+      // The writes, not the patches: a render shows the newest state, so the first patch can show 8 already.
+      Seq.fill(3)(browser.states.poll(10, TimeUnit.SECONDS).count) shouldBe Seq(0, 7, 8)
       guards.get() shouldBe 1
     }
   }
@@ -204,6 +204,22 @@ final class PartialTransitionSpec extends AnyWordSpec with Matchers with BeforeA
       get(part.maybeTransition { case value => value + "!" })
       get(browser.access.transitionForce(_.copy(count = 9)))
       browser.nextRevision()._1 shouldBe browser.connected + 3
+    }
+
+    "leave the page alone where the state cannot take the new part" in browsing { browser =>
+      val runs = new AtomicInteger()
+      val digit = browser.access.imap[Int](
+        { case page => page.count },
+        { case (page, count) if count < 10 => page.copy(count = count) }
+      )
+      get(digit.maybeTransitionForce { case 0 => 8 }) shouldBe true
+      browser.nextRevision()._1 shouldBe browser.connected + 1
+      // The function applies, but its result has no place in the page.
+      get(digit.maybeTransitionForce { case 8 => runs.incrementAndGet(); 10 }) shouldBe false
+      get(digit.maybeTransition { case 8 => runs.incrementAndGet(); 10 })
+      get(browser.access.transitionForce(_.copy(part = None)))
+      browser.nextRevision()._1 shouldBe browser.connected + 2
+      runs.get() shouldBe 2
     }
   }
 }

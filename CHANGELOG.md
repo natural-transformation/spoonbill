@@ -11,10 +11,14 @@
   that returns the same state is still an identity transition and requests a
   render.
 - **`access.maybeTransitionForce`** is new. It returns `true` after the render,
-  or `false` where the function is not defined. See
+  or `false` at once if it left the page alone: where the function is not
+  defined, and where the state of a scoped access has no such part or cannot
+  take the new one. See
   [transitions in the user guide](docs/user-guide.adoc#low-level-event-handlers-and-transitions).
-- An application class that implements `Context.BaseAccess` itself must add both
-  methods. In the testkit, a partial transition that is not defined records no
+- **Breaking for custom access classes.** A class that implements
+  `Context.BaseAccess` itself must add both methods and be recompiled. Code that
+  only calls `maybeTransition` needs no change.
+- In the testkit, a partial transition that leaves the state alone records no
   `Action.Transition`.
 
 ## 15.0.0 — 2026-12-23
