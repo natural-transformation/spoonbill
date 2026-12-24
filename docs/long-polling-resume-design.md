@@ -396,10 +396,11 @@ owns does the same:
   from a saved render context in development mode. The trial missed the
   third, and one spec showed it.
 - **A DOM event and a custom callback carry the revision of the page** in
-  their envelope. When the handler is selected, a revision below the
-  published one means the event is discarded and counted
-  (`obsolete-browser-events`); a revision above it cannot come from an honest
-  page and is refused.
+  their envelope. When the handler is selected, a revision below the one of
+  the last render means the event is discarded and counted
+  (`obsolete-browser-events`). A direct property set adds a revision too, but
+  it keeps the handlers, so an event from before it still runs. A revision
+  above the published one cannot come from an honest page and is refused.
 - **An event without the envelope is refused.** The selection skips its
   comparison when an event names no revision (read: `Frontend.scala`, lines
   105 to 118). So a DOM event or a custom callback that comes without the

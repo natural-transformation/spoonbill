@@ -1,5 +1,6 @@
 package spoonbill.internal
 
+import avocet.Id
 import java.util.UUID
 import java.util.concurrent.{ConcurrentLinkedQueue, Executors, TimeoutException, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
@@ -203,6 +204,40 @@ class ObsoleteBrowserEventSpec extends AsyncFlatSpec with Matchers {
       failure shouldBe a[SessionAccessDenied]
       invoked.get() shouldBe false
       ended shouldBe None
+    })
+  }
+
+  // The property set is a newer revision, but the handlers are still the ones that the event was made for.
+  "A direct property set" should "keep events, callbacks and history changes from before it current until the next render" in {
+    val incoming = Queue[Future, String]()
+    val frontend = browser(incoming)
+    val ran      = new ConcurrentLinkedQueue[String]()
+    val called   = Promise[Unit]()
+    def record(what: String): Future[Unit] = Future.successful { ran.add(what); () }
+    bounded(for {
+      _ <- frontend.registerCustomCallback("counter")(value => record(value).map(_ => { called.trySuccess(()); () }))
+      _ <- frontend.resetDomChangesAuthorized(_ => (), () => Future.unit)
+      _ <- frontend.outgoingMessages.pull()
+      _ <- frontend.setProperty(Id("1"), "title", "one")
+      _ <- frontend.setProperty(Id("1"), "title", "two")
+      _ <- frontend.outgoingMessages.pull()
+      _ <- frontend.outgoingMessages.pull()
+      _ <- frontend.runBrowserAction(record("event"), Some(0L), 0L)
+      _ <- incoming.enqueue(s"""[7,"$connection:0:1:counter:callback"]""")
+      _ <- called.future
+      _ <- frontend.runUserAction(record("history"), Some(0L))
+      // The next render replaces the handlers. Then nothing from before it runs.
+      _         <- frontend.performDomChangesAuthorized(_ => (), () => Future.unit)
+      patch     <- frontend.outgoingMessages.pull()
+      _         <- frontend.runBrowserAction(record("too late"), Some(2L), 0L)
+      _         <- frontend.runBrowserAction(record("current"), Some(3L), 0L)
+      _         <- incoming.enqueue("[6]")
+      heartbeat <- frontend.outgoingMessages.pull()
+      _         <- frontend.close()
+    } yield {
+      patch.getOrElse(fail("No patch")) should startWith(s"""[20,"$connection","2","3",""")
+      ran.asScala.toVector shouldBe Vector("event", "callback", "history", "current")
+      heartbeat shouldBe Some("[16]")
     })
   }
 }

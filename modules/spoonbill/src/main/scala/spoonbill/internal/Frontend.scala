@@ -752,7 +752,7 @@ final class Frontend[F[_]: Effect](
     resetView: Boolean,
     onPublished: () => Unit
   ): F[Unit] =
-    if (recoversView && kind == OutputKind.DomMutation)
+    if (recoversView && kind.changesPage)
       Effect[F].delay {
         // Reserve the revision and publish in one critical section *after* the
         // asynchronous authorization checks. Concurrent producers cannot reorder
@@ -766,7 +766,7 @@ final class Frontend[F[_]: Effect](
             s"""[19,"${epoch.toLong}","$actionConnectionId","0",$str]"""
           } else {
             val previous = connection.view match {
-              case Connection.View.Published(value) => value
+              case Connection.View.Published(value, _) => value
               case _ => throw new SessionAccessDenied
             }
             s"""[20,"$actionConnectionId","$previous","${previous + 1L}",$str]"""
@@ -774,7 +774,7 @@ final class Frontend[F[_]: Effect](
           if (!outgoingQueue.offerUnsafe(MessageOutgoing(frame, producer, pending, FrameKind.Dom))) throw new SessionAccessDenied
           // offerUnsafe may resume a consumer inline, including a recursive
           // close. Publish only the view onto the latest connection state.
-          advanceConnection(Connection.published(_, resetView))
+          advanceConnection(published(kind, resetView))
           onPublished()
           ()
         }
@@ -787,19 +787,19 @@ final class Frontend[F[_]: Effect](
     else {
       // A DOM frame of a view that resumes is one more revision. It is
       // counted and its handlers are stored in the step that offers it.
-      val counted = resumes && kind == OutputKind.DomMutation
+      val counted = resumes && kind.changesPage
       def offer(): F[Unit] = Effect[F].delay {
         renderPublication.synchronized {
           if (
             Connection.closed(connection) ||
             (producer.nonEmpty && Connection.reloading(connection)) ||
-            (kind == OutputKind.DomMutation && Connection.replacing(connection)) ||
+            (kind.changesPage && Connection.replacing(connection)) ||
             (counted && !Connection.canPublish(connection, reset = false))
           )
             throw new SessionAccessDenied
           if (!pending()) true
           else if (outgoingQueue.offerUnsafe(MessageOutgoing(str, producer, pending, frameKind(kind, rejectIfFull)))) {
-            if (counted) advanceConnection(Connection.published(_, reset = false))
+            if (counted) advanceConnection(published(kind, reset = false))
             onPublished()
             true
           }
@@ -813,13 +813,20 @@ final class Frontend[F[_]: Effect](
       offer()
     }
 
-  private enum OutputKind { case DomMutation, Other }
+  /** A render and a direct property set both change the page. Only a render brings new handlers. */
+  private enum OutputKind {
+    case Render, PropertySet, Other
+    def changesPage: Boolean = this != Other
+  }
+
+  private def published(kind: OutputKind, reset: Boolean): Connection.State => Connection.State =
+    if (kind == OutputKind.PropertySet) Connection.propertySet else Connection.published(_, reset)
 
   private val alwaysAwaited: () => Boolean = () => true
 
   /** A request that waits for an answer is a command; it is rejected, not held, when the queue is full. */
   private def frameKind(kind: OutputKind, rejectIfFull: Boolean): FrameKind =
-    if (kind == OutputKind.DomMutation) FrameKind.Dom
+    if (kind.changesPage) FrameKind.Dom
     else if (rejectIfFull) FrameKind.Command
     else FrameKind.Other
 
@@ -890,7 +897,7 @@ final class Frontend[F[_]: Effect](
       case code: Int => ControlProcedureCodes.contains(code)
       case _         => false
     }
-    val kind = if (args.headOption.contains(Procedure.ModifyDom.code)) OutputKind.DomMutation else OutputKind.Other
+    val kind = if (args.headOption.contains(Procedure.ModifyDom.code)) OutputKind.PropertySet else OutputKind.Other
     sendRaw(sb.result(), kind, protectedOutput = !control, producer = producer, pending = pending, rejectIfFull = rpc)
   }
 
@@ -1119,7 +1126,7 @@ final class Frontend[F[_]: Effect](
       _ <- sensitiveRuntime.revalidateActive()
       // Switch to blocking context if rendering is slow
       result <- if (avgDiffTime.get() > HeavyRenderThresholdNanos) Effect[F].blocking(diff) else Effect[F].delay(diff)
-      _      <- sendRaw(result, OutputKind.DomMutation, producer = producer, resetView = reset, onPublished = onPublished)
+      _      <- sendRaw(result, OutputKind.Render, producer = producer, resetView = reset, onPublished = onPublished)
     } yield ()
   }
 
@@ -1364,15 +1371,15 @@ object Frontend {
       with scala.util.control.NoStackTrace
 
   /**
-   * A browser event stamped with a revision older than the published view. It
-   * is discarded, never rebound to the newer DOM. It is distinct from a future
+   * A browser event stamped with a revision older than the last render. It is
+   * discarded, never rebound to the newer DOM. It is distinct from a future
    * or invalid revision and from failed authorization, which close.
    */
   private[spoonbill] case object ObsoleteBrowserEvent
       extends RuntimeException("Obsolete browser event")
       with scala.util.control.NoStackTrace
 
-  /** How a revision older than the published view is handled. */
+  /** How a revision older than the last render is handled. */
   private enum ObsoleteRevision {
 
     /** Deny and close: history and programmatic transitions stay strict. */

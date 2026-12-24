@@ -5,9 +5,16 @@ package spoonbill.internal
  * checks retain their existing interpreter monitor and effect boundaries.
  */
 private[internal] object FrontendConnectionMachine {
-  enum Status   { case Live, Reloading, Replacing, Closed, ClosedReplacing }
-  enum View     { case Unpublished; case Published(revision: Long) }
-  enum Revision { case Current, Obsolete, Denied                   }
+  enum Status { case Live, Reloading, Replacing, Closed, ClosedReplacing }
+
+  /**
+   * What the page shows. `handlers` is the revision of the last render, which
+   * brought the handlers in force. A direct property set adds a revision and
+   * keeps them.
+   */
+  enum View     { case Unpublished; case Published(revision: Long, handlers: Long) }
+  enum Revision { case Current, Obsolete, Denied                                   }
+
   /**
    * @param retired
    *   an unguarded view whose route failed: it starts no callback, timer or
@@ -55,11 +62,12 @@ private[internal] object FrontendConnectionMachine {
     case _             => None
   }
 
+  /** An event is current as long as the handlers that it was made for are in force. */
   def revision(state: State, expected: Long): Revision = state.view match {
-    case View.Unpublished                                           => Revision.Denied
-    case View.Published(value) if expected < 0L || expected > value => Revision.Denied
-    case View.Published(value) if expected < value                  => Revision.Obsolete
-    case _                                                          => Revision.Current
+    case View.Unpublished                                              => Revision.Denied
+    case View.Published(value, _) if expected < 0L || expected > value => Revision.Denied
+    case View.Published(_, handlers) if expected < handlers            => Revision.Obsolete
+    case _                                                             => Revision.Current
   }
 
   /**
@@ -95,9 +103,9 @@ private[internal] object FrontendConnectionMachine {
     if (!live(state)) false
     else
       (state.view, reset) match {
-        case (View.Unpublished, true)          => true
-        case (View.Published(previous), false) => previous < maxCounter
-        case _                                 => false
+        case (View.Unpublished, true)             => true
+        case (View.Published(previous, _), false) => previous < maxCounter
+        case _                                    => false
       }
 
   /**
@@ -105,9 +113,17 @@ private[internal] object FrontendConnectionMachine {
    * the latest state, preserving closure, fences and any reentrant revision.
    */
   def published(state: State, reset: Boolean): State = state.view match {
-    case View.Unpublished           => state.copy(view = View.Published(if (reset) 0L else 1L))
-    case View.Published(_) if reset => state
-    case View.Published(value)      => state.copy(view = View.Published(value + 1L))
+    case View.Unpublished              => rendered(state, if (reset) 0L else 1L)
+    case View.Published(_, _) if reset => state
+    case View.Published(value, _)      => rendered(state, value + 1L)
+  }
+
+  private def rendered(state: State, revision: Long): State = state.copy(view = View.Published(revision, revision))
+
+  /** As [[published]], for a direct property set: one more revision with the same handlers. */
+  def propertySet(state: State): State = state.view match {
+    case View.Unpublished                => state
+    case View.Published(value, handlers) => state.copy(view = View.Published(value + 1L, handlers))
   }
 
   def navigate(state: State): State = state.copy(navigation = state.navigation + 1L)

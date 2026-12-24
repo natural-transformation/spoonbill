@@ -196,6 +196,24 @@ class ResumingViewSpec extends AnyFlatSpec with Matchers {
     } finally view.close()
   }
 
+  it should "run a click from before a direct property set, until the next render" in {
+    val view = new View
+    view.start()
+    try {
+      result(view.frontend.setProperty(Id.TopLevel, "title", "set"))
+      view.worker.drain()
+      view.click(revision = 0L)
+      view.ran shouldBe Vector("stage 0")
+      // The render is revision 2. The page shows the property set, revision 1.
+      view.change(1)
+      view.click(revision = 1L, counter = 1)
+      view.ran shouldBe Vector("stage 0")
+      view.reports.discarded shouldBe 1
+      view.click(revision = 2L, counter = 1)
+      view.ran shouldBe Vector("stage 0", "stage 1")
+    } finally view.close()
+  }
+
   it should "discard a custom callback of an older revision, and run one of the current revision" in {
     val view = new View
     view.start()

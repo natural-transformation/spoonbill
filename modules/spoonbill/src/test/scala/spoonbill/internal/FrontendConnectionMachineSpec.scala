@@ -10,21 +10,35 @@ final class FrontendConnectionMachineSpec extends AnyFlatSpec with Matchers {
     canPublish(initial, false) shouldBe false
     canPublish(initial, true) shouldBe true
     val baseline = published(initial, true)
-    baseline.view shouldBe View.Published(0L)
+    baseline.view shouldBe View.Published(0L, 0L)
     canPublish(baseline, true) shouldBe false
     canPublish(baseline, false) shouldBe true
     val patch = published(baseline, false)
-    patch.view shouldBe View.Published(1L)
+    patch.view shouldBe View.Published(1L, 1L)
     revision(initial, 0L) shouldBe Revision.Denied
     revision(patch, -1L) shouldBe Revision.Denied
     revision(patch, 2L) shouldBe Revision.Denied
     revision(patch, 0L) shouldBe Revision.Obsolete
     revision(patch, 1L) shouldBe Revision.Current
-    canPublish(patch.copy(view = View.Published(maxCounter)), false) shouldBe false
+    canPublish(patch.copy(view = View.Published(maxCounter, maxCounter)), false) shouldBe false
     canPublish(close(patch), false) shouldBe false
     canPublish(replace(patch).get, false) shouldBe false
     published(close(patch), false).status shouldBe Status.Closed
-    published(published(patch, false), false).view shouldBe View.Published(3L)
+    published(published(patch, false), false).view shouldBe View.Published(3L, 3L)
+  }
+
+  it should "keep the handlers of the last render in force across direct property sets" in {
+    val render = published(published(initial, true), false)
+    val sets   = propertySet(propertySet(render))
+    sets.view shouldBe View.Published(3L, 1L)
+    revision(sets, 0L) shouldBe Revision.Obsolete
+    (1L to 3L).foreach(revision(sets, _) shouldBe Revision.Current)
+    revision(sets, 4L) shouldBe Revision.Denied
+    // The next render replaces them, for every event that was made before it.
+    val next = published(sets, false)
+    next.view shouldBe View.Published(4L, 4L)
+    (1L to 3L).foreach(revision(next, _) shouldBe Revision.Obsolete)
+    propertySet(initial) shouldBe initial
   }
 
   it should "preserve replacement identity across either close ordering" in {
@@ -87,10 +101,10 @@ final class FrontendConnectionMachineSpec extends AnyFlatSpec with Matchers {
     // The accepted first render of a view of a long-polling entry is the page's
     // display 0: the page was rendered by the server, and nothing is sent.
     val first = published(initial, reset = true)
-    first.view shouldBe View.Published(0L)
+    first.view shouldBe View.Published(0L, 0L)
     revision(first, 0L) shouldBe Revision.Current
     val frames = (1 to 3).scanLeft(first)((state, _) => published(state, reset = false))
-    frames.map(_.view) shouldBe Vector(0L, 1L, 2L, 3L).map(View.Published(_))
+    frames.map(_.view) shouldBe Vector(0L, 1L, 2L, 3L).map(n => View.Published(n, n))
     val third = frames.last
     // A user event names the revision that the page showed.
     revision(third, 3L) shouldBe Revision.Current
