@@ -16,6 +16,24 @@ class BrowserSpec extends AsyncFlatSpec with Matchers {
       }
   }
 
+  it should "record a partial transition only where it is defined" in {
+    Browser()
+      .access[Future, String, Boolean](
+        "hello",
+        access =>
+          for {
+            _     <- access.maybeTransition { case "bye" => "never" }
+            miss  <- access.maybeTransitionForce { case "bye" => "never" }
+            _     <- access.publish(miss)
+            hit   <- access.maybeTransitionForce { case "hello" => "hello world" }
+            _     <- access.publish(hit)
+          } yield ()
+      )
+      .map { actions =>
+        actions shouldEqual List(Action.Publish(false), Action.Transition("hello world"), Action.Publish(true))
+      }
+  }
+
   it should "emulate property set" in {
     val e1 = new ElementId(Some("e1"))
     Browser()

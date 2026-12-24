@@ -265,11 +265,30 @@ See {code}modules/spoonbill/src/main/scala/spoonbill/Context.scala[Context].
 
 `access.transition(reduce)` enqueues a state transformation. Its completion means
 the transition was queued, not that rendering finished or the browser painted.
-`transitionForce` waits for the server-side transition/render path. Async and
-partial-transition variants are available for existing low-level integrations;
-version 7 does not change their semantics.
+`transitionForce` waits for the server-side transition/render path. Async
+variants are available for existing low-level integrations.
 
-A low-level identity transition still requests work. For typed actions, use the
+`access.maybeTransition` takes a partial function. In releases after 15.0.0, it
+leaves the page alone where the function is not defined for the current state:
+nothing is written or rendered, no extension runs `onState`, and an event that is
+on its way stays valid. A scoped access also leaves the page alone where the
+state has no such part, or cannot take the new one.
+
+`access.maybeTransitionForce` is new in the same releases. It returns `true`
+after the render, and `false` at once if it left the page alone. An earlier
+transition can still be rendering then, so use `afterRender` for work that needs
+its elements.
+
+[source,scala]
+----
+// A result that arrives after the user has moved on changes nothing.
+access.maybeTransition {
+  case page: Page.Search if page.query == query => page.copy(results = found)
+}
+----
+
+A low-level identity transition still requests work, also one that a partial
+function returns. For typed actions, use the
 explicit update descriptions in <<state-updates>>. Do not use `afterRender` to
 wait for a no-update action: it internally requests a forced identity transition.
 
