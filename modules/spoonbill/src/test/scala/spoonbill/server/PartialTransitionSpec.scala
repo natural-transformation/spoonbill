@@ -62,8 +62,9 @@ final class PartialTransitionSpec extends AnyWordSpec with Matchers with BeforeA
     private val frames = new LinkedBlockingQueue[String]()
     val states         = new LinkedBlockingQueue[Page]()
     // The render of a page with a negative count waits for this.
-    val rendering      = new CountDownLatch(1)
-    private val opened = Promise[Access]()
+    val rendering         = new CountDownLatch(1)
+    private val opened    = Promise[Access]()
+    private val destroyed = Promise[Unit]()
     private val service = spoonbillService[Future, Page, String](
       SpoonbillServiceConfig(
         stateLoader = StateLoader.default(Page(0, Some("part"))),
@@ -83,7 +84,10 @@ final class PartialTransitionSpec extends AnyWordSpec with Matchers with BeforeA
         },
         extensions = List(Extension.pure[Future, Page, String]("the access of the test") { access =>
           opened.success(access)
-          Extension.Handlers[Future, Page, String](onState = page => { states.add(page); Future.unit })
+          Extension.Handlers[Future, Page, String](
+            onState = page => { states.add(page); Future.unit },
+            onDestroy = _ => { destroyed.trySuccess(()); Future.unit }
+          )
         })
       )
     )
@@ -120,7 +124,9 @@ final class PartialTransitionSpec extends AnyWordSpec with Matchers with BeforeA
 
     /** The revision after connecting, which writes the state once. */
     val connected: Int = nextRevision()._1
-    def close(): Unit  = { service.close(); get(service.termination); () }
+
+    /** Returns once the view is gone. A view stops its components before it destroys its extensions. */
+    def close(): Unit = { service.close(); get(destroyed.future.flatMap(_ => service.termination)) }
   }
 
   private def browsing(test: Browser => Any): Unit = {
