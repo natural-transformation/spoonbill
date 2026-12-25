@@ -81,24 +81,25 @@ private[internal] object FrontendConnectionMachine {
   }
 
   /**
-   * Compares the revision that a message names with the oldest one that is
-   * still good for it. A property set replaces no handler. Still, it makes an
-   * older DOM event obsolete if it is on the event's target, inside it or
-   * around it. So once a set that disables a button is published, older clicks
-   * on the button select no handler. That is no lock: two clicks can both
-   * select theirs before it is published.
+   * Only a DOM event between the last render and the latest revision needs
+   * to inspect property sets. A newer set on the target, an ancestor or a
+   * descendant makes the event obsolete. Disabling a button therefore stops
+   * older clicks only if the set is published before handler selection.
    */
   def revision(state: State, expected: Long, input: Input): Revision = state.view match {
-    case View.Unpublished                                                 => Revision.Denied
-    case View.Published(value, _, _) if expected < 0L || expected > value => Revision.Denied
+    case View.Unpublished => Revision.Denied
     case View.Published(value, handlers, sets) =>
-      val oldest = input match {
-        case Input.DomEvent(target) =>
-          sets.collect { case (id, at) if related(id, target) => at }.foldLeft(handlers)(_ max _)
-        case Input.Callback => value
-        case Input.History  => handlers
-      }
-      if (expected < oldest) Revision.Obsolete else Revision.Current
+      if (expected < 0L || expected > value) Revision.Denied
+      else if (expected == value) Revision.Current
+      else if (expected < handlers) Revision.Obsolete
+      else
+        input match {
+          case Input.Callback => Revision.Obsolete
+          case Input.History  => Revision.Current
+          case Input.DomEvent(target) =>
+            if (sets.exists((id, at) => at > expected && related(id, target))) Revision.Obsolete
+            else Revision.Current
+        }
   }
 
   /** Whether one element is the other, or lies inside it. */

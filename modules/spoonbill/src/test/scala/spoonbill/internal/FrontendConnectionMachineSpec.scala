@@ -71,6 +71,28 @@ final class FrontendConnectionMachineSpec extends AnyFlatSpec with Matchers {
     for (target <- Seq("1_2_4", "1_2_31", "1_3")) event(0L, target) shouldBe Revision.Current
   }
 
+  it should "inspect property sets only until a newer related change rules out the click" in {
+    // The target has a changed ancestor and descendant, then an unrelated sibling changes.
+    val changes = scala.collection.immutable.ListMap(Id("1_2") -> 2L, Id("1_2_3_4") -> 3L, Id("1_2_5") -> 4L)
+    var visited = 0
+    val observed = new scala.collection.immutable.AbstractMap[Id, Long] {
+      def get(key: Id): Option[Long] = changes.get(key)
+      def removed(key: Id): Map[Id, Long] = changes.removed(key)
+      def updated[V >: Long](key: Id, value: V): Map[Id, V] = changes.updated(key, value)
+      def iterator: Iterator[(Id, Long)] = changes.iterator.map { entry => visited += 1; entry }
+    }
+    val state = initial.copy(view = View.Published(4L, 1L, observed))
+    val event = Input.DomEvent(Id("1_2_3"))
+
+    revision(state, 4L, event) shouldBe Revision.Current
+    revision(state, 0L, event) shouldBe Revision.Obsolete
+    visited shouldBe 0
+    revision(state, 1L, event) shouldBe Revision.Obsolete
+    visited shouldBe 1
+    revision(state, 2L, event) shouldBe Revision.Obsolete
+    revision(state, 3L, event) shouldBe Revision.Current
+  }
+
   it should "preserve replacement identity across either close ordering" in {
     val replacement = replace(initial).get
     live(replacement) shouldBe false

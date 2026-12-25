@@ -215,7 +215,7 @@ class ResumingViewSpec extends AnyFlatSpec with Matchers {
     } finally view.close()
   }
 
-  // A handler can block a double click by disabling its button first: this view runs its events side by side.
+  // The disable has already been published when the view selects the handler.
   it should "discard a click from before a property was set on the clicked button" in {
     val view = new View
     view.start()

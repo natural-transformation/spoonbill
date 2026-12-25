@@ -687,16 +687,18 @@ a `Context.ValueDecoder[T]`, and `checked(id)` decodes a boolean property.
 `access.property(id).get("value")` and `.set("value", text)` expose other
 properties. These are asynchronous browser operations; typed form submission is
 preferable when several declared fields must be captured together.
-Setting a property changes one element without a render. In releases after
-15.0.0, a DOM event that the browser sent just before still runs, unless its
-element is the changed one, lies inside it or contains it.
 
-Disabling a button through a property does not make its work run only once.
-Guarded views and unguarded pages that can resume discard older clicks on the
-button, but only after the server has published the change. Two quick clicks can
-both start before that. If work must run only once, claim it on the server in one
-atomic step, or make it safe to repeat. Reading the state first and writing it
-afterwards can race as well.
+In releases after 15.0.0, setting a property leaves unrelated DOM events
+current. On views that check revisions, a property change makes an older DOM
+event obsolete only when it affects the target, an ancestor or a descendant.
+For example, updating a page title leaves a click on a separate button current.
+
+Once the server publishes `disabled` on a button, it discards older clicks
+on the button or its children that still await handler selection. Two quick
+clicks can both start before that. Showing a separate overlay leaves those
+clicks current. Even in a guarded view, the button's icon and label can have
+separate event counters. If work must run only once, claim it on the server
+in one atomic step or make it safe to repeat.
 
 `access.eventData` returns serialized event data. Use `eventDataAs[T]` with an
 application `Context.EventDataDecoder[T]` for its expected shape. Validate data
