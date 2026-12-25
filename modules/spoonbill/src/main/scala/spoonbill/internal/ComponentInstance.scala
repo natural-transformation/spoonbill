@@ -562,7 +562,10 @@ final class ComponentInstance[
     enqueueTurn(prepareTransition(transition))
 
   private def enqueueTurn(prepare: => F[Option[CS]]): F[Unit] =
-    pendingEffects.enqueue(new ComponentLaneEntry(() => ownedTurn(prepare)))
+    Effect[F].delayAsync {
+      // Each entry can be claimed only once. A lazy effect can run many times.
+      pendingEffects.enqueue(new ComponentLaneEntry(() => ownedTurn(prepare)))
+    }
 
   private def applyTransitionForce(transition: TransitionAsync[F, CS]): F[Unit] = Effect[F].promiseF[Unit] { cb =>
     forceTurn(prepareTransition(transition), cb)

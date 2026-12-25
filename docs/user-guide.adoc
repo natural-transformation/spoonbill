@@ -288,11 +288,15 @@ access.maybeTransition {
 }
 ----
 
-A matched transition that returns the same state still requests a render.
-If you relied on 15.0.0 rendering for an unmatched case, add an explicit
-`case state => state` fallback. For typed actions, use the explicit update
-descriptions in <<state-updates>>. Calling `afterRender` requests a forced
-identity transition, so avoid it for actions that should skip rendering.
+A matched identity transition still requests a render. If you relied on
+15.0.0 rendering for an unmatched case, add a `case state => state` fallback.
+With scoped access, the focus must exist and its setter must accept the value.
+To render even when the focus is missing or unwritable, request an identity
+transition on the outer access.
+
+For typed actions, use the explicit update descriptions in <<state-updates>>.
+Calling `afterRender` requests a forced identity transition, so avoid it for
+actions that should skip rendering.
 
 When upgrading a custom `Context.BaseAccess` implementation, add both partial
 transition methods and recompile. Wrappers can delegate both calls to the

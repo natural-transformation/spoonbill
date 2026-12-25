@@ -7,6 +7,7 @@
 - **Partial transitions.** An unmatched `access.maybeTransition` now skips the
   write, the `onState` notification and the render. This keeps events in transit
   valid. To request a render even on a miss, add `case state => state`.
+  A scoped fallback requires a present, writable focus.
 - **`access.maybeTransitionForce`** returns `true` after the server render or
   `false` as soon as the update is skipped. A missing focus or a scoped setter
   that rejects the result also skips the update. See
@@ -16,6 +17,9 @@
   only calls `maybeTransition` needs no change.
 - In the testkit, a skipped update records no `Action.Transition`. A matched
   identity still records one.
+- **Reusing a transition.** Running the same lazy effect returned by
+  `transition`, `transitionAsync` or `maybeTransition` now enqueues a fresh
+  turn each time. Previously, only the first execution ran the update.
 
 ## 15.0.0 — 2026-12-23
 
