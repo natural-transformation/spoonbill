@@ -34,6 +34,25 @@ class BrowserSpec extends AsyncFlatSpec with Matchers {
       }
   }
 
+  it should "record a matched identity even when a scoped write was just rejected" in {
+    Browser()
+      .access[Future, Int, Boolean](
+        8,
+        access => {
+          val digit = access.imap[Int]({ case n => n }, { case (_, n) if n < 10 => n })
+          for {
+            rejected <- digit.maybeTransitionForce { case 8 => 10 }
+            _        <- access.publish(rejected)
+            identity <- digit.maybeTransitionForce { case n => n }
+            _        <- access.publish(identity)
+          } yield ()
+        }
+      )
+      .map { actions =>
+        actions shouldEqual List(Action.Publish(false), Action.Transition(8), Action.Publish(true))
+      }
+  }
+
   it should "emulate property set" in {
     val e1 = new ElementId(Some("e1"))
     Browser()

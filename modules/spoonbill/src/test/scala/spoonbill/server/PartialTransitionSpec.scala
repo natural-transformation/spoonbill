@@ -133,6 +133,48 @@ final class PartialTransitionSpec extends AnyWordSpec with Matchers with BeforeA
     finally browser.close()
   }
 
+  /** Take the place of the render loop so the test decides when the render finishes. */
+  private def finishRender(complete: ComponentInstance.PartialTurn => Unit): Boolean = {
+    given Reporter = Reporter.PrintReporter
+    val component = new Component[Future, Page, Unit, String](Page(0, None)) {
+      def render(parameters: Unit, page: Page): context.Node = p("never rendered")
+    }
+    val frontend = new Frontend[Future](Queue[Future, String]().stream, None)
+    val renders  = Queue[Future, (Id, Any, Option[Effect.Promise[Unit]])]()
+    val instance = new ComponentInstance[Future, Page, String, Page, Unit, String](
+      Id.TopLevel,
+      Qsid.of("partial", "transition"),
+      frontend,
+      new EventRegistry(frontend),
+      StateManager.cached[Future](),
+      component,
+      renders,
+      (context, _) => context,
+      new Scheduler[Future],
+      Reporter.PrintReporter,
+      PartialFunction.empty
+    )
+    val worker = get(instance.initialize())
+    try {
+      val access = instance.browserAccess
+      val update = access.maybeTransitionForce { case page => page.copy(count = 1) }
+      // The next turn can answer only after the update has queued its render.
+      get(access.maybeTransitionForce { case page if page.count == 0 => page }) shouldBe false
+      update.isCompleted shouldBe false
+      get(renders.dequeueAll()) match {
+        case Seq((_, _, Some(turn: ComponentInstance.PartialTurn))) => complete(turn)
+        case _ => fail("Expected one render for the partial transition")
+      }
+      get(update)
+    } finally {
+      get(frontend.close())
+      get(instance.destroy())
+      get(worker.join())
+      get(renders.close())
+      get(renders.dequeueAll()).foreach(_._3.foreach(_(Left(new SessionAccessDenied))))
+    }
+  }
+
   "maybeTransition" should {
     "leave the page alone where the function is not defined" in browsing { browser =>
       for (_ <- 1 to 3) get(browser.access.maybeTransition { case page if page.count > 0 => page })
@@ -172,30 +214,13 @@ final class PartialTransitionSpec extends AnyWordSpec with Matchers with BeforeA
       change should include("count 1")
     }
 
-    "not wait for the render of an earlier transition when it leaves the page alone" in {
-      // Nobody reads the render queue of this component, so no render ends.
-      given Reporter = Reporter.PrintReporter
-      val component = new Component[Future, Page, Unit, String](Page(0, None)) {
-        def render(parameters: Unit, page: Page): context.Node = p("never rendered")
-      }
-      val frontend = new Frontend[Future](Queue[Future, String]().stream, None)
-      val instance = new ComponentInstance[Future, Page, String, Page, Unit, String](
-        Id.TopLevel,
-        Qsid.of("partial", "transition"),
-        frontend,
-        new EventRegistry(frontend),
-        StateManager.cached[Future](),
-        component,
-        Queue[Future, (Id, Any, Option[Effect.Promise[Unit]])](),
-        (context, _) => context,
-        new Scheduler[Future],
-        Reporter.PrintReporter,
-        PartialFunction.empty
-      )
-      get(instance.initialize())
-      val earlier = instance.browserAccess.transitionForce(_.copy(count = 1))
-      get(instance.browserAccess.maybeTransitionForce { case page if page.count == 0 => page }) shouldBe false
-      earlier.isCompleted shouldBe false
+    "finish a skipped turn immediately while the preceding update waits for publication" in {
+      finishRender(_.rendered()) shouldBe true
+    }
+
+    "propagate a render failure to the caller" in {
+      val failure = new IllegalStateException("render failed")
+      the[IllegalStateException] thrownBy finishRender(_(Left(failure))) shouldBe failure
     }
 
     "fail with what the function throws, and write nothing" in browsing { browser =>
