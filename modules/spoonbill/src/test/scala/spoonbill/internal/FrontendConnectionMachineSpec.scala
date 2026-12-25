@@ -84,6 +84,11 @@ final class FrontendConnectionMachineSpec extends AnyFlatSpec with Matchers {
     val state = initial.copy(view = View.Published(4L, 1L, observed))
     val event = Input.DomEvent(Id("1_2_3"))
 
+    // Admission checks only the published range before authorization, even for an obsolete click.
+    inBounds(initial, 0L) shouldBe false
+    inBounds(state, -1L) shouldBe false
+    (0L to 4L).foreach(at => inBounds(state, at) shouldBe true)
+    inBounds(state, 5L) shouldBe false
     revision(state, 4L, event) shouldBe Revision.Current
     revision(state, 0L, event) shouldBe Revision.Obsolete
     visited shouldBe 0

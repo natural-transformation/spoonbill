@@ -80,6 +80,12 @@ private[internal] object FrontendConnectionMachine {
     case _             => None
   }
 
+  /** Before authorization we only need to know whether the view published this revision. */
+  def inBounds(state: State, expected: Long): Boolean = state.view match {
+    case View.Unpublished            => false
+    case View.Published(value, _, _) => expected >= 0L && expected <= value
+  }
+
   /**
    * Only a DOM event between the last render and the latest revision needs
    * to inspect property sets. A newer set on the target, an ancestor or a
@@ -87,10 +93,8 @@ private[internal] object FrontendConnectionMachine {
    * older clicks only if the set is published before handler selection.
    */
   def revision(state: State, expected: Long, input: Input): Revision = state.view match {
-    case View.Unpublished => Revision.Denied
-    case View.Published(value, handlers, sets) =>
-      if (expected < 0L || expected > value) Revision.Denied
-      else if (expected == value) Revision.Current
+    case View.Published(value, handlers, sets) if inBounds(state, expected) =>
+      if (expected == value) Revision.Current
       else if (expected < handlers) Revision.Obsolete
       else
         input match {
@@ -100,6 +104,7 @@ private[internal] object FrontendConnectionMachine {
             if (sets.exists((id, at) => at > expected && related(id, target))) Revision.Obsolete
             else Revision.Current
         }
+    case _ => Revision.Denied
   }
 
   /** Whether one element is the other, or lies inside it. */

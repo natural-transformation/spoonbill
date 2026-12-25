@@ -156,6 +156,33 @@ class ObsoleteBrowserEventSpec extends AsyncFlatSpec with Matchers {
     })
   }
 
+  it should "authorize an obsolete DOM click but reject a future revision before authorization" in {
+    val checks   = new AtomicInteger()
+    val invoked  = new AtomicBoolean(false)
+    val frontend = browser(Queue[Future, String](), () => { checks.incrementAndGet(); Future.unit })
+    val button   = Id("1_2")
+    def click(at: Long): Future[Unit] =
+      frontend.runBrowserAction(Future.successful { invoked.set(true); () }, Some(at), 0L, Input.DomEvent(button))
+
+    bounded(for {
+      _        <- frontend.resetDomChangesAuthorized(_ => (), () => Future.unit)
+      _        <- frontend.outgoingMessages.pull()
+      _        <- frontend.setProperty(button, "disabled", true)
+      _        <- frontend.outgoingMessages.pull()
+      _         = checks.set(0)
+      _        <- click(0L)
+      afterOld  = checks.get()
+      failure  <- click(2L).failed
+      ended    <- frontend.outgoingMessages.pull()
+    } yield {
+      afterOld shouldBe 1
+      checks.get() shouldBe 1
+      invoked.get() shouldBe false
+      failure shouldBe a[SessionAccessDenied]
+      ended shouldBe None
+    })
+  }
+
   it should "still close on a future revision without running its operation" in {
     val frontend = browser(Queue[Future, String]())
     val invoked  = new AtomicBoolean(false)

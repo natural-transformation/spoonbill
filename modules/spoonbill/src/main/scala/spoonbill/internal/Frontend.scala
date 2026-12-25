@@ -128,16 +128,14 @@ final class Frontend[F[_]: Effect](
         if (Connection.unrevised(resumes, browserInput = obsolete == ObsoleteRevision.Discard, expected))
           throw UnrevisedBrowserEvent
         expected.foreach { value =>
-          // This connection never published a future revision to the browser.
-          Connection.revision(connection, value, input) match {
-            case Connection.Revision.Denied => throw new SessionAccessDenied
-            case Connection.Revision.Obsolete => obsolete match {
-              case ObsoleteRevision.Deny       => throw new SessionAccessDenied
-              case ObsoleteRevision.Discard    => throw ObsoleteBrowserEvent
-              case ObsoleteRevision.BoundsOnly => ()
+          if (obsolete == ObsoleteRevision.BoundsOnly) {
+            if (!Connection.inBounds(connection, value)) throw new SessionAccessDenied
+          } else
+            Connection.revision(connection, value, input) match {
+              case Connection.Revision.Current => ()
+              case Connection.Revision.Obsolete if obsolete == ObsoleteRevision.Discard => throw ObsoleteBrowserEvent
+              case Connection.Revision.Obsolete | Connection.Revision.Denied => throw new SessionAccessDenied
             }
-            case Connection.Revision.Current => ()
-          }
         }
         select
       }
