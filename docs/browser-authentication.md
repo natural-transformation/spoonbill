@@ -15,9 +15,10 @@ not deployment defaults.
 For multiple live web nodes and rolling handoff, use the explicit
 [shared PostgreSQL mode and presentation projection](clustered-browser-authentication.md).
 Explicit exclusive mode retains its single-owner deployment contract.
-The installation below targets Spoonbill **15.0.0**. Use matching module
-versions and recompile. Follow the [15.0 migration guide](migration-v15.md)
-for service construction. BrowserAuth keeps ownership of its presentation
+The installation below targets Spoonbill **16.0.0**. Use matching module
+versions and recompile. See the [16.0 migration guide](migration-v16.md)
+for transitions and the [15.0 migration guide](migration-v15.md) for
+service construction. BrowserAuth keeps ownership of its presentation
 leases and snapshots. Close the hosting handle before the coordinator.
 
 ## Install the coordinator

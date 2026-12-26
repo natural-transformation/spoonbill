@@ -512,7 +512,7 @@ a development checkout, [publish the snapshots locally](../misc/storage-adapter-
 and use the snapshot version in both places.
 
 ```scala
-val spoonbillVersion = "15.0.0"
+val spoonbillVersion = "16.0.0"
 libraryDependencies ++= Seq(
   "com.natural-transformation" %% "spoonbill"                 % spoonbillVersion,
   "com.natural-transformation" %% "spoonbill-storage-testkit" % spoonbillVersion % Test

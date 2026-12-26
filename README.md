@@ -32,15 +32,20 @@ provider retains authority, ownership and revision checks. Use
 
 ```scala
 // build.sbt
-libraryDependencies += "com.natural-transformation" %% "spoonbill" % "15.0.0"
+libraryDependencies += "com.natural-transformation" %% "spoonbill" % "16.0.0"
 ```
 
-[Spoonbill 15.0.0](https://github.com/natural-transformation/spoonbill/releases/tag/v15.0.0)
-targets Scala 3. Upgrade all modules together and recompile. The
-[15.0 migration guide](docs/migration-v15.md) covers the new managed
-service handles, bounded page storage and client rollout. Check state
-serialization and drain older writers before deploying. See the
-[release notes](CHANGELOG.md#1500--2026-12-23).
+[Spoonbill 16.0.0](https://github.com/natural-transformation/spoonbill/releases/tag/v16.0.0)
+targets Scala 3. It keeps clicks current across unrelated property updates
+and skips unmatched partial transitions. Upgrade all modules together and
+recompile. Custom `Context.BaseAccess` implementations must implement both
+partial transition methods. See the [16.0 migration guide](docs/migration-v16.md)
+and [release notes](CHANGELOG.md#1600--2026-12-26).
+
+If upgrading from 14.x or earlier, first follow the
+[15.0 migration guide](docs/migration-v15.md) for managed service handles,
+bounded page storage and client rollout. Check state serialization and
+drain older writers before deploying.
 
 Version 14 makes the core's ids, keys, names and records check
 themselves and holds the browser settings in one checked policy; follow the
@@ -83,6 +88,7 @@ the managed IO application.
 * [Shared PostgreSQL browser authentication](docs/clustered-browser-authentication.md)
 * [Qualifying a payload adapter](docs/recovery-adapter-qualification.md) — portable UI recovery for external snapshot storage
 * [Qualifying a page storage adapter](docs/state-storage-ownership-design.md#qualifying-a-page-storage-adapter) — repository protocol and `spoonbill-storage-testkit`
+* [Migrating to 16.0](docs/migration-v16.md) — partial transitions, custom access classes and browser events
 * [Migrating to 15.0](docs/migration-v15.md) — managed hosting, page ownership, serialization and wire compatibility
 * [Migrating to 14.0: checked ids and names, one browser policy, browser origins and the heartbeat limit](docs/migration-v14.md)
 * [Migrating to 12.0: packages, value types and the V8 schema](docs/migration-v12.md)

@@ -1,6 +1,6 @@
 # Shared PostgreSQL browser authentication
 
-Spoonbill 15.0.0 supports an opt-in shared-store mode through the ordinary
+Spoonbill 16.0.0 supports an opt-in shared-store mode through the ordinary
 `JdbcBrowserPersistence` / `BrowserAuthentication` integration. Multiple web
 processes can use the same realm, cookie namespace, host database and credential
 vault. Each physical view has one current database owner. A reconnect claims a
@@ -12,17 +12,17 @@ Shared-store mode has been available since 5.0.0. Existing single-owner
 applications keep their explicit exclusive mode and do not acquire the clustered
 snapshot cost unless they opt into it.
 
-For current applications, use matching **15.0.0** Spoonbill modules, the
+For current applications, use matching **16.0.0** Spoonbill modules, the
 [browser authentication guide](browser-authentication.md) and the
-[15.0 migration guide](migration-v15.md). Deployments on 13.x or earlier
-should follow the [14.0 migration guide](migration-v14.md) first.
+[16.0 migration guide](migration-v16.md). Deployments on 14.x or earlier
+should follow the [15.0 migration guide](migration-v15.md) first.
 Recompile custom integrations before
 running the correctness fixture below. Release-specific measurements in the
 [v5 validation report](browser-auth-v5-validation.md),
 [5.0 snapshot testing guide](migration-testing-5.0.0-snapshot.md),
 [4.1 snapshot validation report](clustered-browser-authentication-validation.md),
 and [consumer feedback](snapshot-4.1.0-consumer-feedback.md) remain historical
-records. Measure your own workload before deploying 15.0.0.
+records. Measure your own workload before deploying 16.0.0.
 
 ## External payload storage
 

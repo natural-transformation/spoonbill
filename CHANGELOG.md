@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 16.0.0 — 2026-12-26
+
+Spoonbill now keeps more clicks in flight during property updates and skips
+unmatched partial transitions. This major release changes the public
+`Context.BaseAccess` trait. Upgrade all modules together and recompile.
+See the [16.0 migration guide](docs/migration-v16.md).
+
 ### Changes
 
 - **Partial transitions.** An unmatched `access.maybeTransition` now skips the

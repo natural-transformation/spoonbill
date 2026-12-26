@@ -1,9 +1,9 @@
-= Spoonbill 15 User Guide
+= Spoonbill 16 User Guide
 Aleksey Fomkin <a@fomkin.org>
 :source-highlighter: highlight.js
 :sectnums:
 :toc:
-:version: 15.0.0
+:version: 16.0.0
 :scala-version: 3.3.9
 :code: https://github.com/natural-transformation/spoonbill/blob/v{version}/
 // The {code} links follow the release tag. When :version: changes, check that every
@@ -29,13 +29,18 @@ The browser remains an untrusted input source. For account-bearing applications,
 use the guarded authentication integration described in <<authentication>>.
 The small public examples below intentionally have no accounts.
 
-Version 15 gives each application a managed service. Unguarded applications
+Version 16 keeps clicks current across unrelated property updates and skips
+unmatched partial transitions. Upgrade all modules together and recompile.
+Custom `Context.BaseAccess` implementations must implement both partial
+transition methods. See the link:migration-v16.md[16.0 migration guide].
+
+Version 15 introduced a managed service for each application. Unguarded applications
 and custom guards use bounded page storage by default. This changes service
 construction, serialization and the client protocol. Upgrade all modules
 together, recompile consumers and serve matching HTML, client assets and
-bridge endpoints. Follow the link:migration-v15.md[15.0 migration guide]
-before deploying. It covers old tabs, fresh storage namespaces, custom guards
-and the new <<content-security-policy,Content Security Policy>> option.
+bridge endpoints. If upgrading from before 15.0, follow the
+link:migration-v15.md[15.0 migration guide] for old tabs, fresh storage namespaces,
+custom guards and the <<content-security-policy,Content Security Policy>> option.
 
 Version 14 makes the core's ids, keys, names and records check themselves and
 holds the browser settings in one checked `BrowserPolicy`. It refuses at start
@@ -256,6 +261,7 @@ transaction handles, live authority capabilities and sensitive disclosure
 payloads do not belong in it. Domain writes go through domain services and
 transactions; changing a display counter is not a database commit.
 
+[[low-level-event-handlers-and-transitions]]
 === Low-level event handlers and transitions
 
 `event("click")` and `event("submit")` bind handlers returning `F[Unit]`.
@@ -268,13 +274,13 @@ the transition was queued, not that rendering finished or the browser painted.
 `transitionForce` waits for the server-side transition/render path. Async
 variants are available for existing low-level integrations.
 
-`access.maybeTransition` enqueues a partial function. In releases after 15.0.0,
+`access.maybeTransition` enqueues a partial function. Starting with 16.0,
 an unmatched transition skips the write, the `onState` notification and the
 render. It leaves the page revision unchanged, so this turn cannot invalidate
 an event in transit. Scoped access also skips the update if the focused state
 is missing or its setter rejects the result.
 
-`access.maybeTransitionForce` is new in the same releases. It returns `true`
+`access.maybeTransitionForce` is new in 16.0. It returns `true`
 after the server render and `false` as soon as the turn skips the update.
 The function may have run before the setter rejected its result. An earlier
 transition can still be rendering when you receive `false`. Use `afterRender`
@@ -719,7 +725,7 @@ a `Context.ValueDecoder[T]`, and `checked(id)` decodes a boolean property.
 properties. These are asynchronous browser operations; typed form submission is
 preferable when several declared fields must be captured together.
 
-In releases after 15.0.0, setting a property leaves unrelated DOM events
+Starting with 16.0, setting a property leaves unrelated DOM events
 current. On views that check revisions, a property change makes an older DOM
 event obsolete only when it affects the target, an ancestor or a descendant.
 For example, updating a page title leaves a click on a separate button current.
@@ -1107,7 +1113,7 @@ Assertions inspect recorded `Action` values. See
 {code}examples/zio/src/test/scala/ZioExampleSpec.scala[the compiled test example]
 and {code}modules/testkit/src/main/scala/spoonbill/testkit/Browser.scala[testkit capabilities].
 
-In releases after 15.0.0, `Browser.access` records no `Action.Transition` for
+Starting with 16.0, `Browser.access` records no `Action.Transition` for
 a skipped partial update. A matched identity still records one.
 
 The testkit is not a real browser or a substitute for guarded transport tests.
@@ -1361,15 +1367,15 @@ action frames or weakening stale-view checks.
 
 A DOM event or custom callback that the browser sent before it applied a newer
 guarded render is obsolete. Spoonbill discards it without running a handler and
-keeps the connection open. In releases after 15.0.0, setting a property makes
-only two kinds of input obsolete: DOM events on the changed element, inside it or
-around it, and all custom callbacks. Each discard is counted in
+keeps the connection open. In 16.0 a property update invalidates older custom
+callbacks and older DOM events on the changed element, its ancestors and its
+descendants. Each discard is counted in
 `Metrics.ObsoleteBrowserEvents` and logged at debug level without event data.
 The browser does not resend the event. A one-shot event, such as a `change` or a
 form submit, from that moment has no effect and must be repeated, and the
-browser can still show a value the server never received. Browser history
-changes keep the strict check: an obsolete one reconnects, and the new
-connection reads the current URL.
+browser can still show a value the server never received. A guarded history
+change can cross property updates. If a newer render made it obsolete, the
+browser reconnects and sends the current URL.
 
 For client protocol debugging, the browser exposes:
 
