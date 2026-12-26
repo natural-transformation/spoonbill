@@ -1,6 +1,6 @@
 scalaVersion := sys.props.getOrElse("spoonbill.scala.version", "3.3.9")
 
-val spoonbillVersion = sys.props.getOrElse("spoonbill.version", "15.0.0-SNAPSHOT")
+val spoonbillVersion = sys.props.getOrElse("spoonbill.version", "16.0.0-SNAPSHOT")
 
 // The adapter compiles against the runtime alone. The fixture supplies
 // PostgreSQL and the conformance laws from published test dependencies.
