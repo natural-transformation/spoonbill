@@ -406,10 +406,27 @@ object Context {
 
     // TODO maybeTransitionAsync, maybeTransitionForceAsync
     /**
-     * Applies transition to current state.
+     * Applies transition to current state, where `f` is defined for it.
+     *
+     * Elsewhere it leaves the page alone: nothing is written or rendered,
+     * `onState` does not run, and a click that is on its way stays valid. A
+     * scoped access also leaves the page alone where the state has no such
+     * part, or cannot take the new one.
+     *
+     * Where `f` returns the same state, it is an identity transition, which
+     * still requests a render. `f` runs at most once, behind all earlier
+     * transitions.
      */
-    final def maybeTransition(f: PartialFunction[S, S]): F[Unit] =
-      transition(s => f.applyOrElse(s, identity[S]))
+    def maybeTransition(f: PartialFunction[S, S]): F[Unit]
+
+    /**
+     * As [[maybeTransition]], and tells whether this turn requested a write and
+     * a render: `true` after the render, `false` at once where it left the page
+     * alone. So `false` can also mean that `f` ran, but a scoped access could
+     * not write its result. An earlier transition can still be rendering then.
+     * Use [[afterRender]] for work that needs its elements.
+     */
+    def maybeTransitionForce(f: PartialFunction[S, S]): F[Boolean]
 
     /**
      * Gives current session id.
@@ -610,6 +627,11 @@ object Context {
     def transitionForceAsync(f: TransitionAsync[F, SN]): F[Unit]         = self.transitionForceAsync(this.lens)(f)
     def transitionForceAsync[B](lens: Lens[SN, B])(f: TransitionAsync[F, B]): F[Unit] =
       self.transitionForceAsync(this.lens ++ lens)(f)
+    def maybeTransition(f: PartialFunction[SN, SN]): F[Unit]         = self.maybeTransition(unscoped(f))
+    def maybeTransitionForce(f: PartialFunction[SN, SN]): F[Boolean] = self.maybeTransitionForce(unscoped(f))
+    // Undefined too where the state has no such part, or cannot take the new one.
+    private def unscoped(f: PartialFunction[SN, SN]): PartialFunction[S1, S1] =
+      Function.unlift(state => read.lift(state).flatMap(f.lift).flatMap(next => write.lift((state, next))))
     def afterRender(f: BaseAccess[F, SN, E] => F[Unit]): F[Unit] =
       self.afterRender(_ => f(this))
     def sessionId: F[Qsid]                                            = self.sessionId

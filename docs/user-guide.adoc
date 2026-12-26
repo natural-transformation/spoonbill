@@ -265,13 +265,44 @@ See {code}modules/spoonbill/src/main/scala/spoonbill/Context.scala[Context].
 
 `access.transition(reduce)` enqueues a state transformation. Its completion means
 the transition was queued, not that rendering finished or the browser painted.
-`transitionForce` waits for the server-side transition/render path. Async and
-partial-transition variants are available for existing low-level integrations;
-version 7 does not change their semantics.
+`transitionForce` waits for the server-side transition/render path. Async
+variants are available for existing low-level integrations.
 
-A low-level identity transition still requests work. For typed actions, use the
-explicit update descriptions in <<state-updates>>. Do not use `afterRender` to
-wait for a no-update action: it internally requests a forced identity transition.
+`access.maybeTransition` enqueues a partial function. In releases after 15.0.0,
+an unmatched transition skips the write, the `onState` notification and the
+render. It leaves the page revision unchanged, so this turn cannot invalidate
+an event in transit. Scoped access also skips the update if the focused state
+is missing or its setter rejects the result.
+
+`access.maybeTransitionForce` is new in the same releases. It returns `true`
+after the server render and `false` as soon as the turn skips the update.
+The function may have run before the setter rejected its result. An earlier
+transition can still be rendering when you receive `false`. Use `afterRender`
+for work that needs its elements. A failed render fails the effect.
+
+[source,scala]
+----
+// A result that arrives after the user has moved on changes nothing.
+access.maybeTransition {
+  case page: Page.Search if page.query == query => page.copy(results = found)
+}
+----
+
+A matched identity transition still requests a render. If you relied on
+15.0.0 rendering for an unmatched case, add a `case state => state` fallback.
+With scoped access, the focus must exist and its setter must accept the value.
+To render even when the focus is missing or unwritable, request an identity
+transition on the outer access.
+
+For typed actions, use the explicit update descriptions in <<state-updates>>.
+Calling `afterRender` requests a forced identity transition, so avoid it for
+actions that should skip rendering.
+
+When upgrading a custom `Context.BaseAccess` implementation, add both partial
+transition methods and recompile. Wrappers can delegate both calls to the
+underlying access. If you own the transition queue, evaluate `f.lift(state)`
+once inside the queued turn. Reading state before enqueueing can race with
+an earlier transition.
 
 == Typed actions and forms
 
@@ -1075,6 +1106,9 @@ JavaScript mocks, handler execution and simulated DOM event propagation.
 Assertions inspect recorded `Action` values. See
 {code}examples/zio/src/test/scala/ZioExampleSpec.scala[the compiled test example]
 and {code}modules/testkit/src/main/scala/spoonbill/testkit/Browser.scala[testkit capabilities].
+
+In releases after 15.0.0, `Browser.access` records no `Action.Transition` for
+a skipped partial update. A matched identity still records one.
 
 The testkit is not a real browser or a substitute for guarded transport tests.
 Its legacy access fixture does not supply the full typed-submission/authority

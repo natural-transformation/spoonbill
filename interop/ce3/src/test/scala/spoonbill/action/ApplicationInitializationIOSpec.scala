@@ -21,6 +21,36 @@ class ApplicationInitializationIOSpec extends AnyFlatSpec with Matchers {
   private given ExecutionContext = ExecutionContext.global
   private given Reporter = Reporter.PrintReporter
 
+  private def application(frontend: Frontend[IO], renders: AtomicInteger = new AtomicInteger()) =
+    IO(new ApplicationInstance[IO, Int, Unit](
+      Qsid.of("io-test", java.util.UUID.randomUUID().toString), frontend,
+      StateManager.cached[IO](), 0,
+      _ => Document.Node[Context.Binding[IO, Int, Unit]] { rc =>
+        renders.incrementAndGet()
+        rc.openNode(XmlNs.html, "html"); rc.closeNode("html")
+      },
+      Root, Router.empty[IO, Int], (rc, _) => rc,
+      new Scheduler[IO], summon[Reporter], PartialFunction.empty, Duration.Zero))
+
+  "Queued transitions" should "run each reused IO against the latest state" in {
+    val program = for {
+      frontend <- IO(new Frontend[IO](Queue[IO, String]().stream, None))
+      app <- application(frontend)
+      state <- (for {
+        _ <- app.initialize()
+        access = app.topLevelComponentInstance.browserAccess
+        partial = access.maybeTransition { case n if n < 2 => n + 1 }
+        total = access.transition(_ + 10)
+        _ <- partial *> partial
+        _ <- total *> total
+        // Wait for all four queued turns before reading the result.
+        _ <- access.transitionForce(identity[Int])
+        result <- access.state
+      } yield result).guarantee(frontend.close().guarantee(app.destroy()))
+    } yield state
+    program.timeout(5.seconds).unsafeRunSync() shouldBe 22
+  }
+
   "Canceled application startup" should "settle joiners and never restart the canceled initialization" in {
     val program = for {
       entered <- Deferred[IO, Unit]
@@ -28,15 +58,7 @@ class ApplicationInitializationIOSpec extends AnyFlatSpec with Matchers {
       renders <- IO(new AtomicInteger())
       frontend <- IO(new Frontend[IO](Queue[IO, String]().stream, None,
         authorize = Some(() => entered.complete(()).flatMap(_ => release.get))))
-      app <- IO(new ApplicationInstance[IO, Int, Unit](
-        Qsid.of("startup-cancel", java.util.UUID.randomUUID().toString), frontend,
-        StateManager.cached[IO](), 0,
-        _ => Document.Node[Context.Binding[IO, Int, Unit]] { rc =>
-          renders.incrementAndGet()
-          rc.openNode(XmlNs.html, "html"); rc.closeNode("html")
-        },
-        Root, Router.empty[IO, Int], (rc, _) => rc,
-        new Scheduler[IO], summon[Reporter], PartialFunction.empty, Duration.Zero))
+      app <- application(frontend, renders)
       _ <- (for {
         first <- app.initialize().start
         _ <- entered.get

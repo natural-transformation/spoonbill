@@ -267,8 +267,8 @@ final class ApplicationInstance[
       _ <- navigations.foldLeft(Effect[F].unit)((sent, navigation) => sent.flatMap(_ => frontend.confirmNavigation(navigation)))
       // Make spoonbill ready to next render
       _ = maybeRenderCallback.foreach {
-            case turn: ComponentInstance.NavigationTurn => turn.rendered()
-            case callback                               => callback(Right(()))
+            case turn: ComponentInstance.PartialTurn => turn.rendered()
+            case callback                            => callback(Right(()))
           }
     } yield ()).recoverF { case error =>
       abortRender()

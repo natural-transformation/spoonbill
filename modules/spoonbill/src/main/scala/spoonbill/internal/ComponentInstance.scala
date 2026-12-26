@@ -256,6 +256,10 @@ final class ComponentInstance[
     def transitionForce(f: Transition[CS]): F[Unit]              = applyTransitionForce(x => Effect[F].pure(f(x)))
     def transitionAsync(f: TransitionAsync[F, CS]): F[Unit]      = applyTransition(f)
     def transitionForceAsync(f: TransitionAsync[F, CS]): F[Unit] = applyTransitionForce(f)
+    def maybeTransition(f: PartialFunction[CS, CS]): F[Unit]     = enqueueTurn(preparePartial(f))
+    def maybeTransitionForce(f: PartialFunction[CS, CS]): F[Boolean] = Effect[F].promiseF[Boolean] { done =>
+      forceTurn(preparePartial(f), new PartialTurn(done))
+    }
     def afterRender(f: BaseAccess[F, CS, E] => F[Unit]): F[Unit] =
       transitionForce((state: CS) => state).flatMap(_ => f(this))
 
@@ -541,23 +545,34 @@ final class ComponentInstance[
     case None        => Effect[F].fail(new spoonbill.server.SessionAccessDenied)
   }
 
-  private def prepareTransition(transition: TransitionAsync[F, CS]): F[Option[CS]] =
+  private def nextState(change: CS => F[Option[CS]]): F[Option[CS]] =
     readState.flatMap {
-      case Some(state) => Effect[F].delayAsync(transition(state)).map(Some(_))
+      case Some(state) => Effect[F].delayAsync(change(state))
       case None        => Effect[F].fail(new Exception("Uninitialized component state"))
     }
 
-  private def applyTransition(transition: TransitionAsync[F, CS]): F[Unit] = {
-    val effect = () => ownedTurn(prepareTransition(transition))
-    pendingEffects.enqueue(new ComponentLaneEntry(effect))
-  }
+  private def prepareTransition(transition: TransitionAsync[F, CS]): F[Option[CS]] =
+    nextState(state => transition(state).map(Some(_)))
+
+  /** None where `f` is not defined: that turn leaves the page alone. */
+  private def preparePartial(f: PartialFunction[CS, CS]): F[Option[CS]] =
+    nextState(state => Effect[F].pure(f.lift(state)))
+
+  private def applyTransition(transition: TransitionAsync[F, CS]): F[Unit] =
+    enqueueTurn(prepareTransition(transition))
+
+  private def enqueueTurn(prepare: => F[Option[CS]]): F[Unit] =
+    Effect[F].delayAsync {
+      // Each entry can be claimed only once. A lazy effect can run many times.
+      pendingEffects.enqueue(new ComponentLaneEntry(() => ownedTurn(prepare)))
+    }
 
   private def applyTransitionForce(transition: TransitionAsync[F, CS]): F[Unit] = Effect[F].promiseF[Unit] { cb =>
-    val effect = () =>
-      ownedTurn(
-        prepareTransition(transition),
-        Some(cb)
-      ).recover { case error => cb(Left(error)) }
+    forceTurn(prepareTransition(transition), cb)
+  }
+
+  private def forceTurn(prepare: => F[Option[CS]], cb: Effect.Promise[Unit]): F[Unit] = {
+    val effect = () => ownedTurn(prepare, Some(cb)).recover { case error => cb(Left(error)) }
     Effect[F].delay {
       val entry = new ComponentLaneEntry(effect, () => cb(Left(new spoonbill.server.SessionAccessDenied)))
       if (!pendingEffects.offerUnsafe(entry)) entry.discard()
@@ -754,21 +769,25 @@ private[spoonbill] object ComponentInstance {
   import Context.Delay
 
   /**
-   * The completion of the turn of a navigation (`updateFromHistoryRendered`),
-   * a handle that the render queue carries. The render that takes it confirms
-   * the navigation once its patch is published, and then calls `rendered`.
-   * A turn that keeps the state,
-   * or that fails, completes it as any render promise.
+   * The completion of a turn that can keep the state, a handle that the render
+   * queue carries. The render that takes it calls `rendered`. A turn that keeps
+   * the state, or that fails, completes it as any render promise.
    */
-  final class NavigationTurn(val navigation: Long, done: Effect.Promise[Boolean])
-      extends (Either[Throwable, Unit] => Unit) {
+  sealed class PartialTurn(done: Effect.Promise[Boolean]) extends (Either[Throwable, Unit] => Unit) {
 
     /** The turn ended without a render (`Right`), or failed (`Left`). */
     def apply(result: Either[Throwable, Unit]): Unit = done(result.map(_ => false))
 
-    /** The render of the turn published its patch and confirmed the navigation. */
+    /** The render of the turn published its patch. */
     def rendered(): Unit = done(Right(true))
   }
+
+  /**
+   * The turn of a navigation (`updateFromHistoryRendered`). The render that
+   * takes it confirms the navigation once its patch is published, before it
+   * calls `rendered`.
+   */
+  final class NavigationTurn(val navigation: Long, done: Effect.Promise[Boolean]) extends PartialTurn(done)
 
   final class DelayInstance[F[_]: Effect, S, M](
     delay: Delay[F, S, M],

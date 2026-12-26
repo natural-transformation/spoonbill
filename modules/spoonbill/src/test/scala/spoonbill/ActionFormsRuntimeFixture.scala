@@ -122,6 +122,8 @@ private[spoonbill] final class ActionFormsRuntimeFixture[S](
   def transitionAsync(reduce: TransitionAsync[Future, S]): Future[Unit]      = unexpected("transitionAsync")
   def transitionForce(reduce: Transition[S]): Future[Unit]                   = unexpected("transitionForce")
   def transitionForceAsync(reduce: TransitionAsync[Future, S]): Future[Unit] = unexpected("transitionForceAsync")
+  def maybeTransition(f: PartialFunction[S, S]): Future[Unit]                = unexpected("maybeTransition")
+  def maybeTransitionForce(f: PartialFunction[S, S]): Future[Boolean]        = unexpected("maybeTransitionForce")
   def afterRender(callback: Context.BaseAccess[Future, S, Unit] => Future[Unit]): Future[Unit] = unexpected(
     "afterRender"
   )

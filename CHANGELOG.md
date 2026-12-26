@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Changes
+
+- **Partial transitions.** An unmatched `access.maybeTransition` now skips the
+  write, the `onState` notification and the render. This keeps events in transit
+  valid. To request a render even on a miss, add `case state => state`.
+  A scoped fallback requires a present, writable focus.
+- **`access.maybeTransitionForce`** returns `true` after the server render or
+  `false` as soon as the update is skipped. A missing focus or a scoped setter
+  that rejects the result also skips the update. See
+  [transitions in the user guide](docs/user-guide.adoc#low-level-event-handlers-and-transitions).
+- **Breaking for custom access classes.** A class that implements
+  `Context.BaseAccess` itself must add both methods and be recompiled. Code that
+  only calls `maybeTransition` needs no change.
+- In the testkit, a skipped update records no `Action.Transition`. A matched
+  identity still records one.
+- **Reusing a transition.** Running the same lazy effect returned by
+  `transition`, `transitionAsync` or `maybeTransition` now enqueues a fresh
+  turn each time. Previously, only the first execution ran the update.
+
 ### Fixes
 
 - **Fewer lost clicks during property updates.** On guarded views and resumable
