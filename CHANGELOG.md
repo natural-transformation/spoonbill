@@ -21,6 +21,19 @@
   `transition`, `transitionAsync` or `maybeTransition` now enqueues a fresh
   turn each time. Previously, only the first execution ran the update.
 
+### Fixes
+
+- **Fewer lost clicks during property updates.** On guarded views and resumable
+  unguarded pages, `access.property(id).set(...)` now leaves unrelated DOM
+  events current. Older events on the changed element, its ancestors and its
+  descendants are still discarded. A property change alone no longer forces a
+  reconnect on guarded history navigation. Custom callbacks still require the
+  current revision because the application can reassign a callback name.
+- **Preventing duplicate work.** Two handlers can start before the server
+  publishes `disabled` on a button. A separate overlay no longer blocks
+  earlier clicks on that button. Claim one-time work atomically on the server
+  or make it safe to repeat.
+
 ## 15.0.0 — 2026-12-23
 
 This major release changes how applications own page state and stop their
