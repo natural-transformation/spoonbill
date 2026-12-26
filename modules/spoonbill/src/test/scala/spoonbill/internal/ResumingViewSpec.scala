@@ -196,6 +196,38 @@ class ResumingViewSpec extends AnyFlatSpec with Matchers {
     } finally view.close()
   }
 
+  it should "run a click from before a property was set on another element, until the next render" in {
+    val view = new View
+    view.start()
+    try {
+      // The paragraph next to the button.
+      result(view.frontend.setProperty(Id("1_1_1"), "title", "set"))
+      view.worker.drain()
+      view.click(revision = 0L)
+      view.ran shouldBe Vector("stage 0")
+      // The render is revision 2. The page shows the property set, revision 1.
+      view.change(1)
+      view.click(revision = 1L, counter = 1)
+      view.ran shouldBe Vector("stage 0")
+      view.reports.discarded shouldBe 1
+      view.click(revision = 2L, counter = 1)
+      view.ran shouldBe Vector("stage 0", "stage 1")
+    } finally view.close()
+  }
+
+  // The disable has already been published when the view selects the handler.
+  it should "discard a click from before a property was set on the clicked button" in {
+    val view = new View
+    view.start()
+    try {
+      result(view.frontend.setProperty(Id(view.target), "disabled", "true"))
+      view.worker.drain()
+      view.click(revision = 0L)
+      view.ran shouldBe empty
+      view.reports.discarded shouldBe 1
+    } finally view.close()
+  }
+
   it should "discard a custom callback of an older revision, and run one of the current revision" in {
     val view = new View
     view.start()
@@ -208,6 +240,26 @@ class ResumingViewSpec extends AnyFlatSpec with Matchers {
       view.reports.discarded shouldBe 1
       view.send(s"""[7,"$page:1:1:cb:current"]""")
       calls shouldBe Vector("current")
+    } finally view.close()
+  }
+
+  // Another function can take the name of a callback at any time, and no revision tells when.
+  it should "discard a custom callback from before a property set, so that no other function gets its argument" in {
+    val view = new View
+    view.start()
+    try {
+      @volatile var calls = Vector.empty[String]
+      def confirm(item: String): Unit =
+        result(view.frontend.registerCustomCallback("confirm")(arg => Future.successful { calls :+= s"$item($arg)" }))
+      confirm("A")
+      result(view.frontend.setProperty(Id("1_1_1"), "title", "set"))
+      view.worker.drain()
+      confirm("B")
+      view.send(s"""[7,"$page:0:1:confirm:late"]""")
+      calls shouldBe empty
+      view.reports.discarded shouldBe 1
+      view.send(s"""[7,"$page:1:1:confirm:fresh"]""")
+      calls shouldBe Vector("B(fresh)")
     } finally view.close()
   }
 

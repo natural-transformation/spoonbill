@@ -688,6 +688,18 @@ a `Context.ValueDecoder[T]`, and `checked(id)` decodes a boolean property.
 properties. These are asynchronous browser operations; typed form submission is
 preferable when several declared fields must be captured together.
 
+In releases after 15.0.0, setting a property leaves unrelated DOM events
+current. On views that check revisions, a property change makes an older DOM
+event obsolete only when it affects the target, an ancestor or a descendant.
+For example, updating a page title leaves a click on a separate button current.
+
+Once the server publishes `disabled` on a button, it discards older clicks
+on the button or its children that still await handler selection. Two quick
+clicks can both start before that. Showing a separate overlay leaves those
+clicks current. Even in a guarded view, the button's icon and label can have
+separate event counters. If work must run only once, claim it on the server
+in one atomic step or make it safe to repeat.
+
 `access.eventData` returns serialized event data. Use `eventDataAs[T]` with an
 application `Context.EventDataDecoder[T]` for its expected shape. Validate data
 from the browser rather than treating the decoded type as authority.
@@ -1314,8 +1326,10 @@ Inspect connection/revision metadata and completion signals without replaying
 action frames or weakening stale-view checks.
 
 A DOM event or custom callback that the browser sent before it applied a newer
-guarded patch is obsolete. Spoonbill discards it without running a handler and
-keeps the connection open. Each discard is counted in
+guarded render is obsolete. Spoonbill discards it without running a handler and
+keeps the connection open. In releases after 15.0.0, setting a property makes
+only two kinds of input obsolete: DOM events on the changed element, inside it or
+around it, and all custom callbacks. Each discard is counted in
 `Metrics.ObsoleteBrowserEvents` and logged at debug level without event data.
 The browser does not resend the event. A one-shot event, such as a `change` or a
 form submit, from that moment has no effect and must be repeated, and the

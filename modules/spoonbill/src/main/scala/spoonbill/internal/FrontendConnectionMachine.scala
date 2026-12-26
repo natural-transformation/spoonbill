@@ -1,13 +1,38 @@
 package spoonbill.internal
 
+import avocet.Id
+
 /**
  * Connection authority metadata only. Publication and the final admission
  * checks retain their existing interpreter monitor and effect boundaries.
  */
 private[internal] object FrontendConnectionMachine {
-  enum Status   { case Live, Reloading, Replacing, Closed, ClosedReplacing }
-  enum View     { case Unpublished; case Published(revision: Long) }
-  enum Revision { case Current, Obsolete, Denied                   }
+  enum Status { case Live, Reloading, Replacing, Closed, ClosedReplacing }
+
+  /**
+   * What the page shows. `handlers` is the revision of the last render, which
+   * brought the handlers in force. A direct property set adds a revision and
+   * keeps them. `sets` has the revision of the last one on each element.
+   */
+  enum View {
+    case Unpublished
+    case Published(revision: Long, handlers: Long, sets: Map[Id, Long] = Map.empty)
+  }
+  enum Revision { case Current, Obsolete, Denied }
+
+  /** What a message from the page is for. This decides which newer revisions make it obsolete. */
+  enum Input {
+
+    /** The handlers on an element. Only a render replaces them. */
+    case DomEvent(target: Id)
+
+    /** The function under a name. Another one can take the name at any time, and no revision tells when. */
+    case Callback
+
+    /** A history change. It is for no handler of the page. */
+    case History
+  }
+
   /**
    * @param retired
    *   an unguarded view whose route failed: it starts no callback, timer or
@@ -55,11 +80,37 @@ private[internal] object FrontendConnectionMachine {
     case _             => None
   }
 
-  def revision(state: State, expected: Long): Revision = state.view match {
-    case View.Unpublished                                           => Revision.Denied
-    case View.Published(value) if expected < 0L || expected > value => Revision.Denied
-    case View.Published(value) if expected < value                  => Revision.Obsolete
-    case _                                                          => Revision.Current
+  /** Before authorization we only need to know whether the view published this revision. */
+  def inBounds(state: State, expected: Long): Boolean = state.view match {
+    case View.Unpublished            => false
+    case View.Published(value, _, _) => expected >= 0L && expected <= value
+  }
+
+  /**
+   * Only a DOM event between the last render and the latest revision needs
+   * to inspect property sets. A newer set on the target, an ancestor or a
+   * descendant makes the event obsolete. Disabling a button therefore stops
+   * older clicks only if the set is published before handler selection.
+   */
+  def revision(state: State, expected: Long, input: Input): Revision = state.view match {
+    case View.Published(value, handlers, sets) if inBounds(state, expected) =>
+      if (expected == value) Revision.Current
+      else if (expected < handlers) Revision.Obsolete
+      else
+        input match {
+          case Input.Callback => Revision.Obsolete
+          case Input.History  => Revision.Current
+          case Input.DomEvent(target) =>
+            if (sets.exists((id, at) => at > expected && related(id, target))) Revision.Obsolete
+            else Revision.Current
+        }
+    case _ => Revision.Denied
+  }
+
+  /** Whether one element is the other, or lies inside it. */
+  private def related(a: Id, b: Id): Boolean = {
+    val level = math.min(a.level, b.level)
+    a.take(level) == b.take(level)
   }
 
   /**
@@ -95,9 +146,9 @@ private[internal] object FrontendConnectionMachine {
     if (!live(state)) false
     else
       (state.view, reset) match {
-        case (View.Unpublished, true)          => true
-        case (View.Published(previous), false) => previous < maxCounter
-        case _                                 => false
+        case (View.Unpublished, true)                => true
+        case (View.Published(previous, _, _), false) => previous < maxCounter
+        case _                                       => false
       }
 
   /**
@@ -105,9 +156,18 @@ private[internal] object FrontendConnectionMachine {
    * the latest state, preserving closure, fences and any reentrant revision.
    */
   def published(state: State, reset: Boolean): State = state.view match {
-    case View.Unpublished           => state.copy(view = View.Published(if (reset) 0L else 1L))
-    case View.Published(_) if reset => state
-    case View.Published(value)      => state.copy(view = View.Published(value + 1L))
+    case View.Unpublished                 => rendered(state, if (reset) 0L else 1L)
+    case View.Published(_, _, _) if reset => state
+    case View.Published(value, _, _)      => rendered(state, value + 1L)
+  }
+
+  private def rendered(state: State, revision: Long): State = state.copy(view = View.Published(revision, revision))
+
+  /** As [[published]], for a direct property set: one more revision with the same handlers. */
+  def propertySet(state: State, id: Id): State = state.view match {
+    case View.Unpublished => state
+    case View.Published(value, handlers, sets) =>
+      state.copy(view = View.Published(value + 1L, handlers, sets.updated(id, value + 1L)))
   }
 
   def navigate(state: State): State = state.copy(navigation = state.navigation + 1L)
