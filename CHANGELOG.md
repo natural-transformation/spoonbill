@@ -10,10 +10,17 @@
 
 ### Fixes
 
-- When an ordinary element replaces a child component at the same DOM address,
-  the new render no longer includes the removed child's event handlers.
-- Long-lived Akka and Pekko streams using `Future` no longer accumulate a
-  callback per item that can overflow the stack on disconnect or failure.
+- **A click could run the handler of a removed component.** When a render
+  removed a child component and put an ordinary element in its place, a click
+  on that element could run the removed component's handler until the next render.
+  For example, a click on "Print" could delete the row that had been there
+  before. This affects unguarded pages in 15.0.0 and 16.0.0, long-polling
+  pages since 11.0.0, and guarded views that can recover.
+- **A page could stop answering after a long session.** With `Future` on Akka
+  HTTP or Pekko HTTP in 15.0.0 and 16.0.0, every frame sent to a page left
+  a callback behind. After many frames, a lost connection could overflow the
+  server's stack. The page could then freeze until it reloaded, losing its
+  state. The stream now releases each callback as it goes.
 
 ## 16.0.0 — 2026-12-26
 

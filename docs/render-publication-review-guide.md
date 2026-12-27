@@ -36,7 +36,7 @@ a diff confined to the runtime still needs a state review.
 
 ## Follow one click through publication
 
-Read the two [ResumingViewSpec scenarios](../modules/spoonbill/src/test/scala/spoonbill/internal/ResumingViewSpec.scala#L182-L231)
+Read the three [ResumingViewSpec scenarios](../modules/spoonbill/src/test/scala/spoonbill/internal/ResumingViewSpec.scala#L203-L266)
 first. They use separate views.
 
 | Moment | Expected observation |
@@ -45,15 +45,15 @@ first. They use separate views.
 | Revision 1 is published | Repeating a revision-0 click with the **next valid counter** records one discard. The counter matters because a duplicate counter could hide a broken revision check. |
 | The client catches up | Clicking rows 5 and 1 at revision 1 runs each row’s own new handlers before the new parent. |
 | In the replacement case, ordinary elements take the old addresses | `1_1_1` is a paragraph and runs nothing. `1_1_2` runs only the new button’s `stage 1` handler. |
+| One sibling survives at each of two levels | The inner child runs both current handlers in order. The two replacement buttons run only `group 1` and `stage 1`, respectively. |
 
 Trace those observations through four boundaries.
 
 1. **Membership.** In [`applyRenderContext`](../modules/spoonbill/src/main/scala/spoonbill/internal/ComponentInstance.scala#L434-L475),
    a child can still belong to `nestedComponents` while waiting for cleanup.
    Only IDs in `markedComponentInstances` contribute to the new snapshot.
-   **The replacement test removes every child.** Inspect the
-   nonempty branch too. When one sibling survives and another disappears,
-   only the surviving sibling should contribute handlers.
+   Compare the case where every child disappears with the nested case.
+   Check that the same rule applies inside the surviving group and at the root.
 2. **Lifetime.** [`snapshotEventHandlers`](../modules/spoonbill/src/main/scala/spoonbill/internal/ComponentInstance.scala#L647-L688)
    reads snapshots containing live child references. The old
    [iterator](../modules/spoonbill/src/main/scala/spoonbill/internal/package.scala#L10-L19)
@@ -71,7 +71,9 @@ Trace those observations through four boundaries.
 4. **Dispatch.** [`onEvent`](../modules/spoonbill/src/main/scala/spoonbill/internal/ApplicationInstance.scala#L364-L405)
    selects handlers under the [revision check](../modules/spoonbill/src/main/scala/spoonbill/internal/Frontend.scala#L115-L149)
    and runs user effects after releasing the monitor. Views without revisions
-   still use lazy lookup. The immutable map fixes DOM handler selection only.
+   still use lazy lookup. In these views a click on a removed child can
+   already be dropped while authorization for the next render is pending.
+   The immutable map fixes DOM handler selection only.
    Component message subscriptions and element lookups remain live.
 
 ## Review the other commits independently
@@ -98,7 +100,7 @@ Trace those observations through four boundaries.
 ## Run focused tests
 
 Run from the repository root with Nix.
-Expect 25 runtime tests, 20 per adapter, nine client tests and no purity
+Expect 26 runtime tests, 20 per adapter, nine client tests and no purity
 violations on this revision. The purity guard checks forbidden APIs.
 The tests that pause publication check ordering.
 
@@ -123,11 +125,12 @@ before the [results](render-performance-2026-12-27.md#results). Use the
 [final 42 trials](../misc/event-latency/evidence/2026-12-27-render-publication.json)
 for the corrected snapshot. Keep the [earlier trials and failures](../misc/event-latency/evidence/2026-12-27-render.json)
 separate. To verify that later commits left the measured code unchanged,
-the following diff should be empty.
+exclude the extra regression test. The following diff should be empty.
 
 ```sh
 git diff --stat 3db489eb..HEAD -- modules interop misc/event-latency/shared \
-  misc/event-latency/client misc/event-latency/run.sh misc/event-latency/measure-render.sh
+  misc/event-latency/client misc/event-latency/run.sh misc/event-latency/measure-render.sh \
+  ':(exclude)modules/spoonbill/src/test/scala/spoonbill/internal/ResumingViewSpec.scala'
 ```
 
 Recompute throughput ratios from the recorded data without starting servers.

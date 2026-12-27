@@ -70,12 +70,17 @@ class ResumingViewSpec extends AnyFlatSpec with Matchers {
    *   ordinary unguarded view.
    * @param componentStages
    *   stages that render child components under a shared click handler.
+   * @param groupStages
+   *   stages that render a component with children of its own next to another
+   *   child. In odd stages an ordinary button takes the place of the last
+   *   child on each level.
    * @param authorizeProduced
    *   can hold a render after its bindings are collected but before it is published.
    */
   private final class View(
     resumes: Boolean = true,
     componentStages: Set[Int] = Set.empty,
+    groupStages: Set[Int] = Set.empty,
     authorizeProduced: Option[Int => Future[Unit]] = None
   ) {
     val worker   = new TimerTestSupport.Worker
@@ -102,6 +107,14 @@ class ResumingViewSpec extends AnyFlatSpec with Matchers {
         scope.event("click") { _ => Future.successful { ran :+= s"$label second" } }
       )
     }
+    private lazy val group = Component[Future, Int, Int, Unit](0, "group") { (scope, state, _) =>
+      import scope.{event as on, *}
+      div(
+        child(s"inner 1 at $state"),
+        if (state % 2 == 0) child(s"inner 2 at $state")
+        else button("Act", on("click") { _ => Future.successful { ran :+= s"group $state" } })
+      )
+    }
     val app = new ApplicationInstance[Future, Int, Unit](
       Qsid.of("resuming-view", UUID.randomUUID().toString),
       frontend,
@@ -113,6 +126,14 @@ class ResumingViewSpec extends AnyFlatSpec with Matchers {
             body(
               event("click") { _ => Future.successful { ran :+= s"parent $state" } },
               (1 to 5).map(index => child(s"row $index at $state"))
+            )
+          )
+        else if (groupStages(state))
+          Html(
+            body(
+              group(state),
+              if (state % 2 == 0) child(s"outer at $state")
+              else button("Act", event("click") { _ => Future.successful { ran :+= s"stage $state" } })
             )
           )
         else
@@ -192,7 +213,7 @@ class ResumingViewSpec extends AnyFlatSpec with Matchers {
       val last  = "1_1_5"
       view.change(1)
       result(checking.future) shouldBe 1
-      // The next render has already rebuilt both child instances.
+      // The next render has already updated all five children.
       view.click(revision = 0L, at = first)
       val initial = Vector("row 1 at 0 first", "row 1 at 0 second", "parent 0")
       view.ran shouldBe initial
@@ -226,6 +247,20 @@ class ResumingViewSpec extends AnyFlatSpec with Matchers {
       view.ran shouldBe empty
       view.click(revision = 1L, at = "1_1_2")
       view.ran shouldBe Vector("stage 1")
+      view.reports.errors shouldBe empty
+    } finally view.close()
+  }
+
+  it should "keep surviving handlers and drop replaced siblings at both levels" in {
+    val view = new View(groupStages = Set(0, 1))
+    view.start()
+    try {
+      view.change(1)
+      // Ordinary buttons replace the second inner child and the group's sibling.
+      view.click(revision = 1L, at = "1_1_1_1")
+      view.click(revision = 1L, at = "1_1_1_2")
+      view.click(revision = 1L, at = "1_1_2")
+      view.ran shouldBe Vector("inner 1 at 1 first", "inner 1 at 1 second", "group 1", "stage 1")
       view.reports.errors shouldBe empty
     } finally view.close()
   }
