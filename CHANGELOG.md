@@ -21,6 +21,11 @@
   a callback behind. After many frames, a lost connection could overflow the
   server's stack. The page could then freeze until it reloaded, losing its
   state. The stream now releases each callback as it goes.
+- **A large upload could finish on disk and leave the caller waiting.**
+  `FileIO.write` now completes or reports the error after long streams of
+  chunks with the built-in `Future` effect. Each execution opens and closes
+  its own file. Constructing a lazy task no longer truncates the file, and
+  opening errors now fail the returned effect.
 
 ## 16.0.0 — 2026-12-26
 

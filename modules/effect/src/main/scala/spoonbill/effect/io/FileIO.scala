@@ -16,11 +16,15 @@
 
 package spoonbill.effect.io
 
-import java.io.{BufferedReader, FileInputStream, FileOutputStream, FileReader}
+import java.io.{BufferedReader, FileInputStream, FileOutputStream, FileReader, OutputStream}
 import java.nio.file.Path
+import java.util.concurrent.CancellationException
+import java.util.concurrent.atomic.AtomicReference
+import scala.concurrent.ExecutionContext
+import scala.util.control.NonFatal
 import spoonbill.data.BytesLike
 import spoonbill.effect.{Effect, Stream}
-import spoonbill.effect.syntax._
+import spoonbill.effect.syntax.*
 
 object FileIO {
 
@@ -40,25 +44,66 @@ object FileIO {
     )
 
   /**
+   * Write chunks in order. Each execution opens the file and reports open,
+   * write and close errors through the effect. A failed transfer leaves
+   * any bytes already written in place.
    * {{{
-   *   chunks.to(File.write(path, append = true))
+   *   chunks.to(FileIO.write(path, append = true))
    * }}}
    */
-  def write[F[_]: Effect, B: BytesLike](path: Path, append: Boolean = false): Stream[F, B] => F[Unit] = { stream =>
-    val outputStream = new FileOutputStream(path.toFile, append)
-    def aux(): F[Unit] =
-      stream.pull().flatMap {
-        case Some(chunk) =>
-          Effect[F]
-            .delay(outputStream.write(BytesLike[B].asArray(chunk)))
-            .after(aux())
-            .recover { case error =>
-              outputStream.close()
-              throw error
-            }
-        case None =>
-          Effect[F].delay(outputStream.close())
+  def write[F[_]: Effect, B: BytesLike](path: Path, append: Boolean = false): Stream[F, B] => F[Unit] =
+    stream => writeTo(stream)(new FileOutputStream(path.toFile, append))
+
+  private enum Output {
+    case Pending, Released
+    case Open(stream: OutputStream)
+  }
+
+  private[io] def writeTo[F[_], B: BytesLike](stream: Stream[F, B])(open: => OutputStream)(using
+    F: Effect[F]
+  ): F[Unit] =
+    F.delayAsync {
+      // One owner per execution. On Monix and Cats Effect 2 cancellation
+      // can run the finalizer while the file is still being opened.
+      val output = new AtomicReference[Output](Output.Pending)
+
+      def acquire(): OutputStream = {
+        if (output.get() == Output.Released) throw new CancellationException("File write cancelled")
+        val out = open
+        if (!output.compareAndSet(Output.Pending, Output.Open(out))) {
+          out.close()
+          throw new CancellationException("File write cancelled")
+        }
+        out
       }
-    aux()
+
+      def release(): Unit = output.getAndSet(Output.Released) match {
+        case Output.Open(out) => out.close()
+        case _                => ()
+      }
+
+      // Report close errors on success. On failure or cancellation, cleanup
+      // must leave the original outcome intact.
+      val write = F.delay(acquire()).flatMap(out => copy(stream, out))
+      F.guarantee(write.after(F.delay(release())))(F.delay(release()).recover { case NonFatal(_) => () })
+    }
+
+  private def copy[F[_], B: BytesLike](stream: Stream[F, B], out: OutputStream)(using F: Effect[F]): F[Unit] = {
+    // Built-in Futures run callbacks inline. Trampoline the next pull when
+    // chunks are ready immediately. Other effects keep their own scheduler.
+    val trampoline = F.isInstanceOf[Effect.BuiltinFutureEffect]
+
+    // Return the recursive effect directly. A recover around each step
+    // retains one callback per chunk until the whole file finishes.
+    def loop(): F[Unit] =
+      F.delayAsync(stream.pull()).flatMap {
+        case None => F.unit
+        case Some(chunk) =>
+          F.delay(out.write(BytesLike[B].asArray(chunk))).flatMap { _ =>
+            if (trampoline) F.fork(loop())(ExecutionContext.parasitic)
+            else loop()
+          }
+      }
+    loop()
   }
 }
