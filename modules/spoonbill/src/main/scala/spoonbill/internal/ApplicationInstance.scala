@@ -92,13 +92,18 @@ final class ApplicationInstance[
 
   private val eventCounters = new TrieMap[(Id, String), Int]()
   private val stateQueue    = Queue[F, (Id, Any, Option[Effect.Promise[Unit]])]()
-  private val publishedEventHandlers = new AtomicReference(Map.empty[EventId, Vector[DomEventMessage => F[Boolean]]])
+  private type PublishedHandlers = Map[EventId, Vector[DomEventMessage => F[Boolean]]]
+  private val publishedEventHandlers = new AtomicReference[PublishedHandlers](Map.empty)
+
+  private def handlersForPublication(): PublishedHandlers =
+    if (frontend.publishesRevisions) topLevelComponentInstance.snapshotEventHandlers()
+    else Map.empty
 
   /**
    * Runs in the step that publishes a render. A view that checks user events
    * against its published revision stores the handlers of that render with it.
    */
-  private def publish(handlers: Map[EventId, Vector[DomEventMessage => F[Boolean]]]): Unit = {
+  private def publish(handlers: PublishedHandlers): Unit = {
     if (frontend.publishesRevisions) publishedEventHandlers.set(handlers)
     acceptRender()
   }
@@ -249,8 +254,7 @@ final class ApplicationInstance[
              timers.prepareRender()
            }
       // Infer and perform changes
-      handlers = if (frontend.publishesRevisions) topLevelComponentInstance.allEventHandlers.toMap
-        else Map.empty[EventId, Vector[DomEventMessage => F[Boolean]]]
+      handlers = handlersForPublication()
       _ <- authorizeProduced match {
              case Some(_) =>
                frontend.performDomChangesAuthorized(
@@ -498,8 +502,7 @@ final class ApplicationInstance[
                renderContext.finalizeDocument()
                timers.prepareRender()
              }
-        handlers = if (frontend.publishesRevisions) topLevelComponentInstance.allEventHandlers.toMap
-          else Map.empty[EventId, Vector[DomEventMessage => F[Boolean]]]
+        handlers = handlersForPublication()
         _ <- frontend.performDomChangesAccepted(renderContext.diff, () => publish(handlers))
         _ <- Effect[F].delay { timers.flush(); topLevelComponentInstance.dropObsoleteMisc() }
         _ <- saveRenderContextIfNecessary()
@@ -530,9 +533,9 @@ final class ApplicationInstance[
                renderContext.finalizeDocument()
                timers.prepareRender()
              }
+        handlers = handlersForPublication()
         _ <- if (frontend.recoversView) {
                val produced = snapshot[S](Id.TopLevel).getOrElse(initialState)
-               val handlers = topLevelComponentInstance.allEventHandlers.toMap
                frontend.resetDomChangesAuthorized(
                  renderContext.diff,
                  outputAuthorization(produced),
@@ -540,8 +543,6 @@ final class ApplicationInstance[
                )
              } else {
                // A view that resumes publishes this render as revision 0.
-               val handlers = if (frontend.resuming) topLevelComponentInstance.allEventHandlers.toMap
-                 else Map.empty[EventId, Vector[DomEventMessage => F[Boolean]]]
                frontend.acceptInitialRender(() => publish(handlers))
              }
         _ <- Effect[F].delay { timers.flush(); topLevelComponentInstance.dropObsoleteMisc() }
