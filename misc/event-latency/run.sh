@@ -27,7 +27,7 @@ port="$(node -e 'const s=require("node:net").createServer();s.listen(0,"127.0.0.
 log="$(mkdir -p "$here/target"; mktemp "$here/target/server.XXXXXX")"
 snapshot=''
 shared=''
-if [[ "$mode" == plain ]]; then main=(bench.PlainMain "$port")
+if [[ "$mode" == plain ]]; then main=(bench.PlainMain "$port" "${BENCH_PAGE:-plain}")
 elif [[ "$mode" == plain-extensions ]]; then main=(bench.ExtensionMain plain "${BENCH_EXTENSIONS:-3}" "$port")
 elif [[ "$mode" == memory-extensions ]]; then main=(bench.ExtensionMain memory "${BENCH_EXTENSIONS:-3}" "$port")
 elif [[ "$mode" == jdbc-concurrent ]]; then main=(bench.ConcurrentMain "${BENCH_CAP:-8}" "$port")
@@ -68,7 +68,7 @@ if [[ -n "$shared" ]]; then
   probe="$(node -e "fetch('http://127.0.0.1:$port/bench-observe?count=${BENCH_SHARED_OBSERVATIONS:-20}&warmup=${BENCH_SHARED_PROBE_WARMUP:-10}',{method:'POST'}).then(r=>r.text()).then(t=>console.log(t.trim())).catch(e=>console.log(JSON.stringify({ok:false,violations:[String(e)]})))")"
 fi
 # The server's counters, where the variant reports them (GET /bench-stats).
-stats() { node -e "fetch('http://127.0.0.1:$port/bench-stats').then(r=>r.text()).then(t=>console.log(t.trim())).catch(()=>console.log('{}'))" 2>/dev/null || echo '{}'; }
+stats() { node -e "fetch('http://127.0.0.1:$port/bench-stats').then(r=>r.ok?r.text():'{}').then(t=>console.log(t.trim())).catch(()=>console.log('{}'))" 2>/dev/null || echo '{}'; }
 read_round_trips() {
   if [[ -z "$proxy" ]]; then echo 0; return; fi
   local count

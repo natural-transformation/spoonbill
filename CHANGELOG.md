@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Changes
+
+- Pages with many interactive components publish their DOM event handlers in
+  one traversal. Encoding non-ASCII text in DOM patches also takes less work.
+  See the [click measurements](docs/render-performance-2026-12-27.md).
+
+### Fixes
+
+- **A click could run the handler of a removed component.** When a render
+  removed a child component and put an ordinary element in its place, a click
+  on that element could run the removed component's handler until the next render.
+  For example, a click on "Print" could delete the row that had been there
+  before. This affects unguarded pages in 15.0.0 and 16.0.0, long-polling
+  pages since 11.0.0, and guarded views that can recover.
+- **A page could stop answering after a long session.** With `Future` on Akka
+  HTTP or Pekko HTTP in 15.0.0 and 16.0.0, every frame sent to a page left
+  a callback behind. After many frames, a lost connection could overflow the
+  server's stack. The page could then freeze until it reloaded, losing its
+  state. The stream now releases each callback as it goes.
+
 ## 16.0.0 — 2026-12-26
 
 Spoonbill now keeps more clicks in flight during property updates and skips

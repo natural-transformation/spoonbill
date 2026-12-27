@@ -68,8 +68,21 @@ class ResumingViewSpec extends AnyFlatSpec with Matchers {
    * @param resumes
    *   whether a long-polling entry owns the view. A control case uses an
    *   ordinary unguarded view.
+   * @param componentStages
+   *   stages that render child components under a shared click handler.
+   * @param groupStages
+   *   stages that render a component with children of its own next to another
+   *   child. In odd stages an ordinary button takes the place of the last
+   *   child on each level.
+   * @param authorizeProduced
+   *   can hold a render after its bindings are collected but before it is published.
    */
-  private final class View(resumes: Boolean = true) {
+  private final class View(
+    resumes: Boolean = true,
+    componentStages: Set[Int] = Set.empty,
+    groupStages: Set[Int] = Set.empty,
+    authorizeProduced: Option[Int => Future[Unit]] = None
+  ) {
     val worker   = new TimerTestSupport.Worker
     val reports  = new Recording
     given ExecutionContext = worker
@@ -87,18 +100,49 @@ class ResumingViewSpec extends AnyFlatSpec with Matchers {
     private val gate = new AtomicReference(Option.empty[Promise[Unit]])
     private val context = Context[Future, Int, Unit]
     import context.*
+    private lazy val child = Component[Future, Int, String, Unit](0, "button") { (scope, label, _) =>
+      button(
+        label,
+        scope.event("click") { _ => Future.successful { ran :+= s"$label first" } },
+        scope.event("click") { _ => Future.successful { ran :+= s"$label second" } }
+      )
+    }
+    private lazy val group = Component[Future, Int, Int, Unit](0, "group") { (scope, state, _) =>
+      import scope.{event as on, *}
+      div(
+        child(s"inner 1 at $state"),
+        if (state % 2 == 0) child(s"inner 2 at $state")
+        else button("Act", on("click") { _ => Future.successful { ran :+= s"group $state" } })
+      )
+    }
     val app = new ApplicationInstance[Future, Int, Unit](
       Qsid.of("resuming-view", UUID.randomUUID().toString),
       frontend,
       StateManager.cached[Future](),
       0,
       state =>
-        Html(
-          body(
-            p(s"stage $state"),
-            button("Act", event("click") { _ => Future.successful { ran :+= s"stage $state" } })
+        if (componentStages(state))
+          Html(
+            body(
+              event("click") { _ => Future.successful { ran :+= s"parent $state" } },
+              (1 to 5).map(index => child(s"row $index at $state"))
+            )
           )
-        ),
+        else if (groupStages(state))
+          Html(
+            body(
+              group(state),
+              if (state % 2 == 0) child(s"outer at $state")
+              else button("Act", event("click") { _ => Future.successful { ran :+= s"stage $state" } })
+            )
+          )
+        else
+          Html(
+            body(
+              p(s"stage $state"),
+              button("Act", event("click") { _ => Future.successful { ran :+= s"stage $state" } })
+            )
+          ),
       Root,
       Router[Future, Int](
         PartialFunction.empty,
@@ -109,7 +153,8 @@ class ResumingViewSpec extends AnyFlatSpec with Matchers {
       reports,
       PartialFunction.empty,
       Duration.Zero,
-      awaitReady = Some(() => gate.getAndSet(None).fold(Future.unit)(_.future))
+      awaitReady = Some(() => gate.getAndSet(None).fold(Future.unit)(_.future)),
+      authorizeProduced = authorizeProduced
     )
 
     def start(): Unit = {
@@ -127,8 +172,8 @@ class ResumingViewSpec extends AnyFlatSpec with Matchers {
         .head
 
     def send(frame: String): Unit = { result(incoming.enqueue(frame)); worker.drain() }
-    def click(revision: Long, counter: Int = 0): Unit =
-      send(s"""[7,"$page:$revision:0:$counter:$target:click"]""")
+    def click(revision: Long, counter: Int = 0, at: String = target): Unit =
+      send(s"""[7,"$page:$revision:0:$counter:$at:click"]""")
     def plainClick(counter: Int = 0): Unit = send(s"""[0,"$counter:$target:click"]""")
     def change(state: Int): Unit = {
       result(app.topLevelComponentInstance.browserAccess.transition(_ => state))
@@ -152,6 +197,71 @@ class ResumingViewSpec extends AnyFlatSpec with Matchers {
     try {
       view.click(revision = 0L)
       view.ran shouldBe Vector("stage 0")
+    } finally view.close()
+  }
+
+  it should "keep child and parent handlers on the published revision while its replacement waits" in {
+    val checking = Promise[Int]()
+    val allow = Promise[Unit]()
+    val view = new View(
+      componentStages = Set(0, 1),
+      authorizeProduced = Some(state => { checking.trySuccess(state); allow.future })
+    )
+    view.start()
+    try {
+      val first = "1_1_1"
+      val last  = "1_1_5"
+      view.change(1)
+      result(checking.future) shouldBe 1
+      // The next render has already updated all five children.
+      view.click(revision = 0L, at = first)
+      val initial = Vector("row 1 at 0 first", "row 1 at 0 second", "parent 0")
+      view.ran shouldBe initial
+
+      allow.success(())
+      view.worker.drain()
+      view.click(revision = 0L, counter = 1, at = first)
+      view.reports.discarded shouldBe 1
+      view.ran shouldBe initial
+
+      view.click(revision = 1L, at = last)
+      view.click(revision = 1L, counter = 1, at = first)
+      view.ran shouldBe initial ++ Vector(
+        "row 5 at 1 first", "row 5 at 1 second", "parent 1",
+        "row 1 at 1 first", "row 1 at 1 second", "parent 1"
+      )
+      view.reports.errors shouldBe empty
+    } finally {
+      allow.trySuccess(())
+      view.close()
+    }
+  }
+
+  it should "publish only the current bindings when ordinary elements replace children at the same ids" in {
+    val view = new View(componentStages = Set(0))
+    view.start()
+    try {
+      view.change(1)
+      // The first button became a paragraph. The second now belongs to the parent.
+      view.click(revision = 1L, at = "1_1_1")
+      view.ran shouldBe empty
+      view.click(revision = 1L, at = "1_1_2")
+      view.ran shouldBe Vector("stage 1")
+      view.reports.errors shouldBe empty
+    } finally view.close()
+  }
+
+  it should "keep surviving handlers and drop replaced siblings at both levels" in {
+    val view = new View(groupStages = Set(0, 1))
+    view.start()
+    try {
+      view.change(1)
+      // Ordinary buttons replace the second inner child and the group's sibling.
+      view.click(revision = 1L, at = "1_1_1_1")
+      view.click(revision = 1L, at = "1_1_1_2")
+      view.click(revision = 1L, at = "1_1_2")
+      view.ran shouldBe Vector("inner 1 at 1 first", "inner 1 at 1 second", "group 1", "stage 1")
+      view.reports.errors shouldBe empty
     } finally view.close()
   }
 

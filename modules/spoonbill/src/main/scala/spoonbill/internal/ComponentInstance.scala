@@ -22,7 +22,6 @@ import avocet.events.EventId
 import avocet.events.EventPhase
 import java.util.concurrent.atomic.AtomicReference
 import scala.annotation.tailrec
-import scala.collection.AbstractMapView
 import scala.collection.MapView
 import scala.collection.concurrent.TrieMap
 import scala.collection.mutable
@@ -466,9 +465,14 @@ final class ComponentInstance[
     )
     node(proxy)
 
-    // Publish a complete snapshot of handlers after rendering is finished.
-    // (Events arriving during rendering will still use the previous snapshot.)
-    refreshHandlerSnapshot()
+    // Capture only this render's children. Unmarked instances stay owned until
+    // cleanup after publication, but their DOM addresses may already be reused.
+    val renderedChildren =
+      if (markedComponentInstances.isEmpty) Nil
+      else nestedComponents.iterator.collect {
+        case (id, child) if markedComponentInstances.contains(id) => child
+      }.toList
+    handlerSnapshot = (events.toMap, renderedChildren)
   }
 
   private def writeLoaded(newState: CS, establishBaseline: Boolean = true): F[Unit] = owner.admit() match {
@@ -645,10 +649,6 @@ final class ComponentInstance[
 
   @volatile private var handlerSnapshot: HandlerSnapshot = (Map.empty, Nil)
 
-  private def refreshHandlerSnapshot(): Unit =
-    // Must be invoked under `miscLock` so `events` and `nestedComponents` are consistent.
-    handlerSnapshot = (events.toMap, nestedComponents.values.toList)
-
   private def eventHandlersSnapshot: HandlerSnapshot =
     handlerSnapshot
 
@@ -669,6 +669,22 @@ final class ComponentInstance[
     local +++ nestedSnap
       .map(_.allEventHandlers)
       .foldLeft(MapView.empty: AllEventHandlers)(_ +++ _)
+  }
+
+  /** Freeze the handlers for one DOM revision. Iterating the concatenated
+    * views checks each key against every later sibling. A single builder
+    * preserves the iterator's last-binding-wins order without those scans.
+    */
+  private[internal] def snapshotEventHandlers(): Map[EventId, EventHandlers] = {
+    val handlers = Map.newBuilder[EventId, EventHandlers]
+    addEventHandlersTo(handlers)
+    handlers.result()
+  }
+
+  private def addEventHandlersTo(handlers: mutable.Growable[(EventId, EventHandlers)]): Unit = {
+    val (eventsSnap, nestedSnap) = eventHandlersSnapshot
+    eventsSnap.foreachEntry { (id, bindings) => handlers += id -> mapHandlers(bindings) }
+    nestedSnap.foreach(_.addEventHandlersTo(handlers))
   }
 
   def eventHandlersFor(eventId: EventId): EventHandlers = {
@@ -696,9 +712,6 @@ final class ComponentInstance[
         nested.retire()
       } else nested.dropObsoleteMisc()
     }
-
-    // Keep the published handler snapshot consistent with the current live component tree.
-    refreshHandlerSnapshot()
   }
 
   /**

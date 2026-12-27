@@ -45,7 +45,7 @@ NODE
 )"
 else
   env -u JAVA_HOME SBT_NATIVE_CLIENT=false \
-    JAVA_OPTS='-Xms128m -Xmx2g -XX:ActiveProcessorCount=2' \
+    JAVA_OPTS="${JAVA_OPTS:-} -Xms128m -Xmx2g -XX:ActiveProcessorCount=2" \
     SBT_OPTS='-Xms128m -Xmx2g -XX:ActiveProcessorCount=2 -Dsbt.supershell=false' \
     timeout --kill-after=10s 1200s \
     sbt --batch --supershell=false -Dsbt.server.autostart=false \

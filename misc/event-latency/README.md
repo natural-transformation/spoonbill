@@ -8,6 +8,8 @@ tree (`local`). Results and their interpretation are in the
 
 - `shared/plain`: a button and 50 text rows that all change on every click
   (`-Dbench.rows` changes the row count). The handler calls `access.transition`.
+  The [render comparison](#render-comparison) adds localized labels and rows
+  with their own event handlers.
 - `guarded`: the same page behind the real `BrowserAuthentication` coordinator
   with the in-memory or exclusive JDBC provider. Views are anonymous, so no login
   is needed, but every authorization check runs. `BENCH_MAINTENANCE_MS` sets the
@@ -187,6 +189,57 @@ ratios, the server-side `initializeMs` and `commitMs` distributions and the
 list of budget violations, empty when the run passed. The guarded server uses a
 fixed, benchmark-only credential key and a loopback origin; never reuse it
 outside this harness.
+
+## Render comparison
+
+The [render experiment report](../../docs/render-performance-2026-12-27.md)
+compares the same counter application on two builds. In `plain` mode, set
+`BENCH_PAGE` to `plain` (the default), `localized` (Japanese inventory labels)
+or `components` (one selectable button component per row). `BENCH_ROWS` sets
+the table size. With an explicit page and warmup, the client checks every
+label in the first patch. For components it also counts buttons in the initial
+HTML. Each click still waits for the new count and the event counter.
+
+Set `BENCH_WARMUP_BARRIER=1` for `result.measuredClicksPerSecond`. This times
+the interval from releasing all warmed clients until their last clicks finish.
+The older `clicksPerSecond` field includes setup and warmup in the denominator.
+For example, after running `prepare.sh` inside the Nix shell, run
+
+```sh
+BENCH_PAGE=components BENCH_ROWS=256 BENCH_WARMUP_BARRIER=1 \
+  bash misc/event-latency/run.sh local plain 1 3000 2000
+```
+
+For the matched comparison, run the following in Bash from the repository root
+inside `nix develop`. Keep both builds in place until the script exits. This
+uses the local fixture and all its dependencies for both versions, substituting
+only the runtime and Pekko adapter JARs from the reference.
+
+```bash
+set -euo pipefail
+ref=$(mktemp -d)
+git archive 8d40c77d | tar -xf - -C "$ref"
+(cd "$ref" && sbt --batch --supershell=false -Dsbt.server.autostart=false pekko/Runtime/printClasspath)
+bash misc/event-latency/prepare.sh
+dir=misc/event-latency/target
+out=target/out/jvm/scala-3.3.9
+classpath=$(cat "$dir/cp-local.txt")
+for module in spoonbill spoonbill-pekko; do
+  [[ "$classpath" == *"$PWD/$out/$module/"* ]]
+  classpath=${classpath/"$PWD/$out/$module/"/"$ref/$out/$module/"}
+done
+printf '%s\n' "$classpath" > "$dir/cp-reference.txt"
+results="$dir/render-$(date +%Y%m%d-%H%M%S)"
+bash misc/event-latency/measure-render.sh reference local "$results"
+```
+
+Each file in `$results` records one JVM run. The file name gives the
+page, row count, user count, pair number and classpath label. For each page
+size and user count, divide the median of the three local
+`result.measuredClicksPerSecond` values by the reference median. Compare
+`result.patchMs.p50` and `result.patchMs.p99` the same way, with lower latency
+preferred. The runner stops on an incomplete session, reconnect or server
+error. It sets `-Xss8m` on both JVMs for the reference's disconnect path.
 
 ## Comparing JDBC revisions
 

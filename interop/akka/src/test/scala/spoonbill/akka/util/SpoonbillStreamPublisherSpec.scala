@@ -49,6 +49,38 @@ class SpoonbillStreamPublisherSpec extends AnyFlatSpec with Matchers {
     subscriber.errors shouldBe empty
   }
 
+  for (disconnect <- List(false, true)) {
+    val ending = if (disconnect) "disconnect" else "upstream failure"
+    it should s"settle a long series of individual requests without overflowing on $ending" in {
+      val total = 20000
+      val failure = new IllegalStateException("end of stream")
+      var pulls = 0
+      var cancellations = 0
+      val stream = new Stream[Future, Int] {
+        def pull(): Future[Option[Int]] = {
+          pulls += 1
+          if (pulls > total) Future.failed(failure) else Future.successful(Some(pulls))
+        }
+        def cancel(): Future[Unit] = { cancellations += 1; Future.unit }
+      }
+      val subscriber = new Probe
+      new SpoonbillStreamPublisher(stream, fanout = false).subscribe(subscriber)
+      val subscription = subscriber.subscription.get
+      // Each request resumes the pending demand, as on a long-lived socket.
+      (1 to total).foreach(_ => subscription.request(1))
+      pulls shouldBe total
+      if (disconnect) subscription.cancel() else subscription.request(1)
+      subscription.cancel()
+      subscription.request(1)
+
+      pulls shouldBe (if (disconnect) total else total + 1)
+      cancellations shouldBe (if (disconnect) 1 else 0)
+      subscriber.values shouldBe (1 to total).toVector
+      subscriber.errors shouldBe (if (disconnect) Vector.empty else Vector(failure))
+      subscriber.completed shouldBe 0
+    }
+  }
+
   it should "report an upstream failure once and stop pulling" in {
     val error = new IllegalStateException("upstream")
     var pulls = 0

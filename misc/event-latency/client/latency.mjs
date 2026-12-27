@@ -21,12 +21,10 @@
 //                      apart from steady-state saves.
 //   BENCH_RECONNECT=1  after warmup every user drops its socket and reconnects
 //                      to the same view, which restores the saved projection.
-//   BENCH_WARMUP_BARRIER=1  with BENCH_PHASES=1: every user finishes its warmup
-//                      before anyone starts the measured clicks, and the
-//                      counters are recorded at that boundary (afterWarmup)
-//                      and again once the measured clicks' outstanding server
-//                      work has drained (afterDrain). measuredSeconds covers
-//                      the measured clicks only.
+//   BENCH_WARMUP_BARRIER=1  every user finishes warmup before anyone starts
+//                      the measured clicks. measuredSeconds covers those clicks
+//                      only. With BENCH_PHASES=1, also record counters at the
+//                      barrier (afterWarmup) and after work drains (afterDrain).
 //
 // BENCH_TRANSPORT=long-polling uses long polling instead of the WebSocket, as
 // a browser does when its WebSocket is blocked (unguarded pages only). A page
@@ -41,7 +39,9 @@ const users = Number(usersArg), clicks = Number(clicksArg), warmup = Number(warm
 const login = process.env.BENCH_LOGIN === '1';
 const phased = process.env.BENCH_PHASES === '1';
 const reconnectAfterWarmup = process.env.BENCH_RECONNECT === '1';
-const warmupBarrier = phased && process.env.BENCH_WARMUP_BARRIER === '1';
+const warmupBarrier = process.env.BENCH_WARMUP_BARRIER === '1';
+const pageKind = process.env.BENCH_PAGE;
+const rows = Number(process.env.BENCH_ROWS || 50);
 const countFile = process.env.BENCH_COUNT_FILE;
 const polling = process.env.BENCH_TRANSPORT === 'long-polling';
 if (polling && (login || reconnectAfterWarmup)) throw new Error('Long polling is measured on unguarded pages only');
@@ -76,6 +76,8 @@ async function loadPage(cookie) {
   const response = await fetch(base + '/', { redirect: 'manual', headers: cookie ? { Cookie: cookie } : {} });
   const html = await response.text();
   if (response.status !== 200) throw new Error(`page status ${response.status}`);
+  if (pageKind === 'components' && (html.match(/<button\b/g) ?? []).length !== rows + 1)
+    throw new Error('Expected the counter and one button per component');
   const sid = /sid:'([^']+)'/.exec(html)[1];
   return { sid, cookie: withCookies(cookie, response), ...transport(html), counters: new Map() };
 }
@@ -185,7 +187,19 @@ async function click(session, expected) {
   const started = performance.now();
   let patchAt = 0;
   const done = until(session, () => {
-    if (!patched && session.lastText.includes(marker)) { patched = true; patchAt = performance.now(); }
+    if (!patched && session.lastText.includes(marker)) {
+      patched = true;
+      patchAt = performance.now();
+      // Check the whole table once during warmup, outside the measured window.
+      if (pageKind && expected === 1 && warmup > 0) {
+        const frame = JSON.parse(session.lastText);
+        const values = new Set(frame[0] === 20 ? frame[4] : frame);
+        for (let row = 1; row <= rows; row++) {
+          const label = pageKind === 'localized' ? `商品番号 ${row} の在庫数は ${row} 個です` : `row ${row} value ${row}`;
+          if (!values.has(label)) throw new Error(`Missing ${pageKind} row ${row} in first patch`);
+        }
+      }
+    }
     return patched && (session.counters.get(key) ?? 0) > counter;
   }, 15000);
   session.send(message);
@@ -314,19 +328,19 @@ const pct = (values, q) => values[Math.min(values.length - 1, Math.max(0, Math.c
 const results = [];
 const started = performance.now();
 let afterOpen = null, afterWarmup = null, afterDrain = null, measuredSeconds = null;
-if (phased) {
+if (phased || warmupBarrier) {
   const opened = await Promise.all(Array.from({ length: users }, () => open()));
-  afterOpen = await phaseStats();
+  if (phased) afterOpen = await phaseStats();
   const runs = Promise.all(opened.map(value => run(value, results)));
   if (warmupBarrier) {
     // A user that fails before the barrier rejects runs, which ends the wait.
     await Promise.race([warmedUp, runs]);
-    afterWarmup = await phaseStats();
+    if (phased) afterWarmup = await phaseStats();
     const measuredStarted = performance.now();
     releaseMeasured();
     const sessions = await runs;
     measuredSeconds = (performance.now() - measuredStarted) / 1000;
-    afterDrain = await drainedStats();
+    if (phased) afterDrain = await drainedStats();
     for (const session of sessions) session?.close();
   } else await runs;
 } else {
@@ -341,6 +355,7 @@ const summary = values => {
 };
 const round = object => object && Object.fromEntries(Object.entries(object).map(([key, value]) => [key, Math.round(value * 100) / 100]));
 console.log(JSON.stringify({ base, transport: polling ? 'long-polling' : 'web-socket', users, clicksPerUser: clicks, warmup, thinkMs: think, samples: results.length,
+  ...(pageKind ? { page: pageKind, rows } : {}),
   clicksPerSecond: Math.round(results.length / elapsed), reconnects: totals.reconnects,
   reconnectMs: round(summary(totals.reconnectMs)),
   openMs: round(summary(totals.openMs)), restores: totals.restoreMs.length, restoreAttempts: totals.restoreAttempts,
