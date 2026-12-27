@@ -83,19 +83,21 @@ final class SpoonbillStreamPublisher[F[_]: Effect, T](stream: Stream[F, T], fano
       catch { case NonFatal(_) => task.run() }
     }
 
+    // Return the recursive effect directly. A trailing map to Unit retains
+    // one Future callback per frame and unwinds them all on disconnect.
     private def loop(): F[Unit] =
-      for {
-        _         <- countdown.decOrLock()
-        maybeItem <- if (!live) Effect[F].none[T] else stream.pull()
-        _ <- if (!live) Effect[F].unit else maybeItem match {
-               case Some(item) =>
-                 emit(item)
-                 loop()
-               case None =>
-                 if (decide(Event.Complete) == Command.Complete) subscriber.onComplete()
-                 Effect[F].unit
-             }
-      } yield ()
+      countdown.decOrLock().flatMap { _ =>
+        if (!live) Effect[F].unit
+        else stream.pull().flatMap {
+          case _ if !live => Effect[F].unit
+          case Some(item) =>
+            emit(item)
+            loop()
+          case None =>
+            if (decide(Event.Complete) == Command.Complete) subscriber.onComplete()
+            Effect[F].unit
+        }
+      }
 
     loop().runAsync {
       case Left(error) => if (decide(Event.Fail) == Command.Fail) subscriber.onError(error)
