@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Changes
+
+- Pages with many interactive components publish their DOM event handlers in
+  one traversal. Encoding non-ASCII text in DOM patches also takes less work.
+  See the [click measurements](docs/render-performance-2026-12-27.md).
+
+### Fixes
+
+- When an ordinary element replaces a child component at the same DOM address,
+  the new render no longer includes the removed child's event handlers.
+- Long-lived Akka and Pekko streams using `Future` no longer accumulate a
+  callback per item that can overflow the stack on disconnect or failure.
+
 ## 16.0.0 — 2026-12-26
 
 Spoonbill now keeps more clicks in flight during property updates and skips

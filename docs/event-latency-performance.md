@@ -1,5 +1,8 @@
 # Event latency: Spoonbill 1.x, 8.0.1 and the current change
 
+For the later comparison of large tables, localized text and interactive rows,
+see [WebSocket click performance on large tables](render-performance-2026-12-27.md).
+
 Measured 2026-11-03 on one Apple-silicon machine (16 cores, JDK 21, PostgreSQL 14),
 with the [end-to-end click harness](../misc/event-latency/README.md); the
 [authenticated snapshot modes](#authenticated-views-with-durable-snapshots-inline-and-reference-backed)
