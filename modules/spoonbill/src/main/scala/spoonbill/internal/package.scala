@@ -19,6 +19,8 @@ package object internal {
       }
   }
 
+  private final val HexDigits = "0123456789abcdef"
+
   private[spoonbill] def jsonEscape(sb: mutable.StringBuilder, s: String, unicode: Boolean): Unit = {
     var i   = 0
     val len = s.length
@@ -32,8 +34,14 @@ package object internal {
         case '\r' => sb.append("\\r")
         case '\t' => sb.append("\\t")
         case c =>
-          if (c < ' ' || (c > '~' && unicode)) sb.append("\\u%04x" format c.toInt)
-          else sb.append(c)
+          if (c < ' ' || (c > '~' && unicode)) {
+            // JSON escapes each UTF-16 code unit, including each half of a surrogate pair.
+            sb.append("\\u")
+            sb.append(HexDigits.charAt(c >>> 12))
+            sb.append(HexDigits.charAt((c >>> 8) & 15))
+            sb.append(HexDigits.charAt((c >>> 4) & 15))
+            sb.append(HexDigits.charAt(c & 15))
+          } else sb.append(c)
       }
       i += 1
     }
