@@ -55,40 +55,72 @@ object FileIO {
     stream => writeTo(stream)(new FileOutputStream(path.toFile, append))
 
   private enum Output {
-    case Pending, Released
+    case Pending, Writing, CloseRequested, Released
     case Open(stream: OutputStream)
+  }
+
+  // Monix and Cats Effect 2 can run cleanup concurrently with the opener
+  // or the single writer. Only an idle handle can be closed by cleanup.
+  private final class OutputOwner {
+    import Output.*
+    private val state = new AtomicReference[Output](Pending)
+
+    private def cancelled(): Nothing = throw new CancellationException("File write cancelled")
+
+    def acquire(create: => OutputStream): Open = {
+      if (state.get() == Released) cancelled()
+      val handle = new Open(create)
+      if (!state.compareAndSet(Pending, handle)) {
+        handle.stream.close()
+        cancelled()
+      }
+      handle
+    }
+
+    def write(handle: Open, bytes: Array[Byte]): Unit = {
+      if (!state.compareAndSet(handle, Writing)) cancelled()
+      try handle.stream.write(bytes)
+      finally {
+        // Only cancellation can prevent handing the same handle back.
+        if (!state.compareAndSet(Writing, handle)) {
+          state.set(Released)
+          try handle.stream.close()
+          catch { case NonFatal(_) => () }
+        }
+      }
+      // Some runtimes can keep executing synchronous pulls after cancellation.
+      if (state.get() == Released) cancelled()
+    }
+
+    def release(): Unit = {
+      val previous = state.getAndUpdate {
+        case Writing | CloseRequested => CloseRequested
+        case _                        => Released
+      }
+      previous match {
+        case Open(out) => out.close()
+        case _         => ()
+      }
+    }
   }
 
   private[io] def writeTo[F[_], B: BytesLike](stream: Stream[F, B])(open: => OutputStream)(using
     F: Effect[F]
   ): F[Unit] =
     F.delayAsync {
-      // One owner per execution. On Monix and Cats Effect 2 cancellation
-      // can run the finalizer while the file is still being opened.
-      val output = new AtomicReference[Output](Output.Pending)
-
-      def acquire(): OutputStream = {
-        if (output.get() == Output.Released) throw new CancellationException("File write cancelled")
-        val out = open
-        if (!output.compareAndSet(Output.Pending, Output.Open(out))) {
-          out.close()
-          throw new CancellationException("File write cancelled")
-        }
-        out
-      }
-
-      def release(): Unit = output.getAndSet(Output.Released) match {
-        case Output.Open(out) => out.close()
-        case _                => ()
+      val owner = new OutputOwner
+      val write = F.delay(owner.acquire(open)).flatMap { handle =>
+        copy(stream, bytes => owner.write(handle, bytes))
       }
 
       // Report close errors on success. On failure or cancellation, cleanup
       // must leave the original outcome intact.
-      val write = F.delay(acquire()).flatMap(out => copy(stream, out))
-      F.guarantee(write.after(F.delay(release())))(F.delay(release()).recover { case NonFatal(_) => () })
+      F.guarantee(write.after(F.delay(owner.release())))(F.delay(owner.release()).recover { case NonFatal(_) => () })
     }
 
-  private def copy[F[_], B: BytesLike](stream: Stream[F, B], out: OutputStream)(using F: Effect[F]): F[Unit] = {
+  private def copy[F[_], B: BytesLike](stream: Stream[F, B], write: Array[Byte] => Unit)(using
+    F: Effect[F]
+  ): F[Unit] = {
     // Built-in Futures run callbacks inline. Trampoline the next pull when
     // chunks are ready immediately. Other effects keep their own scheduler.
     val trampoline = F.isInstanceOf[Effect.BuiltinFutureEffect]
@@ -99,7 +131,7 @@ object FileIO {
       F.delayAsync(stream.pull()).flatMap {
         case None => F.unit
         case Some(chunk) =>
-          F.delay(out.write(BytesLike[B].asArray(chunk))).flatMap { _ =>
+          F.delay(write(BytesLike[B].asArray(chunk))).flatMap { _ =>
             if (trampoline) F.fork(loop())(ExecutionContext.parasitic)
             else loop()
           }

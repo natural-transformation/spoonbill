@@ -1,8 +1,8 @@
 package spoonbill.effect.io
 
-import java.io.ByteArrayOutputStream
+import java.io.{ByteArrayOutputStream, OutputStream}
 import java.nio.file.Files
-import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, Executors, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 import monix.eval.Task
 import monix.execution.Scheduler
@@ -10,6 +10,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext}
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 import spoonbill.effect.{Effect, Stream}
 import spoonbill.monix.MonixTaskEffect
 
@@ -51,28 +52,94 @@ final class FileWriteTaskSpec extends AnyFlatSpec with Matchers {
     closes.get() shouldBe 1
   }
 
-  it should "close a handle that arrives after cancellation without pulling" in {
-    val opening = new CountDownLatch(1)
-    val resume  = new CountDownLatch(1)
-    val closed  = new CountDownLatch(1)
+  it should "keep every pull on the caller's scheduler while writing multiple chunks" in {
+    val caller = Scheduler.singleThread("file-write-caller")
+    val output = new ByteArrayOutputStream
+    val chunks = Iterator(Array[Byte](1, 2), Array[Byte](3), Array[Byte](4, 5))
+    val pulls  = new ConcurrentLinkedQueue[Boolean]()
+    val stream = new Stream[Task, Array[Byte]] {
+      def pull(): Task[Option[Array[Byte]]] = Task.deferAction { scheduler =>
+        pulls.add(scheduler eq caller)
+        Task.now(chunks.nextOption())
+      }
+      def cancel(): Task[Unit] = Task.unit
+    }
+    try {
+      Await.result(FileIO.writeTo(stream)(output).runToFuture(caller), 5.seconds)
+      output.toByteArray shouldBe Array[Byte](1, 2, 3, 4, 5)
+      pulls.asScala.toList shouldBe List(true, true, true, true)
+    } finally caller.shutdown()
+  }
+
+  // Monix can run finalizers on the cancelling thread. Wait for the worker
+  // itself to finish before checking what happened after cancellation.
+  private final class Pause {
+    private val entered = new CountDownLatch(1)
+    private val resume  = new CountDownLatch(1)
+
+    def block(): Unit = {
+      entered.countDown()
+      require(resume.await(10, TimeUnit.SECONDS))
+    }
+
+    def cancelDuring(write: Task[Unit]): Unit = {
+      val worker = Executors.newSingleThreadExecutor()
+      val shift  = Task.shift(Scheduler(ExecutionContext.fromExecutor(worker)))
+      try {
+        val running = shift.flatMap(_ => write).runToFuture
+        entered.await(5, TimeUnit.SECONDS) shouldBe true
+        running.cancel()
+      } finally {
+        resume.countDown()
+        worker.shutdown()
+        worker.awaitTermination(5, TimeUnit.SECONDS) shouldBe true
+      }
+    }
+  }
+
+  it should "close a late handle exactly once without pulling after cancellation" in {
+    val opening = new Pause
+    val closes  = new AtomicInteger()
     val pulls   = new AtomicInteger()
     val stream = new Stream[Task, Array[Byte]] {
-      def pull(): Task[Option[Array[Byte]]] = Task.eval { pulls.incrementAndGet(); None }
+      def pull(): Task[Option[Array[Byte]]] = {
+        pulls.incrementAndGet()
+        Task.now(None)
+      }
       def cancel(): Task[Unit] = Task.unit
     }
     val write = FileIO.writeTo(stream) {
-      opening.countDown()
-      require(resume.await(10, TimeUnit.SECONDS))
+      opening.block()
       new ByteArrayOutputStream {
-        override def close(): Unit = closed.countDown()
+        override def close(): Unit = { closes.incrementAndGet(); () }
       }
     }
-    val running = Task.shift(Scheduler.global).flatMap(_ => write).runToFuture
-    try {
-      opening.await(5, TimeUnit.SECONDS) shouldBe true
-      running.cancel()
-    } finally resume.countDown()
-    closed.await(5, TimeUnit.SECONDS) shouldBe true
+    opening.cancelDuring(write)
     pulls.get() shouldBe 0
+    closes.get() shouldBe 1
+  }
+
+  it should "finish the active write, close once and stop pulling on cancellation" in {
+    val writing = new Pause
+    val events  = new ConcurrentLinkedQueue[String]()
+    val output = new OutputStream {
+      def write(value: Int): Unit = {
+        events.add(s"write $value")
+        writing.block()
+        events.add("written")
+        ()
+      }
+      override def close(): Unit = { events.add("close"); () }
+    }
+    val source = new Stream[Task, Array[Byte]] {
+      private val chunks = Iterator(Array[Byte](42), Array[Byte](43))
+      def pull(): Task[Option[Array[Byte]]] = {
+        events.add("pull")
+        Task.now(chunks.nextOption())
+      }
+      def cancel(): Task[Unit] = Task.unit
+    }
+    writing.cancelDuring(FileIO.writeTo(source)(output))
+    events.asScala.toList shouldBe List("pull", "write 42", "written", "close")
   }
 }
