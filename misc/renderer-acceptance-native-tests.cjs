@@ -4,6 +4,7 @@
 // dispatches real events to prove that the current handlers run exactly once.
 'use strict';
 const assert = require('node:assert/strict');
+const {readFile} = require('node:fs/promises');
 const {setTimeout: pause} = require('node:timers/promises');
 const {scenarios, decodeOps, sortOps} = require('./renderer-acceptance-cases.cjs');
 const {checkPagePolicy} = require('./browser-page-policy.cjs');
@@ -25,7 +26,9 @@ const policies = {
   'csp': 'example', 'csp-polling': 'example', 'csp-report': 'report-only', 'csp-eval': 'eval',
   'csp-live': 'example', 'csp-live-strict': 'strict'
 };
-const cases = selection('SPOONBILL_F2_SCENARIOS', [...Object.keys(scenarios), 'bootstrap', 'burst', 'queued', 'parasitic', ...Object.keys(policies)]);
+const cases = selection('SPOONBILL_F2_SCENARIOS', [
+  ...Object.keys(scenarios), 'bootstrap', 'burst', 'queued', 'parasitic', 'downloads', ...Object.keys(policies)
+]);
 const fault = selection('SPOONBILL_F2_FAULT', ['none', 'truncate-names'])[0];
 
 async function control(context, command, timeout = 10000) {
@@ -152,6 +155,24 @@ async function checkBurst(page, last, checkProgress) {
   }
   assert.equal(loads, 1, 'No reload during the burst');
   assert.equal(sockets, 1, 'No reconnect during the burst');
+}
+
+async function checkDownloads(page) {
+  await page.goto(origin);
+  await page.waitForFunction(() => window.Spoonbill?.ready === true);
+  for (const name of ['sized', 'unsized']) {
+    const started = page.waitForEvent('download').catch(error => {
+      throw new Error(`${name} download did not start. ${error.message}`);
+    });
+    const [download] = await Promise.all([started, page.click('#' + name)]);
+    assert.equal(download.suggestedFilename(), name + '.bin');
+    // The event announces a download before its last bytes arrive.
+    const path = await Promise.race([
+      download.path(),
+      pause(10000, null, {ref: false}).then(() => assert.fail(`${name} download did not finish`))
+    ]);
+    assert.deepEqual(await readFile(path), Buffer.from([0, 1, 2, 13, 10, 255]));
+  }
 }
 
 async function checkBootstrap(page, ids) {
@@ -281,16 +302,17 @@ async function exercise(browser, engine, scenario, ids) {
   let phase = 'start';
   try {
     const bursts = {burst: 10001, queued: 300, parasitic: 300};
-    const storage = bursts[scenario] ? '?owned=1' : '';
+    const storage = bursts[scenario] || scenario === 'downloads' ? '?owned=1' : '';
     const run = await control(context, `start/${scenario}/${ids}/${fault}${storage}`);
     assert.equal(run.witnessesCollide, true);
     const page = await context.newPage();
     page.setDefaultTimeout(10000);
     page.setDefaultNavigationTimeout(10000);
     page.on('pageerror', error => errors.push(`pageerror ${clip(error.message)}`));
-    if (scenario === 'bootstrap' || bursts[scenario] || policies[scenario]) {
+    if (scenario === 'bootstrap' || scenario === 'downloads' || bursts[scenario] || policies[scenario]) {
       phase = scenario;
       if (scenario === 'bootstrap') await checkBootstrap(page, ids);
+      else if (scenario === 'downloads') await checkDownloads(page);
       else if (bursts[scenario]) await checkBurst(page, bursts[scenario], scenario === 'parasitic');
       else await checkPolicy(page, scenario);
       assert.deepEqual(errors, []);

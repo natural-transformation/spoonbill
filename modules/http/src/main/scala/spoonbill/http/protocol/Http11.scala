@@ -4,7 +4,7 @@ import scala.collection.mutable
 import scala.concurrent.ExecutionContext
 import spoonbill.data.BytesLike
 import spoonbill.data.syntax._
-import spoonbill.effect.{Decoder, Effect, Stream}
+import spoonbill.effect.{Decoder, Effect, StateCell, Stream}
 import spoonbill.effect.syntax._
 import spoonbill.web.{Headers, PathAndQuery, Request, Response}
 import spoonbill.web.Response.Status
@@ -21,9 +21,10 @@ class Http11[B: BytesLike](
   require(maxChunkLineBytes >= 3 && maxTrailerBytes >= 2, "Invalid chunk framing limits")
 
   import Http11._
+  import ResponseFramingMachine.{Body, Eof, Plan, Stage, Step, Value, Version}
 
   private final val NewLine         = "\r\n"
-  private final val LastChunk       = Stream(BytesLike[B].ascii("0\r\n\r\n"))
+  private final val LastChunk       = BytesLike[B].ascii("0\r\n\r\n")
   private final val HeaderDelimiter = BytesLike[B].ascii("\r\n\r\n")
   private final val CRLF            = BytesLike[B].ascii("\r\n")
 
@@ -40,43 +41,62 @@ class Http11[B: BytesLike](
     onBodyCompleted: () => Unit = () => ()
   ): Stream[F, Request[Stream[F, B]]] = decoder
     .decode(BytesLike[B].empty)(decodeRequest)
-    .map { request =>
-      def framed(make: (() => Unit) => Stream[F, B]): Stream[F, B] = {
-        var completed = false
-        var notified = false
-        onBodyStarted()
-        val body = make(() => { completed = true })
-        new Stream[F, B] {
-          def pull(): F[Option[B]] = body.pull().map { value =>
-            if (value.isEmpty && !completed) throw new InvalidFraming("Incomplete HTTP request body")
-            // Decoder has now installed its take-back tail. Only then can the
-            // connection safely move on to a pipelined request.
-            if (completed && !notified) { onBodyCompleted(); notified = true }
-            value
-          }
-          def cancel(): F[Unit] = body.cancel()
-        }
-      }
-      val body = request.contentLength match {
-          case Some(0) =>
-            Stream.empty
-          case Some(contentLength) =>
-            framed { complete => decoder.decode(0L) { (count, incoming) =>
-              val result = decodeLimitedBody(count, incoming, contentLength)
-              result._2 match {
-                case _: Decoder.Action.PushFinish[?] | _: Decoder.Action.ForkFinish[?, ?] => complete()
-                case _ => ()
-              }
-              result
-            } }
-          case None if request.header(Headers.TransferEncoding).contains("chunked") =>
-            framed(complete => decodeChunkedBody(decoder, complete))
-          case None => Stream.empty
-      }
-      request.copy(body = body)
+    .map(request => withBody(request, decoder, onBodyStarted, onBodyCompleted))
+
+  // Keep the wire version with this request, without adding transport fields
+  // to the shared web.Request API or putting them into application headers.
+  private[http] def decodeIncoming[F[_]: Effect](
+    decoder: Decoder[F, B],
+    onBodyStarted: () => Unit,
+    onBodyCompleted: () => Unit
+  ): Stream[F, Incoming[Stream[F, B]]] = decoder
+    .decode(BytesLike[B].empty)((buffer, bytes) => decodeHead(buffer, bytes)(parseHead))
+    .map { incoming =>
+      Incoming(withBody(incoming.request, decoder, onBodyStarted, onBodyCompleted), incoming.version)
     }
 
-  def decodeRequest(buffer: B, incoming: B): (B, Decoder.Action[B, Request[Unit]]) = {
+  private def withBody[F[_]: Effect](
+    request: Request[Unit], decoder: Decoder[F, B], onBodyStarted: () => Unit, onBodyCompleted: () => Unit
+  ): Request[Stream[F, B]] = {
+    def framed(make: (() => Unit) => Stream[F, B]): Stream[F, B] = {
+      var completed = false
+      var notified = false
+      onBodyStarted()
+      val body = make(() => { completed = true })
+      new Stream[F, B] {
+        def pull(): F[Option[B]] = body.pull().map { value =>
+          if (value.isEmpty && !completed) throw new InvalidFraming("Incomplete HTTP request body")
+          // Decoder has now installed its take-back tail. Only then can the
+          // connection safely move on to a pipelined request.
+          if (completed && !notified) { onBodyCompleted(); notified = true }
+          value
+        }
+        def cancel(): F[Unit] = body.cancel()
+      }
+    }
+    val body = request.contentLength match {
+        case Some(0) =>
+          Stream.empty
+        case Some(contentLength) =>
+          framed { complete => decoder.decode(0L) { (count, incoming) =>
+            val result = decodeLimitedBody(count, incoming, contentLength)
+            result._2 match {
+              case _: Decoder.Action.PushFinish[?] | _: Decoder.Action.ForkFinish[?, ?] => complete()
+              case _ => ()
+            }
+            result
+          } }
+        case None if request.header(Headers.TransferEncoding).contains("chunked") =>
+          framed(complete => decodeChunkedBody(decoder, complete))
+        case None => Stream.empty
+    }
+    request.copy(body = body)
+  }
+
+  def decodeRequest(buffer: B, incoming: B): (B, Decoder.Action[B, Request[Unit]]) =
+    decodeHead(buffer, incoming)(parseRequest)
+
+  private def decodeHead[A](buffer: B, incoming: B)(parse: (B, Long) => (B, A)): (B, Decoder.Action[B, A]) = {
     // Inspect only the remaining header budget before concatenating. A socket
     // read may also contain a large body, which is not part of this limit.
     require(buffer.length < maxRequestHeaderBytes, "HTTP request header too large")
@@ -87,7 +107,7 @@ class Http11[B: BytesLike](
         require(allBytes.length < maxRequestHeaderBytes, "HTTP request header too large")
         (allBytes, Decoder.Action.TakeNext)
       case lastByteOfHeader =>
-        val (bodyBytes, request) = parseRequest(allBytes, lastByteOfHeader)
+        val (bodyBytes, request) = parse(allBytes, lastByteOfHeader)
         (BytesLike[B].empty, Decoder.Action.Fork(request, bodyBytes ++ incoming.slice(accepted)))
     }
   }
@@ -177,6 +197,11 @@ class Http11[B: BytesLike](
   }
 
   def parseRequest(allBytes: B, lastByteOfHeader: Long): (B, Request[Unit]) = {
+    val (remaining, incoming) = parseHead(allBytes, lastByteOfHeader)
+    (remaining, incoming.request)
+  }
+
+  private def parseHead(allBytes: B, lastByteOfHeader: Long): (B, Incoming[Unit]) = {
     require(lastByteOfHeader >= 0 && lastByteOfHeader <= allBytes.length - 4 &&
       allBytes(lastByteOfHeader) == '\r' && allBytes(lastByteOfHeader + 1) == '\n' &&
       allBytes(lastByteOfHeader + 2) == '\r' && allBytes(lastByteOfHeader + 3) == '\n',
@@ -251,7 +276,7 @@ class Http11[B: BytesLike](
       contentLength = length
     )
     val bodyBytes = allBytes.slice(lastByteOfHeader + 4, allBytes.length)
-    (bodyBytes, request)
+    (bodyBytes, Incoming(request, if (version == "HTTP/1.0") Version.Http10 else Version.Http11))
   }
 
   def findLastHeaderEnd(bytes: B): Long =
@@ -320,13 +345,17 @@ class Http11[B: BytesLike](
     (bodyBytes, response)
   }
 
-  def renderResponseHeader(status: Status, headers: Seq[(String, String)]): String = {
+  def renderResponseHeader(status: Status, headers: Seq[(String, String)]): String =
+    responseHeader(Version.Http11, status, headers)
+
+  private def responseHeader(version: Version, status: Status, headers: Seq[(String, String)]): String = {
     Headers.validateValue(status.phrase)
     headers.foreach { case (name, value) => Headers.validate(name, value) }
     val builder = new java.lang.StringBuilder()
 
     builder
-      .append("HTTP/1.1 ")
+      .append(version.wire)
+      .append(' ')
       .append(status.codeAsString)
       .append(' ')
       .append(status.phrase)
@@ -389,43 +418,115 @@ class Http11[B: BytesLike](
       .map(_ ++ request.body) // TODO add chunked encoding
   }
 
-  def renderResponse[F[_]: Effect](response: Response[Stream[F, B]]): F[Stream[F, B]] = {
-    def go(readers: Seq[(String, String)], body: Stream[F, B]) =
-      Effect[F].delay {
-      val fullHeaderString = renderResponseHeader(response.status, readers)
-        BytesLike[B].ascii(fullHeaderString)
-      }.flatMap(bytes => Stream(bytes).mat().map(_ ++ body))
-    response.contentLength match {
-      case Some(s)                                              => go((Headers.ContentLength -> s.toString) +: response.headers, response.body)
-      case None if response.status == Status.SwitchingProtocols => go(response.headers, response.body)
-      case None if response.header(Headers.TransferEncoding).contains("chunked") =>
-        val chunkedBody = response.body.map { chunk =>
-          BytesLike[B].ascii(chunk.length.toHexString) ++
-            CRLF ++
-            chunk ++
-            CRLF
-        }
-        LastChunk
-          .mat()
-          .flatMap { lastChunk =>
-            go(response.headers, chunkedBody ++ lastChunk)
+  /** Render a response to an HTTP/1.1 GET when no request context is available. */
+  def renderResponse[F[_]: Effect](response: Response[Stream[F, B]]): F[Stream[F, B]] =
+    renderFor(response, Request.Method.Get, Version.Http11, requestClose = false).map(_.bytes)
+
+  private[http] def renderFor[F[_]: Effect](
+    response: Response[Stream[F, B]],
+    method: Request.Method,
+    version: Version,
+    requestClose: Boolean
+  ): F[Rendered[F, B]] = Effect[F].delay {
+    val (plan, fields) = framing(response, method, version, requestClose)
+    val header = version match {
+      case Version.Http11 => renderResponseHeader(response.status, fields)
+      case Version.Http10 => responseHeader(version, response.status, fields)
+    }
+    Rendered(new Output(BytesLike[B].ascii(header), plan.body, response.body), plan.last)
+  }
+
+  private def framing(
+    response: Response[?], method: Request.Method, version: Version, requestClose: Boolean
+  ): (Plan, Seq[(String, String)]) = {
+    // Normalize explicit framing fields before writing any bytes. Application
+    // metadata and raw headers must agree on one unambiguous length or coding.
+    val fields = Vector.newBuilder[(String, String)]
+    var size = Option.empty[Long]
+    var chunked = false
+    val close = requestClose || closesConnection(response)
+    response.headers.foreach { case field @ (name, value) =>
+      Headers.validate(name, value)
+      if (Headers.ContentLength.equalsIgnoreCase(name)) {
+        val raw = value.trim
+        require(size.isEmpty && raw.nonEmpty && raw.forall(c => c >= '0' && c <= '9'), "Invalid response Content-Length")
+        // Keep rejected field values out of the server's diagnostic.
+        size = Some(raw.toLongOption.getOrElse(throw new InvalidFraming("Invalid response Content-Length")))
+      } else if (Headers.TransferEncoding.equalsIgnoreCase(name)) {
+        require(!chunked && value.trim.equalsIgnoreCase("chunked"), "Unsupported response Transfer-Encoding")
+        chunked = true
+      } else fields += field
+    }
+    require(size.forall(length => response.contentLength.forall(_ == length)), "Conflicting response Content-Length")
+    val length = response.contentLength.orElse(size)
+    require(!chunked || length.isEmpty, "Ambiguous HTTP response framing")
+    val plan = ResponseFramingMachine.plan(version, method, response.status.code, length, close)
+    val framed = plan.body match {
+      case Body.Fixed(n) => (Headers.ContentLength -> n.toString) +: fields.result()
+      case Body.Suppress(Some(n)) => (Headers.ContentLength -> n.toString) +: fields.result()
+      case Body.Chunked => fields.result() :+ Headers.TransferEncodingChunked
+      case _ => fields.result()
+    }
+    if (plan.last && plan.body != Body.Switched) {
+      val retained = framed.filterNot(_._1.equalsIgnoreCase(Headers.Connection))
+      (plan, retained :+ (Headers.Connection -> "close"))
+    } else (plan, framed)
+  }
+
+  /** Send a header, then each source value, and exactly one terminating
+    * chunk on normal chunked EOF. Never ask a file stream to read past EOF.
+    */
+  private final class Output[F[_]](header: B, body: Body, source: Stream[F, B])(using F: Effect[F]) extends Stream[F, B] {
+    private val stage = new StateCell[Stage](Stage.Header(body))
+
+    def pull(): F[Option[B]] = F.delayAsync {
+      stage.modify(ResponseFramingMachine.next) match {
+        case Step.SendHeader => F.pure(Some(header))
+        case Step.Cancel => F.delayAsync(source.cancel()).as(None)
+        case Step.Refuse => F.fail(new ResponseLengthError("Response body exceeds Content-Length"))
+        case Step.End => F.none
+        case Step.Pull =>
+          // Fail through the effect. With ZIO 1 a throw inside map is a defect,
+          // which the recovery of the server does not see.
+          F.delayAsync(source.pull()).flatMap {
+            case None =>
+              stage.modify(ResponseFramingMachine.eof) match {
+                case Eof.End => F.none
+                case Eof.LastChunk => F.pure(Some(LastChunk))
+                case Eof.Incomplete => F.fail(new ResponseLengthError("Incomplete HTTP response body"))
+              }
+            case Some(chunk) => F.delay {
+              val size = chunk.length
+              stage.modify(ResponseFramingMachine.received(_, size)) match {
+                case Value.Send => Some(chunk)
+                case Value.Chunk => Some(BytesLike[B].ascii(size.toHexString + NewLine) ++ chunk ++ CRLF)
+                case Value.Cut(length) => Some(chunk.slice(0, length))
+                case Value.Drop => None
+              }
+            }
           }
-      case None =>
-        println("NOT CHUNKED BUT NONE")
-        response.headers.foreach(println)
-        Effect[F].pure(Stream.empty)
+      }
+    }
+
+    def cancel(): F[Unit] = F.delayAsync {
+      if (stage.modify(ResponseFramingMachine.release)) source.cancel() else F.unit
     }
   }
 }
 
 object Http11 {
 
-  final class InvalidFraming(message: String) extends IllegalArgumentException(message)
+  private[http] final case class Incoming[A](request: Request[A], version: ResponseFramingMachine.Version)
+
+  private[http] final case class Rendered[F[_], B](bytes: Stream[F, B], last: Boolean)
+
+  sealed class InvalidFraming(message: String) extends IllegalArgumentException(message)
+
+  // Distinguish the writer's diagnostic from a failure supplied by a source.
+  private[http] final class ResponseLengthError(message: String) extends InvalidFraming(message)
 
   private[http] def closesConnection(response: Response[?]): Boolean =
-    response.headers.exists { case (name, value) =>
-      name.equalsIgnoreCase(Headers.Connection) && value.split(',').exists(_.trim.equalsIgnoreCase("close"))
-    }
+    ResponseFramingMachine.closes(response.headers)
 
   // Content-Length on HEAD and 304 describes the representation, not bytes on
   // this connection (RFC 9112, section 6.3). 101 exposes the upgraded stream.

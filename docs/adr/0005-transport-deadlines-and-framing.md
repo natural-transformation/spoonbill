@@ -76,6 +76,35 @@ indexes; rejection releases the input rather than forwarding it. See
 [wire-boundary tests](../../interop/zio-http/src/test/scala/zio/http/netty/BoundedTransportSpec.scala)
 and [split-header tests](../../interop/zio-http/src/test/scala/zio/http/netty/WebSocketFrameScanCharacterizationSpec.scala).
 
+### Choose the response boundary from the current request
+
+[Http11](../../modules/http/src/main/scala/spoonbill/http/protocol/Http11.scala)
+keeps the wire version with each decoded request inside the transport.
+[ResponseFramingMachine](../../modules/http/src/main/scala/spoonbill/http/protocol/ResponseFramingMachine.scala)
+uses it with the method, status, length and close tokens to decide how
+to finish the body and whether to read another request. A fixed-length
+body carries its byte count. A suppressed body can carry a representation
+length for HEAD or 304 without creating any obligation to send those bytes.
+
+The output stream owns one delivery state. A normal chunked EOF claims
+the terminator. Cancellation claims cleanup instead. A late value cannot
+restart a released stream. The interpreter issues writes and cancellations
+outside the state transition. The server closes the transport before
+waiting for cleanup on an output failure.
+
+A fixed-length response may encounter a chunk that crosses the declared
+boundary. The machine reserves exactly the remaining prefix and enters
+`Surplus`. Its next step fails through the effect without pulling again.
+This keeps a growing file downloadable and prevents extra bytes from
+appearing in a later response. Cancellation can still claim the source
+after the prefix. Short EOF already released it. The server reports
+invalid response metadata and length errors through its execution
+context. A nonfatal reporter failure cannot prevent cancellation.
+
+At the download route a HEAD request only borrows metadata. It receives
+an empty response stream so cleanup cannot retire a file that a later GET
+will consume. See the [wire and browser tests](../standalone-download-review-guide.md).
+
 ### Keep checked framing authoritative and storage compact
 
 [ChunkedBodyDecoder](../../modules/http/src/main/scala/spoonbill/http/protocol/ChunkedBodyDecoder.scala)

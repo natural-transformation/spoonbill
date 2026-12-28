@@ -73,6 +73,116 @@ final class HttpServerBodyFramingSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  private final case class Refusal(calls: Int, reported: Vector[Throwable], failure: Throwable)
+
+  private def refusing(
+    answer: Stream[Future, Bytes] => Response[Stream[Future, Bytes]],
+    body: => Stream[Future, Bytes],
+    onReport: Throwable => Unit = _ => ()
+  )(test: Socket => Unit): Refusal = {
+    val calls    = new AtomicInteger()
+    val reported = new java.util.concurrent.ConcurrentLinkedQueue[Throwable]()
+    val reporting = new ExecutionContext {
+      def execute(task: Runnable): Unit          = ExecutionContext.global.execute(task)
+      def reportFailure(error: Throwable): Unit = { reported.add(error); onReport(error) }
+    }
+    val server = await(HttpServer[Future, Bytes](new InetSocketAddress("127.0.0.1", 0), gracefulShutdown = true) { _ =>
+      calls.incrementAndGet()
+      Future.successful(answer(body))
+    }(using summon, summon, reporting))
+    val socket = new Socket()
+    try {
+      socket.connect(server.localAddress, 3000)
+      socket.setSoTimeout(2000)
+      test(socket)
+    } finally { socket.close(); await(server.stopServingRequests()) }
+    // The socket closes before the report and source cleanup. Wait for both.
+    val failure = await(server.awaitShutdown().failed)
+    Refusal(calls.get(), reported.toArray(Array.empty[Throwable]).toVector, failure)
+  }
+
+  it should "report a response that cannot be framed and close without a byte" in {
+    val rejected = refusing(Response(Response.Status.Ok, _, Seq("Content-Length" -> "3"), Some(2L)), Stream.empty) { socket =>
+      write(socket, next + next)
+      closed(socket)
+    }
+    rejected.calls shouldBe 1
+    rejected.reported shouldBe Vector(rejected.failure)
+    rejected.failure.getMessage should include("Conflicting response Content-Length")
+  }
+
+  it should "deliver the declared bytes of a longer body, release it, report and close" in {
+    val canceled = Promise[Unit]()
+    def body = new Stream[Future, Bytes] {
+      def pull(): Future[Option[Bytes]] = Future.successful(Some(Bytes.wrap("hello and more".getBytes(US_ASCII))))
+      def cancel(): Future[Unit] = { canceled.success(()); Future.unit }
+    }
+    val rejected = refusing(Response(Response.Status.Ok, _, Nil, Some(5L)), body,
+      onReport = _ => throw new IllegalStateException("reporter failed")) { socket =>
+      write(socket, next + next)
+      headers(socket) should startWith("HTTP/1.1 200")
+      new String(socket.getInputStream.readAllBytes(), US_ASCII) shouldBe "hello"
+      await(canceled.future)
+    }
+    rejected.calls shouldBe 1
+    rejected.reported shouldBe Vector(rejected.failure)
+    rejected.failure.getMessage shouldBe "Response body exceeds Content-Length"
+  }
+
+  it should "report an incomplete fixed-length body but leave source failures to the source" in {
+    val upstream = new protocol.Http11.InvalidFraming("source failure")
+    val failed = new Stream[Future, Bytes] {
+      def pull(): Future[Option[Bytes]] = Future.failed(upstream)
+      def cancel(): Future[Unit] = Future.unit
+    }
+    def run(body: Stream[Future, Bytes]): Refusal =
+      refusing(Response(Response.Status.Ok, _, Nil, Some(5L)), body) { socket =>
+        write(socket, next)
+        headers(socket) should include("Content-Length: 5")
+        closed(socket)
+      }
+    val incomplete = run(Stream.empty)
+    incomplete.reported shouldBe Vector(incomplete.failure)
+    incomplete.failure.getMessage shouldBe "Incomplete HTTP response body"
+    val sourceFailure = run(failed)
+    sourceFailure.failure should be theSameInstanceAs upstream
+    sourceFailure.reported shouldBe empty
+  }
+
+  it should "close when the request asks for it" in {
+    serving() { _ => Future.unit } { connect =>
+      val socket = connect()
+      write(socket, "GET / HTTP/1.1\r\nConnection: Close\r\n\r\n" + next)
+      headers(socket) should include("\r\nConnection: close\r\n")
+      closed(socket)
+    }
+  }
+
+  it should "reject a lone interim response and close before waiting for its body cleanup" in {
+    val canceling = Promise[Unit]()
+    val cleanup   = Promise[Unit]()
+    val body = new Stream[Future, Bytes] {
+      def pull(): Future[Option[Bytes]] = fail("A provisional response has no content")
+      def cancel(): Future[Unit] = { canceling.success(()); cleanup.future }
+    }
+    val server = await(HttpServer[Future, Bytes](new InetSocketAddress("127.0.0.1", 0), gracefulShutdown = true) { _ =>
+      Future.successful(Response(Response.Status(103, "Early Hints"), body, Nil, None))
+    })
+    val socket = new Socket()
+    try {
+      socket.connect(server.localAddress, 3000)
+      socket.setSoTimeout(2000)
+      write(socket, next)
+      await(canceling.future)
+      closed(socket)
+    } finally {
+      cleanup.tryFailure(new java.io.IOException("cleanup failed"))
+      socket.close()
+      await(server.stopServingRequests())
+    }
+    await(server.awaitShutdown().failed) shouldBe a[protocol.Http11.InvalidFraming]
+  }
+
   it should "preserve chunked trailers and the next request on the same socket" in {
     val bodies = scala.collection.mutable.ArrayBuffer.empty[String]
     serving() { request => request.body.fold(Bytes.empty)(_ ++ _).map { body => bodies.synchronized { bodies += body.asUtf8String }; () } } { connect =>

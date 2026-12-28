@@ -9,7 +9,7 @@ import spoonbill.data.syntax._
 import spoonbill.effect.{Decoder, Effect, Stream}
 import spoonbill.http.io.{RawDataSocket, ServerSocket, SocketCloseDispatcher}
 import spoonbill.effect.syntax._
-import spoonbill.http.protocol.Http11
+import spoonbill.http.protocol.{Http11, ResponseFramingMachine}
 import spoonbill.web.{Request, Response}
 import scala.concurrent.ExecutionContext
 import scala.concurrent.duration._
@@ -94,7 +94,7 @@ object HttpServer {
           def bodyPending: Boolean = bodyLock.synchronized(HttpBodyOwnershipMachine.pending(bodyState))
           val detach = client.subscribeClose { _ => deadline.close(); bodyDeadline.close() }
           val input = Decoder(client.stream)
-          val decoded = http11.decodeRequest(input,
+          val decoded = http11.decodeIncoming(input,
             () => bodyLock.synchronized {
               bodyState = HttpBodyOwnershipMachine.started(bodyState, new HttpBodyOwnershipMachine.Owner)
               bodyDeadline.start()
@@ -103,22 +103,23 @@ object HttpServer {
               if (!bodyDeadline.complete()) throw new RequestInputFailure.BodyDeadline
               bodyState = HttpBodyOwnershipMachine.completed(bodyState)
             })
-          val requests = new Stream[F, Request[Stream[F, B]]] {
-            def pull(): F[Option[Request[Stream[F, B]]]] = Effect[F].delayAsync {
+          val requests = new Stream[F, Http11.Incoming[Stream[F, B]]] {
+            def pull(): F[Option[Http11.Incoming[Stream[F, B]]]] = Effect[F].delayAsync {
               // Never reinterpret an unread/canceled body as the next request.
               if (bodyPending) client.shutdown().as(None)
               else {
                 deadline.start()
                 decoded.pull().map { request =>
                   if (!deadline.complete() && request.nonEmpty) throw new TimeoutException("HTTP request header assembly expired")
-                  request.map { value =>
+                  request.map { incoming =>
+                    val value = incoming.request
                     val owner = bodyLock.synchronized(HttpBodyOwnershipMachine.owner(bodyState))
-                    if (owner.isEmpty) value
+                    if (owner.isEmpty) incoming
                     else {
                       val input = value.body
                       @volatile var canceled = false
                       val inputFailure = new AtomicReference[Throwable]()
-                      value.copy(body = new Stream[F, B] with RequestInputFailure {
+                      incoming.copy(request = value.copy(body = new Stream[F, B] with RequestInputFailure {
                         def causedByInput(error: Throwable): Boolean = inputFailure.get() eq error
                         def pull(): F[Option[B]] = Effect[F].delayAsync {
                           val previous = inputFailure.get()
@@ -140,7 +141,7 @@ object HttpServer {
                             canceled = true
                           }
                         }
-                      })
+                      }))
                     }
                   }
                 }.recoverF { case error: Http11.InvalidFraming =>
@@ -156,9 +157,20 @@ object HttpServer {
             bodyDeadline.close()
             detach()
           } *> client.shutdown()
+          // A body finalizer may wait for physical closure. Preserve the
+          // original failure even if either part of cleanup also fails.
+          def abort[A](body: Stream[F, B], error: Throwable, report: Boolean): F[A] =
+            Effect[F].delayAsync(client.shutdown()).recover { case NonFatal(_) => () } *>
+              // A custom reporter may itself fail. Cleanup and the original
+              // framing error must survive that failure.
+              (if (report) Effect[F].delay(ec.reportFailure(error)).recover { case NonFatal(_) => () }
+               else Effect[F].unit) *>
+              Effect[F].delayAsync(body.cancel()).recover { case NonFatal(_) => () } *>
+              Effect[F].fail(error)
           def serve(): F[Unit] = requests.pull().flatMap {
             case None => Effect[F].unit
-            case Some(request) =>
+            case Some(incoming) =>
+              val request = incoming.request
               val sent = for {
                 response <- f(request, client, input).recoverF {
                             case NonFatal(error) if (request.body match {
@@ -176,19 +188,23 @@ object HttpServer {
                                 )
                               }
                             }
-                _ <- {
-                  val sending = for {
-                    byteStream <- http11.renderResponse(response)
-                    _          <- byteStream.foreach(client.write)
-                  } yield ()
-                  // A failed render, pull, or write still owns the response body.
-                  sending.recoverF { case NonFatal(error) =>
-                    response.body.cancel().recover { case NonFatal(_) => () } *>
-                      client.shutdown() *>
-                      Effect[F].fail(error)
-                  }
+                // Ownership transfers to the rendered stream. Its cancellation
+                // is inert after EOF or suppression of a bodyless response.
+                rendered <- {
+                  // This handler returns exactly one response. A provisional
+                  // status would leave the peer waiting for a final response.
+                  val output = if (ResponseFramingMachine.interim(response.status.code))
+                    Effect[F].fail[Http11.Rendered[F, B]](new Http11.InvalidFraming("Expected a final HTTP response"))
+                  else http11.renderFor(response, request.method, incoming.version, ResponseFramingMachine.closes(request.headers))
+                  output.recoverF { case NonFatal(error) => abort(response.body, error, report = true) }
                 }
-              } yield response.status.code == 101 || Http11.closesConnection(response)
+                _ <- rendered.bytes.foreach { bytes =>
+                  if (bytes.isEmpty) Effect[F].unit else client.write(bytes)
+                }.recoverF { case NonFatal(error) =>
+                  // Failed sources and lost clients stay silent.
+                  abort(rendered.bytes, error, report = error.isInstanceOf[Http11.ResponseLengthError])
+                }
+              } yield rendered.last
               // The decoder may already hold another request. Finish the
               // last response without dispatching anything after it.
               sent.flatMap(last => if (last) Effect[F].unit else serve())

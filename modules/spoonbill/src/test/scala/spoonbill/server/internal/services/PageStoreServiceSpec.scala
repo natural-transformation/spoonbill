@@ -711,6 +711,34 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
     pair.run(body.cancelSignal)
   }
 
+  for (size <- List(None, Some(2L))) {
+    it should s"keep a download with size $size available for GET after HEAD cleanup" in withPair { pair =>
+      import pair.*
+      val page = loadPage()
+      poll(page).frame shouldBe Some(1L)
+      val chunks = pair.run(Stream(Bytes.wrap(Array[Byte](1, 2))).mat[Future]())
+      pair.run(await(access.future).uploadFile("report", chunks, size, "text/plain"))
+      val command = get(receiver, pollPath(page, seen = 1)).body
+      command should startWith("[15,")
+      val descriptor = "\"([^\"]+)\"".r.findFirstMatchIn(command).get.group(1)
+      val url = PathAndQuery.fromString(s"/bridge/session/file/$descriptor/download?${query(page)}")
+      def request(method: Request.Method) =
+        pair.run(receiver.http(Request(method, url, Nil, None, Stream.empty, cookie)))
+
+      val head = request(Request.Method.Head)
+      head.status.code shouldBe 200
+      head.contentLength shouldBe size
+      head.header("Content-Type") shouldBe Some("text/plain")
+      pair.run(head.body.cancel())
+      val response = request(Request.Method.Get)
+      response.status.code shouldBe 200
+      response.contentLength shouldBe size
+      pair.run(response.body.pull()).get.asArray.toList shouldBe List(1.toByte, 2.toByte)
+      pair.run(response.body.pull()) shouldBe None
+      request(Request.Method.Get).status.code shouldBe 404
+    }
+  }
+
   it should "reject a download chunk produced after the owner has expired" in withPair { pair =>
     import pair.*
     val page = loadPage()

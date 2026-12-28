@@ -962,9 +962,13 @@ File API names are from the server's perspective:
 |`uploadFile(name, stream, size, mimeType)` |Server to browser; serves a byte stream as a download.
 |===
 
-`uploadFile` takes `size: Option[Long]`: use `Some(byteLength)` when known, such
-as `Some(11L)`, or `None` otherwise. Its optional `mimeType` argument defaults to
-`application/octet-stream`.
+`uploadFile` takes `size: Option[Long]`. Use `Some(byteLength)` when known,
+such as `Some(11L)`, or `None` otherwise. For text, count the encoded bytes.
+An incorrect size can cut through a multibyte character. If a file can grow,
+use `None` to stream it to EOF or supply a snapshot with an exact size.
+The standalone server sends at most the declared bytes. On a length mismatch
+it reports the error and closes the connection. The optional `mimeType`
+argument defaults to `application/octet-stream`.
 
 Bound file sizes, counts and processing in the application. Treat names and MIME
 types as untrusted metadata; do not use a submitted filename directly as a

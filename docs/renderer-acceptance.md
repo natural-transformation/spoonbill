@@ -101,6 +101,14 @@ The browser records the DOM changes in order and clicks again as soon as
 and socket. A render waiting behind the handler's callbacks could skip
 intermediate counts and leave the browser several revisions behind.
 
+## Downloads
+
+In the `downloads` case, two buttons call `access.uploadFile` on a managed
+page. The first declares the six-byte size and the second passes `None`.
+Each stream has an empty value between two binary chunks. Chromium and
+WebKit must finish each download with the requested filename and all six
+bytes, in both id modes.
+
 ## Page startup cases
 
 These scenarios also run in both engines and with both id modes.
@@ -168,6 +176,7 @@ intended 31-character ones.
 | Fault probe | 60 s, plus 10 s to terminate |
 | Browser launch | 15 s |
 | Control requests, page actions and navigation | 10 s each |
+| Download event and subsequent file completion | 10 s each |
 | Waiting for the burst to drain | 30 s |
 | Waiting for a handler counter | 5 s in total, strict: each status request gets the remaining time, and a later result is rejected |
 

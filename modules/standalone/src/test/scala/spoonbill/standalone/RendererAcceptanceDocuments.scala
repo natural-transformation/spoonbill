@@ -6,6 +6,8 @@ import avocet.dsl.html.*
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import spoonbill.{Component, Context}
+import spoonbill.data.Bytes
+import spoonbill.effect.Stream
 import spoonbill.state.javaSerialization.*
 
 /**
@@ -22,7 +24,7 @@ object RendererAcceptanceDocuments {
 
   val scenarios: Set[String] =
     Set(
-      "long-names", "collisions", "encoding", "first-patch", "bootstrap", "burst", "queued", "parasitic",
+      "long-names", "collisions", "encoding", "first-patch", "bootstrap", "burst", "queued", "parasitic", "downloads",
       "csp", "csp-polling", "csp-report", "csp-eval", "csp-live", "csp-live-strict",
       "resume", "resume-heartbeat", "resume-long", "resume-unicode", "resume-unicode-query"
     )
@@ -289,6 +291,15 @@ object RendererAcceptanceDocuments {
       evalButton(counters, "resume-eval", "window.Spoonbill.disconnect(); 42")
     )
 
+  private def downloads: Node = {
+    def offer(name: String, size: Option[Long]): Node =
+      button(id := name, name, event("click") { access =>
+        val parts = Stream(Bytes.wrap(Array[Byte](0, 1, 2)), Bytes.empty, Bytes.wrap(Array[Byte](13, 10, -1)))
+        parts.mat[Future]().flatMap(body => access.uploadFile(s"$name.bin", body, size))(ExecutionContext.parasitic)
+      })
+    div(offer("sized", Some(6L)), offer("unsized", None))
+  }
+
   /** A ready queue of transitions behind a suspended first turn. */
   private def burst(stage: Int): Node =
     div(
@@ -345,6 +356,7 @@ object RendererAcceptanceDocuments {
       case "encoding"    => encoding(stage)
       case "first-patch" => firstPatch(stage)
       case "bootstrap"   => bootstrap(stage)
+      case "downloads"   => downloads
       case "burst"       => burst(stage)
       case "queued"      => queued(stage)
       case "parasitic"   => parasitic(stage)
