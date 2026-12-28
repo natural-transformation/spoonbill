@@ -150,9 +150,12 @@ private[spoonbill] final class SensitiveRuntime[F[_]: Effect](
   def pending(id: PresentationId): Boolean = entries.synchronized(entries.contains(id))
   private[spoonbill] def retainedPayloads: Int = entries.synchronized(entries.values.count(_.retainsPayload))
 
-  def revalidateActive(): F[Unit] = entries.synchronized(entries.toList).map { case (id, entry) =>
-    Effect[F].delayAsync(entry.permit.revalidate()).recoverF { case _ => clear(id, ClearReason.Revoked) }
-  }.sequence.unit
+  def revalidateActive(): F[Unit] = {
+    val checks = entries.synchronized(entries.toList).map { case (id, entry) =>
+      Effect[F].delayAsync(entry.permit.revalidate()).recoverF { case _ => clear(id, ClearReason.Revoked) }
+    }
+    Effect.sequenceUnit(checks)
+  }
 
   def pull(id: PresentationId): F[Option[String]] = {
     val selected = entries.synchronized(entries.get(id))

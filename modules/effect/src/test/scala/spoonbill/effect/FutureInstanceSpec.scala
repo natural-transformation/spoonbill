@@ -266,6 +266,24 @@ class FutureInstanceSpec extends AnyFlatSpec with Matchers {
     Effect.runUnitStep(effect)((_: Unit) => effect.never[Unit], (), (_: Unit, _: Future[Unit]) => true) shouldBe true
   }
 
+  "Joining render checks" should "preserve instrumentation and custom sequence even when every check is ready" in {
+    val error = new IllegalStateException("rejected check")
+    val checked = Effect.future(Effect.FutureInstrumentation(continuation = Some(() => throw error)))
+    val custom = new ReaderFiberFutureEffect {
+      override def toFuture[A](value: Future[A]): Future[A] = throw new AssertionError("A custom effect owns observation")
+      override def sequence[A](values: List[Future[A]]): Future[List[A]] = Future.failed(error)
+    }
+    for (instance <- List(checked, custom); checks <- List(Nil, List(Future.unit)))
+      await(Effect.sequenceUnit[Future](checks)(using instance).failed) should be theSameInstanceAs error
+  }
+
+  it should "propagate a failed check even while another is pending" in {
+    val error = new IllegalStateException("failed check")
+    val pending = Promise[Unit]()
+    val result = Effect.sequenceUnit[Future](List(pending.future, Future.failed(error)))
+    await(result.failed) should be theSameInstanceAs error
+  }
+
   // The original subject, so this test keeps its name.
   "Built-in Future primitives" should "expose factories rather than an extensible implementation class" in {
     assertDoesNotCompile("new spoonbill.effect.Effect.FutureEffect")

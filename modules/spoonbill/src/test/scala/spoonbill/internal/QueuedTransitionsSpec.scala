@@ -3,7 +3,7 @@ package spoonbill.internal
 import avocet.{Document, XmlNs}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import scala.concurrent.{Await, Future, Promise}
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.*
 import spoonbill.effect.{Effect, Queue, Reporter, Scheduler}
@@ -16,7 +16,19 @@ final class QueuedTransitionsSpec extends AnyFlatSpec with Matchers {
   private given Effect[Future] = Effect.futureEffect
   private def result[A](value: Future[A]): A = Await.result(value, 3.seconds)
 
-  "A synchronous unbatched page" should "publish each ready render before the next queued transition" in {
+  "A synchronous unbatched page" should "publish each ready render before the next queued transition" in
+    drainQueue(resume => resume())
+
+  // A handler can run its own futures on `parasitic`. More than 16 nested
+  // callbacks make a batch, and what this thread gives to `parasitic` then
+  // waits until the current callback ends.
+  it should "publish in order when the queue drains inside a parasitic batch" in drainQueue { resume =>
+    def nested(depth: Int): Unit =
+      ExecutionContext.parasitic.execute(() => if (depth == 0) resume() else nested(depth - 1))
+    nested(20)
+  }
+
+  private def drainQueue(run: (() => Unit) => Unit): Unit = {
     val worker  = new TimerTestSupport.Worker
     val reports = new TimerTestSupport.Reports
     given scala.concurrent.ExecutionContext = worker
@@ -61,7 +73,7 @@ final class QueuedTransitionsSpec extends AnyFlatSpec with Matchers {
       frames shouldBe empty
 
       // The whole queue drains on this thread.
-      first.success(0)
+      run(() => { first.success(0); () })
       worker.drain()
       // Before transition n, the page has the first render and n - 1 more.
       published.result() shouldBe (1 to 100)

@@ -166,6 +166,15 @@ or CAS retry must never invoke a cancellation or completion callback. See
 [sensitive runtime](../../modules/spoonbill/src/main/scala/spoonbill/internal/SensitiveRuntime.scala)
 and [concurrency tests](../../modules/spoonbill/src/test/scala/spoonbill/internal/SensitiveRuntimeConcurrencySpec.scala).
 
+Each render snapshots the active permits and runs their checks outside
+the monitor. Publication requires all checks, including any revocation
+clears, to succeed. A failure can still stop the render immediately.
+For the built-in Future family, [joining checks](../ready-render-checks-review-guide.md)
+that have all succeeded can finish immediately. This prevents a ready
+render from waiting behind a handler's own parasitic batch. It confers no
+authority on a later render. Pending or failed checks and custom effects
+retain their usual sequencing.
+
 The core module defines sensitive presentation metadata and error types in
 `spoonbill.core.sensitive`. The runtime owns the plaintext payload in
 `spoonbill.sensitive`. Machines may import the core package; the purity guard

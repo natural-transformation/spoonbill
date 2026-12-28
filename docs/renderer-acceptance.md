@@ -94,6 +94,13 @@ this producer. When both shared a thread-wide batch, the count could
 jump to 300 while empty patches were still in flight. The server then
 discarded the click as stale. The test requires 301 on the same connection.
 
+The `parasitic` case issues 300 ordinary transitions from one click handler.
+Each step schedules the next on Scala's `ExecutionContext.parasitic`.
+The browser records the DOM changes in order and clicks again as soon as
+300 appears. It must see every count from 1 through 301 on the same page
+and socket. A render waiting behind the handler's callbacks could skip
+intermediate counts and leave the browser several revisions behind.
+
 ## Page startup cases
 
 These scenarios also run in both engines and with both id modes.

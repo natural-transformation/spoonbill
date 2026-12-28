@@ -10,6 +10,11 @@
 
 ### Fixes
 
+- **A page could stop updating while a Future handler worked through a list.**
+  When the handler chained transitions on `ExecutionContext.parasitic`,
+  ready renders could wait until the last step and the next click could
+  arrive stale. The built-in Future effect now completes successful
+  [render checks](docs/ready-render-checks-review-guide.md) immediately.
 - **Ready stream values could overflow the stack.** `Stream.foreach`,
   `fold` and `foldAsync` now handle long runs of ready values with the
   built-in `Future` effect and wrappers that delegate scheduling to it.

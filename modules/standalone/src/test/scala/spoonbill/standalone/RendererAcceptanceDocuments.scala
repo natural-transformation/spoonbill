@@ -22,7 +22,7 @@ object RendererAcceptanceDocuments {
 
   val scenarios: Set[String] =
     Set(
-      "long-names", "collisions", "encoding", "first-patch", "bootstrap", "burst", "queued",
+      "long-names", "collisions", "encoding", "first-patch", "bootstrap", "burst", "queued", "parasitic",
       "csp", "csp-polling", "csp-report", "csp-eval", "csp-live", "csp-live-strict",
       "resume", "resume-heartbeat", "resume-long", "resume-unicode", "resume-unicode-query"
     )
@@ -311,21 +311,31 @@ object RendererAcceptanceDocuments {
       })
     )
 
-  /** The same without batching: every queued transition has a render and a patch of its own. */
-  private def queued(stage: Int): Node =
+  private def unbatched(stage: Int, label: String)(start: Access => Future[Unit]): Node =
     div(
       p(id := "burst-count", stage.toString),
       button(id := "burst-next", "Next", event("click")(_.transition(_ + 1))),
-      button(id := "burst", "Queue 300", event("click") { access =>
-        given ExecutionContext = ExecutionContext.parasitic
-        val gate  = Promise[Int]()
-        val first = access.transitionAsync(_ => gate.future)
-        val all = (1 to 300).foldLeft(first) { (previous, _) =>
-          previous.flatMap(_ => access.transition(_ + 1))
-        }
-        all.map { _ => gate.success(0); () }
-      })
+      button(id := "burst", label, event("click")(start))
     )
+
+  /** Every queued transition has a render and a patch of its own. */
+  private def queued(stage: Int): Node = unbatched(stage, "Queue 300") { access =>
+    given ExecutionContext = ExecutionContext.parasitic
+    val gate  = Promise[Int]()
+    val first = access.transitionAsync(_ => gate.future)
+    val all = (1 to 300).foldLeft(first) { (previous, _) =>
+      previous.flatMap(_ => access.transition(_ + 1))
+    }
+    all.map { _ => gate.success(0); () }
+  }
+
+  /** The handler itself supplies the next transition from a parasitic callback. */
+  private def parasitic(stage: Int): Node = unbatched(stage, "Add 300") { access =>
+    def add(left: Int): Future[Unit] =
+      if (left == 0) Future.unit
+      else access.transition(_ + 1).flatMap(_ => add(left - 1))(ExecutionContext.parasitic)
+    add(300)
+  }
 
   def document(scenario: String, run: Counters)(stage: Int): Node = {
     activeCounters.set(Some(run))
@@ -337,6 +347,7 @@ object RendererAcceptanceDocuments {
       case "bootstrap"   => bootstrap(stage)
       case "burst"       => burst(stage)
       case "queued"      => queued(stage)
+      case "parasitic"   => parasitic(stage)
       case "csp" | "csp-polling" | "csp-report" | "csp-eval" =>
         div(
           script("window.__f2Marker=true"),
