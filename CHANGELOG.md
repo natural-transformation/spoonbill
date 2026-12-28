@@ -21,6 +21,12 @@
   built-in `Future` effect and wrappers that delegate scheduling to it.
   Previously a burst of queued transitions could stop a page from responding.
   See the [regression tests and click measurements](docs/stream-loops-2026-12-28.md).
+- **Filtering or flattening a stream could overflow the stack within one pull.**
+  `collect`, `flatMapAsync`, `flatMapMergeAsync` and `unchunk` now handle
+  long runs of ready misses and empty streams. The asynchronous merge
+  also stops reading exhausted streams and selects a slot each time a
+  lazy pull runs. It now rejects nonpositive concurrency at construction.
+  See the [ordering rules and measurements](docs/stream-skips-review-guide.md).
 - **A click could run the handler of a removed component.** When a render
   removed a child component and put an ordinary element in its place, a click
   on that element could run the removed component's handler until the next render.

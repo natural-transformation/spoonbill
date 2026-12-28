@@ -62,12 +62,26 @@ abstract class Stream[F[_]: Effect, A] { self =>
   def collect[B](f: PartialFunction[A, B]): Stream[F, B] = new Stream[F, B] {
     val liftedF: A => Option[B] = f.lift
     def cancel(): F[Unit]       = self.cancel()
-    def pull(): F[Option[B]] = self.pull() flatMap {
-      case None => Effect[F].pure(None)
-      case Some(value) =>
-        val result = liftedF(value)
-        if (result.isEmpty) pull()
-        else Effect[F].pure(result)
+    def pull(): F[Option[B]]    = self.pull().flatMap(value => select(value)(retry(new StreamLoop)))
+
+    private inline def select(value: Option[A])(inline miss: => F[Option[B]]): F[Option[B]] =
+      value match {
+        case None => Effect[F].pure(None)
+        case Some(a) =>
+          val result = liftedF(a)
+          if (result.isEmpty) miss else Effect[F].pure(result)
+      }
+
+    // One rejected value needs only one extra frame. A second miss starts
+    // a private dispatcher, reused for the rest of this pull.
+    private def retry(dispatcher: => StreamLoop): F[Option[B]] = {
+      val item = self.pull()
+      item.flatMap { value =>
+        select(value) {
+          val turns = dispatcher
+          turns.again(item)(retry(turns))
+        }
+      }
     }
   }
 
@@ -125,49 +139,73 @@ abstract class Stream[F[_]: Effect, A] { self =>
   def flatMapAsync[B](f: A => F[Stream[F, B]]): Stream[F, B] =
     flatMapMergeAsync(1)(f)
 
+  /** Rotate among at most `concurrency` children, one pull at a time.
+    * A finished child can be replaced on its turn. An empty replacement
+    * yields to the next slot. Cancellation delegates to the outer stream.
+    * @param concurrency positive number of child slots
+    */
   def flatMapMergeAsync[B](concurrency: Int)(f: A => F[Stream[F, B]]): Stream[F, B] = new Stream[F, B] {
-    val streams: Array[Stream[F, B]] = new Array(concurrency)
-    var takeFromCounter              = 0
+    import StreamMergeMachine.*
+    private var slots   = Slots(concurrency)
+    private var cursor  = 0
+    private val streams = new Array[Stream[F, B]](concurrency)
 
-    def aux(): F[Option[B]] = {
-      val takeFrom   = takeFromCounter % concurrency
-      val underlying = streams(takeFrom)
-      takeFromCounter += 1
-      if (underlying == null) {
-        pullNextStream(takeFrom)
-      } else {
-        underlying.pull().flatMap {
+    // Built-in Futures execute when constructed. Defer selection for other
+    // instances so running a lazy pull twice selects two successive slots.
+    def pull(): F[Option[B]] =
+      if (Effect[F].isInstanceOf[Effect.BuiltinFutureEffect]) next(new StreamLoop)
+      else Effect[F].delayAsync(next(new StreamLoop))
+
+    private def next(dispatcher: => StreamLoop): F[Option[B]] = {
+      def resume[T](item: F[T]): F[Option[B]] =
+        if (slots.finished) Effect[F].pure(None)
+        else {
+          val turns = dispatcher
+          turns.again(item)(next(turns))
+        }
+
+      def fill(slot: Int): F[Option[B]] = {
+        val item = self.pull()
+        item.flatMap {
           case Some(value) =>
-            Effect[F].pure(Some(value))
+            f(value).flatMap { child =>
+              streams(slot) = child
+              slots = slots.opened(slot)
+              read(slot, Child.NewlyOpened)
+            }
           case None =>
-            pullNextStream(takeFrom)
+            slots = slots.exhausted
+            resume(item)
+        }
+      }
+
+      def read(slot: Int, child: Child): F[Option[B]] = {
+        val item = streams(slot).pull()
+        item.flatMap {
+          case value @ Some(_) => Effect[F].pure(value)
+          case None =>
+            val (after, action) = slots.retired(slot, child)
+            slots = after
+            // Drop the reference. Only the model decides whether a slot is live.
+            streams(slot) = null
+            action match {
+              case OnEnd.Refill  => fill(slot)
+              case OnEnd.Advance => resume(item)
+            }
+        }
+      }
+
+      if (slots.finished) Effect[F].pure(None)
+      else {
+        val slot = slots.select(cursor)
+        cursor = slots.following(slot)
+        slots.action(slot) match {
+          case Action.Fill => fill(slot)
+          case Action.Read => read(slot, Child.Existing)
         }
       }
     }
-
-    private def pullNextStream(takeFrom: Int): F[Option[B]] =
-      self.pull().flatMap {
-        case Some(value) =>
-          takeFromNextStream(value, takeFrom)
-        case None =>
-          streams(takeFrom) = null
-          if (hasNonEmptyStream()) aux()
-          else Effect[F].pure(None)
-      }
-
-    private def hasNonEmptyStream() = streams.exists(_ != null)
-
-    private def takeFromNextStream(value: A, takeFrom: Int): F[Option[B]] =
-      f(value).flatMap { newStream =>
-        streams(takeFrom) = newStream
-        newStream.pull().flatMap {
-          case Some(value) => Effect[F].pure(Some(value))
-          case None        => aux()
-        }
-      }
-
-    def pull(): F[Option[B]] = aux()
-    def cancel(): F[Unit]    = self.cancel()
+    def cancel(): F[Unit] = self.cancel()
   }
 
   /**

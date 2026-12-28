@@ -1,0 +1,187 @@
+{
+  "reference": "eaec6b887d3a26170aefa4131fa12086ced6a95f",
+  "baselineEffectJar": "99565bd519019572ebeda54910dd2efd333b7538a1ddcdd6eacec3ccd5099109",
+  "baselineStream": "5fb597e4e9f45b200c8203617ce5fcaba1809931ac4d30de2d05bc7e2a2c7c1a",
+  "fixture": "35e311ad4c4c21fd591647fe9c18663193685039837c301ebe15e8363cd51c0e",
+  "runner": "40f73edaff3af5b6fd4e10a03aa1d55da11ebcd99d83451c06db6d04850ff832",
+  "classpathEntries": [
+    {
+      "name": "spoonbill-effect_3-tests.jar",
+      "sha256": "4da060d704b574a01adc6bb0730073cba5f4485c29d8532c88fc048c7d55db70"
+    },
+    {
+      "name": "spoonbill-bytes_3.jar",
+      "sha256": "62c9c1d7866a4c7b389d06bb685d4e0b3db1af5b76689fe6163ef38afffed29f"
+    },
+    {
+      "name": "spoonbill-effect_3.jar",
+      "sha256": "99565bd519019572ebeda54910dd2efd333b7538a1ddcdd6eacec3ccd5099109"
+    },
+    {
+      "name": "scala3-library_3-3.3.9.jar",
+      "sha256": "b98930830a1b32eea10a21a2deb2f7d723265e3016e95c58147646d03e3cb4de"
+    },
+    {
+      "name": "scalatest_3-3.2.9.jar",
+      "sha256": "6a528ed38912f9c69bf2a1be157871fe801bbff590eecb1a56fa25c62570e147"
+    },
+    {
+      "name": "scalacheck-1-15_3-3.2.9.0.jar",
+      "sha256": "e893f07e81c2adaf61d03abdddcb67e1f81883522132fce52003b50325b92d94"
+    },
+    {
+      "name": "scala-library-2.13.18.jar",
+      "sha256": "4e85d96ff7bc7dc627985523c3541b9917aaa08e956391380c42db21a2c4e5a0"
+    },
+    {
+      "name": "scalatest-core_3-3.2.9.jar",
+      "sha256": "248674b6269578bc2f57d595f1e484fc02837ef567ba461eafb81294bce611a8"
+    },
+    {
+      "name": "scalatest-featurespec_3-3.2.9.jar",
+      "sha256": "db51db398582b656cc0b90fbd1c6e5c2495125706b1f860b4cdfc5aba1832d0d"
+    },
+    {
+      "name": "scalatest-flatspec_3-3.2.9.jar",
+      "sha256": "b558319f8b4835d25424381dc9b7dcc3b27353cf36dc2c28270dac59e8c8b827"
+    },
+    {
+      "name": "scalatest-freespec_3-3.2.9.jar",
+      "sha256": "dfcbce7d8315dca731b2829ad233893f2dec8895543267c086f7c88a618bda97"
+    },
+    {
+      "name": "scalatest-funsuite_3-3.2.9.jar",
+      "sha256": "f3aa7a6414a6f0217ab386be38da537738239f073512a00e93967ac34ff3c9d3"
+    },
+    {
+      "name": "scalatest-funspec_3-3.2.9.jar",
+      "sha256": "a4d0b15fea0f73cc7af7f1e35ae291966f8652fbf811d6525294691fa6fb54d2"
+    },
+    {
+      "name": "scalatest-propspec_3-3.2.9.jar",
+      "sha256": "bae00b7ce007b8cc86ffddb44246f5aa8e47055414337ddf322a9ae7c95ea809"
+    },
+    {
+      "name": "scalatest-refspec_3-3.2.9.jar",
+      "sha256": "3f7a1cab9d46d6f57c694e0ddc65db009f7cd0951bbf3a3c3a660c2f52a28dee"
+    },
+    {
+      "name": "scalatest-wordspec_3-3.2.9.jar",
+      "sha256": "28a649d8f73fbd7a9d02e702a5f23577b4f6e301840d002d5574728a6ba5c473"
+    },
+    {
+      "name": "scalatest-diagrams_3-3.2.9.jar",
+      "sha256": "20a310d96298a2cde22e1d990f6ef61320ff38f273902aa31592e04e02d902ed"
+    },
+    {
+      "name": "scalatest-matchers-core_3-3.2.9.jar",
+      "sha256": "4aee69baf7cbbd2f8c28e02fab7aead12093bf905b322a4aca9c987de58dffab"
+    },
+    {
+      "name": "scalatest-shouldmatchers_3-3.2.9.jar",
+      "sha256": "5866c9f28faf5389a82d0a66f3539933325eed3a03425c9bf2f495c34f4bb370"
+    },
+    {
+      "name": "scalatest-mustmatchers_3-3.2.9.jar",
+      "sha256": "2755b8558acf71603b70d10a02f9df43a216f305318dbcb442d5451f0da32c46"
+    },
+    {
+      "name": "scalacheck_3-1.15.4.jar",
+      "sha256": "a344fc84ec8478b9faf550116df51e9fff822448bfe279a05fec8e16bfab34e3"
+    },
+    {
+      "name": "scalactic_3-3.2.9.jar",
+      "sha256": "dde6c79aeb8ca632ac9aede0a00462b6b75d0db857bf0e9f264a2ed36efcb800"
+    },
+    {
+      "name": "scalatest-compatible-3.2.9.jar",
+      "sha256": "7e5f1193af2fd88c432c4b80ce3641e4b1d062f421d8a0fcc43af9a19bb7c2eb"
+    },
+    {
+      "name": "scala-xml_3-2.0.0.jar",
+      "sha256": "98485486ec710ac1851491d318a31bceef372935bc468431c0bc8aff36401ef7"
+    },
+    {
+      "name": "test-interface-1.0.jar",
+      "sha256": "15f70b38bb95f3002fec9aea54030f19bb4ecfbad64c67424b5e5fea09cd749e"
+    }
+  ],
+  "environment": "Apple M4 Max arm64, macOS 27.2.1, JDK 21.0.8, Scala 3.3.9, G1, 256 MiB heap, 1 MiB stack, 8 active processors",
+  "series": {
+    "initial": {
+      "stream": "a9a7cda8a9053435e714b58fb45eb28d7e8bc5316f82922285f66c5595a47bed",
+      "mergeMachine": "1031274bb2ab62deb5b2b93d8c2eb1b62f866fd10b79d226ef5eac33d46bd6db",
+      "jar": "b94dac67db50fa3a34f542c0afe9d8aab32c30a7ff7f24cf271887465370c48e",
+      "start": "Mon Dec 28 12:58:11 UTC 2026",
+      "end": "Mon Dec 28 12:58:23 UTC 2026",
+      "loadAverages": [
+        "13.67, 12.78, 12.97",
+        "13.30, 12.73, 12.95"
+      ]
+    },
+    "single": {
+      "stream": "4bc3af0119f1475ad477864f0a1be5def85f83921186b2067dd63369dd3a9bd8",
+      "mergeMachine": "334be62eeec8eedca495d0f233c08a5439cf966951dfacf0505bf4557b11441a",
+      "jar": "3104338ff2168bdde341591d954e109dc37bfd5901623d78b3a1610d32e5cf6d",
+      "start": "Mon Dec 28 12:58:24 UTC 2026",
+      "end": "Mon Dec 28 12:58:35 UTC 2026",
+      "loadAverages": [
+        "13.30, 12.73, 12.95",
+        "11.95, 12.46, 12.85"
+      ]
+    },
+    "isolated-miss": {
+      "stream": "6e6330e33ce02fc02bc0ebed6bbfe43c2d7bbd975c0c89ac45cc4504d00b3ec5",
+      "mergeMachine": "334be62eeec8eedca495d0f233c08a5439cf966951dfacf0505bf4557b11441a",
+      "jar": "8abfb4b7e9bdd66bbca3aeb483a5c27dab05e313c06250288bed54ba93f66e86",
+      "start": "Mon Dec 28 12:59:43 UTC 2026",
+      "end": "Mon Dec 28 12:59:54 UTC 2026",
+      "loadAverages": [
+        "12.33, 12.55, 12.85",
+        "11.53, 12.37, 12.78"
+      ]
+    },
+    "cursor": {
+      "stream": "0de6deceae443141bd60a83fb575b1f71fe26ae9aa70ec1fc9def372d0aa96c8",
+      "mergeMachine": "3fb6ae7e776b574946add59a5e6933891b87e414b599aeec8aae37ba7dec9960",
+      "jar": "5356e533c2af19e7ed256c9b183aec2cf00143640dfd965cdb561f4234f69f35",
+      "start": "Mon Dec 28 13:01:17 UTC 2026",
+      "end": "Mon Dec 28 13:01:29 UTC 2026",
+      "loadAverages": [
+        "10.30, 11.66, 12.46",
+        "9.48, 11.44, 12.37"
+      ]
+    },
+    "retained": {
+      "stream": "e43f92cdd199440338a2b1e03193e4781ca132d573319b3f2ab9c19a5ce53562",
+      "mergeMachine": "3fb6ae7e776b574946add59a5e6933891b87e414b599aeec8aae37ba7dec9960",
+      "jar": "df5adad149e6755ad5fe875623a5455de913c720b9507c0bfc8bf1bbae382de3",
+      "start": "Mon Dec 28 13:02:46 UTC 2026",
+      "end": "Mon Dec 28 13:02:57 UTC 2026",
+      "loadAverages": [
+        "9.88, 11.05, 12.14",
+        "10.87, 11.22, 12.18"
+      ]
+    },
+    "bitmap": {
+      "stream": "e43f92cdd199440338a2b1e03193e4781ca132d573319b3f2ab9c19a5ce53562",
+      "mergeMachine": "e990323d6204bf695b4dfb6b034e8117d401486b683e8498ee8350d9cbe480c7",
+      "jar": "fbd2463c8b8b784af7adc1b5102a02dc1515c9ab81b5d1f665584457e2721e00",
+      "start": "Mon Dec 28 13:03:57 UTC 2026",
+      "end": "Mon Dec 28 13:04:08 UTC 2026",
+      "loadAverages": [
+        "11.31, 11.40, 12.19",
+        "11.35, 11.41, 12.18"
+      ]
+    }
+  },
+  "clicks": {
+    "sharedClasspath": "3d59e5a24fbbc47a92bb24f71fd9a001b6638daa28dac61dd7f40b781d683eec",
+    "start": "Mon Dec 28 13:02:58 UTC 2026",
+    "end": "Mon Dec 28 13:03:35 UTC 2026",
+    "loadAverages": [
+      "10.87, 11.22, 12.18",
+      "12.69, 11.66, 12.31"
+    ]
+  }
+}

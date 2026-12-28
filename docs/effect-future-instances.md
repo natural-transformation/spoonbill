@@ -89,6 +89,11 @@ Each invocation gets its own serial dispatcher. The current owner can
 drain work submitted by another thread, so avoid relying on thread identity
 or blocking on work waiting in the same loop.
 
+The same scheduling rule applies inside a single pull of `collect` or
+`flatMapMergeAsync` (including `flatMapAsync` and `unchunk`). When these
+operators retry after rejected values or exhausted streams, the supplied
+`fork` must honor the pull's dispatcher. A first match needs no retry.
+
 ## Migration
 
 - Replace ordinary `new Effect.FutureEffect` construction with
