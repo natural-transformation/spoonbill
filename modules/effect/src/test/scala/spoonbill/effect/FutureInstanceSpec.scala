@@ -266,6 +266,57 @@ class FutureInstanceSpec extends AnyFlatSpec with Matchers {
     Effect.runUnitStep(effect)((_: Unit) => effect.never[Unit], (), (_: Unit, _: Future[Unit]) => true) shouldBe true
   }
 
+  "Joining render checks" should "preserve instrumentation and delegate nonempty lists to custom effects" in {
+    val error = new IllegalStateException("rejected check")
+    val checked = Effect.future(Effect.FutureInstrumentation(continuation = Some(() => throw error)))
+    val custom = new ReaderFiberFutureEffect {
+      override def toFuture[A](value: Future[A]): Future[A] = throw new AssertionError("A custom effect owns observation")
+      override def sequence[A](values: List[Future[A]]): Future[List[A]] = Future.failed(error)
+    }
+    for (checks <- List(Nil, List(Future.unit)))
+      await(Effect.sequenceUnit[Future](checks)(using checked).failed) should be theSameInstanceAs error
+    await(Effect.sequenceUnit[Future](List(Future.unit))(using custom).failed) should be theSameInstanceAs error
+    await(Effect.sequenceUnit[Future](Nil)(using custom)) shouldBe (())
+  }
+
+  it should "propagate a failed check whether the others are ready or pending" in {
+    val error = new IllegalStateException("failed check")
+    val failed = Future.failed[Unit](error)
+    for {
+      other  <- List(Future.unit, Promise[Unit]().future)
+      checks <- List(List(other, failed), List(failed, other))
+    } await(Effect.sequenceUnit[Future](checks).failed) should be theSameInstanceAs error
+  }
+
+  it should "wait for a pending check behind a ready one" in {
+    val pending = Promise[Unit]()
+    val result  = Effect.sequenceUnit[Future](List(Future.unit, pending.future))
+    result.isCompleted shouldBe false
+    pending.success(())
+    await(result) shouldBe (())
+  }
+
+  // More than 16 nested callbacks on `parasitic` make a batch. What this
+  // thread gives to `parasitic` then waits until the current callback ends.
+  it should "finish ready built-in checks and empty composed checks inside the caller's batch" in {
+    val observed = Effect.future(Effect.FutureInstrumentation(continuation = Some(() => ())))
+    val ready    = List(Future.unit, Future.unit)
+    val cases = List(Effect.futureEffect -> ready, observed -> ready, observed -> Nil, new ReaderFiberFutureEffect -> Nil)
+    for ((instance, checks) <- cases) {
+      val ended = Promise[Boolean]()
+      def nested(depth: Int): Unit = ExecutionContext.parasitic.execute { () =>
+        if (depth > 0) nested(depth - 1)
+        else {
+          val result = Effect.sequenceUnit[Future](checks)(using instance)
+          ended.success(result.value.exists(_.isSuccess))
+          ()
+        }
+      }
+      nested(20)
+      await(ended.future) shouldBe true
+    }
+  }
+
   // The original subject, so this test keeps its name.
   "Built-in Future primitives" should "expose factories rather than an extensible implementation class" in {
     assertDoesNotCompile("new spoonbill.effect.Effect.FutureEffect")
