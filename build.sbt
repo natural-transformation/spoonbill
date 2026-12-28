@@ -473,7 +473,7 @@ lazy val zio = project
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "zio-error-mapping-tests",
     libraryDependencies += "dev.zio" %% "zio" % zioVersion
   )
-  .dependsOn(effect)
+  .dependsOn(effect, http % "test->compile")
 
 lazy val zio2 = project
   .in(interop / "zio2")
