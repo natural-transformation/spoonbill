@@ -20,20 +20,23 @@ The public download API still accepts a known length or `None`.
 3. [ResponseFramingMachine](../modules/http/src/main/scala/spoonbill/http/protocol/ResponseFramingMachine.scala)
    decides how the body ends. One state cell owns the output phase,
    remaining fixed bytes and the release decision. A short body fails at
-   EOF. A chunk that would exceed the declared length fails before its
-   bytes are written. A canceled stream cannot emit a late final chunk.
+   EOF. A longer body delivers the declared bytes and then fails, so a log
+   file that grows during its download still arrives. A canceled stream
+   cannot emit a late final chunk.
 4. [HttpServer](../modules/http/src/main/scala/spoonbill/http/HttpServer.scala)
    sends the response and consults the connection decision before
    dispatching another request. On failure it shuts down the connection
    before waiting for body cleanup. The single-response handler rejects
-   a lone interim response other than a protocol switch.
+   a lone interim response other than a protocol switch. The execution
+   context reports rejected responses and wrong lengths. A source
+   failure or a client disconnect does not produce a framing diagnostic.
 
 ## Behavior to check
 
 | Request or response | Output |
 | --- | --- |
 | HTTP/1.1 with unknown size | Chunked. Empty source values write nothing. Only normal EOF writes the final zero chunk. |
-| Known length | One Content-Length field, with the body checked against it. |
+| Known length | One Content-Length field. A short source fails at EOF. Extra data is cut at the byte boundary, then the server reports the mismatch and closes the connection. |
 | HEAD or 304 | Headers only. Preserve the representation length if supplied. |
 | Informational headers and 204 | No payload or transfer coding. A 101 switch transfers subsequent bytes to the upgraded protocol. |
 | 205 | No payload and a zero length. |
@@ -49,6 +52,12 @@ not negotiate HTTP/1.0 persistence. See
 [RFC 9112, message length](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3),
 [connection persistence](https://www.rfc-editor.org/rfc/rfc9112.html#section-9.3)
 and [RFC 9110, Content-Length](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6).
+
+**A byte count is not a snapshot.** If the file only grows, its original
+prefix can arrive successfully. If the declared size is wrong, the client
+can receive truncated text and still consider the transfer complete.
+Count bytes after encoding. A fixed-size response cannot signal another
+HTTP status once its headers have been sent.
 
 ## Experiments
 
@@ -70,12 +79,41 @@ and [RFC 9110, Content-Length](https://www.rfc-editor.org/rfc/rfc9110.html#secti
   connection when it read that file past EOF. The new response writer
   owns its terminator directly, independent of the stream concatenation fix.
 
+### Growing files and cleanup after review
+
+The earlier writer (`ab1fc811`) rejected an entire chunk if any bytes
+exceeded the declared length. Chromium canceled five out of five sized
+downloads of an actively growing 2.7 MB log. The revised writer delivered
+the declared prefix in all five attempts and completed all five unsized
+downloads. A separate socket test checks the exact prefix, cancellation
+and that no second pipelined request runs. Three further browser rounds
+passed in both engines and both ID modes.
+
+On the reviewed build, ZIO 1 treated a throw in `map` as a defect.
+24 of 4,156 bodies in one run reached neither EOF nor cancellation.
+Length errors now use `F.fail`, and slicing and encoding use `F.delay`.
+The [ZIO 1 regression](../interop/zio/src/test/scala/spoonbill/zio/HttpResponseFramingSpec.scala)
+uses a typed error and checks release on both sides of the boundary.
+Random pipelined traffic on the revised HTTP JAR exercised Future, ZIO 1
+and 2, Cats Effect 2 and 3, and Monix. Of 63,270 handler calls, 29,261
+bodies reached EOF and 34,009 were canceled once. None was pulled after
+termination. Of these calls 6,459 used ZIO 1.
+
+The Chromium probe also reached the target of `HttpResponse.seeOther`.
+With the earlier main, a HEAD probe consumed a download on Akka HTTP
+and Pekko HTTP too. The new route preserved it for GET on all four tested
+servers. With conflicting response headers, Chromium sometimes repeated
+the request, including POST, after the server closed a reused connection
+before sending a response. The writer still refuses invalid headers
+before sending any bytes.
+
 ## Run locally
 
 ```sh
 nix develop --no-write-lock-file --command sbt --batch --supershell=false \
   -Dsbt.server.autostart=false \
   'http/testOnly *Http11Spec *Http11RenderResponseSpec *ResponseFramingMachineSpec *HttpServerBodyFramingSpec' \
+  'zio/testOnly *HttpResponseFramingSpec' \
   'spoonbill/testOnly *PageStoreServiceSpec *FrontendDownloadOwnershipSpec *ClusteredOutputAdmissionSpec' \
   'standalone/testOnly *StandaloneDownloadSpec'
 nix develop --no-write-lock-file --command bash scripts/test-renderer-acceptance.sh

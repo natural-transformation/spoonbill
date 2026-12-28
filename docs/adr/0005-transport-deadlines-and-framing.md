@@ -92,6 +92,15 @@ restart a released stream. The interpreter issues writes and cancellations
 outside the state transition. The server closes the transport before
 waiting for cleanup on an output failure.
 
+A fixed-length response may encounter a chunk that crosses the declared
+boundary. The machine reserves exactly the remaining prefix and enters
+`Surplus`. Its next step fails through the effect without pulling again.
+This keeps a growing file downloadable and prevents extra bytes from
+appearing in a later response. Cancellation can still claim the source
+after the prefix. Short EOF already released it. The server reports
+invalid response metadata and length errors through its execution
+context. A nonfatal reporter failure cannot prevent cancellation.
+
 At the download route a HEAD request only borrows metadata. It receives
 an empty response stream so cleanup cannot retire a file that a later GET
 will consume. See the [wire and browser tests](../standalone-download-review-guide.md).
