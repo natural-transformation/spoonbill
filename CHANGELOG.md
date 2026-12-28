@@ -10,6 +10,11 @@
 
 ### Fixes
 
+- **Ready stream values could overflow the stack.** `Stream.foreach`,
+  `fold` and `foldAsync` now handle long runs of ready values with the
+  built-in `Future` effect and wrappers that delegate scheduling to it.
+  Previously a burst of queued transitions could stop a page from responding.
+  See the [regression tests and click measurements](docs/stream-loops-2026-12-28.md).
 - **A click could run the handler of a removed component.** When a render
   removed a child component and put an ordinary element in its place, a click
   on that element could run the removed component's handler until the next render.
