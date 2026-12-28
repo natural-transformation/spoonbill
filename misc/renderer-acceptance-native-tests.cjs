@@ -25,7 +25,7 @@ const policies = {
   'csp': 'example', 'csp-polling': 'example', 'csp-report': 'report-only', 'csp-eval': 'eval',
   'csp-live': 'example', 'csp-live-strict': 'strict'
 };
-const cases = selection('SPOONBILL_F2_SCENARIOS', [...Object.keys(scenarios), 'bootstrap', 'burst', ...Object.keys(policies)]);
+const cases = selection('SPOONBILL_F2_SCENARIOS', [...Object.keys(scenarios), 'bootstrap', 'burst', 'queued', ...Object.keys(policies)]);
 const fault = selection('SPOONBILL_F2_FAULT', ['none', 'truncate-names'])[0];
 
 async function control(context, command, timeout = 10000) {
@@ -119,9 +119,10 @@ function checkNodes(actual, descriptors, ids, label) {
   });
 }
 
-// Even an empty patch advances the browser revision. Wait for the update
-// sent after the final queued render before testing another real click.
-async function checkBurst(page) {
+// `burst`: even an empty patch advances the browser revision. Its last number
+// is sent after the final queued render. `queued`: each number has its own
+// patch, so the last one shows when all have arrived. A click made then counts.
+async function checkBurst(page, last) {
   let loads = 0, sockets = 0;
   page.on('load', () => loads++);
   page.on('websocket', () => sockets++);
@@ -129,13 +130,15 @@ async function checkBurst(page) {
   await page.waitForFunction(() => window.Spoonbill?.ready === true);
   assert.equal(await page.textContent('#burst-count'), '0');
   await page.click('#burst');
-  await page.waitForFunction(() => document.querySelector('#burst-count')?.textContent === '10001',
-    null, {timeout: 30000}).catch(async error => {
+  const shows = count => document.querySelector('#burst-count')?.textContent === String(count);
+  await page.waitForFunction(shows, last, {timeout: 30000}).catch(async error => {
     const count = await page.textContent('#burst-count');
-    throw new Error(`The burst stopped at ${count}, expected 10001. ${error.message}`);
+    throw new Error(`The burst stopped at ${count}, expected ${last}. ${error.message}`);
   });
   await page.click('#burst-next');
-  await page.waitForFunction(() => document.querySelector('#burst-count')?.textContent === '10002');
+  await page.waitForFunction(shows, last + 1).catch(() => {
+    throw new Error(`The click after ${last} transitions had no effect`);
+  });
   assert.equal(loads, 1, 'No reload during the burst');
   assert.equal(sockets, 1, 'No reconnect during the burst');
 }
@@ -266,17 +269,18 @@ async function exercise(browser, engine, scenario, ids) {
   const errors = [], frames = [], sockets = [];
   let phase = 'start';
   try {
-    const storage = scenario === 'burst' ? '?owned=1' : '';
+    const bursts = {burst: 10001, queued: 300};
+    const storage = bursts[scenario] ? '?owned=1' : '';
     const run = await control(context, `start/${scenario}/${ids}/${fault}${storage}`);
     assert.equal(run.witnessesCollide, true);
     const page = await context.newPage();
     page.setDefaultTimeout(10000);
     page.setDefaultNavigationTimeout(10000);
     page.on('pageerror', error => errors.push(`pageerror ${clip(error.message)}`));
-    if (scenario === 'bootstrap' || scenario === 'burst' || policies[scenario]) {
+    if (scenario === 'bootstrap' || bursts[scenario] || policies[scenario]) {
       phase = scenario;
       if (scenario === 'bootstrap') await checkBootstrap(page, ids);
-      else if (scenario === 'burst') await checkBurst(page);
+      else if (bursts[scenario]) await checkBurst(page, bursts[scenario]);
       else await checkPolicy(page, scenario);
       assert.deepEqual(errors, []);
       console.log(JSON.stringify({engine, scenario, ids, result: 'pass'}));

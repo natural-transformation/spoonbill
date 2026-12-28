@@ -87,6 +87,13 @@ a render can show the latest count while earlier render requests still
 wait in the queue. One more click must show 10,002 on the same document
 and WebSocket. Both engines exercise the managed page store in both id modes.
 
+The `queued` case holds the first turn and queues 300 increments with
+render batching disabled. It clicks as soon as the counter shows 300,
+without waiting for a marker. A synchronous renderer should keep up with
+this producer. When both shared a thread-wide batch, the count could
+jump to 300 while empty patches were still in flight. The server then
+discarded the click as stale. The test requires 301 on the same connection.
+
 ## Page startup cases
 
 These scenarios also run in both engines and with both id modes.

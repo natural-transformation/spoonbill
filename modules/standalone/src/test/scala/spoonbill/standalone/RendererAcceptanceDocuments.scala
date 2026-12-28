@@ -22,7 +22,7 @@ object RendererAcceptanceDocuments {
 
   val scenarios: Set[String] =
     Set(
-      "long-names", "collisions", "encoding", "first-patch", "bootstrap", "burst",
+      "long-names", "collisions", "encoding", "first-patch", "bootstrap", "burst", "queued",
       "csp", "csp-polling", "csp-report", "csp-eval", "csp-live", "csp-live-strict",
       "resume", "resume-heartbeat", "resume-long", "resume-unicode", "resume-unicode-query"
     )
@@ -311,6 +311,22 @@ object RendererAcceptanceDocuments {
       })
     )
 
+  /** The same without batching: every queued transition has a render and a patch of its own. */
+  private def queued(stage: Int): Node =
+    div(
+      p(id := "burst-count", stage.toString),
+      button(id := "burst-next", "Next", event("click")(_.transition(_ + 1))),
+      button(id := "burst", "Queue 300", event("click") { access =>
+        given ExecutionContext = ExecutionContext.parasitic
+        val gate  = Promise[Int]()
+        val first = access.transitionAsync(_ => gate.future)
+        val all = (1 to 300).foldLeft(first) { (previous, _) =>
+          previous.flatMap(_ => access.transition(_ + 1))
+        }
+        all.map { _ => gate.success(0); () }
+      })
+    )
+
   def document(scenario: String, run: Counters)(stage: Int): Node = {
     activeCounters.set(Some(run))
     val content = scenario match {
@@ -320,6 +336,7 @@ object RendererAcceptanceDocuments {
       case "first-patch" => firstPatch(stage)
       case "bootstrap"   => bootstrap(stage)
       case "burst"       => burst(stage)
+      case "queued"      => queued(stage)
       case "csp" | "csp-polling" | "csp-report" | "csp-eval" =>
         div(
           script("window.__f2Marker=true"),
