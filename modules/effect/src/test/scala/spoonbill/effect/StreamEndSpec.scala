@@ -50,15 +50,37 @@ final class StreamEndSpec extends AnyFlatSpec with Matchers {
     await(prefix.pull()) shouldBe None
   }
 
+  it should "share the end of common inputs whichever side the longer stream grows on" in {
+    val common = finite(2) ++ finite(3)
+    val before = finite(1) ++ common
+    val joins  = (finite(0) ++ finite[Int]()) ++ common
+    all(common) shouldBe Vector(2, 3)
+    all(before) shouldBe Vector(1)
+    all(joins) shouldBe Vector(0)
+  }
+
+  it should "cancel every input from left to right, including one that has ended" in {
+    var canceled = Vector.empty[Int]
+    def input(n: Int): Stream[Future, Int] = new Stream[Future, Int] {
+      def pull(): Future[Option[Int]] = Future.successful(Option.when(n == 2)(n))
+      def cancel(): Future[Unit]      = { canceled :+= n; Future.unit }
+    }
+    val joined = input(1) ++ input(2) ++ input(3)
+    await(joined.pull()) shouldBe Some(2)
+    await(joined.cancel())
+    canceled shouldBe Vector(1, 2, 3)
+  }
+
   it should "preserve a separately composed right side's effect operations" in {
     val refused = new IllegalStateException("custom pull")
     val custom = new ReaderFiberFutureEffect {
       override def delayAsync[A](task: => Future[A]): Future[A] = Future.failed(refused)
     }
-    val right = finite(2)(using custom) ++ finite(3)(using custom)
-    val joined = finite(1) ++ right
-    await(joined.pull()) shouldBe Some(1)
-    await(joined.pull().failed) should be theSameInstanceAs refused
+    for (left <- List(finite(1), finite[Int]() ++ finite(1))) {
+      val joined = left ++ (finite(2)(using custom) ++ finite(3)(using custom))
+      await(joined.pull()) shouldBe Some(1)
+      await(joined.pull().failed) should be theSameInstanceAs refused
+    }
   }
 
   it should "finish a long cancellation chain when its first input settles late" in {
@@ -143,7 +165,7 @@ final class StreamEndSpec extends AnyFlatSpec with Matchers {
     val readError = new IllegalStateException("left failed")
     val openError = new IllegalStateException("right failed")
     val left = new Stream[Future, Int] {
-      private val replies = Iterator(pending.future, Future.successful(None))
+      private val replies = Iterator(pending.future, Future.successful(Some(6)), Future.successful(None))
       def pull(): Future[Option[Int]] = replies.next()
       def cancel(): Future[Unit]      = Future.unit
     }
@@ -160,6 +182,8 @@ final class StreamEndSpec extends AnyFlatSpec with Matchers {
     first.isCompleted shouldBe false
     pending.failure(readError)
     await(first.failed) should be theSameInstanceAs readError
+    // A failed pull does not end the left side.
+    await(joined.pull()) shouldBe Some(6)
     reads shouldBe 0
     await(joined.pull().failed) should be theSameInstanceAs openError
     await(joined.pull()) shouldBe Some(7)

@@ -29,6 +29,20 @@ final class StreamEndTaskSpec extends AnyFlatSpec with Matchers {
     pulls shouldBe 4
   }
 
+  it should "cancel in input order only when the cancellation task runs" in {
+    var canceled = Vector.empty[Int]
+    def input(n: Int) = new Stream[Task, Int] {
+      def pull(): Task[Option[Int]] = Task.now(Option.when(n == 2)(n))
+      def cancel(): Task[Unit]      = Task.eval { canceled :+= n }
+    }
+    val joined = input(1) ++ (input(2) ++ input(3))
+    run(joined.pull()) shouldBe Some(2)
+    val cancel = joined.cancel()
+    canceled shouldBe empty
+    run(cancel)
+    canceled shouldBe Vector(1, 2, 3)
+  }
+
   "A lazy flatMap" should "create each child once when successive pulls run" in {
     var opened = Vector.empty[Int]
     val source = run(Stream(1, 2).mat[Task]())

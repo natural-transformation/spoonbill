@@ -5,7 +5,9 @@
 With the Future instance at #160, mapping the numbers 1, 2 and 3 to
 three letters each gave just `1a,1b,1c` with `flatMapConcat`. A merge of
 width two gave six letters. Both returned success. Mapping an empty
-outer stream overflowed the stack. Joining two file streams with `++`
+outer stream overflowed the stack with Future. With ZIO, Cats Effect
+or Monix the empty case could instead loop without completing.
+Joining two file streams with `++`
 tried to read the first file again after EOF and raised `Stream closed`.
 
 A separate standalone probe sent a file with explicit chunked framing.
@@ -29,12 +31,19 @@ on both versions.
    input. [StreamConcat](../modules/effect/src/main/scala/spoonbill/effect/StreamConcat.scala)
    stores input handles in order. A joined stream and a longer join built
    from it have separate positions but share the observed ends of their
-   common inputs. A failure propagates without silently moving ahead.
+   common inputs, whether the join grows on the left or on the right.
+   A failed pull keeps the same input selected. Repeating a bare
+   one-shot source as `file ++ file` cannot rewind it.
 3. Repeated runs of one lazy pull choose the current input when they
    execute. A join using a different effect retains its own operations.
    All streams here assume a single consumer. Joining a stream does not
-   make sharing concurrent pulls safe.
-4. Cancellation of a concatenation still reaches both sides. A merge
+   make sharing concurrent pulls safe. Direct chains of `++` using one
+   effect flatten when composed. A wrapper whose `pull` constructs the
+   next page, a `map` between joins or a differently owned right join
+   keeps its own call stack. Deep synchronous delegation can still
+   overflow, especially across many empty pages.
+4. Cancellation of a concatenation still reaches both sides from left
+   to right, including any input that already returned EOF. A merge
    still cancels only the outer source. This means an active file child
    may stay open after cancellation. A separate control on the #160
    build counted 14 open files before 500 interrupted transfers, 121
@@ -81,6 +90,32 @@ The two effect JAR SHA-256 digests, in order, were
 and `6795661913e6f682bc0a597c0db015157468ddc243e2ca42b001bda5e0f2ae7e`.
 The fixture and dependencies match the [skip comparison](../misc/stream-operator-cost/skip/manifest.json).
 
+### Additional review probes
+
+The review probes exercised 462,286 random stream expressions and
+560,570 programs with shared prefixes across built-in and composed
+Futures, Cats Effect 2 and 3, ZIO 2 and Monix. The results matched the
+list model with no pulls past EOF. A separate set of 4,000 cancellation
+cases matched the original order and outcome on #160.
+
+The reviewer's single-threaded join probe also found a cost for short
+joins. The following are medians of five reads after four warmups in
+one JVM per version, with stream construction outside the measurement.
+The comparison used `761a345b` and the merged review builds at
+`6473dd7d` and `ab1fc811`. The two-input case gains a traversal and
+per-pull effect handling. Longer chains avoid repeated visits to
+completed streams.
+
+| Inputs | CPU ns/value before → after | Bytes/value before → after |
+| --- | ---: | ---: |
+| One header and a million body values | 56.3 → 70.5 | 336 → 456 |
+| A million values then an end marker | 57.9 → 70.4 | 336 → 456 |
+| 100 inputs of 10,000 values | 1,967.3 → 69.4 | 8,175.8 → 439.8 |
+| 1,000 singleton inputs | 19,579.0 → 431.0 | 80,238.2 → 774.1 |
+
+These are diagnostic measurements on a shared machine, separate from
+the matched iterator trials above.
+
 ## Run locally
 
 ```sh
@@ -95,4 +130,5 @@ nix develop --no-write-lock-file --command node scripts/check-core-purity.mjs
 checks the documented order, duplicate values, strict EOF readers,
 failures, cancellation, lazy sequence traversal and deep joins.
 [StreamEndTaskSpec](../interop/monix/src/test/scala/spoonbill/effect/StreamEndTaskSpec.scala)
-executes a single Monix pull repeatedly to catch premature selection.
+executes a single Monix pull repeatedly to catch premature selection
+and checks cancellation order when a lazy task actually runs.
