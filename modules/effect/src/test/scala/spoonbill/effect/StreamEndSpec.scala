@@ -18,6 +18,22 @@ final class StreamEndSpec extends AnyFlatSpec with Matchers {
     def cancel(): Future[Unit]    = Future.unit
   }
 
+  "Stream.emits" should "traverse only the requested prefix with an independent cursor per stream" in {
+    var evaluated = 0
+    val values = LazyList(1, 2, 3).map { n => evaluated += 1; n }
+    val template = Stream.emits(values)
+    val first = await(template.mat[Future]())
+    val second = await(template.mat[Future]())
+    evaluated shouldBe 0
+    await(first.pull()) shouldBe Some(1)
+    evaluated shouldBe 1
+    await(first.cancel())
+    await(first.pull()) shouldBe None
+    evaluated shouldBe 1
+    all(second) shouldBe Vector(1, 2, 3)
+    evaluated shouldBe 3
+  }
+
   "Concatenation" should "advance only at EOF and stay ended after the last input" in {
     import StreamConcatMachine.*
     next(Input.Open, hasSuccessor = true) shouldBe Step.Read

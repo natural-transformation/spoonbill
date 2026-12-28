@@ -387,16 +387,12 @@ object Stream {
   def emits[T](xs: Seq[T]): Stream.Template[T] = new Template[T] {
     def mat[F[_]: Effect](): F[Stream[F, T]] = Effect[F].delay {
       new Stream[F, T] {
-        var n        = 0
-        var canceled = false
+        // Each materialization owns its cursor. Indexing and measuring a
+        // linked sequence on every pull would repeatedly walk the prefix.
+        private val items = xs.iterator
+        private var canceled = false
         def pull(): F[Option[T]] = Effect[F].delay {
-          if (canceled || n == xs.length) {
-            None
-          } else {
-            val res = xs(n)
-            n += 1
-            Some(res)
-          }
+          if (canceled) None else items.nextOption()
         }
         def cancel(): F[Unit] = Effect[F].delay {
           canceled = true
