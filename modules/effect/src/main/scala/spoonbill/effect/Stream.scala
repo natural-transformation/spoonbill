@@ -38,26 +38,11 @@ abstract class Stream[F[_]: Effect, A] { self =>
   def ++(rhs: Stream[F, A]): Stream[F, A] =
     concat(rhs)
 
-  /**
-   * Sequently concat two streams
-   * {{{
-   *   Stream(1,2,3) ++ Stream(4,5,6)
-   *   // 1,2,3,4,5,6
-   * }}}
-   * @return
-   */
-  def concat(rhs: Stream[F, A]): Stream[F, A] = new Stream[F, A] { // TODO optimize me
-    def pull(): F[Option[A]] =
-      Effect[F].flatMap(self.pull()) { maybeValue =>
-        if (maybeValue.nonEmpty) Effect[F].pure(maybeValue)
-        else rhs.pull()
-      }
-    def cancel(): F[Unit] = {
-      val lc = self.cancel()
-      val rc = rhs.cancel()
-      Effect[F].flatMap(lc)(_ => rc)
-    }
-  }
+  /** Read the left stream to EOF, then the right one. Neither side is
+    * pulled again after EOF. Cancellation still goes to both streams.
+    */
+  def concat(rhs: Stream[F, A]): Stream[F, A] =
+    StreamConcat(self, rhs)
 
   def collect[B](f: PartialFunction[A, B]): Stream[F, B] = new Stream[F, B] {
     val liftedF: A => Option[B] = f.lift
@@ -100,41 +85,13 @@ abstract class Stream[F[_]: Effect, A] { self =>
       self.cancel()
   }
 
-  /**
-   * Merges underlying streams concurrently.
-   * @param concurrency
-   *   number of concurrent underlying streams
-   * {{{
-   *   Stream.eval(1, 2, 3) flatMapMerge(3) { x =>
-   *     Stream.eval(x + "a", x + "b", x + "c")
-   *   }
-   *   // 1a,2a,3a,1b,2b,3b,1c,2c,3c
-   * }}}
-   */
-  def flatMapMerge[B](concurrency: Int)(f: A => Stream[F, B]): Stream[F, B] = new Stream[F, B] {
-    val streams: Array[Stream[F, B]] = new Array(concurrency)
-    var takeFromCounter              = 0
-    def aux(): F[Option[B]] = { // FIXME should be lazy
-      val takeFrom   = takeFromCounter % concurrency
-      val underlying = streams(takeFrom)
-      takeFromCounter += 1
-      if (underlying == null) {
-        Effect[F].flatMap(self.pull()) {
-          case Some(value) =>
-            val newStream = f(value)
-            streams(takeFrom) = newStream
-            newStream.pull()
-          case None =>
-            streams(takeFrom) = null
-            aux()
-        }
-      } else {
-        underlying.pull()
-      }
-    }
-    def pull(): F[Option[B]] = aux()
-    def cancel(): F[Unit]    = self.cancel()
-  }
+  /** Rotate among children one pull at a time, as in `flatMapMergeAsync`.
+    * At width two, children [1a, 1b] and [2a, 2b] yield 1a, 2a, 1b, 2b.
+    * Construct each child on demand. Cancellation delegates to the outer stream.
+    * @param concurrency positive number of child slots
+    */
+  def flatMapMerge[B](concurrency: Int)(f: A => Stream[F, B]): Stream[F, B] =
+    flatMapMergeAsync(concurrency)(value => Effect[F].delay(f(value)))
 
   def flatMapAsync[B](f: A => F[Stream[F, B]]): Stream[F, B] =
     flatMapMergeAsync(1)(f)
@@ -215,15 +172,9 @@ abstract class Stream[F[_]: Effect, A] { self =>
   def flatMap[B](f: A => Stream[F, B]): Stream[F, B] =
     flatMapMerge(1)(f)
 
-  /**
-   * Merges underlying streams to one line.
-   * {{{
-   *   Stream.eval(1, 2, 3) flatMapConcat { x =>
-   *     Stream.eval(x + "a", x + "b", x + "c")
-   *   }
-   *   // 1a,1b,1c,2a,2b,2c,3a,3b,3c
-   * }}}
-   */
+  /** Finish each child before moving to the next outer value.
+    * Children [1a, 1b] and [2a, 2b] yield 1a, 1b, 2a, 2b.
+    */
   def flatMapConcat[B](f: A => Stream[F, B]): Stream[F, B] =
     flatMapMerge(1)(f)
 
