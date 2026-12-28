@@ -1,0 +1,850 @@
+{
+  "reference": "7d42ed500d5e3ea5e0bd92a5ac9aca24531448a8",
+  "report": "../../../docs/stream-loops-2026-12-28.md",
+  "environment": {
+    "machine": "Apple M4 Max, 16 cores, macOS 27.2.1 arm64",
+    "jvm": "Zulu 21.0.8+9-LTS",
+    "scala": "3.3.9",
+    "sbt": "2.1.2",
+    "node": "24.12.0",
+    "heap": "-Xms512m -Xmx512m -XX:+UseG1GC",
+    "transport": "WebSocket, localhost, Pekko 2.0.0, no think time",
+    "startUtc": "Mon Dec 28 10:01:20 UTC 2026",
+    "endUtc": "Mon Dec 28 10:03:47 UTC 2026",
+    "loadAverages": [
+      "18.01, 13.86, 13.81",
+      "17.65, 14.82, 14.17"
+    ]
+  },
+  "hashes": {
+    "sharedClasspath": "3d59e5a24fbbc47a92bb24f71fd9a001b6638daa28dac61dd7f40b781d683eec",
+    "beforeLoops": {
+      "jar": "ea4d05d51376d761627cec078586f7d553c12010ef68f5595e1478765a3085fa",
+      "sources": {
+        "modules/effect/src/main/scala/spoonbill/effect/Stream.scala": "07118a26a631a76ab4ae7970b361e52a176459825a6c58662d48a263378f541d",
+        "modules/effect/src/main/scala/spoonbill/effect/io/FileIO.scala": "16ede7c62b29c61e79ceb218624104c13c2c8d053d5e14587310e2f9f0366c35"
+      }
+    },
+    "afterLoops": {
+      "jar": "1cad645fc58c40e4b91d833d11a5b596f70315071c70778a1faa2a6637f103cb",
+      "sources": {
+        "modules/effect/src/main/scala/spoonbill/effect/Stream.scala": "5fb597e4e9f45b200c8203617ce5fcaba1809931ac4d30de2d05bc7e2a2c7c1a",
+        "modules/effect/src/main/scala/spoonbill/effect/io/FileIO.scala": "cb6d57a3b0dd8b4bdbfdb74cf5a0389a7ce79638b54237a5cf91899b19f59611",
+        "modules/effect/src/main/scala/spoonbill/effect/StreamLoop.scala": "2166700ac3dee69b151d273e531a242483b8e110a186dc5ecb555f157c515bd7"
+      }
+    }
+  },
+  "method": "Five alternating JVM pairs per workload. 2,000 warmup and 3,000 measured clicks per JVM, divided evenly between users. Compare per-build medians of JVM results.",
+  "trials": [
+    {
+      "pair": 1,
+      "build": "beforeLoops",
+      "page": "plain",
+      "rows": 50,
+      "users": 1,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 0.945,
+      "measuredClicksPerSecond": 3175.5,
+      "patchMs": {
+        "p50": 0.25,
+        "p90": 0.45,
+        "p95": 0.57,
+        "p99": 0.93,
+        "max": 3.91,
+        "mean": 0.3
+      },
+      "readyMs": {
+        "p50": 0.26,
+        "p90": 0.47,
+        "p95": 0.6,
+        "p99": 0.98,
+        "max": 3.96,
+        "mean": 0.31
+      }
+    },
+    {
+      "pair": 1,
+      "build": "afterLoops",
+      "page": "plain",
+      "rows": 50,
+      "users": 1,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 0.868,
+      "measuredClicksPerSecond": 3454.7,
+      "patchMs": {
+        "p50": 0.24,
+        "p90": 0.41,
+        "p95": 0.5,
+        "p99": 0.76,
+        "max": 2.77,
+        "mean": 0.27
+      },
+      "readyMs": {
+        "p50": 0.25,
+        "p90": 0.43,
+        "p95": 0.52,
+        "p99": 0.78,
+        "max": 2.78,
+        "mean": 0.29
+      }
+    },
+    {
+      "pair": 2,
+      "build": "afterLoops",
+      "page": "plain",
+      "rows": 50,
+      "users": 1,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 0.884,
+      "measuredClicksPerSecond": 3392.6,
+      "patchMs": {
+        "p50": 0.24,
+        "p90": 0.42,
+        "p95": 0.52,
+        "p99": 0.77,
+        "max": 4.69,
+        "mean": 0.28
+      },
+      "readyMs": {
+        "p50": 0.25,
+        "p90": 0.44,
+        "p95": 0.54,
+        "p99": 0.81,
+        "max": 4.72,
+        "mean": 0.29
+      }
+    },
+    {
+      "pair": 2,
+      "build": "beforeLoops",
+      "page": "plain",
+      "rows": 50,
+      "users": 1,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 0.857,
+      "measuredClicksPerSecond": 3499.1,
+      "patchMs": {
+        "p50": 0.23,
+        "p90": 0.4,
+        "p95": 0.49,
+        "p99": 0.79,
+        "max": 3.93,
+        "mean": 0.27
+      },
+      "readyMs": {
+        "p50": 0.24,
+        "p90": 0.42,
+        "p95": 0.51,
+        "p99": 0.82,
+        "max": 3.94,
+        "mean": 0.28
+      }
+    },
+    {
+      "pair": 3,
+      "build": "beforeLoops",
+      "page": "plain",
+      "rows": 50,
+      "users": 1,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 0.896,
+      "measuredClicksPerSecond": 3348.1,
+      "patchMs": {
+        "p50": 0.24,
+        "p90": 0.42,
+        "p95": 0.51,
+        "p99": 0.79,
+        "max": 6.03,
+        "mean": 0.28
+      },
+      "readyMs": {
+        "p50": 0.26,
+        "p90": 0.44,
+        "p95": 0.53,
+        "p99": 0.86,
+        "max": 6.05,
+        "mean": 0.3
+      }
+    },
+    {
+      "pair": 3,
+      "build": "afterLoops",
+      "page": "plain",
+      "rows": 50,
+      "users": 1,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 0.893,
+      "measuredClicksPerSecond": 3360.3,
+      "patchMs": {
+        "p50": 0.24,
+        "p90": 0.42,
+        "p95": 0.52,
+        "p99": 0.8,
+        "max": 6.08,
+        "mean": 0.28
+      },
+      "readyMs": {
+        "p50": 0.25,
+        "p90": 0.44,
+        "p95": 0.54,
+        "p99": 0.83,
+        "max": 6.12,
+        "mean": 0.3
+      }
+    },
+    {
+      "pair": 4,
+      "build": "afterLoops",
+      "page": "plain",
+      "rows": 50,
+      "users": 1,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 0.851,
+      "measuredClicksPerSecond": 3523.8,
+      "patchMs": {
+        "p50": 0.23,
+        "p90": 0.39,
+        "p95": 0.47,
+        "p99": 0.74,
+        "max": 4.73,
+        "mean": 0.27
+      },
+      "readyMs": {
+        "p50": 0.25,
+        "p90": 0.41,
+        "p95": 0.49,
+        "p99": 0.78,
+        "max": 4.76,
+        "mean": 0.28
+      }
+    },
+    {
+      "pair": 4,
+      "build": "beforeLoops",
+      "page": "plain",
+      "rows": 50,
+      "users": 1,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 0.857,
+      "measuredClicksPerSecond": 3498.6,
+      "patchMs": {
+        "p50": 0.24,
+        "p90": 0.4,
+        "p95": 0.48,
+        "p99": 0.69,
+        "max": 4.26,
+        "mean": 0.27
+      },
+      "readyMs": {
+        "p50": 0.25,
+        "p90": 0.41,
+        "p95": 0.5,
+        "p99": 0.71,
+        "max": 4.28,
+        "mean": 0.28
+      }
+    },
+    {
+      "pair": 5,
+      "build": "beforeLoops",
+      "page": "plain",
+      "rows": 50,
+      "users": 1,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 0.908,
+      "measuredClicksPerSecond": 3304.5,
+      "patchMs": {
+        "p50": 0.25,
+        "p90": 0.42,
+        "p95": 0.53,
+        "p99": 0.8,
+        "max": 9.26,
+        "mean": 0.29
+      },
+      "readyMs": {
+        "p50": 0.26,
+        "p90": 0.44,
+        "p95": 0.55,
+        "p99": 0.83,
+        "max": 9.28,
+        "mean": 0.3
+      }
+    },
+    {
+      "pair": 5,
+      "build": "afterLoops",
+      "page": "plain",
+      "rows": 50,
+      "users": 1,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 0.897,
+      "measuredClicksPerSecond": 3343.2,
+      "patchMs": {
+        "p50": 0.25,
+        "p90": 0.43,
+        "p95": 0.5,
+        "p99": 0.73,
+        "max": 3.61,
+        "mean": 0.28
+      },
+      "readyMs": {
+        "p50": 0.26,
+        "p90": 0.45,
+        "p95": 0.53,
+        "p99": 0.76,
+        "max": 3.63,
+        "mean": 0.3
+      }
+    },
+    {
+      "pair": 1,
+      "build": "beforeLoops",
+      "page": "plain",
+      "rows": 50,
+      "users": 4,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 0.436,
+      "measuredClicksPerSecond": 6882.6,
+      "patchMs": {
+        "p50": 0.41,
+        "p90": 0.96,
+        "p95": 1.31,
+        "p99": 2.84,
+        "max": 5.91,
+        "mean": 0.56
+      },
+      "readyMs": {
+        "p50": 0.42,
+        "p90": 0.98,
+        "p95": 1.35,
+        "p99": 2.86,
+        "max": 5.92,
+        "mean": 0.57
+      }
+    },
+    {
+      "pair": 1,
+      "build": "afterLoops",
+      "page": "plain",
+      "rows": 50,
+      "users": 4,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 0.62,
+      "measuredClicksPerSecond": 4839.9,
+      "patchMs": {
+        "p50": 0.53,
+        "p90": 1.29,
+        "p95": 1.82,
+        "p99": 5.13,
+        "max": 19.25,
+        "mean": 0.8
+      },
+      "readyMs": {
+        "p50": 0.55,
+        "p90": 1.32,
+        "p95": 1.86,
+        "p99": 5.15,
+        "max": 19.29,
+        "mean": 0.82
+      }
+    },
+    {
+      "pair": 2,
+      "build": "afterLoops",
+      "page": "plain",
+      "rows": 50,
+      "users": 4,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 0.722,
+      "measuredClicksPerSecond": 4153.4,
+      "patchMs": {
+        "p50": 0.8,
+        "p90": 1.48,
+        "p95": 1.85,
+        "p99": 2.64,
+        "max": 5.34,
+        "mean": 0.94
+      },
+      "readyMs": {
+        "p50": 0.82,
+        "p90": 1.51,
+        "p95": 1.89,
+        "p99": 2.67,
+        "max": 5.36,
+        "mean": 0.96
+      }
+    },
+    {
+      "pair": 2,
+      "build": "beforeLoops",
+      "page": "plain",
+      "rows": 50,
+      "users": 4,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 1.052,
+      "measuredClicksPerSecond": 2851.8,
+      "patchMs": {
+        "p50": 1.01,
+        "p90": 2.63,
+        "p95": 3.47,
+        "p99": 6.25,
+        "max": 12.68,
+        "mean": 1.37
+      },
+      "readyMs": {
+        "p50": 1.03,
+        "p90": 2.66,
+        "p95": 3.52,
+        "p99": 6.27,
+        "max": 12.7,
+        "mean": 1.39
+      }
+    },
+    {
+      "pair": 3,
+      "build": "beforeLoops",
+      "page": "plain",
+      "rows": 50,
+      "users": 4,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 0.606,
+      "measuredClicksPerSecond": 4947.3,
+      "patchMs": {
+        "p50": 0.62,
+        "p90": 1.15,
+        "p95": 1.5,
+        "p99": 4.23,
+        "max": 24.02,
+        "mean": 0.79
+      },
+      "readyMs": {
+        "p50": 0.64,
+        "p90": 1.17,
+        "p95": 1.52,
+        "p99": 4.27,
+        "max": 24.03,
+        "mean": 0.8
+      }
+    },
+    {
+      "pair": 3,
+      "build": "afterLoops",
+      "page": "plain",
+      "rows": 50,
+      "users": 4,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 0.329,
+      "measuredClicksPerSecond": 9124.2,
+      "patchMs": {
+        "p50": 0.34,
+        "p90": 0.66,
+        "p95": 0.84,
+        "p99": 1.48,
+        "max": 5.38,
+        "mean": 0.42
+      },
+      "readyMs": {
+        "p50": 0.35,
+        "p90": 0.68,
+        "p95": 0.86,
+        "p99": 1.53,
+        "max": 5.39,
+        "mean": 0.43
+      }
+    },
+    {
+      "pair": 4,
+      "build": "afterLoops",
+      "page": "plain",
+      "rows": 50,
+      "users": 4,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 0.361,
+      "measuredClicksPerSecond": 8309.7,
+      "patchMs": {
+        "p50": 0.36,
+        "p90": 0.8,
+        "p95": 1.03,
+        "p99": 1.71,
+        "max": 4.72,
+        "mean": 0.46
+      },
+      "readyMs": {
+        "p50": 0.38,
+        "p90": 0.82,
+        "p95": 1.05,
+        "p99": 1.76,
+        "max": 4.73,
+        "mean": 0.48
+      }
+    },
+    {
+      "pair": 4,
+      "build": "beforeLoops",
+      "page": "plain",
+      "rows": 50,
+      "users": 4,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 0.341,
+      "measuredClicksPerSecond": 8806,
+      "patchMs": {
+        "p50": 0.34,
+        "p90": 0.73,
+        "p95": 0.9,
+        "p99": 1.75,
+        "max": 5.04,
+        "mean": 0.43
+      },
+      "readyMs": {
+        "p50": 0.35,
+        "p90": 0.75,
+        "p95": 0.93,
+        "p99": 1.79,
+        "max": 5.05,
+        "mean": 0.45
+      }
+    },
+    {
+      "pair": 5,
+      "build": "beforeLoops",
+      "page": "plain",
+      "rows": 50,
+      "users": 4,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 0.326,
+      "measuredClicksPerSecond": 9193.7,
+      "patchMs": {
+        "p50": 0.34,
+        "p90": 0.68,
+        "p95": 0.9,
+        "p99": 1.4,
+        "max": 4.87,
+        "mean": 0.42
+      },
+      "readyMs": {
+        "p50": 0.35,
+        "p90": 0.69,
+        "p95": 0.93,
+        "p99": 1.42,
+        "max": 4.88,
+        "mean": 0.43
+      }
+    },
+    {
+      "pair": 5,
+      "build": "afterLoops",
+      "page": "plain",
+      "rows": 50,
+      "users": 4,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 0.315,
+      "measuredClicksPerSecond": 9523.5,
+      "patchMs": {
+        "p50": 0.33,
+        "p90": 0.66,
+        "p95": 0.82,
+        "p99": 1.33,
+        "max": 3.12,
+        "mean": 0.4
+      },
+      "readyMs": {
+        "p50": 0.34,
+        "p90": 0.68,
+        "p95": 0.83,
+        "p99": 1.35,
+        "max": 3.13,
+        "mean": 0.42
+      }
+    },
+    {
+      "pair": 1,
+      "build": "beforeLoops",
+      "page": "components",
+      "rows": 256,
+      "users": 1,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 2.033,
+      "measuredClicksPerSecond": 1476,
+      "patchMs": {
+        "p50": 0.58,
+        "p90": 0.89,
+        "p95": 1.02,
+        "p99": 1.52,
+        "max": 6.81,
+        "mean": 0.66
+      },
+      "readyMs": {
+        "p50": 0.6,
+        "p90": 0.92,
+        "p95": 1.05,
+        "p99": 1.58,
+        "max": 6.88,
+        "mean": 0.67
+      }
+    },
+    {
+      "pair": 1,
+      "build": "afterLoops",
+      "page": "components",
+      "rows": 256,
+      "users": 1,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 1.865,
+      "measuredClicksPerSecond": 1608.4,
+      "patchMs": {
+        "p50": 0.56,
+        "p90": 0.81,
+        "p95": 0.92,
+        "p99": 1.14,
+        "max": 3.55,
+        "mean": 0.6
+      },
+      "readyMs": {
+        "p50": 0.57,
+        "p90": 0.83,
+        "p95": 0.94,
+        "p99": 1.19,
+        "max": 3.57,
+        "mean": 0.62
+      }
+    },
+    {
+      "pair": 2,
+      "build": "afterLoops",
+      "page": "components",
+      "rows": 256,
+      "users": 1,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 3.625,
+      "measuredClicksPerSecond": 827.7,
+      "patchMs": {
+        "p50": 0.94,
+        "p90": 1.98,
+        "p95": 2.7,
+        "p99": 3.86,
+        "max": 15.1,
+        "mean": 1.17
+      },
+      "readyMs": {
+        "p50": 0.97,
+        "p90": 2.04,
+        "p95": 2.77,
+        "p99": 3.95,
+        "max": 15.13,
+        "mean": 1.2
+      }
+    },
+    {
+      "pair": 2,
+      "build": "beforeLoops",
+      "page": "components",
+      "rows": 256,
+      "users": 1,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 3.625,
+      "measuredClicksPerSecond": 827.5,
+      "patchMs": {
+        "p50": 0.94,
+        "p90": 1.91,
+        "p95": 2.6,
+        "p99": 4.17,
+        "max": 10.25,
+        "mean": 1.17
+      },
+      "readyMs": {
+        "p50": 0.97,
+        "p90": 1.97,
+        "p95": 2.65,
+        "p99": 4.23,
+        "max": 10.29,
+        "mean": 1.2
+      }
+    },
+    {
+      "pair": 3,
+      "build": "beforeLoops",
+      "page": "components",
+      "rows": 256,
+      "users": 1,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 1.867,
+      "measuredClicksPerSecond": 1606.6,
+      "patchMs": {
+        "p50": 0.55,
+        "p90": 0.82,
+        "p95": 0.93,
+        "p99": 1.23,
+        "max": 3.68,
+        "mean": 0.6
+      },
+      "readyMs": {
+        "p50": 0.56,
+        "p90": 0.84,
+        "p95": 0.96,
+        "p99": 1.25,
+        "max": 3.71,
+        "mean": 0.62
+      }
+    },
+    {
+      "pair": 3,
+      "build": "afterLoops",
+      "page": "components",
+      "rows": 256,
+      "users": 1,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 2.82,
+      "measuredClicksPerSecond": 1063.6,
+      "patchMs": {
+        "p50": 0.72,
+        "p90": 1.3,
+        "p95": 1.75,
+        "p99": 4.01,
+        "max": 29.8,
+        "mean": 0.91
+      },
+      "readyMs": {
+        "p50": 0.74,
+        "p90": 1.34,
+        "p95": 1.8,
+        "p99": 4.05,
+        "max": 29.83,
+        "mean": 0.93
+      }
+    },
+    {
+      "pair": 4,
+      "build": "afterLoops",
+      "page": "components",
+      "rows": 256,
+      "users": 1,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 1.979,
+      "measuredClicksPerSecond": 1515.9,
+      "patchMs": {
+        "p50": 0.59,
+        "p90": 0.85,
+        "p95": 0.95,
+        "p99": 1.16,
+        "max": 4.28,
+        "mean": 0.64
+      },
+      "readyMs": {
+        "p50": 0.61,
+        "p90": 0.87,
+        "p95": 0.97,
+        "p99": 1.19,
+        "max": 4.33,
+        "mean": 0.66
+      }
+    },
+    {
+      "pair": 4,
+      "build": "beforeLoops",
+      "page": "components",
+      "rows": 256,
+      "users": 1,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 2.22,
+      "measuredClicksPerSecond": 1351.4,
+      "patchMs": {
+        "p50": 0.64,
+        "p90": 0.98,
+        "p95": 1.13,
+        "p99": 1.84,
+        "max": 4.85,
+        "mean": 0.72
+      },
+      "readyMs": {
+        "p50": 0.66,
+        "p90": 1.01,
+        "p95": 1.17,
+        "p99": 1.89,
+        "max": 4.89,
+        "mean": 0.74
+      }
+    },
+    {
+      "pair": 5,
+      "build": "beforeLoops",
+      "page": "components",
+      "rows": 256,
+      "users": 1,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 1.976,
+      "measuredClicksPerSecond": 1517.9,
+      "patchMs": {
+        "p50": 0.58,
+        "p90": 0.85,
+        "p95": 0.96,
+        "p99": 1.34,
+        "max": 6.51,
+        "mean": 0.64
+      },
+      "readyMs": {
+        "p50": 0.6,
+        "p90": 0.87,
+        "p95": 0.99,
+        "p99": 1.38,
+        "max": 6.53,
+        "mean": 0.66
+      }
+    },
+    {
+      "pair": 5,
+      "build": "afterLoops",
+      "page": "components",
+      "rows": 256,
+      "users": 1,
+      "samples": 3000,
+      "reconnects": 0,
+      "measuredSeconds": 1.917,
+      "measuredClicksPerSecond": 1565.3,
+      "patchMs": {
+        "p50": 0.56,
+        "p90": 0.83,
+        "p95": 0.93,
+        "p99": 1.13,
+        "max": 6.06,
+        "mean": 0.62
+      },
+      "readyMs": {
+        "p50": 0.58,
+        "p90": 0.85,
+        "p95": 0.96,
+        "p99": 1.16,
+        "max": 6.09,
+        "mean": 0.64
+      }
+    }
+  ]
+}
