@@ -25,7 +25,7 @@ const policies = {
   'csp': 'example', 'csp-polling': 'example', 'csp-report': 'report-only', 'csp-eval': 'eval',
   'csp-live': 'example', 'csp-live-strict': 'strict'
 };
-const cases = selection('SPOONBILL_F2_SCENARIOS', [...Object.keys(scenarios), 'bootstrap', ...Object.keys(policies)]);
+const cases = selection('SPOONBILL_F2_SCENARIOS', [...Object.keys(scenarios), 'bootstrap', 'burst', 'queued', ...Object.keys(policies)]);
 const fault = selection('SPOONBILL_F2_FAULT', ['none', 'truncate-names'])[0];
 
 async function control(context, command, timeout = 10000) {
@@ -117,6 +117,30 @@ function checkNodes(actual, descriptors, ids, label) {
     if (d.text !== undefined) assert.equal(a.text, d.text, `${where} text`);
     if (d.children !== undefined) assert.equal(a.children, d.children, `${where} child count`);
   });
+}
+
+// `burst`: even an empty patch advances the browser revision. Its last number
+// is sent after the final queued render. `queued`: each number has its own
+// patch, so the last one shows when all have arrived. A click made then counts.
+async function checkBurst(page, last) {
+  let loads = 0, sockets = 0;
+  page.on('load', () => loads++);
+  page.on('websocket', () => sockets++);
+  await page.goto(origin);
+  await page.waitForFunction(() => window.Spoonbill?.ready === true);
+  assert.equal(await page.textContent('#burst-count'), '0');
+  await page.click('#burst');
+  const shows = count => document.querySelector('#burst-count')?.textContent === String(count);
+  await page.waitForFunction(shows, last, {timeout: 30000}).catch(async error => {
+    const count = await page.textContent('#burst-count');
+    throw new Error(`The burst stopped at ${count}, expected ${last}. ${error.message}`);
+  });
+  await page.click('#burst-next');
+  await page.waitForFunction(shows, last + 1).catch(() => {
+    throw new Error(`The click after ${last} transitions had no effect`);
+  });
+  assert.equal(loads, 1, 'No reload during the burst');
+  assert.equal(sockets, 1, 'No reconnect during the burst');
 }
 
 async function checkBootstrap(page, ids) {
@@ -245,15 +269,18 @@ async function exercise(browser, engine, scenario, ids) {
   const errors = [], frames = [], sockets = [];
   let phase = 'start';
   try {
-    const run = await control(context, `start/${scenario}/${ids}/${fault}`);
+    const bursts = {burst: 10001, queued: 300};
+    const storage = bursts[scenario] ? '?owned=1' : '';
+    const run = await control(context, `start/${scenario}/${ids}/${fault}${storage}`);
     assert.equal(run.witnessesCollide, true);
     const page = await context.newPage();
     page.setDefaultTimeout(10000);
     page.setDefaultNavigationTimeout(10000);
     page.on('pageerror', error => errors.push(`pageerror ${clip(error.message)}`));
-    if (scenario === 'bootstrap' || policies[scenario]) {
+    if (scenario === 'bootstrap' || bursts[scenario] || policies[scenario]) {
       phase = scenario;
       if (scenario === 'bootstrap') await checkBootstrap(page, ids);
+      else if (bursts[scenario]) await checkBurst(page, bursts[scenario]);
       else await checkPolicy(page, scenario);
       assert.deepEqual(errors, []);
       console.log(JSON.stringify({engine, scenario, ids, result: 'pass'}));

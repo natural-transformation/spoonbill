@@ -53,14 +53,15 @@ exercise the sink directly. They do not measure browser upload speed.
 1. **Check the loop** in [FileIO.scala](../modules/effect/src/main/scala/spoonbill/effect/io/FileIO.scala).
    Wrapping the rest of the copy in a `recover` for every chunk saved a
    chain of callbacks. EOF or failure ran them all on the completing thread.
-   The new loop returns the next effect directly. One `guarantee` surrounds
-   the transfer.
+   One `guarantee` surrounds the transfer. The writer now shares
+   [`Stream.foreachPull`](../modules/effect/src/main/scala/spoonbill/effect/Stream.scala)
+   with `Stream.foreach`. Check that the sink still suspends each pull,
+   including the first one.
 2. **Check the next pull.** A ready `Future` can enter the next iteration
    on the same stack. For Future values, including those from a composed
-   instance, the loop uses the supplied effect's `fork` with
-   `ExecutionContext.parasitic` to bound recursion on the current thread.
-   Keep pulls nonblocking. A probe that waited synchronously for another
-   write on this thread timed out.
+   instance, the loop uses the supplied effect's `fork` with a
+   [dispatcher of its own](../modules/effect/src/main/scala/spoonbill/effect/StreamLoop.scala).
+   This bounds recursion and keeps independent loops out of its queue.
    Other effects keep their scheduler. The Monix test checks three chunks
    and EOF on the caller's scheduler and verifies the bytes. Forcing the
    Future path on every effect switched schedulers on the second pull

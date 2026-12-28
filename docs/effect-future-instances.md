@@ -81,6 +81,14 @@ stream interpreter calls the custom operations; it does not inherit the built-in
 fast path. The delegate must be initialized before constructing the wrapper,
 because `Effect` initializes its cached empty result through `pure`.
 
+`Stream.foreach`, `fold` and `foldAsync` bind each pull with your `flatMap`
+and schedule the next Future turn through your `fork`. **Run the task on
+the execution context supplied to `fork`.** Evaluating it eagerly can grow
+the stack. Substituting a shared executor can delay an independent loop.
+Each invocation gets its own serial dispatcher. The current owner can
+drain work submitted by another thread, so avoid relying on thread identity
+or blocking on work waiting in the same loop.
+
 ## Migration
 
 - Replace ordinary `new Effect.FutureEffect` construction with

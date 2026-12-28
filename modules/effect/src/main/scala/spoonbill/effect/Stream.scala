@@ -190,20 +190,28 @@ abstract class Stream[F[_]: Effect, A] { self =>
     flatMapMerge(1)(f)
 
   def foldAsync[B](default: B)(f: (B, A) => F[B]): F[B] = {
-    def aux(acc: B): F[B] =
-      Effect[F].flatMap(pull()) {
-        case Some(value) => Effect[F].flatMap(f(acc, value))(acc => aux(acc))
+    val turns = new StreamLoop
+    def aux(acc: B): F[B] = {
+      val item = pull()
+      Effect[F].flatMap(item) {
+        case Some(value) => Effect[F].flatMap(f(acc, value))(next => turns.again(item)(aux(next)))
         case None        => Effect[F].pure(acc)
       }
+    }
     aux(default)
   }
 
   def fold[B](default: B)(f: (B, A) => B): F[B] = {
-    def aux(acc: B): F[B] =
-      Effect[F].flatMap(pull()) {
-        case Some(value) => aux(f(acc, value))
-        case None        => Effect[F].pure(acc)
+    val turns = new StreamLoop
+    def aux(acc: B): F[B] = {
+      val item = pull()
+      Effect[F].flatMap(item) {
+        case Some(value) =>
+          val next = f(acc, value)
+          turns.again(item)(aux(next))
+        case None => Effect[F].pure(acc)
       }
+    }
     aux(default)
   }
 
@@ -335,14 +343,8 @@ abstract class Stream[F[_]: Effect, A] { self =>
     (handler, downstream)
   }
 
-  def foreach(f: A => F[Unit]): F[Unit] = {
-    def aux(): F[Unit] =
-      Effect[F].flatMap(pull()) {
-        case Some(value) => Effect[F].flatMap(f(value))(_ => aux())
-        case None        => Effect[F].unit
-      }
-    aux()
-  }
+  def foreach(f: A => F[Unit]): F[Unit] =
+    Stream.foreachPull(pull())(f)
 
   /** Eager bounded batching. Accepted data drains before EOF/failure. Any
     * explicit or native pull cancellation stops the whole operator, settles
@@ -355,6 +357,19 @@ abstract class Stream[F[_]: Effect, A] { self =>
 }
 
 object Stream {
+
+  // FileIO also uses this loop, with each pull suspended by the sink's effect.
+  private[effect] def foreachPull[F[_], A](pull: => F[Option[A]])(f: A => F[Unit])(using F: Effect[F]): F[Unit] = {
+    val turns = new StreamLoop
+    def loop(): F[Unit] = {
+      val item = pull
+      F.flatMap(item) {
+        case Some(value) => F.flatMap(f(value))(_ => turns.again(item)(loop()))
+        case None        => F.unit
+      }
+    }
+    loop()
+  }
 
   implicit class SpoonbillUnchunkExtension[F[_]: Effect, A](stream: Stream[F, Seq[A]]) {
 

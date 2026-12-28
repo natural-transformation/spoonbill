@@ -222,6 +222,8 @@ object RendererAcceptanceBrowserFixture {
           else if (resume) resumeRouter(routeHold)
           else Router.empty[Future, Int],
         presetIds = presetIds,
+        // Exercise all 10,000 transitions without sending 10,000 individual DOM frames.
+        delayedRender = if (scenario == "burst") 1.millis else Duration.Zero,
         // `resume-heartbeat` runs the heartbeat of long polling: a tick every
         // 500 ms and the default limit of two.
         heartbeatInterval = if (scenario == "resume-heartbeat") 500.millis else 1.minute,

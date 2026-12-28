@@ -19,7 +19,6 @@ package spoonbill.effect.io
 import java.io.{BufferedReader, FileInputStream, FileOutputStream, FileReader, OutputStream}
 import java.nio.file.Path
 import java.util.concurrent.CancellationException
-import scala.concurrent.{ExecutionContext, Future}
 import scala.util.control.NonFatal
 import spoonbill.data.BytesLike
 import spoonbill.effect.{Effect, StateCell, Stream}
@@ -115,33 +114,14 @@ object FileIO {
     val owner = new OutputOwner
     F.delay(owner.start()).flatMap { _ =>
       val write = F.delay(owner.acquire(open)).flatMap { handle =>
-        copy(stream, bytes => owner.write(handle, bytes))
+        Stream.foreachPull(F.delayAsync(stream.pull())) { chunk =>
+          F.delay(owner.write(handle, BytesLike[B].asArray(chunk)))
+        }
       }
 
       // Report close errors on success. On failure or cancellation, cleanup
       // must leave the original outcome intact.
       F.guarantee(write.after(F.delay(owner.release())))(F.delay(owner.release()).recover { case NonFatal(_) => () })
     }
-  }
-
-  private def copy[F[_], B: BytesLike](stream: Stream[F, B], write: Array[Byte] => Unit)(using
-    F: Effect[F]
-  ): F[Unit] = {
-    // Future callbacks can run inline, including through a composed instance.
-    // Use that instance's fork for the next pull. Other effects keep their scheduler.
-    val trampoline = F.unit.isInstanceOf[Future[?]]
-
-    // Return the recursive effect directly. A recover around each step
-    // retains one callback per chunk until the whole file finishes.
-    def loop(): F[Unit] =
-      F.delayAsync(stream.pull()).flatMap {
-        case None => F.unit
-        case Some(chunk) =>
-          F.delay(write(BytesLike[B].asArray(chunk))).flatMap { _ =>
-            if (trampoline) F.fork(loop())(ExecutionContext.parasitic)
-            else loop()
-          }
-      }
-    loop()
   }
 }

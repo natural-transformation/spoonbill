@@ -178,8 +178,12 @@ object Effect {
         case error: Throwable =>
           Future.failed(error)
       }
-    def fork[A](m: => Future[A])(implicit ec: ExecutionContext): Future[A] =
-      Future(m)(ec).flatten
+    def fork[A](m: => Future[A])(implicit ec: ExecutionContext): Future[A] = ec match {
+      // The loop owns completion too. `flatten` would enqueue a callback per
+      // turn in the calling thread's shared parasitic batch until it returns.
+      case _: StreamLoop => Future.delegate(m)(ec)
+      case _             => Future(m)(ec).flatten
+    }
     def fromTry[A](value: => Try[A]): Future[A]                   = Future.fromTry(value)
     def flatMap[A, B](m: Future[A])(f: A => Future[B]): Future[B] = m.flatMap(f)
     def map[A, B](m: Future[A])(f: A => B): Future[B]             = m.map(f)
