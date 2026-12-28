@@ -6,7 +6,7 @@ A component uses [`foreach`](../modules/spoonbill/src/main/scala/spoonbill/inter
 to run its queued transitions in order. When a slow first transition
 finished, draining the ready queue could stop partway through.
 
-## Two different failures
+## What the first two fixes missed
 
 The first fix (`76b36030`) bounded the call stack by submitting the next
 turn to `ExecutionContext.parasitic`. That executor shares a last-in,
@@ -22,6 +22,28 @@ produced empty patches, each with a new revision. A click on that number
 could therefore be stale. The original batched browser test waited for
 an extra marker after the last render, masking this regression.
 
+The second fix (`f5d71ba3`) gave each loop its own queue. It still used
+`Future(m)(ec).flatten` to complete a turn. Scala 2.13.18 schedules the
+last step of `flatten` on `parasitic`. When the caller was already running
+a batch there, it retained a completion for every ready value. Even a
+caller that never blocked could run out of memory while writing a file.
+
+I reproduced both symptoms on JDK 21. The probe completed a promise with
+40 callbacks chained on `parasitic`. Its last callback ran either a short
+fold with a one-second timeout or a file write with one million ready
+four-byte chunks. The write ran with a 32 MiB heap and 512 KiB stack.
+
+| Within the last callback | Main | Separate queue (`f5d71ba3`) | Local completion (`f3a4d08d`) |
+| --- | ---: | ---: | ---: |
+| Sum of 1, 2 and 3 | 6 | Timed out | 6 |
+| Bytes written | 4,000,000 | 783,736 before heap exhaustion | 4,000,000 |
+| Live heap after GC at the last chunk | 2 MiB | Never reached | 2 MiB |
+
+The partial file size can vary. The same builds all finished when called
+from a single callback. Waiting for arbitrary asynchronous work on the
+current executor can still deadlock. The regression tests sample the
+result **before returning to the batch** without waiting for it.
+
 ## Review the ownership boundary
 
 - In [Stream.scala](../modules/effect/src/main/scala/spoonbill/effect/Stream.scala),
@@ -30,6 +52,12 @@ an extra marker after the last render, masking this regression.
   The next ready turn uses the supplied Future effect's `fork` with that
   loop's execution context. Other loops can run independently on the same
   thread. The scheduler has no thread pool or thread-local queue.
+- In [Effect.scala](../modules/effect/src/main/scala/spoonbill/effect/Effect.scala),
+  the built-in `fork` uses `Future.delegate` only with a `StreamLoop`.
+  This keeps result delivery on the same dispatcher. Other executors,
+  `start` and `sequence` keep their previous behavior. In particular, a
+  handler that chains its **own** transitions on `parasitic` can still
+  delay a ready render on both main and this branch.
 - Follow the [dispatch decisions](adr/0002-stream-routing-and-effect-instances.md#progress-of-independent-stream-loops)
   through `execute` and `drain`. One monitor protects the FIFO and ownership.
   Only the owner runs callbacks, outside that monitor. Reentrant and
@@ -65,7 +93,9 @@ composed Future instances. The original effect JAR overflowed in each
 of the three built-in cases and in the queue test. The tests also check
 that one loop can feed a second one and that the supplied effect's hooks run.
 [StreamLoopSpec](../modules/effect/src/test/scala/spoonbill/effect/StreamLoopSpec.scala)
-controls reentrant and cross-thread submissions and checks failure isolation.
+controls reentrant and cross-thread submissions, checks failure isolation
+and submits 80,000 turns from four threads. [FileWriteSpec](../modules/effect/src/test/scala/spoonbill/effect/io/FileWriteSpec.scala)
+checks that the ready file sink has closed exactly once inside the batch.
 
 A separate stress probe ran 76,044 loops with 30,441,176 turns, two
 producers per loop and a mix of inline and asynchronous completions.
@@ -87,7 +117,8 @@ first transition until 10,000 increments are queued. It uses 1 ms render
 batching and waits for a new marker after the final forced render.
 It must reach 10,001 and then 10,002 on the same document and socket.
 
-Separate standalone Chromium probes ran all three builds side by side
+Separate standalone Chromium probes ran the original main, `76b36030`
+and `f5d71ba3` side by side
 with default settings. A single run per workload gave these observations.
 The slow cases measured gaps between visible count changes. The quick
 cases clicked 250 ms after the final number appeared.
@@ -110,6 +141,35 @@ backlog. This change keeps production heartbeat settings, render frequency
 and stale-event checks intact.
 
 ## Cost on ordinary clicks
+
+### Local completion (`f3a4d08d`)
+
+The [final comparison](../misc/event-latency/evidence/2026-12-28-stream-completion.json)
+uses the same five alternating pairs per workload described below.
+All 90,000 measured clicks completed without a reconnect. The table
+shows medians across the five JVMs for each build.
+
+| Page | Clients | Clicks/s main → local completion | Patch p50, ms | Patch p99, ms |
+| --- | ---: | ---: | ---: | ---: |
+| 50 text rows | 1 | 2,879.6 → 2,887.5 | 0.29 → 0.28 | 0.99 → 1.02 |
+| 50 text rows | 4 | 5,499.6 → 5,056.9 | 0.61 → 0.69 | 1.82 → 2.02 |
+| 256 components | 1 | 1,412.1 → 1,382.7 | 0.62 → 0.63 | 1.47 → 1.52 |
+
+The four-client median fell 8.0% and its p99 rose 11.0%. Throughput
+ranged from 4,350.5 to 6,895.1 on main and 3,140.9 to 5,990.3 with
+local completion. The median of within-pair throughput ratios was
+0.968. The shared host and wide ranges limit attribution. Keep this
+slowdown visible when assessing the cost of the stack and heap bounds.
+
+The CPU probe described below used one JVM per build in this run.
+It measured the cost of individual turns and ready batches separately.
+
+| Median CPU ns/turn | Main | Separate queue (`f5d71ba3`) | Local completion |
+| --- | ---: | ---: | ---: |
+| One value at a time | 54.1 | 100.2 | 80.8 |
+| Ready batches | 640.7 | 566.9 | 552.3 |
+
+### Per-loop dispatch before the completion fix (`f5d71ba3`)
 
 The [revised comparison](../misc/event-latency/evidence/2026-12-28-stream-dispatch.json)
 and [separate repeat](../misc/event-latency/evidence/2026-12-28-stream-dispatch-repeat.json)

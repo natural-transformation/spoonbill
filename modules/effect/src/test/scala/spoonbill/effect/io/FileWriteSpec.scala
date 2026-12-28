@@ -4,7 +4,7 @@ import java.io.{IOException, OutputStream}
 import java.nio.file.{Files, Path}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import scala.concurrent.{Await, Future, Promise}
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import scala.util.{Failure, Success}
 import spoonbill.data.Bytes
@@ -80,6 +80,23 @@ final class FileWriteSpec extends AnyFlatSpec with Matchers {
     var closes = 0
     def write(value: Int): Unit = ()
     override def close(): Unit = { closes += 1 }
+  }
+
+  it should "close a ready write before returning to an enclosing parasitic batch" in {
+    val input = Await.result(Stream.emits(payload.toVector.map(b => Array(b))).mat[Future](), 5.seconds)
+    val out   = new Output
+    // Sample inside the callback. Waiting outside would let the caller's
+    // batch drain first and hide one retained completion per chunk.
+    val first = Promise[Unit]()
+    val chain = (1 to 40).foldLeft(first.future) { (before, _) =>
+      before.flatMap(_ => Future.unit)(ExecutionContext.parasitic)
+    }
+    val observed = chain.map { _ =>
+      val written = FileIO.writeTo(input)(out)
+      (written.value, out.closes)
+    }(ExecutionContext.parasitic)
+    first.success(())
+    Await.result(observed, 5.seconds) shouldBe ((Some(Success(())), 1))
   }
 
   it should "close once if the first pull throws before returning a Future" in {
