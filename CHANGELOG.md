@@ -43,6 +43,12 @@
   chunks with the built-in `Future` effect and wrappers that delegate
   scheduling to it. Constructing a lazy task leaves the file intact.
   Opening errors now fail the returned effect.
+- **Downloads without a size now arrive on the standalone server.**
+  HTTP/1.1 uses chunked encoding for unsized bodies. HTTP/1.0 closes
+  after each response. A HEAD request leaves the download available for
+  GET. The standalone server also checks declared lengths, rejects
+  conflicting framing fields and stops reusing a connection on failure.
+  See the [response framing rules](docs/standalone-download-review-guide.md).
 - **A cancelled file write closes its file.** With Monix, Cats Effect or ZIO,
   a cancelled `FileIO.write` used to keep the file open until it was garbage
   collected. It now finishes the chunk in progress and closes the file. The

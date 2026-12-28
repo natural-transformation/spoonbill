@@ -24,7 +24,7 @@ import spoonbill.internal.Frontend
 import spoonbill.internal.Frontend.DownloadFileMeta
 import spoonbill.server.{HttpRequest, HttpResponse, SessionAccessDenied, WebSocketResponse}
 import spoonbill.server.internal.FormDataCodec
-import spoonbill.web.{Headers, Response}
+import spoonbill.web.{Headers, Request, Response}
 import scala.concurrent.ExecutionContext
 import scala.util.control.NonFatal
 
@@ -131,7 +131,10 @@ private[spoonbill] final class PostService[F[_]: Effect](
               val headers =
                 (Headers.ContentType -> mimeType) ::
                   ("Accept-Ranges"   -> "none") :: Nil
-              val response = Response(Response.Status.Ok, stream, headers, maybeLength)
+              // HEAD borrows metadata only. An adapter may cancel a suppressed
+              // body, which would otherwise retire the one-shot download.
+              val body = if (request.method == Request.Method.Head) Stream.empty[F, Bytes] else stream
+              val response = Response(Response.Status.Ok, body, headers, maybeLength)
               Effect[F].pure(response)
             case None => commonService.notFoundResponseF
           }
