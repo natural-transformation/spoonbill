@@ -6,9 +6,9 @@ import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 import java.util.concurrent.atomic.AtomicReference
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import scala.concurrent.Future
+import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
-import scala.util.Success
+import scala.util.{Failure, Success}
 import spoonbill.core.sensitive.{Audience, DisclosureOutcome, PresentationId, Purpose, RegionId, SensitiveError}
 import spoonbill.effect.Effect
 import spoonbill.core.security.Identifiers.ConnectionId
@@ -20,6 +20,41 @@ class SensitiveRuntimeConcurrencySpec extends AnyFlatSpec with Matchers {
 
   private def withoutTimers = new Frontend.RpcDeadlineScheduler {
     def schedule(delay: FiniteDuration)(expire: () => Unit): () => Unit = () => ()
+  }
+
+  "Render revalidation" should "finish a ready check inline but wait for a revoked presentation to clear" in {
+    val pending = Promise[Unit]()
+    val clear   = Promise[Unit]()
+    val runtime = new SensitiveRuntime[Future](ConnectionId.fromUuid(UUID.randomUUID()), withoutTimers,
+      (_, _) => clear.future, () => Instant.parse("2026-10-06T10:00:00Z"))
+    var checks = 0
+    val permit = SensitiveAuthorization[Future](Audience.fromUuid(UUID.randomUUID()), () => {
+      checks += 1
+      if (checks == 1) Future.unit else pending.future
+    })
+    val disclosure = runtime.present(accepted(RegionId.parse("recovery")), accepted(Purpose.parse("mfa.recovery")),
+      accepted(SensitivePayload.textList(Vector("synthetic-code"))), 1.minute, permit)(_ => Future.unit)
+    try {
+      // Observe the first check while the caller still owns the parasitic batch.
+      val ready = Promise[Boolean]()
+      def nested(depth: Int): Unit = ExecutionContext.parasitic.execute(() =>
+        if (depth > 0) nested(depth - 1)
+        else { ready.success(runtime.revalidateActive().value.contains(Success(()))); () }
+      )
+      nested(20)
+      ready.future.value shouldBe Some(Success(true))
+      checks shouldBe 1
+
+      val result = runtime.revalidateActive()
+      checks shouldBe 2
+      result.isCompleted shouldBe false
+      pending.failure(new IllegalStateException("revoked"))
+      result.isCompleted shouldBe false
+      val error = new IllegalStateException("clear failed")
+      clear.failure(error)
+      result.value shouldBe Some(Failure(error))
+      disclosure.value shouldBe Some(Success(DisclosureOutcome.NotSent))
+    } finally effect.runAsync(runtime.close())(_ => ())
   }
 
   "Sensitive acknowledgement" should "allow another thread to clear and close while an inline continuation is blocked" in {
