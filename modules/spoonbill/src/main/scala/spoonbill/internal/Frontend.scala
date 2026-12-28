@@ -1077,8 +1077,8 @@ final class Frontend[F[_]: Effect](
     send(Procedure.Reload.code)
 
   // Only for a plain socket already retired under renderPublication.
-  // Its entire backlog belongs to the old page. Skipping those frames
-  // one by one in Stream.collect can exhaust an inline consumer's stack.
+  // Its entire backlog belongs to the old page, so drop it at once.
+  // Stream.collect would otherwise check and skip it frame by frame.
   private[internal] def reloadAfterStorageFailure(): F[Unit] =
     outgoingQueue.dequeueAll().flatMap(_ => reload())
 

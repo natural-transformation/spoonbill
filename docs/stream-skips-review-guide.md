@@ -94,6 +94,30 @@ The JVM medians above came from ranges of 24.00–24.45 ns and 29.35–29.76 ns.
 Empty groups cost 7.4% more CPU. The model tracks exhaustion and retires
 handles even when a short, well-behaved input could tolerate a repeated read.
 
+### Wide merges with short children
+
+The four-slot case above does not show the cost of replacing a child
+after **every** value. Each replacement changes the sorted set of live
+slots. The [reviewer's width probe](../misc/stream-operator-cost/skip/WideCost.scala)
+was rerun on the same baseline and retained JARs. Each JVM generated
+65,536 values per round and checked the count. It warmed up for 25 rounds
+and measured 25 more per case. These medians come from
+[three alternating pairs](../misc/stream-operator-cost/skip/wide.csv).
+
+| Slots | Values per child | CPU ns/value, #158 → retained | Bytes/value, #158 → retained |
+| ---: | ---: | ---: | ---: |
+| 4 | 1 | 69 → 125 | 744 → 1,064 |
+| 64 | 1 | 72 → 197 | 744 → 1,506 |
+| 1,024 | 1 | 85 → 328 | 745 → 2,047 |
+| 4,096 | 1 | 175 → 487 | 750 → 2,317 |
+| 64 | 16 | 23 → 33 | 207 → 247 |
+| 1,024 | 16 | 34 → 50 | 208 → 284 |
+
+At width 1,024 with singletons, the median increase was 243 ns per
+value, with ranges of 82–90 ns on #158 and 321–351 ns here. This cost
+is specific to the workload. The width-one operators reuse immutable
+decisions and the ordinary outbound filter never touches the slot set.
+
 ### Trials, including rejected designs
 
 [All 216 JVM trials](../misc/stream-operator-cost/skip/trials.jsonl)
@@ -133,6 +157,14 @@ bash "$dir/prepare.sh" "$out/base" "$out/cp" "$dir/skip/SkipCost.scala"
 sbt --batch --supershell=false -Dsbt.server.autostart=false effect/Test/printClasspath
 jar=target/out/jvm/scala-3.3.9/spoonbill-effect/spoonbill-effect_3.jar
 bash "$dir/skip/compare.sh" "$out/base/$jar" "$PWD/$jar" "$out/cp" "$out/trials"
+
+# Optional width probe. Compile after the preceding comparison because
+# prepare.sh reuses the test output in the temporary baseline checkout.
+bash "$dir/prepare.sh" "$out/base" "$out/wide-cp" "$dir/skip/WideCost.scala"
+for root in "$out/base" "$PWD" "$PWD" "$out/base" "$out/base" "$PWD"; do
+  java -Xms512m -Xmx512m -XX:ActiveProcessorCount=4 \
+    -cp "$root/$jar:$(cat "$out/wide-cp")" probe.WideCost
+done
 ```
 
 The runner reports medians and ranges, checks the loaded JAR and verifies
