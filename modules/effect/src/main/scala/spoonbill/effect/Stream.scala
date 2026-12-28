@@ -62,12 +62,20 @@ abstract class Stream[F[_]: Effect, A] { self =>
   def collect[B](f: PartialFunction[A, B]): Stream[F, B] = new Stream[F, B] {
     val liftedF: A => Option[B] = f.lift
     def cancel(): F[Unit]       = self.cancel()
-    def pull(): F[Option[B]] = self.pull() flatMap {
-      case None => Effect[F].pure(None)
-      case Some(value) =>
-        val result = liftedF(value)
-        if (result.isEmpty) pull()
-        else Effect[F].pure(result)
+    def pull(): F[Option[B]] = {
+      // A matching first value needs no dispatcher.
+      lazy val turns = new StreamLoop
+      def next(): F[Option[B]] = {
+        val item = self.pull()
+        item.flatMap {
+          case None => Effect[F].pure(None)
+          case Some(value) =>
+            val result = liftedF(value)
+            if (result.isEmpty) turns.again(item)(next())
+            else Effect[F].pure(result)
+        }
+      }
+      next()
     }
   }
 
@@ -126,47 +134,57 @@ abstract class Stream[F[_]: Effect, A] { self =>
     flatMapMergeAsync(1)(f)
 
   def flatMapMergeAsync[B](concurrency: Int)(f: A => F[Stream[F, B]]): Stream[F, B] = new Stream[F, B] {
-    val streams: Array[Stream[F, B]] = new Array(concurrency)
-    var takeFromCounter              = 0
+    import StreamMergeMachine.*
+    private var state   = State(concurrency)
+    private val streams = new Array[Stream[F, B]](concurrency)
 
-    def aux(): F[Option[B]] = {
-      val takeFrom   = takeFromCounter % concurrency
-      val underlying = streams(takeFrom)
-      takeFromCounter += 1
-      if (underlying == null) {
-        pullNextStream(takeFrom)
-      } else {
-        underlying.pull().flatMap {
+    // Select a slot when the pull runs, including when a lazy pull is reused.
+    def pull(): F[Option[B]] = Effect[F].delayAsync {
+      lazy val turns = new StreamLoop
+      def next(): F[Option[B]] = state.next match {
+        case Action.End => Effect[F].pure(None)
+        case Action.Fill(slot) =>
+          state = state.advance(slot)
+          fill(slot)
+        case Action.Read(slot) =>
+          state = state.advance(slot)
+          read(slot, Child.Existing)
+      }
+
+      def resume[T](item: F[T]): F[Option[B]] =
+        if (state.finished) Effect[F].pure(None) else turns.again(item)(next())
+
+      def fill(slot: Int): F[Option[B]] = {
+        val item = self.pull()
+        item.flatMap {
           case Some(value) =>
-            Effect[F].pure(Some(value))
+            f(value).flatMap { child =>
+              streams(slot) = child
+              state = state.opened(slot)
+              read(slot, Child.NewlyOpened)
+            }
           case None =>
-            pullNextStream(takeFrom)
+            state = state.exhausted
+            resume(item)
         }
       }
+
+      def read(slot: Int, child: Child): F[Option[B]] = {
+        val item = streams(slot).pull()
+        item.flatMap {
+          case value @ Some(_) => Effect[F].pure(value)
+          case None =>
+            val (after, action) = state.retired(slot, child)
+            state = after
+            streams(slot) = null
+            action match {
+              case OnEnd.Refill  => fill(slot)
+              case OnEnd.Advance => resume(item)
+            }
+        }
+      }
+      next()
     }
-
-    private def pullNextStream(takeFrom: Int): F[Option[B]] =
-      self.pull().flatMap {
-        case Some(value) =>
-          takeFromNextStream(value, takeFrom)
-        case None =>
-          streams(takeFrom) = null
-          if (hasNonEmptyStream()) aux()
-          else Effect[F].pure(None)
-      }
-
-    private def hasNonEmptyStream() = streams.exists(_ != null)
-
-    private def takeFromNextStream(value: A, takeFrom: Int): F[Option[B]] =
-      f(value).flatMap { newStream =>
-        streams(takeFrom) = newStream
-        newStream.pull().flatMap {
-          case Some(value) => Effect[F].pure(Some(value))
-          case None        => aux()
-        }
-      }
-
-    def pull(): F[Option[B]] = aux()
     def cancel(): F[Unit]    = self.cancel()
   }
 
