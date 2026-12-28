@@ -42,14 +42,18 @@ private[http] object ResponseFramingMachine {
   }
 
   // There is one sequential writer. Cancellation can race with a pending pull.
-  // A rejected value ends delivery but leaves the source for abort to cancel.
+  // A value that is too long still delivers the declared bytes. The next step
+  // refuses the rest and leaves the source for abort to cancel.
   enum Stage {
     case Header(body: Body)
     case Fixed(remaining: Long)
-    case Raw, Chunked, Discard, Released
+    case Raw, Chunked, Surplus, Discard, Released
   }
-  enum Step { case SendHeader, Pull, Cancel, End }
-  enum Value { case Send, Chunk, Drop, Oversized }
+  enum Step { case SendHeader, Pull, Refuse, Cancel, End }
+  enum Value {
+    case Send, Chunk, Drop
+    case Cut(length: Long)
+  }
   enum Eof { case End, LastChunk, Incomplete }
 
   def next(stage: Stage): (Stage, Step) = stage match {
@@ -61,13 +65,14 @@ private[http] object ResponseFramingMachine {
         case Body.UntilClose | Body.Switched => Stage.Raw
       }
       (content, Step.SendHeader)
+    case Stage.Surplus => (Stage.Discard, Step.Refuse)
     case Stage.Discard => (Stage.Released, Step.Cancel)
     case Stage.Released => (stage, Step.End)
     case _              => (stage, Step.Pull)
   }
 
   def received(stage: Stage, size: Long): (Stage, Value) = stage match {
-    case Stage.Fixed(left) if size > left => (Stage.Discard, Value.Oversized)
+    case Stage.Fixed(left) if size > left => (Stage.Surplus, Value.Cut(left))
     case Stage.Fixed(left) => (Stage.Fixed(left - size), Value.Send)
     case Stage.Chunked if size > 0 => (stage, Value.Chunk)
     case Stage.Chunked | Stage.Raw => (stage, Value.Send)

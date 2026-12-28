@@ -49,7 +49,7 @@ final class ResponseFramingMachineSpec extends AnyFlatSpec with Matchers {
     eof(Stage.Released) shouldBe (Stage.Released, Eof.End)
   }
 
-  it should "count fixed bytes without overflow and distinguish a short body from a rejected value" in {
+  it should "count fixed bytes without overflow and cut a value at the declared length" in {
     val framing = plan(Http11, Method.Get, 200, Some(Long.MaxValue), close = false)
     val (first, _) = next(Stage.Header(framing.body))
     val (last, accepted) = received(first, Long.MaxValue - 1)
@@ -57,13 +57,15 @@ final class ResponseFramingMachineSpec extends AnyFlatSpec with Matchers {
     last shouldBe Stage.Fixed(1L)
     received(last, 0) shouldBe (last, Value.Send)
     eof(last) shouldBe (Stage.Released, Eof.Incomplete)
-    received(last, 2) shouldBe (Stage.Discard, Value.Oversized)
-    next(Stage.Discard) shouldBe (Stage.Released, Step.Cancel)
+    received(last, 2) shouldBe (Stage.Surplus, Value.Cut(1L))
+    release(Stage.Surplus) shouldBe (Stage.Released, true)
+    next(Stage.Surplus) shouldBe (Stage.Discard, Step.Refuse)
+    release(Stage.Discard) shouldBe (Stage.Released, true)
     val (complete, send) = received(last, 1)
     send shouldBe Value.Send
     complete shouldBe Stage.Fixed(0L)
     eof(complete) shouldBe (Stage.Released, Eof.End)
-    received(complete, 1) shouldBe (Stage.Discard, Value.Oversized)
+    received(complete, 1) shouldBe (Stage.Surplus, Value.Cut(0L))
   }
 
   it should "issue the last chunk only on normal EOF" in {

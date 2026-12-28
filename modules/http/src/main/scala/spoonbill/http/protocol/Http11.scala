@@ -450,7 +450,8 @@ class Http11[B: BytesLike](
       if (Headers.ContentLength.equalsIgnoreCase(name)) {
         val raw = value.trim
         require(size.isEmpty && raw.nonEmpty && raw.forall(c => c >= '0' && c <= '9'), "Invalid response Content-Length")
-        size = Some(raw.toLong)
+        // Keep rejected field values out of the server's diagnostic.
+        size = Some(raw.toLongOption.getOrElse(throw new InvalidFraming("Invalid response Content-Length")))
       } else if (Headers.TransferEncoding.equalsIgnoreCase(name)) {
         require(!chunked && value.trim.equalsIgnoreCase("chunked"), "Unsupported response Transfer-Encoding")
         chunked = true
@@ -482,23 +483,27 @@ class Http11[B: BytesLike](
       stage.modify(ResponseFramingMachine.next) match {
         case Step.SendHeader => F.pure(Some(header))
         case Step.Cancel => F.delayAsync(source.cancel()).as(None)
+        case Step.Refuse => F.fail(new ResponseLengthError("Response body exceeds Content-Length"))
         case Step.End => F.none
         case Step.Pull =>
-          F.delayAsync(source.pull()).map {
+          // Fail through the effect. With ZIO 1 a throw inside map is a defect,
+          // which the recovery of the server does not see.
+          F.delayAsync(source.pull()).flatMap {
             case None =>
               stage.modify(ResponseFramingMachine.eof) match {
-                case Eof.End => None
-                case Eof.LastChunk => Some(LastChunk)
-                case Eof.Incomplete => throw new InvalidFraming("Incomplete HTTP response body")
+                case Eof.End => F.none
+                case Eof.LastChunk => F.pure(Some(LastChunk))
+                case Eof.Incomplete => F.fail(new ResponseLengthError("Incomplete HTTP response body"))
               }
-            case Some(chunk) =>
+            case Some(chunk) => F.delay {
               val size = chunk.length
               stage.modify(ResponseFramingMachine.received(_, size)) match {
                 case Value.Send => Some(chunk)
                 case Value.Chunk => Some(BytesLike[B].ascii(size.toHexString + NewLine) ++ chunk ++ CRLF)
+                case Value.Cut(length) => Some(chunk.slice(0, length))
                 case Value.Drop => None
-                case Value.Oversized => throw new InvalidFraming("Response body exceeds Content-Length")
               }
+            }
           }
       }
     }
@@ -515,7 +520,10 @@ object Http11 {
 
   private[http] final case class Rendered[F[_], B](bytes: Stream[F, B], last: Boolean)
 
-  final class InvalidFraming(message: String) extends IllegalArgumentException(message)
+  sealed class InvalidFraming(message: String) extends IllegalArgumentException(message)
+
+  // Distinguish the writer's diagnostic from a failure supplied by a source.
+  private[http] final class ResponseLengthError(message: String) extends InvalidFraming(message)
 
   private[http] def closesConnection(response: Response[?]): Boolean =
     ResponseFramingMachine.closes(response.headers)

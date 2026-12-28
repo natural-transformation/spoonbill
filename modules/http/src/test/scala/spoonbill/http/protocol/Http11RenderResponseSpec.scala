@@ -148,14 +148,19 @@ final class Http11RenderResponseSpec extends AnyFlatSpec with Matchers {
       Seq(Headers.TransferEncodingChunked),
       Seq("content-length" -> "3"),
       Seq("content-length" -> "2", Headers.ContentLength -> "2"),
-      Seq("content-length" -> "2\r\n"),
-      Seq(Headers.TransferEncoding -> "gzip")
+      Seq("content-length" -> "2\r\n")
     )) {
       val source = new Source("ok")
       an[IllegalArgumentException] should be thrownBy render(source, fields = fields, length = Some(2))
       source.pulls shouldBe 0
     }
     an[IllegalArgumentException] should be thrownBy render(new Source(), length = Some(-1))
+    // Without a length, so that only the unknown coding can be the reason.
+    an[IllegalArgumentException] should be thrownBy render(new Source(), fields = Seq(Headers.TransferEncoding -> "gzip"))
+    val overflow = intercept[Http11.InvalidFraming] {
+      render(new Source(), fields = Seq(Headers.ContentLength -> "9223372036854775808"))
+    }
+    overflow.getMessage shouldBe "Invalid response Content-Length"
   }
 
   it should "validate original framing and connection fields before normalizing them" in {
@@ -166,9 +171,29 @@ final class Http11RenderResponseSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  it should "reject short and oversized fixed bodies before reusing the connection" in {
-    for (text <- Seq("a", "abc"))
-      an[Http11.InvalidFraming] should be thrownBy wire(render(new Source(text), length = Some(2)).bytes)
+  it should "deliver the available prefix and then fail when a fixed length is wrong" in {
+    for ((chunks, sent) <- Seq(Seq("a") -> "a", Seq("abc") -> "ab", Seq("ab", "c") -> "ab", Seq("a", "bcd", "e") -> "ab")) {
+      val source = new Source(chunks*)
+      val output = render(source, length = Some(2)).bytes
+      var bytes  = Bytes.empty
+      an[Http11.InvalidFraming] should be thrownBy await(output.foreach { chunk => bytes = bytes ++ chunk; Future.unit })
+      bytes.asUtf8String shouldBe s"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n$sent"
+      await(output.cancel())
+      // A short body has already ended. A longer one still owns its source.
+      source.cancels shouldBe (if (sent.length < 2) 0 else 1)
+    }
+  }
+
+  it should "send no payload for a declared zero length and cancel surplus exactly once" in {
+    val source = new Source("extra", "unread")
+    val output = render(source, length = Some(0L)).bytes
+    await(output.pull()).get.asUtf8String shouldBe "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+    await(output.pull()).get.length shouldBe 0L
+    await(output.cancel())
+    await(output.pull()) shouldBe None
+    await(output.cancel())
+    source.pulls shouldBe 1
+    source.cancels shouldBe 1
   }
 
   it should "cancel while a pull is pending without publishing a late final chunk" in {

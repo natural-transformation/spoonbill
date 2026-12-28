@@ -159,8 +159,12 @@ object HttpServer {
           } *> client.shutdown()
           // A body finalizer may wait for physical closure. Preserve the
           // original failure even if either part of cleanup also fails.
-          def abort[A](body: Stream[F, B], error: Throwable): F[A] =
+          def abort[A](body: Stream[F, B], error: Throwable, report: Boolean): F[A] =
             Effect[F].delayAsync(client.shutdown()).recover { case NonFatal(_) => () } *>
+              // A custom reporter may itself fail. Cleanup and the original
+              // framing error must survive that failure.
+              (if (report) Effect[F].delay(ec.reportFailure(error)).recover { case NonFatal(_) => () }
+               else Effect[F].unit) *>
               Effect[F].delayAsync(body.cancel()).recover { case NonFatal(_) => () } *>
               Effect[F].fail(error)
           def serve(): F[Unit] = requests.pull().flatMap {
@@ -192,11 +196,14 @@ object HttpServer {
                   val output = if (ResponseFramingMachine.interim(response.status.code))
                     Effect[F].fail[Http11.Rendered[F, B]](new Http11.InvalidFraming("Expected a final HTTP response"))
                   else http11.renderFor(response, request.method, incoming.version, ResponseFramingMachine.closes(request.headers))
-                  output.recoverF { case NonFatal(error) => abort(response.body, error) }
+                  output.recoverF { case NonFatal(error) => abort(response.body, error, report = true) }
                 }
                 _ <- rendered.bytes.foreach { bytes =>
                   if (bytes.isEmpty) Effect[F].unit else client.write(bytes)
-                }.recoverF { case NonFatal(error) => abort(rendered.bytes, error) }
+                }.recoverF { case NonFatal(error) =>
+                  // Failed sources and lost clients stay silent.
+                  abort(rendered.bytes, error, report = error.isInstanceOf[Http11.ResponseLengthError])
+                }
               } yield rendered.last
               // The decoder may already hold another request. Finish the
               // last response without dispatching anything after it.
