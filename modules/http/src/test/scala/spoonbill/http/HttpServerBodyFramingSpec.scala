@@ -73,6 +73,31 @@ final class HttpServerBodyFramingSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "reject a lone interim response and close before waiting for its body cleanup" in {
+    val canceling = Promise[Unit]()
+    val cleanup   = Promise[Unit]()
+    val body = new Stream[Future, Bytes] {
+      def pull(): Future[Option[Bytes]] = fail("A provisional response has no content")
+      def cancel(): Future[Unit] = { canceling.success(()); cleanup.future }
+    }
+    val server = await(HttpServer[Future, Bytes](new InetSocketAddress("127.0.0.1", 0), gracefulShutdown = true) { _ =>
+      Future.successful(Response(Response.Status(103, "Early Hints"), body, Nil, None))
+    })
+    val socket = new Socket()
+    try {
+      socket.connect(server.localAddress, 3000)
+      socket.setSoTimeout(2000)
+      write(socket, next)
+      await(canceling.future)
+      closed(socket)
+    } finally {
+      cleanup.tryFailure(new java.io.IOException("cleanup failed"))
+      socket.close()
+      await(server.stopServingRequests())
+    }
+    await(server.awaitShutdown().failed) shouldBe a[protocol.Http11.InvalidFraming]
+  }
+
   it should "preserve chunked trailers and the next request on the same socket" in {
     val bodies = scala.collection.mutable.ArrayBuffer.empty[String]
     serving() { request => request.body.fold(Bytes.empty)(_ ++ _).map { body => bodies.synchronized { bodies += body.asUtf8String }; () } } { connect =>
