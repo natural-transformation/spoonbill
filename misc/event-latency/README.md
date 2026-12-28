@@ -241,6 +241,13 @@ size and user count, divide the median of the three local
 preferred. The runner stops on an incomplete session, reconnect or server
 error. It sets `-Xss8m` on both JVMs for the reference's disconnect path.
 
+## Stream loop comparison
+
+The [stream loop report](../../docs/stream-loops-2026-12-28.md) shows how
+to prepare two effect JARs for `measure-stream-loops.sh`. This comparison
+uses the default JVM stack, five alternating pairs per page and the same
+warmup barrier as the render comparison.
+
 ## Comparing JDBC revisions
 
 The **JDBC performance comparison** Actions workflow builds each revision with
