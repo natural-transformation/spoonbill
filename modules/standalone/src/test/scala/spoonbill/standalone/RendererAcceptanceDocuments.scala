@@ -4,7 +4,7 @@ import avocet.RendererCollisionWitnesses as W
 import avocet.dsl.*
 import avocet.dsl.html.*
 import java.util.concurrent.atomic.AtomicInteger
-import scala.concurrent.Future
+import scala.concurrent.{ExecutionContext, Future, Promise}
 import spoonbill.{Component, Context}
 import spoonbill.state.javaSerialization.*
 
@@ -22,7 +22,7 @@ object RendererAcceptanceDocuments {
 
   val scenarios: Set[String] =
     Set(
-      "long-names", "collisions", "encoding", "first-patch", "bootstrap",
+      "long-names", "collisions", "encoding", "first-patch", "bootstrap", "burst",
       "csp", "csp-polling", "csp-report", "csp-eval", "csp-live", "csp-live-strict",
       "resume", "resume-heartbeat", "resume-long", "resume-unicode", "resume-unicode-query"
     )
@@ -289,6 +289,28 @@ object RendererAcceptanceDocuments {
       evalButton(counters, "resume-eval", "window.Spoonbill.disconnect(); 42")
     )
 
+  /** A ready queue of transitions behind a suspended first turn. */
+  private def burst(stage: Int): Node =
+    div(
+      p(id := "burst-count", stage.toString),
+      button(id := "burst-next", "Next", event("click")(_.transition(_ + 1))),
+      button(id := "burst", "Queue 10000", event("click") { access =>
+        given ExecutionContext = ExecutionContext.parasitic
+        val gate = Promise[Int]()
+        val first = access.transitionAsync(_ => gate.future)
+        val queued = (1 until 10000).foldLeft(first) { (previous, _) =>
+          previous.flatMap(_ => access.transition(_ + 1))
+        }
+        queued.flatMap { _ =>
+          val rendered = access.transitionForce(_ + 1)
+          gate.success(0)
+          // The count can reach 10000 while earlier renders are still queued.
+          // Only the last render's completion can send the 10001 marker.
+          rendered.flatMap(_ => access.transition(_ + 1))
+        }
+      })
+    )
+
   def document(scenario: String, run: Counters)(stage: Int): Node = {
     activeCounters.set(Some(run))
     val content = scenario match {
@@ -297,6 +319,7 @@ object RendererAcceptanceDocuments {
       case "encoding"    => encoding(stage)
       case "first-patch" => firstPatch(stage)
       case "bootstrap"   => bootstrap(stage)
+      case "burst"       => burst(stage)
       case "csp" | "csp-polling" | "csp-report" | "csp-eval" =>
         div(
           script("window.__f2Marker=true"),

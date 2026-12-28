@@ -75,6 +75,18 @@ Each case runs with the default ids and with `presetIds = true`. With preset
 ids every parsed element must carry `k` equal to its last server id segment;
 the server writes it after the styles.
 
+## Queued transitions
+
+In the `burst` case, one click holds a transition on a promise until the
+handler has queued 10,000 increments. Releasing it gives the built-in
+`Future` instance a full queue to drain. The fixture batches renders at
+1 ms to exercise the transitions without sending a frame per increment.
+The last increment uses `transitionForce`. After its render is published,
+a further update displays 10,001. Waiting for that update matters because
+a render can show the latest count while earlier render requests still
+wait in the queue. One more click must show 10,002 on the same document
+and WebSocket. Both engines exercise the managed page store in both id modes.
+
 ## Page startup cases
 
 These scenarios also run in both engines and with both id modes.
@@ -142,6 +154,7 @@ intended 31-character ones.
 | Fault probe | 60 s, plus 10 s to terminate |
 | Browser launch | 15 s |
 | Control requests, page actions and navigation | 10 s each |
+| Waiting for the burst to drain | 30 s |
 | Waiting for a handler counter | 5 s in total, strict: each status request gets the remaining time, and a later result is rejected |
 
 The JVM binds a loopback port chosen by the kernel and reports it through a
