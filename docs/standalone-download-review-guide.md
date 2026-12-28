@@ -36,7 +36,7 @@ The public download API still accepts a known length or `None`.
 | Request or response | Output |
 | --- | --- |
 | HTTP/1.1 with unknown size | Chunked. Empty source values write nothing. Only normal EOF writes the final zero chunk. |
-| Known length | One Content-Length field. A short source fails at EOF. Extra data is cut at the byte boundary, then the server reports the mismatch and closes the connection. |
+| Known length | One Content-Length field. A short source fails at EOF. Extra data is cut at the byte boundary. The server closes the connection and reports the mismatch. |
 | HEAD or 304 | Headers only. Preserve the representation length if supplied. |
 | Informational headers and 204 | No payload or transfer coding. A 101 switch transfers subsequent bytes to the upgraded protocol. |
 | 205 | No payload and a zero length. |
@@ -106,6 +106,29 @@ servers. With conflicting response headers, Chromium sometimes repeated
 the request, including POST, after the server closed a reused connection
 before sending a response. The writer still refuses invalid headers
 before sending any bytes.
+
+### Interruptions and CPU cost
+
+The reviewer's loopback probe interrupted 600 transfers, alternating
+fixed and chunked responses. The process had 54 open file descriptors
+before and 54 after. A subsequent request succeeded with the server
+limited to 32 simultaneous connections.
+
+The CPU probe ran four JVMs on a shared host with JDK 21, a 1 GiB
+maximum heap and four active processors. Each entry is the median of
+five samples after one warmup, in microseconds of process CPU time.
+The first pair ran the reviewed build first, the second pair ran the
+revised build first. Each sample used 20,000 small responses or a
+download of 2,000 values. The client ran in the same process.
+
+| Workload and unit | Pair 1, reviewed → revised | Pair 2, reviewed → revised |
+| --- | ---: | ---: |
+| 200-byte response | 71.2 → 69.7 | 70.4 → 69.8 |
+| Fixed length, per 400 KiB value | 113.1 → 117.0 | 114.4 → 115.3 |
+| Chunked, per 400 KiB value | 176.0 → 181.8 | 179.4 → 178.7 |
+
+Fixed-length streaming cost a little more in both pairs. These short
+runs do not establish an application-wide performance change.
 
 ## Run locally
 
