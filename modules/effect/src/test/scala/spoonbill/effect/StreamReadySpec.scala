@@ -4,6 +4,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
+import scala.util.Success
 
 final class StreamReadySpec extends AnyFlatSpec with Matchers {
   private def await[A](future: Future[A]): A = Await.result(future, 10.seconds)
@@ -63,6 +64,20 @@ final class StreamReadySpec extends AnyFlatSpec with Matchers {
       })
       sums.result() shouldBe (1 to 100).map(_ * 2)
     }
+
+    it should "end at once on a thread that already runs a parasitic batch" in {
+      // More than 16 nested callbacks on `parasitic` make a batch. What this
+      // thread gives to `parasitic` then waits until the current callback ends.
+      val first = Promise[Unit]()
+      val chain = (1 to 40).foldLeft(first.future) { (before, _) =>
+        before.flatMap(_ => Future.unit)(ExecutionContext.parasitic)
+      }
+      val inside = chain.map { _ =>
+        await(Stream(1, 2, 3).mat[Future]()).fold(0)(_ + _).value
+      }(ExecutionContext.parasitic)
+      first.success(())
+      await(inside) shouldBe Some(Success(6))
+    }
   }
 
   "Stream.foreach" should "drain a queued burst in order when the first handler resumes" in {
@@ -102,13 +117,14 @@ final class StreamReadySpec extends AnyFlatSpec with Matchers {
     await(done.failed) should be theSameInstanceAs error
   }
 
-  it should "take each turn through the supplied fork and flatMap" in {
+  it should "take each pull, step and turn through the supplied flatMap and fork" in {
     var forks = 0
     var steps = 0
+    var pulls = 0
     val step  = Future.successful(())
     given Effect[Future] = new ReaderFiberFutureEffect {
       override def flatMap[A, B](value: Future[A])(f: A => Future[B]): Future[B] = {
-        if (value eq step) steps += 1
+        if (value eq step) steps += 1 else pulls += 1
         super.flatMap(value)(f)
       }
       override def fork[A](task: => Future[A])(implicit ec: ExecutionContext): Future[A] = {
@@ -121,6 +137,7 @@ final class StreamReadySpec extends AnyFlatSpec with Matchers {
     await(await(Stream.emits(1 to 100).mat[Future]()).foreach(_ => step))
     forks shouldBe 100
     steps shouldBe 100
+    pulls shouldBe 101 // The last one meets the end of the stream.
   }
 
   "Stream.foldAsync" should "leave a reentrant offer queued when the pending step fails" in {

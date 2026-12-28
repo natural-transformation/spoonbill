@@ -118,10 +118,15 @@ its owner. Other loops have their own dispatchers.
 
 The supplied effect still decides how to execute a turn. For Future values
 the loop calls its `fork` with the local dispatcher. Native effect run loops
-keep their own scheduling and cancellation. The dispatcher has no authority
-over rendering, browser revisions or file lifetime. An ordinary transition
-can still finish before an asynchronous or batched render. Use
-`transitionForce` when completion must include publication.
+keep their own scheduling and cancellation. When the dispatcher is a
+`StreamLoop`, the built-in `fork` uses `Future.delegate` on that dispatcher.
+This keeps completion in the same loop. A separate `flatten` would leave
+one callback per turn in a shared batch until the caller returned.
+Other executors retain their existing scheduling.
+
+The dispatcher has no authority over rendering, browser revisions or file
+lifetime. An ordinary transition can still finish before an asynchronous or
+batched render. Use `transitionForce` when completion must include publication.
 
 ### Effect instances and backend selection
 
@@ -185,6 +190,10 @@ behavior.
   cover subscriber detachment, persistent reader context, nonjoining cleanup and
   intrinsic source cancellation. [Handoff probes](../../misc/effect-handoff-probes/README.md)
   retain the backend limitations on outer result delivery.
+- [Loop dispatch](../../modules/effect/src/test/scala/spoonbill/effect/StreamLoopSpec.scala),
+  [ready values and order](../../modules/effect/src/test/scala/spoonbill/effect/StreamReadySpec.scala)
+  and [publication on a page](../../modules/spoonbill/src/test/scala/spoonbill/internal/QueuedTransitionsSpec.scala)
+  cover the progress of independent stream loops.
 - [Instance API tests](../../modules/effect/src/test/scala/spoonbill/effect/FutureInstanceSpec.scala)
   and [selection tests](../../modules/effect/src/test/scala/spoonbill/effect/StreamRoutingSelectionSpec.scala)
   pin hook failures, default startup, normalization and custom-operation dispatch.
