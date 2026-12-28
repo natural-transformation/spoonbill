@@ -159,12 +159,12 @@ final class StreamSkipSpec extends AnyFlatSpec with Matchers {
         super.flatMap(value)(f)
       }
     }
-    val selected = finite(1, 2, 3).collect { case n if n != 2 => n }
+    val selected = finite(1, 2, 2, 3).collect { case n if n != 2 => n }
     await(selected.pull()) shouldBe Some(1)
     forks shouldBe 0
     await(selected.pull()) shouldBe Some(3)
     forks shouldBe 1
-    steps shouldBe 3
+    steps shouldBe 4
     val merged = finite(1, 2).flatMapAsync(n => Future.successful(if (n == 1) finite[Int]() else finite(2)))
     await(merged.pull()) shouldBe Some(2)
     await(merged.pull()) shouldBe None

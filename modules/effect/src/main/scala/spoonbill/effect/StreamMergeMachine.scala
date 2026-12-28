@@ -4,18 +4,21 @@ import scala.collection.immutable.TreeSet
 
 /** Round-robin decisions for one consumer. The interpreter keeps the actual streams. */
 private[effect] object StreamMergeMachine {
-  enum Action {
-    case Fill(slot: Int)
-    case Read(slot: Int)
-    case End
-  }
-
+  enum Action { case Fill, Read }
   enum Child { case NewlyOpened, Existing }
   enum OnEnd { case Refill, Advance }
 
-  final case class State(
+  // flatMapAsync and unchunk have a single slot. Reuse its two open
+  // states and decisions across streams. Neither holds a child handle.
+  private object Single {
+    val vacant   = Slots(1)
+    val occupied = Slots(1, active = TreeSet(0))
+    val refill   = (vacant, OnEnd.Refill)
+    val advance  = (vacant, OnEnd.Advance)
+  }
+
+  final case class Slots(
     width: Int,
-    cursor: Int = 0,
     active: TreeSet[Int] = TreeSet.empty,
     outerEnded: Boolean = false
   ) {
@@ -23,23 +26,25 @@ private[effect] object StreamMergeMachine {
 
     def finished: Boolean = outerEnded && active.isEmpty
 
-    // Once the outer stream ends, jump directly to the next live slot.
-    def next: Action =
-      if (finished) Action.End
-      else if (outerEnded) Action.Read(active.minAfter(cursor).getOrElse(active.head))
-      else if (active.contains(cursor)) Action.Read(cursor)
-      else Action.Fill(cursor)
+    // After outer EOF only the remaining children take turns.
+    def select(cursor: Int): Int =
+      if (outerEnded) active.minAfter(cursor).getOrElse(active.head)
+      else cursor
+    def following(slot: Int): Int = if (slot + 1 == width) 0 else slot + 1
+    def action(slot: Int): Action =
+      if (active.size == width || active.contains(slot)) Action.Read else Action.Fill
 
-    def advance(slot: Int): State =
-      if (width == 1) this else copy(cursor = if (slot + 1 == width) 0 else slot + 1)
-    def opened(slot: Int): State  = copy(active = active + slot)
-    def exhausted: State          = copy(outerEnded = true)
+    def opened(slot: Int): Slots =
+      if (width == 1 && !outerEnded) Single.occupied else copy(active = active + slot)
+    def exhausted: Slots = copy(outerEnded = true)
 
     // Replace a finished stream on its turn. If that replacement is itself
     // empty, let the other slots have their turns before trying this one again.
-    def retired(slot: Int, child: Child): (State, OnEnd) = {
+    def retired(slot: Int, child: Child): (Slots, OnEnd) = {
       val action = if (child == Child.Existing && !outerEnded) OnEnd.Refill else OnEnd.Advance
-      (copy(active = active - slot), action)
+      if (width == 1 && !outerEnded) {
+        if (action == OnEnd.Refill) Single.refill else Single.advance
+      } else (copy(active = active - slot), action)
     }
   }
 }

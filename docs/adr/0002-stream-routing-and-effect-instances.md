@@ -128,6 +128,32 @@ The dispatcher has no authority over rendering, browser revisions or file
 lifetime. An ordinary transition can still finish before an asynchronous or
 batched render. Use `transitionForce` when completion must include publication.
 
+### Filtering and asynchronous merge
+
+A single pull can skip any number of inputs. A rejected value or an empty
+child must leave room for the previous callback to return. `collect`
+allows one extra frame for an isolated miss. A second miss starts the
+local loop. Both `collect` and `flatMapMergeAsync` reuse one dispatcher
+for all subsequent retries of that pull.
+`flatMapAsync` and `unchunk` use a merge of width one. The caller still
+requests one result at a time. No background reader prefetches values.
+
+[StreamMergeMachine](../../modules/effect/src/main/scala/spoonbill/effect/StreamMergeMachine.scala)
+chooses the next slot and tracks live IDs and whether the outer stream has ended.
+The [interpreter](../../modules/effect/src/main/scala/spoonbill/effect/Stream.scala)
+holds the actual streams and the cursor supplied to that decision. It
+selects a slot when the pull executes, so
+repeating a lazy effect selects the next slot. A live child that ends can
+be replaced in the same turn. If the replacement is empty, the next slot
+gets a turn. An empty child leaves no handle to pull again. Outer EOF
+permanently stops refills. Only live slots rotate until the last one ends.
+Cancellation still delegates to the outer stream.
+
+The [model tests](../../modules/effect/src/test/scala/spoonbill/effect/StreamMergeMachineSpec.scala)
+check sparse rotation and replacement. The [operator tests](../../modules/effect/src/test/scala/spoonbill/effect/StreamSkipSpec.scala)
+cover order, errors and a file that closes on EOF. The [Monix test](../../interop/monix/src/test/scala/spoonbill/effect/StreamSkipTaskSpec.scala)
+executes one pull repeatedly.
+
 ### Effect instances and backend selection
 
 `Effect[F]` is the public customization boundary. `Effect.futureEffect` supplies
