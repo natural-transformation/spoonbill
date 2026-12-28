@@ -31,9 +31,11 @@ itself is feeding state changes from a thread-wide batch.
 
 Scala 2.13.18 schedules the last step of `Future.sequence` on
 `parasitic`. Inside a running batch the next handler step could get ahead
-of the older render callback repeatedly. The first delayed render then
-read the final state. The remaining empty patches still advanced the
-view revision, so the server could reject the user's click as stale.
+of the older render callback repeatedly. The stalled render already had
+its [snapshot](../modules/spoonbill/src/main/scala/spoonbill/internal/ApplicationInstance.scala)
+when revalidation began. Once it published, the next queued render read
+the final state. The remaining empty patches still advanced the view
+revision, so the server could reject the user's click as stale.
 The fix leaves revision checks, permit validation and batching unchanged.
 An ordinary transition can still finish before an asynchronous render.
 Use `transitionForce` when the caller must wait for publication.
