@@ -97,6 +97,32 @@ calling its consumer. Timer handles installed after cancellation are canceled
 immediately. No user callback, route function or upstream effect runs under the
 ownership monitor.
 
+### Progress of independent stream loops
+
+Each invocation of `foreach`, `fold` or `foldAsync` owns its continuation
+queue. A ready Future can run a callback inline. The next turn of the same
+loop must wait for the active turn to return, while a different loop on
+the same thread must be free to progress. For example, a component can
+feed a renderer that needs to publish before the next synchronous state
+change. A shared thread-local batch can repeatedly put the producer ahead
+of the renderer. A stack bound alone does not preserve this ordering.
+
+[StreamLoop](../../modules/effect/src/main/scala/spoonbill/effect/StreamLoop.scala)
+uses the existing [dispatch decisions](../../modules/effect/src/main/scala/spoonbill/effect/StreamRoutingMachine.scala)
+without cleanup pauses. The idle dispatcher admits one owner. Reentrant
+and concurrent submissions join its FIFO. Finishing the current turn takes
+the oldest waiting turn or releases ownership. One monitor couples queue
+changes to these decisions. Tasks and error reporting run outside it.
+An escaping fatal error abandons that drain's queued work and releases
+its owner. Other loops have their own dispatchers.
+
+The supplied effect still decides how to execute a turn. For Future values
+the loop calls its `fork` with the local dispatcher. Native effect run loops
+keep their own scheduling and cancellation. The dispatcher has no authority
+over rendering, browser revisions or file lifetime. An ordinary transition
+can still finish before an asynchronous or batched render. Use
+`transitionForce` when completion must include publication.
+
 ### Effect instances and backend selection
 
 `Effect[F]` is the public customization boundary. `Effect.futureEffect` supplies

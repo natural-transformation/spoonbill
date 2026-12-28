@@ -59,10 +59,9 @@ exercise the sink directly. They do not measure browser upload speed.
    including the first one.
 2. **Check the next pull.** A ready `Future` can enter the next iteration
    on the same stack. For Future values, including those from a composed
-   instance, the loop uses the supplied effect's `fork` with
-   `ExecutionContext.parasitic` to bound recursion on the current thread.
-   Keep pulls nonblocking. A probe that waited synchronously for another
-   write on this thread timed out.
+   instance, the loop uses the supplied effect's `fork` with a
+   [dispatcher of its own](../modules/effect/src/main/scala/spoonbill/effect/StreamLoop.scala).
+   This bounds recursion and keeps independent loops out of its queue.
    Other effects keep their scheduler. The Monix test checks three chunks
    and EOF on the caller's scheduler and verifies the bytes. Forcing the
    Future path on every effect switched schedulers on the second pull

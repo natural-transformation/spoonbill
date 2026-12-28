@@ -21,7 +21,7 @@ import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import spoonbill.effect.syntax.*
 import scala.collection.mutable
-import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.ExecutionContext
 import scala.concurrent.duration.FiniteDuration
 
 abstract class Stream[F[_]: Effect, A] { self =>
@@ -190,10 +190,11 @@ abstract class Stream[F[_]: Effect, A] { self =>
     flatMapMerge(1)(f)
 
   def foldAsync[B](default: B)(f: (B, A) => F[B]): F[B] = {
+    val turns = new StreamLoop
     def aux(acc: B): F[B] = {
       val item = pull()
       Effect[F].flatMap(item) {
-        case Some(value) => Effect[F].flatMap(f(acc, value))(next => Stream.again(item)(aux(next)))
+        case Some(value) => Effect[F].flatMap(f(acc, value))(next => turns.again(item)(aux(next)))
         case None        => Effect[F].pure(acc)
       }
     }
@@ -201,12 +202,13 @@ abstract class Stream[F[_]: Effect, A] { self =>
   }
 
   def fold[B](default: B)(f: (B, A) => B): F[B] = {
+    val turns = new StreamLoop
     def aux(acc: B): F[B] = {
       val item = pull()
       Effect[F].flatMap(item) {
         case Some(value) =>
           val next = f(acc, value)
-          Stream.again(item)(aux(next))
+          turns.again(item)(aux(next))
         case None => Effect[F].pure(acc)
       }
     }
@@ -356,19 +358,13 @@ abstract class Stream[F[_]: Effect, A] { self =>
 
 object Stream {
 
-  // A ready Future can run its continuations inline. Trampoline the next
-  // pull on the same thread, using the supplied instance even for wrappers.
-  // Other effects keep their own run loop and cancellation boundaries.
-  private def again[F[_], A, B](item: F[A])(next: => F[B])(using F: Effect[F]): F[B] =
-    if (item.isInstanceOf[Future[?]]) F.fork(next)(ExecutionContext.parasitic)
-    else next
-
   // FileIO also uses this loop, with each pull suspended by the sink's effect.
   private[effect] def foreachPull[F[_], A](pull: => F[Option[A]])(f: A => F[Unit])(using F: Effect[F]): F[Unit] = {
+    val turns = new StreamLoop
     def loop(): F[Unit] = {
       val item = pull
       F.flatMap(item) {
-        case Some(value) => F.flatMap(f(value))(_ => again(item)(loop()))
+        case Some(value) => F.flatMap(f(value))(_ => turns.again(item)(loop()))
         case None        => F.unit
       }
     }

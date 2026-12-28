@@ -2,7 +2,7 @@ package spoonbill.effect
 
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import scala.concurrent.{Await, Future, Promise}
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 
 final class StreamReadySpec extends AnyFlatSpec with Matchers {
@@ -34,6 +34,34 @@ final class StreamReadySpec extends AnyFlatSpec with Matchers {
 
     it should "foldAsync every ready value from left to right" in {
       await(ready.foldAsync(0L)((sum, value) => Future.successful(addInOrder(sum, value)))) shouldBe total
+    }
+
+    // A component feeds its renderer like this. A page would stand still
+    // while the queue of the component drains.
+    it should "let the loop that it feeds finish each value before the next one" in {
+      val order = Vector.newBuilder[String]
+      val fed   = Queue[Future, Int]()
+      val second = fed.stream.foreach { value =>
+        // As every render does. `Future.sequence` takes its last step on `parasitic`.
+        effect.map(effect.sequence(List(Future.unit))) { _ => order += s"fed $value"; () }
+      }
+      val first = await(Stream.emits(1 to 100).mat[Future]()).foreach { value =>
+        order += s"value $value"
+        effect.map(fed.offer(value))(_ => ())
+      }
+      await(first)
+      fed.unsafeStop()
+      await(second)
+      order.result() shouldBe (1 to 100).flatMap(value => Seq(s"value $value", s"fed $value"))
+    }
+
+    it should "let a handler wait for another loop with ready values" in {
+      val sums = Vector.newBuilder[Int]
+      await(await(Stream.emits(1 to 100).mat[Future]()).foreach { value =>
+        sums += await(await(Stream(value, value).mat[Future]()).fold(0)(_ + _))
+        Future.unit
+      })
+      sums.result() shouldBe (1 to 100).map(_ * 2)
     }
   }
 
@@ -72,6 +100,27 @@ final class StreamReadySpec extends AnyFlatSpec with Matchers {
     done.isCompleted shouldBe false
     last.failure(error)
     await(done.failed) should be theSameInstanceAs error
+  }
+
+  it should "take each turn through the supplied fork and flatMap" in {
+    var forks = 0
+    var steps = 0
+    val step  = Future.successful(())
+    given Effect[Future] = new ReaderFiberFutureEffect {
+      override def flatMap[A, B](value: Future[A])(f: A => Future[B]): Future[B] = {
+        if (value eq step) steps += 1
+        super.flatMap(value)(f)
+      }
+      override def fork[A](task: => Future[A])(implicit ec: ExecutionContext): Future[A] = {
+        val forked = super.fork(task)
+        // An instance may use the executor for more than the task.
+        ec.execute(() => forks += 1)
+        forked
+      }
+    }
+    await(await(Stream.emits(1 to 100).mat[Future]()).foreach(_ => step))
+    forks shouldBe 100
+    steps shouldBe 100
   }
 
   "Stream.foldAsync" should "leave a reentrant offer queued when the pending step fails" in {
