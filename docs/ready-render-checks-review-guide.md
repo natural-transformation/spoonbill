@@ -20,14 +20,17 @@ itself is feeding state changes from a thread-wide batch.
    takes a snapshot under the entries monitor, then runs the checks outside
    it. A revoked permit still goes through `clear`. Every check is constructed
    before the runtime decides how to join them.
-3. [Effect](../modules/effect/src/main/scala/spoonbill/effect/Effect.scala)
-   recognizes the closed family of built-in Future instances. The private
-   `sequenceUnit` helper can return a successful unit when every check has
-   already succeeded, including an empty list. It keeps the final `map`
-   so instrumentation still observes the continuation.
-4. Any pending or failed check uses the original `sequence` and `map`.
-   Every other effect, including a composed Future instance, takes that
-   path without any inspection. No result or permission is cached.
+3. If there are no checks, the private
+   [`Effect.sequenceUnit`](../modules/effect/src/main/scala/spoonbill/effect/Effect.scala)
+   uses the instance's `unit` and final `map`. This avoids a call to
+   `sequence(Nil)` on all effects, including composed Future instances.
+   The final map keeps continuation hooks observable.
+4. With active permits, only the built-in Future family can use this
+   shortcut and only when **every** check has already succeeded. Pending
+   and failed checks go through the original `sequence` and `map`. Custom
+   instances own every nonempty list without inspection. A wrapper that
+   delegates `sequence` can still defer a render in that case. No result or
+   permission is cached.
 
 Scala 2.13.18 schedules the last step of `Future.sequence` on
 `parasitic`. Inside a running batch the next handler step could get ahead
@@ -58,7 +61,7 @@ Use `transitionForce` when the caller must wait for publication.
   gap of 120 ms and a working follow-up click. It still left a ready
   **nonempty** list waiting. The active-presentation test covers this case.
 
-### Final comparison with PR #158
+### Built-in Future comparison with PR #158
 
 Two standalone servers ran side by side with JDK 21 and Chromium.
 The same handler ran on both. Each row is a single run.
@@ -75,6 +78,26 @@ catches the failure even if the click succeeds. The publication and
 active-presentation tests both failed against the #158 classes and
 passed with the change. The sequence diagnostic ran separately on the JVM.
 
+### Composed Future comparison after review
+
+The previous build (`556ddec0`) still sequenced an empty list for a
+wrapper that delegates to the built-in instance. A standalone Chromium
+probe compared the two render implementations with the same #160
+operators and the same wrapper. With 40 rows at 100 ms each, the old
+page showed 18 changes with a 2,466 ms pause. The new one showed 40 with
+a longest pause of 117 ms. With 1,000 quick transitions, the old page
+showed the final count in 486 ms and ignored a click 250 ms later.
+The new page took 1,315 ms to deliver all increments and reached 1,001
+after the click. These timings are from one run.
+
+Ready checks can remove an incidental scheduling break. In a separate
+diagnostic, a handler recursively chaining `transitionForce` with an
+inline callback exhausted the stack after roughly 1,000 steps even when
+started inside a parasitic batch. It also failed outside a batch. Using
+`ExecutionContext.parasitic` for the handler's own successive callbacks
+completed all 5,000 steps. The render fix does not bound application
+recursion.
+
 ## Run locally
 
 ```sh
@@ -85,8 +108,9 @@ nix develop --no-write-lock-file --command bash scripts/test-renderer-acceptance
 ```
 
 [FutureInstanceSpec](../modules/effect/src/test/scala/spoonbill/effect/FutureInstanceSpec.scala)
-checks custom sequencing, instrumentation and a failure alongside a pending
-check. [SensitiveRuntimeConcurrencySpec](../modules/spoonbill/src/test/scala/spoonbill/internal/SensitiveRuntimeConcurrencySpec.scala)
+checks custom sequencing, instrumentation, a pending check after a ready
+one, and failures in either order with ready or pending peers.
+[SensitiveRuntimeConcurrencySpec](../modules/spoonbill/src/test/scala/spoonbill/internal/SensitiveRuntimeConcurrencySpec.scala)
 holds a second check open, revokes it, then fails the required clear.
 The caller must wait for that clear and receive its error.
 

@@ -13,22 +13,31 @@ import spoonbill.state.javaSerialization.*
 
 /** This fixture runs transitions, unbatched renders and delivery synchronously on one thread. */
 final class QueuedTransitionsSpec extends AnyFlatSpec with Matchers {
-  private given Effect[Future] = Effect.futureEffect
   private def result[A](value: Future[A]): A = Await.result(value, 3.seconds)
 
   "A synchronous unbatched page" should "publish each ready render before the next queued transition" in
-    drainQueue(resume => resume())
+    drainQueue(Effect.futureEffect)(resume => resume())
 
   // A handler can run its own futures on `parasitic`. More than 16 nested
   // callbacks make a batch, and what this thread gives to `parasitic` then
   // waits until the current callback ends.
-  it should "publish in order when the queue drains inside a parasitic batch" in drainQueue { resume =>
-    def nested(depth: Int): Unit =
-      ExecutionContext.parasitic.execute(() => if (depth == 0) resume() else nested(depth - 1))
-    nested(20)
+  private object Composed extends Effect[Future] {
+    export Effect.futureEffect.{
+      pure, delay, uncancelable, fail, unit, never, fromTry, promise, promiseF,
+      flatMap, map, recover, recoverF, start, blocking, fork, sequence, runAsync, run, toFuture
+    }
   }
 
-  private def drainQueue(run: (() => Unit) => Unit): Unit = {
+  for ((name, effect) <- List("built-in" -> Effect.futureEffect, "composed" -> Composed)) {
+    it should s"publish in order inside a parasitic batch with the $name Future effect" in drainQueue(effect) { resume =>
+      def nested(depth: Int): Unit =
+        ExecutionContext.parasitic.execute(() => if (depth == 0) resume() else nested(depth - 1))
+      nested(20)
+    }
+  }
+
+  private def drainQueue(effect: Effect[Future])(run: (() => Unit) => Unit): Unit = {
+    given Effect[Future] = effect
     val worker  = new TimerTestSupport.Worker
     val reports = new TimerTestSupport.Reports
     given scala.concurrent.ExecutionContext = worker

@@ -140,11 +140,15 @@ object Effect {
     * on the thread's parasitic batch. A render with no outstanding checks would
     * then wait behind the handler feeding it. Keep the final map for continuation
     * hooks. Pending and failed checks retain the instance's sequencing rules.
+    * Without checks there is nothing to join, whatever the instance. A custom
+    * instance often delegates `sequence` to the built-in one.
     */
-  private[spoonbill] def sequenceUnit[F[_]](checks: List[F[Unit]])(using F: Effect[F]): F[Unit] =
-    if (F.isInstanceOf[BuiltinFutureEffect] && checks.forall(check => F.toFuture(check).value.exists(_.isSuccess)))
-      F.map(F.unit)(identity)
+  private[spoonbill] def sequenceUnit[F[_]](checks: List[F[Unit]])(using F: Effect[F]): F[Unit] = {
+    val ready = checks.isEmpty || (F.isInstanceOf[BuiltinFutureEffect] &&
+      checks.forall(check => F.toFuture(check).value.exists(_.isSuccess)))
+    if (ready) F.map(F.unit)(identity)
     else F.map(F.sequence(checks))(_ => ())
+  }
 
   /**
    * Optional instrumentation for the fixed built-in Future implementation.

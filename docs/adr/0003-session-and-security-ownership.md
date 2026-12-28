@@ -173,7 +173,8 @@ For the built-in Future family, [joining checks](../ready-render-checks-review-g
 that have all succeeded can finish immediately. This prevents a ready
 render from waiting behind a handler's own parasitic batch. It confers no
 authority on a later render. Pending or failed checks and custom effects
-retain their usual sequencing.
+retain their usual sequencing. Without active permits there is nothing to
+join, for any effect.
 
 The core module defines sensitive presentation metadata and error types in
 `spoonbill.core.sensitive`. The runtime owns the plaintext payload in
