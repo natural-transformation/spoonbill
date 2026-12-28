@@ -11,7 +11,8 @@ From the repository root, run the tests on the file-write branch.
 ```sh
 nix develop --no-write-lock-file --command sbt --batch --supershell=false \
   -Dsbt.server.autostart=false \
-  'effect/testOnly *FileWriteSpec' 'monix/testOnly *FileWriteTaskSpec' \
+  'effect/testOnly *FileWriteSpec *FileOutputMachineSpec' \
+  'monix/testOnly *FileWriteTaskSpec' \
   'zio2/testOnly *FileWriteZioSpec'
 ```
 
@@ -55,16 +56,22 @@ exercise the sink directly. They do not measure browser upload speed.
    The new loop returns the next effect directly. One `guarantee` surrounds
    the transfer.
 2. **Check the next pull.** A ready `Future` can enter the next iteration
-   on the same stack. The built-in Future implementation uses
-   `ExecutionContext.parasitic` to bound that recursion on the current thread.
+   on the same stack. For Future values, including those from a composed
+   instance, the loop uses the supplied effect's `fork` with
+   `ExecutionContext.parasitic` to bound recursion on the current thread.
+   Keep pulls nonblocking. A probe that waited synchronously for another
+   write on this thread timed out.
    Other effects keep their scheduler. The Monix test checks three chunks
    and EOF on the caller's scheduler and verifies the bytes. Forcing the
    Future path on every effect switched schedulers on the second pull
    and failed this test.
 3. **Check who owns the output.** Follow the [cancellation cases](#cancel-during-a-write)
-   through `OutputOwner`. Each execution has one atomic reference and
-   reuses the same `Open` handle for every chunk. The sink owns the
-   output file. The caller still owns the input stream.
+   through the pure [FileOutputMachine](../modules/effect/src/main/scala/spoonbill/effect/io/FileOutputMachine.scala).
+   [Its tests](../modules/effect/src/test/scala/spoonbill/effect/io/FileOutputMachineSpec.scala)
+   cover every state and event pair, then vary when cleanup arrives.
+   `OutputOwner` commits the decision and handle together, detaches a
+   handle before closing it, and performs I/O outside the atomic update.
+   The caller still owns the input stream.
 4. **Check what the caller sees.** A close failure at EOF must fail the write.
    If a pull or write has already failed, cleanup preserves that error.
    Keeping EOF close in the normal path matters because
@@ -72,10 +79,29 @@ exercise the sink directly. They do not measure browser upload speed.
    ignore typed failures. [FileWriteZioSpec](../interop/zio2/src/test/scala/spoonbill/effect/io/FileWriteZioSpec.scala)
    checks both outcomes with a custom error type. A partial file stays on disk.
 
-Opening now happens when the effect runs. Constructing a lazy task leaves
-an existing file intact and rerunning it opens a fresh handle. A `Future`
-still starts immediately. Opening errors now fail the effect instead of
-escaping synchronously when the sink is applied.
+## Retry a transfer
+
+`val sink = FileIO.write[Task, Array[Byte]](path)` is reusable. Each `stream.to(sink)` creates
+one single-use effect. The first run claims it before opening the file.
+Concurrent or later runs fail with `IllegalStateException` before they
+can open, truncate or close the first run's file. This includes retries
+after an error. Constructing a lazy task leaves the file alone. A `Future`
+starts immediately, and awaiting it twice observes the same result.
+
+On `0a806cc3`, a 1 MiB file limit interrupted a transfer of 1,500 numbered
+1 KiB records. Retrying the write reported success with only records
+1,026–1,500 on disk. Monix, Cats Effect 3 and ZIO 2 now reject the second
+run and retain records 1–1,024. A timeout and retry on Monix likewise
+kept the prefix instead of silently replacing it with the suffix.
+
+To restart from the beginning, wait for the old writer to finish, open a
+fresh source and apply the sink to it. Two pitfalls remain.
+
+- `Task.defer(stream.to(sink))` builds a new write on each run but reuses
+  the old stream. A probe still wrote only the suffix. Recreate the stream
+  inside the deferred task as well.
+- With `append = true`, replaying the source can duplicate a partial prefix.
+  Restore the intended file position before appending again.
 
 ## Cancel during a write
 
@@ -85,10 +111,11 @@ the close in [FileIO.scala](../modules/effect/src/main/scala/spoonbill/effect/io
 
 | State when cleanup runs | Who closes the output |
 | --- | --- |
-| `Pending` | Cleanup moves to `Released`. The opener closes any handle that arrives later. |
-| `Open(stream)` | Cleanup moves to `Released` and closes the idle handle. |
-| `Writing` | Cleanup records `CloseRequested` and returns. The writer moves to `Released` and closes in `finally` after the write exits. |
-| `CloseRequested` or `Released` | Further cleanup has no work to do. |
+| `Unused` | No handle exists. Only the first start can enter `Opening`. |
+| `Opening` | Cleanup moves to `Released`. The opener closes any handle that arrives later. |
+| `Idle` | Cleanup moves to `Released` and closes the handle. A chunk that arrives later cannot claim it. |
+| `Writing` | Cleanup moves to `Released` and returns. The writer closes in `finally` after the active write exits. |
+| `Released` | Further cleanup does nothing. Only an outstanding open or write can still owe a close. |
 
 [FileWriteTaskSpec](../interop/monix/src/test/scala/spoonbill/effect/io/FileWriteTaskSpec.scala)
 pauses the worker, cancels, then waits for the worker to exit before

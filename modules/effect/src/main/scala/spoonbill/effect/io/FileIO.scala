@@ -19,11 +19,10 @@ package spoonbill.effect.io
 import java.io.{BufferedReader, FileInputStream, FileOutputStream, FileReader, OutputStream}
 import java.nio.file.Path
 import java.util.concurrent.CancellationException
-import java.util.concurrent.atomic.AtomicReference
-import scala.concurrent.ExecutionContext
+import scala.concurrent.{ExecutionContext, Future}
 import scala.util.control.NonFatal
 import spoonbill.data.BytesLike
-import spoonbill.effect.{Effect, Stream}
+import spoonbill.effect.{Effect, StateCell, Stream}
 import spoonbill.effect.syntax.*
 
 object FileIO {
@@ -44,9 +43,14 @@ object FileIO {
     )
 
   /**
-   * Write chunks in order. Each execution opens the file and reports open,
-   * write and close errors through the effect. A failed transfer leaves
-   * any bytes already written in place.
+   * Write chunks in order. The file opens when the effect runs. Open, write
+   * and close errors are reported through the effect. A failed transfer
+   * leaves any bytes already written in place.
+   *
+   * Each application of the sink returns a single-use effect. Repeating that
+   * effect fails before opening the file, even if the first run failed or
+   * is still in progress. To retry, obtain a fresh stream from the beginning
+   * and apply the sink again. Reusing the original stream cannot rewind it.
    * {{{
    *   chunks.to(FileIO.write(path, append = true))
    * }}}
@@ -54,61 +58,62 @@ object FileIO {
   def write[F[_]: Effect, B: BytesLike](path: Path, append: Boolean = false): Stream[F, B] => F[Unit] =
     stream => writeTo(stream)(new FileOutputStream(path.toFile, append))
 
-  private enum Output {
-    case Pending, Writing, CloseRequested, Released
-    case Open(stream: OutputStream)
-  }
-
-  // Monix and Cats Effect 2 can run cleanup concurrently with the opener
-  // or the single writer. Only an idle handle can be closed by cleanup.
+  /** Runs [[FileOutputMachine]] for one write. The handle changes together with the state. */
   private final class OutputOwner {
-    import Output.*
-    private val state = new AtomicReference[Output](Pending)
+    import FileOutputMachine.{Command, Event, State}
 
-    private def cancelled(): Nothing = throw new CancellationException("File write cancelled")
+    private case class Held(state: State, handle: Option[OutputStream])
+    private val held = new StateCell(Held(State.Unused, None))
 
-    def acquire(create: => OutputStream): Open = {
-      if (state.get() == Released) cancelled()
-      val handle = new Open(create)
-      if (!state.compareAndSet(Pending, handle)) {
-        handle.stream.close()
-        cancelled()
+    private def send(event: Event, opened: Option[OutputStream] = None): Command = {
+      val (command, close) = held.modify { before =>
+        val (state, command) = FileOutputMachine.step(before.state, event)
+        val handle           = before.handle.orElse(opened)
+        // Detach the handle in the same step that claims the close. A caller
+        // can keep the completed effect alive indefinitely.
+        if (command == Command.Close) (Held(state, None), (command, handle))
+        else (Held(state, handle), (command, None))
       }
+      close.foreach(_.close())
+      command
+    }
+
+    private def cancelled(): Nothing            = throw new CancellationException("File write cancelled")
+    private def stopIfReleased(): Unit          = if (held.get.state == State.Released) cancelled()
+    private def proceed(command: Command): Unit = if (command != Command.Proceed) cancelled()
+
+    def start(): Unit =
+      if (send(Event.Start) == Command.Refuse)
+        throw new IllegalStateException("This file write has already run. Apply the sink to a new stream.")
+
+    def acquire(create: => OutputStream): OutputStream = {
+      stopIfReleased()
+      val handle = create
+      proceed(send(Event.Opened, Some(handle)))
       handle
     }
 
-    def write(handle: Open, bytes: Array[Byte]): Unit = {
-      if (!state.compareAndSet(handle, Writing)) cancelled()
-      try handle.stream.write(bytes)
-      finally {
-        // Only cancellation can prevent handing the same handle back.
-        if (!state.compareAndSet(Writing, handle)) {
-          state.set(Released)
-          try handle.stream.close()
-          catch { case NonFatal(_) => () }
-        }
-      }
+    def write(handle: OutputStream, bytes: Array[Byte]): Unit = {
+      proceed(send(Event.Write))
+      try handle.write(bytes)
+      finally
+        // Only a cancelled write closes its handle here. Nobody waits for the outcome.
+        try send(Event.Written)
+        catch { case NonFatal(_) => () }
       // Some runtimes can keep executing synchronous pulls after cancellation.
-      if (state.get() == Released) cancelled()
+      stopIfReleased()
     }
 
-    def release(): Unit = {
-      val previous = state.getAndUpdate {
-        case Writing | CloseRequested => CloseRequested
-        case _                        => Released
-      }
-      previous match {
-        case Open(out) => out.close()
-        case _         => ()
-      }
-    }
+    def release(): Unit = { send(Event.Release); () }
   }
 
   private[io] def writeTo[F[_], B: BytesLike](stream: Stream[F, B])(open: => OutputStream)(using
     F: Effect[F]
-  ): F[Unit] =
-    F.delayAsync {
-      val owner = new OutputOwner
+  ): F[Unit] = {
+    // A second run would empty the file, write only what the stream still
+    // has and report success. It is refused before it can touch the first one.
+    val owner = new OutputOwner
+    F.delay(owner.start()).flatMap { _ =>
       val write = F.delay(owner.acquire(open)).flatMap { handle =>
         copy(stream, bytes => owner.write(handle, bytes))
       }
@@ -117,13 +122,14 @@ object FileIO {
       // must leave the original outcome intact.
       F.guarantee(write.after(F.delay(owner.release())))(F.delay(owner.release()).recover { case NonFatal(_) => () })
     }
+  }
 
   private def copy[F[_], B: BytesLike](stream: Stream[F, B], write: Array[Byte] => Unit)(using
     F: Effect[F]
   ): F[Unit] = {
-    // Built-in Futures run callbacks inline. Trampoline the next pull when
-    // chunks are ready immediately. Other effects keep their own scheduler.
-    val trampoline = F.isInstanceOf[Effect.BuiltinFutureEffect]
+    // Future callbacks can run inline, including through a composed instance.
+    // Use that instance's fork for the next pull. Other effects keep their scheduler.
+    val trampoline = F.unit.isInstanceOf[Future[?]]
 
     // Return the recursive effect directly. A recover around each step
     // retains one callback per chunk until the whole file finishes.

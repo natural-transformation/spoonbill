@@ -23,9 +23,15 @@
   state. The stream now releases each callback as it goes.
 - **A large upload could finish on disk and leave the caller waiting.**
   `FileIO.write` now completes or reports the error after long streams of
-  chunks with the built-in `Future` effect. Each execution opens and closes
-  its own file. Constructing a lazy task no longer truncates the file, and
-  opening errors now fail the returned effect.
+  chunks with the built-in `Future` effect and wrappers that delegate
+  scheduling to it. Constructing a lazy task leaves the file intact.
+  Opening errors now fail the returned effect.
+- **A cancelled file write closes its file.** With Monix, Cats Effect or ZIO,
+  a cancelled `FileIO.write` used to keep the file open until it was garbage
+  collected. It now finishes the chunk in progress and closes the file. The
+  returned effect is single-use. Rerunning it fails before opening the file.
+  To restart a transfer, wait for the previous writer to finish and supply
+  a fresh stream. See the [retry examples](docs/file-write-review-guide.md#retry-a-transfer).
 
 ## 16.0.0 — 2026-12-26
 

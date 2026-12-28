@@ -69,6 +69,13 @@ final class FileWriteSpec extends AnyFlatSpec with Matchers {
     Files.readAllBytes(file) shouldBe (Array[Byte](42) ++ payload)
   }
 
+  it should "write ready chunks through a composed Future instance" in withFile { file =>
+    val composed = new spoonbill.effect.ReaderFiberFutureEffect()
+    val input = Await.result(Stream.emits(payload.toVector.map(b => Array(b))).mat[Future]()(using composed), 5.seconds)
+    Await.result(input.to(FileIO.write(file)(using composed)), 10.seconds)
+    Files.readAllBytes(file) shouldBe payload
+  }
+
   private class Output extends OutputStream {
     var closes = 0
     def write(value: Int): Unit = ()
