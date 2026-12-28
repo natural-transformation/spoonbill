@@ -27,6 +27,12 @@
   also stops reading exhausted streams and selects a slot each time a
   lazy pull runs. It now rejects nonpositive concurrency at construction.
   See the [ordering rules and measurements](docs/stream-skips-review-guide.md).
+- **`Stream.flatMap` could silently drop values.** `flatMap`,
+  `flatMapConcat` and `flatMapMerge` now continue after a child ends and
+  finish on empty input. Merge widths must be positive. Joining streams
+  with `++` no longer reads a closed file again. `Stream.emits` advances
+  through linked sequences once and only evaluates requested elements.
+  See the [regressions and measurements](docs/stream-exhaustion-review-guide.md).
 - **A click could run the handler of a removed component.** When a render
   removed a child component and put an ordinary element in its place, a click
   on that element could run the removed component's handler until the next render.
