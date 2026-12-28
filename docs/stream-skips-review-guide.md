@@ -39,9 +39,9 @@ before the preceding one returned.
 **Compatibility.** Concurrency must be positive. Zero and negative widths
 now fail immediately with `IllegalArgumentException`. The caller still
 serializes pulls. This operator does no speculative reading. Cancellation
-delegates to the outer stream. The synchronous `flatMapMerge`, `flatMap`
-and `flatMapConcat` family has separate end-of-stream behavior and is
-unchanged. This change does not guarantee fairness or termination for an
+delegates to the outer stream. A [follow-up](stream-exhaustion-review-guide.md)
+applies the merge rules to `flatMapMerge`, `flatMap` and `flatMapConcat`.
+This change does not guarantee fairness or termination for an
 infinite input with no matches.
 
 ## Run locally

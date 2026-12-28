@@ -128,7 +128,7 @@ The dispatcher has no authority over rendering, browser revisions or file
 lifetime. An ordinary transition can still finish before an asynchronous or
 batched render. Use `transitionForce` when completion must include publication.
 
-### Filtering and asynchronous merge
+### Filtering, merging and concatenation
 
 A single pull can skip any number of inputs. A rejected value or an empty
 child must leave room for the previous callback to return. `collect`
@@ -153,6 +153,21 @@ The [model tests](../../modules/effect/src/test/scala/spoonbill/effect/StreamMer
 check sparse rotation and replacement. The [operator tests](../../modules/effect/src/test/scala/spoonbill/effect/StreamSkipSpec.scala)
 cover order, errors and a file that closes on EOF. The [Monix test](../../interop/monix/src/test/scala/spoonbill/effect/StreamSkipTaskSpec.scala)
 executes one pull repeatedly.
+
+The synchronous mapper in `flatMapMerge` runs through the supplied
+effect's `delay` when a slot needs a child. It uses the same slot and
+EOF decisions as `flatMapMergeAsync`. Width one gives `flatMap` and
+`flatMapConcat` their sequential order.
+
+For `++`, [the model](../../modules/effect/src/main/scala/spoonbill/effect/StreamConcatMachine.scala)
+chooses read, advance or end. [The interpreter](../../modules/effect/src/main/scala/spoonbill/effect/StreamConcat.scala)
+flattens joins with the same effect into an ordered vector. Each joined
+stream has a cursor. When a prefix is reused to form a longer stream,
+both views share the EOF observations for their common inputs. Pulls
+must remain serial across those views. The cursor advances only after
+EOF. Failure leaves the input selected. Cancellation still goes to both
+sides. A joined stream with a different effect instance retains its own
+interpreter.
 
 ### Effect instances and backend selection
 
