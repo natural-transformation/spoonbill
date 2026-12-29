@@ -19,10 +19,11 @@ private[spoonbill] object ScopeMachine {
     * recipient and hands a failure to its enclosing plan in the stop commit.
     * A bracket can be several levels below the worker that executes it.
     */
-  enum Parent[+A] {
+  enum Parent[+A, +R] {
     case Root
     case Caller(scope: A)
     case Enclosing(scope: A, worker: A)
+    case Exchange(receipt: R)
 
     def recipient: Option[A] = this match {
       case Caller(scope) => Some(scope)
@@ -36,12 +37,25 @@ private[spoonbill] object ScopeMachine {
       case Exit.Failed(_) => enclosing
       case _              => None
     }
+
+    /** A host receipt takes responsibility for the whole outcome. The
+      * parent retains only its obligation to stop and join the child.
+      */
+    def linkResult(result: Outcome): Outcome = this match {
+      case Exchange(_) => Outcome(Exit.Completed)
+      case _ => result
+    }
   }
 
   type Abnormal = Exit.Canceled.type | Exit.Failed
 
   final case class Outcome(exit: Exit, cleanupError: Option[Cause] = None) {
     def succeeded: Boolean = exit == Exit.Completed && cleanupError.isEmpty
+    def primary: Option[Cause] = exit match {
+      case Exit.Failed(c) => Some(c)
+      case _              => None
+    }
+    def causes: Set[Cause] = primary.toSet ++ cleanupError
   }
 
   private enum Member { case Opening, Live, Draining, Releasing }

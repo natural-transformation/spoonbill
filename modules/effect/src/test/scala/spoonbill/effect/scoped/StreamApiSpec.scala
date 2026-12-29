@@ -86,8 +86,13 @@ final class StreamApiSpec extends AnyFlatSpec {
       import spoonbill.effect.scoped.*
       def first[F[_], A](scope: Scope[F], input: OneShot[F, A]) =
         scope.use(input.stream)(cursor => cursor.pull())
-      def copy[F[_]](scope: Scope[F], input: OneShot[F, String], sink: Resource[F, String => F[Unit]]) =
+      def copy[F[_]](scope: Scope[F], input: OneShot[F, String], sink: Resource[F, Sink[F, String]]) =
         Example.copy(scope, input, sink)
+    """)
+    assertDoesNotCompile("""
+      import spoonbill.effect.scoped.*
+      def bad[F[_]](scope: Scope[F], input: OneShot[F, Int], sink: Resource[F, Int => F[Unit]]) =
+        scope.transfer(input.stream, sink)
     """)
     assertDoesNotCompile("""
       import spoonbill.effect.scoped.*

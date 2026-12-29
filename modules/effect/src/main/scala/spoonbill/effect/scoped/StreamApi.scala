@@ -96,8 +96,21 @@ private[spoonbill] final case class Resource[F[_], A](
   close: A => F[Unit]
 )
 
+/** A destination finishes once on whole-plan EOF, including empty input.
+  * A stop may interrupt either operation. Resource.close only disposes
+  * of the handle and must never wait for the peer to finish the protocol.
+  */
+private[spoonbill] trait Sink[F[_], A] {
+  def write(value: A): F[Unit]
+  def finish(): F[Unit]
+}
+
 /** A read capability within one scope. It has no release authority. */
 private[spoonbill] sealed trait Cursor[F[_], A] {
+  /** Cancellation can lose a value already taken from the source. When
+    * polling with a deadline, keep the same pull alive across waits.
+    * Cancel only the wait. This applies to a surrounding use as well.
+    */
   def pull(): F[Option[A]]
   def fold[R](initial: R)(step: (R, A) => R): F[R]
   def foreach(consume: A => F[Unit]): F[Unit]
@@ -114,6 +127,10 @@ private[spoonbill] sealed trait Scope[F[_]] {
   def useResource[A, R](resource: Resource[F, A])(consume: A => F[R]): F[R]
   def open[A](stream: Stream[F, A]): F[Cursor[F, A]]
   def offer[A](input: Resource[F, Input[F, A]]): F[OneShot[F, A]]
+  /** One linked child opens the source first and owns both ends through release. */
+  def transfer[A](source: Stream[F, A], sink: Resource[F, Sink[F, A]]): F[Unit]
+  /** Host adapter only. Allocate one receipt per direction before launching work. */
+  private[spoonbill] def newReceipt(): TransferReceipt[F]
   def queue[A](capacity: Capacity): F[Queue[F, A]]
   def hub[A](source: Stream[F, A], capacity: Capacity): F[Hub[F, A]]
   def requestStop(): F[Unit]
@@ -218,11 +235,6 @@ private[spoonbill] object Example {
   ): Stream[F, String] =
     Stream.using(session)(db => rows(db).flatMap(row => details(db, row)))
 
-  // Claim the upload before opening the destination in a nested bracket.
-  def copy[F[_], A](scope: Scope[F], source: OneShot[F, A], sink: Resource[F, A => F[Unit]]): F[Unit] =
-    scope.scoped { child =>
-      child.effect.flatMap(child.open(source.stream)) { input =>
-        child.useResource(sink)(write => input.foreach(write))
-      }
-    }
+  def copy[F[_], A](scope: Scope[F], source: OneShot[F, A], sink: Resource[F, Sink[F, A]]): F[Unit] =
+    scope.transfer(source.stream, sink)
 }

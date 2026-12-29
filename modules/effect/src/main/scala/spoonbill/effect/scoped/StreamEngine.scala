@@ -118,8 +118,12 @@ private[scoped] final class StreamEngine(
       }
     }
 
-    private final case class Handle(interrupt: () => F[Unit], close: () => F[Unit])
-    private final class Run(val driver: Driver[F], parent: Parent[Run] = Parent.Root)
+    private final class Handle[A](resource: Resource[F, A], val value: A) {
+      def interrupt(): F[Unit] = resource.interrupt(value)
+      def close(): F[Unit] = resource.close(value)
+    }
+    private type Destination = Parent[Run, TransferReceipt[F]]
+    private final class Run(val driver: Driver[F], parent: Destination = Parent.Root)
         extends LiveScope[F] with PlanRuntime[F, Uses] {
       // A using bracket can have no consumer of its own. Its stop target
       // is the enclosing cursor, which can interrupt the active loop.
@@ -131,7 +135,7 @@ private[scoped] final class StreamEngine(
       val emptyUses: Uses = Map.empty
       val gate = boundary
       var state: State = initial(new Owner)
-      private val handles = mutable.Map.empty[Id, Handle]
+      private val handles = mutable.Map.empty[Id, Handle[?]]
       private val hooks = mutable.Map.empty[Id, () => F[Unit]]
       private val stops = mutable.Map.empty[Work, Action]
       private val factories = mutable.Map.empty[Id, Action]
@@ -144,14 +148,12 @@ private[scoped] final class StreamEngine(
       def accepting: Boolean = gate.synchronized(ScopeMachine.accepting(state))
       def activeChildren: Int = gate.synchronized(ScopeMachine.childCount(state))
 
+      private def primary(e: Throwable): Option[Cause] =
+        ScopeMachine.exit(state).collect { case Exit.Failed(c) if error(c) eq e => c }
+
       def abnormal(e: Throwable): Abnormal = e match {
         case _: StreamCanceled => Exit.Canceled
-        case _ => gate.synchronized {
-          ScopeMachine.exit(state) match {
-            case Some(failed: Exit.Failed) if error(failed.cause) eq e => failed
-            case _ => Exit.Failed(new Failure(e))
-          }
-        }
+        case _ => gate.synchronized(Exit.Failed(primary(e).getOrElse(new Failure(e))))
       }
       def taskExit(result: TaskExit): Exit = result match {
         case TaskExit.Completed => Exit.Completed
@@ -160,20 +162,25 @@ private[scoped] final class StreamEngine(
         case TaskExit.Rejected(e) => abnormal(e)
       }
 
-      private def occurrence(e: Throwable): Cause = abnormal(e) match {
-        case Exit.Failed(cause) => cause
-        case _                  => new Failure(e)
-      }
+      // A stopped segment sees cancellation locally. Its enclosing traversal
+      // can already own the error that the handle repeats during disposal.
+      // Caller-owned children have independent results and never look beyond
+      // their own scope. Both checks run in the acknowledgement commit.
+      private def cleanupCause(e: Throwable): Cause =
+        primary(e).orElse(parent.enclosing.flatMap(_ => stopTarget.primary(e))).getOrElse(new Failure(e))
+
       private def schedule(task: () => F[Unit], ack: Option[Cause] => SE)(using Batch): Unit =
         batch += (() => driver.submit(() => rt.backend.inline(task(), f.unit) { result =>
-          val failure = result match {
-            case TaskExit.Completed => None
-            case TaskExit.Canceled => Some(new Failure(new StreamCanceled))
-            // A broken handle can fail its close with the error of its read. That is one occurrence.
-            case TaskExit.Failed(e) => Some(occurrence(e))
-            case TaskExit.Rejected(e) => Some(occurrence(e))
+          gate.commit {
+            val failure = result match {
+              case TaskExit.Completed => None
+              case TaskExit.Canceled => Some(new Failure(new StreamCanceled))
+              case TaskExit.Failed(e) => Some(cleanupCause(e))
+              case TaskExit.Rejected(e) => Some(cleanupCause(e))
+            }
+            decide(ack(failure))
+            ()
           }
-          gate.commit { decide(ack(failure)); () }
         }))
 
       def decide(event: SE)(using Batch): Set[SC] = {
@@ -209,10 +216,14 @@ private[scoped] final class StreamEngine(
           case SC.Cancel(w) => stops.get(w).foreach(_(batch))
           case SC.Report(cause) => batch += (() => guardReport(report, error(cause)))
           case SC.Notify(result) =>
-            if (parent.enclosing.isEmpty) result.exit match {
-              case Exit.Failed(c) => delivery.publish(error(c))
-              case Exit.Completed => result.cleanupError.foreach(c => delivery.publish(error(c)))
-              case _ => ()
+            parent match {
+              case Parent.Exchange(receipt) => receipt.store(result)
+              case Parent.Enclosing(_, _) => () // Already forwarded in the stop commit.
+              case Parent.Caller(_) | Parent.Root => result.exit match {
+                case Exit.Failed(c) => delivery.publish(error(c))
+                case Exit.Completed => result.cleanupError.foreach(c => delivery.publish(error(c)))
+                case _ => ()
+              }
             }
             onEnd.foreach(_(result)(batch))
             onEnd.clear()
@@ -292,16 +303,18 @@ private[scoped] final class StreamEngine(
       def left(tickets: Tickets, result: Outcome)(using Batch): Unit =
         tickets.foreach { case (r, w) => r.leave(w, if (r eq this) result else Outcome(Exit.Completed)) }
 
-      def branch(uses: Uses, childDriver: Driver[F] = driver, target: Option[Run] = None)(using Batch): Option[Run] = {
-        val owner = target.fold[Parent[Run]](Parent.Caller(this))(Parent.Enclosing(this, _))
+      private def branch(uses: Uses, childDriver: Driver[F], owner: Destination)(using Batch): Option[Run] = {
         val inner = new Run(childDriver, owner)
         enter(uses, b => inner.stop()(using b), child = true).map { tickets =>
-          inner.onEnd += (outcome => b => left(tickets, outcome)(using b))
+          inner.onEnd += (outcome => b => left(tickets, owner.linkResult(outcome))(using b))
           inner
         }
       }
 
-      def consumer[A](body: Scope[F] => F[A]): F[A] = {
+      def consumer[A](body: Scope[F] => F[A]): F[A] =
+        supervise(body)((answer, _) => result(answer.get))
+
+      private def supervise[A, B](body: Scope[F] => F[A])(deliver: (Try[A], Outcome) => F[B]): F[B] = {
         var ticket = Option.empty[Tickets]
         val job = new Job[A](this, exit => b => {
           given Batch = b
@@ -313,7 +326,7 @@ private[scoped] final class StreamEngine(
         f.guarantee(f.delayAsync {
           ticket = gate.commit(enter(Map.empty, job.stop))
           val run = if (ticket.isEmpty) f.fail[A](new StreamCanceled) else job.perform(application(body(this)), drive = true)
-          f.flatMap(attempt(run))(r => f.flatMap(drain)(_ => result(r.get)))
+          f.flatMap(attempt(run))(r => f.flatMap(drain)(outcome => deliver(r, outcome)))
         })(f.delayAsync {
           gate.commit {
             delivery.event(DeliveryMachine.Event.Withdraw)
@@ -326,11 +339,26 @@ private[scoped] final class StreamEngine(
 
       def scoped[A](body: Scope[F] => F[A]): F[A] = nested(Map.empty)(body)
 
-      def nested[A](uses: Uses)(body: Scope[F] => F[A]): F[A] = f.delayAsync {
+      def nested[A](uses: Uses)(body: Scope[F] => F[A]): F[A] =
+        linked(uses, Parent.Caller(this))(_.consumer(body))
+
+      private def linked[A](uses: Uses, owner: Destination)(run: Run => F[A]): F[A] = f.delayAsync {
         var started = Option.empty[Run]
         f.guarantee(f.delayAsync {
-          started = gate.commit(branch(uses, new Driver(cleanupExecutor)))
-          started.fold(f.fail[A](new StreamCanceled))(_.consumer(body))
+          started = gate.commit {
+            owner match {
+              case Parent.Exchange(receipt) if !receipt.ready => None
+              case Parent.Exchange(receipt) =>
+                val child = branch(uses, new Driver(cleanupExecutor), owner)
+                child match {
+                  case Some(target) => receipt.start(b => target.stop()(using b))
+                  case None => receipt.refuse()
+                }
+                child
+              case _ => branch(uses, new Driver(cleanupExecutor), owner)
+            }
+          }
+          started.fold(f.fail[A](new StreamCanceled))(run)
         })(f.delayAsync {
           started.fold(f.unit)(child => child.abandon())
         })
@@ -343,6 +371,36 @@ private[scoped] final class StreamEngine(
 
       def use[A, R](plan: Stream[F, A])(consume: Cursor[F, A] => F[R]): F[R] =
         scoped(child => f.flatMap(child.open(plan))(consume))
+
+      def transfer[A](source: Stream[F, A], sink: Resource[F, Sink[F, A]]): F[Unit] =
+        linked(Map.empty, Parent.Caller(this))(child => child.consumer(_ => child.copyTo(source, sink)))
+
+      def newReceipt(): TransferReceipt[F] = new TransferReceipt[F](gate, report, f) {
+        def transfer[A](source: Stream[F, A], sink: Resource[F, Sink[F, A]]): F[Outcome] =
+          linked(Map.empty, Parent.Exchange(this)) { child =>
+            child.supervise(_ => child.copyTo(source, sink))((_, result) => f.pure(result))
+          }
+      }
+
+      /** One traversal owns the sink as well as the source. Its worker
+        * stays interruptible during acquisition, each write and finish.
+        * Only whole-plan EOF reaches finish. Close is unconditional.
+        */
+      private def copyTo[A](source: Stream[F, A], sink: Resource[F, Sink[F, A]]): F[Unit] =
+        f.flatMap(start(source)) { input =>
+          f.flatMap(acquire(sink)) { case (id, target) =>
+            val turns = new StreamLoop
+            def next(): F[Unit] = f.flatMap(input.next()) {
+              case Some(item) =>
+                val uses = item.uses.updated(this, item.uses.getOrElse(this, Set.empty) + id)
+                val write = callback(uses)(target.write(item.value))
+                f.flatMap(write)(_ => turns.again(write)(next()))
+              case None =>
+                f.flatMap(callback(Map(this -> Set(id)))(target.finish()))(_ => retire(id))
+            }
+            next()
+          }
+        }
 
       def useResource[A, R](resource: Resource[F, A])(consume: A => F[R]): F[R] =
         nested(Map.empty) { scope =>
@@ -386,7 +444,7 @@ private[scoped] final class StreamEngine(
       }
 
       def install[A](id: Id, resource: Resource[F, A], value: A): Unit =
-        handles(id) = Handle(() => resource.interrupt(value), () => resource.close(value))
+        handles(id) = new Handle(resource, value)
 
       def register(id: Id, signal: () => F[Unit]): Boolean =
         canAcquire(state, id) && !hooks.contains(id) && { hooks(id) = signal; true }
@@ -430,7 +488,8 @@ private[scoped] final class StreamEngine(
       private def opened[A](uses: Uses, target: Option[Run] = None)(body: Run => F[A]): F[A] = f.delayAsync {
         var current = Option.empty[Run]
         f.guarantee(f.delayAsync {
-          current = gate.commit(branch(uses, target = target))
+          val owner = target.fold[Destination](Parent.Caller(this))(Parent.Enclosing(this, _))
+          current = gate.commit(branch(uses, driver, owner))
           current match {
             case None => f.fail(new StreamCanceled)
             case Some(child) =>
@@ -460,7 +519,14 @@ private[scoped] final class StreamEngine(
 
       def open[A](stream: Stream[F, A]): F[Cursor[F, A]] = opened(Map.empty) { plan =>
         f.flatMap(plan.start(stream)) { node =>
-          f.map(plan.acquire(logical)) { case (id, _) => new Reader(this, plan, id, node) }
+          f.map(plan.acquire(logical)) { case (id, _) =>
+            val reader = new Reader(this, plan, id, node)
+            gate.synchronized {
+              if (outcome(plan.state).isDefined) reader.detach()
+              else plan.onEnd += (_ => _ => reader.detach())
+            }
+            reader
+          }
         }
       }
 
@@ -486,7 +552,7 @@ private[scoped] final class StreamEngine(
         }
 
       def offer[A](input: Resource[F, Input[F, A]]): F[OneShot[F, A]] = opened(Map.empty) { issuer =>
-        f.map(issuer.acquire(input)) { case (id, in) => new Offer(issuer, id, in) }
+        f.map(issuer.acquire(input)) { case (id, _) => new Offer[A](issuer, id) }
       }
 
       def claim[A](token: OneShot[F, A]): F[Opened[A]] = f.delayAsync {
@@ -501,7 +567,10 @@ private[scoped] final class StreamEngine(
                 .getOrElse(throw new IllegalStateException("The input is no longer available"))
               issuer.state = transfer.issuer
               segment.state = transfer.segment
-              segment.handles(transfer.id) = issuer.handles.remove(offered.id).get
+              // Only offer[A] can issue this id, for an Input[F, A]. The
+              // handle moves with the value. No payload stays on the token.
+              val handle = issuer.handles.remove(offered.id).get
+              segment.handles(transfer.id) = handle
               issuer.stops(transfer.link) = b => b += (() => gate.commit {
                 // Invalidate only a traversal still consuming this segment.
                 if (segment.accepting) stopTarget.stop()
@@ -509,7 +578,7 @@ private[scoped] final class StreamEngine(
               segment.onEnd += (_ => b => b += (() => issuer.gate.commit {
                 issuer.leave(transfer.link, Outcome(Exit.Completed))
               }))
-              val leaf = new Leaf(segment, transfer.id, offered.input)
+              val leaf = new Leaf(segment, transfer.id, handle.value.asInstanceOf[Input[F, A]])
               new Node[F, A, Uses] {
                 def next(): F[Option[Item[A, Uses]]] = f.flatMap(leaf.next()) {
                   case None =>
@@ -572,7 +641,7 @@ private[scoped] final class StreamEngine(
     }
 
     private def logical = Resource[F, Unit](_.acquire(f.unit)(_ => f.unit), _ => f.unit, _ => f.unit)
-    private final class Offer[A](val issuer: Run, val id: Id, val input: Input[F, A]) extends LiveOffer[F, A]
+    private final class Offer[A](val issuer: Run, val id: Id) extends LiveOffer[F, A]
     private final class Shared[A](val owner: Run, val router: StreamRoutingRuntime[F, A]) extends LiveHub[F, A]
     private final class Mailbox[A](val queue: StreamQueue[F, A]) extends LiveQueue[F, A] {
       val runtime = rt
@@ -719,9 +788,13 @@ private[scoped] final class StreamEngine(
     /** One independently interruptible worker for a manual pull or a whole
       * sequential loop. Inline steps inherit changes to fiber-local state.
       */
-    private final class Reader[A](parent: Run, plan: Run, id: Id, node: Opened[A]) extends LiveCursor[F, A] {
+    private final class Reader[A](parent: Run, plan: Run, id: Id, initialNode: Opened[A]) extends LiveCursor[F, A] {
       import PullMachine.{Command as PC, Event as PE, State as ReaderState, *}
       private var cursor: ReaderState = ReaderState.Idle
+      // Only an admitted worker dereferences the payload. Notify follows
+      // its physical exit, even if a caller holds the cursor indefinitely.
+      private var node: Option[Opened[A]] = Some(initialNode)
+      def detach(): Unit = node = None
 
       private def move(event: PE): PC = {
         val (next, answer) = PullMachine.step(plan.state, id, cursor, event)
@@ -730,7 +803,7 @@ private[scoped] final class StreamEngine(
       }
 
       private def take[B](turn: Turn, end: B)(consume: Item[A, Uses] => F[B]): F[B] =
-        f.flatMap(node.next()) {
+        f.flatMap(node.get.next()) {
           case Some(item) => consume(item)
           case None =>
             if (boundary.commit(move(PE.Eof(turn))) != PC.Retire) f.fail(new StreamCanceled)
