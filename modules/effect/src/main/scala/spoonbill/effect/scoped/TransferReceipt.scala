@@ -29,7 +29,7 @@ private[spoonbill] abstract class TransferReceipt[F[_]] private[scoped] (
       waiters.valuesIterator.foreach(cb => batch += (() => cb(Right(result))))
       waiters.clear()
     }
-    decision.report.foreach(c => batch += (() => guardReport(report, error(c))))
+    decision.report.foreach(c => batch += (() => guardReport(report, StreamControl.error(c))))
     decision.acknowledged
   }
 
@@ -43,6 +43,20 @@ private[spoonbill] abstract class TransferReceipt[F[_]] private[scoped] (
   /** Withdraw this exchange's interest. Stop is a separate host decision. */
   final def end(): Unit = gate.commit { move(Event.End); () }
   final def requestStop(): Unit = gate.commit { move(Event.Stop); () }
+
+  /** Inspect a cause from this receipt before deciding how to handle it.
+    * Reading the original exception leaves its disposition unchanged.
+    */
+  final def error(cause: Cause): Throwable = {
+    val belongs = gate.synchronized {
+      state match {
+        case State.Stored(_, causes) => causes.contains(cause)
+        case _                       => false
+      }
+    }
+    require(belongs, "Cause does not belong to this receipt")
+    StreamControl.error(cause)
+  }
 
   /** Only the first acknowledgement of an outstanding cause succeeds. */
   final def handled(cause: Cause): Boolean = gate.commit(move(Event.Handle(cause)))
