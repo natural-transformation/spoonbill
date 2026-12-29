@@ -3,11 +3,11 @@ package spoonbill.effect.scoped
 import scala.collection.mutable
 import spoonbill.effect.{Effect, QueueMachine, StreamRoutingRuntime}
 
-/** One bounded FIFO. The queue's owner ends it; a cursor owns just its
-  * registration. The queue lock always precedes the reader's admission check.
+/** One bounded FIFO. The owner ends it. A cursor owns just its registration.
+  * Sample permissions under the queue lock and notify after unlocking.
   */
-private[scoped] final class StreamQueue[F[_], A](effect: Effect[F], capacity: Capacity) {
-  import QueueReadMachine.State
+private[scoped] final class StreamQueue[F[_], A](effect: Effect[F], capacity: Capacity, ownerLive: () => Boolean) {
+  import QueueReadMachine.{Permission, State}
 
   private type Receive = Effect.Promise[Option[A]]
   private type Notify = () => Unit
@@ -18,18 +18,27 @@ private[scoped] final class StreamQueue[F[_], A](effect: Effect[F], capacity: Ca
   private var lifecycle = QueueMachine.initial
   private var reader: State[Reader, Receive] = State.Free
 
-  /** Run under the queue lock. The predicate is the only call into the
-    * reader scope. A successful check commits the take, even if a subsequent
-    * interruption prevents the consumer from observing its result.
+  /** A shared stop can revoke both permissions. Check the waiting reader
+    * first. A live owner at the second check was live at the first one too.
+    * Reuse that decision for the offer, take and promotion together.
     */
-  private def transfer(): Notify = reader match {
+  private def permission(): Permission = {
+    val readerLive = reader match {
+      case State.Waiting(current, _) => current.accepting()
+      case _                         => false
+    }
+    QueueReadMachine.permission(readerLive, ownerLive())
+  }
+
+  // A committed take survives interruption of the caller awaiting its result.
+  private def transfer(allowed: Permission): Notify = reader match {
     case State.Attached(owner) if QueueMachine.isClosed(lifecycle) =>
       reader = QueueReadMachine.detach(reader, owner)
       nothing
-    case State.Waiting(owner, receive) =>
+    case State.Waiting(_, receive) =>
       QueueMachine.pull(lifecycle, values.nonEmpty) match {
         case QueueMachine.Pull.Wait => nothing
-        case _ if QueueMachine.isClosed(lifecycle) || !owner.accepting() =>
+        case _ if QueueMachine.isClosed(lifecycle) || allowed != Permission.Both =>
           reader = QueueReadMachine.resolve(reader, accepted = false)
           () => receive(Left(new StreamCanceled))
         case QueueMachine.Pull.Buffered =>
@@ -59,13 +68,14 @@ private[scoped] final class StreamQueue[F[_], A](effect: Effect[F], capacity: Ca
     val key = new Object
     StreamRoutingRuntime.protect(effect.promise[Boolean] { accepted =>
       val notify = lock.synchronized {
-        if (!QueueMachine.mayOffer(lifecycle)) () => accepted(Right(false))
+        val allowed = permission()
+        if (allowed == Permission.Neither || !QueueMachine.mayOffer(lifecycle)) () => accepted(Right(false))
         else if (values.size == capacity.value) {
           producers.put(key, (value, accepted))
           nothing
         } else {
           values.append(value)
-          val deliver = transfer()
+          val deliver = transfer(allowed)
           () => {
             try deliver()
             finally accepted(Right(true))
@@ -73,7 +83,11 @@ private[scoped] final class StreamQueue[F[_], A](effect: Effect[F], capacity: Ca
         }
       }
       notify()
-    })(effect.delay { lock.synchronized { producers.remove(key); () } })(using effect)
+    })(effect.delay {
+      // Only a producer still waiting for space can be withdrawn. A
+      // promotion has already removed its identity and committed its item.
+      lock.synchronized { producers.remove(key); () }
+    })(using effect)
   }
 
   def stop(): F[Unit] = finish(discard = false)
@@ -87,7 +101,7 @@ private[scoped] final class StreamQueue[F[_], A](effect: Effect[F], capacity: Ca
       } else lifecycle = QueueMachine.stop(lifecycle, values.nonEmpty)._1
       val pending = producers.valuesIterator.map(_._2).toVector
       producers.clear()
-      (transfer(), pending)
+      (transfer(permission()), pending)
     }
     try deliver()
     finally refused.foreach(_(Right(false)))
@@ -97,7 +111,7 @@ private[scoped] final class StreamQueue[F[_], A](effect: Effect[F], capacity: Ca
     def read(): F[Option[A]] = effect.promise { receive =>
       val notify = lock.synchronized {
         QueueReadMachine.register(reader, this, receive) match {
-          case Some(waiting) => reader = waiting; transfer()
+          case Some(waiting) => reader = waiting; transfer(permission())
           case None          => () => receive(Left(new StreamCanceled))
         }
       }
@@ -121,7 +135,7 @@ private[scoped] final class StreamQueue[F[_], A](effect: Effect[F], capacity: Ca
 
   def input(accepting: () => Boolean): Resource[F, Input[F, A]] = {
     def attach(): Input[F, A] = lock.synchronized {
-      if (QueueMachine.isClosed(lifecycle)) throw new StreamCanceled
+      if (!ownerLive() || QueueMachine.isClosed(lifecycle)) throw new StreamCanceled
       val next = new Reader(accepting)
       reader = QueueReadMachine.attach(reader, next).getOrElse {
         throw new IllegalStateException("The queue already has a reader")

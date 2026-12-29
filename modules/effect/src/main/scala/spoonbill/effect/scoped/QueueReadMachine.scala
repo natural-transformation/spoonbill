@@ -7,6 +7,17 @@ private[spoonbill] object QueueReadMachine {
   import ScopeMachine.Id
   import PullMachine.{Demand, Turn}
 
+  /** One operation's permission, never cached across queue operations.
+    * A withdrawn reader can leave an offer for a successor. A withdrawn
+    * owner fences both sides, including promotion of a waiting producer.
+    */
+  enum Permission { case Neither, OwnerOnly, Both }
+
+  def permission(readerLive: Boolean, ownerLive: Boolean): Permission =
+    if (!ownerLive) Permission.Neither
+    else if (readerLive) Permission.Both
+    else Permission.OwnerOnly
+
   enum State[+R, +T] {
     case Free
     case Attached(reader: R)

@@ -15,13 +15,16 @@ The [runner](run.sh) uses the [shared setup](../common.sh) to build the
 pinned effect classpath in a fresh temporary directory. Set `PROBE_BASE`
 to a previous pinned build to reuse its classpath. The runner patches a
 temporary copy of `StreamQueue.scala` and compiles each version separately.
+It then checks the checkout's actual queue and registration decisions on
+the same histories.
 
 | Permission order | Serial histories | One side stops | Both stop | Shared stop mismatches |
 | --- | ---: | ---: | ---: | ---: |
 | [Owner first](owner-first.diff) | 42,174 | 22,150 | 6,732 | 64 |
 | [Reader first](reader-first.diff) | 42,174 | 24,264 | 6,898 | 0 |
+| [Current queue](../../../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamQueue.scala) | 42,174 | 24,264 | 6,898 | 0 |
 
-Both pass all serial and one-sided cases. The command checks these counts
+All pass the serial and one-sided cases. The command checks these counts
 and requires reproduction of the owner-first failure. Counts differ because
 the variants skip different permission checks.
 

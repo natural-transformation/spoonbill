@@ -593,7 +593,7 @@ private[scoped] final class StreamEngine(
 
       def queue[A](capacity: Capacity): F[Queue[F, A]] = {
         val resource = Resource[F, Mailbox[A]](
-          _.acquire(f.delay(new Mailbox(new StreamQueue(f, capacity))))(_.queue.cancel()),
+          _.acquire(f.delay(new Mailbox(new StreamQueue(f, capacity, () => accepting))))(_.queue.cancel()),
           _.queue.cancel(), _ => f.unit
         )
         f.map(acquire(resource))(_._2)

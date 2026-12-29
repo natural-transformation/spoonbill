@@ -173,7 +173,7 @@ object QueueOrders extends StreamInterpreter {
     println(s"${args.head}  serial=$orders  oneSide=$single  shared=$shared  sharedMismatches=$mismatches")
     val expected = args.head match {
       case "owner-first"  => (42174, 22150, 6732, 64)
-      case "reader-first" => (42174, 24264, 6898, 0)
+      case "reader-first" | "checkout" => (42174, 24264, 6898, 0)
     }
     require((orders, single, shared, mismatches) == expected)
   }

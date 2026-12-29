@@ -11,3 +11,7 @@ for order in owner-first reader-first; do
   compile effect "$order" "" StreamQueue.scala "$here/QueueOrders.scala"
   run effect "$order" 2 512m spoonbill.effect.scoped.QueueOrders "$order"
 done
+
+scoped="$repo/modules/effect/src/main/scala/spoonbill/effect/scoped"
+compile effect checkout "" "$scoped/QueueReadMachine.scala" "$scoped/StreamQueue.scala" "$here/QueueOrders.scala"
+run effect checkout 2 512m spoonbill.effect.scoped.QueueOrders checkout

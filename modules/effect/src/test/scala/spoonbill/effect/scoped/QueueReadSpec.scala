@@ -13,6 +13,12 @@ final class QueueReadSpec extends AnyFlatSpec {
     (S.step(opening, S.Event.Acquired(id))._1, id)
   }
 
+  "Admission" should "allow a replacement reader only while the owner lives" in {
+    assert(permission(readerLive = true, ownerLive = true) == Permission.Both)
+    assert(permission(readerLive = false, ownerLive = true) == Permission.OwnerOnly)
+    for (reader <- List(false, true)) assert(permission(reader, ownerLive = false) == Permission.Neither)
+  }
+
   "A queue" should "admit one reader and ignore a previous reader's withdrawal" in {
     val (original, old) = open()
     val (scope, id) = open()
