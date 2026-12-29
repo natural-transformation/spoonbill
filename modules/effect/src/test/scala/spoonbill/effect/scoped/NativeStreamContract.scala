@@ -108,6 +108,51 @@ abstract class NativeStreamContract[F[_]](native: StreamBackend[F]) extends AnyF
     }
   }
 
+  "An interrupted opening returns only after its setup has ended" - {
+    for (call <- List("open", "offer", "hub")) call in opening(call)
+  }
+
+  /**
+   * The creation uses a handle of the caller's bracket, as a query uses its
+   * connection. A stop must not let that bracket close during the creation.
+   */
+  private def opening(call: String): Unit = {
+    val events = new ConcurrentLinkedQueue[String]
+    def note(event: String): F[Unit] = f.delay { events.add(event); () }
+    val owner = Promise[Scope[F]]()
+    val entered = Promise[Unit]()
+    val gate = Promise[Unit]()
+    val closed = Promise[Unit]()
+    val creating = f.uncancelable(f.flatMap(f.promise[Unit] { notify =>
+      gate.future.onComplete(t => notify(t.toEither))(ExecutionContext.parasitic)
+      entered.trySuccess(())
+      ()
+    })(_ => note("created")))
+    val input = new Input[F, Int] {
+      def read(): F[Option[Int]] = f.none
+      def interrupt(): F[Unit] = f.unit
+      def close(): F[Unit] = note("input closed")
+    }
+    val resource = Resource[F, Input[F, Int]](_.acquire(f.map(creating)(_ => input))(_.close()), _.interrupt(), _.close())
+    val page = f.toFuture(StreamRuntime.bind(native, _ => ()).scoped[Unit] { root =>
+      owner.success(root)
+      val opened = call match {
+        case "open"  => f.map(root.open(Stream.Source(resource)))(_ => ())
+        case "offer" => f.map(root.offer(resource))(_ => ())
+        case _       => f.map(root.hub(Stream.Source(resource), Capacity.from(1).get))(_ => ())
+      }
+      f.guarantee(opened)(f.flatMap(note("bracket closed"))(_ => f.delay { closed.success(()); () }))
+    })
+    try {
+      Await.result(entered.future, limit)
+      Await.result(f.toFuture(Await.result(owner.future, limit).requestStop()), limit)
+      // An early close comes at once. Give it a moment before the creation may end.
+      Try(Await.ready(closed.future, 100.millis))
+    } finally gate.trySuccess(())
+    Await.ready(page, limit)
+    assert(events.asScala.toList == List("created", "input closed", "bracket closed"))
+  }
+
   "Failure delivery" - {
     for {
       before <- List(true, false)

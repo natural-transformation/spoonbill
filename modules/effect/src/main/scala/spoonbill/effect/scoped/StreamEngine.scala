@@ -160,13 +160,18 @@ private[scoped] final class StreamEngine(
         case TaskExit.Rejected(e) => abnormal(e)
       }
 
+      private def occurrence(e: Throwable): Cause = abnormal(e) match {
+        case Exit.Failed(cause) => cause
+        case _                  => new Failure(e)
+      }
       private def schedule(task: () => F[Unit], ack: Option[Cause] => SE)(using Batch): Unit =
         batch += (() => driver.submit(() => rt.backend.inline(task(), f.unit) { result =>
           val failure = result match {
             case TaskExit.Completed => None
             case TaskExit.Canceled => Some(new Failure(new StreamCanceled))
-            case TaskExit.Failed(e) => Some(new Failure(e))
-            case TaskExit.Rejected(e) => Some(new Failure(e))
+            // A broken handle can fail its close with the error of its read. That is one occurrence.
+            case TaskExit.Failed(e) => Some(occurrence(e))
+            case TaskExit.Rejected(e) => Some(occurrence(e))
           }
           gate.commit { decide(ack(failure)); () }
         }))
@@ -443,9 +448,12 @@ private[scoped] final class StreamEngine(
                   child.result(throw e)
               }
           }
-        })(f.delay {
-          current.foreach { child =>
+        })(f.delayAsync {
+          // As for an interrupted read: the setup can use a handle of the
+          // caller's bracket, so return only after the branch has drained.
+          current.fold(f.unit) { child =>
             gate.commit { child.delivery.event(DeliveryMachine.Event.Withdraw); child.stop() }
+            f.recover(child.awaitReleased()) { case _ => () }
           }
         })
       }
@@ -522,8 +530,11 @@ private[scoped] final class StreamEngine(
         f.map(acquire(resource))(_._2)
       }
 
-      def dequeue[A](queue: Queue[F, A]): F[Opened[A]] =
-        source(queue.asInstanceOf[Mailbox[A]].queue.input(() => accepting))
+      def dequeue[A](queue: Queue[F, A]): F[Opened[A]] = {
+        val mailbox = queue.asInstanceOf[Mailbox[A]]
+        if (mailbox.runtime ne runtime) f.fail(new IllegalArgumentException("Queue belongs to another runtime"))
+        else source(mailbox.queue.input(() => accepting))
+      }
 
       /** Reuse the library's existing lossless router. Its first demand
         * starts the producer. A lane can only detach its own subscription.
@@ -555,7 +566,8 @@ private[scoped] final class StreamEngine(
             def close(): F[Unit] = lane.cancel()
           }
         }
-        source(Resource[F, Input[F, A]](_.acquire(f.delay(lane()))(_.close()), _.interrupt(), _.close()))
+        if (shared.owner.runtime ne runtime) f.fail(new IllegalArgumentException("Hub belongs to another runtime"))
+        else source(Resource[F, Input[F, A]](_.acquire(f.delay(lane()))(_.close()), _.interrupt(), _.close()))
       }
     }
 
@@ -563,6 +575,7 @@ private[scoped] final class StreamEngine(
     private final class Offer[A](val issuer: Run, val id: Id, val input: Input[F, A]) extends LiveOffer[F, A]
     private final class Shared[A](val owner: Run, val router: StreamRoutingRuntime[F, A]) extends LiveHub[F, A]
     private final class Mailbox[A](val queue: StreamQueue[F, A]) extends LiveQueue[F, A] {
+      val runtime = rt
       def offer(value: A): F[Boolean] = queue.offer(value)
       def stop(): F[Unit] = queue.stop()
     }

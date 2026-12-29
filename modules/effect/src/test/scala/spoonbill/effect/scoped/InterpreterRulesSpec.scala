@@ -190,6 +190,17 @@ final class InterpreterRulesSpec extends AnyFlatSpec with Matchers {
     await(offer.stream.use(_.pull())) shouldBe Some(7)
   }
 
+  it should "meet a queue and a hub of another runtime, which stay usable" in fixture { f =>
+    import f.given
+    val owner = f.page(); val other = StreamRuntime.future(Effect.futureEffect)
+    val queue = await(owner.queue[Int](Capacity.from(1).get)); await(queue.offer(7)) shouldBe true
+    val hub = await(owner.hub(Stream.Source(f.values("hub", 8)), Capacity.from(1).get))
+    for ((stream, first) <- List(queue.stream -> 7, hub.subscribe -> 8)) {
+      errorOf(stream.use(_.pull())(using other)) shouldBe a[IllegalArgumentException]
+      await(stream.use(_.pull())) shouldBe Some(first)
+    }
+  }
+
   it should "meet a second stop hook, and one that comes after the stop" in fixture { f =>
     import f.given
     val page = f.page()
@@ -211,6 +222,15 @@ final class InterpreterRulesSpec extends AnyFlatSpec with Matchers {
     val file =
       Resource[Future, Unit](_.acquire(Future.unit)(_ => Future.unit), _ => Future.unit, _ => Future.failed(error))
     errorOf(page.useResource(file)(_ => Future.successful(1))) should be theSameInstanceAs error
+  }
+
+  it should "not be told again when it is the error of the read" in fixture { f =>
+    import f.given
+    // A broken connection fails its close with the error that its read has given. The fixture allows no report.
+    val error = new Exception("connection lost")
+    val rows = f.source("rows", () => Future.failed(error), closing = Future.failed(error))
+    errorOf(f.page().use(Stream.Source(rows))(_.pull())) should be theSameInstanceAs error
+    f.seen should contain("rows closed")
   }
 
   "useResource" should "return after its close" in fixture { f =>
