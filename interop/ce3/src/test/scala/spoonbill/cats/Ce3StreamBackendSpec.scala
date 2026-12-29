@@ -58,6 +58,15 @@ final class Ce3StreamBackendSpec extends AnyFlatSpec with Matchers {
     handle.get() shouldBe 42
   }
 
+  it should "honor cancellation inside the creator without committing a handle" in {
+    val handle = new AtomicInteger
+    val create = IO.canceled *> IO.pure(42)
+    val transfer = backend.handoff(create)(handle.set, _ => IO.raiseError(new AssertionError("unexpected rollback")))
+    val result = run(transfer.attempt)
+    handle.get() shouldBe 0
+    result.left.map(_.getClass) shouldBe Left(classOf[StreamCanceled])
+  }
+
   it should "respect a creator timeout and roll back a failed registration" in {
     val error = new IllegalStateException("registration")
     val rolledBack = new AtomicInteger

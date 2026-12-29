@@ -1,8 +1,8 @@
 package spoonbill.effect.scoped
 
+import java.nio.file.{Files as JavaFiles}
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
-import org.scalatest.freespec.AnyFreeSpec
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -13,7 +13,8 @@ import spoonbill.effect.Effect
  * Real native fibers execute the same 216 terminal histories and 16 delivery
  * races on each backend. Latches control stop and release.
  */
-abstract class NativeStreamContract[F[_]](native: StreamBackend[F]) extends AnyFreeSpec {
+abstract class NativeStreamContract[F[_]](native: StreamBackend[F]) extends TransferContract[F](native) with ReceiptContract {
+  receiptTests(native)
   private val f = native.effect
   private val limit = 10.seconds
 
@@ -213,12 +214,7 @@ abstract class NativeStreamContract[F[_]](native: StreamBackend[F]) extends AnyF
         if ((x == Failure(failed)) && forwarded.get) pause(base.fromTry(x)) else base.fromTry(x)
       }
     }
-    val observed = new StreamBackend[F](selected) {
-      def run[A](t: => F[Unit], a: => F[A])(cb: TaskExit => Unit) = native.run(t, a)(cb)
-      def inline[A](t: => F[Unit], a: => F[A])(cb: TaskExit => Unit) = native.inline(t, a)(cb)
-      def handoff[A](c: => F[A])(commit: A => Unit, rollback: A => F[Unit]) = native.handoff(c)(commit, rollback)
-    }
-    val runtime = StreamRuntime.bind(observed, e => { reports.add(e); () })
+    val runtime = StreamRuntime.bind(observing(selected), e => { reports.add(e); () })
     val input = new Input[F, Int] {
       def read() = base.fail[Option[Int]](failed)
       def interrupt() = base.unit
@@ -249,5 +245,148 @@ abstract class NativeStreamContract[F[_]](native: StreamBackend[F]) extends AnyF
     val wanted = if (stop && beforeAcceptance) List(failed) else Nil
     assert(if (stop) result.failed.get.isInstanceOf[StreamCanceled] else result == Failure(failed))
     assert(logged == wanted)
+  }
+
+  private def observing(selected: Effect[F]): StreamBackend[F] = new StreamBackend[F](selected) {
+    def run[A](t: => F[Unit], a: => F[A])(cb: TaskExit => Unit) = native.run(t, a)(cb)
+    def inline[A](t: => F[Unit], a: => F[A])(cb: TaskExit => Unit) = native.inline(t, a)(cb)
+    def handoff[A](c: => F[A])(commit: A => Unit, rollback: A => F[Unit]) = native.handoff(c)(commit, rollback)
+  }
+
+  // Cats Effect can request cancellation here. ZIO exposes the current
+  // interruption status directly. Both probes run inside the actual read.
+  protected def fileReadProbe: F[Unit]
+
+  "A file read protects its blocking call from interruption" in {
+    val reading = new AtomicBoolean(false)
+    val read = new AtomicBoolean(false)
+    val instrumented = new Effect[F] {
+      export f.{
+        pure, delay, uncancelable, unit, never, promise, promiseF, flatMap, map,
+        recover, recoverF, start, fail, fromTry, fork, sequence, runAsync, run, toFuture
+      }
+      override def guarantee[A](task: F[A])(fin: => F[Unit]) = f.guarantee(task)(fin)
+      def blocking[A](body: => A)(implicit ec: ExecutionContext): F[A] =
+        if (reading.compareAndSet(true, false)) f.flatMap(fileReadProbe) { _ =>
+          f.blocking { val value = body; read.set(true); value }
+        }
+        else f.blocking(body)
+    }
+    val file = JavaFiles.createTempFile("scoped-read", ".txt")
+    try {
+      JavaFiles.writeString(file, "line\n")
+      val result = StreamRuntime.bind(observing(instrumented)).scoped { owner =>
+        f.flatMap(owner.open(Stream.Lines(file))) { cursor =>
+          reading.set(true)
+          cursor.pull()
+        }
+      }
+      val answer = Await.ready(f.toFuture(result), limit).value.get
+      assert(read.get(), s"the blocking read never returned, result $answer")
+      assert(answer.fold(_.isInstanceOf[StreamCanceled], _.contains("line")))
+    } finally JavaFiles.deleteIfExists(file)
+  }
+
+  // A controlled deadline settles the answer first. Wait for actual worker
+  // exit so the next queue operation observes the cancellation finalizer.
+  private def interruptWait[A](wait: F[A], deadline: Promise[Unit]): Unit = {
+    val left = Promise[TaskExit]()
+    val expired = f.promise[Unit] { resume =>
+      deadline.future.onComplete(t => resume(t.toEither))(ExecutionContext.parasitic)
+    }
+    val result = native.run(f.map(wait)(_ => ()), expired)(exit => { left.trySuccess(exit); () })
+    Await.result(f.toFuture(result), limit)
+    assert(Await.result(left.future, limit) == TaskExit.Canceled)
+  }
+
+  for (before <- List(true, false)) {
+    s"A canceled receipt waiter leaves the failure outstanding (before storage=$before)" in {
+      val reports = new ConcurrentLinkedQueue[Throwable]
+      val failure = new Exception("write")
+      val runtime = StreamRuntime.bind(native, e => { reports.add(e); () })
+      val enter, release, deadline = Promise[Unit]()
+      val slot = Promise[TransferReceipt[F]]()
+      val target = new Sink[F, Int] {
+        def write(value: Int): F[Unit] = f.delayAsync {
+          enter.success(())
+          f.flatMap(StreamControl.await(release)(using f))(_ => f.fail(failure))
+        }
+        def finish(): F[Unit] = f.fail(new AssertionError("finish after failure"))
+      }
+      val sink = Resource[F, Sink[F, Int]](_.acquire(f.pure(target))(_ => f.unit), _ => f.unit, _ => f.unit)
+      val transfer = f.toFuture(runtime.scoped { page =>
+        val receipt = page.newReceipt()
+        slot.success(receipt)
+        receipt.transfer(Stream.Values(Vector(1)), sink)
+      })
+      val receipt = Await.result(slot.future, limit)
+      val waiter = f.flatMap(f.delay { if (before) deadline.success(()) })(_ =>
+        f.flatMap(receipt.outcome) { _ =>
+          deadline.trySuccess(())
+          f.never[Unit]
+        }
+      )
+      try {
+        Await.result(enter.future, limit)
+        if (!before) release.success(())
+        interruptWait(waiter, deadline)
+        receipt.end()
+      } finally release.trySuccess(())
+      val stored = Await.result(transfer, limit)
+      assert(Await.result(f.toFuture(receipt.outcome), limit) == stored)
+      assert(stored.primary.exists(c => StreamControl.error(c) eq failure))
+      assert(!receipt.handled(stored.primary.get))
+      assert(reports.asScala.toList == List(failure))
+    }
+  }
+
+  "A queue removes an interrupted offer before it can take a freed slot" in {
+    val armed = new AtomicBoolean(false)
+    val registered = Promise[Unit]()
+    val q = new StreamQueue[F, Int](f, Capacity.from(1).get, () => {
+      // Registration and cancellation use the same monitor. Withdrawal
+      // cannot overtake the insertion once this check starts.
+      if (armed.get()) registered.trySuccess(())
+      true
+    })
+    def run[A](body: F[A]): A = Await.result(f.toFuture(body), limit)
+    assert(run(q.offer(1)))
+    armed.set(true)
+    interruptWait(q.offer(2), registered)
+    val values = StreamRuntime.bind(native).scoped { scope =>
+      scope.use(Stream.Source(q.input(() => true))) { cursor =>
+        f.flatMap(cursor.pull()) { first =>
+          f.flatMap(q.stop())(_ => f.map(cursor.pull())(second => first -> second))
+        }
+      }
+    }
+    assert(run(values) == (Some(1), None))
+  }
+
+  "A queue poll can time out while the session closes and wait again for the same result" in {
+    val closing = Promise[Unit]()
+    val finish = Promise[Unit]()
+    val session = Resource[F, Unit](
+      _.acquire(f.unit)(_ => f.unit),
+      _ => f.unit,
+      _ => f.promise[Unit] { resume =>
+        finish.future.onComplete(t => resume(t.toEither))(ExecutionContext.parasitic)
+        closing.trySuccess(())
+        ()
+      }
+    )
+    val operation = StreamRuntime.bind(native).scoped { page =>
+      f.flatMap(page.queue[Int](Capacity.from(1).get)) { q =>
+        f.flatMap(q.offer(42))(_ => page.use(Stream.using(session)(_ => q.stream))(_.pull()))
+      }
+    }
+    // Start the pull once. Each timeout applies only to a join.
+    val pending = Await.result(f.toFuture(f.start(operation)(ExecutionContext.global)), limit)
+    try {
+      Await.result(closing.future, limit)
+      val waiting = Promise[Unit]()
+      interruptWait(f.flatMap(f.delay(waiting.success(())))(_ => pending.join()), waiting)
+    } finally finish.trySuccess(())
+    assert(Await.result(f.toFuture(pending.join()), limit).contains(42))
   }
 }
