@@ -6,7 +6,183 @@ The public baseline is `2124fe2a`. The [fixture archive](../misc/stream-ownershi
 contains the historical trials and current checks. The local runs used
 JDK 21 and Scala 3.3.9.
 
+## Revision 7 implementation
+
+The fifth review examined `4d94b6b4`. I compared it with the first
+three review patches in temporary builds. I used the fourth patch as
+a trial. The implementation uses the existing pure routing decisions,
+keeps `Opening` sealed and registers a single-use receipt on the same
+boundary as its transfer. The [review guide](scoped-stream-core-review-guide.md)
+links each implementation commit and the tests that exercise it.
+
+### Build verification
+
+The implementation at `78349d05` passed 1,021 focused tests. The
+PostgreSQL-backed full build passed 5,088 ScalaTest cases and 42 ZIO
+tests. A separate checkout combined that tree with the pool changes
+from `e130aa3b..d718f0ef` and the public hub changes from
+`2124fe2a..494822ca`. It passed 5,107 ScalaTest cases and 42 ZIO tests.
+Each build canceled six fixture-specific cases whose required storage
+capabilities were absent. Both passed the core purity checks across
+20 core files and 70 machines and the package checks across 28 modules
+and 68 packages. The [local commands](scoped-stream-core-review-guide.md#local-review)
+cover both checks.
+
+### Opening, cancellation and ownership
+
+* **Opening withdrawal.** The old code returned from `open`, `offer`
+  and `hub` while a factory or stop hook still used the enclosing
+  resource. I reproduced 12 failing arrangements per native adapter,
+  including page and host stops. Future passed. Joining the opening
+  branch fixed those 36 failures. All 63 checks including controls
+  passed on the updated core. The caller waits only for its child.
+* **Runtime boundaries.** All four backends previously let another
+  runtime take the queue value or the hub's first value. The original
+  queue reader then timed out. After the fix, the foreign call fails
+  before attachment. The home runtime still gets the first value.
+* **Failure identity.** Before correction, the caller got the read
+  failure and the reporter logged it again if close returned that
+  same exception. A first fix reused the local primary. An extra
+  [receipt case](../modules/effect/src/test/scala/spoonbill/effect/scoped/ReceiptSpec.scala)
+  failed when the writer and a claimed input's close returned the same
+  exception. The stopped segment only knew about cancellation. Its
+  cleanup now recognizes the enclosing traversal's primary at the
+  acknowledgment. Independent causes remain independent.
+* **Future dispatch.** Refusing a cleanup or hub submission stranded
+  all four [rejection cases](../modules/effect/src/test/scala/spoonbill/effect/scoped/FutureDispatchSpec.scala).
+  Trying a fallback without claiming entry let a queued original run
+  too. I observed six backend entries instead of five for cleanup and
+  twelve instead of eleven for the hub. A shared entry decision lets
+  exactly one attempt run. All four cases pass.
+
+### A deadline can discard a committed take
+
+These observations use the supplied `LostEvents` fixture on
+`4d94b6b4`. Each number counts accepted events the application missed.
+The queue may hand over a value before a caller is canceled. The
+session then has to close before `use` returns.
+
+| Polling method | Events per adapter | CE3 | ZIO 1 | ZIO 2 |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh pull per 2 ms deadline | 6,000 | 668 | 669 | 583 |
+| One pull across 2 ms waits | 6,000 | 0 | 0 | 0 |
+| Fresh pull per 100 ms deadline | 300 | 1 | 3 | 1 |
+| Fresh pull per 100 ms deadline with 10 ms close | 300 | 37 | 37 | 37 |
+| One pull across 100 ms waits with 10 ms close | 300 | 0 | 0 | 0 |
+
+Keep one pull running. Apply the deadline only to a wait on that
+operation. The [native tests](../modules/effect/src/test/scala/spoonbill/effect/scoped/NativeStreamContract.scala)
+hold close open and cancel the join. A later join still gets 42.
+The API deliberately provides no automatic replay after a committed take.
+
+### Transfer, receipt and hub trials
+
+The figures below come from timed runs using the separately supplied
+round 5 probes. The [optional runner](../misc/stream-ownership-probes/transfer/README.md#optional-round-5-review-replay)
+includes the adapter needed for those fixtures. The measured runs used
+eight seconds per timed probe, with the backends in separate JVMs.
+Run counts vary with scheduling. These tests use synthetic sources
+and sinks.
+
+| Check | Observation |
+| --- | --- |
+| Transfer | All 13 acceptance cases and seven sink traces on each backend matched. This includes 20,000 values, empty EOF, revocation during setup, no finish on stop and independent failure of write and close. |
+| Random plans | 62,370 programs, including 22,716 stops during waits. No wrong result, premature disposal or stranded program. |
+| Revocation near segment end | 98,589 races. Each copy either stopped before its suffix or completed the entire suffix. |
+| Wait for a peer at every step | The 184 waits before disposal ended. The 52 deliberately blocked closes required rescue, 26 per end. Neither close may wait for its peer. |
+| Native write failure against caller cancellation | Of 79,872 injected failures, the host handled 37,964 and the reporter received 41,908. Zero losses and zero double reports. |
+| All 20 subscribers leave near failure | On the old head 23 of 101 runs were silent. On the scoped implementation none of 1,421 were silent. A further 1,929 runs with 19 leaving also had no silent failure. |
+
+The old hub retained 200 child links for 200 exhausted producers on
+every backend. The revised hub retained zero in the same check. A
+replacement could join during an outstanding read. Slow and idle
+subscribers received the expected tail. A source failure with zero
+lanes caused one report. With one or two active lanes, each got the
+failure with no fallback. Each accepting page has its own reporting
+duty if its caller subsequently withdraws.
+
+The first purity run flagged the hub file's import from the runtime
+package. The callback-bearing lane now lives in the interpreter.
+The [hub model](../modules/effect/src/main/scala/spoonbill/effect/scoped/HubMachine.scala)
+composes the pure routing machine and returns identities of canceled
+pulls. The interpreter constructs cancellation errors and dispatches
+callbacks. The guard passed unchanged. Another 945 races with all
+subscribers leaving and 1,194 with one staying had no silent failure.
+
+[ReceiptSpec](../modules/effect/src/test/scala/spoonbill/effect/scoped/ReceiptSpec.scala)
+checks all 630 distinct permutations of two completion events, two
+primary acknowledgments, one cleanup acknowledgment and two end
+events. The first acknowledgment or exchange end wins per cause.
+[HubMachineSpec](../modules/effect/src/test/scala/spoonbill/effect/scoped/HubMachineSpec.scala)
+checks 240 detach, exit and owner-stop orders for two lanes. A
+matching failure must belong to the exact pull that was offered it.
+
+### Regressions and failed controls
+
+The review reported that CI caught 34 of the original 57 planted
+defects and all five new ones at `4d94b6b4`. I ran selected mutations,
+without repeating the whole campaign.
+
+* Removing keyed queue withdrawal let each native adapter retrieve
+  the canceled second offer. Removing protection around the blocking
+  file read failed the new check on all three. Moving CE3 creation
+  inside the outer mask made an intrinsically canceled creator
+  publish a handle. The unmodified cases all passed.
+* The [queue walk](../misc/stream-ownership-probes/queue-admission/README.md)
+  reproduces 64 inconsistent owner-first decisions. The checkout
+  passes 42,174 serial histories, 24,264 one-sided stops and 6,898
+  shared stops.
+* With asynchronous cleanup the Future tests missed removal of the
+  source use three times in three trials and removal of the sink use
+  once in three trials. Running cleanup synchronously in that fixture
+  exposed both mutations on each repeat. Production retains its own
+  dispatcher.
+* In 9,000 [ordinary native programs](../misc/stream-ownership-probes/revision-5/native/README.md)
+  eight injected errors had no matching failed worker exit. No failed
+  exit lacked a recipient and no failure was reported twice in this
+  sample. Earlier runs below show why ordinary delivery still cannot
+  prove later application handling.
+
+### Memory and elapsed time
+
+The [retention check](../misc/stream-ownership-probes/readiness-0470c6e8/Readiness.scala)
+keeps the page and handles reachable. All 20 live controls retained
+their payloads. No payload remained in any group of 20 spent offers,
+exhausted cursors or completed uses. The probe also counts 80 releases,
+retries the spent claims, repeats EOF and counts active children.
+Weak reference counts depend on GC. A separate four-backend run also
+observed zero retained payloads in the three retired groups.
+
+The [sustained Future workload](../misc/stream-ownership-probes/transfer/README.md)
+used one long-lived page, four active processors, a 2 GiB heap and eight
+warmups per phase. Each phase measured 128 one-shot transfers of 1 MiB.
+Every phase checked 8,192 writes, 128 finishes, 256 closes, a checksum,
+no read-ahead and zero children after every copy.
+
+| Requested delay per write | Elapsed | Median per copy | p95 per copy | Estimated bytes allocated per copy |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 0.196 s | 1.381 ms | 2.909 ms | 494,885 |
+| 1 ms | 12.876 s | 103.361 ms | 114.805 ms | 442,620 |
+
+Allocation includes the harness and background JVM threads and excludes
+prebuilt input arrays. The difference between phases does not establish
+a memory improvement. Earlier delayed runs took 11.386 s and 13.273 s. Scheduling
+and machine load affect both latency and allocation.
+
+The [Future stress and file checks](../misc/stream-ownership-probes/revision-5/README.md)
+passed 100,000 generated programs from seed zero with 298,437 handles,
+38,339 injected failures and 13,202 stops. Open descriptors stayed at
+14 across 500 early returns. A million joined inputs in each direction
+passed. At widths 1, 10, 100 and 1,000 the median public merge costs
+were 60, 63, 71 and 105 ns/value. The scoped costs were 157, 160, 189
+and 223 ns/value. This shared-machine rerun confirms the direction
+of the earlier result. The private core remains slower on that workload.
+High fanout, long-running memory use, real HTTP exchanges and browser
+behavior with this private core still need qualification.
+
 ## PR 163 follow-up
+
+This section records the earlier work through `4d94b6b4`.
 
 ### What changed after review
 
@@ -79,14 +255,14 @@ An independent run of [ScopedPrograms](../misc/stream-ownership-probes/revision-
 from seed zero passed 100,000 Future programs with 299,530 handles,
 38,426 injected errors and 12,388 stops.
 
-### What the next design still has to do
+### Open issues at the first revision 7 draft
 
 * **Transfers.** The review's temporary implementation passed all 15
   copy cases on each of four runtimes in my replay. An empty successful
   source produced `finish, close`. A stop during sink creation produced
   only `close`. An uninterruptible write or pending setup can still
-  hang with sibling scopes. The updated core fixes premature return.
-  The proposed transfer operation remains future work.
+  hang with sibling scopes. The earlier fix covered cursor calls.
+  The transfer operation was still missing at `4d94b6b4`.
 * **Queues.** The [shared-stop walk](../misc/stream-ownership-probes/queue-admission/README.md)
   extends the supplied one-sided walk. Both permission orders passed
   all 42,174 serial cases. Checking the owner first produced 64 invalid
@@ -140,7 +316,7 @@ delivery gates passed. In a separate instrumented sample of 54,000
 explicit-stop programs, 31 unmatched injections lacked a matching
 failed worker exit. Three had one, one on ZIO 1 and two on ZIO 2.
 All three traces showed acceptance before withdrawal. There were no
-duplicates. The proposed [exchange receipt](stream-merge-cancellation-proposal.md#exchange-receipts)
+duplicates. The [exchange receipt](stream-merge-cancellation-proposal.md#exchange-receipts)
 changes who accepts a host result. The ordinary effect interface
 cannot establish that later application code observed it.
 
