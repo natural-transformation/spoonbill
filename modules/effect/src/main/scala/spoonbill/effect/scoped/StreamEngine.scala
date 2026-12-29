@@ -3,10 +3,19 @@ package spoonbill.effect.scoped
 import scala.collection.mutable
 import scala.concurrent.{ExecutionContext, Promise}
 import scala.util.{Success, Try}
-import spoonbill.effect.{Effect, StreamLoop, StreamRoutingRuntime, StreamRoutingMachine}
+import spoonbill.effect.{Effect, StreamLoop, StreamRoutingMachine}
 import StreamControl.*
 import ScopeMachine.{Command as SC, Event as SE, *}
 import TaskMachine.{Command as TC, Event as TE}
+
+/** Each admitted read has its own identity, including when its lane leaves
+  * during a native interruption. The enclosing leaf observes physical exit.
+  */
+private[scoped] final class HubLane[F[_], A](
+  val read: StreamRoutingMachine.Pull => F[Option[A]],
+  val exited: (StreamRoutingMachine.Pull, Option[Throwable]) => Unit,
+  val detach: () => F[Unit]
+)
 
 /** The interpreter keeps opaque payloads beside the pure decisions. All
   * operations on an ownership tree commit under its own short monitor.
@@ -605,44 +614,130 @@ private[scoped] final class StreamEngine(
         else source(mailbox.queue.input(() => accepting))
       }
 
-      /** Reuse the library's existing lossless router. Its first demand
-        * starts the producer. A lane can only detach its own subscription.
-        */
       def hub[A](input: Stream[F, A], capacity: Capacity): F[Hub[F, A]] = opened(Map.empty) { owner =>
         f.flatMap(owner.open(input)) { reader =>
-          val upstream = new spoonbill.effect.Stream[F, A] {
-            def pull(): F[Option[A]] = reader.pull()
-            def cancel(): F[Unit] = f.unit // The producer scope owns the cursor.
+          f.flatMap(owner.acquire(logical)) { case (id, _) =>
+            val shared = new Shared[A](owner, id, capacity)
+            if (shared.start(reader)) f.pure(shared) else f.fail(new StreamCanceled)
           }
-          def router = StreamRoutingRuntime(upstream, StreamRoutingMachine.Mode.Fanout, capacity.value)
-          val resource = Resource[F, StreamRoutingRuntime[F, A]](
-            _.acquire(f.delay(router))(_.cancel()), _.cancel(), _ => f.unit
-          )
-          f.map(owner.acquire(resource)) { case (_, runtime) => new Shared(owner, runtime) }
         }
       }
 
       def subscribe[A](hub: Hub[F, A]): F[Opened[A]] = {
         val shared = hub.asInstanceOf[Shared[A]]
-        def lane(): Input[F, A] = {
-          if (!shared.owner.accepting) throw new StreamCanceled
-          val lane = shared.router.stream(shared.router.newLane())
-          new Input[F, A] {
-            def read(): F[Option[A]] = f.flatMap(lane.pull()) { result =>
-              if (shared.owner.accepting) f.pure(result) else f.fail(new StreamCanceled)
-            }
-            def interrupt(): F[Unit] = lane.cancel()
-            def close(): F[Unit] = lane.cancel()
-          }
-        }
         if (shared.owner.runtime ne runtime) f.fail(new IllegalArgumentException("Hub belongs to another runtime"))
-        else source(Resource[F, Input[F, A]](_.acquire(f.delay(lane()))(_.close()), _.interrupt(), _.close()))
+        else {
+          val lane = Resource[F, HubLane[F, A]](
+            _.acquire(f.delay(shared.attach()))(_.detach()), _.detach(), _.detach()
+          )
+          f.map(acquire(lane)) { case (id, in) => new Leaf(this, id, in) }
+        }
       }
     }
 
     private def logical = Resource[F, Unit](_.acquire(f.unit)(_ => f.unit), _ => f.unit, _ => f.unit)
     private final class Offer[A](val issuer: Run, val id: Id) extends LiveOffer[F, A]
-    private final class Shared[A](val owner: Run, val router: StreamRoutingRuntime[F, A]) extends LiveHub[F, A]
+    /** A single producer owns the fanout and its read credit. The producer's
+      * tree boundary orders subscription, publication, stop and retirement.
+      * A subscriber only enters this boundary after releasing its own.
+      */
+    private final class Shared[A](val owner: Run, id: Id, capacity: Capacity) extends LiveHub[F, A] {
+      import StreamRoutingMachine.{Lane, Phase, Pull}
+      import HubMachine.Event.*
+      private var state = HubMachine.initial[A](capacity)
+      private val replies = mutable.Map.empty[Pull, Effect.Promise[Option[A]]]
+      private var waiting = Option.empty[Effect.Promise[Boolean]]
+      private var producer = List.empty[(Run, Work)]
+
+      def start(reader: Cursor[F, A]): Boolean = boundary.commit {
+        owner.enter(Map(owner -> Set(id)), b => change(Stop)(using b)).exists { tickets =>
+          producer = tickets
+          batch += (() => owner.driver.submit(() => run(reader)))
+          true
+        }
+      }
+
+      private def wake()(using Batch): Unit = waiting.foreach { resume =>
+        val (next, answer) = HubMachine.credit(state)
+        state = next
+        answer.foreach { read =>
+          waiting = None
+          batch += (() => resume(Right(read)))
+        }
+      }
+
+      // The loop belongs to the producer, never to the first subscriber.
+      // Only its exit publishes a terminal answer. Stopping the owner also
+      // stops its upstream cursor, including any physical read in progress.
+      private def run(reader: Cursor[F, A]): F[Unit] = {
+        lazy val turns = new StreamLoop
+        def credit = f.promise[Boolean](cb => boundary.commit { waiting = Some(cb); wake() })
+        def loop(): F[Unit] = f.flatMap(credit) {
+          case false => f.unit
+          case true =>
+            val item = reader.pull()
+            f.flatMap(item) {
+              case None => f.unit
+              case Some(value) =>
+                boundary.commit(change(Value(value)))
+                turns.again(item)(loop())
+            }
+        }
+        rt.backend.inline(loop(), f.unit) { result =>
+          boundary.commit {
+            result match {
+              case TaskExit.Completed   => change(End)
+              case TaskExit.Canceled    => change(Fail(new StreamCanceled))
+              case TaskExit.Failed(e)   => change(Fail(e))
+              case TaskExit.Rejected(e) => change(Fail(e))
+            }
+          }
+        }
+      }
+
+      private def change(event: HubMachine.Event[A])(using Batch): Unit = {
+        val decision = HubMachine.step(state, event)
+        state = decision.state
+        decision.report.foreach(e => batch += (() => guardReport(report, e)))
+        decision.cancel.foreach { pull =>
+          val resume = replies.remove(pull).get
+          batch += (() => resume(Left(new StreamCanceled)))
+        }
+        decision.deliveries.foreach { d =>
+          val resume = replies.remove(d.pull).get
+          batch += (() => resume(d.result))
+        }
+        wake()
+        decision.release match {
+          case HubMachine.Release.Retire if permits(owner.state, id) =>
+            owner.left(producer, Outcome(Exit.Completed))
+            owner.waitRetired(id, () => boundary.commit { owner.decide(SE.Finish(Exit.Completed)); () }, _ => ())
+            owner.decide(SE.End(id))
+            ()
+          case HubMachine.Release.Withdraw => owner.left(producer, Outcome(Exit.Completed))
+          case _ => ()
+        }
+      }
+
+      def attach(): HubLane[F, A] = {
+        val key = new Lane
+        boundary.commit {
+          state.routing.phase match {
+            case Phase.Open => change(Attach(key))
+            case Phase.Canceled => throw new StreamCanceled
+            case _ => throw new IllegalStateException("Hub is closed")
+          }
+        }
+        new HubLane[F, A](
+          pull => f.promise(cb => boundary.commit {
+            replies(pull) = cb
+            change(Read(key, pull))
+          }),
+          (pull, error) => boundary.commit(change(Exited(key, pull, error))),
+          () => f.delay(boundary.commit(change(Detach(key))))
+        )
+      }
+    }
     private final class Mailbox[A](val queue: StreamQueue[F, A]) extends LiveQueue[F, A] {
       val runtime = rt
       def offer(value: A): F[Boolean] = queue.offer(value)
@@ -722,13 +817,14 @@ private[scoped] final class StreamEngine(
     /** A read enters inside the observed worker. Its return and retirement
       * decision commit together. The release acknowledgment may come later.
       */
-    private final class Leaf[A](run: Run, id: Id, input: Input[F, A]) extends Node[F, A, Uses] {
+    private final class Leaf[A](run: Run, id: Id, input: Input[F, A] | HubLane[F, A]) extends Node[F, A, Uses] {
       import PullMachine.{Command as PC}
       private var cursor: PullMachine.State = PullMachine.State.Idle
 
       def next(): F[Option[Item[A, Uses]]] = f.delayAsync {
         val done = Promise[Option[Item[A, Uses]]]()
         var started = Option.empty[ReadMachine.Ticket]
+        var laneExit = Option.empty[Option[Throwable] => Unit]
         var value = Option.empty[A]
         def work: F[Unit] = {
           val begin = boundary.commit {
@@ -742,7 +838,15 @@ private[scoped] final class StreamEngine(
             }
           }
           begin match {
-            case PC.Read => f.map(application(input.read()))(v => value = v)
+            case PC.Read =>
+              val read = application(input match {
+                case lane: HubLane[F, A] =>
+                  val pull = new StreamRoutingMachine.Pull
+                  laneExit = Some(lane.exited(pull, _))
+                  lane.read(pull)
+                case ordinary: Input[F, A] => ordinary.read()
+              })
+              f.map(read)(v => value = v)
             case PC.DeliverEnd(_) => f.unit
             case _ => f.fail(new StreamCanceled)
           }
@@ -762,6 +866,15 @@ private[scoped] final class StreamEngine(
                   case Exit.Failed(c) => ReadMachine.Result.Failed(c)
                 }
                 val next = ReadMachine.finish(run.state, cursor, ticket, physical)
+                // Preserve the actual outcome through a racing detach. Notify
+                // the producer before waking the subscriber, never under its lock.
+                laneExit.foreach { exited =>
+                  val failure = physical match {
+                    case ReadMachine.Result.Failed(c) => Some(error(c))
+                    case _ => None
+                  }
+                  batch += (() => exited(failure))
+                }
                 run.state = next.scope
                 cursor = next.cursor
                 next.reply match {

@@ -55,7 +55,18 @@ private[scoped] object StreamControl {
     }
 
     def submit(task: () => F[Unit]): Unit =
-      if (strict) executor.execute(() => scala.concurrent.blocking { task(); () })
+      if (strict) {
+        // A Future producer or finalizer owns a ticket before dispatch.
+        // Even an executor that enqueues and then throws must run it once.
+        val once = new Entry(task)
+        val run: Runnable = () => scala.concurrent.blocking { once.start(); () }
+        try executor.execute(run)
+        catch {
+          case NonFatal(error) =>
+            ExecutionContext.global.execute(run)
+            guardReport(executor.reportFailure, error)
+        }
+      }
       else {
         synchronized(todo.enqueue(task))
         wake()
@@ -63,12 +74,16 @@ private[scoped] object StreamControl {
 
     // A hook can throw after scheduling. The original and the fallback
     // contend for the same entry so only one can touch the handle.
-    private def launch(start: () => F[Unit]): F[Unit] = {
+    private final class Entry(task: () => F[Unit]) {
       import TaskMachine.State
       val entry = new AtomicReference(State.Starting)
-      def once = f.delayAsync {
-        if (entry.compareAndSet(State.Starting, State.Running)) start() else f.unit
-      }
+      def start(): F[Unit] =
+        if (entry.compareAndSet(State.Starting, State.Running)) task() else f.unit
+    }
+
+    private def launch(start: () => F[Unit]): F[Unit] = {
+      val entry = new Entry(start)
+      def once = f.delayAsync(entry.start())
       f.recoverF(f.map(f.delayAsync(f.start(once)(executor)))(_ => ())) { case error =>
         f.delay {
           f.runAsync(once)(_.left.foreach(executor.reportFailure))
