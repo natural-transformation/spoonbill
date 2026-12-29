@@ -8,6 +8,11 @@ questions being tested.
 
 ## Current implementation
 
+The [hub credit comparison](../../docs/scoped-hub-credit-review-guide.md)
+measures a publication followed by subscriber requests with every lane
+active and with one stalled. The [runner](hub-credit/run.sh) uses the
+same workloads before and after the routing change.
+
 The [round 6 replay](round-6/README.md) runs the supplied admission,
 callback registration, hub and optional socket trials against the
 committed checkout. See the [correctness results](../../docs/stream-ownership-experiments.md#round-6-review)
