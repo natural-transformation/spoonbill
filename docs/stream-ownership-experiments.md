@@ -1,10 +1,124 @@
 # Evidence for streams, cursors and ownership
 
-The [revision 6 proposal](stream-merge-cancellation-proposal.md) responds
-to tests of the private revision 5 interpreter at `0470c6e8`. The public
-baseline is `2124fe2a`. The [fixture archive](../misc/stream-ownership-probes/README.md)
-separates historical trials from measurements of the current core.
-The local runs used JDK 21 and Scala 3.3.9.
+The [revision 7 proposal](stream-merge-cancellation-proposal.md) separates
+the private core corrections from the proposed application migration.
+The public baseline is `2124fe2a`. The [fixture archive](../misc/stream-ownership-probes/README.md)
+contains the historical trials and current checks. The local runs used
+JDK 21 and Scala 3.3.9.
+
+## PR 163 follow-up
+
+### What changed after review
+
+The old head `0470c6e8` closed a file while a cursor step was still
+writing it. A native caller's finalizer withdrew the reader but returned
+without joining the worker. On the supplied early-close probe, 24
+combinations failed across CE3, ZIO 1 and ZIO 2. They covered page and
+host stops of four bracket shapes. All 24 passed with the first two
+review patches. The Future control preserved the correct order.
+
+Waiting for the whole traversal introduced another risk. In a CE3
+control, a worker had exited but its backend delayed the first manual
+answer. A second pull entered. Canceling the first then stopped the
+second on both builds. With just the proposed wait it also blocked on
+that second step. In the revised interpreter, a manual demand stays
+exclusive through backend delivery. Handoff makes the cursor idle and
+removes the old caller's right to stop it together.
+[Ce3StreamBackendSpec](../interop/ce3/src/test/scala/spoonbill/cats/Ce3StreamBackendSpec.scala)
+holds the answer on either side of that commit. All three native
+suites keep a write running through interruption, check that a sibling
+can progress and assert the order of the write and both closes.
+
+### Throwing continuation hooks
+
+The review swept the available hook positions for four small programs,
+with and without an enclosing session and a nested `delayAsync`. These
+are single sweeps of the supplied diagnostic, with a different number
+of hook sites per version. Counts are observations, not probabilities.
+The short synthetic operation delays make timing variable.
+
+| Implementation | Injected throws | Closed during use | Still open | Duplicate reports | Missing errors |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `0470c6e8` | 994 | 59 | 13 | 24 | 0 |
+| First two review patches together | 550 | 0 | 0 | 0 | 4 |
+| Protected interpreter bookkeeping | 96 | 0 | 0 | 0 | 0 |
+
+The review's typed-backend trial still closed resources early when the
+source itself used the old `delayAsync`. Moving the hook before creation
+eliminated early closure in that trial but left some handles open.
+The PR keeps the existing signatures. The built-in effect checks work
+before entry. Once admitted, the interpreter can observe its result,
+update ownership and schedule cleanup without a continuation check
+interrupting these operations.
+
+Two additional programs failed their last step. With the initial patch
+each lost an error in 33 positions. Across 35 positions on the revised
+built-in path, each observed failure had one recipient. A custom effect
+deliberately inheriting the unsafe flatten still closed a resource
+early in five positions and left one open in the nested program.
+Custom adapters must preserve the [Future contract](effect-future-instances.md).
+No interpreter can recover a handle that a source started and then hid.
+
+Using Scala `Try(task)` in the proposed Future backend created a new
+hang. A synchronous `InterruptedException` from a read or a close left
+one child linked and no final result. Matching the built-in Future's
+exception normalization settled both. [FutureHookSpec](../modules/effect/src/test/scala/spoonbill/effect/scoped/FutureHookSpec.scala)
+covers setup, read, step and close. Its sweep drives pending work
+explicitly, without a clock.
+
+### Coverage and limits
+
+The reviewer found that the original CI tests detected 16 of 57 planted
+defects. I did not repeat the mutation campaign. The updated
+[interpreter tests](../modules/effect/src/test/scala/spoonbill/effect/scoped/InterpreterRulesSpec.scala)
+adapt the 15 proposed cases with controlled cleanup dispatch, joined
+fixture pages and exact refusal checks. The [native contract](../modules/effect/src/test/scala/spoonbill/effect/scoped/NativeStreamContract.scala)
+now runs 216 terminal histories and 16 delivery gates per adapter in
+the normal test build. This covers 648 histories and 48 gates in total.
+An independent run of [ScopedPrograms](../misc/stream-ownership-probes/revision-5/ScopedPrograms.scala)
+from seed zero passed 100,000 Future programs with 299,530 handles,
+38,426 injected errors and 12,388 stops.
+
+### What the next design still has to do
+
+* **Transfers.** The review's temporary implementation passed all 15
+  copy cases on each of four runtimes in my replay. An empty successful
+  source produced `finish, close`. A stop during sink creation produced
+  only `close`. An uninterruptible write or pending setup can still
+  hang with sibling scopes. The updated core fixes premature return.
+  The proposed transfer operation remains future work.
+* **Queues.** The [shared-stop walk](../misc/stream-ownership-probes/queue-admission/README.md)
+  extends the supplied one-sided walk. Both permission orders passed
+  all 42,174 serial cases. Checking the owner first produced 64 invalid
+  results in 6,732 shared-stop insertions. Checking the reader first
+  produced none in 6,898. This is bounded evidence under the queue lock.
+* **Hubs.** The reviewer observed a lost failure after the last lane
+  left on all four backends. I reproduced the public Future case.
+  Combining an unconditional empty-router report with the scoped
+  trial produced two reports for one failure. [PR #164](https://github.com/natural-transformation/spoonbill/pull/164)
+  gives the public hub its own fallback. Scoped retirement, failure
+  custody and payload retention remain separate checks.
+* **Receipts.** In the review trial, asking for unread errors before
+  storage suppressed a late error. Reading only the primary error
+  also suppressed an independent cleanup failure. The proposed
+  protocol assigns a disposition to each cause and remembers exchange
+  retirement across late publication.
+
+The review's transfer trial and timing sweeps were supplied separately.
+The archive contains the adapted regression tests and queue comparison,
+not the temporary transfer interpreter. Browser and server integration
+have yet to be verified against the proposed API.
+
+### Related public failures
+
+In the [pool investigation](https://github.com/natural-transformation/spoonbill/pull/165)
+the seventh of 16 continuation checks could hand another caller a
+resource still in use. Five other injections left a borrower waiting.
+The shared hook change removed the overlap. Protecting registration
+and return in the separate pool PR also eliminated the stranded
+borrowers in that sweep. A failed clock after independent closure
+exposed an extra close in the first compensation path. The correction
+checks the original allocation before starting a close.
 
 ## Revision 6 evidence
 
@@ -12,7 +126,7 @@ The [readiness assessment](../misc/stream-ownership-probes/readiness-0470c6e8/RE
 contains the reproduction commands, controls and three independent trial
 patches. The 90 scoped tests passed on the same revision that exhibited
 all four problems. These observations motivate the new contracts.
-Verification of revision 6 itself awaits implementation.
+The measurements below describe the original head.
 
 | Probe on `0470c6e8` | Control or attempted repair | What it establishes |
 | --- | --- | --- |
@@ -29,6 +143,20 @@ All three traces showed acceptance before withdrawal. There were no
 duplicates. The proposed [exchange receipt](stream-merge-cancellation-proposal.md#exchange-receipts)
 changes who accepts a host result. The ordinary effect interface
 cannot establish that later application code observed it.
+
+Timing matters. In a separate review experiment, a write failure and
+interruption were deliberately scheduled within 0.2 ms of each other.
+The original implementation lost one error in 107,723 CE3 cases and
+about 1–2% on ZIO. The trial retained the result across 372,000 runs,
+but 11–28% of the errors on native effects sat in unread receipts.
+The probe looked at stored results. It did not exercise a final
+report at exchange shutdown. These figures come from the supplied
+review and use a different workload from the 54,000-case sample.
+
+The [supplemental controls](../misc/stream-ownership-probes/readiness-0470c6e8/README.md#supplemental-controls)
+preserve the occupied cleanup worker test, the failed experiment
+removing one suspension and the per-cause trace logging. The
+automated acceptance tests check both sides of the result handoff.
 
 ## Revision 5 implementation
 
@@ -309,7 +437,7 @@ in a production run to recognize stale callbacks.
 ### Independent fixes on the current API
 
 The following regressions can be repaired and tested independently of
-the major release. These remain production work.
+the major release. The table records the original production cases.
 
 | Boundary | Regression to keep |
 | --- | --- |

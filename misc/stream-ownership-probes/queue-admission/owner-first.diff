@@ -1,0 +1,46 @@
+--- a/StreamQueue.scala
++++ b/StreamQueue.scala
+@@ -8,3 +8,3 @@
+   */
+-private[scoped] final class StreamQueue[F[_], A](effect: Effect[F], capacity: Capacity) {
++private[scoped] final class StreamQueue[F[_], A](effect: Effect[F], capacity: Capacity, ownerLive: () => Boolean = () => true) {
+   import QueueReadMachine.State
+@@ -23,4 +23,6 @@
+     * interruption prevents the consumer from observing its result.
++    * A permission only ever goes from open to stopped. So it is enough to read the owner's once for each operation and
++    * then the reader's. The operation counts as done at that first moment, and no tree has to stay locked for it.
+     */
+-  private def transfer(): Notify = reader match {
++  private def transfer(live: Boolean): Notify = reader match {
+     case State.Attached(owner) if QueueMachine.isClosed(lifecycle) =>
+@@ -31,3 +33,3 @@
+         case QueueMachine.Pull.Wait => nothing
+-        case _ if QueueMachine.isClosed(lifecycle) || !owner.accepting() =>
++        case _ if !live || QueueMachine.isClosed(lifecycle) || !owner.accepting() =>
+           reader = QueueReadMachine.resolve(reader, accepted = false)
+@@ -61,3 +63,4 @@
+       val notify = lock.synchronized {
+-        if (!QueueMachine.mayOffer(lifecycle)) () => accepted(Right(false))
++        val live = ownerLive()
++        if (!live || !QueueMachine.mayOffer(lifecycle)) () => accepted(Right(false))
+         else if (values.size == capacity.value) {
+@@ -67,3 +70,3 @@
+           values.append(value)
+-          val deliver = transfer()
++          val deliver = transfer(live)
+           () => {
+@@ -89,3 +92,3 @@
+       producers.clear()
+-      (transfer(), pending)
++      (transfer(ownerLive()), pending)
+     }
+@@ -99,3 +102,3 @@
+         QueueReadMachine.register(reader, this, receive) match {
+-          case Some(waiting) => reader = waiting; transfer()
++          case Some(waiting) => reader = waiting; transfer(ownerLive())
+           case None          => () => receive(Left(new StreamCanceled))
+@@ -123,3 +126,3 @@
+     def attach(): Input[F, A] = lock.synchronized {
+-      if (QueueMachine.isClosed(lifecycle)) throw new StreamCanceled
++      if (!ownerLive() || QueueMachine.isClosed(lifecycle)) throw new StreamCanceled
+       val next = new Reader(accepting)

@@ -1,18 +1,49 @@
 # Reviewing the scoped stream core
 
-The PR at `0470c6e8` implements [revision 5](https://github.com/natural-transformation/spoonbill/blob/0470c6e8b715ed629e59c3ae945dd318d733d43a/docs/stream-merge-cancellation-proposal.md).
-For the design review, start with [what changed in revision 6](stream-merge-cancellation-proposal.md#what-changed-in-revision-6)
-and the [new acceptance cases](stream-merge-cancellation-proposal.md#revision-6-acceptance-cases).
-The [readiness probes](../misc/stream-ownership-probes/readiness-0470c6e8/README.md)
-exercise the existing code. The proposed transfer operation, stronger
-execution and distribution rules, and exchange receipts are still pending.
+## Decision for [PR #163](https://github.com/natural-transformation/spoonbill/pull/163)
 
-The implementation lives in [spoonbill.effect.scoped](../modules/effect/src/main/scala/spoonbill/effect/scoped/).
-It is private to Spoonbill. Existing application code still uses
-[the current Stream](../modules/effect/src/main/scala/spoonbill/effect/Stream.scala).
-This is the first implementation step for a major release. Public API
-changes, migration of HTTP and browser transfers, and replacement of the
-legacy routing bridge remain separate work.
+Review the private core with the cursor, Future and test changes below.
+Keep the application migration separate. The [revision 7 proposal](stream-merge-cancellation-proposal.md#what-changed-in-revision-7)
+covers the next API and the [acceptance cases](stream-merge-cancellation-proposal.md#revision-7-acceptance-cases)
+it still needs to pass.
+
+The original PR head `0470c6e8` was the first implementation of
+[revision 5](https://github.com/natural-transformation/spoonbill/blob/0470c6e8b715ed629e59c3ae945dd318d733d43a/docs/stream-merge-cancellation-proposal.md).
+The [follow-up evidence](stream-ownership-experiments.md#pr-163-follow-up)
+includes failures the original tests missed.
+The [scoped package](../modules/effect/src/main/scala/spoonbill/effect/scoped/)
+remains private. The shared `delayAsync` correction affects existing
+applications that install a Future continuation hook. Two commits
+(`f52ad975` and `e130aa3b`) are shared with the pool fix. Review the
+public [pool](https://github.com/natural-transformation/spoonbill/pull/165) and [hub](https://github.com/natural-transformation/spoonbill/pull/164)
+changes separately. Review the pool first. The hook correction alone
+prevents overlapping loans but leaves five fault-injection cases
+without a usable loan. The pool PR addresses those cases.
+
+## First pass since the original review
+
+1. **Check the physical exit.** In [StreamEngine](../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamEngine.scala)
+   follow `Reader.execute` through withdrawal. A stop request returns
+   promptly. The interrupted caller waits for its own traversal before
+   its bracket can close the file. The adapter tests hold a write open
+   and run a sibling before letting it finish.
+2. **Check a second pull.** A completed manual value keeps the cursor
+   busy until caller handoff. Committing delivery also removes the old
+   caller's stop right. The [CE3 controls](../interop/ce3/src/test/scala/spoonbill/cats/Ce3StreamBackendSpec.scala)
+   stop the first caller on each side of that boundary. In the later case
+   the second step waits for that cancellation to return.
+3. **Throw from a hook.** Compare [Effect](../modules/effect/src/main/scala/spoonbill/effect/Effect.scala),
+   [FutureStreamBackend](../modules/effect/src/main/scala/spoonbill/effect/scoped/FutureStreamBackend.scala)
+   and [FutureHookSpec](../modules/effect/src/test/scala/spoonbill/effect/scoped/FutureHookSpec.scala).
+   The application can reject entry. An entered operation retains its
+   uses until exit. A synchronous interruption must still settle the task.
+4. **Review the test contract.** [InterpreterRulesSpec](../modules/effect/src/test/scala/spoonbill/effect/scoped/InterpreterRulesSpec.scala)
+   controls cleanup dispatch and waits for fixture pages to exit.
+   [NativeStreamContract](../modules/effect/src/test/scala/spoonbill/effect/scoped/NativeStreamContract.scala)
+   runs the outcome matrix and the acceptance gates on the three native
+   adapters. The [build](../build.sbt) shares those tests through a test
+   dependency. Verify that every independent primary or cleanup failure
+   has exactly one recipient.
 
 ## Review on GitHub
 
@@ -32,27 +63,35 @@ native adapters, probe archive and documentation are separate commits.
 | [PlanRuntime](../modules/effect/src/main/scala/spoonbill/effect/scoped/PlanRuntime.scala) and [StreamQueue](../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamQueue.scala) | The item carries its producing resources. Merge retains round-robin order. Joining defers the right side. Queue cancellation wakes a blocked producer and distinguishes owner withdrawal from EOF. |
 | [Cats Effect 3](../interop/ce3/src/main/scala/spoonbill/cats/Ce3StreamBackend.scala), [ZIO 1](../interop/zio/src/main/scala/spoonbill/zio/Zio1StreamBackend.scala), [ZIO 2](../interop/zio2/src/main/scala/spoonbill/zio/Zio2StreamBackend.scala) | A creator can time itself out. Parent cancellation still joins late creation. A worker can be interrupted independently while successive steps share local context. |
 
-## Revision 6 design review
+## Revision 7 design review
 
-Read each trace against the proposed contract, then compare the trial
-with the current code. The changes are local to the proposal.
+The [readiness probes](../misc/stream-ownership-probes/readiness-0470c6e8/README.md)
+include three historical experiments. The
+[shared transfer](../misc/stream-ownership-probes/readiness-0470c6e8/copy-trial.diff),
+[physical read](../misc/stream-ownership-probes/readiness-0470c6e8/physical-trial.diff)
+and [owner check](../misc/stream-ownership-probes/readiness-0470c6e8/fence-trial.diff)
+patches target the original head. None implements the complete proposal.
+Hub retirement and exchange receipts remain design items.
 
 1. [Revoke a copy](stream-merge-cancellation-proposal.md#one-transfer-owns-both-ends)
    while its writer is blocked. Identify the owner that can signal both
    ends. Repeat with a delayed revocation after the claimed segment's EOF.
-2. Compare the [proposed backend signatures](stream-merge-cancellation-proposal.md#effect-support)
-   with the current `F[Unit]` worker. [Fail a wrapper](stream-merge-cancellation-proposal.md#physical-exit-and-effect-failure)
+   Compare `finish()` on an empty source with `close()` on a late sink.
+2. [Fail a wrapper](stream-merge-cancellation-proposal.md#physical-exit-and-effect-failure)
    after a read or step returns a pending Future. Check which event
    discharges the use and how a second failure is observed.
 3. [Delay queue cleanup](stream-merge-cancellation-proposal.md#queue-admission)
    after owner stop. Try the same take with only the reader withdrawn.
-   The surviving value and the successor's permission differ.
+   [Stop both together](../misc/stream-ownership-probes/queue-admission/README.md)
+   between the two permission samples. Check that the take and the
+   offer can share a single position in the history.
 4. [Drain a hub](stream-merge-cancellation-proposal.md#hub-retirement)
    with one slow subscriber. Check who preserves its tail, then who
    discharges the producer link. Repeat while upstream is still live.
 5. [Cancel an HTTP waiter](stream-merge-cancellation-proposal.md#exchange-receipts)
    before and after the result is stored. Find the single recipient
-   responsible for the failure in each history.
+   responsible for the failure in each history. End the exchange
+   before storage and again after only the primary error was handled.
 
 ## Three traces through the existing implementation
 
@@ -76,18 +115,20 @@ with the current code. The changes are local to the proposal.
 From the checkout root, inspect the changes from the reviewed baseline.
 
 ```sh
-git diff 0470c6e8 -- docs/stream-merge-cancellation-proposal.md
+git diff 0470c6e8...HEAD -- modules/effect interop build.sbt
+git diff bc752464...HEAD -- docs/stream-merge-cancellation-proposal.md
 git diff --stat 2124fe2a...HEAD
 git diff 2124fe2a...HEAD -- modules/effect interop/ce3 interop/zio interop/zio2
 node scripts/check-core-purity.mjs
 ```
 
-Reproduce the revision 5 gaps in the local review checkout. Inspect
+Compare the original failures with the current checkout. Inspect
 the diagnostic output as described in the probe README even if all
 the existing suites pass.
 
 ```sh
 nix develop --no-write-lock-file --command bash misc/stream-ownership-probes/readiness-0470c6e8/run.sh native
+nix develop --no-write-lock-file --command bash misc/stream-ownership-probes/queue-admission/run.sh
 ```
 
 Run the focused suites in the pinned shell.
@@ -96,9 +137,9 @@ Run the focused suites in the pinned shell.
 nix develop --no-write-lock-file --command sbt --batch --supershell=false \
   -Dsbt.server.autostart=false \
   'effect/testOnly spoonbill.effect.scoped.*' \
-  'ce3/testOnly *Ce3StreamBackendSpec' \
-  'zio/testOnly *Zio1StreamBackendSpec' \
-  'zio2/testOnly *Zio2StreamBackendSpec'
+  'ce3/testOnly *Ce3StreamBackendSpec *StreamLifecycleSpec' \
+  'zio/testOnly *Zio1StreamBackendSpec *StreamLifecycleSpec' \
+  'zio2/testOnly *Zio2StreamBackendSpec *StreamLifecycleSpec'
 ```
 
 The [current stress fixtures](../misc/stream-ownership-probes/revision-5/README.md)

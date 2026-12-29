@@ -8,11 +8,16 @@ questions being tested.
 
 ## Current implementation
 
+The [queue admission experiment](queue-admission/README.md) compares
+permission orders under independent and shared stops. The [revision 7
+proposal](../../docs/stream-merge-cancellation-proposal.md#what-changed-in-revision-7)
+explains the next steps.
+
 The [readiness probes](readiness-0470c6e8/README.md) reproduce the
 transfer, Future, queue and hub cases that prompted
-[revision 6](../../docs/stream-merge-cancellation-proposal.md#what-changed-in-revision-6).
-They run against the private revision 5 code and include separate
-diagnostic patches.
+[revision 6](https://github.com/natural-transformation/spoonbill/blob/bc752464d5ba760c4153a6bb2fd944df332a533d/docs/stream-merge-cancellation-proposal.md#what-changed-in-revision-6).
+The guide distinguishes the original failures from current results.
+Apply the diagnostic patches only to the baseline named there.
 
 See [revision 5](revision-5/README.md) for generated Future programs, file
 descriptors, deep joins and comparative elapsed time. The

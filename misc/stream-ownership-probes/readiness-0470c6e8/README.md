@@ -7,10 +7,19 @@ interpreter. The six recommendations have corresponding decisions in that versio
 The following probes exercise its actual code. The first three cases can hang a
 transfer, release a handle while work is still using it or deliver a value after
 owner withdrawal. The fourth concerns memory retained by a long-lived page.
-The [revision 6 proposal](../../../docs/stream-merge-cancellation-proposal.md#what-changed-in-revision-6)
-describes the intended changes.
+The [revision 6 proposal](https://github.com/natural-transformation/spoonbill/blob/bc752464d5ba760c4153a6bb2fd944df332a533d/docs/stream-merge-cancellation-proposal.md#what-changed-in-revision-6)
+describes the first proposed changes. [Revision 7](../../../docs/stream-merge-cancellation-proposal.md#what-changed-in-revision-7)
+distinguishes the changes in the updated PR from the remaining work.
 
 ## Reproduce
+
+The table below records the original head. On the updated PR the two
+physical-exit observations are now `false`. A read can succeed if there
+is no further check after it starts. The legacy copy example, owner
+stop on the queue and hub retention are still negative controls.
+To repeat the original experiment, run the command in the
+[reviewed revision 6 checkout](https://github.com/natural-transformation/spoonbill/blob/bc752464d5ba760c4153a6bb2fd944df332a533d/misc/stream-ownership-probes/readiness-0470c6e8/README.md)
+at `bc752464`, which has the same implementation as `0470c6e8`.
 
 From the repository root, run [the Future checks](Readiness.scala) and the existing
 scoped suites. Add `native` to run the Cats Effect 3, ZIO 1 and ZIO 2 checks too.
@@ -38,7 +47,7 @@ of `issuerDone` and `receiverDone` can vary with scheduling.
 
 [The example](../../../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamApi.scala#L221)
 opens the input and brackets the sink as siblings. Revocation reaches
-[the input traversal](../../../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamEngine.scala#L487).
+[the input traversal](https://github.com/natural-transformation/spoonbill/blob/0470c6e8b715ed629e59c3ae945dd318d733d43a/modules/effect/src/main/scala/spoonbill/effect/scoped/StreamEngine.scala#L487).
 The traversal holds the input while waiting for the write. The sink's bracket
 does not interrupt the writer until the traversal returns. The test writer
 can wake immediately on interrupt. The same writer wakes when the receiving
@@ -61,7 +70,7 @@ late writer exit after interrupt, and simultaneous write and close failures.
 The [selected Future instance](../../../modules/effect/src/main/scala/spoonbill/effect/Effect.scala)
 supports continuation hooks that throw. Its default `delayAsync` flattens
 `delay(task)` with `flatMap(identity)`. A strict task can already have started
-when the hook on that flatten fails. The [interpreter](../../../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamEngine.scala#L653)
+when the hook on that flatten fails. The [interpreter](https://github.com/natural-transformation/spoonbill/blob/0470c6e8b715ed629e59c3ae945dd318d733d43a/modules/effect/src/main/scala/spoonbill/effect/scoped/StreamEngine.scala#L653)
 then receives an exit while the original Future is still pending. The probe
 samples that original Future inside `close()`.
 
@@ -95,7 +104,7 @@ The trial checks one ordering and does not establish all these races.
 
 ### 4. A terminal hub needs a retirement rule
 
-[Opening a hub](../../../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamEngine.scala#L521)
+[Opening a hub](https://github.com/natural-transformation/spoonbill/blob/0470c6e8b715ed629e59c3ae945dd318d733d43a/modules/effect/src/main/scala/spoonbill/effect/scoped/StreamEngine.scala#L521)
 creates a producer scope. Its upstream cursor can finish while the producer
 scope stays linked until page shutdown. The count measures retained child
 links. It says nothing about open file descriptors. Let the router decide
@@ -105,11 +114,13 @@ preserve the ability to subscribe later.
 
 ## Native delivery
 
-[Matrix](native/Matrix.scala) checks six plan shapes under `open` and `use`,
+[Matrix](https://github.com/natural-transformation/spoonbill/blob/bc752464d5ba760c4153a6bb2fd944df332a533d/misc/stream-ownership-probes/readiness-0470c6e8/native/Matrix.scala) checks six plan shapes under `open` and `use`,
 including stop, failure after deposit, read and step failures and a separate
 cleanup error. Check for 216 cases per adapter and no mismatch lines.
-[NativeGate](native/NativeGate.scala) isolates withdrawal before acceptance
-and interruption after it. All 648 cases and 48 gates passed. An early
+[NativeGate](https://github.com/natural-transformation/spoonbill/blob/bc752464d5ba760c4153a6bb2fd944df332a533d/misc/stream-ownership-probes/readiness-0470c6e8/native/NativeGate.scala) isolates withdrawal before acceptance
+and interruption after it. The [native contract suites](../../../modules/effect/src/test/scala/spoonbill/effect/scoped/NativeStreamContract.scala)
+now exercise both controls in the regular test build. All 648 cases
+and 48 gates passed. An early
 control that failed to forward the native `guarantee` lost reports before
 acceptance. The corrected wrapper preserves that existing effect contract.
 
@@ -124,10 +135,10 @@ owned by the exchange, independent of a cancelable caller's continuation.
 
 ## Trying the controls
 
-The three diffs are independent experiments based on `0470c6e8`. Each
+The copy, fence and physical-read trials use `0470c6e8`. Each
 was compiled against that checkout in a separate temporary directory.
-Test one at a time in a disposable checkout with this probe directory
-copied into it. For example, to isolate the transfer change, run
+Test one at a time in a disposable checkout of `bc752464` with its
+original runner. For example, to isolate the transfer change, run
 
 ```sh
 probe=misc/stream-ownership-probes/readiness-0470c6e8
@@ -140,3 +151,24 @@ No patch here has been qualified for public use. These checks cover the
 scoped interpreter and synthetic resources. Browser transfers, real sockets,
 abandonment before the first body pull and connection reuse still need
 end-to-end tests once the ownership contracts are settled.
+
+## Supplemental controls
+
+[controls.sh](controls.sh) uses a fresh temporary build at `bc752464`.
+That commit contains the original implementation and readiness fixtures.
+The argument controls the number of cases per native runtime. Use 100
+for a smoke test or 18,000 for the size of the original sample.
+
+```sh
+nix develop --no-write-lock-file --command bash misc/stream-ownership-probes/readiness-0470c6e8/controls.sh 100
+```
+
+1. [BusyWorker](BusyWorker.scala) holds the only cleanup worker. The
+   original queue still accepts 42 after its owner has stopped.
+2. [Removing one suspension](read-only.diff) leaves both early closes
+   observable. The script checks the original read and step Futures.
+3. [Temporary tracing](trace.diff) marks publication, acceptance and
+   withdrawal for each injected exception. Inspect any trace printed
+   with `failedExit=true`. These races depend on scheduling. The
+   script imposes no minimum count. This diagnostic keeps strong
+   references for one process and must stay outside the normal build.
