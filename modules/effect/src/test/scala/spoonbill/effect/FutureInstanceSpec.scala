@@ -106,6 +106,7 @@ class FutureInstanceSpec extends AnyFlatSpec with Matchers {
     val effect  = Effect.future(Effect.FutureInstrumentation(continuation = Some(() => throw failure)))
     var entered = false
     await(effect.delay { entered = true }.failed) should be theSameInstanceAs failure
+    await(effect.delayAsync { entered = true; Future.unit }.failed) should be theSameInstanceAs failure
     await(effect.map(Future.unit)(_ => entered = true).failed) should be theSameInstanceAs failure
     await(
       effect
@@ -115,6 +116,20 @@ class FutureInstanceSpec extends AnyFlatSpec with Matchers {
         .failed
     ) should be theSameInstanceAs failure
     entered shouldBe false
+  }
+
+  it should "keep observing work that has passed the delayAsync check" in {
+    val work    = Promise[Int]()
+    val failure = new IllegalStateException("work failed")
+    var started = false
+    val effect  = Effect.future(Effect.FutureInstrumentation(continuation = Some { () =>
+      if (started) throw new IllegalStateException("second check")
+    }))
+    val result = effect.delayAsync { started = true; work.future }
+    started shouldBe true
+    result.isCompleted shouldBe false
+    work.failure(failure)
+    await(result.failed) should be theSameInstanceAs failure
   }
 
   "Built-in Future primitives" should "retain Future failure normalization for both factory choices" in {
@@ -227,7 +242,7 @@ class FutureInstanceSpec extends AnyFlatSpec with Matchers {
       events += "callback"
       ()
     }
-    events.toList shouldBe List("hook", "step", "hook", "callback")
+    events.toList shouldBe List("hook", "step", "callback")
 
     final class Custom extends Effect[Future] {
       export Effect.futureEffect.{

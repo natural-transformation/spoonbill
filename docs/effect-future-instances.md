@@ -45,8 +45,9 @@ does not join it. The hooks have these execution contracts:
   Throwing can fail `start` after the child has already been dispatched.
 - `continuation`, when supplied, runs before delayed bodies and `map`/`flatMap`
   callbacks on their executing thread. Its exceptions follow those operations'
-  failure handling. It is not an interception point for every internal stream
-  notification.
+  failure handling. For `delayAsync`, the hook runs once before the body.
+  A throw prevents the work from starting. Once the body returns a Future,
+  `delayAsync` follows that Future through completion.
 
 These are synchronous instrumentation hooks, not isolated passive logging.
 The factory chooses the implementation with continuation checks once during
@@ -80,6 +81,12 @@ given custom: Effect[Future] = new Effect[Future] {
 stream interpreter calls the custom operations; it does not inherit the built-in
 fast path. The delegate must be initialized before constructing the wrapper,
 because `Effect` initializes its cached empty result through `pure`.
+
+If a custom Future instance checks continuations, override `delayAsync` so
+a check cannot fail between starting work and observing its result. For
+example, delegate `delayAsync` to an instrumented built-in instance. The
+default implementation uses your `flatMap` to flatten the Future after the
+body has run.
 
 `Stream.foreach`, `fold` and `foldAsync` bind each pull with your `flatMap`
 and schedule the next Future turn through your `fork`. **Run the task on
