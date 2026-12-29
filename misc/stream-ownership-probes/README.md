@@ -11,7 +11,9 @@ questions being tested.
 The [queue admission experiment](queue-admission/README.md) compares
 permission orders under independent and shared stops. The [revision 7
 proposal](../../docs/stream-merge-cancellation-proposal.md#what-changed-in-revision-7)
-explains the next steps.
+describes the current ownership rules. The [transfer check](transfer/README.md)
+measures repeated copies on a long-lived page with a fast and a delayed
+destination.
 
 The [readiness probes](readiness-0470c6e8/README.md) reproduce the
 transfer, Future, queue and hub cases that prompted

@@ -1,6 +1,6 @@
 # Is revision 5 ready for the full migration?
 
-**Hold the migration.** The third review tested revision 4 and its proposed repairs.
+**Historical baseline and current regression checks.** The third review tested revision 4 and its proposed repairs.
 [PR 163](https://github.com/natural-transformation/spoonbill/pull/163) at
 `0470c6e8` already contains the [revision 5](https://github.com/natural-transformation/spoonbill/blob/0470c6e8b715ed629e59c3ae945dd318d733d43a/docs/stream-merge-cancellation-proposal.md)
 interpreter. The six recommendations have corresponding decisions in that version.
@@ -15,8 +15,9 @@ distinguishes the changes in the updated PR from the remaining work.
 
 The table below records the original head. On the updated PR the two
 physical-exit observations are now `false`. A read can succeed if there
-is no further check after it starts. The legacy copy example, owner
-stop on the queue and hub retention are still negative controls.
+is no further check after it starts. The updated example uses one
+transfer. Both stops wake the writer without rescue, the stopped queue
+refuses the offer and the 200 completed hubs leave no producer links.
 To repeat the original experiment, run the command in the
 [reviewed revision 6 checkout](https://github.com/natural-transformation/spoonbill/blob/bc752464d5ba760c4153a6bb2fd944df332a533d/misc/stream-ownership-probes/readiness-0470c6e8/README.md)
 at `bc752464`, which has the same implementation as `0470c6e8`.
@@ -34,6 +35,12 @@ even if sbt exits successfully. The one-second waits bound the observation perio
 The fixture then unblocks the operation and checks completion. Immediate snapshots
 of `issuerDone` and `receiverDone` can vary with scheduling.
 
+The final line measures retention while keeping the page and handles
+reachable. In a local run 20 live offers held all 20 payloads. Spent
+offers, exhausted cursors and finished uses each retained zero of 20.
+GC timing is diagnostic. The checks separately require 80 closes,
+repeated EOF, refused second claims and no retained completed children.
+
 | Case on `0470c6e8` | Observation | Expected after correction |
 | --- | --- | --- |
 | Stop the receiving page during a blocked write | Writer interrupted, no rescue needed | Same |
@@ -45,7 +52,7 @@ of `issuerDone` and `receiverDone` can vary with scheduling.
 
 ### 1. One transfer must own both ends
 
-[The example](../../../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamApi.scala#L221)
+[The example](https://github.com/natural-transformation/spoonbill/blob/0470c6e8b715ed629e59c3ae945dd318d733d43a/modules/effect/src/main/scala/spoonbill/effect/scoped/StreamApi.scala#L221)
 opens the input and brackets the sink as siblings. Revocation reaches
 [the input traversal](https://github.com/natural-transformation/spoonbill/blob/0470c6e8b715ed629e59c3ae945dd318d733d43a/modules/effect/src/main/scala/spoonbill/effect/scoped/StreamEngine.scala#L487).
 The traversal holds the input while waiting for the write. The sink's bracket
@@ -67,7 +74,7 @@ late writer exit after interrupt, and simultaneous write and close failures.
 
 ### 2. A failed wrapper can finish before the work it started
 
-The [selected Future instance](../../../modules/effect/src/main/scala/spoonbill/effect/Effect.scala)
+The [original Future instance](https://github.com/natural-transformation/spoonbill/blob/0470c6e8b715ed629e59c3ae945dd318d733d43a/modules/effect/src/main/scala/spoonbill/effect/Effect.scala)
 supports continuation hooks that throw. Its default `delayAsync` flattens
 `delay(task)` with `flatMap(identity)`. A strict task can already have started
 when the hook on that flatten fails. The [interpreter](https://github.com/natural-transformation/spoonbill/blob/0470c6e8b715ed629e59c3ae945dd318d733d43a/modules/effect/src/main/scala/spoonbill/effect/scoped/StreamEngine.scala#L653)
@@ -87,7 +94,7 @@ The effect still owns user-visible failure and instrumentation semantics.
 
 ### 3. Queue admission needs the producer's owner
 
-[The queue](../../../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamQueue.scala#L25)
+[The queue](https://github.com/natural-transformation/spoonbill/blob/0470c6e8b715ed629e59c3ae945dd318d733d43a/modules/effect/src/main/scala/spoonbill/effect/scoped/StreamQueue.scala#L25)
 checks the reader's permission and its own FIFO state. It learns that the
 producer's owner stopped when asynchronous cleanup reaches it. The probe
 delays cleanup after an independent reader has started, waits for the owner

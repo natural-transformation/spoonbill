@@ -1,5 +1,6 @@
 package spoonbill.effect.scoped
 
+import java.lang.ref.{Reference, WeakReference}
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
@@ -43,10 +44,13 @@ object Readiness {
       _.interrupt(),
       _.close()
     )
-    val sink = Resource[Future, Int => Future[Unit]](
+    val sink = Resource[Future, Sink[Future, Int]](
       _.acquire({
         sinkOpens.incrementAndGet()
-        Future.successful(_ => { writeStarted.trySuccess(()); wakeWriter.future })
+        Future.successful(new Sink[Future, Int] {
+          def write(value: Int): Future[Unit] = { writeStarted.trySuccess(()); wakeWriter.future }
+          def finish(): Future[Unit] = Future.failed(new AssertionError("finish after stop"))
+        })
       })(_ => Future.unit),
       _ => {
         wakeWriter.tryFailure(new StreamCanceled)
@@ -71,12 +75,13 @@ object Readiness {
     val stop = if (stopPage) "receiver" else "issuer"
     try {
       await(writeStarted.future)
-      require(await(Example.copy(page, token, sink).failed).isInstanceOf[IllegalStateException])
+      require(await(Example.copy(page, token, sink).failed).getClass == classOf[IllegalStateException])
       require(sinkOpens.get() == 1, "second destination opened for a spent claim")
       await((if (stopPage) page else owner).requestStop())
       leaveIssuer.success(())
       await(readerStopped.future)
       val interrupted = within(writerStopped.future)
+      require(interrupted && wakeWriter.isCompleted, s"writer stranded on $stop stop")
       println(
         s"copy stop=$stop writerInterrupted=$interrupted issuerDone=${issuer.isCompleted} " +
           s"receiverDone=${destination.isCompleted} rescueRequired=${!wakeWriter.isCompleted}"
@@ -157,7 +162,9 @@ object Readiness {
       leave.trySuccess(())
     }
     require(await(owner.failed).isInstanceOf[StreamCanceled])
-    println(s"queue acceptedAfterOwnerStop=$accepted reader=${Try(await(reader))}")
+    val result = Try(await(reader))
+    require(!accepted && result.failed.toOption.exists(_.isInstanceOf[StreamCanceled]))
+    println(s"queue acceptedAfterOwnerStop=$accepted reader=$result")
   }
 
   private def hubs(): Unit = {
@@ -171,8 +178,73 @@ object Readiness {
         val hub = await(scope.hub(Stream.Values[Future, Int](Vector(1)), Capacity.from(4).get))
         require(await(hub.subscribe.fold(0)(_ + _)) == 1)
       }
-      println(s"hubs exhausted=200 remainingChildren=${scope.activeChildren}")
+      val remaining = scope.activeChildren
+      println(s"hubs exhausted=200 remainingChildren=$remaining")
     } finally { leave.trySuccess(()); await(page) }
+  }
+
+  // Keep the tokens strongly reachable, including a live positive control.
+  // Collection depends on the VM. The counts supplement the release checks.
+  private def retention(): Unit = {
+    val ready = Promise[Scope[Future]]()
+    val leave = Promise[Unit]()
+    val page = StreamRuntime.future(Effect.futureEffect).scoped { scope =>
+      ready.success(scope)
+      leave.future
+    }
+    val scope = await(ready.future)
+    val closed = new AtomicInteger
+    def input() = {
+      val payload = new Array[Byte](1024 * 1024)
+      val in = new Input[Future, Int] {
+        private val data = payload
+        private var first = true
+        def read() = {
+          val result = Option.when(first)(data.length)
+          first = false
+          Future.successful(result)
+        }
+        def interrupt() = Future.unit
+        def close() = { closed.incrementAndGet(); Future.unit }
+      }
+      new WeakReference(payload) -> Resource[Future, Input[Future, Int]](
+        _.acquire(Future.successful(in))(_.close()), _.interrupt(), _.close()
+      )
+    }
+    try {
+      val offers = List.fill(20) {
+        val (ref, resource) = input()
+        val token = await(scope.offer(resource))
+        require(await(scope.use(token.stream)(_.fold(0)(_ + _))) == 1024 * 1024)
+        ref -> token
+      }
+      val cursors = List.fill(20) {
+        val (ref, resource) = input()
+        val cursor = await(scope.open(Stream.Source(resource)))
+        require(await(cursor.fold(0)(_ + _)) == 1024 * 1024)
+        ref -> cursor
+      }
+      val gone = List.fill(20) {
+        val (ref, resource) = input()
+        await(scope.use(Stream.Source(resource))(_.pull()))
+        ref
+      }
+      require(closed.get() == 60 && scope.activeChildren == 0)
+      val live = List.fill(20) {
+        val (ref, resource) = input()
+        ref -> await(scope.offer(resource))
+      }
+      for (_ <- 1 to 5) { System.gc(); Thread.sleep(20) }
+      def count(refs: List[WeakReference[Array[Byte]]]) = refs.count(_.get() != null)
+      println(s"payloads live=${count(live.map(_._1))} spent=${count(offers.map(_._1))} " +
+        s"exhausted=${count(cursors.map(_._1))} released=${count(gone)}")
+      offers.foreach { case (_, token) =>
+        require(await(scope.open(token.stream).failed).getClass == classOf[IllegalStateException])
+      }
+      cursors.foreach { case (_, cursor) => require(await(cursor.pull()).isEmpty) }
+      Reference.reachabilityFence(live)
+    } finally { leave.trySuccess(()); await(page) }
+    require(closed.get() == 80)
   }
 
   def main(args: Array[String]): Unit = {
@@ -182,5 +254,6 @@ object Readiness {
     physical(step = true)
     queue()
     hubs()
+    retention()
   }
 }
