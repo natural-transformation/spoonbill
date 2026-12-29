@@ -10,6 +10,11 @@
 
 ### Fixes
 
+- **A throwing Future hook could let two callers use one pooled resource.**
+  With `Effect.future` continuation checks enabled, `delayAsync` now checks
+  once before starting work. A second check could previously fail the result
+  while the work was still running, causing `AsyncResourcePool.use` to
+  return the resource too early. See the [hook contract](docs/effect-future-instances.md).
 - **A page could stop updating while a Future handler worked through a list.**
   When the handler chained transitions on `ExecutionContext.parasitic`,
   ready renders could wait until the last step and the next click could

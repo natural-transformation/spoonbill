@@ -304,6 +304,11 @@ object Effect {
       super.flatMap(m) { value =>
         observe(); f(value)
       }
+
+    // Check before starting the body. A second check while flattening
+    // could fail the result and leave the started Future unobserved.
+    override def delayAsync[A](value: => Future[A]): Future[A] =
+      super.flatMap(delay(value))(identity)
   }
 
   private[effect] object BuiltinFutureEffect {
