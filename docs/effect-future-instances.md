@@ -54,6 +54,16 @@ The factory chooses the implementation with continuation checks once during
 construction. Instances without those checks retain the ordinary per-item
 `delay`, `map` and `flatMap` bodies.
 
+### Pool ownership
+
+`AsyncResourcePool` can check entry to `use`, the factory and the user's
+callback. Once a resource is allocated, pool bookkeeping must finish even
+when a check rejects the callback. Publication of a loan, its return and
+retirement run without built-in continuation checks. The pool preserves
+startup hooks and uses custom and native effect instances unchanged.
+A clock or close function supplied by the caller can still run its own
+checks. See the [fault injection results](future-pool-review-guide.md).
+
 ## Custom semantics through composition
 
 A custom instance supplies its own operations and delegates the rest. For
