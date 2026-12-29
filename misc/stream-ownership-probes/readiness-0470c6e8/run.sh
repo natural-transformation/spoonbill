@@ -9,8 +9,7 @@ commands=(
 )
 if [[ ${1:-} == native ]]; then
   for module in ce3 zio zio2; do
-    commands+=("set $module / Test / unmanagedSources ++= Seq(\"Matrix\", \"NativeGate\", \"$module\").map(n => file(\"$probe/native/\" + n + \".scala\").getCanonicalFile)")
-    commands+=("$module/Test/runMain spoonbill.effect.scoped.NativeChecks")
+    commands+=("$module/testOnly *StreamLifecycleSpec")
   done
 fi
 sbt --batch --supershell=false -Dsbt.server.autostart=false "${commands[@]}"
