@@ -1,0 +1,216 @@
+package spoonbill.effect.proposal
+
+import java.nio.file.Path
+import java.util.concurrent.CancellationException
+import spoonbill.effect.Effect
+
+/** Number of simultaneous child slots. */
+opaque type Width = Int
+object Width {
+  val one: Width = 1
+  def from(n: Int): Option[Width] = Option.when(n > 0)(n)
+  extension (width: Width) def value: Int = width
+}
+
+/** Number of queued values, per receiver for a hub. */
+opaque type Capacity = Int
+object Capacity {
+  def from(n: Int): Option[Capacity] = Option.when(n > 0)(n)
+  extension (capacity: Capacity) def value: Int = capacity
+}
+
+/** An explicit stop observed through the error channel. Native interruption
+  * remains native. Only natural EOF returns None.
+  */
+final class StreamCanceled extends CancellationException("Stream traversal stopped")
+
+/** A description has no read position. Opening a description can fail,
+  * including when another traversal already claimed a one-shot offer.
+  */
+sealed trait Stream[F[_], A] {
+  final def map[B](f: A => B): Stream[F, B] = Stream.Transform(this, f)
+  final def evalMap[B](f: A => F[B]): Stream[F, B] = Stream.Evaluate(this, f)
+  final def evalMapScoped[B](f: (Scope[F], A) => F[B]): Stream[F, B] = Stream.EvaluateScoped(this, f)
+  final def ++(later: => Stream[F, A]): Stream[F, A] = Stream.Append(this, () => later)
+  final def interleaveMap[B](width: Width)(child: A => Stream[F, B]): Stream[F, B] =
+    Stream.Interleave(this, width, child)
+  final def flatMap[B](child: A => Stream[F, B]): Stream[F, B] =
+    interleaveMap(Width.one)(child)
+
+  /** These operations start roots. Within an existing scope use scope.use. */
+  final def use[R](consume: Cursor[F, A] => F[R])(using run: StreamRuntime[F]): F[R] =
+    run.scoped(_.use(this)(consume))
+  final def fold[R](initial: R)(step: (R, A) => R)(using StreamRuntime[F]): F[R] =
+    use(_.fold(initial)(step))
+  final def foreach(consume: A => F[Unit])(using StreamRuntime[F]): F[Unit] =
+    use(_.foreach(consume))
+}
+
+object Stream {
+  final case class Values[F[_], A](values: Vector[A]) extends Stream[F, A]
+  final case class Lines[F[_]](path: Path) extends Stream[F, String]
+  final case class Source[F[_], A](input: Resource[F, Input[F, A]]) extends Stream[F, A]
+  final case class Claim[F[_], A](offer: OneShot[F, A]) extends Stream[F, A]
+  final case class Dequeue[F[_], A](queue: Queue[F, A]) extends Stream[F, A]
+  final case class Subscription[F[_], A](producer: Hub[F, A]) extends Stream[F, A]
+  final case class Transform[F[_], A, B](input: Stream[F, A], f: A => B) extends Stream[F, B]
+  final case class Evaluate[F[_], A, B](input: Stream[F, A], f: A => F[B]) extends Stream[F, B]
+  final case class EvaluateScoped[F[_], A, B](input: Stream[F, A], f: (Scope[F], A) => F[B]) extends Stream[F, B]
+  final case class Append[F[_], A](first: Stream[F, A], later: () => Stream[F, A]) extends Stream[F, A]
+  final case class Interleave[F[_], A, B](input: Stream[F, A], width: Width, child: A => Stream[F, B])
+      extends Stream[F, B]
+  final case class Using[F[_], R, A](resource: Resource[F, R], plan: R => Stream[F, A]) extends Stream[F, A]
+
+  /** The enclosed traversal drains before the enclosing resource closes. */
+  def using[F[_], R, A](resource: Resource[F, R])(plan: R => Stream[F, A]): Stream[F, A] =
+    Using(resource, plan)
+
+  def resource[F[_], A](open: Opening[F, Input[F, A]] => F[Unit]): Stream[F, A] =
+    Source(Resource(open, _.interrupt(), _.close()))
+}
+
+/** A read settles only when its work has left the resource. Interrupt
+  * withdraws a waiter or signals a running read. Close confirms release.
+  */
+trait Input[F[_], A] {
+  def read(): F[Option[A]]
+  def interrupt(): F[Unit]
+  def close(): F[Unit]
+}
+
+/** Register a stop signal before waiting. A successful acquire puts the
+  * handle in the reservation's provisional custody. The interpreter can
+  * publish it only after open succeeds with exactly one such handoff.
+  */
+sealed trait Opening[F[_], A] {
+  def onStop(signal: => F[Unit]): F[Unit]
+  def acquire(create: => F[A])(rollback: A => F[Unit]): F[Unit]
+}
+
+/** Before handoff, partial construction belongs to the producer. After
+  * handoff the scope owes release, even if open then fails or is stopped.
+  */
+final case class Resource[F[_], A](
+  open: Opening[F, A] => F[Unit],
+  interrupt: A => F[Unit],
+  close: A => F[Unit]
+)
+
+/** A read capability within one scope. It has no release authority. */
+sealed trait Cursor[F[_], A] {
+  def pull(): F[Option[A]]
+  def fold[R](initial: R)(step: (R, A) => R): F[R]
+  def foreach(consume: A => F[Unit]): F[Unit]
+}
+
+/** Each scoped, use or useResource call owns an isolated child. The parent
+  * can stop it and waits for its exit. Its result goes to the caller.
+  */
+sealed trait Scope[F[_]] {
+  val runtime: StreamRuntime[F]
+  final def effect: Effect[F] = runtime.effect
+  def scoped[R](consume: Scope[F] => F[R]): F[R]
+  def use[A, R](stream: Stream[F, A])(consume: Cursor[F, A] => F[R]): F[R]
+  def useResource[A, R](resource: Resource[F, A])(consume: A => F[R]): F[R]
+  def open[A](stream: Stream[F, A]): F[Cursor[F, A]]
+  def offer[A](input: Resource[F, Input[F, A]]): F[OneShot[F, A]]
+  def queue[A](capacity: Capacity): F[Queue[F, A]]
+  def hub[A](source: Stream[F, A], capacity: Capacity): F[Hub[F, A]]
+  def requestStop(): F[Unit]
+  def awaitReleased(): F[Unit]
+}
+
+object Scope {
+  def scoped[F[_], R](consume: Scope[F] => F[R])(using run: StreamRuntime[F]): F[R] =
+    run.scoped(consume)
+}
+
+/** A queue take commits with its reader's turn. The owner ends the queue. */
+sealed trait Queue[F[_], A] {
+  def offer(value: A): F[Boolean]
+  def stop(): F[Unit]
+  final def stream: Stream[F, A] = Stream.Dequeue(this)
+}
+
+/** The producer scope owns upstream. Each opening registers its own lane. */
+sealed trait Hub[F[_], A] {
+  final def subscribe: Stream[F, A] = Stream.Subscription(this)
+}
+
+/** The offering scope owns the input until a receiving scope claims it.
+  * Every description referring to the offer competes for the same claim.
+  */
+sealed trait OneShot[F[_], A] {
+  final def stream: Stream[F, A] = Stream.Claim(this)
+}
+
+/** A backend reports the worker's actual exit independently of the answer.
+  * Rejection means the worker provably never entered.
+  */
+enum TaskExit {
+  case Completed, Canceled
+  case Failed(error: Throwable)
+  case Rejected(error: Throwable)
+}
+
+/** The backend supplies native operations for the exact selected effect.
+  * It must preserve caller context and support interruption when available.
+  */
+abstract class StreamBackend[F[_]](val effect: Effect[F]) {
+  /** Run deferred work while observing a detachable answer. An early answer
+    * requests interruption. Report exit once, even on rejection or a defect.
+    * A normal exit can precede an answer that depends on resource release.
+    */
+  def run[A](task: => F[Unit], answer: => F[A])(exited: TaskExit => Unit): F[A]
+
+  /** Protect only the bounded transfer. Once create produces a value,
+    * commit it synchronously to the reservation or complete rollback.
+    * The interpreter supplies a total callback that accepts late handles.
+    */
+  def handoff[A](create: => F[A])(commit: A => Unit, rollback: A => F[Unit]): F[Unit]
+}
+
+/** Signature of the shared interpreter. These internal bases allow core
+  * implementations in other files while keeping live handles sealed.
+  */
+abstract class StreamInterpreter private[proposal] () {
+  protected abstract class LiveScope[F[_]] extends Scope[F]
+  protected abstract class LiveCursor[F[_], A] extends Cursor[F, A]
+  protected abstract class Reservation[F[_], A] extends Opening[F, A]
+  protected abstract class LiveOffer[F[_], A] extends OneShot[F, A]
+  protected abstract class LiveQueue[F[_], A] extends Queue[F, A]
+  protected abstract class LiveHub[F[_], A] extends Hub[F, A]
+
+  private[proposal] def scoped[F[_], R](runtime: StreamRuntime[F])(consume: Scope[F] => F[R]): F[R]
+  final def bind[F[_]](backend: StreamBackend[F]): StreamRuntime[F] = new StreamRuntime(backend, this)
+}
+
+/** The only execution evidence required at a call site. */
+final class StreamRuntime[F[_]] private[proposal] (val backend: StreamBackend[F], core: StreamInterpreter) {
+  val effect: Effect[F] = backend.effect
+  def scoped[R](consume: Scope[F] => F[R]): F[R] = core.scoped(this)(consume)
+}
+
+final class Files[F[_]] {
+  def lines(path: Path): Stream[F, String] = Stream.Lines(path)
+}
+
+object Example {
+  def count[F[_]: StreamRuntime](files: Files[F], paths: Stream[F, Path]): F[Long] =
+    paths.flatMap(files.lines).fold(0L)((n, _) => n + 1)
+
+  def report[F[_], Session, Row](
+    session: Resource[F, Session],
+    rows: Session => Stream[F, Row],
+    details: (Session, Row) => Stream[F, String]
+  ): Stream[F, String] =
+    Stream.using(session)(db => rows(db).flatMap(row => details(db, row)))
+
+  // Claim the upload before opening the destination in a nested bracket.
+  def copy[F[_], A](scope: Scope[F], source: OneShot[F, A], sink: Resource[F, A => F[Unit]]): F[Unit] =
+    scope.scoped { child =>
+      child.effect.flatMap(child.open(source.stream)) { input =>
+        child.useResource(sink)(write => input.foreach(write))
+      }
+    }
+}

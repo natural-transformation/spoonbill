@@ -1,0 +1,23 @@
+--- a/ScopeMachine.scala
++++ b/ScopeMachine.scala
+@@ -75,11 +75,6 @@
+
+   def accepting(state: State): Boolean = state match {
+     case a: Active => a.phase == Open
+-    case _         => false
+-  }
+-
+-  def canAcquire(state: State, id: Id): Boolean = state match {
+-    case a: Active => a.phase == Open && a.members.get(id).contains(Opening)
+     case _         => false
+   }
+
+@@ -170,7 +165,7 @@
+   private def update(a: Active, id: Id, phase: Member): Active = a.copy(members = a.members.updated(id, phase))
+   private def ignored(state: State, event: Event): Decision = event match {
+     case Reserve | Enter(_) | LinkChild(_) => (state, Set(Refuse))
+-    case _                                => (state, Set.empty)
++    case _                  => (state, Set.empty)
+   }
+   private def reportFailure(exit: Exit): Set[Command] = exit match {
+     case Exit.Failed(e) => Set(Report(e))

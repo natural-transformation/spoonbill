@@ -1,0 +1,11 @@
+--- a/ScopeMachine.scala
++++ b/ScopeMachine.scala
+@@ -215,7 +215,7 @@
+           case Stopping(_, _, pending) => pending
+           case Open                    => Set.empty[Id]
+         }
+-        val ready = touched.filter { id =>
++        val ready = a.members.keySet.filter { id =>
+           a.members.get(id).contains(Draining) && !signals(id) && !a.work.keysIterator.exists(_.uses(id))
+         }
+         val members = a.members ++ ready.iterator.map(_ -> Releasing)
