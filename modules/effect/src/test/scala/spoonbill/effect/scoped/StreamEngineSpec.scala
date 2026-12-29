@@ -155,6 +155,75 @@ final class StreamEngineSpec extends AnyFlatSpec with Matchers {
     input.closes.get() shouldBe 1
   }
 
+  "A nested scope" should "return its ticket when stopped before worker entry" in {
+    val armed = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val resume = Promise[Unit]()
+    val delegate = new FutureStreamBackend(Effect.futureEffect)
+    val backend = new StreamBackend[Future](delegate.effect) {
+      export delegate.{inline, handoff}
+      def run[A](body: => Future[Unit], answer: => Future[A])(exit: TaskExit => Unit): Future[A] =
+        if (armed.compareAndSet(true, false)) resume.future.flatMap(_ => delegate.run(body, answer)(exit))
+        else delegate.run(body, answer)(exit)
+    }
+    val owner = Promise[Scope[Future]]()
+    val leave = Promise[Unit]()
+    val page = StreamRuntime.bind(backend).scoped { scope =>
+      owner.success(scope)
+      leave.future
+    }
+    val root = await(owner.future)
+    val calls = new AtomicInteger
+    armed.set(true)
+    val child = root.scoped { _ => calls.incrementAndGet(); Future.unit }
+    try {
+      root.activeChildren shouldBe 1
+      await(root.requestStop())
+      leave.success(())
+      await(page.failed) shouldBe a[StreamCanceled]
+      root.activeChildren shouldBe 0
+    } finally {
+      leave.trySuccess(())
+      resume.trySuccess(())
+    }
+    await(child.failed) shouldBe a[StreamCanceled]
+    calls.get() shouldBe 0
+  }
+
+  it should "drain when stop races publication of a nested worker" in {
+    // Contend at the same admission boundary as the caller returning
+    // from the commit. This also covers a stop before dispatch begins.
+    val random = new scala.util.Random(1)
+    @volatile var active = Option.empty[Scope[Future]]
+    @volatile var running = true
+    def repeat(body: Scope[Future] => Any): Thread = {
+      val thread = new Thread(() => while (running) active.foreach(body))
+      thread.setDaemon(true)
+      thread.start()
+      thread
+    }
+    val workers = List(repeat(_.scoped(_ => Future.unit)), repeat(_.activeChildren))
+    try {
+      for (_ <- 1 to 20000) {
+        val leave = Promise[Unit]()
+        val ready = Promise[Scope[Future]]()
+        val done = Scope.scoped[Future, Unit] { page => ready.success(page); leave.future }
+        val page = await(ready.future)
+        active = Some(page)
+        val stopAt = System.nanoTime() + random.nextInt(5000)
+        while (System.nanoTime() < stopAt) Thread.onSpinWait()
+        await(page.requestStop())
+        active = None
+        leave.success(())
+        await(done.failed) shouldBe a[StreamCanceled]
+        page.activeChildren shouldBe 0
+      }
+    } finally {
+      running = false
+      workers.foreach(_.join(5000))
+      workers.exists(_.isAlive) shouldBe false
+    }
+  }
+
   "A session" should "outlive the step consuming its rows outside using" in {
     val order = new ConcurrentLinkedQueue[String]
     val gate = Promise[Unit]()

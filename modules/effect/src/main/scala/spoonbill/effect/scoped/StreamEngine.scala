@@ -61,7 +61,7 @@ private[scoped] final class StreamEngine(
       private val reply = Promise[A]()
       private var value = Option.empty[A]
 
-      def signal(event: TE)(using Batch): Boolean = {
+      private def signal(event: TE)(using Batch): Boolean = {
         val (next, commands) = TaskMachine.step(state, event)
         state = next
         commands.foreach {
@@ -79,7 +79,7 @@ private[scoped] final class StreamEngine(
 
       val stop: Action = b => { signal(TE.Stop)(using b); () }
 
-      def answer(a: A)(using Batch): Unit = {
+      private def answer(a: A)(using Batch): Unit = {
         value = Some(a)
         signal(TE.Answer(Exit.Completed))
         ()
@@ -292,6 +292,20 @@ private[scoped] final class StreamEngine(
         ()
       }
 
+      /** A stop can finish a job before its worker even starts. Capture
+        * the exact work ticket in the exit action before publishing its
+        * stop action. Neither action needs the caller to resume first.
+        */
+      def admitJob[A](after: Exit => Action)(using Batch): Option[Job[A]] =
+        decide(SE.Enter(Set.empty)).collectFirst { case SC.Run(work) =>
+          val job = new Job[A](this, exit => b => {
+            leave(work, Outcome(exit))(using b)
+            after(exit)(b)
+          })
+          attach(work, job.stop)
+          job
+        }
+
       /** Tickets for other scopes only hold their resources. Exactly one
         * operation owns cancellation and failure. Validate every dependency
         * under the same boundary before changing any of them.
@@ -324,23 +338,15 @@ private[scoped] final class StreamEngine(
         supervise(body)((answer, _) => result(answer.get))
 
       private def supervise[A, B](body: Scope[F] => F[A])(deliver: (Try[A], Outcome) => F[B]): F[B] = {
-        var ticket = Option.empty[Tickets]
-        val job = new Job[A](this, exit => b => {
-          given Batch = b
-          ticket.foreach(left(_, Outcome(exit)))
-          decide(SE.Finish(exit))
-          ()
-        })
         def drain = f.flatMap(driver.drive(completed.isCompleted))(_ => await(completed))
         f.guarantee(f.delayAsync {
-          ticket = gate.commit(enter(Map.empty, job.stop))
-          val run = if (ticket.isEmpty) f.fail[A](new StreamCanceled) else job.perform(application(body(this)), drive = true)
+          val job = gate.commit(admitJob[A](exit => b => { decide(SE.Finish(exit))(using b); () }))
+          val run = job.fold(f.fail[A](new StreamCanceled))(_.perform(application(body(this)), drive = true))
           f.flatMap(attempt(run))(r => f.flatMap(drain)(outcome => deliver(r, outcome)))
         })(f.delayAsync {
           gate.commit {
             delivery.event(DeliveryMachine.Event.Withdraw)
             stop()
-            job.signal(TE.Stop)
           }
           f.map(drain)(_ => ())
         })
@@ -929,20 +935,18 @@ private[scoped] final class StreamEngine(
         }
 
       private def execute[B](first: Demand, end: B)(read: Turn => F[B]): F[B] = f.delayAsync {
-        var ticket = Option.empty[Tickets]
-        val job = new Job[B](plan, exit => b => {
-          ticket.foreach(plan.left(_, Outcome(exit))(using b))
-        })
+        // This call can withdraw only until handoff. The job owns the
+        // work ticket independently through its actual exit.
+        var pending = Option.empty[Job[B]]
         // The enclosing bracket can close a handle used by this worker as
         // soon as we return. Stop the traversal and join it outside the lock.
         // Its caller is in the parent and is never part of this wait.
         def withdraw(): F[Unit] = f.delayAsync {
-          if (ticket.isEmpty) f.unit
+          if (pending.isEmpty) f.unit
           else {
             boundary.commit {
               plan.abandonResult()
               plan.stop()
-              job.signal(TE.Stop)
             }
             f.recover(plan.awaitReleased()) { case _ => () }
           }
@@ -955,7 +959,7 @@ private[scoped] final class StreamEngine(
             else if (cursor == ReaderState.Exhausted) PC.DeliverEnd(first)
             else move(PE.Begin(first, turn)) match {
               case PC.Read =>
-                ticket = plan.enter(Map.empty, job.stop)
+                pending = plan.admitJob[B](_ => nothing)
                 PC.Read
               case other => other
             }
@@ -964,13 +968,13 @@ private[scoped] final class StreamEngine(
             case PC.Busy => f.fail(new IllegalStateException("One read at a time"))
             case PC.DeliverEnd(_) => f.pure(end)
             case PC.Read =>
-              f.flatMap(attempt(job.perform(read(turn)))) { answer =>
+              f.flatMap(attempt(pending.get.perform(read(turn)))) { answer =>
                 // A manual pull stays pending through backend delivery.
                 // Only this turn can hand off the value and disarm withdrawal
                 // together. A loop delivers each step inside its worker.
                 val delivered = answer.isSuccess && boundary.commit {
                   if (cursor != ReaderState.Exhausted && move(PE.Value(turn)) == PC.Deliver(first)) {
-                    ticket = None
+                    pending = None
                     true
                   } else false
                 }
