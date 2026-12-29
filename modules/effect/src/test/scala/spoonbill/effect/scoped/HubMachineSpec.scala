@@ -2,7 +2,7 @@ package spoonbill.effect.scoped
 
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import spoonbill.effect.StreamRoutingMachine.{Lane, Pull}
+import spoonbill.effect.StreamRoutingMachine.{Lane, Phase, Pull, Reader}
 
 final class HubMachineSpec extends AnyFlatSpec with Matchers {
   import HubMachine.{Event, Release, State, initial, step}
@@ -70,5 +70,54 @@ final class HubMachineSpec extends AnyFlatSpec with Matchers {
     late.report shouldBe None
     step(late.state, Fail(new Exception("duplicate"))) shouldBe HubMachine.Decision(late.state)
     step(late.state, Exited(lane, pull, None)).report shouldBe Some(error)
+  }
+
+  "Producer credit and retirement" should "match a full scan through membership changes and terminal drainage" in {
+    val random = new scala.util.Random(1)
+    for (capacity <- List(1, 2, 8); terminal <- List(End, Fail(error), Stop)) {
+      val lanes = Vector.fill(32)(new Lane)
+      var state = initial[Int](Capacity.from(capacity).get)
+      def send(event: Event[Int]): Unit = {
+        state = step(state, event).state
+        val route = state.routing
+        val endpoints = route.lanes.values
+        val expectedRead = route.phase == Phase.Open && route.reader == Reader.Waiting &&
+          endpoints.exists(_.pulls.nonEmpty) && endpoints.forall(_.values.size < capacity)
+        val ended = route.phase == Phase.Ended || route.phase == Phase.Failed(error)
+        val expectedDrain = ended && state.inFlight.isEmpty && endpoints.forall(_.values.isEmpty)
+        val (next, answer) = HubMachine.credit(state)
+        answer.contains(true) shouldBe expectedRead
+        state.drained shouldBe expectedDrain
+        state = next
+      }
+      def consume(lane: Lane): Unit = {
+        val pull = new Pull
+        send(Read(lane, pull))
+        send(Exited(lane, pull, None))
+      }
+      lanes.foreach(lane => send(Attach(lane)))
+      val fast = lanes.head
+      for (n <- 1 to capacity) {
+        val pull = new Pull
+        send(Read(fast, pull))
+        send(Value(n))
+        send(Exited(fast, pull, None))
+      }
+      // One full lane still prevents filling a waiting pull. The last
+      // freed slot restores credit, including when a lane detaches.
+      val waiting = new Pull
+      send(Read(fast, waiting))
+      random.shuffle(lanes.tail).foreach { lane =>
+        if (random.nextBoolean()) consume(lane) else send(Detach(lane))
+      }
+      state.routing.reader shouldBe Reader.Reading
+      send(terminal)
+      send(Exited(fast, waiting, None))
+      random.shuffle(lanes).foreach { lane =>
+        while (state.routing.lanes.get(lane).exists(_.values.nonEmpty)) consume(lane)
+        send(Detach(lane))
+      }
+      state.drained shouldBe (terminal == End || terminal == Fail(error))
+    }
   }
 }

@@ -122,6 +122,31 @@ class StreamRoutingMachineSpec extends AnyFlatSpec with Matchers with ScalaCheck
     }
   }
 
+  "Lane counts" should "remain inseparable from their map and capacity" in {
+    assertDoesNotCompile("""
+      import spoonbill.effect.StreamRoutingMachine.*
+      def change(table: Lanes[Int]) = table.copy(full = 7)
+    """)
+    assertDoesNotCompile("""
+      import spoonbill.effect.StreamRoutingMachine.*
+      State[Int](Mode.Fanout, 1).copy(lanes = Map.empty)
+    """)
+  }
+
+  it should "restore credit after a deep buffer drains" in {
+    val lane = new Lane
+    val values = Vector.range(0, 1024)
+    val filled = values.foldLeft(add(State[Int](Mode.Buffered, values.size), lane)) { (state, n) =>
+      received(beginRead(state), n, None).state
+    }
+    canRead(filled) shouldBe false
+    val (after, drained) = drain(filled, lane)
+    drained shouldBe values
+    canRead(after) shouldBe true
+    after.buffered shouldBe 0
+    filled.lanes(lane).values shouldBe values
+  }
+
   "Partition failure" should "clear every queued rack, settle every waiting pull once and preserve one shared failure" in {
     val demanded = new Lane
     val queued   = new Lane
