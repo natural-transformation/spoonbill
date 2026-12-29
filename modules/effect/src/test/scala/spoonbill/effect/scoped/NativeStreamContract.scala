@@ -1,7 +1,7 @@
 package spoonbill.effect.scoped
 
 import java.nio.file.{Files as JavaFiles}
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
@@ -152,6 +152,37 @@ abstract class NativeStreamContract[F[_]](native: StreamBackend[F]) extends Tran
     } finally gate.trySuccess(())
     Await.ready(page, limit)
     assert(events.asScala.toList == List("created", "input closed", "bracket closed"))
+  }
+
+  "An interrupted read finishes registering before the handle closes" in {
+    val owner = Promise[Scope[F]]()
+    val entered, interrupted, gate, closed = new CountDownLatch(1)
+    val events = new ConcurrentLinkedQueue[String]
+    val input = new Input[F, Int] {
+      def read(): F[Option[Int]] = f.promise { _ =>
+        entered.countDown()
+        assert(gate.await(limit.toSeconds, TimeUnit.SECONDS))
+        events.add("registered")
+        ()
+      }
+      def interrupt(): F[Unit] = f.delay(interrupted.countDown())
+      def close(): F[Unit] = f.delay { events.add("closed"); closed.countDown() }
+    }
+    val source = Stream.resource[F, Int](_.acquire(f.pure(input))(_.close()))
+    val page = f.toFuture(StreamRuntime.bind(native).scoped { root =>
+      owner.success(root)
+      root.use(source)(_.pull())
+    })
+    try {
+      assert(entered.await(limit.toSeconds, TimeUnit.SECONDS))
+      Await.result(f.toFuture(Await.result(owner.future, limit).requestStop()), limit)
+      assert(interrupted.await(limit.toSeconds, TimeUnit.SECONDS))
+      // Allow an incorrectly detached finalizer to run while registration
+      // is still using the handle. The read never receives a callback.
+      closed.await(100, TimeUnit.MILLISECONDS)
+    } finally gate.countDown()
+    assert(Await.result(page.failed, limit).isInstanceOf[StreamCanceled])
+    assert(events.asScala.toList == List("registered", "closed"))
   }
 
   "Failure delivery" - {

@@ -21,6 +21,10 @@
   arrive stale. Empty [render checks](docs/ready-render-checks-review-guide.md)
   now skip sequencing for every effect. Built-in Futures also finish
   immediately when all active checks have succeeded.
+- **ZIO 1 could release a handle while a callback was still registering.**
+  `ZioEffect.promise` now finishes synchronous registration on the calling
+  fiber before waiting for a reply. The wait remains interruptible. The first
+  reply wins, and the selected runtime reports a later registration defect.
 - **Ready stream values could overflow the stack.** `Stream.foreach`,
   `fold` and `foldAsync` now handle long runs of ready values with the
   built-in `Future` effect and wrappers that delegate scheduling to it.

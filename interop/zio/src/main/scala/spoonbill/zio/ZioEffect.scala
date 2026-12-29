@@ -18,8 +18,9 @@ package spoonbill.zio
 
 import _root_.zio.{IO, RIO, Runtime, Task, ZIO}
 import spoonbill.effect.Effect
-import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.util.Try
+import scala.util.control.NonFatal
 
 class ZioEffect[R, E](rts: Runtime[R], liftError: Throwable => E, unliftError: E => Throwable)
     extends Effect[ZIO[R, E, *]] {
@@ -54,16 +55,22 @@ class ZioEffect[R, E](rts: Runtime[R], liftError: Throwable => E, unliftError: E
   def fromTry[A](value: => Try[A]): ZIO[R, E, A] =
     Task.fromTry(value).mapError(liftError)
 
+  // ZIO 1 suspends the fiber before effectAsync runs its registration.
+  // Register in a synchronous step so an interrupt cannot run the caller's
+  // finalizers while the callback is still touching the handle. Only the
+  // wait is interruptible. Keep errors as values until the typed lift.
   def promise[A](callback: (Either[Throwable, A] => Unit) => Unit): ZIO[R, E, A] =
-    ZIO.effectAsync { register =>
-      callback { either =>
-        register {
-          either match {
-            case Left(error)  => ZIO.fail(liftError(error))
-            case Right(value) => ZIO.succeed(value)
-          }
-        }
+    ZIO.effectSuspendTotal {
+      val answer = Promise[Either[Throwable, A]]()
+      // A late defect belongs to the selected runtime. A broken reporter
+      // cannot take the result away from a callback that already won.
+      try callback(result => { answer.trySuccess(result); () })
+      catch {
+        case NonFatal(error) if answer.isCompleted =>
+          try rts.platform.reportFailure(_root_.zio.Cause.die(error))
+          catch { case NonFatal(_) => () }
       }
+      ZIO.fromPromiseScala(answer).flatMap(ZIO.fromEither(_)).mapError(liftError)
     }
 
   def promiseF[A](callback: (Either[Throwable, A] => Unit) => ZIO[R, E, Unit]): ZIO[R, E, A] =
