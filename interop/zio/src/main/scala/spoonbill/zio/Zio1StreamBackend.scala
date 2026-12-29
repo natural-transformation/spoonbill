@@ -1,0 +1,52 @@
+package spoonbill.zio
+
+import _root_.zio.{Exit, RIO, UIO, ZIO}
+import spoonbill.effect.Effect
+import spoonbill.effect.scoped.{StreamBackend, StreamCanceled, TaskExit}
+
+private[spoonbill] object Zio1StreamBackend {
+  def apply[R](selected: Effect[RIO[R, *]]): StreamBackend[RIO[R, *]] = new StreamBackend[RIO[R, *]](selected) {
+    private def result(exit: Exit[Throwable, Unit]): TaskExit = exit match {
+      case Exit.Success(_)                      => TaskExit.Completed
+      case Exit.Failure(c) if c.interruptedOnly => TaskExit.Canceled
+      case Exit.Failure(c) => c.squash match {
+        case _: StreamCanceled => TaskExit.Canceled
+        case error             => TaskExit.Failed(error)
+      }
+    }
+
+    def run[A](task: => RIO[R, Unit], answer: => RIO[R, A])(exited: TaskExit => Unit): RIO[R, A] =
+      ZIO.uninterruptibleMask { restore =>
+        // A mask on the waiting caller must not prevent the answer from
+        // interrupting this independent worker. Keep the observer protected.
+        val worker = ZIO.effectSuspend(task).interruptible.run.flatMap(e => UIO(exited(result(e))))
+        worker.forkDaemon.flatMap { fiber =>
+          restore(ZIO.effectSuspend(answer)).onExit { exit =>
+            fiber.interruptFork *> ZIO.when(exit.succeeded)(fiber.inheritRefs)
+          }
+        }
+      }
+
+    def inline[A](task: => RIO[R, Unit], answer: => RIO[R, A])(exited: TaskExit => Unit): RIO[R, A] =
+      ZIO.uninterruptibleMask { restore =>
+        restore(ZIO.effectSuspend(task)).run.flatMap(e => UIO(exited(result(e)))) *> restore(ZIO.effectSuspend(answer))
+      }
+
+    def handoff[A](create: => RIO[R, A])(commit: A => Unit, rollback: A => RIO[R, Unit]): RIO[R, Unit] =
+      ZIO.uninterruptible {
+        // Keep the join and deposit protected while the creator can still
+        // use an interruptible wait or a timeout of its own.
+        ZIO.effectSuspend(create).interruptible.forkDaemon.flatMap(_.join).flatMap { value =>
+          ZIO.effect(commit(value)).catchAll { primary =>
+            ZIO.effectSuspend(rollback(value)).run.flatMap {
+              case Exit.Success(_) => ZIO.fail(primary)
+              case Exit.Failure(cause) =>
+                val other = cause.squash
+                if (other ne primary) primary.addSuppressed(other)
+                ZIO.fail(primary)
+            }
+          }
+        }
+      }
+  }
+}
