@@ -20,11 +20,16 @@ package spoonbill.effect
  * Lossless fanout. A full subscriber buffer backpressures the shared reader.
  * Subscriber cancellation detaches only that subscriber, including native pull
  * cancellation before the pull's result settles. The independent reader owns
- * upstream fiber context. EOF drains accepted values; failure fails all
- * streams.
+ * upstream fiber context. EOF drains accepted values. A source failure
+ * fails all current subscribers. If none remain, the hub reports it once.
  */
 final class Hub[F[_]: Effect, T](upstream: Stream[F, T], bufferSize: Int) {
-  private val runtime = StreamRoutingRuntime(upstream, StreamRoutingMachine.Mode.Fanout, bufferSize)
+  private val runtime = StreamRoutingRuntime(
+    upstream,
+    StreamRoutingMachine.Mode.Fanout,
+    bufferSize,
+    onUnclaimedFailure = Some(error => Reporter.PrintReporter.error("Hub source failed without subscribers", error))
+  )
 
   def newStreamUnsafe(): Stream[F, T] = runtime.stream(runtime.newLane())
   def newStream(): F[Stream[F, T]]    = Effect[F].delay(newStreamUnsafe())

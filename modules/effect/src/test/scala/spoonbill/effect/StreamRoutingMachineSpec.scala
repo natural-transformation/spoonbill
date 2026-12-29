@@ -38,6 +38,21 @@ class StreamRoutingMachineSpec extends AnyFlatSpec with Matchers with ScalaCheck
     late.state.lanes(tooLate).values shouldBe empty
   }
 
+  it should "leave a failure with the owner once when no lane remains at publication" in {
+    val lane = new Lane
+    val reading = beginRead(pull(add(State[Int](Mode.Fanout, 1), lane), lane, new Pull).state)
+    val emptyHub = StreamRoutingMachine.cancel(reading, Some(lane)).state
+    val error = new IllegalStateException("source")
+    val terminal = StreamRoutingMachine.failed(emptyHub, error)
+    terminal.unclaimed shouldBe Some(error)
+    terminal.deliveries shouldBe empty
+    StreamRoutingMachine.failed(terminal.state, error).unclaimed shouldBe None
+    StreamRoutingMachine.failed(add(emptyHub, new Lane), error).unclaimed shouldBe None
+    StreamRoutingMachine.failed(ended(emptyHub).state, error).unclaimed shouldBe None
+    StreamRoutingMachine.failed(emptyHub.copy(mode = Mode.Partition), error).unclaimed shouldBe None
+    StreamRoutingMachine.failed(emptyHub.copy(mode = Mode.Buffered), error).unclaimed shouldBe None
+  }
+
   it should "conserve per-subscriber FIFO values, finite credit and once-only pull settlement through membership changes" in {
     forAll(Gen.listOf(Gen.zip(Gen.choose(0, 4), Gen.choose(0, 2)))) { events =>
       val capacity          = 2

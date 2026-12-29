@@ -33,6 +33,11 @@
   with `++` no longer reads a closed file again. `Stream.emits` advances
   through linked sequences once and only evaluates requested elements.
   See the [regressions and measurements](docs/stream-exhaustion-review-guide.md).
+- **A hub could lose a source error after its last subscriber left.**
+  If a pending read fails with no subscribers, `Hub` now reports the
+  original error once. A subscriber that joins before the read fails
+  still receives the error directly.
+  See the [failure cases](docs/hub-failure-review-guide.md).
 - **A click could run the handler of a removed component.** When a render
   removed a child component and put an ordinary element in its place, a click
   on that element could run the removed component's handler until the next render.
