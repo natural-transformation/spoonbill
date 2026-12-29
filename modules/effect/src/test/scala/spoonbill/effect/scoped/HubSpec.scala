@@ -1,11 +1,13 @@
 package spoonbill.effect.scoped
 
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicReference
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
+import scala.util.Try
 import spoonbill.effect.Effect
 
 final class HubSpec extends AnyFlatSpec with Matchers {
@@ -13,13 +15,13 @@ final class HubSpec extends AnyFlatSpec with Matchers {
   private def await[A](future: Future[A]): A = Await.result(future, 5.seconds)
   private val capacity = Capacity.from(4).get
 
-  private final class Fixture {
+  private final class Fixture(cleanup: ExecutionContext = ExecutionContext.parasitic) {
     val reports = new ConcurrentLinkedQueue[Throwable]
     // Run cleanup on the calling thread so all orderings are driven by the gates below.
-    private val engine = new StreamEngine(e => { reports.add(e); () }, ExecutionContext.parasitic)
+    private val engine = new StreamEngine(e => { reports.add(e); () }, cleanup)
     given StreamRuntime[Future] = engine.bind(new FutureStreamBackend(Effect.futureEffect))
 
-    def page(body: Scope[Future] => Unit): Unit = {
+    def page[A](body: Scope[Future] => A): A = {
       val ready = Promise[Scope[Future]]()
       val leave = Promise[Unit]()
       val result = Scope.scoped[Future, Unit] { scope => ready.success(scope); leave.future }
@@ -56,6 +58,53 @@ final class HubSpec extends AnyFlatSpec with Matchers {
           await(slow.fold(Vector.empty[Int])(_ :+ _)) shouldBe Vector(1, 2)
           owner.activeChildren shouldBe 0
         }
+      }
+    }
+    f.reports.isEmpty shouldBe true
+  }
+
+  it should "release the owner of an ended hub while another page still has unread values" in {
+    val f = new Fixture
+    import f.given
+    f.page { reader =>
+      val slow = f.page { owner =>
+        val hub = await(owner.hub(Stream.Values[Future, Int](Vector(1, 2)), capacity))
+        val lane = await(reader.open(hub.subscribe))
+        await(hub.subscribe.fold(0)(_ + _)) shouldBe 3
+        owner.activeChildren shouldBe 1
+        lane
+      }
+      // The owner has finished. Its withdrawal discards the queued tail.
+      await(slow.pull().failed) shouldBe a[StreamCanceled]
+    }
+    f.reports.isEmpty shouldBe true
+  }
+
+  it should "release the subscriber lock before the last read retires the producer" in {
+    val onDispatch = new AtomicReference[() => Unit]
+    val f = new Fixture(ExecutionContext.fromExecutor { task =>
+      Option(onDispatch.getAndSet(null)).foreach(_())
+      ExecutionContext.parasitic.execute(task)
+    })
+    import f.given
+    f.page { owner =>
+      val hub = await(owner.hub(Stream.Values[Future, Int](Vector(7)), capacity))
+      f.page { reader =>
+        val slow = await(reader.open(hub.subscribe))
+        await(hub.subscribe.fold(0)(_ + _)) shouldBe 7
+        owner.activeChildren shouldBe 1
+        // Taking the last queued value dispatches the producer's release.
+        // Another thread must be able to enter the reader before that dispatch returns.
+        val checked = Promise[Int]()
+        onDispatch.set(() => {
+          val count = Future(reader.activeChildren)(ExecutionContext.global)
+          checked.complete(Try(await(count)))
+          ()
+        })
+        await(slow.pull()) shouldBe Some(7)
+        await(checked.future) shouldBe 1
+        owner.activeChildren shouldBe 0
+        await(slow.pull()) shouldBe None
       }
     }
     f.reports.isEmpty shouldBe true
