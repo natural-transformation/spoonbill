@@ -8,6 +8,11 @@ questions being tested.
 
 ## Current implementation
 
+The [round 6 replay](round-6/README.md) runs the supplied admission,
+callback registration, hub and optional socket trials against the
+committed checkout. See the [correctness results](../../docs/stream-ownership-experiments.md#round-6-review)
+for the failures, negative controls and remaining limits.
+
 The [queue admission experiment](queue-admission/README.md) compares
 permission orders under independent and shared stops. The [revision 7
 proposal](../../docs/stream-merge-cancellation-proposal.md#what-changed-in-revision-7)

@@ -6,6 +6,141 @@ The public baseline is `2124fe2a`. The [fixture archive](../misc/stream-ownershi
 contains the historical trials and current checks. The local runs used
 JDK 21 and Scala 3.3.9.
 
+## Round 6 review
+
+The sixth review examined `4ef41177`. Its first four recommendations
+belong to the correctness changes here. High-fanout performance is a
+separate change. The [review guide](scoped-stream-core-review-guide.md#round-6)
+lists the commits. The [optional runner](../misc/stream-ownership-probes/round-6/README.md)
+uses the supplied review sources with the committed implementation.
+The figures below are individual local samples. Number of trials and
+race frequency depend on scheduling.
+
+The PostgreSQL-backed full build passed 5,102 ScalaTest cases and
+42 ZIO tests. Six conformance cases were canceled because the fixtures
+lack the required storage capabilities. The purity guard checked 20
+core files and 70 machines. The package check covered 28 modules and
+68 packages. Both passed.
+
+### Stop during launch
+
+On the reviewed head, a second thread could finish a job between
+publishing its stop action and storing the work ticket. The exit
+callback then had no ticket to return. Even a parent with no more
+user work had to wait. I reproduced this on all four backends.
+
+| Page stop workload | Pages | Unfinished after the wait | Open handles |
+| --- | ---: | ---: | ---: |
+| Reviewed head, repeated nested scopes and sessions | 239,214 | 49 | 18 |
+| Corrected admission, all 13 operations | 868,131 | 0 | 0 |
+| Native host interruption, four operations | 181,128 | 0 | 0 |
+
+I used the supplied `StartStop` probe with four threads and a two-second
+wait per page. The first run allowed five seconds of sampling per
+operation, the second three and the last four. The scopes and sessions
+control exposed the race without any hub or queue. A separate gated
+test now holds the worker before entry and verifies that the page
+can finish, the child unlinks and late dispatch cannot run user code.
+
+The proposed one-line repair passed its review test. I used the
+stronger alternative in [StreamEngine](../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamEngine.scala).
+Both consumer and cursor jobs close over the immutable ticket before
+they can be stopped. The mutable reference in the reader concerns only
+the caller's remaining authority to withdraw a demand.
+
+On the old implementation the 20,000-iteration contention test timed
+out with one and two JVM processors and passed with four. The corrected
+implementation passed with all three settings. A passing contention
+run alone cannot rule out the race.
+
+### ZIO 1 registration
+
+A read held inside `promise` registration reproduced the exact ordering
+failure. CE3 and ZIO 2 registered before close. ZIO 1 ran the finalizer
+and closed the handle first. The review's atomic cell and the revised
+[ZioEffect](../interop/zio/src/main/scala/spoonbill/zio/ZioEffect.scala)
+both restored registration before close.
+
+| ZIO 1 control | Reviewed head | Synchronous registration then interruptible wait |
+| --- | ---: | ---: |
+| Undo before registration finished | 5,289 of 123,111 | 0 of 159,586 |
+| Canceled offer delivered to a reader | 1,007 of 13,297 | 0 of 16,172 |
+| Outstanding reads after subscriber churn and EOF | 33 in 24,045 visits | 0 in 14,843 visits |
+| Outstanding reads after churn and source failure | 4 in 16,761 visits | 0 in 26,320 visits |
+| Reports of that unclaimed failure | 0 | 1 |
+
+These stress samples preceded the final change to reporting a throw
+after a successful callback. The [adapter tests](../interop/zio/src/test/scala/spoonbill/zio/ZioPromiseSpec.scala)
+also check the late throw with a normal and a throwing reporter.
+Registration gets a fresh Scala promise per execution. Its value is
+an `Either`, so a callback carrying an `InterruptedException` reaches
+the typed error mapping with the original identity. Duplicate answers
+cannot replace the first. A registration defect before any answer
+remains a defect. If a callback already won, the selected runtime hears
+the late defect once.
+
+The supplied `PromiseCost` timing loop ran 12 samples per case, discarding
+the first five. In one reverse-order comparison, median immediate replies
+took 226 ns on the old adapter, 262 ns with the review cell and 258 ns
+with the final implementation. Cross-thread replies took 11.04, 13.93
+and 13.58 µs respectively. Other runs changed the ordering. The extra
+wait can cost time. The simpler standard promise keeps a single owner
+of completion and avoids a second callback protocol.
+
+**Separate follow-up for `promiseF`.** Holding the effect returned by
+a ZIO 1 `promiseF` registration in a synchronous step allowed its
+caller's finalizer to run first, on interruption and on an early reply.
+The scoped interpreter uses `promise`. The effectful variant starts
+separate work and has existing callers in session and component
+handling. This PR leaves its contract unchanged. Those callers need a
+decision about whether that work can outlive a reply before changing
+its cancellation behavior.
+
+### Receipts, timeouts and hub retirement
+
+* The supplied adapter test failed to compile because `StreamControl`
+  is private. [HostReceiptSpec](../modules/effect/src/test/scala/spoonbill/effect/HostReceiptSpec.scala)
+  inspects a write failure and a separate close failure from outside
+  the interpreter. It handles only the write failure. The reporter
+  receives the close failure once. A different receipt rejects the cause.
+* In the supplied `EvidenceMain` probe, a failed input close prevented
+  `finish`. A failed destination close followed a successful `finish`.
+  Both outcomes had a primary and a cleanup cause. A sink must keep
+  evidence of its commit when that distinction matters.
+* With 4,000 timed calls per adapter, canceled direct opens left three
+  CE3, four ZIO 1 and seven ZIO 2 inputs without a returned cursor
+  until page exit. Timed `use` left zero. Neither approach left any
+  handle after the page ended. For a retryable wait, keep the same
+  read alive as described in [reader settlement](stream-merge-cancellation-proposal.md#reader-settlement).
+* Removing the terminal withdrawal transition made the owner hang
+  with an unread tail. Calling the hub directly inside the subscriber
+  commit blocked an independent query of that subscriber. Each
+  deliberate change failed its own [HubSpec](../modules/effect/src/test/scala/spoonbill/effect/scoped/HubSpec.scala)
+  case. Both tests also passed three repeated one-processor runs.
+* The supplied generated hub tests completed 12,969 programs with
+  zero mismatches. A five-round sweep of Future continuation failures
+  covered 795 injected throws across copies, claims, receipts, hubs
+  and queues. All had the expected disposition.
+
+The loopback fixture completed 19,260 exchanges across all four
+backends with a 1.5 second socket read limit and no reported check
+failures. Without that limit, 20 of 4,761 Future and seven of 5,192
+ZIO 2 exchanges still had not finished at the fixture's deadline.
+They retained open handles and partial files in the temporary
+directories. These are synthetic transports. The measurements do
+not set a default timeout for the library or qualify an HTTP adapter.
+
+### High fanout
+
+At 1,000 subscribers with one stalled, the scoped Future hub took
+30.9 ms per source message in one sample. The ZIO 2 readers received
+12 to 138 of 1,000 messages in 25 seconds. The producer checked for
+demand and room by walking the lane map after each subscriber event.
+The follow-up performance branch keeps the derived counts with that
+map and checks them against full scans. This PR retains the original
+routing representation so correctness and cost can be reviewed
+independently.
+
 ## Revision 7 implementation
 
 The fifth review examined `4d94b6b4`. I compared it with the first

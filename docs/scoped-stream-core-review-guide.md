@@ -2,8 +2,8 @@
 
 ## Decision for [PR #163](https://github.com/natural-transformation/spoonbill/pull/163)
 
-Start with the [changes since the revision 7 review](https://github.com/natural-transformation/spoonbill/compare/4d94b6b4309ec540bd6002717cab19d10a30c425...78349d052d7d7ac2dd18904108053c7436d9887e)
-and the [new evidence](stream-ownership-experiments.md#revision-7-implementation).
+Start with the [changes since the sixth review](https://github.com/natural-transformation/spoonbill/compare/4ef41177a01bc4ddddaf063aa24379a84d9b6414...62d7dc16d633c8a903ba7ff6bf27682a30d43df2)
+and the [new evidence](stream-ownership-experiments.md#round-6-review).
 The [revision 7 proposal](stream-merge-cancellation-proposal.md#what-changed-in-revision-7)
 now describes the private implementation. Its [acceptance cases](stream-merge-cancellation-proposal.md#revision-7-acceptance-cases)
 also list the transport tests required before public migration.
@@ -13,13 +13,46 @@ The original PR head `0470c6e8` was the first implementation of
 The [follow-up evidence](stream-ownership-experiments.md#pr-163-follow-up)
 includes failures the original tests missed.
 The [scoped package](../modules/effect/src/main/scala/spoonbill/effect/scoped/)
-remains private. The shared `delayAsync` correction affects existing
+remains private. The ZIO 1 `promise` correction also affects public
+callers of that effect. The shared `delayAsync` correction affects existing
 applications that install a Future continuation hook. Two commits
 (`f52ad975` and `e130aa3b`) are shared with the pool fix. Review the
 public [pool](https://github.com/natural-transformation/spoonbill/pull/165) and [hub](https://github.com/natural-transformation/spoonbill/pull/164)
 changes separately. Review the pool first. The hook correction alone
 prevents overlapping loans but leaves five fault-injection cases
 without a usable loan. The pool PR addresses those cases.
+
+## Round 6
+
+Review each correction independently on GitHub or with `git show` on
+the PR branch. The fanout cost change is a separate review.
+
+1. [Job admission](https://github.com/natural-transformation/spoonbill/commit/bd6e2bb8b0b13175d49d21679b6f2c7685f7e161).
+   In [StreamEngine](../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamEngine.scala),
+   pause the caller immediately after `Run.admitJob` unlocks. Can a stop
+   return the exact ticket even if the caller never resumes? Follow
+   `TaskMachine.Finished` through the job's captured exit action. The
+   reader still needs a separate right to withdraw until handoff.
+   [StreamEngineSpec](../modules/effect/src/test/scala/spoonbill/effect/scoped/StreamEngineSpec.scala)
+   checks a held launch and concurrent admissions.
+2. [ZIO 1 registration](https://github.com/natural-transformation/spoonbill/commit/fb93ed89a05672d8f55562cd3aefbca4d757dbbc).
+   Inspect [ZioEffect.promise](../interop/zio/src/main/scala/spoonbill/zio/ZioEffect.scala).
+   The registration must finish on its fiber before the handle can
+   close. The wait must remain interruptible. Check the original error,
+   an early answer, a late defect and a throwing reporter in
+   [ZioPromiseSpec](../interop/zio/src/test/scala/spoonbill/zio/ZioPromiseSpec.scala).
+   The [native contract](../modules/effect/src/test/scala/spoonbill/effect/scoped/NativeStreamContract.scala)
+   holds a registration open on each native runtime.
+3. [Receipt inspection](https://github.com/natural-transformation/spoonbill/commit/44c099c575c689a8d35eb9391cc01b7e7ca34136).
+   [HostReceiptSpec](../modules/effect/src/test/scala/spoonbill/effect/HostReceiptSpec.scala)
+   runs outside the interpreter package. Inspect both errors, acknowledge
+   only the primary and check that ending the exchange reports the other.
+   A sink must separately record a committed output.
+4. [Hub withdrawal](https://github.com/natural-transformation/spoonbill/commit/62d7dc16d633c8a903ba7ff6bf27682a30d43df2).
+   In [HubSpec](../modules/effect/src/test/scala/spoonbill/effect/scoped/HubSpec.scala),
+   let the owner leave before a slow subscriber takes its tail. Then
+   drain the tail with the owner still present. Another thread must
+   be able to enter the subscriber during producer retirement.
 
 ## Review from `4d94b6b4`
 
@@ -142,6 +175,7 @@ historical checkout.
 From the checkout root, inspect the changes from the reviewed baseline.
 
 ```sh
+git diff 4ef41177...HEAD -- modules/effect interop/zio
 git diff 4d94b6b4...HEAD -- modules/effect interop
 git diff 0470c6e8...HEAD -- modules/effect interop build.sbt
 git diff bc752464...HEAD -- docs/stream-merge-cancellation-proposal.md
@@ -168,15 +202,16 @@ checks every copy and prints elapsed time and allocation estimates.
 If you have the round 5 review directory, the [optional replay](../misc/stream-ownership-probes/transfer/README.md#optional-round-5-review-replay)
 runs those probes against the committed head.
 
-Run the focused suites in the pinned shell. At `78349d05` these ran
-159 scoped tests, 290 CE3 tests and 286 on each ZIO version.
+The [round 6 runner](../misc/stream-ownership-probes/round-6/README.md)
+can also replay the supplied races, hook checks and optional socket
+trials. The focused suites below are self-contained.
 
 ```sh
 nix develop --no-write-lock-file --command sbt --batch --supershell=false \
   -Dsbt.server.autostart=false \
-  'effect/testOnly spoonbill.effect.scoped.*' \
+  'effect/testOnly spoonbill.effect.scoped.* spoonbill.effect.HostReceiptSpec' \
   'ce3/testOnly *Ce3StreamBackendSpec *StreamLifecycleSpec' \
-  'zio/testOnly *Zio1StreamBackendSpec *StreamLifecycleSpec' \
+  'zio/testOnly *Zio1StreamBackendSpec *StreamLifecycleSpec *ZioPromiseSpec' \
   'zio2/testOnly *Zio2StreamBackendSpec *StreamLifecycleSpec'
 ```
 
@@ -202,9 +237,9 @@ prevent the caller from seeing an error. Recheck both unmatched counters.
 
 The [measurements](stream-ownership-experiments.md) compare specific
 workloads. The public in-memory merge path remains faster. The
-private hub now uses immutable routing state. High fanout throughput
-and memory over a long production run remain unmeasured. This change does
-not migrate the release's download route or promise that third-party
-sources handle cancellation correctly. A noninterruptible source can
+[fanout measurement](stream-ownership-experiments.md#high-fanout)
+also shows why a stalled subscriber needs attention before migration.
+The published download route still uses the existing API. Third-party
+sources must protect their own registration and physical work. A noninterruptible source can
 hold release indefinitely. A library cannot observe abandonment of a
 plain Future without an explicit host stop.

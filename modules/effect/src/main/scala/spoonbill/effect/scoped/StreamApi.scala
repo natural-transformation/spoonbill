@@ -99,6 +99,8 @@ private[spoonbill] final case class Resource[F[_], A](
 /** A destination finishes once on whole-plan EOF, including empty input.
   * A stop may interrupt either operation. Resource.close only disposes
   * of the handle and must never wait for the peer to finish the protocol.
+  * A sink that commits output must record that fact itself. A subsequent
+  * close failure can fail the transfer after the output is durable.
   */
 private[spoonbill] trait Sink[F[_], A] {
   def write(value: A): F[Unit]
@@ -125,6 +127,10 @@ private[spoonbill] sealed trait Scope[F[_]] {
   def scoped[R](consume: Scope[F] => F[R]): F[R]
   def use[A, R](stream: Stream[F, A])(consume: Cursor[F, A] => F[R]): F[R]
   def useResource[A, R](resource: Resource[F, A])(consume: A => F[R]): F[R]
+  /** The parent owns a successful opening even if cancellation hides its
+    * cursor from the caller. For bounded work put the deadline around use.
+    * For repeatable waits on the same pull see Cursor.pull.
+    */
   def open[A](stream: Stream[F, A]): F[Cursor[F, A]]
   def offer[A](input: Resource[F, Input[F, A]]): F[OneShot[F, A]]
   /** One linked child opens the source first and owns both ends through release. */

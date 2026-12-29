@@ -140,6 +140,13 @@ For a page reading the first line of many files, use
 its child. If a file is missing and the caller recovers, the next call
 can still open another one.
 
+Put a deadline for the whole operation around **`page.use`**. A bare
+`page.open` can hand the file to the page just before its caller is
+canceled. The cursor may never reach the caller, yet the file remains
+open until page exit. Polling has a different requirement. To retry a
+wait without losing a value, keep the [same pull](#reader-settlement)
+alive across deadlines.
+
 ### A session belongs in the plan
 
 An application can hand a report to the HTTP server for later execution.
@@ -233,6 +240,14 @@ any bytes it retains across writes. Keep protocol work separate from
 disposal. Neither input nor sink `close` can wait for the other end
 of the transfer. Cleanup waits for both closes, so a close
 that waits for its peer can hang the entire run.
+
+**The destination owns evidence that output was committed.** A failed
+source close before `finish` and a failed sink close after a successful
+`finish` can produce the same transfer outcome. A file sink should
+retain the result of its rename or verify the committed destination
+before deciding whether to retry. The host can report a cleanup failure
+without claiming that the upload was lost. A transfer receipt alone
+cannot establish whether a file was saved or a remote peer received it.
 
 **If stop wins**, refuse new operations, signal every live input,
 pending opening and sink, and request worker interruption before
@@ -472,6 +487,7 @@ boundary for linked lifetimes. Unrelated roots can progress independently.
 | Queue, reader and owner | Under the queue lock verify the reader and turn before sampling the owner. Commit the FIFO change, promotion and exact notifications together. |
 | Router and producer | Derive retirement from terminal phase, upstream exit and remaining lane obligations. Claim normal retirement through the producer scope's member transition. |
 | Parent and child | Register the child's stop link with the parent ticket and propagate stop before any release waits. Only the child's final outcome can discharge the link. |
+| Job and cancellation | Bind everything a stop action reads before publishing it in the same commit. A stop before worker entry must already have the exact ticket to return. |
 | Stop and notification | Consume `Stopped` before publishing `Notify`. Detach waiters for reads, openings and retiring brackets. Each gets the winning error or cancellation so its caller can unwind. |
 | Exchange and delivery | Register before launch. Store the outcome and accept its reporting obligations together. Handling and exchange retirement compete for each obligation. Notify outside the lock. |
 
@@ -659,7 +675,10 @@ external scheduler refuses or drops the effect before entry, the host
 must invoke `requestStop()` or `end()` on the reservation. No child
 exists to signal that refusal.
 
-`receipt.outcome` registers a removable waiter. `handled(cause)`
+`receipt.outcome` registers a removable waiter. `receipt.error(cause)`
+exposes the original exception for a cause stored by this receipt.
+Inspection leaves handling and reporting rights unchanged. A foreign
+cause is an invalid argument. `handled(cause)`
 commits the host's decision and returns whether this caller claimed it.
 `end()` withdraws the recipient. `requestStop()` independently stops
 the running child, even during a suffix after a claim has retired.
@@ -738,6 +757,12 @@ the race. `Settle` resumes the backend caller. `Finished` discharges the
 scope ticket through `Exited`. A read uses `ReadMachine.finish` for that
 same discharge. Never send a second exit from an enclosing finalizer.
 
+[Run.admitJob](../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamEngine.scala)
+constructs the job with its immutable work ticket before attaching its
+stop action. A stop can finish the job as soon as the lock is released,
+even before the admitting thread receives the commit result. The
+reader's authority to withdraw a demand ends separately at handoff.
+
 | First event | Caller | Worker obligation |
 | --- | --- | --- |
 | Rejection or stop before entry | Settle once. | Fence queued entry and finish the ticket. |
@@ -793,6 +818,16 @@ See the [existing effect contract](../modules/effect/src/main/scala/spoonbill/ef
 and [handoff experiments](../misc/effect-handoff-probes/README.md).
 
 ### Context and backend support
+
+Callback registration is part of the work that touches the resource.
+On [ZIO 1](../interop/zio/src/main/scala/spoonbill/zio/ZioEffect.scala),
+`Effect.promise` runs the registration in a synchronous step on the
+calling fiber. Only after it returns does the fiber wait interruptibly
+for the first answer. A raw `ZIO.effectAsync` can let interruption run
+the caller's finalizers while its registration is still running. A
+source using that primitive directly must protect registration itself.
+Keep registration short. Waiting for the peer belongs in the
+interruptible part.
 
 A new worker inherits its caller's context.
 Each sequential step in a loop sees the previous step's local changes.
@@ -867,6 +902,11 @@ cannot release the input.
 
 The transport must wake an outstanding read and either verify a
 bounded drain through the framing boundary or close the connection.
+Give socket reads an idle limit, including while awaiting the initial
+request. A vanished peer may produce neither EOF nor an immediate
+disconnect. On expiry the transport must stop the exchange and wake
+any blocked I/O. The adapter owns this policy. The timeout alone
+does not establish that work has exited.
 Where an early refusal needs the socket, send it before closing and
 observe cleanup separately. The [standalone cancel path](../modules/http/src/main/scala/spoonbill/http/HttpServer.scala#L136)
 can leave a read in flight. The [ZIO HTTP probes](zio-http-request-body-lifetime-2026-12-11.md)
@@ -929,7 +969,7 @@ detect stalled progress but cannot establish release.
 | Transfer | Stop the issuer and the receiving page separately during sink setup and a blocked write. Make progress depend on the stop hooks. Hold actual exit and check neither handle closes early. A late creation closes once. A competing claim never opens a second sink. |
 | Finish | Empty and nonempty success each finish once before close. Stop during setup or failure during read or write skips finish. Stop a gated finish, require its interrupt and hold close until actual exit. Fail finish and close separately and together. Preserve evidence of a committed output. |
 | Segment | Delay revocation until an empty or nonempty segment retires. The suffix continues. Disconnect during that suffix and verify the host still stops it. |
-| Execution | Throw before entry and after dispatch. Exercise nested `delayAsync`, ready Futures, startup rejection, duplicate callbacks and synchronous interruption during create, read, step and close. Require one discharge per ticket and one release per acquired handle. |
+| Execution | Stop between job admission and worker entry. Hold callback registration during interruption and require registration to finish before close. Throw before entry and after dispatch. Exercise nested `delayAsync`, ready Futures, startup rejection, duplicate callbacks and synchronous interruption during create, read, step and close. Require one discharge per ticket and one release per acquired handle. |
 | Runtime | Reject a foreign offer, queue or hub before mutation. Verify the original runtime can still use each handle. |
 | Queue | Hold cleanup after owner stop. Try attachment, offer, buffered take, promotion and graceful stop. Insert reader-only, owner-only and shared stops between permission samples. Check FIFO, reentrant notifications and a fresh reader. Time out only the waiter during session close and join the same pull again. |
 | Hub | Drain a slow tail after fast EOF. Join a replacement during a live read. Fail with zero, one and several lanes. Race all subscribers leaving with failure publication, including a failure after owner withdrawal. Check acceptance at read exit and stop with idle lanes. Require one fallback only if no lane accepts. After 200 drained hubs, child links return to baseline. |
