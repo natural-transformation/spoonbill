@@ -1,25 +1,43 @@
 # Streams, cursors and ownership
 
-**Next major release · proposal revision 5 · based on `2124fe2a`**
+**Revision 6 · design for review · next major release · 2026-12-29**
 
 A stream describes a computation. A cursor answers one reader. A scope
-owns the lifetime of a run. **The parent owns the obligation to stop and
-join a child. The caller owns the decision to handle its result.** A
+owns the lifetime of a run. **The parent stops and joins the child.
+The designated recipient handles its result.** A
 failed download can therefore finish without ending the page that
 started it.
 
-The [first implementation](../modules/effect/src/main/scala/spoonbill/effect/scoped/)
-is private to Spoonbill. Its plans, lifecycle decisions, interpreter and
-four backend adapters compile in the normal build. The current public
-stream API, application transports, [ADR 0002](adr/0002-stream-routing-and-effect-instances.md)
-and release support matrix remain in force. Migration is a separate
-decision for the next major release.
+**A transfer owns both ends of a copy.** Revoking a live input must
+reach the writer that is holding it. Only the writer's actual exit
+allows its borrowed resources to close.
 
-Start with [state ownership](#subdomains-and-state-ownership), follow
-[one interrupted callback](#one-interrupted-callback), then check
-[which facts commit together](#which-facts-commit-together).
-The [experiments](stream-ownership-experiments.md) include failures from
-the reviews and an interpreter performance comparison.
+The [private implementation](../modules/effect/src/main/scala/spoonbill/effect/scoped/)
+in [PR #163](https://github.com/natural-transformation/spoonbill/pull/163)
+at `0470c6e8` implements [revision 5](https://github.com/natural-transformation/spoonbill/blob/0470c6e8b715ed629e59c3ae945dd318d733d43a/docs/stream-merge-cancellation-proposal.md).
+Revision 6 specifies changes to that implementation. The public baseline
+is `2124fe2a`. [ADR 0002](adr/0002-stream-routing-and-effect-instances.md)
+and the published support matrix remain in force.
+
+## What changed in revision 6
+
+The [readiness probes](../misc/stream-ownership-probes/readiness-0470c6e8/README.md)
+found four cases missed by the scoped suites. They also isolated the
+boundary of native error delivery. The right column is the proposed
+contract. The [experiment notes](stream-ownership-experiments.md#revision-6-evidence)
+separate measured results from work still required.
+
+| Observation on revision 5 | Decision to review |
+| --- | --- |
+| Revoking a claimed input left both sides waiting for a blocked write. | [One transfer](#one-transfer-owns-both-ends) claims the input, opens the sink, admits each write against both and signals both on stop. |
+| A throwing Future hook closed an input during a read or an `evalMap` step. | Let the [backend](#effect-support) observe the original result type. Only [actual exit](#physical-exit-and-effect-failure) can discharge entered work. |
+| After the queue owner stopped, an independent reader still received a new offer. | [Queue admission](#queue-admission) checks the lifetime of the owner and the reader in the same decision as the FIFO change. |
+| 200 exhausted hubs left 200 child links on one page. | [Hub retirement](#hub-retirement) follows terminal routing and lane drainage. A live producer can have zero lanes. |
+| Native interruption could prevent an already accepted error reaching application code. | An [exchange receipt](#exchange-receipts) accepts the outcome before waking any waiter. Ordinary effect calls keep their existing delivery boundary. |
+
+Review the [owners](#subdomains-and-state-ownership) and
+[atomic decisions](#which-facts-commit-together), then try the
+[acceptance cases](#revision-6-acceptance-cases).
 
 ## Why a merge fix is insufficient
 
@@ -35,7 +53,7 @@ open. An upload handler can fail on its first chunk while the HTTP
 request still waits for the rest. The lifetime must cover consumption,
 including the time between reads and the work of constructing an effect.
 
-### Revision 5 decisions
+### Decisions retained from revision 5
 
 | Third review finding | Decision and observable result |
 | --- | --- |
@@ -45,11 +63,6 @@ including the time between reads and the work of constructing an effect.
 | Errors go missing or appear twice | Separate the result recipient, the retained cleanup outcome and the reporter. Explicit withdrawal transfers a pending failure notification. |
 | Issuer and receiver can both own an offer | Move the idle handle and install a revocation link atomically. Only the receiver can close the transferred handle. End the link at that segment's EOF. |
 | One worker per step loses sequential context | Supervise each independently stoppable pull or loop. Run its reads and steps inline on that worker. A different scope can still interrupt the whole traversal. |
-
-Three distinctions matter in review. Reaching EOF must discharge the
-parent link as well as closing the input. Interrupting an offered input
-must reach the worker using that input. Receiving a completion receipt
-must not give the issuer a second right to report a failure.
 
 ## Subdomains and state ownership
 
@@ -63,19 +76,20 @@ immutable expression with no traversal state.
 | Lifetime | [Scope](../modules/effect/src/main/scala/spoonbill/effect/scoped/ScopeMachine.scala) | Member phases, pending signals, admitted work, its role and dependencies, first exit and cleanup outcome. |
 | Acquisition | [Opening](../modules/effect/src/main/scala/spoonbill/effect/scoped/OpeningMachine.scala) per reservation | Permission to start creation, provisional custody, factory return and rollback. |
 | Demand | [Cursor](../modules/effect/src/main/scala/spoonbill/effect/scoped/PullMachine.scala) | Current demand, turn, exclusive consumer step, delivery and observed EOF. |
-| Execution | [Task](../modules/effect/src/main/scala/spoonbill/effect/scoped/TaskMachine.scala) per native invocation | Worker entry, interruption request, caller settlement and worker exit. |
+| Transfer | One linked transfer scope | The source traversal, sink reservation, stop target and final outcome use the ordinary lifetime rules. The sequential program decides the next operation. |
+| Execution | [Task](../modules/effect/src/main/scala/spoonbill/effect/scoped/TaskMachine.scala) per invocation | Entry, interruption request, caller settlement and whether the worker still owes an exit. The backend supplies evidence of exit. |
 | Physical I/O | Source or sink adapter | Handle, physical activity and evidence that work has stopped touching the handle. |
 | Ordering | [Merge](../modules/effect/src/main/scala/spoonbill/effect/StreamMergeMachine.scala) | Slot assignment, rotation and whether refilling is over. |
 | Ordering | Concatenation | Deferred expressions and the next input to open. |
 | Decoding | Decoder session | Parser state, pushback and remainder across frames. |
-| Distribution | [Queue](../modules/effect/src/main/scala/spoonbill/effect/QueueMachine.scala) | Buffered items, capacity, producer waiters and admission. |
+| Distribution | [Queue](../modules/effect/src/main/scala/spoonbill/effect/QueueMachine.scala) | Buffered items, capacity, producer waiters and the decision to stop accepting and drain. Its owning scope supplies lifetime permission. |
 | Distribution | [Queue reader registration](../modules/effect/src/main/scala/spoonbill/effect/scoped/QueueReadMachine.scala) | Exclusive reader attachment and removable waiter. |
-| Distribution | [Router](../modules/effect/src/main/scala/spoonbill/effect/StreamRoutingMachine.scala) | Shared read credit, lane membership and delivery order. |
+| Distribution | [Router](../modules/effect/src/main/scala/spoonbill/effect/StreamRoutingMachine.scala) | Shared read credit, lane membership, delivery order, terminal routing and remaining tails. The producer scope owns upstream disposal and unlinking. |
 | Live input handoff | Dedicated issuer scope | Its idle live member is the offer. [OfferMachine](../modules/effect/src/main/scala/spoonbill/effect/scoped/OfferMachine.scala) composes the move and the receiving reservation without its own spent flag. |
-| Result delivery | [DeliveryMachine](../modules/effect/src/main/scala/spoonbill/effect/scoped/DeliveryMachine.scala) per outward failure | Whether the caller has accepted the result or withdrawn, and whether a report is owed. |
+| Result delivery | [DeliveryMachine](../modules/effect/src/main/scala/spoonbill/effect/scoped/DeliveryMachine.scala) per outward failure | Which recipient has accepted responsibility or withdrawn, and whether a report is owed. |
 | Browser | [Page provider](adr/0008-domain-context-map.md) | Current view, ownership epoch and output authority. |
 | Browser | Frontend | Descriptor lookup, offer policy and links to active transfers. |
-| HTTP | Exchange | Request consumption, response handoff and retention of a pool loan. |
+| HTTP | Exchange | Admission of a body, evidence of request EOF, the receipt for each direction, response handoff and retention of a pool loan. |
 | HTTP | [Framing model](adr/0005-transport-deadlines-and-framing.md) | Byte counts, suppression and wire termination. |
 
 The interpreter stores payloads, callbacks and physical handles under
@@ -92,11 +106,19 @@ identifies one admitted use. A demand identifies the waiting reader.
 A turn identifies one attempt within it. A slot number can be reused
 after retirement. A late callback must present the original identity.
 
+Use the same distinction for memory ownership. A spent offer needs
+only its identity and a route to the issuer's decision. Move the actual
+input with its handle. Detach retired node payloads once their last
+use exits. An exhausted cursor needs its terminal answer and parent
+admission check. Keeping an old token or cursor must not retain the
+original file reader, pending callbacks or buffered application data.
+
 ## Public model
 
-[StreamApi.scala](../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamApi.scala) defines the
-internal API. [StreamApiSpec](../modules/effect/src/test/scala/spoonbill/effect/scoped/StreamApiSpec.scala)
-checks the boundary from an application's perspective.
+[StreamApi.scala](../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamApi.scala)
+and [StreamApiSpec](../modules/effect/src/test/scala/spoonbill/effect/scoped/StreamApiSpec.scala)
+show the existing private API. Revision 6 adds a terminal operation
+`scope.transfer` and strengthens execution and distribution contracts.
 
 * `Stream[F, A]` composes without I/O. Every opening gets fresh traversal
   state. There is no general guarantee of identical values or replay.
@@ -117,6 +139,9 @@ checks the boundary from an application's perspective.
   `OneShot` exposes `.stream`, a deferred claim that supports the full
   plan algebra. `scope.queue` and `scope.hub` create the other live
   handles. Application code cannot manufacture an empty token.
+* `scope.transfer(plan, sink)` runs one linked copy. For a live input,
+  pass `offer.stream`. Its `F[Unit]` completes after cleanup.
+  Use this operation whenever the destination needs its own stop hook.
 
 For a page reading the first line of many files, use
 `page.use(files.lines(path))(_.pull())` per file. Each call releases
@@ -156,18 +181,70 @@ that escapes `pull` must be safe to retain independently. A cursor cannot
 extend the lifetime of every resource reachable from an arbitrary Scala
 closure. Materialize rows or immutable bytes before letting them escape.
 
-### Live input and output
+### One transfer owns both ends
 
-A copy can claim a live input before opening a destination.
+The [revision 5 copy example](../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamApi.scala#L221)
+creates sibling scopes for the traversal and sink. When the issuer
+revokes its input, the traversal waits for the write. The sink bracket
+waits for the traversal to return before interrupting the writer.
+Both can wait forever. Wrapping the whole copy in another scope leaves
+that dependency intact.
+
+Add one operation to `Scope[F]`. The sink is a resource whose live
+handle writes one value. The resource already defines how to interrupt
+and close that handle.
 
 ```scala
-def copy[F[_], A](scope: Scope[F], source: OneShot[F, A], sink: Resource[F, A => F[Unit]]): F[Unit] =
-  scope.scoped { child =>
-    child.effect.flatMap(child.open(source.stream)) { input =>
-      child.useResource(sink)(write => input.foreach(write))
-    }
-  }
+def transfer[A](source: Stream[F, A], sink: Resource[F, A => F[Unit]]): F[Unit]
 ```
+
+For example, consider `page.transfer(upload.stream, file)`. Each
+execution creates one child T of the receiving page. T is the
+independently stoppable traversal. During a write the tree looks like this.
+
+```text
+Receiving page
+└─ Transfer scope T                         ← stop target for this copy
+   ├─ Sink member                           ← T owes close
+   ├─ Input segment                         ← issuer can revoke while live
+   │  └─ Claimed input member               ← segment owes close
+   └─ Consumer                              ← each write uses both members
+```
+
+Only T holds the segment as a child. The issuer has a revocation
+link. When the issuer and page are the same root, the move still
+requires distinct issuer and segment scopes.
+
+The [trial](../misc/stream-ownership-probes/readiness-0470c6e8/copy-trial.diff)
+used an internal stream of units to test the arrangement. The proposed
+API exposes only the terminal result.
+
+| Next operation | What permits it | What follows |
+| --- | --- | --- |
+| Open the source | Link T, its stop target and result recipient before starting setup. | Open the initial plan without pulling. A bare offer is claimed here. A refused claim leaves the destination untouched. |
+| Open the sink | Initial source opening succeeded and T can reserve the sink. | Register the setup hook before waiting. A failed sink opening stops T and releases the input. A consumed claim stays spent. |
+| Read | The sink is live and no write is outstanding. | One value permits one write. Natural EOF retires the source and proceeds to sink retirement, including an empty source. |
+| Write | In one commit admit the step with every dependency of the item **and** the sink. Union IDs that belong to the same scope. | Run the function and its returned effect under that admission. Drop all uses on actual exit. Only success while T is open permits another read. |
+| Retire the sink | The source has ended successfully and the last write has exited. | Issue `End(sink)`, wait for `Retired`, exit the consumer and finish T. A failed close fails an otherwise successful copy. |
+
+These are continuations of a serial program. The existing opening,
+demand, task and scope decisions guard each transition. T owns the
+first exit and the cleanup outcome. There is no separate mutable
+`copying`, `stopped` or `finished` flag. Apply the same rules to a
+deferred file source and a claimed upload. A failed transfer can
+leave already written bytes at the destination.
+
+**If stop wins**, refuse new operations, signal every live input,
+pending opening and sink, and request worker interruption before
+waiting for any of them. A protected creation can still return a
+handle. Deposit and release it without publishing it. Never invoke
+a sink factory if its reservation was refused. An admitted write
+holds both sides through actual exit, even if its answer already
+failed. Wait independently for the signal acknowledgments. After
+the last obligation settles, return T's outcome to its recipient.
+The receiving page can handle a failure and continue.
+
+### A claim ends at the segment boundary
 
 An offer is a dedicated child with one live member. Closing that child
 withdraws an unused input. For an authorized claim, reserve a distinct
@@ -175,17 +252,23 @@ fresh segment in the receiving tree. Move the idle handle, remove the
 issuer's right to release it, register the receiver's responsibility
 and install a revocation link in one commit. Refusal changes neither
 owner. A transferred handle has already been acquired. No factory runs
-again. Issuer and receiver must share a runtime.
+again. Issuer and receiver must share a runtime. The existing scope
+event `Transfer(id)` denotes this move alone.
 
-The issuer can stop the traversal while the segment is live. It waits
-for a disposal receipt only. The receiver owns the result and all
-diagnostics. The segment closes and unlinks on its own EOF. For
-`offer.stream ++ other`, the issuer can then end without canceling
-`other`. A page's separate policy may still govern a whole download.
+The issuer keeps a link to this segment and receives proof of its
+disposal only. A revocation names the original segment. At the
+receiving tree, check that identity and stop the enclosing traversal
+in the same commit if the segment is still live. For a transfer this
+reaches T even inside `using`, during sink setup or during a write.
+A late revocation cannot affect a different segment.
 
-A second copy fails before opening its destination. In
-`left ++ source.stream`, an offer can be claimed only when reached.
-Previously emitted bytes cannot be recalled.
+On natural end, wait for the segment's release acknowledgment and
+discharge its link before starting a suffix. In `offer.stream ++ other`,
+the issuer can then finish while T continues writing `other`. The
+page and the exchange still have their own rights to stop T. For
+`left ++ offer.stream`, the claim happens only when reached. An
+already written prefix can precede a refused claim. Only a source
+whose opening includes the claim guarantees refusal before sink open.
 
 A writer that can wait for network capacity must itself be an
 interruptible resource. A stalled plain function can keep the input open
@@ -261,6 +344,7 @@ stateDiagram-v2
     Opening --> Draining: late handoff after stop
     Opening --> Releasing: factory failed after handoff
     Opening --> [*]: rollback complete
+    Live --> [*]: moved alive to the receiving segment
     Live --> Draining: end or stop
     Draining --> Releasing: no uses or signal outstanding
     Releasing --> [*]: release settled
@@ -306,10 +390,11 @@ targets the independently stoppable traversal running that step.
 Never reconstruct dependencies from the most recent outer slot.
 
 **No cycles.** A surrounding consumer counts as work of the run without
-pinning the source whose EOF it awaits. A sink stays protected through
-its own callback. On success commit `End(sink)` and the last use's
-`Exited` together. Wait for `Retired(sink)` within the bracket. Independent
-peers may release in either order.
+pinning the source whose EOF it awaits. A write borrows the sink just
+for that write. The next read can reveal more input, so retire the
+sink only after natural EOF. A worker waiting for retirement must
+already have relinquished its use of that member. Independent peers
+may release in either order.
 
 ### One interrupted callback
 
@@ -357,17 +442,81 @@ boundary for linked lifetimes. Unrelated roots can progress independently.
 | Issuer and segment | After authorization, move the handle and bind the revocation link while holding both tree boundaries in a fixed order. Only a fresh segment is eligible. |
 | Read and scope | Arm exit handling first. Commit `Begin` with `Enter` before invoking any fresh or claimed input. A physical exit drops exactly that ticket. Stop cannot release the handle sooner. |
 | Cursor and step | Enter `Stepping` with exclusive delivery. A stop before the resource tickets are admitted prevents callback entry. On return drop the borrowed uses before `StepExited`. Only `Continue` allows another iteration. |
-| Queue and cursor | Attach one reader. Check its admission under the queue lock immediately before taking a value. Stop before that check preserves the item. A committed take may outlive the caller's observation. |
+| Transfer and step | Check T, the yielding members and the sink together. Admit all uses or none. Stop and a new write cannot both win admission. |
+| Queue, owner and reader | Check owner lifetime and FIFO admission. For delivery also verify the reader and turn. Commit removal, promotion and the exact notifications together. |
+| Router and producer | Derive retirement from terminal phase, upstream exit and remaining lane obligations. Claim normal retirement through the producer scope's member transition. |
 | Parent and child | Register the child's stop link with the parent ticket and propagate stop before any release waits. Only the child's final outcome can discharge the link. |
 | Stop and notification | Consume `Stopped` before publishing `Notify`. Detach waiters for reads, openings and retiring brackets. Each gets the winning error or cancellation so its caller can unwind. |
+| Exchange and delivery | Register the transfer and its recipient before launch. Accept custody of a result together with storing the receipt. Notify waiters afterwards. |
 
 The command set specifies obligations. Iteration order has no semantics.
 Never wait on a sibling while dispatching stop signals. A winning stop
 at the root must be visible to descendant admission before it returns.
 
-A queue has a dedicated `Stream.Dequeue` node. Its lock precedes the
-scope admission check. A scope sends withdrawal outside its own monitor.
-An arbitrary `Input.read()` cannot restore an item already consumed upstream.
+### Queue admission
+
+The queue owns FIFO order, capacity and graceful drain. Its parent
+scope owns permission to keep operating. The attached reader has a
+third, independent lifetime. In revision 5, asynchronous cleanup can
+reach the [queue](../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamQueue.scala)
+after the owner's stop has returned. During that gap the FIFO can
+still appear open. Consult the live owner on the operation itself.
+
+| First decision to commit | Observable rule |
+| --- | --- |
+| Owner stops | Immediately refuse attachments and offers, including promotion of blocked producers. Discard buffered data, wake pending producers with `false` and fail waiting or subsequent reads with `StreamCanceled`. Cleanup may perform wakeups later. |
+| Reader withdraws while the owner lives | Detach only that registration. Preserve an unclaimed value and its FIFO position. A late withdrawal cannot detach a successor. |
+| Explicit `queue.stop()` while the owner lives | Refuse new offers and waiting producers. Drain previously accepted values in order, then commit EOF. Later owner withdrawal cancels any unfinished drain. |
+| Offer while live and accepting | Accept into a free place or satisfy an eligible waiter. Otherwise enqueue the producer with a removable identity. An interrupted waiter that withdraws before promotion contributes no value. |
+| Take while both scopes permit it | Match the current reader and turn. Remove the oldest value and use the freed place for the oldest eligible producer in one commit. A later stop cannot undo an accepted offer or a committed take. |
+
+Use the dedicated `Dequeue` node. Compose the queue and reader decisions
+with scope permissions from a single snapshot. Hold the queue monitor
+first, then the owner and reader tree boundaries in the fixed order
+of [Boundary.together](../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamControl.scala).
+Acquire a shared tree once. Never enter a queue while holding a tree
+monitor. Stop fences admission in the tree and dispatches withdrawal
+after unlocking. Detach the exact callbacks before unlocking and run
+them after **all** locks are released. A callback can reenter the queue.
+
+### Hub retirement
+
+A hub has a linked producer scope and a router. The producer owns the
+upstream reader. The router owns the live lanes and their queued values.
+Register required subscriptions before the first demand starts reads.
+Each lane receives values published while it is attached. Full lanes
+backpressure the reader.
+
+| Router observation | Decision |
+| --- | --- |
+| Open, last lane leaves | Detach it. Keep the producer available. Do not start a new read without demand. A read already in flight belongs to the producer. A lane joining before publication participates. |
+| Natural EOF | Reject new subscriptions. Deliver each existing lane's accepted tail before EOF. A fast lane can finish while a slow one drains. |
+| Upstream failure | Reject new subscriptions, discard queued tails and deliver the same failure to existing lanes. Preserve the terminal answer for an idle lane. |
+| Producer owner withdraws | Fence reads and subscriptions, discard uncommitted values, cancel unfinished lanes and signal upstream. Settle pending pulls without joining unrelated consumer scopes. Preserve already committed answers. |
+
+The router receives the upstream result once. On failure it publishes
+one shared cause. Each eligible lane can read that same failure.
+The first lane to accept it discharges the router's reporting duty.
+If the last eligible lane withdraws before any acceptance, report once.
+With zero lanes at publication, report immediately. Use the existing
+delivery decision for this duty. A lane detaching cannot withdraw
+another lane's opportunity to receive the error. The producer's parent
+gets no extra reporting right.
+
+For normal retirement, including upstream failure, the router can
+relinquish its producer when it is terminal, the reader has exited
+and every lane has detached or taken custody of its final answer
+with no values or deliveries still owed by the router. Recheck on
+terminal transition, reader exit, lane drain and detach. A lane can
+retain a terminal answer independently of the producer. Keep the
+closed hub's refusal of new subscribers observable after unlinking.
+
+Compose that predicate with `End(router)` under the router monitor
+then the producer boundary. Only the live member can retire. Dispatch
+after unlocking, wait for `Retired`, then finish the producer and
+discharge its parent link. A racing owner stop uses the scope's
+ordinary stop path. Never invoke the legacy router's cancel operation
+as normal retirement. It can discard tails or replace a failure.
 
 ### Scheduling stays independent
 
@@ -394,7 +543,7 @@ the initiating host returns.
 
 | Caller or event | Waits for release? | Boundary |
 | --- | --- | --- |
-| `use`, `scoped`, `fold`, `foreach`, early consumer return | Yes | Own run, including failed consumption, callbacks, children and sinks. |
+| `use`, `scoped`, `transfer`, `fold`, `foreach`, early consumer return | Yes | Own run, including failed consumption, callbacks, children and sinks. |
 | Natural EOF, `++` advance, merge refill | Yes | The retiring input and its actual dependencies. |
 | `requestStop()`, page retirement, disconnect, refusal, server stop | No | Fence admission, request stops, report stuck or failed cleanup separately. |
 | Explicit `awaitReleased()` from outside the run | Yes | Observe the final cleanup result as often as needed. |
@@ -422,22 +571,51 @@ exit's cause for the same propagated error. An operation that fails
 after a different stop reports that failure once and returns the
 winning exit to the enclosing worker.
 
-A result has one recipient. `Publish` makes an outward failure available.
-`Accept` means the runtime has committed the return to its caller.
+A result has one designated recipient. `Publish` makes an outward failure
+available. `Accept` commits delivery to that recipient.
 `Withdraw` before acceptance transfers notification to the reporter.
 Publish and withdrawal may arrive in either order. The receiver alone
-owns reporting of an offered input's failure. A parent's shutdown can
-retain a child's otherwise hidden cleanup error, never a second claim
-on the child's primary result.
+owns reporting of an offered input's failure. For an ordinary child,
+its caller sees the primary error. A distinct cleanup failure goes to
+the reporter while the parent is live or becomes a cleanup obligation
+of a stopping parent. A recipient that accepts the complete outcome
+already owns both errors.
 
-This contract ends at the runtime's acceptance of a lifted error.
-A later native interruption can suppress propagation to the enclosing
-caller. The [native diagnostic](stream-ownership-experiments.md#measured-cost-and-retention)
-observed this race. End-to-end error delivery remains a release concern.
-No library can tell whether application code ever observes a dropped
-Future. An intentionally detached operation must have an explicit
-observer. A transport owns observation of a child result and its
-cleanup receipt.
+For ordinary calls, acceptance is the runtime's commitment to return
+the lifted error. A later native interruption can suppress propagation
+to the enclosing caller. A dropped Future has no observable withdrawal.
+Reporting every error after interruption would duplicate failures
+that a caller already handled.
+
+### Exchange receipts
+
+Make the result recipient an explicit argument to the internal transfer
+runner. The public `scope.transfer` selects its caller. The HTTP adapter
+selects the exchange **before launch**, so the host can observe a result
+even if a waiting fiber disappears. Give each direction of the exchange
+one in-memory receipt keyed by transfer identity. It references the
+immutable final scope outcome, including the winning exit and any
+distinct retained cleanup failure. For a request, include the
+[input disposition](#uploads-and-request-bodies). The receipt survives
+cancellation of a waiting fiber for the exchange's lifetime.
+
+| Event | Decision |
+| --- | --- |
+| Admit | Register the child, stop target and empty receipt before starting work or publishing the body. A rejected launch must still settle its reservation. |
+| Child completes | With the transfer's completion decision, store its final outcome in the matching installed receipt and accept delivery of any outward failure. Then wake waiters outside the lock. A stale or repeated completion changes nothing. |
+| Waiter times out or leaves | Remove just that waiter. A disconnect can separately request transfer stop. The exchange retains responsibility through cleanup. Later observers see the same outcome. |
+| Exchange relinquishes its role before handoff | Remove the recipient and commit `Withdraw` together. Send each otherwise unobserved cause, including distinct cleanup, to the reporter once even if published later. Normal disconnect keeps the receipt installed. |
+| Receipt already owns the result | The exchange alone decides how to handle it. Replaying a receipt, a cleanup acknowledgment or an issuer's disposal notice creates no additional report. |
+
+The receipt belongs to the exchange. Its slot participates in the
+transfer tree's commit, without calling the host under a lock. Assign
+the recipient when linking the child. For an exchange transfer, the
+parent receives completion only, even during shutdown. It cannot
+inherit or report either error. A callback on the returned `F[Unit]` would
+reintroduce the [observed gap](../misc/stream-ownership-probes/readiness-0470c6e8/README.md#native-delivery).
+Use the scope's outcome for release accounting and the exchange's own
+protocol for wire completion. A host may need to reject a request or
+abort the transport before the transfer can finish draining.
 
 ### Effect support
 
@@ -451,10 +629,38 @@ stream. There is no implicit `runAsync` fallback.
 Bind the selected instance with `StreamRuntime.future(effect)` or
 `StreamRuntime.bind(backend, report)`. At a call site there is one
 `given StreamRuntime[F]`. Obtain `Effect[F]` from that runtime.
-The current adapters are internal to the Future, Cats Effect 3,
-ZIO 1 and ZIO 2 modules.
+Bind it once at service assembly and pass it to pages, transfers and
+exchanges. Independent roots may share the same runtime. Check runtime
+identity before moving an offer or attaching to a queue or hub. Reject
+a mismatch before changing either side, even for the same `F`.
 
-The backend implements three operations in [StreamApi.scala](../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamApi.scala).
+Revision 5 requires an `F[Unit]` worker in
+[StreamApi.scala](../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamApi.scala).
+That forces a read returning `F[Option[A]]` through an extra transformation
+before the backend sees it. In revision 6, let the backend observe the
+worker's actual result type `W` independently of the caller's answer `A`.
+
+```scala
+enum TaskExit[+W] {
+  case Completed(value: W)
+  case Canceled
+  case Failed(error: Throwable)
+  case Rejected(error: Throwable)
+}
+
+abstract class StreamBackend[F[_]](val effect: Effect[F]) {
+  def run[W, A](task: => F[W], answer: => F[A])(exited: TaskExit[W] => Unit): F[A]
+  def inline[W, A](task: => F[W], answer: => F[A])(exited: TaskExit[W] => Unit): F[A]
+  def handoff[A](create: => F[A])(commit: A => Unit, rollback: A => F[Unit]): F[Unit]
+}
+```
+
+For a read, pass `input.read()` directly as the by-name task. Pass the
+callback itself by name for an effectful step. The observer hands
+`Completed(value)` to the interpreter, which stores the payload under
+the matching turn and feeds only the exit decision to the pure model.
+If the turn has lost permission, discard the value and still acknowledge
+exit. Successful acquisition always follows the protected handoff below.
 
 * `handoff` protects creation through deposit while allowing timeouts
   inside the creator. A failed registration invokes rollback once.
@@ -470,6 +676,8 @@ commit `Exited` before `Finish(Completed)` to avoid canceling the worker
 that just completed. Wait for the final outcome only after the consumer
 answer. A canceled caller must also drain its owned obligations.
 
+### Physical exit and effect failure
+
 [TaskMachine](../modules/effect/src/main/scala/spoonbill/effect/scoped/TaskMachine.scala) specifies
 the race. `Settle` resumes the backend caller. `Finished` discharges the
 scope ticket through `Exited`. A read uses `ReadMachine.finish` for that
@@ -481,14 +689,54 @@ same discharge. Never send a second exit from an enclosing finalizer.
 | Worker fails or cancels itself | Settle from the actual exit even when the answer was never produced. | Finish once. No dangling answer promise. |
 | Worker exits normally | Await the answer. EOF can require retirement first. | Finish immediately so release can produce that answer. |
 | Answer or caller stop during work | Settle once and request interruption. | Wait for physical exit. Preserve a genuine late failure. |
+| Selected hook throws after work starts | Fail the operation if still pending and request stop. Preserve an earlier winner. | The original operation still owes its exit. A late value cannot publish. Route a distinct late failure once. |
+
+The backend owns the observation of execution. A strict Future can
+start in `delay(task)` before the selected hook on `flatMap(identity)`
+runs. That hook can throw, leaving the original Future running.
+Observing only the failed wrapper would tell the scope it is safe to
+close. This happened for both a read and a callback in the
+[Future controls](../misc/stream-ownership-probes/readiness-0470c6e8/Readiness.scala).
+
+1. Arm the task and reserve its uses before invoking the thunk. Run
+   selected entry hooks before construction. Reject only if entry can
+   still be fenced. A synchronous throw from an entered thunk counts
+   as its exit if it returned no work. The producer owns any work it
+   started without returning a handle.
+2. At the point of invocation capture the **original** returned Future
+   and register an unconditional completion observer before returning
+   to any selected map, flatten or startup hook. Use a trusted backend
+   callback for this bookkeeping. An already completed Future may
+   call back immediately. Commit state before running notifications.
+3. Keep the selected effect's hooks for application work and answer
+   delivery. If a launcher throws after entry, send a failed answer
+   and request scope stop. The original task still owns its exit.
+   Only the matching completion can discharge an entered use.
+   If physical work continues beyond the
+   returned effect, the adapter owes an independent acknowledgment.
+4. Apply this boundary at **each** user invocation, including setup,
+   reads, steps, writes, interruption, rollback and close. An observer
+   on the outer loop alone cannot protect an inner Future. Execute
+   mandatory cleanup and its acknowledgment even if instrumentation
+   fails. Never retry a close whose entry is uncertain.
+
+Entry hooks can therefore run earlier than in revision 5. This is
+an intentional timing change. Preserve hook errors and the selected
+effect instance. The backend supplies exit evidence, the task issues
+`Finished` once and the scope alone removes the ticket. Do not infer
+a second count of uses from pending Futures.
 
 An expected cancellation after an answer must not turn a successful
 read into scope cancellation. A caller stop also requests scope stop.
 An outer native finalizer alone cannot certify physical worker exit.
+Wrappers of cancelable effects must forward native `guarantee` so
+interruption still runs withdrawal and cleanup.
 See the [existing effect contract](../modules/effect/src/main/scala/spoonbill/effect/Effect.scala)
 and [handoff experiments](../misc/effect-handoff-probes/README.md).
 
-**Context boundary.** A new worker inherits its caller's context.
+### Context and backend support
+
+A new worker inherits its caller's context.
 Each sequential step in a loop sees the previous step's local changes.
 Cats Effect 3 does not promise to copy those updates back to the caller
 after the run. A separate pull can have a new worker. A shared router
@@ -521,13 +769,49 @@ and native stream migrations remain future work.
 | [Decoder](../modules/effect/src/main/scala/spoonbill/effect/Decoder.scala) | Allocate decoder state and pushback per traversal. Keep leftover input with the decoding session across frames. |
 | `sort` | A partition owns one reader and bounded racks. Preserve FIFO, whole-partition cancellation and explicit overflow. Open required racks before starting upstream. |
 | `buffer` | The producer owns its timer, queue and pending batch. Preserve accepted-prefix draining on failure and discard on cancellation. |
-| [Queue](../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamQueue.scala) | Reject a second reader. Withdrawal detaches it. `queue.stop()` drains accepted values before EOF. Owner cancellation discards values, wakes producers and fails reads with `StreamCanceled`. |
-| [Hub](../modules/effect/src/main/scala/spoonbill/effect/Hub.scala) | Register lanes on opening. The first demand starts upstream reads. Open all required subscriptions before the first pull. Detaching the last lane leaves the producer's owner in control. |
+| [Queue](../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamQueue.scala) | Reject a second reader. Apply [owner admission](#queue-admission) to attachment, delivery and blocked producers. Preserve graceful drain. |
+| [Hub](../modules/effect/src/main/scala/spoonbill/effect/Hub.scala) | Preserve dynamic subscriptions while live. [Retire the producer](#hub-retirement) after terminal routing and lane drainage. |
 | [FileIO reads](../modules/effect/src/main/scala/spoonbill/effect/io/FileIO.scala), `unfoldResource` | Defer allocation. A path can open again. An existing input is one-shot. Blocking operations run on the blocking executor. |
-| `FileIO.write` | A scoped sink owns one destination. Register before writing, stop new writes and close after the active write exits. Release the input even if opening the sink fails. |
-| `handleConsumed` | The exchange owns a single replayable result for consumption. Distinguish natural end, handler failure and withdrawal. |
-| Uploads and request bodies | A live offer belongs to the exchange until claimed. A failing consumer must settle the request and stop or drain the body according to transport policy. Retain the exchange through transmission of an echoed body. |
+| `FileIO.write` | Describe the sink as a resource. Run `scope.transfer(plan, sink)` so destination failure releases the input and revocation reaches the writer. |
+| `handleConsumed` | Replace observation of pulls alone with the [exchange receipt](#exchange-receipts) for consumption. Distinguish natural end, handler failure and withdrawal. |
 | fs2, ZIO, Akka and Pekko bridges | Bind each materialization to a traversal. Cover abandonment before the first pull, early completion, failure and interruption. Never assume that registering a finalizer on first read covers an unstarted body. |
+
+### Uploads and request bodies
+
+The exchange owns an incoming body until a consumer claims it. List
+file metadata first, then request each browser upload inside a scoped
+consumer. Returning a list of already open bodies leaves a request
+waiting if the application never visits an entry. Use a separate
+offer per upload. Ending one handler must leave the page and sibling
+uploads usable.
+
+An early `use(_.pull())` and a full drain can both finish with
+`Outcome(Completed, None)`. The exchange must also know **which input
+reached EOF**. Bind the request body identity before offering it. On
+its natural retirement, commit evidence of EOF to the exchange before
+detaching the segment. An unrelated suffix ending, a count of bytes,
+and a successful close cannot supply this evidence. Only the issuer
+decides whether someone may claim the input.
+
+| Request history | Consumption decision |
+| --- | --- |
+| Refused or abandoned before a consumer starts | Settle as refused or withdrawn immediately. Withdraw the unused offer. No consumer result is owed. |
+| Consumer succeeds and this input reached EOF | Acknowledge consumption after sink cleanup succeeds. |
+| Consumer succeeds without this input's EOF, or cancels | Record withdrawal. An early application result may still be useful. |
+| Consumer fails, or cleanup fails after success | Preserve the failure even if EOF was already observed. |
+
+Derive the decision from the input evidence and the outcome when
+publishing the receipt. An early refusal can initiate transport cleanup
+while an admitted consumer drains. If a response echoes the request,
+keep the exchange alive through transmission. Handler return alone
+cannot release the input.
+
+The transport must wake an outstanding read and either verify a
+bounded drain through the framing boundary or close the connection.
+Where an early refusal needs the socket, send it before closing and
+observe cleanup separately. The [standalone cancel path](../modules/http/src/main/scala/spoonbill/http/HttpServer.scala#L136)
+can leave a read in flight. The [ZIO HTTP probes](zio-http-request-body-lifetime-2026-12-11.md)
+also show why releasing a stream alone cannot authorize socket reuse.
 
 ### Downloads
 
@@ -538,19 +822,30 @@ Keep three independent decisions visible at the route.
    applies to managed pages without sign-in. A replacement owner cannot
    authorize an old view. Guarded sessions currently refuse these
    [legacy HTTP routes](../modules/spoonbill/src/main/scala/spoonbill/server/internal/SpoonbillServiceImpl.scala).
-2. **May this request take the input?** HEAD reads metadata only. Only
-   an authorized GET can claim. For a one-shot offer, one GET wins and
-   subsequent GETs receive 404. Keep a link to the transfer until it ends.
-   An unsuccessful second request cannot read a suffix of the first.
-   Do not hide a mutable claim flag in a copyable metadata record.
+2. **May this request take the input?** HEAD reads available metadata
+   only. Other methods except GET cannot take the input. One authorized
+   GET reserves the descriptor before headers. Concurrent and later
+   GETs receive 404. The frontend registry owns the transition from
+   available to serving to removed. It records the transfer identity
+   and retains the stop link through transmission. The descriptor
+   decides HTTP admission. Only the issuer scope can grant the input.
+   A failed start consumes the reservation and releases any claimed input.
 3. **Who ends the transfer?** The transfer scope owns its body. A
    disconnect, source failure or conversion error stops that transfer.
    The page owns the child lifetime. The HTTP exchange handles its
    result. Preserve the cause and keep the page and sibling downloads
-   usable.
-   Loss of output authority fences the page. Retirement withdraws unused
-   offers and stops linked transfers. Withdrawing a pending read must
-   abort an incomplete response, including an unsized one.
+   usable. Loss of output authority fences the page. Retirement
+   withdraws unused offers and stops linked transfers.
+
+Register the stop target and exchange receipt before publishing a
+response. Recheck the reservation and authority at publication. If
+retirement won during setup, stop the unpublished transfer. Abandonment
+before the first pull must still trigger cleanup. A completed input
+segment says nothing about bytes still waiting to be written. The
+[framing decision](adr/0005-transport-deadlines-and-framing.md)
+governs the final write. Abort an incomplete response, including an
+unsized one, without sending a successful terminator. Keep the exchange
+until transmission and transfer cleanup have both settled.
 
 Offer retries only through an explicit factory for a fresh complete
 representation per authorized GET. Specify a stable version and length
@@ -559,7 +854,33 @@ concurrent attempts. Reopening a path alone cannot promise identical
 bytes. A transfer surviving its page would need an independently owned
 export with its own authority and lifetime. Keep that separate.
 
-## How to review and run the model
+## Revision 6 acceptance cases
+
+These are requirements for the implementation review. The
+[local diagnostics](../misc/stream-ownership-probes/readiness-0470c6e8/README.md)
+reproduce the starting failures. Turn each observation into an assertion
+and test both orders of the relevant events. A timeout is a failed
+progress check, never evidence that a resource has been released.
+
+| Boundary | Test and required outcome |
+| --- | --- |
+| Transfer | Stop the issuer and the receiving page separately during sink setup and a blocked write. Both hooks must run without rescuing the write. Hold its actual exit and check neither handle closes early. A late creation closes once. A competing claim never opens a second sink. |
+| Segment | Delay revocation until an empty or nonempty segment retires. The suffix continues. Disconnect during that suffix and verify the host still stops it. A write failure and independent close failure each have one observer. |
+| Execution | Throw before entry, after dispatch and while a read, step, interrupt or close is pending. Check actual completion inside the finalizer. Include synchronous throws, ready Futures, duplicate callbacks and a distinct late failure. |
+| Runtime | Use two runtimes over the same effect type. Reject a foreign offer, queue or hub before mutation. Verify the original runtime can still use each handle. |
+| Queue | Hold cleanup after owner stop. Try attachment, offer, buffered take, promotion and graceful stop across roots. No admission succeeds. Race reader withdrawal with delivery and reenter from a notification. Verify FIFO order and a fresh reader. |
+| Hub | Drain a slow tail after a fast subscriber sees EOF. Join a replacement during a live read. Fail upstream with zero, one and several lanes racing detach. Check fallback reporting and owner stop with idle lanes. After 200 fully drained hubs, child links return to baseline. |
+| Delivery | Gate cancellation around receipt storage on CE3 and both ZIO versions. Replay after waiter cancellation. Exercise withdrawal, launch rejection and primary plus cleanup failure with a live and a stopping parent. Each cause gets one recipient. |
+| Request | Compare a successful early return with a full drain. Only one acknowledges consumption. Test refusal without a claim and failure after the final pull. |
+| HTTP and browser | Test simultaneous GETs, HEAD, failed upload handlers, abandoned bodies, early responses, echo and disconnect before and during writes. Check exact bytes, page usability, release counts and connection reuse independently on standalone, Akka, Pekko and ZIO HTTP. |
+
+Keep the ordering, descriptor, deep join, instrumentation and cost
+controls from [revision 5](stream-ownership-experiments.md#revision-5-implementation).
+Add a sustained transfer workload with a slow destination and a
+long-lived page. Record latency, allocation and retained children
+alongside the in-memory merge comparison.
+
+### Existing model and tests
 
 1. Check [the API](../modules/effect/src/test/scala/spoonbill/effect/scoped/StreamApiSpec.scala) for
    application composition and unforgeable live handles.
@@ -580,14 +901,12 @@ contains the historical review fixtures and current stress checks.
 
 ### Adoption order
 
-1. **This change** introduces the private stream core, adapters and
-   regression tests. Run the broader workload and diagnostic checks
-   before exposing an application API.
-2. Migrate sinks, uploads and downloads. Wrap an incoming legacy body as
-   a scoped one-shot offer and expose an outgoing plan to legacy
-   transports through a single linked cursor. Check exact bytes, page
-   state, disconnect and cleanup on all four servers.
-3. Migrate partitioning, batches, decoders, HTTP and native bridges.
-   Replace the temporary hub bridge, remove the migration adapters and
-   change the API, contract tests and affected ADRs together. Verify the
-   backend matrix before shipping the next major version.
+1. Review the revision 6 contracts against the private core. Implement
+   physical exit observation before relying on it for transfers. Exercise
+   the queue and hub rules independently, then run the combined probes.
+2. Migrate sinks, uploads and downloads with a host receipt and an
+   explicit stop path on each transport. Verify the real exchanges
+   before replacing the published routes.
+3. Migrate partitioning, batches, decoders and native bridges. Remove
+   temporary adapters and update the public API, contract tests, support
+   matrix and affected ADRs together for the next major release.

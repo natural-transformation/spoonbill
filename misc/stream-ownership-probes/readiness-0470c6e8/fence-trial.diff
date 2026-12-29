@@ -1,0 +1,49 @@
+--- a/modules/effect/src/main/scala/spoonbill/effect/scoped/StreamEngine.scala
++++ b/modules/effect/src/main/scala/spoonbill/effect/scoped/StreamEngine.scala
+@@ -506,7 +506,7 @@
+
+       def queue[A](capacity: Capacity): F[Queue[F, A]] = {
+         val resource = Resource[F, Mailbox[A]](
+-          _.acquire(f.delay(new Mailbox(new StreamQueue(f, capacity))))(_.queue.cancel()),
++          _.acquire(f.delay(new Mailbox(new StreamQueue(f, capacity, () => accepting))))(_.queue.cancel()),
+           _.queue.cancel(), _ => f.unit
+         )
+         f.map(acquire(resource))(_._2)
+--- a/modules/effect/src/main/scala/spoonbill/effect/scoped/StreamQueue.scala
++++ b/modules/effect/src/main/scala/spoonbill/effect/scoped/StreamQueue.scala
+@@ -6,7 +6,7 @@
+ /** One bounded FIFO. The queue's owner ends it; a cursor owns just its
+   * registration. The queue lock always precedes the reader's admission check.
+   */
+-private[scoped] final class StreamQueue[F[_], A](effect: Effect[F], capacity: Capacity) {
++private[scoped] final class StreamQueue[F[_], A](effect: Effect[F], capacity: Capacity, ownerLive: () => Boolean = () => true) {
+   import QueueReadMachine.State
+
+   private type Receive = Effect.Promise[Option[A]]
+@@ -29,7 +29,7 @@
+     case State.Waiting(owner, receive) =>
+       QueueMachine.pull(lifecycle, values.nonEmpty) match {
+         case QueueMachine.Pull.Wait => nothing
+-        case _ if QueueMachine.isClosed(lifecycle) || !owner.accepting() =>
++        case _ if !ownerLive() || QueueMachine.isClosed(lifecycle) || !owner.accepting() =>
+           reader = QueueReadMachine.resolve(reader, accepted = false)
+           () => receive(Left(new StreamCanceled))
+         case QueueMachine.Pull.Buffered =>
+@@ -59,7 +59,7 @@
+     val key = new Object
+     StreamRoutingRuntime.protect(effect.promise[Boolean] { accepted =>
+       val notify = lock.synchronized {
+-        if (!QueueMachine.mayOffer(lifecycle)) () => accepted(Right(false))
++        if (!ownerLive() || !QueueMachine.mayOffer(lifecycle)) () => accepted(Right(false))
+         else if (values.size == capacity.value) {
+           producers.put(key, (value, accepted))
+           nothing
+@@ -121,7 +121,7 @@
+
+   def input(accepting: () => Boolean): Resource[F, Input[F, A]] = {
+     def attach(): Input[F, A] = lock.synchronized {
+-      if (QueueMachine.isClosed(lifecycle)) throw new StreamCanceled
++      if (!ownerLive() || QueueMachine.isClosed(lifecycle)) throw new StreamCanceled
+       val next = new Reader(accepting)
+       reader = QueueReadMachine.attach(reader, next).getOrElse {
+         throw new IllegalStateException("The queue already has a reader")

@@ -1,6 +1,12 @@
 # Reviewing the scoped stream core
 
-Start with the [revision 5 proposal](stream-merge-cancellation-proposal.md).
+The PR at `0470c6e8` implements [revision 5](https://github.com/natural-transformation/spoonbill/blob/0470c6e8b715ed629e59c3ae945dd318d733d43a/docs/stream-merge-cancellation-proposal.md).
+For the design review, start with [what changed in revision 6](stream-merge-cancellation-proposal.md#what-changed-in-revision-6)
+and the [new acceptance cases](stream-merge-cancellation-proposal.md#revision-6-acceptance-cases).
+The [readiness probes](../misc/stream-ownership-probes/readiness-0470c6e8/README.md)
+exercise the existing code. The proposed transfer operation, stronger
+execution and distribution rules, and exchange receipts are still pending.
+
 The implementation lives in [spoonbill.effect.scoped](../modules/effect/src/main/scala/spoonbill/effect/scoped/).
 It is private to Spoonbill. Existing application code still uses
 [the current Stream](../modules/effect/src/main/scala/spoonbill/effect/Stream.scala).
@@ -26,7 +32,29 @@ native adapters, probe archive and documentation are separate commits.
 | [PlanRuntime](../modules/effect/src/main/scala/spoonbill/effect/scoped/PlanRuntime.scala) and [StreamQueue](../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamQueue.scala) | The item carries its producing resources. Merge retains round-robin order. Joining defers the right side. Queue cancellation wakes a blocked producer and distinguishes owner withdrawal from EOF. |
 | [Cats Effect 3](../interop/ce3/src/main/scala/spoonbill/cats/Ce3StreamBackend.scala), [ZIO 1](../interop/zio/src/main/scala/spoonbill/zio/Zio1StreamBackend.scala), [ZIO 2](../interop/zio2/src/main/scala/spoonbill/zio/Zio2StreamBackend.scala) | A creator can time itself out. Parent cancellation still joins late creation. A worker can be interrupted independently while successive steps share local context. |
 
-## Three traces worth following
+## Revision 6 design review
+
+Read each trace against the proposed contract, then compare the trial
+with the current code. The changes are local to the proposal.
+
+1. [Revoke a copy](stream-merge-cancellation-proposal.md#one-transfer-owns-both-ends)
+   while its writer is blocked. Identify the owner that can signal both
+   ends. Repeat with a delayed revocation after the claimed segment's EOF.
+2. Compare the [proposed backend signatures](stream-merge-cancellation-proposal.md#effect-support)
+   with the current `F[Unit]` worker. [Fail a wrapper](stream-merge-cancellation-proposal.md#physical-exit-and-effect-failure)
+   after a read or step returns a pending Future. Check which event
+   discharges the use and how a second failure is observed.
+3. [Delay queue cleanup](stream-merge-cancellation-proposal.md#queue-admission)
+   after owner stop. Try the same take with only the reader withdrawn.
+   The surviving value and the successor's permission differ.
+4. [Drain a hub](stream-merge-cancellation-proposal.md#hub-retirement)
+   with one slow subscriber. Check who preserves its tail, then who
+   discharges the producer link. Repeat while upstream is still live.
+5. [Cancel an HTTP waiter](stream-merge-cancellation-proposal.md#exchange-receipts)
+   before and after the result is stored. Find the single recipient
+   responsible for the failure in each history.
+
+## Three traces through the existing implementation
 
 1. **A page recovers from a bad upload.** Follow `Run.open` into a
    fresh traversal, fail its read, handle the error, and open another
@@ -48,9 +76,18 @@ native adapters, probe archive and documentation are separate commits.
 From the checkout root, inspect the changes from the reviewed baseline.
 
 ```sh
+git diff 0470c6e8 -- docs/stream-merge-cancellation-proposal.md
 git diff --stat 2124fe2a...HEAD
 git diff 2124fe2a...HEAD -- modules/effect interop/ce3 interop/zio interop/zio2
 node scripts/check-core-purity.mjs
+```
+
+Reproduce the revision 5 gaps in the local review checkout. Inspect
+the diagnostic output as described in the probe README even if all
+the existing suites pass.
+
+```sh
+nix develop --no-write-lock-file --command bash misc/stream-ownership-probes/readiness-0470c6e8/run.sh native
 ```
 
 Run the focused suites in the pinned shell.

@@ -8,6 +8,12 @@ questions being tested.
 
 ## Current implementation
 
+The [readiness probes](readiness-0470c6e8/README.md) reproduce the
+transfer, Future, queue and hub cases that prompted
+[revision 6](../../docs/stream-merge-cancellation-proposal.md#what-changed-in-revision-6).
+They run against the private revision 5 code and include separate
+diagnostic patches.
+
 See [revision 5](revision-5/README.md) for generated Future programs, file
 descriptors, deep joins and comparative elapsed time. The
 [native diagnostic](revision-5/native/README.md) exercises the three native

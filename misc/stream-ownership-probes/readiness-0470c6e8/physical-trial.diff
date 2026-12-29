@@ -1,0 +1,31 @@
+--- a/modules/effect/src/main/scala/spoonbill/effect/scoped/FutureStreamBackend.scala
++++ b/modules/effect/src/main/scala/spoonbill/effect/scoped/FutureStreamBackend.scala
+@@ -6,7 +6,7 @@
+
+ private[scoped] final class FutureStreamBackend(selected: Effect[Future]) extends StreamBackend[Future](selected) {
+   def run[A](task: => Future[Unit], answer: => Future[A])(exited: TaskExit => Unit): Future[A] = {
+-    effect.runAsync(effect.delayAsync(task)) {
++    effect.runAsync(Try(task).fold(Future.failed, identity)) {
+       case Right(_)                => exited(TaskExit.Completed)
+       case Left(_: StreamCanceled) => exited(TaskExit.Canceled)
+       case Left(error)             => exited(TaskExit.Failed(error))
+--- a/modules/effect/src/main/scala/spoonbill/effect/scoped/StreamEngine.scala
++++ b/modules/effect/src/main/scala/spoonbill/effect/scoped/StreamEngine.scala
+@@ -638,7 +638,7 @@
+         val done = Promise[Option[Item[A, Uses]]]()
+         var started = Option.empty[ReadMachine.Ticket]
+         var value = Option.empty[A]
+-        def work: F[Unit] = f.delayAsync {
++        def work: F[Unit] = {
+           val begin = boundary.commit {
+             ReadMachine.begin(run.state, id, cursor, new PullMachine.Demand, new PullMachine.Turn) match {
+               case Right(read) =>
+@@ -650,7 +650,7 @@
+             }
+           }
+           begin match {
+-            case PC.Read => f.map(f.delayAsync(input.read()))(v => value = v)
++            case PC.Read => f.map(input.read())(v => value = v)
+             case PC.DeliverEnd(_) => f.unit
+             case _ => f.fail(new StreamCanceled)
+           }

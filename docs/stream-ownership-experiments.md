@@ -1,10 +1,34 @@
 # Evidence for streams, cursors and ownership
 
-The [revision 5 proposal](stream-merge-cancellation-proposal.md) now has
-an internal interpreter. The baseline for the public implementation is
-`2124fe2a`. The [fixture archive](../misc/stream-ownership-probes/README.md)
-separates the historical model and trial runs from measurements of the
-current core. The local runs used JDK 21 and Scala 3.3.9.
+The [revision 6 proposal](stream-merge-cancellation-proposal.md) responds
+to tests of the private revision 5 interpreter at `0470c6e8`. The public
+baseline is `2124fe2a`. The [fixture archive](../misc/stream-ownership-probes/README.md)
+separates historical trials from measurements of the current core.
+The local runs used JDK 21 and Scala 3.3.9.
+
+## Revision 6 evidence
+
+The [readiness assessment](../misc/stream-ownership-probes/readiness-0470c6e8/README.md)
+contains the reproduction commands, controls and three independent trial
+patches. The 90 scoped tests passed on the same revision that exhibited
+all four problems. These observations motivate the new contracts.
+Verification of revision 6 itself awaits implementation.
+
+| Probe on `0470c6e8` | Control or attempted repair | What it establishes |
+| --- | --- | --- |
+| Revoke an offered input during a blocked write. | Stopping the receiver woke the writer. Stopping only the issuer required an external wakeup. A shared transfer scope woke the writer in both cases and refused a second copy before opening another sink. | The writer's interrupt was effective. The sibling scopes left it outside the revocation path. |
+| Throw from Future instrumentation after a read or `evalMap` starts. | Both closed the source with the original Future still pending. Removing one `delayAsync` changed neither result. Removing additional wrappers protected the read but still closed during the step. | Observe each original invocation. Changing only the read path leaves callbacks exposed. |
+| Offer 42 after owner stop with cleanup paused. | An independent reader received 42. A trial checking the owner refused the offer and the reader received `StreamCanceled`. | Waiting for cleanup leaves a gap. The other queue orderings still need joint admission checks. |
+| Consume 200 one-element hubs on one page. | All values arrived. All 200 producer links remained until page shutdown. | This measures retained child links. The descriptor check below concerns a different resource. |
+
+Across CE3, ZIO 1 and ZIO 2, 648 controlled outcome cases and 48
+delivery gates passed. In a separate instrumented sample of 54,000
+explicit-stop programs, 31 unmatched injections lacked a matching
+failed worker exit. Three had one, one on ZIO 1 and two on ZIO 2.
+All three traces showed acceptance before withdrawal. There were no
+duplicates. The proposed [exchange receipt](stream-merge-cancellation-proposal.md#exchange-receipts)
+changes who accepts a host result. The ordinary effect interface
+cannot establish that later application code observed it.
 
 ## Revision 5 implementation
 
