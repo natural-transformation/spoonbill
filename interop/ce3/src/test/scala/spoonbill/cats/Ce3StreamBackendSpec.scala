@@ -105,6 +105,97 @@ final class Ce3StreamBackendSpec extends AnyFlatSpec with Matchers {
     input.events.toArray.toList shouldBe List("read", "left", "closed")
   }
 
+  it should "join an interrupted pull, fold or foreach before its enclosing bracket closes" in {
+    checkInterrupted { (page, source, write, close) =>
+      page.open(source.evalMap(n => write.as(n))).flatMap(_.pull().void.guarantee(close))
+    }
+    checkInterrupted { (page, source, write, close) =>
+      page.open(source.evalMap(n => write.as(n))).flatMap(_.fold(0)(_ + _).void.guarantee(close))
+    }
+    checkInterrupted { (page, source, write, close) =>
+      val file = Resource[IO, Unit](_.acquire(IO.unit)(_ => IO.unit), _ => IO.unit, _ => close)
+      page.open(source).flatMap(cursor => page.useResource(file)(_ => cursor.foreach(_ => write)))
+    }
+  }
+
+  private def checkInterrupted(read: (Scope[IO], Stream[IO, Int], IO[Unit], IO[Unit]) => IO[Unit]): Unit = {
+    val input = new Source
+    val next = run(Scope.scoped[IO, Option[Int]] { page =>
+      for {
+        entered <- IO.deferred[Unit]
+        stopped <- IO.deferred[Unit]
+        leave   <- IO.deferred[Unit]
+        source = Stream.Source(input.resource.copy(interrupt = _ => stopped.complete(()).void))
+        write = IO.uncancelable(_ => entered.complete(()) *> leave.get *> input.note("written"))
+        reader <- read(page, source, write, input.note("bracket closed")).start
+        _      <- entered.get
+        cancel <- reader.cancel.start
+        _      <- stopped.get
+        // The parent can run another traversal while this one is draining.
+        value <- page.use(Stream.Values[IO, Int](Vector(42)))(_.pull())
+        _     <- leave.complete(())
+        _     <- cancel.joinWithNever
+      } yield value
+    })
+    next shouldBe Some(42)
+    input.events.toArray.toList shouldBe List("read", "written", "closed", "bracket closed")
+  }
+
+  it should "keep a manual demand exclusive while its backend delays a completed answer" in {
+    val held = Promise[Unit]()
+    val delayed = new StreamBackend[IO](selected) {
+      def run[A](task: => IO[Unit], answer: => IO[A])(exited: TaskExit => Unit): IO[A] =
+        backend.run(task, answer)(exited).flatMap { value =>
+          if (value == Some(1)) IO(held.success(())) *> IO.never[A] else IO.pure(value)
+        }
+      def inline[A](task: => IO[Unit], answer: => IO[A])(exited: TaskExit => Unit): IO[A] =
+        backend.inline(task, answer)(exited)
+      def handoff[A](create: => IO[A])(commit: A => Unit, rollback: A => IO[Unit]): IO[Unit] =
+        backend.handoff(create)(commit, rollback)
+    }
+    val (overlap, next) = run(StreamRuntime.bind(delayed).scoped { page =>
+      for {
+        cursor  <- page.open(Stream.Values[IO, Int](Vector(1, 2)))
+        first   <- cursor.pull().start
+        _       <- IO.fromFuture(IO.pure(held.future))
+        overlap <- cursor.pull().attempt
+        _       <- first.cancel
+        next    <- page.use(Stream.Values[IO, Int](Vector(42)))(_.pull())
+      } yield (overlap, next)
+    })
+    overlap.left.map(_.getClass) shouldBe Left(classOf[IllegalStateException])
+    next shouldBe Some(42)
+  }
+
+  it should "ignore withdrawal after a manual answer has handed the cursor to the next reader" in {
+    val handedOff = Promise[Unit]()
+    val delayed = new IO3Effect(global) {
+      // Pause the first caller after delivery but before its finalizer.
+      override def guarantee[A](task: IO[A])(finalizer: => IO[Unit]): IO[A] =
+        super.guarantee(task.flatMap { value =>
+          if (value == Some(1)) IO(handedOff.success(())) *> IO.never[A] else IO.pure(value)
+        })(finalizer)
+    }
+    val next = run(StreamRuntime.bind(Ce3StreamBackend(delayed)).scoped { page =>
+      for {
+        entered <- IO.deferred[Unit]
+        leave   <- IO.deferred[Unit]
+        source = Stream.Values[IO, Int](Vector(1, 2)).evalMap { n =>
+          if (n == 2) entered.complete(()) *> leave.get.as(n) else IO.pure(n)
+        }
+        cursor <- page.open(source)
+        first  <- cursor.pull().start
+        _      <- IO.fromFuture(IO.pure(handedOff.future))
+        second <- cursor.pull().start
+        _      <- entered.get
+        _      <- first.cancel
+        _      <- leave.complete(())
+        value  <- second.joinWithNever
+      } yield value
+    })
+    next shouldBe Some(2)
+  }
+
   it should "tell the waiting caller when a foreach step cancels itself" in {
     val result = run(for {
       entered <- IO.deferred[Unit]

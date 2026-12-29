@@ -12,7 +12,10 @@ import TaskMachine.{Command as TC, Event as TE}
   * operations on an ownership tree commit under its own short monitor.
   * Notifications, physical I/O and application functions run afterwards.
   */
-private[scoped] final class StreamEngine(report: Throwable => Unit) extends StreamInterpreter {
+private[scoped] final class StreamEngine(
+  report: Throwable => Unit,
+  cleanupExecutor: ExecutionContext = ExecutionContext.global
+) extends StreamInterpreter {
   private[scoped] def scoped[F[_], R](runtime: StreamRuntime[F])(consume: Scope[F] => F[R]): F[R] =
     runtime.effect.delayAsync {
       val tree = new Tree(runtime)
@@ -20,7 +23,13 @@ private[scoped] final class StreamEngine(report: Throwable => Unit) extends Stre
     }
 
   private final class Tree[F[_]](rt: StreamRuntime[F]) {
-    private given f: Effect[F] = rt.effect
+    // A continuation hook may reject application work before entry. Once a
+    // use is admitted, its observation and cleanup must run unconditionally.
+    // Custom effects and native runtimes keep their own control primitives.
+    private given f: Effect[F] = Effect.bookkeeping(rt.effect)
+    private def application[A](body: => F[A]): F[A] =
+      if (f eq rt.effect) body else rt.effect.delayAsync(body)
+
     private val boundary = new Boundary
     private type Uses = Map[Run, Set[Id]]
     private type Opened[A] = Node[F, A, Uses]
@@ -32,7 +41,7 @@ private[scoped] final class StreamEngine(report: Throwable => Unit) extends Stre
       f.recover(f.map(f.delayAsync(task))(a => Success(a): Try[A])) { case e => scala.util.Failure(e) }
 
     def root[A](consume: Scope[F] => F[A]): F[A] =
-      new Run(new Driver).consumer(consume)
+      new Run(new Driver(cleanupExecutor)).consumer(consume)
 
     /** An answer can arrive before an executing worker has finally left.
       * Only Finished discharges the admitted work. The native run primitive
@@ -68,10 +77,11 @@ private[scoped] final class StreamEngine(report: Throwable => Unit) extends Stre
       }
 
       def perform(task: => F[A], drive: Boolean = false): F[A] = {
-        def worker = f.delayAsync {
+        // The backend suspends its by-name task and observes what it returns.
+        // Another suspension here could end before the work that it started.
+        def worker =
           if (boundary.commit(signal(TE.Enter))) f.map(task)(a => value = Some(a))
           else f.unit
-        }
         def exited(result: TaskExit): Unit = boundary.commit {
           val why = owner.taskExit(result)
           val event = (state, why) match {
@@ -297,7 +307,7 @@ private[scoped] final class StreamEngine(report: Throwable => Unit) extends Stre
         def drain = f.flatMap(driver.drive(completed.isCompleted))(_ => await(completed))
         f.guarantee(f.delayAsync {
           ticket = gate.commit(enter(Map.empty, job.stop))
-          val run = if (ticket.isEmpty) f.fail[A](new StreamCanceled) else job.perform(body(this), drive = true)
+          val run = if (ticket.isEmpty) f.fail[A](new StreamCanceled) else job.perform(application(body(this)), drive = true)
           f.flatMap(attempt(run))(r => f.flatMap(drain)(_ => result(r.get)))
         })(f.delayAsync {
           gate.commit {
@@ -314,7 +324,7 @@ private[scoped] final class StreamEngine(report: Throwable => Unit) extends Stre
       def nested[A](uses: Uses)(body: Scope[F] => F[A]): F[A] = f.delayAsync {
         var started = Option.empty[Run]
         f.guarantee(f.delayAsync {
-          started = gate.commit(branch(uses, new Driver))
+          started = gate.commit(branch(uses, new Driver(cleanupExecutor)))
           started.fold(f.fail[A](new StreamCanceled))(_.consumer(body))
         })(f.delayAsync {
           started.fold(f.unit)(child => child.abandon())
@@ -389,10 +399,10 @@ private[scoped] final class StreamEngine(report: Throwable => Unit) extends Stre
         val answer = Promise[A]()
         var value = Option.empty[A]
         var tickets = Option.empty[Tickets]
-        def work: F[Unit] = f.delayAsync {
+        def work: F[Unit] = {
           tickets = gate.commit(enter(uses, nothing))
           if (tickets.isEmpty) f.fail(new StreamCanceled)
-          else f.map(f.delayAsync(task))(a => value = Some(a))
+          else f.map(application(task))(a => value = Some(a))
         }
         rt.backend.inline(work, await(answer)) { exit =>
           gate.commit {
@@ -601,7 +611,7 @@ private[scoped] final class StreamEngine(report: Throwable => Unit) extends Stre
           else {
             // Capture a failure inside the protected creator. A pending
             // native interruption can otherwise replace it at join.
-            def observed = f.recoverF(create) { case e =>
+            def observed = f.recoverF(application(create)) { case e =>
               f.delayAsync { creationFailure = Some(run.abnormal(e)); f.fail(e) }
             }
             f.recoverF(rt.backend.handoff(observed)(a => boundary.commit {
@@ -624,7 +634,7 @@ private[scoped] final class StreamEngine(report: Throwable => Unit) extends Stre
         })
       }
 
-      def open(): F[(Id, A)] = f.flatMap(job.perform(resource.open(this)))(_ => await(ready))
+      def open(): F[(Id, A)] = f.flatMap(job.perform(application(resource.open(this))))(_ => await(ready))
     }
 
     /** A read enters inside the observed worker. Its return and retirement
@@ -638,7 +648,7 @@ private[scoped] final class StreamEngine(report: Throwable => Unit) extends Stre
         val done = Promise[Option[Item[A, Uses]]]()
         var started = Option.empty[ReadMachine.Ticket]
         var value = Option.empty[A]
-        def work: F[Unit] = f.delayAsync {
+        def work: F[Unit] = {
           val begin = boundary.commit {
             ReadMachine.begin(run.state, id, cursor, new PullMachine.Demand, new PullMachine.Turn) match {
               case Right(read) =>
@@ -650,7 +660,7 @@ private[scoped] final class StreamEngine(report: Throwable => Unit) extends Stre
             }
           }
           begin match {
-            case PC.Read => f.map(f.delayAsync(input.read()))(v => value = v)
+            case PC.Read => f.map(application(input.read()))(v => value = v)
             case PC.DeliverEnd(_) => f.unit
             case _ => f.fail(new StreamCanceled)
           }
@@ -708,9 +718,7 @@ private[scoped] final class StreamEngine(report: Throwable => Unit) extends Stre
 
       private def take[B](turn: Turn, end: B)(consume: Item[A, Uses] => F[B]): F[B] =
         f.flatMap(node.next()) {
-          case Some(item) =>
-            val action = boundary.commit(move(PE.Value(turn)))
-            if (action.isInstanceOf[PC.Deliver]) consume(item) else f.fail(new StreamCanceled)
+          case Some(item) => consume(item)
           case None =>
             if (boundary.commit(move(PE.Eof(turn))) != PC.Retire) f.fail(new StreamCanceled)
             else f.map(plan.retire(id)) { _ =>
@@ -726,12 +734,18 @@ private[scoped] final class StreamEngine(report: Throwable => Unit) extends Stre
         val job = new Job[B](plan, exit => b => {
           ticket.foreach(plan.left(_, Outcome(exit))(using b))
         })
-        def withdraw(): F[Unit] = f.delay {
-          if (ticket.isDefined) boundary.commit {
-            plan.abandonResult()
-            plan.stop()
-            job.signal(TE.Stop)
-            ()
+        // The enclosing bracket can close a handle used by this worker as
+        // soon as we return. Stop the traversal and join it outside the lock.
+        // Its caller is in the parent and is never part of this wait.
+        def withdraw(): F[Unit] = f.delayAsync {
+          if (ticket.isEmpty) f.unit
+          else {
+            boundary.commit {
+              plan.abandonResult()
+              plan.stop()
+              job.signal(TE.Stop)
+            }
+            f.recover(plan.awaitReleased()) { case _ => () }
           }
         }
 
@@ -752,13 +766,19 @@ private[scoped] final class StreamEngine(report: Throwable => Unit) extends Stre
             case PC.DeliverEnd(_) => f.pure(end)
             case PC.Read =>
               f.flatMap(attempt(job.perform(read(turn)))) { answer =>
-                val eof = boundary.commit(cursor == ReaderState.Exhausted)
-                if (eof || answer.isFailure || !plan.accepting) {
+                // A manual pull stays pending through backend delivery.
+                // Only this turn can hand off the value and disarm withdrawal
+                // together. A loop delivers each step inside its worker.
+                val delivered = answer.isSuccess && boundary.commit {
+                  if (cursor != ReaderState.Exhausted && move(PE.Value(turn)) == PC.Deliver(first)) {
+                    ticket = None
+                    true
+                  } else false
+                }
+                if (delivered) f.fromTry(answer)
+                else {
                   val why = answer.fold(plan.abnormal, _ => Exit.Completed)
                   f.flatMap(plan.finish(why))(_ => plan.result(answer.get))
-                } else {
-                  ticket = None
-                  f.fromTry(answer)
                 }
               }
             case _ => f.fail(reason(boundary.commit(ScopeMachine.exit(plan.state)).getOrElse(Exit.Canceled)))
@@ -780,7 +800,8 @@ private[scoped] final class StreamEngine(report: Throwable => Unit) extends Stre
           // The loop worker already holds its own ticket. Only borrowed
           // resources require additional uses spanning the callback.
           val callback =
-            if (item.uses.isEmpty) combine(state, item.value)
+            if (boundary.commit(move(PE.Value(turn))) != PC.Deliver(step)) f.fail(new StreamCanceled)
+            else if (item.uses.isEmpty) application(combine(state, item.value))
             else plan.callback(item.uses)(combine(state, item.value))
           f.flatMap(callback) { next =>
             val demand = new StepDemand

@@ -56,7 +56,7 @@ final class StreamQueueSpec extends AnyFlatSpec with Matchers {
       val q = owner.queue()
       val first = q.stream.use(_.pull())
       first.isCompleted shouldBe false
-      await(q.stream.use(_.pull()).failed) shouldBe a[IllegalStateException]
+      await(q.stream.use(_.pull()).failed).getClass shouldBe classOf[IllegalStateException]
       await(q.offer(7)) shouldBe true
       await(first) shouldBe Some(7)
       val next = q.stream.use(_.pull())

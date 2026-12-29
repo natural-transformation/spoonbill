@@ -39,11 +39,10 @@ private[scoped] object StreamControl {
     * context of the run. A strict Future has no fiber to wake.
     * The scope's outcome alone decides when draining is complete.
     */
-  final class Driver[F[_]](using f: Effect[F]) {
+  final class Driver[F[_]](executor: ExecutionContext)(using f: Effect[F]) {
     private val strict = f.unit.isInstanceOf[Future[?]]
     private val todo = mutable.Queue.empty[() => F[Unit]]
     private var bell = Promise[Unit]()
-    private val executor = ExecutionContext.global
 
     def wake(): Unit = if (!strict) {
       val old = synchronized {

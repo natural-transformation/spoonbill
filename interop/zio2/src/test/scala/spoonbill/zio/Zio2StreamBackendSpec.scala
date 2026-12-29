@@ -106,6 +106,42 @@ final class Zio2StreamBackendSpec extends AnyFlatSpec with Matchers {
     input.events.toArray.toList shouldBe List("read", "left", "closed")
   }
 
+  it should "join an interrupted pull, fold or foreach before its enclosing bracket closes" in {
+    checkInterrupted { (page, source, write, close) =>
+      page.open(source.evalMap(n => write.as(n))).flatMap(_.pull().unit.ensuring(close))
+    }
+    checkInterrupted { (page, source, write, close) =>
+      page.open(source.evalMap(n => write.as(n))).flatMap(_.fold(0)(_ + _).unit.ensuring(close))
+    }
+    checkInterrupted { (page, source, write, close) =>
+      val file = Resource[Task, Unit](_.acquire(selected.unit)(_ => selected.unit), _ => selected.unit, _ => close)
+      page.open(source).flatMap(cursor => page.useResource(file)(_ => cursor.foreach(_ => write)))
+    }
+  }
+
+  private def checkInterrupted(read: (Scope[Task], Stream[Task, Int], UIO[Unit], UIO[Unit]) => Task[Unit]): Unit = {
+    val input = new Source
+    val next = run(Scope.scoped[Task, Option[Int]] { page =>
+      for {
+        entered <- Promise.make[Nothing, Unit]
+        stopped <- Promise.make[Nothing, Unit]
+        leave   <- Promise.make[Nothing, Unit]
+        source = Stream.Source(input.resource.copy(interrupt = _ => stopped.succeed(()).unit))
+        write = (entered.succeed(()) *> leave.await *> input.note("written")).uninterruptible
+        reader <- read(page, source, write, input.note("bracket closed")).fork
+        _      <- entered.await
+        cancel <- reader.interrupt.fork
+        _      <- stopped.await
+        // The parent can run another traversal while this one is draining.
+        value <- page.use(Stream.Values[Task, Int](Vector(42)))(_.pull())
+        _     <- leave.succeed(())
+        _     <- cancel.join
+      } yield value
+    })
+    next shouldBe Some(42)
+    input.events.toArray.toList shouldBe List("read", "written", "closed", "bracket closed")
+  }
+
   it should "tell the waiting caller when a foreach step interrupts itself" in {
     val result = run(for {
       entered <- Promise.make[Nothing, Unit]

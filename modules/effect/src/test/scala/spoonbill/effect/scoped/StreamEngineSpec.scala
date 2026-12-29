@@ -76,7 +76,7 @@ final class StreamEngineSpec extends AnyFlatSpec with Matchers {
   it should "reject a nested pull in the same step, including on the last line" in {
     val source = new Source()
     await(source.plan.use(c => c.foreach(_ => c.pull().failed.map { e =>
-      e shouldBe a[IllegalStateException]
+      e.getClass shouldBe classOf[IllegalStateException]
       ()
     })))
     source.reads.get() shouldBe 3
@@ -113,7 +113,7 @@ final class StreamEngineSpec extends AnyFlatSpec with Matchers {
     try {
       await(entered.future)
       source.closes.get() shouldBe 1
-      await(offered.stream.fold(0)(_ + _).failed) shouldBe a[IllegalStateException]
+      await(offered.stream.fold(0)(_ + _).failed).getClass shouldBe classOf[IllegalStateException]
       finishIssuer.success(())
       await(issuer)
       result.isCompleted shouldBe false
@@ -126,7 +126,7 @@ final class StreamEngineSpec extends AnyFlatSpec with Matchers {
     val source = new Source()
     val offer = await(Scope.scoped[Future, OneShot[Future, Int]](_.offer(source.resource)))
     source.closes.get() shouldBe 1
-    await(offer.stream.fold(0)(_ + _).failed) shouldBe a[IllegalStateException]
+    await(offer.stream.fold(0)(_ + _).failed).getClass shouldBe classOf[IllegalStateException]
     source.reads.get() shouldBe 0
   }
 
