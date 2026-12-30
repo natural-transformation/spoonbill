@@ -142,8 +142,8 @@ class SerialLaneSpec extends AnyFlatSpec with Matchers {
     (1 to 3).foreach(id => lane.offer(new Item(id)))
     worker.drain()
     handled.asScala.toList shouldBe List(1, 2, 3)
-    // delayAsync runs the hook before each handler and again before flattening.
-    hooks.get() shouldBe 6
+    // One delayAsync check before each handler.
+    hooks.get() shouldBe 3
   }
 
   it should "observe every result of another effect, null included, and wait for it" in {

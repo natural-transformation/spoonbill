@@ -45,13 +45,24 @@ does not join it. The hooks have these execution contracts:
   Throwing can fail `start` after the child has already been dispatched.
 - `continuation`, when supplied, runs before delayed bodies and `map`/`flatMap`
   callbacks on their executing thread. Its exceptions follow those operations'
-  failure handling. It is not an interception point for every internal stream
-  notification.
+  failure handling. For `delayAsync`, the hook runs once before the body.
+  A throw prevents the work from starting. Once the body returns a Future,
+  `delayAsync` follows that Future through completion.
 
 These are synchronous instrumentation hooks, not isolated passive logging.
 The factory chooses the implementation with continuation checks once during
 construction. Instances without those checks retain the ordinary per-item
 `delay`, `map` and `flatMap` bodies.
+
+### Pool ownership
+
+`AsyncResourcePool` can check entry to `use`, the factory and the user's
+callback. Once a resource is allocated, pool bookkeeping must finish even
+when a check rejects the callback. Publication of a loan, its return and
+retirement run without built-in continuation checks. The pool preserves
+startup hooks and uses custom and native effect instances unchanged.
+A clock or close function supplied by the caller can still run its own
+checks. See the [fault injection results](future-pool-review-guide.md).
 
 ## Custom semantics through composition
 
@@ -80,6 +91,12 @@ given custom: Effect[Future] = new Effect[Future] {
 stream interpreter calls the custom operations; it does not inherit the built-in
 fast path. The delegate must be initialized before constructing the wrapper,
 because `Effect` initializes its cached empty result through `pure`.
+
+If a custom Future instance checks continuations, override `delayAsync` so
+a check cannot fail between starting work and observing its result. For
+example, delegate `delayAsync` to an instrumented built-in instance. The
+default implementation uses your `flatMap` to flatten the Future after the
+body has run.
 
 `Stream.foreach`, `fold` and `foldAsync` bind each pull with your `flatMap`
 and schedule the next Future turn through your `fork`. **Run the task on

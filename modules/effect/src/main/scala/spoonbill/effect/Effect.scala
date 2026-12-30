@@ -192,6 +192,15 @@ object Effect {
       case Some(observe) => new CheckedFutureEffect(instrumentation, observe)
     }
 
+  /** Use only for internal ownership changes that must run once work
+    * starts. The built-in Future keeps its startup hooks. Custom and
+    * native instances retain their own execution and cancellation rules.
+    */
+  private[effect] def bookkeeping[F[_]](selected: Effect[F]): Effect[F] = selected match {
+    case checked: CheckedFutureEffect => checked.bookkeeping
+    case other                        => other
+  }
+
   private[effect] sealed abstract class BuiltinFutureEffect(instrumentation: FutureInstrumentation)
       extends Effect[Future] {
     def uncancelable[A](task: => Future[A]): Future[A] = task
@@ -312,6 +321,7 @@ object Effect {
 
   private final class CheckedFutureEffect(instrumentation: FutureInstrumentation, observe: () => Unit)
       extends BuiltinFutureEffect(instrumentation) {
+    lazy val bookkeeping: Effect[Future] = new PlainFutureEffect(instrumentation)
     override def delay[A](value: => A): Future[A] = super.delay { observe(); value }
     override def map[A, B](m: Future[A])(f: A => B): Future[B] = super.map(m) { value =>
       observe(); f(value)
@@ -320,6 +330,11 @@ object Effect {
       super.flatMap(m) { value =>
         observe(); f(value)
       }
+
+    // Check before starting the body. A second check while flattening
+    // could fail the result and leave the started Future unobserved.
+    override def delayAsync[A](value: => Future[A]): Future[A] =
+      super.flatMap(delay(value))(identity)
   }
 
   private[effect] object BuiltinFutureEffect {
