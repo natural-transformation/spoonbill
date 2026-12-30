@@ -335,7 +335,8 @@ object Context {
 
     /**
      * Offer a one-shot download to the browser. HEAD reads metadata only.
-     * The first authorized GET takes the stream. To retry an interrupted
+     * The first authorized GET takes the stream. Closing the page withdraws
+     * an unused offer and cancels an active download. To retry an interrupted
      * download, offer a fresh stream with another call.
      */
     def uploadFile(

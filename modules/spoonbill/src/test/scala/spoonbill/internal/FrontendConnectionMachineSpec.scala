@@ -149,9 +149,19 @@ final class FrontendConnectionMachineSpec extends AnyFlatSpec with Matchers {
     registry.remove("one") shouldBe Some("replacement")
     registry.close() shouldBe List("second")
     registry.close() shouldBe Nil
-    registry.get("two") shouldBe None
+    registry.select("two")(identity) shouldBe None
     registry.remove("two") shouldBe None
     registry.put("late", "third") shouldBe false
+  }
+
+  it should "keep lookup and selection under one registry lock" in {
+    val registry = new FrontendPendingRegistry[String, String]
+    registry.put("id", "available") shouldBe true
+    val selected = registry.select("id") { entry =>
+      Thread.holdsLock(registry) shouldBe true
+      entry
+    }
+    selected shouldBe Some("available")
   }
 
   "An unguarded view that resumes" should "publish its first render as revision 0 and count each DOM frame" in {

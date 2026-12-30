@@ -193,8 +193,7 @@ final class Frontend[F[_]: Effect](
 
   // Revoked work must fail without cancelling the pending reload.
   private def denyOrClose[A](error: Throwable): F[A] =
-    if (Connection.reloading(connection)) Effect[F].fail(error)
-    else close().flatMap(_ => Effect[F].fail(error))
+    close(preserveReload = true).flatMap(_ => Effect[F].fail(error))
 
   /**
    * Admits a delay (`ctx.delay`) that fires, after authorization. An unguarded
@@ -364,11 +363,16 @@ final class Frontend[F[_]: Effect](
           .flatMap(error => cleanup(rest, firstError.orElse(error)))
     }
 
-  private[spoonbill] def close(): F[Unit] = Effect[F].uncancelable {
+  private[spoonbill] def close(): F[Unit] = close(preserveReload = false)
+
+  private def close(preserveReload: Boolean): F[Unit] = Effect[F].uncancelable {
     Effect[F].delayAsync {
-      // Every caller must publish the fence before returning, including a
-      // competing close while the teardown owner waits for publication.
-      renderPublication.synchronized { advanceConnection(Connection.close) }
+      // Order a late denial against the storage-failure fence. Only an
+      // explicit close may discard a reload that has already won.
+      val fenced = renderPublication.synchronized {
+        if (preserveReload && Connection.reloading(connection)) false
+        else { advanceConnection(Connection.close); true }
+      }
       // Claim before callbacks: a callback or input cancellation may close this
       // frontend recursively, and must not wait for its own cleanup to finish.
       @tailrec def claim(): List[FrontendCloseMachine.Command] = {
@@ -376,7 +380,8 @@ final class Frontend[F[_]: Effect](
         val (next, commands) = FrontendCloseMachine.close(before)
         if (next == before || cleanupState.compareAndSet(before, next)) commands else claim()
       }
-      cleanup(claim().map { command => () => {
+      if (!fenced) Effect[F].unit
+      else cleanup(claim().map { command => () => {
         import FrontendCloseMachine.Command.*
         command match {
           case FailActions => Effect[F].delay(pendingUserActions.close())
@@ -964,16 +969,22 @@ final class Frontend[F[_]: Effect](
   private[spoonbill] def describeFileDownload(descriptor: String): F[Option[DownloadFileMeta[F]]] =
     selectDownload(descriptor, head = true)
 
-  private def selectDownload(id: String, head: Boolean): F[Option[DownloadFileMeta[F]]] =
-    downloadBook.flatMap(authorizeInteraction()) { _ =>
+  private def selectDownload(id: String, head: Boolean): F[Option[DownloadFileMeta[F]]] = {
+    // At request time only the original owner's refusal means Gone. A
+    // failed check after the headers have left still aborts with its cause.
+    val authorized = downloadBook.recoverF(authorizeInteraction()) {
+      case error if lostOwner(error) => downloadBook.fail[Unit](new SessionAccessDenied)
+    }
+    downloadBook.flatMap(authorized) { _ =>
       downloadBook.delay {
-        val selected = downloadFiles.synchronized {
+        val selected = downloadFiles.select(id) { current =>
           if (!interactionIsLive) throw new SessionAccessDenied
-          downloadFiles.get(id).filter(entry => head || entry.claim())
+          current.filter(entry => head || entry.claim())
         }
         selected.map(_.metadata(head))
       }
     }
+  }
 
   /** The registry monitor orders claims, delivery and detachment. A
     * descriptor is unique for this frontend. Only an exhausted body can
@@ -1029,11 +1040,13 @@ final class Frontend[F[_]: Effect](
           downloadBook.flatMap(authorizeInteraction())(_ => downloadBook.delayAsync(check(frozen)))
         }
         downloadBook.recoverF(allowed) { case error =>
-          downloadBook.flatMap(downloadBook.recover(close()) { case NonFatal(_) => () })(_ => downloadBook.fail(error))
+          val fence = downloadBook.recover(close(preserveReload = true)) { case NonFatal(_) => () }
+          downloadBook.flatMap(fence)(_ => downloadBook.fail(error))
         }
     }
 
-    private def canceled(): Nothing = throw new java.util.concurrent.CancellationException("Download canceled")
+    private def canceled(): Nothing =
+      throw new java.util.concurrent.CancellationException("Download canceled") with scala.util.control.NoStackTrace
 
     private def requireServing(): Unit = phase match {
       case Serving(_) if interactionIsLive => ()

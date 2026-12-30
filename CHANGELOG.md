@@ -77,9 +77,13 @@
   See the [failure cases](docs/hub-failure-review-guide.md).
 - **Repeated requests for a download could silently split the file.**
   The first authorized GET now takes the stream offered by `uploadFile`.
-  Further GETs receive 404. HEAD still reads metadata. To retry, offer a
-  fresh stream. A failed source now ends only its download, preserving
-  the page and unsaved input. See the [download checks](docs/download-ownership-review-guide.md).
+  HEAD reads metadata. Repeated GETs and other methods receive 404.
+  To retry, offer a fresh stream. A source failure ends only its download,
+  preserving the page and unsaved input.
+- **A browser could show a partial download as complete.** Closing the
+  page now aborts a running download even without a declared size. Akka
+  HTTP and Pekko HTTP can log this as an error. The expected cancellation
+  has no stack trace by default. See the [download checks](docs/download-ownership-review-guide.md).
 - **A click could run the handler of a removed component.** When a render
   removed a child component and put an ordinary element in its place, a click
   on that element could run the removed component's handler until the next render.

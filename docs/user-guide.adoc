@@ -962,6 +962,13 @@ File API names are from the server's perspective:
 |`uploadFile(name, stream, size, mimeType)` |Server to browser; serves a byte stream as a download.
 |===
 
+A download belongs to the page that offers it. Closing the page on the server
+withdraws the link and cancels a download still in progress. This can happen
+after the browser has left, when the page's idle timeout expires.
+The first authorized GET takes the stream. Further GETs return 404, even
+after an interrupted transfer. HEAD reads metadata only. For a retry, pass
+a fresh stream to `uploadFile`. A failed source ends only that download.
+
 `uploadFile` takes `size: Option[Long]`. Use `Some(byteLength)` when known,
 such as `Some(11L)`, or `None` otherwise. For text, count the encoded bytes.
 An incorrect size can cut through a multibyte character. If a file can grow,
