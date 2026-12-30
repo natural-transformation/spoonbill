@@ -92,14 +92,14 @@ class Zio2Effect[R, E](rts: Runtime[R], liftError: Throwable => E, unliftError: 
     m.catchAllCause { cause =>
       def propagate = ZIO.refailCause(cause)
       def handle(error: Throwable) = f.applyOrElse(error, (_: Throwable) => propagate)
-      def primaryOr(fallback: => ZIO[R, E, AA]) =
-        cause.failureOption.map(unliftError).orElse(cause.dieOption).fold(fallback)(handle)
+      def primaryOr(fallback: => ZIO[R, E, AA]) = ZioFailure.primary(cause)(unliftError).fold(fallback)(handle)
 
       if (!cause.isInterrupted) primaryOr(propagate)
       else ZIO.descriptorWith { fiber =>
-        // A restored wait can be interrupted under a mask. Even if its
-        // finalizer also died, cancellation of this fiber belongs to its owner.
-        if (fiber.interrupters.nonEmpty) propagate
+        // Cancellation can be pending while protected work fails and
+        // interrupts a sibling. Propagate a matching stop conservatively.
+        // One supervisor can stop both fibers, so release must use a finalizer.
+        if (cause.interruptors.exists(fiber.interrupters)) propagate
         else primaryOr(handle(new java.util.concurrent.CancellationException("ZIO task interrupted")))
       }
     }
@@ -140,7 +140,7 @@ class Zio2Effect[R, E](rts: Runtime[R], liftError: Throwable => E, unliftError: 
   private def exitEither[A](exit: zio.Exit[E, A]): Either[Throwable, A] =
     exit match {
       case zio.Exit.Success(value) => Right(value)
-      case zio.Exit.Failure(cause) => Left(cause.squashWith(unliftError))
+      case zio.Exit.Failure(cause) => Left(ZioFailure.primary(cause)(unliftError).getOrElse(cause.squashWith(unliftError)))
     }
 
   def toFuture[A](m: ZIO[R, E, A]): Future[A] =

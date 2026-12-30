@@ -20,10 +20,19 @@ final class ZioRecoverySpec extends AnyFlatSpec {
       case result             => fail(s"Expected the native cause, got $result")
     }
 
+  // One parallel step throws inside map after its sibling has started. ZIO
+  // then interrupts the sibling, so the cause has both parts.
+  private def parallel: Task[Int] = _root_.zio.Promise.make[Nothing, Unit].flatMap { started =>
+    val sibling = started.succeed(()) *> ZIO.never.interruptible
+    val failing = started.await.map(_ => throw thrown)
+    ZIO.foreachPar(List[Task[Int]](failing, sibling))(identity).map(_.sum)
+  }
+
   private def tasks: List[(String, Task[Int])] = List(
     "fail"    -> effect.fail(thrown),
     "map"     -> effect.map(effect.unit)(_ => throw thrown),
-    "flatMap" -> effect.flatMap(effect.unit)(_ => throw thrown)
+    "flatMap" -> effect.flatMap(effect.unit)(_ => throw thrown),
+    "parallel defect" -> parallel
   )
 
   "recover and recoverF" should "see an exception that is thrown inside map or flatMap" in {
@@ -80,6 +89,30 @@ final class ZioRecoverySpec extends AnyFlatSpec {
     }
   }
 
+  it should "let a protected step fail by itself after its caller was stopped" in {
+    val joined: Task[Int] = ZIO.never.interruptible.forkDaemon.flatMap(fiber => fiber.interrupt *> fiber.join)
+    // Simulate the compound cause even when the runtime omits the stopped sibling.
+    val mixed: Task[Int] = effect.fail[Int](thrown).ensuring(ZIO.interrupt)
+    def stopped: Task[Unit] = ZIO.descriptorWith { fiber =>
+      if (fiber.interrupters.isEmpty) ZIO.yieldNow *> stopped else ZIO.unit
+    }
+    def handled(step: Task[Int]): Throwable = {
+      val entered = Promise[Unit]()
+      val seen    = Promise[Throwable]()
+      val region  = effect.uncancelable {
+        effect.flatMap(effect.delay { entered.success(()); () })(_ => stopped) *>
+          effect.recover[Int, Int](step) { case error => seen.success(error); 7 }
+      }
+      val ended = effect.guarantee(region)(effect.delay { seen.tryFailure(new AssertionError("not handled")); () })
+      val fiber = effect.run(ended.forkDaemon).fold(throw _, identity)
+      Await.result(entered.future, 5.seconds)
+      Await.result(effect.toFuture(fiber.interrupt), 5.seconds)
+      Await.result(seen.future, 5.seconds)
+    }
+    assert(handled(mixed) eq thrown)
+    assert(handled(joined).isInstanceOf[CancellationException])
+  }
+
   it should "propagate external interruption even if a finalizer dies under a mask" in {
     val calls = new AtomicInteger
     def handled(task: Task[Unit]): Task[Unit] =
@@ -112,6 +145,16 @@ final class ZioRecoverySpec extends AnyFlatSpec {
       assert(Await.result(answer.future, 5.seconds) == Left(thrown))
       assert(effect.run(task) == Left(thrown))
     }
+  }
+
+  it should "preserve a mapped typed failure ahead of a defect and an interruption" in {
+    import ErrorMappingExample.{AppIO, MyError, zioEffect}
+    val task: AppIO[Int] = ZIO.fail(MyError.Unexpected(thrown)).ensuring(ZIO.die(other)).ensuring(ZIO.interrupt)
+    val answer = Promise[Either[Throwable, Int]]()
+    zioEffect.runAsync(task)(result => { answer.success(result); () })
+    assert(Await.result(answer.future, 5.seconds) == Left(thrown))
+    assert(zioEffect.run(task) == Left(thrown))
+    assert(zioEffect.run(zioEffect.recover(task) { case error if error eq thrown => 7 }) == Right(7))
   }
 
   "AsyncTable.getFill" should "publish a factory defect or self-interruption to later readers" in {
