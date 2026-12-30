@@ -20,6 +20,7 @@ import scala.annotation.implicitNotFound
 import scala.concurrent.{blocking => futureBlocking, Await, ExecutionContext, Future}
 import scala.concurrent.duration.Duration
 import scala.util.{Failure, Success, Try}
+import scala.util.control.NonFatal
 import spoonbill.effect.Effect.Fiber
 
 /**
@@ -71,6 +72,20 @@ trait Effect[F[_]] {
   def never[T]: F[T]
   def fromTry[A](value: => Try[A]): F[A]
   def promise[A](cb: (Either[Throwable, A] => Unit) => Unit): F[A]
+
+  /** Register a callback with an effect. Supply at most one answer.
+    * Once started, registration continues through external cancellation.
+    * A nonfatal registration throw or an effect failure before an answer
+    * fails the waiting caller.
+    *
+    * Future, Cats Effect 3 and both ZIO versions await successful registration
+    * before using an early reply. CE3 and ZIO mask cancellation on the
+    * calling fiber during registration and restore it for the wait.
+    *
+    * On Cats Effect 2 and Monix an early reply can win and a canceled caller
+    * can leave while registration continues. An enclosing finalizer can run
+    * concurrently, as described in [[guarantee]]. Keep registration bounded.
+    */
   def promiseF[A](cb: (Either[Throwable, A] => Unit) => F[Unit]): F[A]
   def flatMap[A, B](m: F[A])(f: A => F[B]): F[B]
   def map[A, B](m: F[A])(f: A => B): F[B]
@@ -276,10 +291,8 @@ object Effect {
     }
     def promiseF[A](cb: (Either[Throwable, A] => Unit) => Future[Unit]): Future[A] = {
       val promise = scala.concurrent.Promise[A]()
-      // FIXME handle error
-      cb(or => promise.complete(or.toTry)).flatMap { _ =>
-        promise.future
-      }
+      try cb(or => promise.complete(or.toTry)).flatMap(_ => promise.future)
+      catch { case NonFatal(error) => Future.failed(error) }
     }
     def blocking[T](f: => T)(implicit ec: ExecutionContext): Future[T] =
       Future(futureBlocking(f))(ec)

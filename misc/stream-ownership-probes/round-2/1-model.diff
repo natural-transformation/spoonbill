@@ -1,0 +1,408 @@
+diff --git a/stream-scope-model/FileReadSpec.scala b/stream-scope-model/FileReadSpec.scala
+index 9fa3519..9bb9427 100644
+--- a/stream-scope-model/FileReadSpec.scala
++++ b/stream-scope-model/FileReadSpec.scala
+@@ -50,7 +50,7 @@ final class FileReadSpec extends AnyFlatSpec {
+
+   it should "keep the owning scope open until the physical close answers" in {
+     import ScopeMachine as S
+-    val (opening, actions) = S.step(S.initial(new S.Owner), S.Event.Reserve)
++    val (opening, actions) = S.step(S.initial(new S.Owner), S.Event.Reserve())
+     val id = actions.collectFirst { case S.Command.Acquire(k) => k }.get
+     val (scope, _) = S.step(opening, S.Event.Acquired(id))
+     val ticket = new Ticket
+diff --git a/stream-scope-model/OfferMachine.scala b/stream-scope-model/OfferMachine.scala
+index 49a0d5b..7cc2a81 100644
+--- a/stream-scope-model/OfferMachine.scala
++++ b/stream-scope-model/OfferMachine.scala
+@@ -29,7 +29,7 @@ object OfferMachine {
+   def claim(offer: State, scope: ScopeMachine.State): (State, ScopeMachine.State, Option[ScopeMachine.Id]) =
+     step(offer, Claim) match {
+       case (spent, Bind) =>
+-        val (reserved, commands) = ScopeMachine.step(scope, ScopeMachine.Event.Reserve)
++        val (reserved, commands) = ScopeMachine.step(scope, ScopeMachine.Event.Reserve())
+         commands.collectFirst { case ScopeMachine.Command.Acquire(id) => id } match {
+           case Some(id) => (spent, reserved, Some(id))
+           case None     => (offer, scope, None)
+diff --git a/stream-scope-model/PullMachine.scala b/stream-scope-model/PullMachine.scala
+index 3b65c3f..60ddfaf 100644
+--- a/stream-scope-model/PullMachine.scala
++++ b/stream-scope-model/PullMachine.scala
+@@ -45,6 +45,9 @@ object PullMachine {
+       case (Ending(d), Interrupted(k)) if d eq k    => (state, StopScope(Exit.Canceled))
+       case (_, Begin(_, _)) if !ScopeMachine.permits(scope, id) => (state, Refuse)
+       case _ if !ScopeMachine.permits(scope, id) => (state, Ignore)
++      // A step of fold or foreach may not pull from its own cursor. At the end
++      // of the input the pull would wait for the step, and the step for the pull.
++      case (Idle, Begin(_, _)) if ScopeMachine.inUse(scope, id) => (state, Busy)
+       case (Idle, Begin(d, t))                     => (Pending(d, t), Read)
+       case (Pending(_, _), Begin(_, _))            => (state, Busy)
+       case (Pending(d, t), Skip(k, next)) if t eq k => (Pending(d, next), Read)
+diff --git a/stream-scope-model/PullSpec.scala b/stream-scope-model/PullSpec.scala
+index 69fd40a..72b9f79 100644
+--- a/stream-scope-model/PullSpec.scala
++++ b/stream-scope-model/PullSpec.scala
+@@ -8,7 +8,7 @@ final class PullSpec extends AnyFlatSpec {
+   import Reader.*
+
+   private def open(scope: State = initial(new Owner)): (State, Id) = {
+-    val (opening, actions) = step(scope, SE.Reserve)
++    val (opening, actions) = step(scope, SE.Reserve())
+     val id = actions.collectFirst { case SC.Acquire(id) => id }.get
+     (step(opening, SE.Acquired(id))._1, id)
+   }
+@@ -31,7 +31,7 @@ final class PullSpec extends AnyFlatSpec {
+     val (retry, command) = pull(live, id, pending, PE.Skip(a, b))
+     assert(command == PC.Read)
+     assert(pull(live, id, retry, PE.Begin(second, c)) == (retry, PC.Busy))
+-    for (old <- List(PE.Value(a), PE.Eof(a), PE.Failed(a, new Cause)))
++    for (old <- List(PE.Value(a), PE.Eof(a), PE.Failed(a, new Cause), PE.Skip(a, c)))
+       assert(pull(live, id, retry, old) == (retry, PC.Ignore))
+     assert(pull(live, id, retry, PE.Value(b)) == (Idle, PC.Deliver(first)))
+     val current = pull(live, id, Idle, PE.Begin(second, c))._1
+@@ -46,6 +46,9 @@ final class PullSpec extends AnyFlatSpec {
+     assert(command == PC.Retire)
+     val (releasing, _) = step(live, SE.End(id))
+     assert(pull(releasing, id, ending, PE.Begin(new Demand, new Turn)) == (ending, PC.Busy))
++    // A member that has ended is not read, even if a cursor missed it.
++    assert(pull(releasing, id, Idle, PE.Begin(new Demand, new Turn)) == (Idle, PC.Refuse))
++    assert(pull(releasing, id, Pending(d, t), PE.Value(t)) == (Pending(d, t), PC.Ignore))
+     assert(onScope(id, ending, SC.Retired(open()._2)) == (ending, PC.Ignore))
+     val (active, ack) = step(releasing, SE.Released(id, None))
+     assert(notify(id, ending, ack) == (Exhausted, PC.DeliverEnd(d)))
+@@ -95,6 +98,15 @@ final class PullSpec extends AnyFlatSpec {
+     assert(notify(id, retained, stop) == (Idle, PC.Settle(d, Exit.Canceled)))
+   }
+
++  it should "refuse a pull from inside a step that uses this cursor" in {
++    val (live, id) = open()
++    val (inside, admitted) = step(live, SE.Enter(Set(id)))
++    val work = admitted.collectFirst { case SC.Run(w) => w }.get
++    assert(pull(inside, id, Idle, PE.Begin(new Demand, new Turn)) == (Idle, PC.Busy))
++    val (after, _) = step(inside, SE.Exited(work, Outcome(Exit.Completed)))
++    assert(pull(after, id, Idle, PE.Begin(new Demand, new Turn))._2 == PC.Read)
++  }
++
+   it should "turn a failed close into a failed read and retain the release failure" in {
+     val (live, id) = open()
+     val d = new Demand
+diff --git a/stream-scope-model/QueueReadSpec.scala b/stream-scope-model/QueueReadSpec.scala
+index 6a313fd..efe2a84 100644
+--- a/stream-scope-model/QueueReadSpec.scala
++++ b/stream-scope-model/QueueReadSpec.scala
+@@ -8,7 +8,7 @@ final class QueueReadSpec extends AnyFlatSpec {
+   import PullMachine as P
+
+   private def open(): (S.State, S.Id) = {
+-    val (opening, commands) = S.step(S.initial(new S.Owner), S.Event.Reserve)
++    val (opening, commands) = S.step(S.initial(new S.Owner), S.Event.Reserve())
+     val id = commands.collectFirst { case S.Command.Acquire(id) => id }.get
+     (S.step(opening, S.Event.Acquired(id))._1, id)
+   }
+diff --git a/stream-scope-model/ScopeMachine.scala b/stream-scope-model/ScopeMachine.scala
+index 2278ca2..cd9eb01 100644
+--- a/stream-scope-model/ScopeMachine.scala
++++ b/stream-scope-model/ScopeMachine.scala
+@@ -28,12 +28,15 @@ object ScopeMachine {
+   }
+   sealed trait State
+   private final case class Active(
+-    next: Id, members: Map[Id, Member], work: Map[Work, Link], phase: Phase
++    next: Id, members: Map[Id, Member], after: Map[Id, Set[Id]], work: Map[Work, Link], phase: Phase
+   ) extends State
+   private final case class Closed(result: Outcome) extends State
+
+   enum Event {
+-    case Reserve
++    /** A member that needs others, such as the rows of a session. They are
++      * released only after it is gone.
++      */
++    case Reserve(needs: Set[Id] = Set.empty)
+     case Acquired(id: Id)
+     case Aborted(id: Id, why: Abnormal, rollbackError: Option[Cause] = None)
+     case End(id: Id)
+@@ -42,6 +45,10 @@ object ScopeMachine {
+     case Enter(uses: Set[Id])
+     case Attached(work: Work)
+     case Exited(work: Work, result: Outcome)
++    /** A linked scope has released everything. Its failure or cancellation
++      * went to its caller, who decides whether this scope goes on.
++      */
++    case ChildClosed(work: Work, result: Outcome)
+     case Finish(exit: Exit)
+   }
+
+@@ -62,7 +69,7 @@ object ScopeMachine {
+
+   import Event.*, Command.*, Member.*, Phase.*, Link.*
+   type Decision = (State, Set[Command])
+-  def initial(owner: Owner): State = Active(Id(owner, 0), Map.empty, Map.empty, Open)
++  def initial(owner: Owner): State = Active(Id(owner, 0), Map.empty, Map.empty, Map.empty, Open)
+
+   def outcome(state: State): Option[Outcome] = state match {
+     case Closed(result) => Some(result)
+@@ -79,15 +86,22 @@ object ScopeMachine {
+     case _         => false
+   }
+
++  /** An admitted step still uses this member. */
++  def inUse(state: State, id: Id): Boolean = state match {
++    case a: Active => a.work.keysIterator.exists(_.uses(id))
++    case _         => false
++  }
++
+   def step(state: State, event: Event): Decision = state match {
+     case a: Active => event match {
+-      case Reserve if a.phase == Open =>
+-        (a.copy(next = successor(a), members = a.members.updated(a.next, Opening)), Set(Acquire(a.next)))
++      case Reserve(needs) if a.phase == Open && needs.forall(permits(a, _)) =>
++        val members = a.members.updated(a.next, Opening)
++        (a.copy(next = successor(a), members = members, after = a.after.updated(a.next, needs)), Set(Acquire(a.next)))
+       case Acquired(id) if a.members.get(id).contains(Opening) =>
+         if (a.phase == Open) (update(a, id, Live), Set(Admit(id)))
+         else settle(update(a, id, Draining)) // The opening hook may still be running.
+       case Aborted(id, why, error) if a.members.get(id).contains(Opening) =>
+-        val remaining = a.copy(members = a.members - id)
++        val remaining = without(a, id)
+         if (a.phase == Open) stop(remaining, why, error)
+         else settle(remaining, reportFailure(why), error)
+       case End(id) if permits(a, id) =>
+@@ -98,9 +112,9 @@ object ScopeMachine {
+         case _ => (a, Set.empty)
+       }
+       case Released(id, error) if a.members.get(id).contains(Releasing) =>
+-        val remaining = a.copy(members = a.members - id)
++        val remaining = without(a, id)
+         (a.phase, error) match {
+-          case (Open, None)    => (remaining, Set(Retired(id)))
++          case (Open, None)    => settle(remaining, Set(Retired(id)))
+           case (Open, Some(e)) => stop(remaining, Exit.Failed(e), Some(e))
+           case _               => settle(remaining, cleanup = error)
+         }
+@@ -126,6 +140,14 @@ object ScopeMachine {
+           settle(remaining, secondary, result.cleanupError)
+         }
+
++      // While this scope is open, a cleanup error that the caller of the
++      // child cannot see is reported. Afterwards it counts for this scope.
++      case ChildClosed(w, result) if a.work.contains(w) =>
++        val remaining = a.copy(work = a.work - w)
++        if (a.phase != Open) settle(remaining, cleanup = result.cleanupError)
++        else if (result.exit == Exit.Completed) settle(remaining)
++        else settle(remaining, result.cleanupError.map(Report.apply).toSet -- reportFailure(result.exit))
++
+       case Finish(exit) if a.phase == Open => stop(a, exit)
+       case _ => ignored(a, event)
+     }
+@@ -134,9 +156,10 @@ object ScopeMachine {
+
+   private def successor(a: Active): Id = Id(a.next.owner, a.next.ordinal + 1)
+   private def update(a: Active, id: Id, phase: Member): Active = a.copy(members = a.members.updated(id, phase))
++  private def without(a: Active, id: Id): Active = a.copy(members = a.members - id, after = a.after - id)
+   private def ignored(state: State, event: Event): Decision = event match {
+-    case Reserve | Enter(_) => (state, Set(Refuse))
+-    case _                  => (state, Set.empty)
++    case Reserve(_) | Enter(_) => (state, Set(Refuse))
++    case _                     => (state, Set.empty)
+   }
+   private def reportFailure(exit: Exit): Set[Command] = exit match {
+     case Exit.Failed(e) => Set(Report(e))
+@@ -161,15 +184,20 @@ object ScopeMachine {
+     settle(a.copy(phase = phase, members = members), actions)
+   }
+
+-  /** Each input waits only for work that uses it. No independent busy count.
++  /** Each input waits only for work and members that need it. No independent busy count.
++    * A failure that is already the exit or the first cleanup error is not reported again.
+     * Scanning here keeps the reference decision independent of any runtime index.
+     */
+   private def settle(a: Active, commands: Set[Command] = Set.empty, cleanup: Option[Cause] = None): Decision = {
+-    val (phase, notices) = (a.phase, cleanup) match {
++    val (phase, all) = (a.phase, cleanup) match {
+       case (Stopping(exit, None, pending), Some(_)) => (Stopping(exit, cleanup, pending), commands)
+       case (Stopping(_, Some(_), _), Some(err))     => (a.phase, commands + Report(err))
+       case _                                         => (a.phase, commands)
+     }
++    val notices = phase match {
++      case Stopping(exit, first, _) => all -- reportFailure(exit) -- first.map(Report.apply)
++      case Open                     => all
++    }
+     phase match {
+       case Stopping(exit, first, pending) if pending.isEmpty && a.members.isEmpty && a.work.isEmpty =>
+         val result = Outcome(exit, first)
+@@ -180,7 +208,8 @@ object ScopeMachine {
+           case Open                    => Set.empty[Id]
+         }
+         val ready = a.members.iterator.collect {
+-          case (id, Draining) if !signals(id) && !a.work.keysIterator.exists(_.uses(id)) => id
++          case (id, Draining) if !signals(id) && !a.work.keysIterator.exists(_.uses(id)) &&
++            !a.after.valuesIterator.exists(_(id)) => id
+         }.toSet
+         val members = a.members ++ ready.iterator.map(_ -> Releasing)
+         (a.copy(phase = phase, members = members), notices ++ ready.iterator.map(Release.apply))
+diff --git a/stream-scope-model/ScopeSpec.scala b/stream-scope-model/ScopeSpec.scala
+index 37a9fb0..5a4f45b 100644
+--- a/stream-scope-model/ScopeSpec.scala
++++ b/stream-scope-model/ScopeSpec.scala
+@@ -9,7 +9,7 @@ final class ScopeSpec extends AnyFlatSpec {
+   private def initial = start(new Owner)
+
+   private def reserve(s: State): (State, Id) = {
+-    val (after, commands) = step(s, Reserve)
++    val (after, commands) = step(s, Reserve())
+     commands.toList match {
+       case List(Acquire(id)) => (after, id)
+       case other             => fail(s"Expected one acquisition, got $other")
+@@ -57,7 +57,7 @@ final class ScopeSpec extends AnyFlatSpec {
+     val (opening, id) = reserve(initial)
+     val (stopping, stop) = step(opening, Finish(Exit.Canceled))
+     assert(stop == Set(Stopped(Exit.Canceled), StopOpening(id)))
+-    assert(step(stopping, Reserve) == (stopping, Set(Refuse)))
++    assert(step(stopping, Reserve()) == (stopping, Set(Refuse)))
+     val (signaled, _) = step(stopping, Interrupted(id))
+     val (draining, late) = step(signaled, Acquired(id))
+     assert(late == Set(Release(id)) && !permits(draining, id))
+@@ -66,7 +66,7 @@ final class ScopeSpec extends AnyFlatSpec {
+     val (closed, notice) = step(draining, Released(id, None))
+     assert(outcome(closed).contains(result) && notice == Set(Notify(result)))
+     assert(step(closed, Released(id, None)) == (closed, Set.empty))
+-    assert(step(closed, Reserve) == (closed, Set(Refuse)))
++    assert(step(closed, Reserve()) == (closed, Set(Refuse)))
+   }
+
+   it should "wait for the opening stop action before disposing a late handle" in {
+diff --git a/stream-scope-model/StreamApi.scala b/stream-scope-model/StreamApi.scala
+index 5178bac..ab242c3 100644
+--- a/stream-scope-model/StreamApi.scala
++++ b/stream-scope-model/StreamApi.scala
+@@ -36,6 +36,13 @@ object Stream {
+   final case class Append[F[_], A](first: Stream[F, A], later: () => Stream[F, A]) extends Stream[F, A]
+   final case class Interleave[F[_], A, B](input: Stream[F, A], width: Width, child: A => Stream[F, B])
+       extends Stream[F, B]
++  final case class Using[F[_], R, A](resource: Resource[F, R], plan: R => Stream[F, A]) extends Stream[F, A]
++
++  /** A plan with a resource around it, such as a session for a download that
++    * the application hands over and does not run. It is released after
++    * everything that the inner plan has opened.
++    */
++  def using[F[_], R, A](resource: Resource[F, R])(plan: R => Stream[F, A]): Stream[F, A] = Using(resource, plan)
+
+   /** The interpreter supplies a new reservation on every opening. */
+   def resource[F[_], A](open: Opening[F, Input[F, A]] => F[Unit]): Stream[F, A] =
+diff --git a/stream-scope-model/StreamApiSpec.scala b/stream-scope-model/StreamApiSpec.scala
+index 915af39..f7640fe 100644
+--- a/stream-scope-model/StreamApiSpec.scala
++++ b/stream-scope-model/StreamApiSpec.scala
+@@ -57,6 +57,15 @@ final class StreamApiSpec extends AnyFlatSpec {
+     """)
+   }
+
++  "A plan" should "be able to keep a resource around everything that it opens" in {
++    assertCompiles("""
++      import spoonbill.effect.proposal.*
++      trait Session; trait Row
++      def report[F[_]](open: Resource[F, Session], rows: Session => Stream[F, Row], details: (Session, Row) => Stream[F, String]) =
++        Stream.using(open)(session => rows(session).flatMap(details(session, _)))
++    """)
++  }
++
+   "A runtime" should "accept an external adapter for exactly the selected effect" in {
+     assertCompiles("""
+       import spoonbill.effect.Effect
+diff --git a/stream-scope-model/WorkSpec.scala b/stream-scope-model/WorkSpec.scala
+index 1b627bc..41ca92d 100644
+--- a/stream-scope-model/WorkSpec.scala
++++ b/stream-scope-model/WorkSpec.scala
+@@ -8,7 +8,7 @@ final class WorkSpec extends AnyFlatSpec {
+   private def empty = initial(new Owner)
+
+   private def open(s: State = empty): (State, Id) = {
+-    val (opening, commands) = step(s, Reserve)
++    val (opening, commands) = step(s, Reserve())
+     val id = commands.collectFirst { case Acquire(id) => id }.get
+     (step(opening, Acquired(id))._1, id)
+   }
+@@ -64,6 +64,9 @@ final class WorkSpec extends AnyFlatSpec {
+     val (draining, none) = step(both, End(source))
+     assert(none.isEmpty && !permits(draining, source))
+     assert(step(draining, Enter(Set(source))) == (draining, Set(Refuse)))
++    assert(step(draining, End(source)) == (draining, Set.empty))
++    val (releasing, _) = step(all, End(peer))
++    assert(step(releasing, End(peer)) == (releasing, Set.empty))
+     val (stopping, signals) = step(draining, Finish(Exit.Canceled))
+     assert(signals == Set(Stopped(Exit.Canceled), Interrupt(source), Interrupt(sink), Interrupt(peer)))
+     val (one, _) = step(stopping, Interrupted(source))
+@@ -109,6 +112,64 @@ final class WorkSpec extends AnyFlatSpec {
+     assert(permits(remaining, source) && !permits(remaining, sink))
+   }
+
++  "A linked scope" should "leave its parent open, whatever became of it" in {
++    val (live, source) = open()
++    val (linked, child) = enter(live)
++    val broken = new Cause
++    val failed = Exit.Failed(broken)
++    val hidden = new Cause
++    for ((result, reports) <- List[(Outcome, Set[Command])](
++        done -> Set.empty, Outcome(failed) -> Set.empty, Outcome(Exit.Canceled) -> Set.empty,
++        // The caller gets this one, because it fails an otherwise successful run.
++        Outcome(Exit.Completed, Some(hidden)) -> Set.empty,
++        Outcome(failed, Some(broken)) -> Set.empty,
++        Outcome(failed, Some(hidden)) -> Set(Report(hidden)), Outcome(Exit.Canceled, Some(hidden)) -> Set(Report(hidden)))) {
++      val (after, commands) = step(linked, ChildClosed(child, result))
++      assert(commands == reports && accepting(after) && permits(after, source))
++      assert(step(after, ChildClosed(child, result)) == (after, Set.empty))
++    }
++    val (stopping, _) = step(linked, Finish(Exit.Canceled))
++    val (waiting, _) = step(stopping, ChildClosed(child, Outcome(Exit.Canceled, Some(hidden))))
++    val (closed, _) = step(step(waiting, Interrupted(source))._1, Released(source, None))
++    assert(outcome(closed).contains(Outcome(Exit.Canceled, Some(hidden))))
++  }
++
++  "A failure" should "be told once when the consumer passes it on" in {
++    val (inside, consumer) = enter(empty)
++    val (live, source) = open(inside)
++    val failed = Exit.Failed(new Cause)
++    val (stopping, _) = step(live, Finish(failed)) // The cursor asked for this after a failed read.
++    val other = new Cause
++    assert(step(stopping, Exited(consumer, Outcome(failed)))._2.isEmpty)
++    assert(step(stopping, Exited(consumer, Outcome(Exit.Failed(other))))._2 == Set(Report(other)))
++    // A cleanup error next to it is kept, whoever brings it.
++    val (left, _) = step(stopping, Exited(consumer, Outcome(Exit.Canceled, Some(other))))
++    val (closed, _) = step(step(left, Interrupted(source))._1, Released(source, None))
++    assert(outcome(closed).contains(Outcome(failed, Some(other))))
++    // Work that leaves only a cleanup error has failed too.
++    assert(step(live, Exited(consumer, Outcome(Exit.Completed, Some(other))))._2.contains(Stopped(Exit.Failed(other))))
++  }
++
++  "A session" should "be released after the members and the work that need it" in {
++    val (one, session) = open()
++    val (opening, commands) = step(one, Reserve(Set(session)))
++    val rows = commands.collectFirst { case Acquire(id) => id }.get
++    assert(step(one, Reserve(Set(rows))) == (one, Set(Refuse)))
++    val live = step(opening, Acquired(rows))._1
++    val (ending, held) = step(live, End(session))
++    assert(held.isEmpty && permits(ending, rows))
++    val (closing, first) = step(ending, End(rows))
++    assert(first == Set(Release(rows)))
++    assert(step(closing, Released(rows, None))._2 == Set(Retired(rows), Release(session)))
++    // The same on a stop, also while the rows are still being opened.
++    for ((state, late) <- List(live -> false, opening -> true)) {
++      val stopping = List(Interrupted(session), Interrupted(rows)).foldLeft(step(state, Finish(Exit.Canceled))._1)((s, e) => step(s, e)._1)
++      val (inner, now) = if (late) step(stopping, Acquired(rows)) else (stopping, Set(Release(rows)))
++      assert(now == Set(Release(rows)))
++      assert(step(inner, Released(rows, None))._2 == Set(Release(session)))
++    }
++  }
++
+   "A nested traversal" should "interrupt the outer immediately and close it only after the child exits" in {
+     val (live, outer) = open()
+     val (running, child) = enter(live, outer)
+@@ -126,7 +187,7 @@ final class WorkSpec extends AnyFlatSpec {
+     val failedClose = new Cause
+     val (_, result) = step(closing, Released(inner, Some(failedClose)))
+     val receipt = result.collectFirst { case Notify(value) => value }.get
+-    val (finalizing, close) = step(waiting, Exited(child, receipt))
++    val (finalizing, close) = step(waiting, ChildClosed(child, receipt))
+     assert(close == Set(Release(outer)))
+     assert(outcome(step(finalizing, Released(outer, None))._1).contains(Outcome(Exit.Canceled, Some(failedClose))))
+   }

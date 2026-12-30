@@ -1,0 +1,47 @@
+--- a/StreamEngine.scala
++++ b/StreamEngine.scala
+@@ -9,4 +9,9 @@
+ import TaskMachine.{Command as TC, Event as TE}
+
++private[scoped] object Audit {
++  val map = new java.util.concurrent.ConcurrentHashMap[Throwable, String]
++  def mark(e: Throwable, event: String): Unit = { map.merge(e, event, (a,b) => a+":"+b); () }
++  def show(e: Throwable): String = map.getOrDefault(e,"empty")
++}
+ /** The interpreter keeps opaque payloads beside the pure decisions. All
+   * operations on an ownership tree commit under its own short monitor.
+@@ -98,4 +103,5 @@
+       private var failure = Option.empty[Throwable]
+       def event(e: DeliveryMachine.Event)(using Batch): Unit = {
++        failure.foreach(err => Audit.mark(err, s"$e($state)"))
+         val (next, action) = DeliveryMachine.step(state, e)
+         state = next
+@@ -147,5 +153,5 @@
+         case TaskExit.Completed => Exit.Completed
+         case TaskExit.Canceled => Exit.Canceled
+-        case TaskExit.Failed(e) => abnormal(e)
++        case TaskExit.Failed(e) => Audit.mark(e, s"task-${parent.getClass.getSimpleName}"); abnormal(e)
+         case TaskExit.Rejected(e) => abnormal(e)
+       }
+@@ -172,4 +178,5 @@
+         commands.foreach {
+           case SC.Stopped(why) =>
++            why match { case Exit.Failed(c) => Audit.mark(StreamControl.error(c),s"stop-${parent.getClass.getSimpleName}"); case _=>() }
+             // A private operator has no caller that can recover separately.
+             // Transfer its failure to the enclosing computation now. The
+@@ -193,5 +200,5 @@
+             retiring.remove(id).foreach(p => batch += (() => { p.trySuccess(()); () }))
+           case SC.Cancel(w) => stops.get(w).foreach(_(batch))
+-          case SC.Report(cause) => batch += (() => guardReport(report, error(cause)))
++          case SC.Report(cause) => Audit.mark(error(cause),"report"); batch += (() => guardReport(report, error(cause)))
+           case SC.Notify(result) =>
+             if (parent.enclosing.isEmpty) result.exit match {
+--- a/Diagnostic.scala
++++ b/Diagnostic.scala
+@@ -119,5 +119,5 @@
+           val direct = answer.failed.toOption.exists(_ eq e)
+           val retained = cleanup.exists(_ eq e)
+-          println(s"seed=$seed linked=$linked offered=$offered stage=${e.getMessage} failedExit=$reached " +
++          println(s"trace=${Audit.show(e)} seed=$seed linked=$linked offered=$offered stage=${e.getMessage} failedExit=$reached " +
+             s"result=$direct cleanup=$retained reports=${reports.asScala.count(_ eq e)}")
+         }

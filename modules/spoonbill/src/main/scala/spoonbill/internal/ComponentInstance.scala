@@ -587,27 +587,29 @@ final class ComponentInstance[
   private[internal] def ownedTurn(
     prepare: => F[Option[CS]],
     rendered: Option[Effect.Promise[Unit]] = None
-  ): F[Unit] = {
-    def discard(): F[Unit] = Effect[F].delay(rendered.foreach(_(Left(new spoonbill.server.SessionAccessDenied))))
+  ): F[Unit] =
     owner.awaitOpen.flatMap {
-      case false                 => discard()
-      case true if !owner.isOpen => discard()
-      case true =>
-        Effect[F].delayAsync(prepare).flatMap {
-          case None => Effect[F].delay(rendered.foreach(_(Right(()))))
-          case Some(value) =>
-            owner.admit() match {
-              // User computation stays in the lane but owns no drain reservation.
-              // Only a commit admitted while this captured owner is live can write.
-              case None => discard()
-              case Some(lease) =>
-                lease.run {
-                  stateManager.write(nodeId, value).flatMap(_ => publishState(value, rendered))
-                }
+      case true if owner.isOpen => Effect[F].delayAsync(prepare).flatMap(commitTurn(_, rendered))
+      case _                    => discardTurn(rendered)
+    }
+
+  private def discardTurn(rendered: Option[Effect.Promise[Unit]]): F[Unit] =
+    Effect[F].delay(rendered.foreach(_(Left(new spoonbill.server.SessionAccessDenied))))
+
+  // User computation owns no drain reservation. Only a commit admitted
+  // while this captured owner is live can write and request a render.
+  private def commitTurn(prepared: Option[CS], rendered: Option[Effect.Promise[Unit]]): F[Unit] =
+    prepared match {
+      case None => Effect[F].delay(rendered.foreach(_(Right(()))))
+      case Some(value) =>
+        owner.admit() match {
+          case None => discardTurn(rendered)
+          case Some(lease) =>
+            lease.run {
+              stateManager.write(nodeId, value).flatMap(_ => publishState(value, rendered))
             }
         }
     }
-  }
 
   private[spoonbill] def updateFromHistory(update: CS => F[Option[CS]]): F[Unit] =
     ownedTurn {
@@ -624,9 +626,13 @@ final class ComponentInstance[
    * update or its render fails, or when the turn is discarded.
    */
   private[spoonbill] def updateFromHistoryRendered(update: CS => F[Option[CS]], navigation: Long): F[Boolean] =
-    Effect[F].promiseF[Boolean] { done =>
-      val turn = new ComponentInstance.NavigationTurn(navigation, done)
-      ownedTurn(browserAccess.state.flatMap(update), Some(turn)).recover { case error => turn(Left(error)) }
+    // The state read checks the owner before and after access. Run the
+    // application route before promiseF masks registration against cancellation.
+    Effect[F].delayAsync(browserAccess.state.flatMap(update)).flatMap { prepared =>
+      Effect[F].promiseF[Boolean] { done =>
+        val turn = new ComponentInstance.NavigationTurn(navigation, done)
+        commitTurn(prepared, Some(turn)).recover { case error => turn(Left(error)) }
+      }
     }
 
   type EventHandlers    = Vector[DomEventMessage => F[Boolean]]

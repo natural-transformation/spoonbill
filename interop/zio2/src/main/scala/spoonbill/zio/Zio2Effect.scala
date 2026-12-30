@@ -18,7 +18,7 @@ package spoonbill.zio
 
 import _root_.zio.{Runtime, Unsafe, ZIO}
 import spoonbill.effect.Effect
-import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.util.Try
 
 class Zio2Effect[R, E](rts: Runtime[R], liftError: Throwable => E, unliftError: E => Throwable)
@@ -64,14 +64,14 @@ class Zio2Effect[R, E](rts: Runtime[R], liftError: Throwable => E, unliftError: 
       }
     }
 
+  // asyncZIO runs registration in a child that an early reply or
+  // interruption can cut short. The caller owns registration through exit.
   def promiseF[A](callback: (Either[Throwable, A] => Unit) => ZIO[R, E, Unit]): ZIO[R, E, A] =
-    ZIO.asyncZIO { register =>
-      callback { either =>
-        register {
-          either match {
-            case Left(error)  => ZIO.fail(liftError(error))
-            case Right(value) => ZIO.succeed(value)
-          }
+    ZIO.uninterruptibleMask { restore =>
+      ZIO.suspendSucceed {
+        val answer = Promise[Either[Throwable, A]]()
+        delayAsync(callback(result => { answer.trySuccess(result); () })).flatMap { _ =>
+          restore(promise[A](resume => answer.future.foreach(resume)(ExecutionContext.parasitic)))
         }
       }
     }

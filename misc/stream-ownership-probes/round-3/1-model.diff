@@ -1,0 +1,379 @@
+diff --git a/stream-scope-model/OfferMachine.scala b/stream-scope-model/OfferMachine.scala
+index 49a0d5b..035a322 100644
+--- a/stream-scope-model/OfferMachine.scala
++++ b/stream-scope-model/OfferMachine.scala
+@@ -1,39 +1,35 @@
+ package spoonbill.effect.proposal
+
+-/** One offer, with no reset. Its owner admits a claim only after any
+-  * authorization checks. A denied request makes no claim.
++/** A live input that one scope offers and at most one other scope claims.
+   *
+-  * Bind and Release are exclusive. Commit Bind together with a reservation
+-  * in the receiving scope and the move of the handle to that reservation.
+-  * If the reservation fails, commit neither decision. A successful binding
+-  * transfers cleanup responsibility even before the scope admits the handle
+-  * for publication. Only withdrawal of an available offer issues Release.
++  * The offering scope holds the input as an ordinary live member, and that is
++  * the only record of the offer. The input can be claimed as long as this
++  * scope permits its use. So a second claim and a claim after the owner's stop
++  * find nothing to take, and to withdraw an offer is to stop its scope.
++  * Give each offer a scope of its own, linked below the scope that offers. Its
++  * failed opening and its end then stay its own.
+   */
+ object OfferMachine {
+-  enum State { case Available, Spent }
+-  enum Event { case Claim, Withdraw }
+-  enum Command { case Bind, Refuse, Release, Ignore }
++  import ScopeMachine as S
++  import S.{Command, Event}
+
+-  import State.*, Event.*, Command.*
+-
+-  def step(state: State, event: Event): (State, Command) = (state, event) match {
+-    case (Available, Claim)    => (Spent, Bind)
+-    case (Available, Withdraw) => (Spent, Release)
+-    case (Spent, Claim)        => (Spent, Refuse)
+-    case (Spent, Withdraw)     => (Spent, Ignore)
+-  }
++  /** Link is the ticket of the transfer in the offering scope. A stop of this
++    * scope reaches the transfer, and the scope waits for the transfer's end.
++    */
++  final case class Claimed(owner: S.State, target: S.State, id: S.Id, link: S.Work)
+
+-  /** Commit the returned states together. A claimed handle fills the
+-    * reservation directly, so the target must not also run a factory.
++  /** Any authorization comes first. Commit both states together with the move
++    * of the handle to the new reservation, which must not run a factory as
++    * well. If one side refuses, commit nothing.
+     */
+-  def claim(offer: State, scope: ScopeMachine.State): (State, ScopeMachine.State, Option[ScopeMachine.Id]) =
+-    step(offer, Claim) match {
+-      case (spent, Bind) =>
+-        val (reserved, commands) = ScopeMachine.step(scope, ScopeMachine.Event.Reserve)
+-        commands.collectFirst { case ScopeMachine.Command.Acquire(id) => id } match {
+-          case Some(id) => (spent, reserved, Some(id))
+-          case None     => (offer, scope, None)
+-        }
+-      case _ => (offer, scope, None)
+-    }
++  def claim(owner: S.State, offered: S.Id, target: S.State): Option[Claimed] = {
++    val (left, handed)    = S.step(owner, Event.Moved(offered))
++    val (linked, child)   = S.step(left, Event.LinkChild(Set.empty))
++    val (reserved, asked) = S.step(target, Event.Reserve)
++    for {
++      _    <- Option.when(handed(Command.Handed(offered)))(())
++      link <- child.collectFirst { case Command.Run(work) => work }
++      id   <- asked.collectFirst { case Command.Acquire(id) => id }
++    } yield Claimed(linked, reserved, id, link)
++  }
+ }
+diff --git a/stream-scope-model/OfferSpec.scala b/stream-scope-model/OfferSpec.scala
+index 8912b15..5f294e7 100644
+--- a/stream-scope-model/OfferSpec.scala
++++ b/stream-scope-model/OfferSpec.scala
+@@ -3,64 +3,66 @@ package spoonbill.effect.proposal
+ import org.scalatest.flatspec.AnyFlatSpec
+
+ final class OfferSpec extends AnyFlatSpec {
+-  import OfferMachine.*, State.*, Event.*, Command.*
+-  import ScopeMachine as Scope
++  import OfferMachine.*
++  import ScopeMachine.*, Event.*, Command.*
+
+-  private def target = Scope.initial(new Scope.Owner)
++  private def empty = initial(new Owner)
++  private def stopped(s: State) = step(s, Finish(Exit.Canceled))._1
++  private def offer(): (State, Id) = {
++    val (opening, commands) = step(empty, Reserve)
++    val id = commands.collectFirst { case Acquire(id) => id }.get
++    (step(opening, Acquired(id))._1, id)
++  }
+
+-  "A one-shot offer" should "transfer or release once in either order, even with repeated requests" in {
+-    for (events <- List(Claim, Claim, Withdraw, Withdraw).permutations) {
+-      val (state, commands) = events.foldLeft((Available: State, List.empty[Command])) {
+-        case ((before, seen), event) =>
+-          val (after, command) = step(before, event)
+-          (after, seen :+ command)
+-      }
+-      assert(state == Spent)
+-      assert(commands.head == (if (events.head == Claim) Bind else Release))
+-      assert(commands.tail == events.tail.map(event => if (event == Claim) Refuse else Ignore))
+-    }
++  "An offer" should "be claimed once, and leave its owner without anything to release" in {
++    val (owner, input) = offer()
++    val Claimed(left, opening, id, transfer) = claim(owner, input, empty).get
++    assert(!permits(left, input) && !permits(opening, id))
++    assert(claim(left, input, empty).isEmpty)
++    val (live, admitted) = step(opening, Acquired(id))
++    assert(admitted == Set(Admit(id)) && permits(live, id))
++    val (waiting, commands) = step(left, Finish(Exit.Completed))
++    assert(commands == Set(Stopped(Exit.Completed), Cancel(transfer)) && outcome(waiting).isEmpty)
++    val (closed, end) = step(waiting, Exited(transfer, Outcome(Exit.Completed)))
++    assert(!end.exists { case Release(_) => true; case _ => false } && outcome(closed).nonEmpty)
+   }
+
+-  it should "leave the original owner in charge if the target refuses the reservation" in {
+-    val stopped = Scope.step(target, Scope.Event.Finish(Scope.Exit.Canceled))._1
+-    val (available, unchanged, denied) = claim(Available, stopped)
+-    assert(available == Available && unchanged == stopped && denied.isEmpty)
+-    assert(step(available, Withdraw) == (Spent, Release))
+-    assert(claim(available, target)._3.isDefined)
++  it should "stay with its owner if the target refuses" in {
++    val (owner, input) = offer()
++    assert(claim(owner, input, stopped(empty)).isEmpty)
++    assert(permits(owner, input) && claim(owner, input, empty).nonEmpty)
+   }
+
+-  it should "keep the offer spent after the receiving scope has released the input" in {
+-    val (spent, opening, reservation) = claim(Available, target)
+-    val id = reservation.getOrElse(fail("Missing transfer reservation"))
+-    val (live, admitted) = Scope.step(opening, Scope.Event.Acquired(id))
+-    assert(admitted == Set(Scope.Command.Admit(id)) && Scope.permits(live, id))
+-    val (ending, release) = Scope.step(live, Scope.Event.End(id))
+-    assert(release == Set(Scope.Command.Release(id)))
+-    val (retired, _) = Scope.step(ending, Scope.Event.Released(id, None))
+-    assert(!Scope.permits(retired, id))
+-    assert(claim(spent, retired) == (spent, retired, None))
+-    assert(step(spent, Withdraw) == (spent, Ignore))
++  it should "be gone as soon as its owner stops, and be released by the owner" in {
++    val (owner, input) = offer()
++    val (stopping, signals) = step(owner, Finish(Exit.Canceled))
++    assert(signals.contains(Interrupt(input)))
++    assert(claim(stopping, input, empty).isEmpty)
++    assert(step(stopping, Interrupted(input))._2 == Set(Release(input)))
+   }
+
+-  it should "bind the target before publication so a racing stop cannot lose the transfer" in {
+-    val (spent, opening, reservation) = claim(Available, target)
+-    val id = reservation.getOrElse(fail("Missing transfer reservation"))
+-    assert(spent == Spent && !Scope.permits(opening, id))
+-    val other = target
+-    assert(claim(spent, other) == (spent, other, None))
++  it should "not move while somebody uses it, and not before it is open" in {
++    val (opening, commands) = step(empty, Reserve)
++    val early = commands.collectFirst { case Acquire(id) => id }.get
++    assert(claim(opening, early, empty).isEmpty)
++    val (owner, input) = offer()
++    val (busy, _) = step(owner, Enter(Set(input)))
++    assert(claim(busy, input, empty).isEmpty)
++  }
+
+-    // The offering service stops the bound scope, even when the recipient
+-    // has not yet published a cursor. It cannot release the old handle too.
+-    assert(step(spent, Withdraw) == (spent, Ignore))
+-    val (closing, stop) = Scope.step(opening, Scope.Event.Finish(Scope.Exit.Canceled))
+-    assert(stop.contains(Scope.Command.StopOpening(id)))
+-    assert(Scope.outcome(closing).isEmpty)
+-    val (signaled, _) = Scope.step(closing, Scope.Event.Interrupted(id))
+-    val (releasing, late) = Scope.step(signaled, Scope.Event.Acquired(id))
+-    assert(late == Set(Scope.Command.Release(id)) && !Scope.permits(releasing, id))
+-    assert(Scope.step(releasing, Scope.Event.Acquired(id)) == (releasing, Set.empty))
+-    val (closed, _) = Scope.step(releasing, Scope.Event.Released(id, None))
+-    assert(Scope.outcome(closed).contains(Scope.Outcome(Scope.Exit.Canceled, None)))
+-    assert(step(spent, Claim) == (spent, Refuse))
++  it should "be released once by the receiver if a stop follows the claim" in {
++    val (owner, input) = offer()
++    val Claimed(left, opening, id, transfer) = claim(owner, input, empty).get
++    // The link is part of the claim. So no stop can come between.
++    val (stopping, signals) = step(left, Finish(Exit.Canceled))
++    assert(signals == Set(Stopped(Exit.Canceled), Cancel(transfer)) && outcome(stopping).isEmpty)
++    val (closing, stop) = step(opening, Finish(Exit.Canceled))
++    assert(stop.contains(StopOpening(id)))
++    val (signaled, _) = step(closing, Interrupted(id))
++    val (releasing, late) = step(signaled, Acquired(id))
++    assert(late == Set(Release(id)))
++    val (_, end) = step(releasing, Released(id, None))
++    val receipt = end.collectFirst { case Notify(value) => value }.get
++    assert(outcome(step(stopping, Exited(transfer, receipt))._1).contains(Outcome(Exit.Canceled)))
+   }
+ }
+diff --git a/stream-scope-model/OpeningMachine.scala b/stream-scope-model/OpeningMachine.scala
+index d0590ba..ac9cac1 100644
+--- a/stream-scope-model/OpeningMachine.scala
++++ b/stream-scope-model/OpeningMachine.scala
+@@ -31,7 +31,9 @@ object OpeningMachine {
+     */
+   def step(scope: ScopeMachine.State, id: Id, invalid: Cause, state: State, event: Event): Decision = {
+     def failure(exit: Exit): Abnormal = exit match {
+-      case Exit.Completed   => Exit.Failed(invalid)
++      // A stop fences or interrupts the factory. Then no handle is owed, and
++      // nothing has failed that somebody would have to hear of.
++      case Exit.Completed   => if (ScopeMachine.canAcquire(scope, id)) Exit.Failed(invalid) else Exit.Canceled
+       case Exit.Canceled    => Exit.Canceled
+       case why: Exit.Failed => why
+     }
+diff --git a/stream-scope-model/OpeningSpec.scala b/stream-scope-model/OpeningSpec.scala
+index 8e9c903..4ed76e7 100644
+--- a/stream-scope-model/OpeningSpec.scala
++++ b/stream-scope-model/OpeningSpec.scala
+@@ -67,6 +67,22 @@ final class OpeningSpec extends AnyFlatSpec {
+     assert(S.step(waiting, SE.Interrupted(id))._2 == Set(SC.Release(id)))
+   }
+
++  it should "not call an interrupted opening a failure" in {
++    val (stopping, _) = S.step(scope, SE.Finish(Exit.Canceled))
++    val (signaled, _) = S.step(stopping, SE.Interrupted(id))
++    // TaskMachine tells Completed for a worker that was fenced or interrupted as expected.
++    val (closed, commands) = resolve(Ready, Returned(Exit.Completed), signaled)
++    assert(commands == Set(SC.Notify(Outcome(Exit.Canceled))) && S.outcome(closed).nonEmpty)
++  }
++
++  it should "close a handle whose factory fails after the stop hook has already settled" in {
++    val (stopping, _) = S.step(scope, SE.Finish(Exit.Canceled))
++    val (signaled, _) = S.step(stopping, SE.Interrupted(id))
++    val cause = new Cause
++    val (_, commands) = resolve(Held, Returned(Exit.Failed(cause)), signaled)
++    assert(commands == Set(SC.Report(cause), SC.Release(id)))
++  }
++
+   it should "preserve a separate factory failure beside the creation and rollback failures" in {
+     val first: Exit.Failed = Exit.Failed(new Cause)
+     val cleanup = Some(new Cause)
+diff --git a/stream-scope-model/PullSpec.scala b/stream-scope-model/PullSpec.scala
+index e79241a..ae1f99a 100644
+--- a/stream-scope-model/PullSpec.scala
++++ b/stream-scope-model/PullSpec.scala
+@@ -49,6 +49,7 @@ final class PullSpec extends AnyFlatSpec {
+     val nextTurn = new Turn
+     val begin = PE.Begin(next, nextTurn)
+     val (pending, _) = pull(live, id, Idle, PE.Begin(d, t))
++    assert(pull(live, id, pending, PE.Value(new Turn)) == (pending, PC.Ignore))
+     val (busy, delivered) = pull(live, id, pending, PE.Value(t))
+     val (running, actions) = step(live, SE.Enter(Set(id, other)))
+     val work = actions.collectFirst { case SC.Run(w) => w }.get
+diff --git a/stream-scope-model/ReadSpec.scala b/stream-scope-model/ReadSpec.scala
+index aeaf8b6..9b42b65 100644
+--- a/stream-scope-model/ReadSpec.scala
++++ b/stream-scope-model/ReadSpec.scala
+@@ -12,8 +12,10 @@ final class ReadSpec extends AnyFlatSpec {
+   private def open(offer: Boolean = false): (S.State, S.Id) = {
+     val owner = S.initial(new S.Owner)
+     val (opening, id) = if (offer) {
+-      val (_, reservation, member) = OfferMachine.claim(OfferMachine.State.Available, owner)
+-      (reservation, member.get)
++      val (opening, asked) = S.step(S.initial(new S.Owner), SE.Reserve)
++      val input = asked.collectFirst { case SC.Acquire(id) => id }.get
++      val claimed = OfferMachine.claim(S.step(opening, SE.Acquired(input))._1, input, owner).get
++      (claimed.target, claimed.id)
+     } else {
+       val (reservation, commands) = S.step(owner, SE.Reserve)
+       (reservation, commands.collectFirst { case SC.Acquire(id) => id }.get)
+@@ -81,6 +83,14 @@ final class ReadSpec extends AnyFlatSpec {
+     assert(P.onScope(id, eof.cursor, SC.Retired(id))._2 == PC.DeliverEnd(reading.ticket.demand))
+   }
+
++  it should "stop the scope if the read cancels itself" in {
++    val (live, id) = open()
++    val reading = start(live, id)
++    val left = finish(reading.scope, reading.cursor, reading.ticket, Canceled)
++    assert(left.actions == Set(SC.Stopped(Exit.Canceled), SC.Interrupt(id)))
++    assert(left.reply == PC.Settle(reading.ticket.demand, Exit.Canceled) && !S.accepting(left.scope))
++  }
++
+   it should "answer a failed reader once and preserve a separate failure that follows stop" in {
+     val (live, id) = open()
+     val reading = start(live, id)
+diff --git a/stream-scope-model/ScopeMachine.scala b/stream-scope-model/ScopeMachine.scala
+index 4ddaf52..94a1cc4 100644
+--- a/stream-scope-model/ScopeMachine.scala
++++ b/stream-scope-model/ScopeMachine.scala
+@@ -39,6 +39,7 @@ object ScopeMachine {
+     case RejectedHandle(id: Id, why: Abnormal) // Handoff succeeded but the factory failed.
+     case Aborted(id: Id, why: Abnormal, rollbackError: Option[Cause] = None)
+     case End(id: Id)
++    case Moved(id: Id) // A claim takes the live handle to another scope.
+     case Interrupted(id: Id, error: Option[Cause] = None)
+     case Released(id: Id, error: Option[Cause])
+     case Enter(uses: Set[Id])
+@@ -55,6 +56,7 @@ object ScopeMachine {
+     case Interrupt(id: Id)
+     case Release(id: Id)
+     case Retired(id: Id)
++    case Handed(id: Id)
+     case Run(work: Work)
+     case Cancel(work: Work)
+     case ChildResult(work: Work, result: Outcome)
+@@ -107,6 +109,9 @@ object ScopeMachine {
+         else settle(remaining, reportFailure(why), error)
+       case End(id) if permits(a, id) =>
+         settle(update(a, id, Draining), touched = Set(id))
++      // It leaves alive. From this commit on the claiming scope owes its release.
++      case Moved(id) if permits(a, id) && !a.work.keysIterator.exists(_.uses(id)) =>
++        (a.copy(members = a.members - id), Set(Handed(id)))
+       case Interrupted(id, error) => a.phase match {
+         case Stopping(exit, first, signals) if signals(id) =>
+           settle(a.copy(phase = Stopping(exit, first, signals - id)), cleanup = error, touched = Set(id))
+@@ -169,8 +174,8 @@ object ScopeMachine {
+   private def successor(a: Active): Id = Id(a.next.owner, a.next.ordinal + 1)
+   private def update(a: Active, id: Id, phase: Member): Active = a.copy(members = a.members.updated(id, phase))
+   private def ignored(state: State, event: Event): Decision = event match {
+-    case Reserve | Enter(_) | LinkChild(_) => (state, Set(Refuse))
+-    case _                                => (state, Set.empty)
++    case Reserve | Enter(_) | LinkChild(_) | Moved(_) => (state, Set(Refuse))
++    case _                                           => (state, Set.empty)
+   }
+   private def reportFailure(exit: Exit): Set[Command] = exit match {
+     case Exit.Failed(e) => Set(Report(e))
+diff --git a/stream-scope-model/StreamApi.scala b/stream-scope-model/StreamApi.scala
+index c85bc8f..ffcd7db 100644
+--- a/stream-scope-model/StreamApi.scala
++++ b/stream-scope-model/StreamApi.scala
+@@ -103,8 +103,10 @@ sealed trait Cursor[F[_], A] {
+   def foreach(consume: A => F[Unit]): F[Unit]
+ }
+
+-/** Each scoped, use or useResource call owns an isolated child. The parent
+-  * can stop it and waits for its exit. Its result goes to the caller.
++/** Each scoped, use or useResource call owns an isolated child. So does each
++  * opened plan, offer and hub. The parent can stop it and waits for its exit.
++  * Its result goes to the caller. A failure of a plan ends only this plan. What
++  * the consumer handles has no further effect.
+   */
+ sealed trait Scope[F[_]] {
+   val runtime: StreamRuntime[F]
+diff --git a/stream-scope-model/WorkSpec.scala b/stream-scope-model/WorkSpec.scala
+index 9423546..213b64c 100644
+--- a/stream-scope-model/WorkSpec.scala
++++ b/stream-scope-model/WorkSpec.scala
+@@ -159,6 +159,16 @@ final class WorkSpec extends AnyFlatSpec {
+     assert(step(closing, Exited(branch, receipt)) == (closing, Set.empty))
+   }
+
++  it should "retire a session once its rows have ended" in {
++    val (live, session) = open()
++    val (linked, rows) = child(live, session)
++    val (ending, held) = step(linked, End(session))
++    assert(held.isEmpty)
++    val (closing, commands) = step(ending, Exited(rows, done))
++    assert(commands == Set(ChildResult(rows, done), Release(session)))
++    assert(step(closing, Released(session, None))._2 == Set(Retired(session)))
++  }
++
+   it should "return a child failure to its caller without stopping a sibling or refusing the next child" in {
+     val (withCaller, caller) = enter(empty)
+     val (one, good) = child(withCaller)
+@@ -205,6 +215,22 @@ final class WorkSpec extends AnyFlatSpec {
+     assert(last == Set(Report(other), Notify(Outcome(primary))))
+   }
+
++  it should "keep the cleanup error of a failed operation, before and after a stop" in {
++    val failed = new Cause
++    val cleanup = new Cause
++    val both = Outcome(Exit.Failed(failed), Some(cleanup))
++    val (running, op) = enter(empty)
++    val (first, _) = step(running, Exited(op, both))
++    assert(outcome(first).contains(both))
++    val (two, late) = enter(running)
++    val (stopping, _) = step(two, Finish(Exit.Canceled))
++    val (waiting, reports) = step(stopping, Exited(op, both))
++    assert(reports == Set(Report(failed)))
++    // The first cleanup error is retained. Its return with the caller is no news.
++    val (closed, last) = step(waiting, Exited(late, Outcome(Exit.Failed(cleanup))))
++    assert(last == Set(Notify(Outcome(Exit.Canceled, Some(cleanup)))) && outcome(closed).nonEmpty)
++  }
++
+   it should "fail a successful operation on cleanup error and suppress a repeated cleanup report" in {
+     val (live, source) = open()
+     val (running, op) = enter(live)

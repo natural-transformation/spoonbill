@@ -1,0 +1,64 @@
+--- a/modules/effect/src/main/scala/spoonbill/effect/scoped/StreamApi.scala
++++ b/modules/effect/src/main/scala/spoonbill/effect/scoped/StreamApi.scala
+@@ -50,6 +50,7 @@
+   final case class Values[F[_], A](values: Vector[A]) extends Stream[F, A]
+   final case class Lines[F[_]](path: Path) extends Stream[F, String]
+   final case class Source[F[_], A](input: Resource[F, Input[F, A]]) extends Stream[F, A]
++  private[scoped] final case class Transfer[F[_], A](source: OneShot[F, A], sink: Resource[F, A => F[Unit]]) extends Stream[F, Unit]
+   final case class Claim[F[_], A](offer: OneShot[F, A]) extends Stream[F, A]
+   final case class Dequeue[F[_], A](queue: Queue[F, A]) extends Stream[F, A]
+   final case class Subscription[F[_], A](producer: Hub[F, A]) extends Stream[F, A]
+@@ -218,11 +219,6 @@
+   ): Stream[F, String] =
+     Stream.using(session)(db => rows(db).flatMap(row => details(db, row)))
+
+-  // Claim the upload before opening the destination in a nested bracket.
+   def copy[F[_], A](scope: Scope[F], source: OneShot[F, A], sink: Resource[F, A => F[Unit]]): F[Unit] =
+-    scope.scoped { child =>
+-      child.effect.flatMap(child.open(source.stream)) { input =>
+-        child.useResource(sink)(write => input.foreach(write))
+-      }
+-    }
++    scope.use(Stream.Transfer(source, sink))(_.foreach(_ => scope.effect.unit))
+ }
+--- a/modules/effect/src/main/scala/spoonbill/effect/scoped/StreamEngine.scala
++++ b/modules/effect/src/main/scala/spoonbill/effect/scoped/StreamEngine.scala
+@@ -470,6 +470,20 @@
+       def offer[A](input: Resource[F, Input[F, A]]): F[OneShot[F, A]] = opened(Map.empty) { issuer =>
+         f.map(issuer.acquire(input)) { case (id, in) => new Offer(issuer, id, in) }
+       }
++
++      def transfer[A](source: OneShot[F, A], sink: Resource[F, A => F[Unit]]): F[Opened[Unit]] =
++        f.flatMap(claim(source)) { input =>
++          f.map(acquire(sink)) { case (id, write) =>
++            new Node[F, Unit, Uses] {
++              def next(): F[Option[Item[Unit, Uses]]] = f.flatMap(input.next()) {
++                case Some(item) =>
++                  val uses = item.uses.updated(Run.this, item.uses.getOrElse(Run.this, Set.empty) + id)
++                  f.map(callback(uses)(write(item.value)))(_ => Some(Item((), Map.empty)))
++                case None => f.map(retire(id))(_ => None)
++              }
++            }
++          }
++        }
+
+       def claim[A](token: OneShot[F, A]): F[Opened[A]] = f.delayAsync {
+         val offered = token.asInstanceOf[Offer[A]]
+--- a/modules/effect/src/main/scala/spoonbill/effect/scoped/PlanRuntime.scala
++++ b/modules/effect/src/main/scala/spoonbill/effect/scoped/PlanRuntime.scala
+@@ -21,6 +21,7 @@
+   def effect: Effect[F]
+   def emptyUses: D
+   def source[A](input: Resource[F, Input[F, A]]): F[Node[F, A, D]]
++  def transfer[A](source: OneShot[F, A], sink: Resource[F, A => F[Unit]]): F[Node[F, Unit, D]]
+   def claim[A](offer: OneShot[F, A]): F[Node[F, A, D]]
+   def dequeue[A](queue: Queue[F, A]): F[Node[F, A, D]]
+   def subscribe[A](hub: Hub[F, A]): F[Node[F, A, D]]
+@@ -37,6 +38,7 @@
+     }
+     case Stream.Lines(path)      => source(lines(path))
+     case Stream.Source(input)    => source(input)
++    case Stream.Transfer(source, sink) => transfer(source, sink)
+     case Stream.Claim(offer)     => claim(offer)
+     case Stream.Dequeue(queue)   => dequeue(queue)
+     case Stream.Subscription(hub) => subscribe(hub)

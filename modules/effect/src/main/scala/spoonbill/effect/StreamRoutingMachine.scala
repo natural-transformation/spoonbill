@@ -1,7 +1,5 @@
 package spoonbill.effect
 
-import scala.collection.immutable.Queue
-
 /**
  * Routing and read credit. Callback, source and cleanup handles belong to the
  * interpreter.
@@ -110,15 +108,60 @@ private[effect] object StreamRoutingMachine {
     case Dispatch.PausedRunning => Dispatch.Running
     case _                      => state
   }
-  final case class Endpoint[A](values: Queue[A] = Queue.empty[A], pulls: Vector[Pull] = Vector.empty)
+  // Vector provides bounded-cost length checks even for a deep subscriber FIFO.
+  final case class Endpoint[A](values: Vector[A] = Vector.empty[A], pulls: Vector[Pull] = Vector.empty)
+
+  /** Checking producer credit and terminal drainage after each subscriber
+    * event must not scan the other lanes. Keep the map, its capacity and
+    * the three counts in one immutable value. An update charges just the
+    * endpoint it replaces, including during fanout publication.
+    */
+  final case class Lanes[A] private[StreamRoutingMachine] (
+    capacity: Int,
+    entries: Map[Lane, Endpoint[A]],
+    demanding: Int,
+    full: Int,
+    buffered: Int
+  ) {
+    private def changed(lane: Lane, after: Option[Endpoint[A]]): Lanes[A] = {
+      val before = entries.get(lane)
+      def delta(test: Endpoint[A] => Boolean): Int =
+        (if (after.exists(test)) 1 else 0) - (if (before.exists(test)) 1 else 0)
+      copy(
+        entries = entries.updatedWith(lane)(_ => after),
+        demanding = demanding + delta(_.pulls.nonEmpty),
+        full = full + delta(_.values.size >= capacity),
+        buffered = buffered + delta(_.values.nonEmpty)
+      )
+    }
+
+    def updated(lane: Lane, endpoint: Endpoint[A]): Lanes[A] = changed(lane, Some(endpoint))
+    def removed(lane: Lane): Lanes[A] = changed(lane, None)
+
+    def finish(keepValues: Boolean): Lanes[A] =
+      if (keepValues)
+        copy(entries = entries.view.mapValues(_.copy(pulls = Vector.empty)).toMap, demanding = 0)
+      else Lanes(capacity, entries.view.mapValues(_ => Endpoint[A]()).toMap, 0, 0, 0)
+  }
+
   final case class State[A](
     mode: Mode,
-    capacity: Int,
+    private[StreamRoutingMachine] val table: Lanes[A],
     phase: Phase = Phase.Open,
     reader: Reader = Reader.Waiting,
-    lanes: Map[Lane, Endpoint[A]] = Map.empty[Lane, Endpoint[A]],
     cleanupClaimed: Boolean = false
-  )
+  ) {
+    def capacity: Int = table.capacity
+    def lanes: Map[Lane, Endpoint[A]] = table.entries
+    def demanding: Int = table.demanding
+    def full: Int = table.full
+    def buffered: Int = table.buffered
+    def withoutLanes: State[A] = copy(table = Lanes(capacity, Map.empty, 0, 0, 0))
+  }
+  object State {
+    def apply[A](mode: Mode, capacity: Int): State[A] =
+      new State(mode, Lanes(capacity, Map.empty, 0, 0, 0))
+  }
   final case class Delivery[+A](pull: Pull, result: Either[Throwable, Option[A]])
   final case class Step[A](
     state: State[A],
@@ -128,7 +171,7 @@ private[effect] object StreamRoutingMachine {
   )
 
   def add[A](state: State[A], lane: Lane): State[A] =
-    state.copy(lanes = state.lanes.updated(lane, Endpoint[A]()))
+    state.copy(table = state.table.updated(lane, Endpoint[A]()))
 
   def canRead[A](state: State[A]): Boolean =
     readAllowed(
@@ -136,8 +179,8 @@ private[effect] object StreamRoutingMachine {
       state.phase,
       state.reader,
       state.lanes.nonEmpty,
-      state.lanes.valuesIterator.exists(_.pulls.nonEmpty),
-      state.lanes.valuesIterator.forall(_.values.size < state.capacity)
+      state.demanding > 0,
+      state.full == 0
     )
 
   def beginRead[A](state: State[A]): State[A]   = state.copy(reader = Reader.Reading)
@@ -146,15 +189,14 @@ private[effect] object StreamRoutingMachine {
   def pull[A](state: State[A], lane: Lane, ticket: Pull): Step[A] = state.lanes.get(lane) match {
     case None => Step(state, Vector(Delivery(ticket, Right(None))))
     case Some(endpoint) if endpoint.values.nonEmpty =>
-      val (value, rest) = endpoint.values.dequeue
       Step(
-        state.copy(lanes = state.lanes.updated(lane, endpoint.copy(values = rest))),
-        Vector(Delivery(ticket, Right(Some(value))))
+        state.copy(table = state.table.updated(lane, endpoint.copy(values = endpoint.values.tail))),
+        Vector(Delivery(ticket, Right(Some(endpoint.values.head))))
       )
     case Some(endpoint) =>
       state.phase match {
         case Phase.Open =>
-          Step(state.copy(lanes = state.lanes.updated(lane, endpoint.copy(pulls = endpoint.pulls :+ ticket))))
+          Step(state.copy(table = state.table.updated(lane, endpoint.copy(pulls = endpoint.pulls :+ ticket))))
         case Phase.Failed(error) => Step(state, Vector(Delivery(ticket, Left(error))))
         case _                   => Step(state, Vector(Delivery(ticket, Right(None))))
       }
@@ -173,20 +215,23 @@ private[effect] object StreamRoutingMachine {
   def received[A](state: State[A], value: A, target: Option[Lane]): Step[A] =
     if (state.phase != Phase.Open) Step(state.copy(reader = Reader.Waiting))
     else {
-      val destinations = target.fold(state.lanes.keySet)(Set(_))
-      val delivered = state.lanes.iterator.foldLeft((state.lanes, Vector.empty[Delivery[A]])) {
-        case ((lanes, notices), (lane, endpoint)) if destinations(lane) =>
+      val destinations = target match {
+        case None => state.lanes.iterator
+        case Some(lane) => state.lanes.get(lane).iterator.map(lane -> _)
+      }
+      val answer = Right(Some(value))
+      val delivered = destinations.foldLeft((state.table, Vector.empty[Delivery[A]])) {
+        case ((lanes, notices), (lane, endpoint)) =>
           endpoint.pulls.headOption match {
             case Some(ticket) =>
               (
                 lanes.updated(lane, endpoint.copy(pulls = endpoint.pulls.tail)),
-                notices :+ Delivery(ticket, Right(Some(value)))
+                notices :+ Delivery(ticket, answer)
               )
-            case None => (lanes.updated(lane, endpoint.copy(values = endpoint.values.enqueue(value))), notices)
+            case None => (lanes.updated(lane, endpoint.copy(values = endpoint.values :+ value)), notices)
           }
-        case (result, _) => result
       }
-      Step(state.copy(reader = Reader.Waiting, lanes = delivered._1), delivered._2)
+      Step(state.copy(reader = Reader.Waiting, table = delivered._1), delivered._2)
     }
 
   def ended[A](state: State[A]): Step[A] =
@@ -196,7 +241,7 @@ private[effect] object StreamRoutingMachine {
         state.copy(
           phase = Phase.Ended,
           reader = Reader.Waiting,
-          lanes = state.lanes.view.mapValues(_.copy(pulls = Vector.empty)).toMap
+          table = state.table.finish(keepValues = true)
         ),
         state.lanes.valuesIterator.flatMap(_.pulls).map(Delivery(_, Right(None))).toVector
       )
@@ -210,14 +255,7 @@ private[effect] object StreamRoutingMachine {
           phase = Phase.Failed(error),
           reader = Reader.Waiting,
           cleanupClaimed = state.cleanupClaimed || cleanup,
-          lanes = state.lanes.view
-            .mapValues(endpoint =>
-              endpoint.copy(
-                values = if (state.mode == Mode.Buffered) endpoint.values else Queue.empty[A],
-                pulls = Vector.empty
-              )
-            )
-            .toMap
+          table = state.table.finish(keepValues = state.mode == Mode.Buffered)
         ),
         state.lanes.valuesIterator.flatMap(_.pulls).map(Delivery(_, Left(error))).toVector,
         cleanup,
@@ -228,7 +266,7 @@ private[effect] object StreamRoutingMachine {
   def cancel[A](state: State[A], lane: Option[Lane]): Step[A] =
     if (state.mode == Mode.Fanout && lane.nonEmpty) {
       val pending = state.lanes.get(lane.get).toVector.flatMap(_.pulls)
-      Step(state.copy(lanes = state.lanes - lane.get), pending.map(Delivery(_, Right(None))))
+      Step(state.copy(table = state.table.removed(lane.get)), pending.map(Delivery(_, Right(None))))
     } else {
       val cleanup = !state.cleanupClaimed
       val phase   = canceledPhase(state.mode, state.phase)
@@ -237,7 +275,7 @@ private[effect] object StreamRoutingMachine {
         case _                   => Right(None)
       }
       Step(
-        state.copy(phase = phase, lanes = state.lanes.view.mapValues(_ => Endpoint[A]()).toMap, cleanupClaimed = true),
+        state.copy(phase = phase, table = state.table.finish(keepValues = false), cleanupClaimed = true),
         state.lanes.valuesIterator.flatMap(_.pulls).map(Delivery(_, result)).toVector,
         cleanup
       )
@@ -248,6 +286,6 @@ private[effect] object StreamRoutingMachine {
   def drain[A](state: State[A], lane: Lane): (State[A], Vector[A]) = state.lanes.get(lane) match {
     case None => (state, Vector.empty)
     case Some(endpoint) =>
-      (state.copy(lanes = state.lanes.updated(lane, endpoint.copy(values = Queue.empty[A]))), endpoint.values.toVector)
+      (state.copy(table = state.table.updated(lane, endpoint.copy(values = Vector.empty))), endpoint.values)
   }
 }

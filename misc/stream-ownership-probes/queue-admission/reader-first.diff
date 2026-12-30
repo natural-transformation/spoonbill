@@ -1,0 +1,46 @@
+--- a/StreamQueue.scala
++++ b/StreamQueue.scala
+@@ -21,8 +21,13 @@
+   /** Run under the queue lock. The predicate is the only call into the
+-    * reader scope. A successful check commits the take, even if a subsequent
+-    * interruption prevents the consumer from observing its result.
+-    * A permission only ever goes from open to stopped. So it is enough to read the owner's once for each operation and
+-    * then the reader's. The operation counts as done at that first moment, and no tree has to stay locked for it.
+-    */
+-  private def transfer(live: Boolean): Notify = reader match {
++    * reader scope. A live owner at the later check was also live here.
++    */
++  private def firstReader(): Boolean = reader match {
++    case State.Waiting(current, _) => current.accepting()
++    case _ => true
++  }
++  private def checkThenTransfer(): Notify = {
++    val valid = firstReader()
++    transfer(ownerLive(), valid)
++  }
++  private def transfer(live: Boolean, valid: Boolean): Notify = reader match {
+     case State.Attached(owner) if QueueMachine.isClosed(lifecycle) =>
+@@ -33,3 +37,3 @@
+         case QueueMachine.Pull.Wait => nothing
+-        case _ if !live || QueueMachine.isClosed(lifecycle) || !owner.accepting() =>
++        case _ if !live || QueueMachine.isClosed(lifecycle) || !valid =>
+           reader = QueueReadMachine.resolve(reader, accepted = false)
+@@ -63,2 +67,3 @@
+       val notify = lock.synchronized {
++        val valid = firstReader()
+         val live = ownerLive()
+@@ -70,3 +75,3 @@
+           values.append(value)
+-          val deliver = transfer(live)
++          val deliver = transfer(live, valid)
+           () => {
+@@ -92,3 +97,3 @@
+       producers.clear()
+-      (transfer(ownerLive()), pending)
++      (checkThenTransfer(), pending)
+     }
+@@ -102,3 +107,3 @@
+         QueueReadMachine.register(reader, this, receive) match {
+-          case Some(waiting) => reader = waiting; transfer(ownerLive())
++          case Some(waiting) => reader = waiting; checkThenTransfer()
+           case None          => () => receive(Left(new StreamCanceled))

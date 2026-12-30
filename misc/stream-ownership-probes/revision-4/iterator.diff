@@ -1,0 +1,15 @@
+--- a/ScopeMachine.scala
++++ b/ScopeMachine.scala
+@@ -215,9 +215,9 @@
+           case Stopping(_, _, pending) => pending
+           case Open                    => Set.empty[Id]
+         }
+-        val ready = touched.filter { id =>
+-          a.members.get(id).contains(Draining) && !signals(id) && !a.work.keysIterator.exists(_.uses(id))
+-        }
++        val ready = a.members.iterator.collect {
++          case (id, Draining) if !signals(id) && !a.work.keysIterator.exists(_.uses(id)) => id
++        }.toSet
+         val members = a.members ++ ready.iterator.map(_ -> Releasing)
+         (a.copy(phase = phase, members = members), notices ++ ready.iterator.map(Release.apply))
+     }

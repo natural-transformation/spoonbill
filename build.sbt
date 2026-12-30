@@ -435,7 +435,7 @@ lazy val ce2 = project
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "remote-state-manager-tests",
     libraryDependencies += "org.typelevel" %% "cats-effect" % ce2Version
   )
-  .dependsOn(effect, spoonbill % "test->compile")
+  .dependsOn(effect % "compile->compile;test->test", spoonbill % "test->compile")
 
 lazy val ce3 = project
   .in(interop / "ce3")
@@ -448,7 +448,7 @@ lazy val ce3 = project
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "extension-runtime-tests",
     libraryDependencies += "org.typelevel" %% "cats-effect" % ce3Version
   )
-  .dependsOn(effect, spoonbill % "test->compile", http % "test->compile")
+  .dependsOn(effect % "compile->compile;test->test", spoonbill % "test->compile", http % "test->compile")
 
 lazy val monix = project
   .in(interop / "monix")
@@ -462,7 +462,7 @@ lazy val monix = project
       "io.monix" %% "monix-execution" % monixVersion
     )
   )
-  .dependsOn(effect, spoonbill % "test->compile")
+  .dependsOn(effect % "compile->compile;test->test", spoonbill % "test->compile")
 
 lazy val zio = project
   .in(interop / "zio")
@@ -475,7 +475,7 @@ lazy val zio = project
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "zio-error-mapping-tests",
     libraryDependencies += "dev.zio" %% "zio" % zioVersion
   )
-  .dependsOn(effect, http % "test->compile")
+  .dependsOn(effect % "compile->compile;test->test", http % "test->compile")
 
 lazy val zio2 = project
   .in(interop / "zio2")
@@ -495,7 +495,7 @@ lazy val zio2 = project
     ),
     testFrameworks += new TestFramework("zio.test.sbt.ZTestFramework")
   )
-  .dependsOn(effect, spoonbill)
+  .dependsOn(effect % "compile->compile;test->test", spoonbill)
 
 lazy val zioStreams = project
   .in(interop / "zio-streams")

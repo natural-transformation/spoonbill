@@ -156,6 +156,18 @@ class FutureInstanceSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "return a failed Future when promiseF registration throws or fails after a reply" in {
+    val failure = new IllegalStateException("registration")
+    val effect = Effect.futureEffect
+    val thrown = effect.promiseF[Int](_ => throw failure)
+    await(thrown.failed) should be theSameInstanceAs failure
+    val answered = effect.promiseF[Int] { resume =>
+      resume(Right(7))
+      Future.failed(failure)
+    }
+    await(answered.failed) should be theSameInstanceAs failure
+  }
+
   /**
    * Runs one lane step. Returns whether it settled at once, and every effect
    * that `observe` received; this observer answers "not settled yet".
