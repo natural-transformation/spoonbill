@@ -53,7 +53,7 @@ package object cats {
       IO.contextShift(ec).shift *> m
 
     def blocking[A](f: => A)(implicit ec: ExecutionContext): IO[A] =
-      IO.fromFuture(IO.pure(Future(futureBlocking(f))))(IO.contextShift(ec))
+      IO.fromFuture(IO.delay(Future(futureBlocking(f))))(IO.contextShift(ec))
 
     def unit: IO[Unit] =
       IO.unit

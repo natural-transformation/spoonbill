@@ -41,6 +41,9 @@
   On Cats Effect 2 and Monix, registration continues even after a caller
   leaves or accepts an early reply. Keep registration bounded, including
   the factory in `AsyncTable.getFill`. See the [registration guide](docs/zio-promise-registration-review-guide.md).
+- **Blocking work could start before a task ran.** Cats Effect 2 and
+  Monix now submit `Effect.blocking` work once per execution. Running
+  the same task again repeats the operation, including its side effects.
 - **A late Monix reply could make an async table update throw.** If
   `promiseF` registration fails first, a later reply now leaves that failure
   intact and lets the caller of `AsyncTable.put` or `remove` finish normally.
