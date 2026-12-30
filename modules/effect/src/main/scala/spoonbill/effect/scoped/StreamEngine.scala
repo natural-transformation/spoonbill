@@ -770,6 +770,7 @@ private[scoped] final class StreamEngine(
         val (next, command) = OpeningMachine.step(run.state, id, invalid, state, event)
         state = next
         command match {
+          case OC.Stop(why) => run.decide(SE.Finish(why))
           case OC.Resolve(result, other) =>
             other.foreach(c => batch += (() => guardReport(report, error(c))))
             val actions = run.resolved(id, result)
@@ -813,7 +814,19 @@ private[scoped] final class StreamEngine(
         })
       }
 
-      def open(): F[(Id, A)] = f.flatMap(job.perform(application(resource.open(this))))(_ => await(ready))
+      def open(): F[(Id, A)] = {
+        // Only a secondary failure already reported by Resolve can give
+        // way to the primary answer. A stop or an early return while the
+        // creator is still running must propagate immediately.
+        def reported(e: Throwable): Boolean = boundary.synchronized {
+          state match {
+            case OpeningMachine.State.Done(Some(cause)) => error(cause) eq e
+            case _ => false
+          }
+        }
+        val finished = f.recover(job.perform(application(resource.open(this)))) { case e if reported(e) => () }
+        f.flatMap(finished)(_ => await(ready))
+      }
     }
 
     /** A read enters inside the observed worker. Its return and retirement

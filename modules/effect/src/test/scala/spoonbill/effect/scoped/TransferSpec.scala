@@ -23,6 +23,31 @@ abstract class TransferContract[F[_]](
   private def waitFor[A](value: Future[A]): A = Await.result(value, 10.seconds)
   private def runEffect[A](value: F[A]): A = waitFor(f.toFuture(value))
 
+  "A resource handoff" - {
+    for (started <- List(false, true)) {
+      val label = if (started) "preserves the creator's error when the handoff fails differently"
+                  else "reports a failure before the creator can start"
+      label in {
+        val creator = new Exception("creator")
+        val transfer = new Exception("handoff")
+        val reports = new ConcurrentLinkedQueue[Throwable]
+        val failing = new StreamBackend[F](f) {
+          export backend.{run, inline, observeFailure}
+          def handoff[A](create: => F[A])(commit: A => Unit, rollback: A => F[Unit]): F[Unit] =
+            if (!started) f.fail(transfer)
+            else f.recoverF(backend.handoff(create)(commit, rollback)) {
+              case e if e eq creator => f.fail(transfer)
+            }
+        }
+        val runtime = new StreamEngine(e => { reports.add(e); () }, cleanup).bind(failing)
+        val resource = Resource[F, Unit](_.acquire(f.fail(creator))(_ => f.unit), _ => f.unit, _ => f.unit)
+        val result = runtime.scoped(_.useResource(resource)(_ => f.unit))
+        assert(waitFor(f.toFuture(result).failed) eq (if (started) creator else transfer))
+        assert(reports.asScala.toList == Option.when(started)(transfer).toList)
+      }
+    }
+  }
+
   private enum Event {
     case Read, StopInput, CloseInput, CloseSession
     case CreateSink, Deposited, StopSetup, StopSink, Finish, CloseSink, Rollback
