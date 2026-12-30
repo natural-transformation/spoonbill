@@ -6,6 +6,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.core.security.Sha256Digest
+import spoonbill.effect.Effect
 
 class BrowserCoordinatorGateSpec extends AnyFlatSpec with Matchers {
   // A read key is a binding's digest.
@@ -86,6 +87,61 @@ class BrowserCoordinatorGateSpec extends AnyFlatSpec with Matchers {
     await(gate.close { count.incrementAndGet(); Future.unit }.failed) shouldBe failure
     await(gate.cleanup { count.incrementAndGet(); Future.unit }.failed) shouldBe failure
     count.get() shouldBe 1
+  }
+
+  private type Gate = BrowserCoordinatorGate[Future]
+
+  private def instrumented(hook: () => Unit): Gate =
+    new Gate(2)(using Effect.future(Effect.FutureInstrumentation(continuation = Some(hook))))
+
+  private val turns = List[(String, (Gate, () => Future[Unit]) => Future[Unit])](
+    "write"   -> ((gate, step) => gate(step())),
+    "read"    -> ((gate, step) => gate.read(k("reader"))(step())),
+    "cleanup" -> ((gate, step) => gate.cleanup(step())),
+    "close"   -> ((gate, step) => gate.close(step()))
+  )
+
+  for ((name, turn) <- turns) {
+    it should s"settle a $name turn when the hook refuses the application operation" in {
+      val error = new IllegalStateException("refused")
+      val calls = new AtomicInteger
+      val gate  = instrumented(() => if (calls.incrementAndGet() == 1) throw error)
+      val ran   = new AtomicBoolean()
+      def step(): Future[Unit] = { ran.set(true); Future.unit }
+
+      await(turn(gate, step).failed) should be theSameInstanceAs error
+      ran.get() shouldBe false
+      gate.stats.runningReads shouldBe 0
+      if (name == "close") {
+        await(gate.close(step()).failed) should be theSameInstanceAs error
+        await(gate.cleanup(step()).failed) should be theSameInstanceAs error
+        ran.get() shouldBe false
+      } else {
+        await(gate(step()))
+        ran.get() shouldBe true
+      }
+    }
+  }
+
+  it should "let only the next application step consume a hook armed during a pending read" in {
+    val error = new IllegalStateException("second step")
+    val armed = new AtomicBoolean()
+    val gate  = instrumented(() => if (armed.getAndSet(false)) throw error)
+    val held  = Promise[Int]()
+    val first = gate.read(k("a"))(held.future)
+    val ran   = new AtomicBoolean()
+    val next  = gate { ran.set(true); Future.unit }
+    val last  = gate(Future.successful(9))
+    gate.stats.queuedWrites shouldBe 2
+    armed.set(true)
+    held.success(7)
+
+    await(first) shouldBe 7
+    await(next.failed) should be theSameInstanceAs error
+    ran.get() shouldBe false
+    await(last) shouldBe 9
+    gate.stats.runningReads shouldBe 0
+    gate.stats.queuedWrites shouldBe 0
   }
 
   "Read turns" should "run concurrently with each other and never with a write turn" in {
