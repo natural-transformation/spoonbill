@@ -739,6 +739,47 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "give an unsized response to one authorized GET and keep HEAD independent while serving" in withPair { pair =>
+    import pair.*
+    val page = loadPage()
+    poll(page).frame shouldBe Some(1L)
+    val chunks = Queue[Future, Bytes]()
+    pair.run(await(access.future).uploadFile("report", chunks.stream, None, "text/plain"))
+    val command = get(receiver, pollPath(page, seen = 1)).body
+    val descriptor = "\"([^\"]+)\"".r.findFirstMatchIn(command).get.group(1)
+    val path = s"/bridge/session/file/$descriptor/download"
+    val url = PathAndQuery.fromString(s"$path?${query(page)}")
+    def request(method: Request.Method) =
+      receiver.http(Request(method, url, Nil, None, Stream.empty, cookie))
+
+    // Neither a missing render reference nor another method may consume it.
+    val missing = Request(Request.Method.Get, PathAndQuery.fromString(path), Nil, None, Stream.empty[Future, Bytes], cookie)
+    pair.run(receiver.http(missing)).status.code shouldBe 410
+    val rejected = Queue[Future, Bytes]()
+    pair.run(receiver.http(Request(Request.Method.Post, url, Nil, None, rejected.stream, cookie))).status.code shouldBe 404
+    pair.run(rejected.cancelSignal)
+
+    val one = request(Request.Method.Get)
+    val two = request(Request.Method.Get)
+    val responses = List(pair.run(one), pair.run(two))
+    responses.map(_.status.code).sorted shouldBe List(200, 404)
+    val body = responses.find(_.status.code == 200).get.body
+    val head = pair.run(request(Request.Method.Head))
+    head.status.code shouldBe 200
+    head.header("Content-Type") shouldBe Some("text/plain")
+    pair.run(head.body.pull()) shouldBe None
+    pair.run(head.body.cancel())
+    for (n <- 1 to 3) {
+      val read = body.pull()
+      pair.run(chunks.offer(Bytes.wrap(Array(n.toByte))))
+      pair.run(read).get.asArray.toList shouldBe List(n.toByte)
+    }
+    pair.run(body.cancel())
+    pair.run(chunks.cancelSignal)
+    pair.run(request(Request.Method.Get)).status.code shouldBe 404
+    pair.run(request(Request.Method.Head)).status.code shouldBe 404
+  }
+
   it should "reject a download chunk produced after the owner has expired" in withPair { pair =>
     import pair.*
     val page = loadPage()

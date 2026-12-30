@@ -75,6 +75,11 @@
   original error once. A subscriber that joins before the read fails
   still receives the error directly.
   See the [failure cases](docs/hub-failure-review-guide.md).
+- **Repeated requests for a download could silently split the file.**
+  The first authorized GET now takes the stream offered by `uploadFile`.
+  Further GETs receive 404. HEAD still reads metadata. To retry, offer a
+  fresh stream. A failed source now ends only its download, preserving
+  the page and unsaved input. See the [download checks](docs/download-ownership-review-guide.md).
 - **A click could run the handler of a removed component.** When a render
   removed a child component and put an ordinary element in its place, a click
   on that element could run the removed component's handler until the next render.

@@ -334,7 +334,9 @@ object Context {
     def listFiles(id: ElementId): F[List[FileHandler]]
 
     /**
-     * Upload stream to the client side with selected name, size and mimeType
+     * Offer a one-shot download to the browser. HEAD reads metadata only.
+     * The first authorized GET takes the stream. To retry an interrupted
+     * download, offer a fresh stream with another call.
      */
     def uploadFile(
       name: String,

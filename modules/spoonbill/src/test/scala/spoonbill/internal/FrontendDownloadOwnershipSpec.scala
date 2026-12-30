@@ -1,5 +1,6 @@
 package spoonbill.internal
 
+import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.flatspec.AsyncFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -25,9 +26,12 @@ final class FrontendDownloadOwnershipSpec extends AsyncFlatSpec with Matchers {
     }
     for {
       _ <- frontend.downloadFile("first", stream(true), None, "text/plain")
+      frame <- frontend.outgoingMessages.pull()
+      selected <- frontend.resolveFileDownload(descriptor(frame.get))
       _ <- frontend.downloadFile("second", stream(false), None, "text/plain")
       _ <- frontend.close()
       _ <- frontend.close()
+      _ <- selected.get.stream.cancel()
     } yield {
       try canceled.get() shouldBe 2
       finally release.trySuccess(())
@@ -65,10 +69,64 @@ final class FrontendDownloadOwnershipSpec extends AsyncFlatSpec with Matchers {
       end      <- selected.get.stream.pull()
       repeated <- frontend.resolveFileDownload(id)
       _        <- frontend.close()
+      again <- selected.get.stream.pull()
     } yield {
+      again shouldBe None
       end shouldBe None
       repeated shouldBe None
       canceled.get() shouldBe 0
+    }
+  }
+
+  for (stopPage <- List(false, true); chunk <- List(false, true)) {
+    it should s"abort a pending unsized response on cancellation (page=$stopPage, late data=$chunk)" in {
+      val frontend = browser()
+      val pending  = Promise[Option[Bytes]]()
+      val pulls    = new AtomicInteger
+      val cancels  = new AtomicInteger
+      val source = new Stream[Future, Bytes] {
+        def pull(): Future[Option[Bytes]] = { pulls.incrementAndGet(); pending.future }
+        def cancel(): Future[Unit] = { cancels.incrementAndGet(); Future.unit }
+      }
+      for {
+        _ <- frontend.downloadFile("report", source, None, "text/plain")
+        frame <- frontend.outgoingMessages.pull()
+        selected <- frontend.resolveFileDownload(descriptor(frame.get))
+        body = selected.get.stream
+        reading = body.pull()
+        _ <- if (stopPage) frontend.close() else body.cancel()
+        _ = pending.success(Option.when(chunk)(Bytes.empty))
+        late <- reading.failed
+        next <- body.pull().failed
+        _ <- body.cancel()
+        _ <- frontend.close()
+      } yield {
+        late shouldBe a[CancellationException]
+        next shouldBe a[CancellationException]
+        pulls.get() shouldBe 1
+        cancels.get() shouldBe 1
+      }
+    }
+  }
+
+  it should "abort between chunks when the page closes before a pull" in {
+    val frontend = browser()
+    val pulls = new AtomicInteger
+    val source = new Stream[Future, Bytes] {
+      def pull(): Future[Option[Bytes]] = { pulls.incrementAndGet(); Future.successful(Some(Bytes.empty)) }
+      def cancel(): Future[Unit] = Future.unit
+    }
+    for {
+      _ <- frontend.downloadFile("report", source, None, "text/plain")
+      frame <- frontend.outgoingMessages.pull()
+      selected <- frontend.resolveFileDownload(descriptor(frame.get))
+      first <- selected.get.stream.pull()
+      _ <- frontend.close()
+      failed <- selected.get.stream.pull().failed
+    } yield {
+      first shouldBe defined
+      failed shouldBe a[CancellationException]
+      pulls.get() shouldBe 1
     }
   }
 }
