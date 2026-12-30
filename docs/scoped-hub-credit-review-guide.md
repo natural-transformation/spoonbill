@@ -1,7 +1,7 @@
 # Reviewing scoped hub credit and retirement
 
 This change builds on [PR #163](https://github.com/natural-transformation/spoonbill/pull/163)
-at `b3f82853`. Review the [routing code and tests](https://github.com/natural-transformation/spoonbill/commit/6312b41991f0de3965f77d069d02e87dc7c7ea97)
+including the round 7 cleanup and ZIO 1 changes. Review the [routing code and tests](https://github.com/natural-transformation/spoonbill/commit/6312b41991f0de3965f77d069d02e87dc7c7ea97)
 first. The next commit contains the measurements and runners. The
 private scoped hub is the intended beneficiary. The published hub
 keeps its existing interpreter.
@@ -50,11 +50,12 @@ still have a cost.
 
 ## Local review
 
-Run these commands from the performance branch. Use the fixed base to
-exclude the preceding correctness changes.
+Run these commands from the performance branch. Compare with its
+round 7 parent to exclude the preceding correctness changes.
 
 ```sh
-git diff b3f82853...HEAD -- modules/effect
+git diff bbbed5c7...HEAD -- modules/effect
+git diff 7fdeb5be...HEAD -- docs/scoped-hub-credit-review-guide.md misc/stream-ownership-probes/hub-credit
 node scripts/check-core-purity.mjs
 nix develop --no-write-lock-file --command sbt --batch --supershell=false \
   -Dsbt.server.autostart=false \
@@ -124,8 +125,8 @@ deadline. Afterward all active readers received 1,000 messages in about
 before the change and completed at 4.838 ms/message after it. In that
 run the Future fill times were 30.912 and 1.860 ms/message.
 
-**There is no general all-active speedup.** Both all-active rows above
-were slower. A second pair of Future measurements with reversed run
+**The short all-active trial was slower.** It measured 60 messages
+per lane at this width. A second pair of Future measurements with reversed run
 order gave 3.235 and 3.551 ms/message before, 3.380 and 2.951 after.
 An experimental change from `updatedWith` to separate map update and
 removal calls gave 3.968 and 2.907. I dropped the alternative because
@@ -133,12 +134,82 @@ the ordering changed between runs. The public control is substantially
 faster. Account for subscriber lifetimes, dispatch and allocation
 before considering a public migration.
 
+### Longer all-active trials
+
+The round 7 review added Cats Effect 3 and used a longer steady run.
+`SteadyMain` opens all readers before timing, uses capacity 16 and
+verifies the delivery count. It measures 300,000 deliveries after
+three warmups of about 75,000 each. At 1,000 pages this gives 300
+messages per page. Each entry below is elapsed microseconds per
+message per page. The baseline uses the router in `b3f82853` and the
+updated case uses the router in `7fdeb5be`.
+
+| Pages | CE3 before | CE3 after | ZIO 2 before | ZIO 2 after |
+| ---: | ---: | ---: | ---: | ---: |
+| 30 | 2.2 | 2.0 | 1.8 | 1.7 |
+| 100 | 3.3 | 2.0 | 1.9 | 2.0 |
+| 300 | 6–7 | 1.8 | 1.8 | 1.9 |
+| 1,000 | 20–31 | 2.0 | 6–7 | 2.0 |
+
+Those are the reviewer's measurements. I repeated the comparison
+with four JVM processors and a 3 GiB heap using the runner below.
+Each measurement used a new JVM. The runner compiles only the two
+machines against the same `62d7dc16` baseline in both cases.
+
+| Pages | CE3 before | CE3 after | ZIO 2 before | ZIO 2 after |
+| ---: | ---: | ---: | ---: | ---: |
+| 30 | 2.56 | 2.01 | 1.72 | 1.80 |
+| 100 | 3.24 | 1.94 | 1.83 | 1.93 |
+| 300 | 6.01 | 1.87 | 1.76 | 1.72 |
+| 1,000 | 18.87 | 1.97 | 5.25 | 1.88 |
+
+The CE3 benefit was visible by 100 pages. ZIO 2 showed a substantial
+improvement at 1,000. At that width the measured speedups were 9.6×
+and 2.8× respectively. The review found no consistent all-active win
+on Future or ZIO 1. Scheduling can let even active readers fall behind
+briefly. The threshold depends on the runtime and workload.
+
+```sh
+review="$(git worktree list --porcelain | sed -n '1s/^worktree //p')/docs/pr-163-and-166-review-probes-2026-12-29-round-7"
+nix develop --no-write-lock-file --command bash misc/stream-ownership-probes/hub-credit/run.sh pages "$review"
+```
+
+The optional arguments after the review directory select runtimes,
+widths and order, for example `"ce3 zio2" "100 1000" "updated baseline"`.
+
+The reviewer also tried rebuilding the lane table in one pass per
+message. It saved up to 44% on isolated decisions but only 0–7% in
+the running hub. I left that experiment out of the implementation.
+Round 5 was faster in the review's earlier Future and ZIO 2 measurements.
+That comparison includes changes in lifetime and failure handling.
+
 ## Verification
 
-The full PostgreSQL-backed build passed 5,105 ScalaTest cases and
-42 ZIO tests. Six conformance cases were canceled because the fixtures
-lack the required storage capabilities. The core purity and package
-checks passed. I also tested a temporary combination with the public
+After incorporating the round 7 changes from `bbbed5c7`, the full
+PostgreSQL-backed build passed 5,111 ScalaTest cases and 42 ZIO tests.
+Six cases were canceled for unsupported storage fixture capabilities.
+Core purity and package checks passed. The two optimized machines are
+unchanged from `7fdeb5be`.
+
+I ran the round 7 differential fixture on the two reviewed heads.
+It compared 748,528 router histories with 25,825,286 events and
+533,894 hub histories with 21,089,226 events. There were zero
+differences, including buffer contents, counts, delivery, error
+reporting and release. The fixture also tries event orders that the
+interpreter would never produce.
+
+I also combined this branch's effect classes with the adapters from
+[PR #167](https://github.com/natural-transformation/spoonbill/pull/167)
+on isolated classpaths. The initial local harness omitted the classpath
+preparation step and stopped before running any probes. After preparing
+the four classpaths, the round 7 shared-cursor probe exercised 80,989
+pages and 1,931,256 values with zero mismatches. The round 6 generated
+hub probe found zero differences in 17,966 programs. The concurrent
+stop probe ended all 921,451 pages across 13 operations without leaving
+an open handle. These checks cover the stream engine and adapters.
+They do not exercise browser transports.
+
+At `7fdeb5be` I also tested a temporary combination with the public
 hub and pool fixes in PRs #164 and #165. The `effect`, `ce3`, `zio`,
 `zio2` and `zioStreams` suites passed together.
 
