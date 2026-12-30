@@ -1,5 +1,6 @@
 package spoonbill.auth
 
+import java.util.concurrent.CancellationException
 import scala.concurrent.ExecutionContext
 import scala.util.control.NonFatal
 import spoonbill.core.security.Sha256Digest
@@ -133,20 +134,25 @@ private[auth] final class BrowserCoordinatorGate[F[_]](capacity: Int, readCapaci
     grants.result()
   }
 
-  private def finished(turn: Turn, closeOwner: Boolean, result: Either[Throwable, Unit]): Unit = {
-    val (waiters, grants) = lock.synchronized {
-      val waiters = if (closeOwner) {
+  private def finished(turn: Turn, closeOwner: Boolean): Unit = {
+    val (notice, grants) = lock.synchronized {
+      val notice = Option.when(closeOwner) {
+        // An interrupted operation can bypass both normal continuations.
+        // Leave its native exit intact and share one failure with joiners.
+        val result = closing.result.getOrElse(Left(new CancellationException("Browser coordinator close interrupted")))
         val all = closing.waiters
         closing = HeldClose(Model.completed(closing.phase), Some(result), Nil)
-        all
-      } else Nil
+        all -> result.map(_ => false)
+      }
       occupancy = Model.finished(occupancy, turn)
-      waiters -> dispatch()
+      notice -> dispatch()
     }
-    waiters.foreach(callback =>
-      try signal(callback, result.map(_ => false))
-      catch { case NonFatal(_) => () }
-    )
+    notice.foreach { case (waiters, answer) =>
+      waiters.foreach(callback =>
+        try signal(callback, answer)
+        catch { case NonFatal(_) => () }
+      )
+    }
     grants.foreach(signal(_, Right(true)))
   }
 
@@ -154,11 +160,14 @@ private[auth] final class BrowserCoordinatorGate[F[_]](capacity: Int, readCapaci
     val attempted = F.recover(F.map(F.delayAsync(operation))(value => Right(value): Either[Throwable, A])) {
       case error => Left(error)
     }
-    F.flatMap(attempted) { result =>
-      F.flatMap(F.delay(finished(turn, closeOwner, result.map(_ => ())))) { _ =>
-        result.fold(F.fail, F.pure)
-      }
-    }
+    // Keep the finalizer inside the caller's mask. A provider can restore
+    // interruption while waiting, so release cannot depend on recovery.
+    F.guarantee(F.flatMap(attempted) { result =>
+      // Only the close owner records a result. Until the finalizer publishes
+      // it, a concurrent close or cleanup still joins the pending operation.
+      if (closeOwner) lock.synchronized { closing = closing.copy(result = Some(result.map(_ => ()))) }
+      result.fold(F.fail, F.pure)
+    })(F.delay(finished(turn, closeOwner)))
   }
 
   def apply[A](operation: => F[A]): F[A] = F.uncancelable {

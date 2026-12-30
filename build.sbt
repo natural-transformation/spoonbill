@@ -466,6 +466,8 @@ lazy val monix = project
 
 lazy val zio = project
   .in(interop / "zio")
+  // The shared transition test exercises a running page on both ZIO versions.
+  .dependsOn(spoonbill % "test->compile")
 
   .settings(commonSettings*)
   .settings(

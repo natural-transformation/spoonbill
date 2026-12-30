@@ -74,7 +74,23 @@ trait Effect[F[_]] {
   def promiseF[A](cb: (Either[Throwable, A] => Unit) => F[Unit]): F[A]
   def flatMap[A, B](m: F[A])(f: A => F[B]): F[B]
   def map[A, B](m: F[A])(f: A => B): F[B]
+
+  /** Offer an application failure to a partial handler once, including a
+    * nonfatal throw in a map or flatMap step. Propagate the original failure
+    * on a miss. A handler's own failure escapes this recovery.
+    *
+    * Preserve external cancellation. On ZIO a failed parallel operation can
+    * also contain an interrupted sibling. Select the first typed failure,
+    * then the first defect, then a CancellationException for an interrupted
+    * task or join. An interruption attributed to a caller's own interrupter
+    * propagates with its full cause. One supervisor can stop both fibers.
+    *
+    * Recovery can be skipped on cancellation. Use [[guarantee]] for mandatory
+    * release, observing its rules for work that outlives the caller.
+    */
   def recover[A, AA >: A](m: F[A])(f: PartialFunction[Throwable, AA]): F[AA]
+
+  /** As [[recover]], with an effectful handler. */
   def recoverF[A, AA >: A](m: F[A])(f: PartialFunction[Throwable, F[AA]]): F[AA]
 //  def onError[A](m: F[A])(f: Throwable => Unit): F[A]
 //  def onErrorF[A](m: F[A])(f: Throwable => F[Unit]): F[A]
