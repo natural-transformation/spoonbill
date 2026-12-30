@@ -11,7 +11,7 @@ import scala.util.Random
   * worker's exit separate from the failure the caller or reporter saw.
   */
 private[scoped] final class Diagnostic[F[_]](backend: StreamBackend[F]) extends NativeGenerator[F](backend.effect) {
-  private var handles, stopped, injected, withoutExit, withExit, duplicates, delayed, untrackedReports = 0L
+  private var handles, stopped, injected, withoutExit, withExit, duplicates, replayed, delayed, untrackedReports = 0L
   private val pending = mutable.Queue.empty[(Deadline, () => Unit)]
 
   def run(name: String, args: Array[String]): Unit = {
@@ -35,7 +35,7 @@ private[scoped] final class Diagnostic[F[_]](backend: StreamBackend[F]) extends 
     }
     println(s"$name firstSeed=$first programs=$count handles=$handles stopped=$stopped injected=$injected " +
       s"unmatchedWithoutFailedExit=$withoutExit unmatchedWithFailedExit=$withExit duplicates=$duplicates " +
-      s"delayed=$delayed untrackedReports=$untrackedReports")
+      s"replayed=$replayed delayed=$delayed untrackedReports=$untrackedReports")
   }
 
   private def check(seed: Long): Unit = {
@@ -98,9 +98,9 @@ private[scoped] final class Diagnostic[F[_]](backend: StreamBackend[F]) extends 
     handles += ledger.opened.get
     if (answer.failed.toOption.exists(_.isInstanceOf[StreamCanceled])) stopped += 1
 
-    // A replay of the same error through awaitReleased is one receipt.
+    // An optional replay neither delivers an error nor duplicates a report.
     def receipts(e: Throwable): Int = {
-      val direct = answer.failed.toOption.exists(_ eq e) || cleanup.exists(_ eq e)
+      val direct = answer.failed.toOption.exists(_ eq e)
       (if (direct) 1 else 0) + reports.asScala.count(_ eq e)
     }
     val waiting = ledger.thrown.asScala.filter(receipts(_) == 0).toList
@@ -111,6 +111,7 @@ private[scoped] final class Diagnostic[F[_]](backend: StreamBackend[F]) extends 
       untrackedReports += reports.asScala.count(r => !thrown.exists(_ eq r))
       for (e <- thrown) {
         injected += 1
+        if (cleanup.exists(_ eq e)) replayed += 1
         val times = receipts(e)
         val reached = exits.asScala.exists(_ eq e)
         if (times == 0 && reached) withExit += 1

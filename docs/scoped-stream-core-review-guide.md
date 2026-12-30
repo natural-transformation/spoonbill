@@ -2,9 +2,8 @@
 
 ## Decision for [PR #163](https://github.com/natural-transformation/spoonbill/pull/163)
 
-Round 9 adds a [self-contained page check](#remaining-limits) and
-[measurements of opening and closing without reading](stream-ownership-experiments.md#small-sources-under-load).
-The latest production changes are the [round 8 fixes](https://github.com/natural-transformation/spoonbill/compare/bbbed5c7904f34b873567cff64cff9d1002337c5...d1a50f73e3356b908558926d04c724458e6e34ab).
+Start with the [page check and implementation diff](https://github.com/natural-transformation/spoonbill/compare/d5ffe17575c5ca6139ec0a92e6b1be14e431cd2f...423a01a800b629b8f68c8eba7e34340aa520af7c)
+and [integration results](stream-ownership-experiments.md#round-9-review).
 The [revision 7 proposal](stream-merge-cancellation-proposal.md#what-changed-in-revision-7)
 now describes the private implementation. Its [acceptance cases](stream-merge-cancellation-proposal.md#revision-7-acceptance-cases)
 also list the transport tests required before public migration.
@@ -22,6 +21,32 @@ public [pool](https://github.com/natural-transformation/spoonbill/pull/165) and 
 changes separately. Review the pool first. The hook correction alone
 prevents overlapping loans but leaves five fault-injection cases
 without a usable loan. The pool PR addresses those cases.
+
+## Round 9
+
+1. [Page check](https://github.com/natural-transformation/spoonbill/commit/67ec4dfa66c0ca6dac0173631673a1faf1a73f7c).
+   Follow the [local commands](#remaining-limits). Compare a bare
+   resource with an unread cursor, EOF alone and ten values. Check that
+   the counter verifies order and count before applying the budget.
+2. [Creator observation](https://github.com/natural-transformation/spoonbill/commit/423a01a800b629b8f68c8eba7e34340aa520af7c).
+   The separate [ZIO page fix](https://github.com/natural-transformation/spoonbill/pull/168)
+   lets application code recover from an interrupted join. The stream
+   backend needs to distinguish cancellation from failure before that
+   translation. In [StreamEngine](../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamEngine.scala)
+   check that the reservation records the first real failure across
+   creation and handoff.
+3. In the [ZIO 1](../interop/zio/src/test/scala/spoonbill/zio/Zio1StreamBackendSpec.scala)
+   and [ZIO 2](../interop/zio2/src/test/scala/spoonbill/zio/Zio2StreamBackendSpec.scala)
+   tests, compare `ZIO.interrupt` with failing or dying with a
+   `CancellationException`. Only native interruption should produce
+   `StreamCanceled`. Check the ZIO 1 runtime reporter too. In
+   [NativeStreamContract](../modules/effect/src/test/scala/spoonbill/effect/scoped/NativeStreamContract.scala)
+   let a creator fail after stop. Its original failure must be reported
+   once, with no child left.
+4. The [native diagnostic](../misc/stream-ownership-probes/revision-5/native/README.md)
+   now counts optional cleanup replay separately. Check that the
+   caller and reporter still count as two recipients if they both
+   receive the same error.
 
 ## Round 8
 

@@ -6,6 +6,61 @@ The public baseline is `2124fe2a`. The [fixture archive](../misc/stream-ownershi
 contains the historical trials and current checks. The local runs used
 JDK 21 and Scala 3.3.9.
 
+## Round 9 review
+
+The [page check](../misc/stream-ownership-probes/round-8/page.sh)
+now includes both the executor and the load fixtures. It passed from
+a fresh archive. The tighter migration check failed on CE3 and both
+ZIO versions. Future passed. The [control measurements](#small-sources-under-load)
+show why faster iteration alone cannot meet the native target.
+
+### A creator interrupting itself
+
+I tried the [application recovery change](https://github.com/natural-transformation/spoonbill/pull/168)
+with the reviewed stream code. On both ZIO versions a native interrupt
+during use or close still produced `StreamCanceled`. During creation
+alone it became an ordinary `CancellationException`. Application
+recovery translated the interruption before the interpreter saw it,
+so the reservation recorded a failure. Both new creator tests
+reproduced the difference.
+
+Observing the native cause before recovery restored the same stop
+result at all three points. A typed error or defect carrying a
+`CancellationException` still reached the caller as the original
+object. The first ZIO 1 trial also printed the creator's defect as
+an unhandled daemon failure. Installing a runtime reporter reproduced
+the duplicate. Returning the creator's `Exit` to its joining owner
+removed that report. In a separate gated test on CE3 and both ZIO
+versions, a real failure after owner stop reached the reporter once.
+
+### Delivery and optional replay
+
+The [native diagnostic](../misc/stream-ownership-probes/revision-5/native/README.md)
+still treated retained cleanup as delivery after round 7 made the
+reporter responsible for hidden cleanup. Its first run flagged 222
+apparent duplicates in 3,000 programs. The revised check counts each
+report and each outward error. It records `awaitReleased()` separately.
+
+On `423a01a8`, 3,000 programs per native runtime injected 2,346
+failures, with 880 cleanup replays and zero duplicate deliveries.
+Fifteen injections lacked both a recipient and a matching failed worker
+exit. One ZIO 1 opening had a failed worker exit without an outward
+error or report. Seeds reproduce a plan but cannot fix its schedule.
+
+I traced the acceptance commit in `deliverFailure` on temporary
+builds, 12,000 programs per ZIO version on the core and again with
+PRs #164 through #168 included. All 14 unmatched failures with a
+failed worker exit had already been accepted. Another 83 injections
+had no corresponding failed exit. This is the existing
+[ordinary delivery limit](stream-merge-cancellation-proposal.md#errors-and-cleanup).
+The trace was confined to the experiment.
+
+The separate round 8 `WhoHears` fixture, with its wrapper forwarding
+`observeFailure`, ran 77,590 pages on the combined build. Across
+61,296 injections it found no recipient mismatches outside the two
+known limits. It counted 66 interruptions after handoff and two
+failures lost before the engine observed them.
+
 ## Round 8 review
 
 The PostgreSQL-backed build through `d1a50f73` passed 5,111 ScalaTest

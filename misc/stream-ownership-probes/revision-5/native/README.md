@@ -32,17 +32,20 @@ and do not on their own fail the run.
 ## Reading the counters
 
 Each injected exception is a fresh object. A receipt means the same
-object was returned as the traversal failure, retained by `awaitReleased`
-or sent to the runtime reporter. A result that replays as the cleanup
-failure counts once. Each reporter call counts separately. The probe
-checks again at least 50 ms after completion before assigning these counts.
+object reached the traversal result or the runtime reporter. Each
+reporter call counts separately. The probe checks again at least
+50 ms after completion before assigning these counts. Round 9 moved
+optional `awaitReleased` observations into their own counter. Earlier
+versions counted a retained cleanup error as a receipt even when the
+reporter had already handled it.
 
 | Counter | Meaning |
 | --- | --- |
 | `injected` | Exceptions raised by the generator, including work racing cancellation. |
 | `unmatchedWithoutFailedExit` | No receipt and no `TaskExit.Failed` carrying that same exception. Interruption can win before the backend observes a failure. |
 | `unmatchedWithFailedExit` | A worker reported this failure to the interpreter but the probe found no matching receipt. Inspect delivery across cancellation and scope boundaries. |
-| `duplicates` | More than one receipt of the same injected exception. Inspect the result, retained cleanup and report counts separately. |
+| `duplicates` | More than one receipt of the same injected exception. Inspect the result and report counts separately. |
+| `replayed` | The injected exception also appeared in the optional cleanup observation. This gives no evidence about delivery. |
 | `delayed` | No receipt at the first check, but at least one at the second. |
 | `untrackedReports` | Reporter calls with an exception other than the objects injected by this program. |
 

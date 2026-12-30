@@ -751,6 +751,12 @@ an acknowledgment of worker exit.
 
 * `handoff` protects creation through deposit while allowing timeouts
   inside the creator. A failed registration invokes rollback once.
+* `observeFailure` records a failure inside creation and around the
+  protected handoff. The reservation keeps the first such cause.
+  Preserve native interruption for the worker exit observer even if
+  application recovery would handle it. In particular, ZIO adapters
+  inspect the cause directly. A typed `CancellationException` remains
+  a failure. Backend wrappers must forward this observation.
 * `run` supervises one independently stoppable consumer, pull, loop or
   opening. Install its exit observer before user code. A worker can
   cancel itself, fail before producing an answer or be rejected.
