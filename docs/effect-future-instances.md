@@ -64,6 +64,21 @@ startup hooks and uses custom and native effect instances unchanged.
 A clock or close function supplied by the caller can still run its own
 checks. See the [fault injection results](future-pool-review-guide.md).
 
+### Browser coordinator
+
+The browser coordinator checks the application operation at the start
+of each granted turn. If that check throws, the operation does not
+start and the caller receives the error. Dispatch, close publication
+and release must still finish. They use the same protected bookkeeping
+as pool ownership. A queued operation receives its own check when it
+gets a turn. See the [coordinator review guide](future-coordinator-review-guide.md).
+
+The coordinator can release a turn even if a throwing continuation hook
+interrupts cleanup of a page behind the sign-in service. With the in-memory
+provider, maintenance can keep renewing that page's view after the
+connection closes. The view still counts against the active view limit.
+Use the hook for observation and keep it nonthrowing in production.
+
 ## Custom semantics through composition
 
 A custom instance supplies its own operations and delegates the rest. For

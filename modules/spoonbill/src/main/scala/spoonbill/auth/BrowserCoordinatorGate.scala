@@ -27,6 +27,10 @@ private[auth] final class BrowserCoordinatorGate[F[_]](capacity: Int, readCapaci
   private val Model = BrowserCoordinatorGateMachine
   import BrowserCoordinatorGateMachine.{Admission, Closure, Decision, Occupancy, ReaderDecision, Turn, WriterDecision}
 
+  // Only the application operation below uses the selected continuation
+  // hook. Refusing it must still settle the grant and wake the next owner.
+  private val book = Effect.bookkeeping(F)
+
   /**
    * A queued turn-grant callback. A read turn remembers whether its key made it
    * wait.
@@ -71,7 +75,7 @@ private[auth] final class BrowserCoordinatorGate[F[_]](capacity: Int, readCapaci
     ExecutionContext.parasitic.execute(() => callback(result))
 
   /** true owns a turn; false joins an already settled global close. */
-  private def acquire(kind: Admission): F[Boolean] = F.promise { callback =>
+  private def acquire(kind: Admission): F[Boolean] = book.promise { callback =>
     val (outcome, grants): (Option[Either[Throwable, Boolean]], List[Effect.Promise[Boolean]]) = lock.synchronized {
       Model.admission(closing.phase, pending.size, kind, capacity) match {
         case Decision.Reject =>
@@ -157,21 +161,21 @@ private[auth] final class BrowserCoordinatorGate[F[_]](capacity: Int, readCapaci
   }
 
   private def execute[A](operation: => F[A], turn: Turn, closeOwner: Boolean): F[A] = {
-    val attempted = F.recover(F.map(F.delayAsync(operation))(value => Right(value): Either[Throwable, A])) {
+    val attempted = book.recover(book.map(F.delayAsync(operation))(value => Right(value): Either[Throwable, A])) {
       case error => Left(error)
     }
     // Keep the finalizer inside the caller's mask. A provider can restore
     // interruption while waiting, so release cannot depend on recovery.
-    F.guarantee(F.flatMap(attempted) { result =>
+    book.guarantee(book.flatMap(attempted) { result =>
       // Only the close owner records a result. Until the finalizer publishes
       // it, a concurrent close or cleanup still joins the pending operation.
       if (closeOwner) lock.synchronized { closing = closing.copy(result = Some(result.map(_ => ()))) }
-      result.fold(F.fail, F.pure)
-    })(F.delay(finished(turn, closeOwner)))
+      result.fold(book.fail, book.pure)
+    })(book.delay(finished(turn, closeOwner)))
   }
 
-  def apply[A](operation: => F[A]): F[A] = F.uncancelable {
-    F.flatMap(acquire(Admission.Ordinary))(_ => execute(operation, Turn.Write, closeOwner = false))
+  def apply[A](operation: => F[A]): F[A] = book.uncancelable {
+    book.flatMap(acquire(Admission.Ordinary))(_ => execute(operation, Turn.Write, closeOwner = false))
   }
 
   /**
@@ -180,22 +184,22 @@ private[auth] final class BrowserCoordinatorGate[F[_]](capacity: Int, readCapaci
    * queue bound or a requested close rejects it. The key is a binding's digest,
    * so the gate never holds a bearer secret.
    */
-  def read[A](key: Sha256Digest)(operation: => F[A]): F[A] = F.uncancelable {
-    F.flatMap(acquire(Admission.Read(key)))(_ => execute(operation, Turn.Read(key), closeOwner = false))
+  def read[A](key: Sha256Digest)(operation: => F[A]): F[A] = book.uncancelable {
+    book.flatMap(acquire(Admission.Read(key)))(_ => execute(operation, Turn.Read(key), closeOwner = false))
   }
 
   /**
    * One reserved release per capacity-bounded live owner. During shutdown the
    * final close owns releases, so cleanup joins that operation's actual result.
    */
-  def cleanup(operation: => F[Unit]): F[Unit] = F.uncancelable {
-    F.flatMap(acquire(Admission.Cleanup)) {
+  def cleanup(operation: => F[Unit]): F[Unit] = book.uncancelable {
+    book.flatMap(acquire(Admission.Cleanup)) {
       case true  => execute(operation, Turn.Write, closeOwner = false)
       case false => F.unit
     }
   }
-  def close(operation: => F[Unit]): F[Unit] = F.uncancelable {
-    F.flatMap(acquire(Admission.Close)) {
+  def close(operation: => F[Unit]): F[Unit] = book.uncancelable {
+    book.flatMap(acquire(Admission.Close)) {
       case true  => execute(operation, Turn.Write, closeOwner = true)
       case false => F.unit
     }

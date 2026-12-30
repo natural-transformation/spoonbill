@@ -212,7 +212,7 @@ object Effect {
     * starts. The built-in Future keeps its startup hooks. Custom and
     * native instances retain their own execution and cancellation rules.
     */
-  private[effect] def bookkeeping[F[_]](selected: Effect[F]): Effect[F] = selected match {
+  private[spoonbill] def bookkeeping[F[_]](selected: Effect[F]): Effect[F] = selected match {
     case checked: CheckedFutureEffect => checked.bookkeeping
     case other                        => other
   }

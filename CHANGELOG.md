@@ -10,6 +10,11 @@
 
 ### Fixes
 
+- **A throwing Future hook could block later sign-in checks.** A
+  continuation check can still reject the application operation.
+  The browser coordinator now releases the granted turn and wakes
+  waiting callers even when the hook throws. See the
+  [coordinator tests](docs/future-coordinator-review-guide.md).
 - **A throwing Future hook could leave a pool with no available resources.**
   `AsyncResourcePool` now protects registration and return from built-in
   continuation checks. If registration throws or the idle clock fails,
