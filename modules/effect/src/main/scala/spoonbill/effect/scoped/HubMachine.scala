@@ -28,8 +28,7 @@ private[scoped] object HubMachine {
 
     // At terminal publication the producer has already exited. An idle lane
     // can keep its own right to the terminal answer after the producer retires.
-    def drained: Boolean = terminal && inFlight.isEmpty &&
-      routing.lanes.valuesIterator.forall(_.values.isEmpty)
+    def drained: Boolean = terminal && inFlight.isEmpty && routing.buffered == 0
   }
 
   def initial[A](capacity: Capacity): State[A] = State(StreamRoutingMachine.State[A](Mode.Fanout, capacity.value))
@@ -101,7 +100,7 @@ private[scoped] object HubMachine {
         routeStep(StreamRoutingMachine.failed(route, error), state.copy(publication = publication))
       case Stop =>
         val stopped = StreamRoutingMachine.cancel(route, None)
-        Decision(state.copy(routing = stopped.state.copy(lanes = Map.empty)), cancel = stopped.deliveries.map(_.pull))
+        Decision(state.copy(routing = stopped.state.withoutLanes), cancel = stopped.deliveries.map(_.pull))
       case _ => Decision(state)
     }
     val after = next.state

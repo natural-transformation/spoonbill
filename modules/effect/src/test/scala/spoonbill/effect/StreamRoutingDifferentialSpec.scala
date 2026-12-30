@@ -47,6 +47,10 @@ abstract class StreamRoutingDifferentialCases(effect: Effect[Future]) extends An
           step.deliveries.foreach(delivery => expected.update(delivery.pull, delivery.result))
         }
         def verify(): Unit = {
+          val endpoints = model.lanes.values
+          model.demanding shouldBe endpoints.count(_.pulls.nonEmpty)
+          model.full shouldBe endpoints.count(_.values.size >= capacity)
+          model.buffered shouldBe endpoints.count(_.values.nonEmpty)
           if (canRead(model)) model = beginRead(model)
           physical.size shouldBe (if (model.reader == Reader.Reading) 1 else 0)
           actual.foreach { case (ticket, result) =>

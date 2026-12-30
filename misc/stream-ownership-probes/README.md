@@ -8,6 +8,11 @@ questions being tested.
 
 ## Current implementation
 
+The [hub credit comparison](../../docs/scoped-hub-credit-review-guide.md)
+measures a publication followed by subscriber requests with every lane
+active and with one stalled. The [runner](hub-credit/run.sh) uses the
+same workloads before and after the routing change.
+
 The [round 7 runner](round-7/run.sh) uses the supplied `CloseErrors`
 and `BusyPromise` fixtures on the committed checkout. Run it from
 the root as described in the [guide](../../docs/scoped-stream-core-review-guide.md#local-review).
