@@ -73,6 +73,12 @@ and release must still finish. They use the same protected bookkeeping
 as pool ownership. A queued operation receives its own check when it
 gets a turn. See the [coordinator review guide](future-coordinator-review-guide.md).
 
+The coordinator can release a turn even if a throwing continuation hook
+interrupts cleanup of a page behind the sign-in service. With the in-memory
+provider, maintenance can keep renewing that page's view after the
+connection closes. The view still counts against the active view limit.
+Use the hook for observation and keep it nonthrowing in production.
+
 ## Custom semantics through composition
 
 A custom instance supplies its own operations and delegates the rest. For

@@ -89,6 +89,21 @@ class BrowserCoordinatorGateSpec extends AnyFlatSpec with Matchers {
     count.get() shouldBe 1
   }
 
+  it should "answer everybody who waits for a close and never run a second one after a success" in {
+    val gate  = new BrowserCoordinatorGate[Future](1)
+    val held  = Promise[Unit]()
+    val count = new AtomicInteger()
+    def step(result: Future[Unit]): Future[Unit] = { count.incrementAndGet(); result }
+    val owner   = gate.close(step(held.future))
+    val waiting = List(gate.close(step(Future.unit)), gate.cleanup(step(Future.unit)))
+    waiting.exists(_.isCompleted) shouldBe false
+    held.success(())
+    (owner :: waiting).foreach(await)
+    await(gate.close(step(Future.unit)))
+    await(gate.cleanup(step(Future.unit)))
+    count.get() shouldBe 1
+  }
+
   private type Gate = BrowserCoordinatorGate[Future]
 
   private def instrumented(hook: () => Unit): Gate =

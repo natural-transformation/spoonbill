@@ -20,6 +20,13 @@ coordinator could then wait indefinitely.
    arm the hook while a read holds the gate. The read must return 7,
    the next writer must receive the original refusal and the final
    writer must return 9. Also check replay of a refused close.
+4. Hold a successful close open while a second close and a cleanup
+   join it. Both must wait, both must finish, and later callers must
+   receive the same success without running another operation.
+
+The gate owns its turns. Page cleanup separately owns the release
+of each view. See the [instrumentation limits](effect-future-instances.md#browser-coordinator)
+for the effect of a throwing hook on that cleanup.
 
 ## Local checks
 
@@ -42,3 +49,11 @@ turn alone, three of eight hook positions stalled the next caller.
 The result was the same for reads and writes, immediate and delayed.
 After the fix the single hook position can reject the operation and
 the next caller still completes in all four cases.
+
+## Successful close regression
+
+The original tests let two defects through. In temporary copies of
+the combined branches, notifying just one waiter caused the new test
+to time out. Running a joining close's operation again raised the
+execution count from one to three. Each change failed only this test.
+All 17 cases in `BrowserCoordinatorGateSpec` passed on the intact gate.
