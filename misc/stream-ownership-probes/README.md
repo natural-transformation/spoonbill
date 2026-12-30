@@ -13,6 +13,14 @@ measures a publication followed by subscriber requests with every lane
 active and with one stalled. The [runner](hub-credit/run.sh) uses the
 same workloads before and after the routing change.
 
+The [round 7 runner](round-7/run.sh) uses the supplied `CloseErrors`
+and `BusyPromise` fixtures on the committed checkout. Run it from
+the root as described in the [guide](../../docs/scoped-stream-core-review-guide.md#local-review).
+Check for one caller on normal exit and one report per distinct hidden
+close failure, including when two closes fail. The [experiment notes](../../docs/stream-ownership-experiments.md#round-7-review)
+give the negative controls and busy executor timings. Wall time varies
+with load. The adapter test checks the actual queue entries.
+
 The [round 6 replay](round-6/README.md) runs the supplied admission,
 callback registration, hub and optional socket trials against the
 committed checkout. See the [correctness results](../../docs/stream-ownership-experiments.md#round-6-review)

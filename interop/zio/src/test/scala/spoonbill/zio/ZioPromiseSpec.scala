@@ -1,10 +1,11 @@
 package spoonbill.zio
 
 import _root_.zio.{Cause, FiberRef, Runtime}
+import _root_.zio.internal.Executor
 import java.util.concurrent.ConcurrentLinkedQueue
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import scala.concurrent.{Await, Future, Promise}
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.effect.Effect
 
@@ -62,6 +63,37 @@ final class ZioPromiseSpec extends AnyFlatSpec with Matchers {
       reports.size() shouldBe 1
       reports.peek().defects shouldBe List(error)
     }
+  }
+
+  it should "queue only the waiting fiber and run the error lift on that fiber" in {
+    val queued = new ConcurrentLinkedQueue[Runnable]
+    val driven = ExecutionContext.fromExecutor(task => { queued.add(task); () })
+    val selected = runtime.withExecutor(Executor.fromExecutionContext(2048)(driven))
+    def drain(): Int = Iterator.continually(queued.poll()).takeWhile(_ != null).map(_.run()).size
+
+    val events = new ConcurrentLinkedQueue[String]
+    val adapter = zioEffectInstance[Any, Problem](selected) { cause =>
+      events.add("lift")
+      Problem(cause)
+    }(_.cause)
+    val registered = Promise[Effect.Promise[Int]]()
+    val task = adapter.promise[Int](resume => { registered.success(resume); () })
+    val result = selected.unsafeRunToFuture(task.either.map { answer =>
+      events.add("continue")
+      answer
+    })
+    val startup = drain()
+    val error = new IllegalStateException("async answer")
+    await(registered.future)(Left(error))
+    events.isEmpty shouldBe true
+    drain() shouldBe 1
+    await(result) shouldBe Left(Problem(error))
+    events.toArray.toList shouldBe List("lift", "continue")
+
+    // An immediate answer needs no extra queue entry at all.
+    val ready = selected.unsafeRunToFuture(adapter.promise[Int](_(Right(42))).either)
+    drain() shouldBe startup
+    await(ready) shouldBe Right(42)
   }
 
   it should "allow interruption after registration and ignore a late answer" in {

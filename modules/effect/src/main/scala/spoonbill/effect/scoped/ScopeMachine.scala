@@ -56,6 +56,12 @@ private[spoonbill] object ScopeMachine {
       case _              => None
     }
     def causes: Set[Cause] = primary.toSet ++ cleanupError
+
+    /** A cleanup failure replaces success. Otherwise only a distinct
+      * cleanup error still needs an observer beyond the ordinary caller.
+      */
+    def callerFailure: Option[Cause] = if (exit == Exit.Completed) cleanupError else primary
+    def hiddenCleanup: Option[Cause] = cleanupError.filterNot(callerFailure.contains)
   }
 
   private enum Member { case Opening, Live, Draining, Releasing }
@@ -204,21 +210,9 @@ private[spoonbill] object ScopeMachine {
           case Role.Child =>
             // Deliver to the caller. Only its unhandled failure can end this scope.
             val answer = Set[Command](ChildResult(w, result))
-            if (a.phase == Open) {
-              val secondary = result.exit match {
-                case Exit.Completed => Set.empty[Command]
-                case other          => result.cleanupError.map(Report.apply).toSet -- reportFailure(other)
-              }
-              settle(remaining, answer ++ secondary, touched = w.uses)
-            } else {
-              // A failure visible to the child's caller already has an owner.
-              // Only otherwise hidden cleanup is inherited during shutdown.
-              val hidden = result.exit match {
-                case Exit.Completed => None
-                case other => result.cleanupError.filterNot(c => other == Exit.Failed(c))
-              }
-              settle(remaining, answer, hidden, w.uses)
-            }
+            val hidden = result.hiddenCleanup
+            if (a.phase == Open) settle(remaining, answer ++ hidden.map(Report.apply), touched = w.uses)
+            else settle(remaining, answer, hidden, w.uses)
           case Role.Operation if result.succeeded =>
             settle(remaining, touched = w.uses)
           case Role.Operation if a.phase == Open =>

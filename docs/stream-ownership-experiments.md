@@ -6,6 +6,83 @@ The public baseline is `2124fe2a`. The [fixture archive](../misc/stream-ownershi
 contains the historical trials and current checks. The local runs used
 JDK 21 and Scala 3.3.9.
 
+## Round 7 review
+
+I ran the supplied probes on `b3f82853`, their proposed patches in
+scratch builds and the revised code through `196763b2`. The
+[review guide](scoped-stream-core-review-guide.md#round-7) links the
+commits and gives [local replay instructions](scoped-stream-core-review-guide.md#local-review).
+All 1,041 focused tests passed. A fresh archive replay also passed
+all 35,000 cleanup trials. At 1,000 busy fibers that replay measured
+6.57 ms for another thread's answer.
+
+### A close with no observer
+
+`CloseErrors` starts a root, forces a release failure and observes the
+outward result and the reporter. It never requests `awaitReleased()`.
+The original native matrix counted that optional replay as delivery.
+Removing it from the count exposed 60 failing histories on each native
+runtime. In a separate stress run each applicable backend ran 5,000
+trials per row. A Future host requests stop explicitly.
+
+| How the root ended | Trials | Missing on reviewed head | Missing after correction |
+| --- | ---: | ---: | ---: |
+| Stop on Future, CE3, ZIO 1 and ZIO 2 | 20,000 | 20,000 | 0 |
+| Host interruption on CE3, ZIO 1 and ZIO 2 | 15,000 | 14,986 | 0 |
+
+Both the trial patch and the implementation reported one failure in
+every stress case. A separate normal exit delivered the failure to its
+caller. With two failing closes after stop, both errors reached the
+reporter. A distinct body failure stayed primary. See the [outcome
+rules](stream-merge-cancellation-proposal.md#errors-and-cleanup).
+
+The implementation derives both recipients from one outcome. This
+also covers a child completing while its parent is still live. The
+new tests failed with the reviewed engine in two Future cases and 61
+CE3 cases, including host withdrawal. Disabling supervisor withdrawal
+alone failed that new native case. Dropping a late body failure failed
+the two-close test. A reporter throwing during root cleanup left the
+result and repeated release observations intact.
+
+### ZIO 1 under executor load
+
+The idle timings in round 6 missed an extra queue turn in
+`ZIO.fromPromiseScala`. I reran `BusyPromise` with four JVM processors.
+Each competing fiber works for 50 µs before yielding. These are sample
+median microseconds from another thread giving the answer until the
+waiting fiber continues.
+
+| Busy fibers | Before registration fix, `4ef41177` | Reviewed `b3f82853` | Trial patch | Current wakeup |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 4.8 | 6.6 | 5.7 | 7.9 |
+| 20 | 92.0 | 171.1 | 92.5 | 90.2 |
+| 200 | 1,245.8 | 2,506.3 | 1,253.2 | 1,319.2 |
+| 1,000 | 6,413.7 | 12,819.2 | 6,420.2 | 6,546.7 |
+
+At 1,000 competing fibers an immediate answer took 6,396.8 µs on
+`4ef41177`, 0.7 µs on the reviewed head and 0.6 µs with the change.
+The idle cross-thread sample was slower. These timings describe the
+wait alone. [ZioPromiseSpec](../interop/zio/src/test/scala/spoonbill/zio/ZioPromiseSpec.scala)
+uses a manually driven executor to check the invariant directly.
+The answering thread submits the waiting fiber once. The fiber
+performs the application error conversion. An immediate answer needs
+no additional submission.
+
+### Related findings
+
+- Both ZIO adapters can cut off `promiseF` registration on the reviewed
+  head. The interrupted `AsyncTable.getFill` owner left a second reader
+  and a later reader pending on both versions. The adapter correction
+  has its own review. The scoped stream interpreter uses `promise`.
+- The round 7 reviewer reproduced the earlier ticket failure in 26 of
+  27 contention runs across two, four and eight processors. The
+  held-launch case also passes on the faulty engine. It checks stopping
+  before entry once the ticket exists. Keep the contention regression
+  for the window while the stop action becomes visible.
+- [PR #166](https://github.com/natural-transformation/spoonbill/pull/166)
+  covers the independent hub performance comparison, including the
+  longer all-active trials and the discarded one-pass experiment.
+
 ## Round 6 review
 
 The sixth review examined `4ef41177`. Its first four recommendations
@@ -87,14 +164,13 @@ and 13.58 µs respectively. Other runs changed the ordering. The extra
 wait can cost time. The simpler standard promise keeps a single owner
 of completion and avoids a second callback protocol.
 
-**Separate follow-up for `promiseF`.** Holding the effect returned by
+**Initial observation for `promiseF`.** Holding the effect returned by
 a ZIO 1 `promiseF` registration in a synchronous step allowed its
 caller's finalizer to run first, on interruption and on an early reply.
 The scoped interpreter uses `promise`. The effectful variant starts
 separate work and has existing callers in session and component
-handling. This PR leaves its contract unchanged. Those callers need a
-decision about whether that work can outlive a reply before changing
-its cancellation behavior.
+handling. This PR leaves its contract unchanged. See the
+[round 7 findings](#related-findings) for both ZIO versions.
 
 ### Receipts, timeouts and hub retirement
 

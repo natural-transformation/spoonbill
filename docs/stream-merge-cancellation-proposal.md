@@ -632,8 +632,21 @@ release or return a pool loan.
 
 The first exit stays primary. Retain the first cleanup failure separately.
 It fails an otherwise successful run. `awaitReleased()` replays the
-cleanup result independently. A closed scope has a known result, which
-can include a failed release.
+cleanup result independently. A host may never call it. Replaying a
+failure neither claims it nor triggers a report.
+
+[Outcome](../modules/effect/src/main/scala/spoonbill/effect/scoped/ScopeMachine.scala)
+derives the ordinary caller's failure and any distinct cleanup failure
+from the exit and first cleanup cause. At the root, the latter goes
+directly to the reporter during completion. If a body fails and its
+host leaves before accepting the error, withdrawal also sends the
+body error to the reporter. Each cause gets one recipient.
+
+| Root exit | Ordinary result with a failed close | Separate report |
+| --- | --- | --- |
+| Completed | Close failure | None |
+| Canceled | Cancellation | Close failure |
+| Failed | Body failure | Close failure if it is a distinct cause |
 
 A `Cause` identifies one occurrence within the pure decisions. There
 is no page-wide throwable registry. The interpreter reuses the active
@@ -828,6 +841,12 @@ the caller's finalizers while its registration is still running. A
 source using that primitive directly must protect registration itself.
 Keep registration short. Waiting for the peer belongs in the
 interruptible part.
+
+On ZIO 1 the callback completes a single promise. An answer already
+present at the end of registration requires no queue turn. For a
+pending answer the completing thread queues the waiting fiber directly.
+Application error conversion runs on that fiber. The [executor test](../interop/zio/src/test/scala/spoonbill/zio/ZioPromiseSpec.scala)
+drives each turn explicitly.
 
 A new worker inherits its caller's context.
 Each sequential step in a loop sees the previous step's local changes.
