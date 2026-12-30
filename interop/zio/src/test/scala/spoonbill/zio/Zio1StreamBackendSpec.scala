@@ -86,6 +86,39 @@ final class Zio1StreamBackendSpec extends AnyFlatSpec with Matchers {
     reports.isEmpty shouldBe true
   }
 
+  it should "preserve the typed failure when a finalizer also dies" in {
+    val failure = new IllegalStateException("application")
+    val cleanup = new IllegalStateException("finalizer")
+    val observed = new java.util.concurrent.ConcurrentLinkedQueue[Throwable]()
+    val task = backend.observeFailure(ZIO.fail(failure).ensuring(ZIO.die(cleanup)))(e => { observed.add(e); () })
+    val answer = Signal[TaskExit]()
+    val exit = run(backend.run(task, ZIO.fromFuture(_ => answer.future))(e => { answer.success(e); () }))
+    exit shouldBe TaskExit.Failed(failure)
+    observed.toArray.toList shouldBe List(failure)
+  }
+
+  it should "deliver the same defect once when a parallel sibling is interrupted" in {
+    val reports = new java.util.concurrent.ConcurrentLinkedQueue[Throwable]()
+    val runtime = StreamRuntime.bind(backend, e => { reports.add(e); () })
+    val error = new IllegalStateException("parallel")
+    val parallel: Task[Unit] = Promise.make[Nothing, Unit].flatMap { started =>
+      val fails: Task[Unit] = started.await.map(_ => throw error)
+      fails.zipPar(started.succeed(()) *> ZIO.never.interruptible).unit
+    }
+    def page(create: Task[Unit], use: Task[Unit], close: Task[Unit]): Throwable = {
+      val resource = Resource[Task, Unit](_.acquire(create)(_ => ZIO.unit), _ => ZIO.unit, _ => close)
+      run(runtime.scoped(_.useResource(resource)(_ => use)).either).left.toOption.get
+    }
+    page(parallel, ZIO.unit, ZIO.unit) should be theSameInstanceAs error
+    page(ZIO.unit, parallel, ZIO.unit) should be theSameInstanceAs error
+    page(ZIO.unit, ZIO.unit, parallel) should be theSameInstanceAs error
+    reports.isEmpty shouldBe true
+    // The failed commit retains the rollback defect as a suppressed error.
+    val commit = new IllegalStateException("commit")
+    run(backend.handoff(ZIO.succeed(7))(_ => throw commit, _ => parallel).either) shouldBe Left(commit)
+    commit.getSuppressed.toList shouldBe List(error)
+  }
+
   private given StreamRuntime[Task] = StreamRuntime.bind(backend)
 
   private final class Source extends Input[Task, Int] {

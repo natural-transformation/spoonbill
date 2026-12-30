@@ -253,13 +253,10 @@ final class InterpreterRulesSpec extends AnyFlatSpec with Matchers {
     val error = new Exception("no thread"); val native = new FutureStreamBackend(Effect.futureEffect);
     val runs = new AtomicInteger
     val backend = new StreamBackend[Future](Effect.futureEffect) {
+      export native.{inline, handoff, observeFailure}
       def run[A](task: => Future[Unit], answer: => Future[A])(exited: TaskExit => Unit): Future[A] =
         if (runs.incrementAndGet() == 3) { exited(TaskExit.Rejected(error)); answer }
         else native.run(task, answer)(exited)
-      def inline[A](task: => Future[Unit], answer: => Future[A])(exited: TaskExit => Unit): Future[A] =
-        native.inline(task, answer)(exited)
-      def handoff[A](create: => Future[A])(commit: A => Unit, rollback: A => Future[Unit]): Future[Unit] =
-        native.handoff(create)(commit, rollback)
     }
     given StreamRuntime[Future] = StreamRuntime.bind(backend, _ => ())
     // A direct open starts the page and the cursor factory before the pull.

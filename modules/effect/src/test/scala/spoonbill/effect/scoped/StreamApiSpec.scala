@@ -105,6 +105,16 @@ final class StreamApiSpec extends AnyFlatSpec {
     """)
   }
 
+  "A backend wrapper" should "have to implement failure observation" in {
+    assertDoesNotCompile("""
+      import spoonbill.effect.scoped.*
+      def wrap[F[_]](delegate: StreamBackend[F]): StreamBackend[F] =
+        new StreamBackend[F](delegate.effect) {
+          export delegate.{handoff, inline, run}
+        }
+    """)
+  }
+
   "The shared interpreter" should "bind an external backend to its selected effect with one runtime given" in {
     assertCompiles("""
       import spoonbill.effect.scoped.*

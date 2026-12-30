@@ -22,6 +22,9 @@ private[scoped] final class FutureStreamBackend(selected: Effect[Future]) extend
   def inline[A](task: => Future[Unit], answer: => Future[A])(exited: TaskExit => Unit): Future[A] =
     run(task, answer)(exited)
 
+  def observeFailure[A](task: Future[A])(record: Throwable => Unit): Future[A] =
+    task.andThen { case scala.util.Failure(error) => record(error) }(ExecutionContext.parasitic)
+
   def handoff[A](create: => Future[A])(commit: A => Unit, rollback: A => Future[Unit]): Future[Unit] =
     // No application continuation hook may intercept an already created
     // value before the protected transfer. Observe the Future directly.

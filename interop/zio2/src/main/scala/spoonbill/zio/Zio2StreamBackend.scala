@@ -1,15 +1,20 @@
 package spoonbill.zio
 
-import _root_.zio.{Exit, RIO, ZIO}
+import _root_.zio.{Cause, Exit, RIO, ZIO}
 import spoonbill.effect.Effect
 import spoonbill.effect.scoped.{StreamBackend, StreamCanceled, TaskExit}
 
 private[spoonbill] object Zio2StreamBackend {
   def apply[R](selected: Effect[RIO[R, *]]): StreamBackend[RIO[R, *]] = new StreamBackend[RIO[R, *]](selected) {
+    // Keep creation, worker exit and rollback on the same error even when
+    // a failed parallel step also interrupts a sibling.
+    private def failure(cause: Cause[Throwable]): Option[Throwable] =
+      ZioFailure.primary(cause)(identity)
+
     private def result(exit: Exit[Throwable, Unit]): TaskExit = exit match {
       case Exit.Success(_)                        => TaskExit.Completed
       case Exit.Failure(c) if c.isInterruptedOnly => TaskExit.Canceled
-      case Exit.Failure(c) => c.squash match {
+      case Exit.Failure(c) => failure(c).getOrElse(c.squash) match {
         case _: StreamCanceled => TaskExit.Canceled
         case error             => TaskExit.Failed(error)
       }
@@ -33,7 +38,7 @@ private[spoonbill] object Zio2StreamBackend {
       }
 
     override def observeFailure[A](task: RIO[R, A])(record: Throwable => Unit): RIO[R, A] =
-      task.tapErrorCause(cause => ZIO.succeed(cause.failureOption.orElse(cause.dieOption).foreach(record)))
+      task.tapErrorCause(cause => ZIO.succeed(failure(cause).foreach(record)))
 
     def handoff[A](create: => RIO[R, A])(commit: A => Unit, rollback: A => RIO[R, Unit]): RIO[R, Unit] =
       ZIO.uninterruptible {
@@ -44,7 +49,7 @@ private[spoonbill] object Zio2StreamBackend {
             ZIO.suspend(rollback(value)).exit.flatMap {
               case Exit.Success(_) => ZIO.fail(primary)
               case Exit.Failure(cause) =>
-                val other = cause.squash
+                val other = failure(cause).getOrElse(cause.squash)
                 if (other ne primary) primary.addSuppressed(other)
                 ZIO.fail(primary)
             }

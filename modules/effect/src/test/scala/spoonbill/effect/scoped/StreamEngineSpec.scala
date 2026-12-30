@@ -160,7 +160,7 @@ final class StreamEngineSpec extends AnyFlatSpec with Matchers {
     val resume = Promise[Unit]()
     val delegate = new FutureStreamBackend(Effect.futureEffect)
     val backend = new StreamBackend[Future](delegate.effect) {
-      export delegate.{inline, handoff}
+      export delegate.{inline, handoff, observeFailure}
       def run[A](body: => Future[Unit], answer: => Future[A])(exit: TaskExit => Unit): Future[A] =
         if (armed.compareAndSet(true, false)) resume.future.flatMap(_ => delegate.run(body, answer)(exit))
         else delegate.run(body, answer)(exit)

@@ -195,15 +195,11 @@ private[spoonbill] abstract class StreamBackend[F[_]](val effect: Effect[F]) {
   def inline[A](task: => F[Unit], answer: => F[A])(exited: TaskExit => Unit): F[A]
 
   /** Observe a creation or handoff failure before a pending stop can
-    * obscure it. Native cancellation stays with the worker's exit observer.
-    * Override when application recovery also handles native interruption.
+    * obscure it. Preserve the task's result and use the same error as the
+    * worker's exit observer. Native interruption belongs to that observer
+    * alone. A backend wrapper must forward this operation too.
     */
-  def observeFailure[A](task: F[A])(record: Throwable => Unit): F[A] = {
-    val f = Effect.bookkeeping(effect)
-    f.recoverF(task) { case error =>
-      f.delayAsync { record(error); f.fail(error) }
-    }
-  }
+  def observeFailure[A](task: F[A])(record: Throwable => Unit): F[A]
 
   /** Protect creation through the bounded transfer against an external
     * stop. An independent timeout inside create must still be effective.

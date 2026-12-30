@@ -13,7 +13,8 @@ PROBE_SECONDS=3 SOCKETS=1 nix develop --no-write-lock-file --command bash misc/s
 [The runner](run.sh) uses the [common setup](../common.sh) to build the
 committed head and compile the supplied probes against it. Leave
 `PROBE_BASE` unset for a fresh build. The argument points to the parent
-of `probes/`. No review patch is applied. The separate runner in the
+of `probes/`. When needed the runner adds `observeFailure` forwarding
+to a temporary copy of the old hub wrapper. The separate runner in the
 review directory uses the historical `4ef41177` and the review patches.
 
 Look for zero stuck pages, remaining handles and stale reads. Registration
