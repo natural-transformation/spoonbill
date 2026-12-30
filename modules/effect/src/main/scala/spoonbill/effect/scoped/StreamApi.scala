@@ -140,6 +140,10 @@ private[spoonbill] sealed trait Scope[F[_]] {
   def queue[A](capacity: Capacity): F[Queue[F, A]]
   def hub[A](source: Stream[F, A], capacity: Capacity): F[Hub[F, A]]
   def requestStop(): F[Unit]
+  /** Wait for release and replay its first cleanup failure. Replaying does
+    * not claim delivery. A root reports cleanup hidden by failure or stop
+    * even when nobody awaits release.
+    */
   def awaitReleased(): F[Unit]
   private[scoped] def activeChildren: Int
 }

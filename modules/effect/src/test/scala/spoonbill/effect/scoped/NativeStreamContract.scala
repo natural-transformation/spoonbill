@@ -101,10 +101,11 @@ abstract class NativeStreamContract[F[_]](native: StreamBackend[F]) extends Tran
     assert(page.activeChildren == 0)
     val failures = if (secondary) List(error, closeError) else List(error)
     assert(reports.asScala.forall(failures.contains))
+    // awaitReleased is optional. Only the result and reporter count as delivery.
+    assert(cleanup.failed.toOption.forall(failures.contains))
     for (cause <- failures) {
-      // The release result can replay the same cause as the primary result.
-      val replayed = List(result, cleanup).exists(_.failed.toOption.exists(_ eq cause))
-      val receipts = reports.asScala.count(_ eq cause) + (if (replayed) 1 else 0)
+      val answered = result.failed.toOption.exists(_ eq cause)
+      val receipts = reports.asScala.count(_ eq cause) + (if (answered) 1 else 0)
       assert(receipts == 1, s"$cause, result=$result cleanup=$cleanup reports=$reports")
     }
   }
@@ -328,6 +329,33 @@ abstract class NativeStreamContract[F[_]](native: StreamBackend[F]) extends Tran
     val result = native.run(f.map(wait)(_ => ()), expired)(exit => { left.trySuccess(exit); () })
     Await.result(f.toFuture(result), limit)
     assert(Await.result(left.future, limit) == TaskExit.Canceled)
+  }
+
+  "A root whose host leaves reports both the undelivered body failure and the distinct close failure" in {
+    val reports = new ConcurrentLinkedQueue[Throwable]
+    val failed = new Exception("body")
+    val cleanup = new Exception("close")
+    val leave = Promise[Unit]()
+    // Hold the failed answer after the worker has exited but before the
+    // supervisor can deliver it. Only cancellation can release this wait.
+    val withheld = new StreamBackend[F](f) {
+      export native.{handoff, inline}
+      def run[A](task: => F[Unit], answer: => F[A])(exited: TaskExit => Unit): F[A] =
+        f.recoverF(native.run(task, answer)(exited)) {
+          case e if e eq failed =>
+            f.flatMap(f.delay { leave.success(()); () })(_ => f.never[A])
+        }
+    }
+    val runtime = StreamRuntime.bind(withheld, e => { reports.add(e); () })
+    val input = new Input[F, Int] {
+      def read() = f.none
+      def interrupt() = f.unit
+      def close() = f.fail[Unit](cleanup)
+    }
+    val source = Stream.resource[F, Int](_.acquire(f.pure(input))(_.close()))
+    val page = runtime.scoped[Unit](root => f.flatMap(root.open(source))(_ => f.fail(failed)))
+    interruptWait(page, leave)
+    assert(reports.asScala.toList.size == 2 && reports.asScala.toSet == Set(failed, cleanup))
   }
 
   for (before <- List(true, false)) {

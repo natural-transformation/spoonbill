@@ -224,6 +224,63 @@ final class StreamEngineSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  "A root" should "report cleanup only when its exit hides the failure and replay it independently" in {
+    for (end <- List("success", "failure", "stop")) withClue(end) {
+      val body = new Exception("body")
+      val close = new Exception("close")
+      val logged = new ConcurrentLinkedQueue[Throwable]
+      val runtime = StreamRuntime.future(Effect.futureEffect, e => {
+        logged.add(e)
+        throw new IllegalStateException("broken reporter")
+      })
+      val opened = Promise[Scope[Future]]()
+      val gate = Promise[Unit]()
+      val input = new Source(released = () => Future.failed(close))
+      val result = runtime.scoped { root =>
+        root.open(input.plan).flatMap { _ => opened.success(root); gate.future }
+      }
+      val page = await(opened.future)
+      if (end == "stop") await(page.requestStop())
+      if (end == "failure") gate.failure(body) else gate.success(())
+      val error = await(result.failed)
+      end match {
+        case "success" => error should be theSameInstanceAs close
+        case "failure" => error should be theSameInstanceAs body
+        case _         => error shouldBe a[StreamCanceled]
+      }
+      val expected = if (end == "success") Nil else List(close)
+      logged.asScala.toList shouldBe expected
+      await(page.awaitReleased().failed) should be theSameInstanceAs close
+      await(page.awaitReleased().failed) should be theSameInstanceAs close
+      logged.asScala.toList shouldBe expected
+      input.closes.get() shouldBe 1
+    }
+  }
+
+  it should "report each failed close and a late body failure once after stop" in {
+    val first = new Exception("first close")
+    val second = new Exception("second close")
+    val late = new Exception("late body")
+    val logged = new ConcurrentLinkedQueue[Throwable]
+    val engine = new StreamEngine(e => { logged.add(e); () }, ExecutionContext.parasitic)
+    val runtime = engine.bind(new FutureStreamBackend(Effect.futureEffect))
+    val opened = Promise[Scope[Future]]()
+    val gate = Promise[Unit]()
+    val result = runtime.scoped { root =>
+      for {
+        _ <- root.open(new Source(released = () => Future.failed(first)).plan)
+        _ <- root.open(new Source(released = () => Future.failed(second)).plan)
+        _ = opened.success(root)
+        _ <- gate.future
+      } yield ()
+    }
+    val page = await(opened.future)
+    await(page.requestStop())
+    gate.failure(late)
+    await(result.failed) shouldBe a[StreamCanceled]
+    logged.asScala.toList should contain theSameElementsAs List(first, second, late)
+  }
+
   "A session" should "outlive the step consuming its rows outside using" in {
     val order = new ConcurrentLinkedQueue[String]
     val gate = Promise[Unit]()

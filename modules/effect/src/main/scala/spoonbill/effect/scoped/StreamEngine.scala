@@ -200,7 +200,10 @@ private[scoped] final class StreamEngine(
       }
 
       def dispatch(commands: Set[SC])(using Batch): Unit = {
+        def enqueueReport(cause: Cause): Unit = batch += (() => guardReport(report, error(cause)))
         commands.foreach {
+          // Queue reports before waking waiters on a simultaneous Notify.
+          case SC.Report(cause) => enqueueReport(cause)
           case SC.Stopped(why) =>
             // A private operator has no caller that can recover separately.
             // Transfer its failure to the enclosing computation now. The
@@ -223,16 +226,15 @@ private[scoped] final class StreamEngine(
           case SC.Retired(id) =>
             retiring.remove(id).foreach(p => batch += (() => { p.trySuccess(()); () }))
           case SC.Cancel(w) => stops.get(w).foreach(_(batch))
-          case SC.Report(cause) => batch += (() => guardReport(report, error(cause)))
           case SC.Notify(result) =>
             parent match {
               case Parent.Exchange(receipt) => receipt.store(result)
               case Parent.Enclosing(_, _) => () // Already forwarded in the stop commit.
-              case Parent.Caller(_) | Parent.Root => result.exit match {
-                case Exit.Failed(c) => delivery.publish(error(c))
-                case Exit.Completed => result.cleanupError.foreach(c => delivery.publish(error(c)))
-                case _ => ()
-              }
+              case Parent.Caller(_) | Parent.Root =>
+                result.callerFailure.foreach(c => delivery.publish(error(c)))
+                // Children pass hidden cleanup to their parent. A root is
+                // the last owner, regardless of who awaits release.
+                if (parent == Parent.Root) result.hiddenCleanup.foreach(enqueueReport)
             }
             onEnd.foreach(_(result)(batch))
             onEnd.clear()
@@ -276,9 +278,7 @@ private[scoped] final class StreamEngine(
         case other if parent.enclosing.isDefined =>
           val winner = gate.synchronized(parent.enclosing.flatMap(c => ScopeMachine.exit(c.state)))
           f.fail(reason(winner.getOrElse(other.exit)))
-        case Outcome(Exit.Completed, Some(c)) => deliverFailure(c)
-        case Outcome(Exit.Failed(c), _) => deliverFailure(c)
-        case Outcome(Exit.Canceled, _) => f.fail(new StreamCanceled)
+        case other => other.callerFailure.fold(f.fail[A](new StreamCanceled))(deliverFailure[A])
       }
 
       private def attach(work: Work, cancel: Action)(using Batch): Unit = {
