@@ -6,6 +6,67 @@ The public baseline is `2124fe2a`. The [fixture archive](../misc/stream-ownershi
 contains the historical trials and current checks. The local runs used
 JDK 21 and Scala 3.3.9.
 
+## Round 8 review
+
+The PostgreSQL-backed build through `d1a50f73` passed 5,111 ScalaTest
+cases and 42 ZIO tests. Six conformance cases were canceled for missing
+storage fixture capabilities. Core purity and package checks passed.
+
+### Reporting and creation
+
+With reporting deliberately moved inside the page monitor, the new
+lock test failed. The reporter could no longer wait for another thread
+to inspect the page. A dedicated inspection thread makes this test
+independent of the size of the shared pool.
+
+On CE3 3.3.12 a creator can fail before the parent joins. An immediate
+executor made the runtime report that failure even though the parent
+received and handled it. Returning the failure as data from the child
+until the parent joins removed that extra report. A canceled creator
+still returns cancellation. A separate failed rollback stays suppressed
+on the original commit failure.
+
+The supplied `prints` step ran randomized CE3 pages with failure
+injection for 20 seconds per variant. On `bbbed5c7`, 29,944 failures
+produced 30 extra stack traces. The proposed handoff produced zero
+in 26,076 failures. Neither sample found a wrong recipient. In 30 and
+27 cases respectively the host interrupted a caller after acceptance.
+The [ordinary delivery limit](stream-merge-cancellation-proposal.md#errors-and-cleanup)
+still applies. The deterministic handoff test failed on the old code
+and passed on the revised implementation.
+
+### Small sources under load
+
+I repeated the [round 8 page measurement](scoped-stream-core-review-guide.md#remaining-limits)
+on `d1a50f73`. The time is the median in milliseconds per page. The
+fixture uses four JVM processors and discards the first quarter of
+8,000 idle or 40 loaded samples. The shared machine was also running
+tests. The published control took 0.001–0.007 ms across these cases.
+
+| Competing fibers | CE3 | ZIO 1 | ZIO 2 |
+| ---: | ---: | ---: | ---: |
+| 0 | 0.162 | 0.186 | 0.139 |
+| 200 | 32.708 | 27.272 | 101.120 |
+| 1,000 | 187.732 | 148.591 | 193.980 |
+
+The timings vary substantially, especially for CE3 and ZIO 2. A
+second fixture counts executor rounds without using elapsed time
+as the performance criterion. It drains tasks already queued as one
+batch, then counts newly queued tasks as another round. It subtracts
+the empty effect's cost. With two JVM processors the counts were
+
+| Operation | Future | CE3 | ZIO 1 | ZIO 2 |
+| --- | ---: | ---: | ---: | ---: |
+| Published, ten values | 0 | 0 | 0 | 0 |
+| Scoped, ten values | 2 | 19 | 19 | 19 |
+| Scoped, 100 values | 2 | 23 | 21 | 19 |
+| Ten separate pulls | 4 | 35 | 35 | 35 |
+
+The [page runner](../misc/stream-ownership-probes/round-8/page.sh)
+checks the two scoped `foreach` cases. The proposed migration targets
+are 9 and 13 native rounds and 2 for both Future cases. Optimizing
+these paths must preserve actual worker exit, stop and release order.
+
 ## Round 7 review
 
 I ran the supplied probes on `b3f82853`, their proposed patches in

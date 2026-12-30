@@ -37,9 +37,11 @@ private[spoonbill] object Ce3StreamBackend {
 
     def handoff[A](create: => IO[A])(commit: A => Unit, rollback: A => IO[Unit]): IO[Unit] =
       IO.uncancelable { _ =>
-        // The parent cannot abandon a late handle. The creator still runs
-        // with ordinary cancellation semantics for its own timeouts.
-        IO.defer(create).start.flatMap(_.joinWith(IO.raiseError(new StreamCanceled))).flatMap { value =>
+        // The creator keeps its own cancellation semantics. Carry failure
+        // as a value so an exit before the join cannot also report it as
+        // unhandled. The masked parent owns the result and any late handle.
+        val created = IO.defer(create).attempt.start.flatMap(_.joinWith(IO.raiseError(new StreamCanceled)))
+        created.flatMap(IO.fromEither).flatMap { value =>
           IO(commit(value)).onError { case primary =>
             IO.defer(rollback(value)).handleErrorWith { other =>
               IO(if (other ne primary) primary.addSuppressed(other))

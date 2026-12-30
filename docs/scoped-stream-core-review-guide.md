@@ -2,8 +2,8 @@
 
 ## Decision for [PR #163](https://github.com/natural-transformation/spoonbill/pull/163)
 
-Start with the [round 7 changes](https://github.com/natural-transformation/spoonbill/compare/b3f82853b1b9bbe7a546fb2d0613e3e0b2a07929...196763b29c41a9d651c684a4e3c12341d4dd05c0)
-and the [new evidence](stream-ownership-experiments.md#round-7-review).
+Start with the [round 8 changes](https://github.com/natural-transformation/spoonbill/compare/bbbed5c7904f34b873567cff64cff9d1002337c5...d1a50f73e3356b908558926d04c724458e6e34ab)
+and the [new evidence](stream-ownership-experiments.md#round-8-review).
 The [revision 7 proposal](stream-merge-cancellation-proposal.md#what-changed-in-revision-7)
 now describes the private implementation. Its [acceptance cases](stream-merge-cancellation-proposal.md#revision-7-acceptance-cases)
 also list the transport tests required before public migration.
@@ -21,6 +21,26 @@ public [pool](https://github.com/natural-transformation/spoonbill/pull/165) and 
 changes separately. Review the pool first. The hook correction alone
 prevents overlapping loans but leaves five fault-injection cases
 without a usable loan. The pool PR addresses those cases.
+
+## Round 8
+
+1. [Reporter test](https://github.com/natural-transformation/spoonbill/commit/782bc7c1f0f680582c1c4fd269e5f16251484d75).
+   In [StreamEngineSpec](../modules/effect/src/test/scala/spoonbill/effect/scoped/StreamEngineSpec.scala)
+   the reporter waits for a second thread to inspect the same page. This
+   requires the page monitor to be free. Check that the body error
+   reaches the caller and the reporter sees only the failed close.
+2. [CE3 handoff](https://github.com/natural-transformation/spoonbill/commit/d1a50f73e3356b908558926d04c724458e6e34ab).
+   In [Ce3StreamBackend](../interop/ce3/src/main/scala/spoonbill/cats/Ce3StreamBackend.scala),
+   let creation fail before the parent joins. The child carries its
+   error as a value and the parent raises it once. The creator keeps
+   its own timeouts. Parent cancellation still waits for a late handle.
+   A failed commit still rolls back the acquired handle.
+   [Ce3StreamBackendSpec](../interop/ce3/src/test/scala/spoonbill/cats/Ce3StreamBackendSpec.scala)
+   forces the early exit and checks a second failure during rollback.
+3. [PR #167](https://github.com/natural-transformation/spoonbill/pull/167)
+   covers the public `promiseF` contract separately. This core still
+   uses synchronous registration. Check the [remaining limits](#remaining-limits)
+   before considering migration.
 
 ## Round 7
 
@@ -204,6 +224,7 @@ historical checkout.
 From the checkout root, inspect the changes from the reviewed baseline.
 
 ```sh
+git diff bbbed5c7...HEAD -- modules/effect interop/ce3
 git diff b3f82853...HEAD -- modules/effect interop/zio
 git diff 4ef41177...HEAD -- modules/effect interop/zio
 git diff 4d94b6b4...HEAD -- modules/effect interop
@@ -270,6 +291,38 @@ node scripts/check-split-packages.mjs target/out/jvm/scala-3.3.9/spoonbill-proje
 ```
 
 ## Remaining limits
+
+**Small sources under load.** The round 8 review measured one page
+opening a source, consuming ten ready values with `foreach` and closing
+it. These are the reviewer's median milliseconds with four JVM processors.
+Each competing fiber worked for 50 µs before yielding.
+
+| Workload | CE3 | ZIO 1 | ZIO 2 |
+| --- | ---: | ---: | ---: |
+| Scoped, idle | 0.14 | 0.15 | 0.10 |
+| Scoped, 200 competing fibers | 122 | 28 | 31 |
+| Published stream, both loads | 0.002 | 0.002 | 0.002 |
+
+The published stream performs less lifecycle work. The
+[repeat measurements](stream-ownership-experiments.md#small-sources-under-load)
+show how much timing can vary. The controlled executor counted 19
+sequential rounds on each native runtime and two on Future.
+I propose at most nine native rounds before migrating this workload,
+roughly halving the current cost in queue turns. Keep Future at two.
+At 100 values allow up to four additional native rounds for cooperative
+yields. These are proposed targets for the pinned fixture. They make
+no guarantee about wall time or real applications.
+
+With the external round 8 fixtures, run the [page check](../misc/stream-ownership-probes/round-8/page.sh)
+from a linked checkout. The default checks for regressions against
+the current counts. The migration check currently fails on all three
+native runtimes. Set `BUSY=1` for the separate timing experiment.
+
+```sh
+review="$(git worktree list --porcelain | sed -n '1s/^worktree //p')/docs/pr-163-166-and-167-review-probes-2026-12-30-round-8"
+nix develop --no-write-lock-file --command bash misc/stream-ownership-probes/round-8/page.sh "$review"
+MIGRATION=1 nix develop --no-write-lock-file --command bash misc/stream-ownership-probes/round-8/page.sh "$review"
+```
 
 Review the [native stop diagnostic](../misc/stream-ownership-probes/revision-5/native/README.md)
 before considering release. A stop after runtime acceptance can still
