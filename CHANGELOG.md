@@ -25,6 +25,12 @@
   `ZioEffect.promise` now finishes synchronous registration on the calling
   fiber before waiting for a reply. The wait remains interruptible. The first
   reply wins, and the selected runtime reports a later registration defect.
+- **Interrupting a ZIO caller could strand other readers of an async table.**
+  On ZIO 1 and 2, `Effect.promiseF` now finishes registration on the
+  calling fiber before returning an early answer or honoring cancellation.
+  Registration failure wins over an early answer. Keep registration bounded,
+  including the factory in `AsyncTable.getFill`. The subsequent wait can
+  still be interrupted. See the [registration guide](docs/zio-promise-registration-review-guide.md).
 - **Ready stream values could overflow the stack.** `Stream.foreach`,
   `fold` and `foldAsync` now handle long runs of ready values with the
   built-in `Future` effect and wrappers that delegate scheduling to it.
