@@ -62,6 +62,12 @@ function dependencies(xml) {
 const runtime = zip(options['--jar']);
 const sources = zip(options['--sources']);
 const handler = 'zio/http/netty/WebSocketAppHandler.class';
+const encoder = 'zio/http/netty/server/NettyResponseEncoder';
+const initializer = 'zio/http/netty/server/ServerChannelInitializer';
+assert(runtime.has(encoder + '$Head.class'), 'Missing streamed HEAD marker');
+assert(entry(runtime, encoder + '$.class').includes(Buffer.from('NettyResponseEncoder$Head')), 'Unpatched HEAD encoder');
+assert([...runtime.keys()].some(name => name.startsWith(initializer + '$') && name.endsWith('.class') &&
+  entry(runtime, name).includes(Buffer.from('NettyResponseEncoder$Head'))), 'Missing HEAD wire framing');
 assert.deepEqual([...runtime.keys()].filter(name => name.startsWith('zio/http/netty/WebSocketAppHandler')).sort(),
   [handler, 'zio/http/netty/WebSocketAppHandler.tasty']);
 assert(entry(runtime, handler).includes(Buffer.from('spoonbillBoundedIngressVersion')), 'Unpatched handler bytecode');
@@ -74,6 +80,8 @@ const expected = {
   sourcesSha256: '149a17e15f1591f8f7e6d576ca5a109859206e9dec60efdaaf36e32dba749e5d',
   pomSha256: '37ddab087ed7b3bec4777d782e64ce3a083360befc1e5e2661944bdc97c7380c',
   originalHandlerSha256: 'c5b3d608ee58a6dcb355f811e762b1ee5b7f1ac9586728b109329857602cae0e',
+  originalEncoderSha256: '587160b63be9528f7bf474227fa051a57b08ff86709bbdeb76de959dd407b76f',
+  originalInitializerSha256: 'dcb8ef7a375a236120daca92ed93cf2731718154f6cf63fe0de16ad151c45e3e',
 };
 for (const [key, value] of Object.entries(expected)) assert.equal(manifest[key], value, key);
 const overrides = { 'dev.zio:zio_3': '2.1.27', 'dev.zio:zio-streams_3': '2.1.27' };
@@ -85,6 +93,8 @@ assert.deepEqual(Object.keys(manifest.patchSources).sort(), [
   'zio/http/netty/WebSocketFrameScan.scala',
   'zio/http/netty/WebSocketFrameTimer.scala',
   'zio/http/netty/WebSocketUpgradeBoundary.scala',
+  encoder + '.scala',
+  initializer + '.scala',
 ]);
 for (const [name, checksum] of Object.entries(manifest.patchSources)) {
   assert.equal(sha(fs.readFileSync(path.join(tracked, 'src/main/scala', name))), checksum, `Tracked patch ${name}`);
@@ -116,12 +126,15 @@ for (const [module, version] of Object.entries(overrides)) {
     .filter(name => name.startsWith(`${artifact}-`) && name.endsWith('.jar'));
   assert.deepEqual(selected, [`${artifact}-${version}.jar`], `Unexpected resolved ${module} runtime`);
 }
-const providers = [];
+const providers = new Map([handler, encoder + '$.class', initializer + '.class'].map(key => [key, []]));
 for (const name of classpath) {
   assert(fs.existsSync(name), `Missing classpath entry ${name}`);
-  if (fs.statSync(name).isDirectory()) {
-    if (fs.existsSync(path.join(name, handler))) providers.push(fs.realpathSync(name));
-  } else if (name.endsWith('.jar') && zip(name).has(handler)) providers.push(fs.realpathSync(name));
+  const directory = fs.statSync(name).isDirectory();
+  const archive = !directory && name.endsWith('.jar') ? zip(name) : undefined;
+  for (const [key, files] of providers) {
+    if (directory ? fs.existsSync(path.join(name, key)) : archive?.has(key)) files.push(fs.realpathSync(name));
+  }
 }
-assert.deepEqual(providers, [fs.realpathSync(options['--jar'])], 'Runtime classpath must have exactly one derived handler provider');
+for (const [key, files] of providers)
+  assert.deepEqual(files, [fs.realpathSync(options['--jar'])], `Expected exactly one derived runtime provider for ${key}`);
 console.log('PASS: patched classes, SHA manifest, full sources, license/attribution, dependency POM and runtime classpath');

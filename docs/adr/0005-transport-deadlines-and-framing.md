@@ -105,6 +105,22 @@ At the download route a HEAD request only borrows metadata. It receives
 an empty response stream so cleanup cannot retire a file that a later GET
 will consume. See the [wire and browser tests](../standalone-download-review-guide.md).
 
+### ZIO HTTP response boundaries
+
+The [ZIO HTTP adapter](../zio-response-boundaries-review-guide.md) owns
+the source after the handler returns. It discards HEAD and zero-length
+sources before publishing the response. A failed request scope and a
+starting body compete for the same cancellation obligation. The body
+counts emitted bytes and aborts a fixed-length response on a mismatch.
+This keeps a surplus out of the next message on a persistent connection.
+
+The derived runtime carries the HEAD method on the outbound response.
+Netty's keep-alive handler sees the representation's framing. The wire
+encoder then omits chunked coding and the terminating chunk. A HEAD
+response of unknown size can keep the connection open without inventing
+a zero representation length. The request decoder used for WebSocket
+upgrade remains in place.
+
 ### Keep checked framing authoritative and storage compact
 
 [ChunkedBodyDecoder](../../modules/http/src/main/scala/spoonbill/http/protocol/ChunkedBodyDecoder.scala)

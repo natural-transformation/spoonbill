@@ -18,6 +18,9 @@ final class RawHttpConnection private (socket: Socket) {
 
   private val in: InputStream = new BufferedInputStream(socket.getInputStream)
 
+  /** Observe EOF or the first byte left after a declared response length. */
+  def nextByte: Task[Int] = ZIO.attemptBlocking(in.read())
+
   /** Send one request and read its complete response. */
   def exchange(
     method: String,

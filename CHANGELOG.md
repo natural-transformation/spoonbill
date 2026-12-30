@@ -120,7 +120,13 @@
 - **ZIO HTTP now cancels a running response stream on failure or interruption.**
   This releases the source when a client disconnects mid-download.
   Custom sources should accept cancellation after a failed pull.
-  See the [limits for HEAD, early disconnects and blocked reads](docs/zio-http-response-review-guide.md#limits).
+  See the [cancellation contract](docs/zio-http-response-review-guide.md#limits).
+- **ZIO HTTP could send extra bytes before the next response.** HEAD
+  now releases its source without sending a body or a terminating chunk.
+  A length mismatch closes the connection after at most the declared
+  bytes. A failed request scope withdraws a returned body that has yet
+  to start. A streamed response can be consumed only once.
+  See the [response boundaries and limits](docs/zio-response-boundaries-review-guide.md).
 
 ## 16.0.0 — 2026-12-26
 

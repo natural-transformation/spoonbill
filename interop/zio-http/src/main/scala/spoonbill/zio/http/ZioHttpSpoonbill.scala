@@ -20,7 +20,7 @@ import spoonbill.state.{StateDeserializer, StateSerializer}
 import spoonbill.web.{PathAndQuery as PQ, Request as SpoonbillRequest, Response as SpoonbillResponse}
 import spoonbill.web.WebSocketLimits
 import spoonbill.zio.ChunkBytesLike
-import spoonbill.zio.{Zio2Effect, ZioFailure}
+import spoonbill.zio.Zio2Effect
 import spoonbill.zio.streams.*
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.*
@@ -29,6 +29,12 @@ object ZioHttpSpoonbill {
   /** One registration shared by all listeners in the application scope.
     * Readiness can recover after a local lease replacement. Termination is
     * permanent and fails with the underlying page service's error on loss.
+    *
+    * Streamed HTTP responses are single-use. The standard server supplies
+    * a request scope that can reclaim an unstarted body on interruption.
+    * A handler replacing that environment must preserve the scope or
+    * arrange its own cleanup. Release resources acquired before returning
+    * a response if the handler itself is interrupted.
     */
   final class ManagedRoutes[R] private[http] (
     val routes: Routes[R, Response],
@@ -535,37 +541,24 @@ class ZioHttpSpoonbill[R] {
     ZIO.uninterruptibleMask { restore =>
       restore(spoonbillServer.http(spoonbillRequest)).flatMap {
         case SpoonbillResponse(status, stream, responseHeaders, contentLength) =>
-          val headers = Headers(responseHeaders.map { case (name, value) => Header.Custom(name, value) })
-          def response(body: Body): Response =
-            Response(
-              status = HttpStatusConverter.fromSpoonbillStatus(status),
-              headers = headers,
-              body = body
-            )
-          // The adapter owns this response. ZIO HTTP interrupts the stream
-          // on disconnect. Normal EOF leaves cleanup to the source.
-          lazy val body: ZStream[R, Throwable, Byte] =
-            stream.toZStream.flatMap { (bytes: Bytes) =>
-              ZStream.fromIterable(bytes.as[Array[Byte]])
-            }.ensuringWith {
-              case Exit.Success(_) => ZIO.unit
-              case Exit.Failure(cause) =>
-                ZIO.suspend(stream.cancel()).catchAllCause { cleanup =>
-                  val error = ZioFailure.primary(cleanup)(identity).getOrElse(cleanup.squash)
-                  val primary = cause.failureOption.collect { case t: Throwable => t }.orElse(cause.dieOption)
-                  if (primary.exists(_ eq error)) ZIO.unit
-                  else ZIO.attempt(reporter.error("ZIO HTTP response stream cleanup failed", error)).ignore
-                }
-            }
+          val owner = new ResponseSource(stream, reporter)
+          val metadata = ZIO.attempt(ResponseBoundary.metadata(responseHeaders, contentLength))
+            .mapError(cause => new java.io.IOException("Invalid response metadata", cause))
+          metadata.tapError(owner.invalid).flatMap { plan =>
+            val headers = Headers(plan.fields.map { case (name, value) => Header.Custom(name, value) })
+            def response(body: Body): Response =
+              Response(status = HttpStatusConverter.fromSpoonbillStatus(status), headers = headers, body = body)
 
-          contentLength match {
-            // ZIO HTTP 3.11.x never completes a streamed body declared as zero bytes,
-            // which stalls the next request on a kept-alive connection. Body.empty
-            // completes it. The discarded stream may own a resource, so it is
-            // cancelled (not drained) before the response is returned.
-            case Some(0L)     => ZIO.suspend(stream.cancel()).as(response(Body.empty))
-            case Some(length) => Body.fromStreamEnv(body, length).map(response)
-            case None         => Body.fromStreamChunkedEnv(body).map(response)
+            if (spoonbillRequest.method == SpoonbillRequest.Method.Head) {
+              // Preserve the GET representation length when known. A strict
+              // empty body would invent Content-Length: 0 for an unknown size.
+              val empty = plan.length match {
+                case Some(n) => Body.fromStream(ZStream.empty, n)
+                case None    => Body.fromStreamChunked(ZStream.empty)
+              }
+              owner.discard.as(response(empty))
+            } else if (plan.length.contains(0L)) owner.discard.as(response(Body.empty))
+            else owner.body(plan.length).map(response)
           }
       }
     }

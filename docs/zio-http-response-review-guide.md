@@ -28,12 +28,13 @@ still lets other consumers read a prefix and resume from the source.
 
 ## Limits
 
-The finalizer runs when a started response stream exits. A HEAD request
-can leave the body unstarted. A client can also leave before the first
-chunk, while the route is acquiring the source or handing it to the
-server. In both cases an already open file can remain open. A blocked
-read can delay discovery of a disconnect or prevent the pull from
-unwinding. Use a read timeout for inputs that can wait indefinitely.
+The body finalizer runs when a started response stream exits. The
+[response boundary follow-up](zio-response-boundaries-review-guide.md)
+handles HEAD without starting the source and adds withdrawal for a
+failed request scope. The handler owns an input until it returns a
+response. A blocked read can delay discovery of a disconnect or
+prevent the pull from unwinding. Use a read timeout for inputs that
+can wait indefinitely.
 
 For a custom source, release resources on EOF and on a failed pull.
 Consumers differ in whether they cancel after failure. ZIO HTTP does,
