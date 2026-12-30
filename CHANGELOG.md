@@ -98,6 +98,8 @@
   a callback behind. After many frames, a lost connection could overflow the
   server's stack. The page could then freeze until it reloaded, losing its
   state. The stream now releases each callback as it goes.
+- **Formatting empty bytes could throw.** `Bytes.empty.asHexString` now
+  returns the empty string and `Bytes.empty.toString` returns `Bytes()`.
 - **A large upload could finish on disk and leave the caller waiting.**
   `FileIO.write` now completes or reports the error after long streams of
   chunks with the built-in `Future` effect and wrappers that delegate
