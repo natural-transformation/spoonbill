@@ -1,10 +1,14 @@
 package spoonbill.effect.io
 
-import java.io.{ByteArrayInputStream, FilterInputStream, IOException, InputStream, SequenceInputStream}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, FilterInputStream, IOException, InputStream, SequenceInputStream}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.{GZIPInputStream, GZIPOutputStream}
 import org.scalatest.flatspec.AsyncFlatSpec
 import org.scalatest.matchers.should.Matchers
-import scala.concurrent.Future
+import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.concurrent.duration.*
+import spoonbill.effect.ReaderFiberFutureEffect
 
 class JavaIOSpec extends AsyncFlatSpec with Matchers {
 
@@ -77,6 +81,46 @@ class JavaIOSpec extends AsyncFlatSpec with Matchers {
     }
   }
 
+  it should "keep blocking reads off the global execution context" in {
+    val calls = new AtomicInteger
+    val effect = new ReaderFiberFutureEffect {
+      override def blocking[A](body: => A)(implicit ec: ExecutionContext): Future[A] = {
+        assert(ec ne ExecutionContext.global)
+        calls.incrementAndGet()
+        super.blocking(body)
+      }
+    }
+    val input = new ByteArrayInputStream(Array[Byte](1))
+    for {
+      stream <- JavaIO.fromInputStream[Future, Array[Byte]](input)(using effect, summon)
+      first  <- stream.pull()
+      end    <- stream.pull()
+    } yield {
+      first.map(_.toList) shouldBe Some(List(1))
+      end shouldBe None
+      calls.get() shouldBe 2
+    }
+  }
+
+  for (stage <- List("available", "read")) {
+    it should s"fail and close the input if $stage cannot link a codec" in {
+      val missing = new UnsatisfiedLinkError("codec unavailable")
+      val closes  = new AtomicInteger
+      val input = new InputStream {
+        override def available(): Int = if (stage == "available") throw missing else 1
+        override def read(): Int      = throw missing
+        override def close(): Unit    = { closes.incrementAndGet(); () }
+      }
+      JavaIO.fromInputStream[Future, Array[Byte]](input).map { stream =>
+        // A LinkageError escaping a Future worker can leave the pull pending forever.
+        val failure = Await.result(stream.pull().failed, 3.seconds)
+        failure shouldBe a[IOException]
+        failure.getCause should be theSameInstanceAs missing
+        closes.get() shouldBe 1
+      }
+    }
+  }
+
   it should "publish each short read without filling the buffer or padding the last chunk" in {
     val source = new ByteArrayInputStream(Array[Byte](1, 2, 3)) {
       override def available(): Int = Int.MaxValue
@@ -125,5 +169,37 @@ class JavaIOSpec extends AsyncFlatSpec with Matchers {
       intercept[IllegalArgumentException](JavaIO.fromInputStream[Future, Array[Byte]](source, size))
     }
     source.read() shouldBe 1
+  }
+
+  it should "fail a read that reports more bytes than its buffer holds" in {
+    val lying = new InputStream {
+      override def available(): Int = 4
+      override def read(): Int = fail("unexpected single-byte read")
+      override def read(bytes: Array[Byte], offset: Int, length: Int): Int = length + 1
+    }
+    recoverToSucceededIf[IOException](JavaIO.fromInputStream[Future, Array[Byte]](lying).flatMap(_.pull()))
+  }
+
+  it should "read an inflater input in chunks of many bytes that stay within the chunk size" in {
+    val plain = Array.tabulate[Byte](20000)(i => (i % 7).toByte)
+    def gzip(): InputStream = {
+      val packed = new ByteArrayOutputStream
+      val out = new GZIPOutputStream(packed)
+      try out.write(plain)
+      finally out.close()
+      new GZIPInputStream(new ByteArrayInputStream(packed.toByteArray))
+    }
+    def chunks(size: Int) = JavaIO.fromInputStream[Future, Array[Byte]](gzip(), size)
+      .flatMap(_.fold(Vector.empty[Array[Byte]])(_ :+ _))
+    for {
+      wide   <- chunks(8192 * 50)
+      narrow <- chunks(100)
+    } yield {
+      wide.flatten shouldBe plain.toVector
+      wide.map(_.length).max should be > 1
+      all(wide.map(_.length)) should be <= 8192
+      narrow.flatten shouldBe plain.toVector
+      all(narrow.map(_.length)) should be <= 100
+    }
   }
 }

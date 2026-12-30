@@ -2,6 +2,7 @@ package spoonbill.effect.io
 
 import java.io.{IOException, InputStream}
 import java.util.Arrays
+import java.util.concurrent.Executors
 import java.util.zip.InflaterInputStream
 import scala.concurrent.ExecutionContext
 import spoonbill.data.BytesLike
@@ -9,8 +10,27 @@ import spoonbill.effect.{Effect, Stream}
 
 object JavaIO {
 
+  // Future, Cats Effect 2 and Monix submit blocking work to the supplied
+  // executor. A waiting input must leave the global pool free to feed it.
+  // Idle workers expire. Do not copy the submitting thread's local state.
+  private val readers = ExecutionContext.fromExecutor(Executors.newCachedThreadPool { task =>
+    val thread = new Thread(null, task, "spoonbill-input", 0L, false)
+    thread.setDaemon(true)
+    thread
+  })
+
   /** Read an existing input in chunks of at most `chunkSize` bytes.
-    * Each pull may wait for data. A short read yields its bytes immediately.
+    * A nonpositive chunk size throws `IllegalArgumentException` at the call site.
+    * Future, Cats Effect 2 and Monix use dedicated cached daemon threads.
+    * Cats Effect 3 and ZIO use their own blocking pools. Limit simultaneous
+    * inputs and set read timeouts on sources that can wait indefinitely.
+    * Closing an input may leave a read blocked until the producer responds.
+    *
+    * An ordinary input reporting zero available bytes gets a one-byte read.
+    * Consider a `BufferedInputStream` for bulk data from such an input.
+    * Avoid `PipedInputStream` across long pauses. Its writer can see a dead
+    * reader when the thread that performed the last read retires.
+    *
     * The stream closes the input at EOF, on read failure or on explicit cancellation.
     */
   def fromInputStream[F[_]: Effect, B: BytesLike](
@@ -25,7 +45,12 @@ object JavaIO {
       // Some adapters submit blocking work as soon as it is constructed.
       // Keep submission inside the pull even on those lazy runtimes.
       loop = (input, _) => F.delayAsync {
-        F.blocking(((), readChunk[B](input, chunkSize)))(ExecutionContext.global)
+        F.blocking {
+          // A codec may load a class or native library on first use. A
+          // LinkageError escaping a Future worker would strand the pull.
+          try ((), readChunk[B](input, chunkSize))
+          catch { case missing: LinkageError => throw new IOException("Cannot link input codec", missing) }
+        }(readers)
       }
     )
   }
