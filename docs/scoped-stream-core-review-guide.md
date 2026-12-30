@@ -2,8 +2,9 @@
 
 ## Decision for [PR #163](https://github.com/natural-transformation/spoonbill/pull/163)
 
-Start with the [round 8 changes](https://github.com/natural-transformation/spoonbill/compare/bbbed5c7904f34b873567cff64cff9d1002337c5...d1a50f73e3356b908558926d04c724458e6e34ab)
-and the [new evidence](stream-ownership-experiments.md#round-8-review).
+Round 9 adds a [self-contained page check](#remaining-limits) and
+[measurements of opening and closing without reading](stream-ownership-experiments.md#small-sources-under-load).
+The latest production changes are the [round 8 fixes](https://github.com/natural-transformation/spoonbill/compare/bbbed5c7904f34b873567cff64cff9d1002337c5...d1a50f73e3356b908558926d04c724458e6e34ab).
 The [revision 7 proposal](stream-merge-cancellation-proposal.md#what-changed-in-revision-7)
 now describes the private implementation. Its [acceptance cases](stream-merge-cancellation-proposal.md#revision-7-acceptance-cases)
 also list the transport tests required before public migration.
@@ -307,21 +308,27 @@ The published stream performs less lifecycle work. The
 [repeat measurements](stream-ownership-experiments.md#small-sources-under-load)
 show how much timing can vary. The controlled executor counted 19
 sequential rounds on each native runtime and two on Future.
-I propose at most nine native rounds before migrating this workload,
-roughly halving the current cost in queue turns. Keep Future at two.
+
+I propose at most nine native rounds before migrating this workload.
+**Opening and closing a single resource already takes ten rounds
+without a read.** Opening a cursor and returning without pulling takes
+15. Even an empty `foreach` that reads only EOF takes 19. Reaching nine
+requires reducing setup and teardown costs. Keep Future at two.
 At 100 values allow up to four additional native rounds for cooperative
 yields. These are proposed targets for the pinned fixture. They make
 no guarantee about wall time or real applications.
 
-With the external round 8 fixtures, run the [page check](../misc/stream-ownership-probes/round-8/page.sh)
-from a linked checkout. The default checks for regressions against
-the current counts. The migration check currently fails on all three
-native runtimes. Set `BUSY=1` for the separate timing experiment.
+Run the [page check](../misc/stream-ownership-probes/round-8/page.sh)
+from the repository root. The [round counter](../misc/stream-ownership-probes/round-8/Turns.scala)
+and [load generator](../misc/stream-ownership-probes/round-8/BusyPage.scala)
+are included. The default checks delivery order, value counts and the
+current `foreach` budgets.
+The migration check currently fails on all three native runtimes.
+Set `BUSY=1` for the separate timing experiment.
 
 ```sh
-review="$(git worktree list --porcelain | sed -n '1s/^worktree //p')/docs/pr-163-166-and-167-review-probes-2026-12-30-round-8"
-nix develop --no-write-lock-file --command bash misc/stream-ownership-probes/round-8/page.sh "$review"
-MIGRATION=1 nix develop --no-write-lock-file --command bash misc/stream-ownership-probes/round-8/page.sh "$review"
+nix develop --no-write-lock-file --command bash misc/stream-ownership-probes/round-8/page.sh
+MIGRATION=1 nix develop --no-write-lock-file --command bash misc/stream-ownership-probes/round-8/page.sh
 ```
 
 Review the [native stop diagnostic](../misc/stream-ownership-probes/revision-5/native/README.md)

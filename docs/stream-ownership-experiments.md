@@ -49,21 +49,31 @@ tests. The published control took 0.001–0.007 ms across these cases.
 | 200 | 32.708 | 27.272 | 101.120 |
 | 1,000 | 187.732 | 148.591 | 193.980 |
 
-The timings vary substantially, especially for CE3 and ZIO 2. A
-second fixture counts executor rounds without using elapsed time
-as the performance criterion. It drains tasks already queued as one
-batch, then counts newly queued tasks as another round. It subtracts
-the empty effect's cost. With two JVM processors the counts were
+The timings vary substantially, especially for CE3 and ZIO 2. The
+[round counter](../misc/stream-ownership-probes/round-8/Turns.scala)
+drains tasks already queued as one batch, then counts newly queued
+tasks as another round. It subtracts the empty effect's cost. With two
+JVM processors the counts were
 
 | Operation | Future | CE3 | ZIO 1 | ZIO 2 |
 | --- | ---: | ---: | ---: | ---: |
 | Published, ten values | 0 | 0 | 0 | 0 |
+| Scoped `useResource`, no reads | 1 | 10 | 10 | 10 |
+| Scoped `use`, no cursor pulls | 2 | 15 | 15 | 15 |
+| Scoped `foreach`, EOF only | 2 | 19 | 19 | 19 |
 | Scoped, ten values | 2 | 19 | 19 | 19 |
 | Scoped, 100 values | 2 | 23 | 21 | 19 |
-| Ten separate pulls | 4 | 35 | 35 | 35 |
+| Ten separate pulls | 2 | 35 | 35 | 35 |
+
+The round 9 controls isolate the cost of opening and closing a resource,
+opening a cursor and returning early, and reading to natural EOF. Empty
+and ten-value traversals take the same number of rounds. Even the bare
+resource exceeds the proposed nine-round native budget, so a change
+confined to the loop cannot reach it. The separate Future pulls schedule
+four tasks in two rounds.
 
 The [page runner](../misc/stream-ownership-probes/round-8/page.sh)
-checks the two scoped `foreach` cases. The proposed migration targets
+checks `foreach` at 10 and 100 values. The proposed migration targets
 are 9 and 13 native rounds and 2 for both Future cases. Optimizing
 these paths must preserve actual worker exit, stop and release order.
 
