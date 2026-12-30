@@ -794,20 +794,16 @@ private[scoped] final class StreamEngine(
           else {
             // Capture a failure inside the protected creator. A pending
             // native interruption can otherwise replace it at join.
-            def observed = f.recoverF(application(create)) { case e =>
-              f.delayAsync { creationFailure = Some(run.abnormal(e)); f.fail(e) }
-            }
-            f.recoverF(rt.backend.handoff(observed)(a => boundary.commit {
+            def record(e: Throwable): Unit =
+              if (creationFailure.isEmpty) creationFailure = Some(run.abnormal(e))
+            def observed = rt.backend.observeFailure(application(create))(record)
+            val transfer = rt.backend.handoff(observed)(a => boundary.commit {
               held = Some(a)
               run.install(id, resource, a)
               send(OE.Deposited)
               ()
-            }, rollback)) { case e =>
-              f.delayAsync {
-                if (creationFailure.isEmpty) creationFailure = Some(run.abnormal(e))
-                f.fail(e)
-              }
-            }
+            }, rollback)
+            rt.backend.observeFailure(transfer)(record)
           }
         })(f.delay {
           if (begun) boundary.commit {

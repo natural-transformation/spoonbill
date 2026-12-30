@@ -32,11 +32,16 @@ private[spoonbill] object Zio1StreamBackend {
         restore(ZIO.effectSuspend(task)).run.flatMap(e => UIO(exited(result(e)))) *> restore(ZIO.effectSuspend(answer))
       }
 
+    override def observeFailure[A](task: RIO[R, A])(record: Throwable => Unit): RIO[R, A] =
+      task.tapCause(cause => UIO(cause.failureOption.orElse(cause.dieOption).foreach(record)))
+
     def handoff[A](create: => RIO[R, A])(commit: A => Unit, rollback: A => RIO[R, Unit]): RIO[R, Unit] =
       ZIO.uninterruptible {
         // Keep the join and deposit protected while the creator can still
-        // use an interruptible wait or a timeout of its own.
-        ZIO.effectSuspend(create).interruptible.forkDaemon.flatMap(_.join).flatMap { value =>
+        // use an interruptible wait or a timeout of its own. Carry its Exit
+        // to the owner so a defect cannot also escape as a daemon report.
+        val created = ZIO.effectSuspend(create).interruptible.run.forkDaemon.flatMap(_.join)
+        created.flatMap(exit => ZIO.done(exit)).flatMap { value =>
           ZIO.effect(commit(value)).catchAll { primary =>
             ZIO.effectSuspend(rollback(value)).run.flatMap {
               case Exit.Success(_) => ZIO.fail(primary)

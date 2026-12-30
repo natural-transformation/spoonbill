@@ -110,6 +110,8 @@ final class StreamApiSpec extends AnyFlatSpec {
       import spoonbill.effect.scoped.*
       def run[F[_]](plan: Stream[F, Int], core: StreamInterpreter, adapter: StreamBackend[F]): F[Int] = {
         val wrapped = new StreamBackend[F](adapter.effect) {
+          override def observeFailure[A](task: F[A])(record: Throwable => Unit) =
+            adapter.observeFailure(task)(record)
           def run[A](task: => F[Unit], answer: => F[A])(exited: TaskExit => Unit): F[A] =
             adapter.run(task, answer)(exited)
           def inline[A](task: => F[Unit], answer: => F[A])(exited: TaskExit => Unit): F[A] =

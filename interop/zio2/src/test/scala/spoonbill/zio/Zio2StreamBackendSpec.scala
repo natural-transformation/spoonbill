@@ -66,6 +66,20 @@ final class Zio2StreamBackendSpec extends AnyFlatSpec with Matchers {
     rolledBack.get() shouldBe 7
   }
 
+  it should "keep a creator's native interruption distinct from a typed cancellation error" in {
+    val reports = new java.util.concurrent.ConcurrentLinkedQueue[Throwable]()
+    val runtime = StreamRuntime.bind(backend, e => { reports.add(e); () })
+    def create(task: Task[Unit]): Throwable = {
+      val resource = Resource[Task, Unit](_.acquire(task)(_ => ZIO.unit), _ => ZIO.unit, _ => ZIO.unit)
+      run(runtime.scoped(_.useResource(resource)(_ => ZIO.unit)).either).left.toOption.get
+    }
+    val error = new java.util.concurrent.CancellationException("application")
+    create(ZIO.interrupt) shouldBe a[StreamCanceled]
+    create(ZIO.fail(error)) should be theSameInstanceAs error
+    create(ZIO.die(error)) should be theSameInstanceAs error
+    reports.isEmpty shouldBe true
+  }
+
   private given StreamRuntime[Task] = StreamRuntime.bind(backend)
 
   private final class Source extends Input[Task, Int] {

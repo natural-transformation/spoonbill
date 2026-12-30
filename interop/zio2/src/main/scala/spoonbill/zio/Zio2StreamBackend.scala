@@ -32,6 +32,9 @@ private[spoonbill] object Zio2StreamBackend {
         restore(ZIO.suspend(task)).exit.flatMap(e => ZIO.succeed(exited(result(e)))) *> restore(ZIO.suspend(answer))
       }
 
+    override def observeFailure[A](task: RIO[R, A])(record: Throwable => Unit): RIO[R, A] =
+      task.tapErrorCause(cause => ZIO.succeed(cause.failureOption.orElse(cause.dieOption).foreach(record)))
+
     def handoff[A](create: => RIO[R, A])(commit: A => Unit, rollback: A => RIO[R, Unit]): RIO[R, Unit] =
       ZIO.uninterruptible {
         // A supervised child could be interrupted with its caller. Join the

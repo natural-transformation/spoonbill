@@ -53,6 +53,8 @@ private[scoped] final class Diagnostic[F[_]](backend: StreamBackend[F]) extends 
         backend.run(task, answer)(observe(cb))
       def inline[A](task: => F[Unit], answer: => F[A])(cb: TaskExit => Unit): F[A] =
         backend.inline(task, answer)(observe(cb))
+      override def observeFailure[A](task: F[A])(record: Throwable => Unit): F[A] =
+        backend.observeFailure(task)(record)
       def handoff[A](create: => F[A])(commit: A => Unit, rollback: A => F[Unit]): F[Unit] =
         backend.handoff(create)(commit, rollback)
     }

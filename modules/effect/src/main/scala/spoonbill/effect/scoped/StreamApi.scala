@@ -194,6 +194,17 @@ private[spoonbill] abstract class StreamBackend[F[_]](val effect: Effect[F]) {
   /** Run sequentially inside an already supervised consumer. */
   def inline[A](task: => F[Unit], answer: => F[A])(exited: TaskExit => Unit): F[A]
 
+  /** Observe a creation or handoff failure before a pending stop can
+    * obscure it. Native cancellation stays with the worker's exit observer.
+    * Override when application recovery also handles native interruption.
+    */
+  def observeFailure[A](task: F[A])(record: Throwable => Unit): F[A] = {
+    val f = Effect.bookkeeping(effect)
+    f.recoverF(task) { case error =>
+      f.delayAsync { record(error); f.fail(error) }
+    }
+  }
+
   /** Protect creation through the bounded transfer against an external
     * stop. An independent timeout inside create must still be effective.
     * The interpreter supplies a total callback that accepts late handles.

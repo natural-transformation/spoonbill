@@ -114,6 +114,27 @@ abstract class NativeStreamContract[F[_]](native: StreamBackend[F]) extends Tran
     for (call <- List("open", "offer", "hub")) call in opening(call)
   }
 
+  "A creator failing after the owner stops reports the original error once" in {
+    val reports = new ConcurrentLinkedQueue[Throwable]
+    val runtime = StreamRuntime.bind(native, e => { reports.add(e); () })
+    val owner = Promise[Scope[F]]()
+    val entered = Promise[Effect.Promise[Unit]]()
+    val error = new IllegalStateException("late creation failure")
+    val create = f.promise[Unit] { reply => entered.success(reply); () }
+    val resource = Resource[F, Unit](_.acquire(create)(_ => f.unit), _ => f.unit, _ => f.unit)
+    val page = f.toFuture(runtime.scoped { root =>
+      owner.success(root)
+      root.useResource(resource)(_ => f.unit)
+    })
+    val reply = Await.result(entered.future, limit)
+    val root = Await.result(owner.future, limit)
+    try Await.result(f.toFuture(root.requestStop()), limit)
+    finally reply(Left(error))
+    assert(Await.result(page.failed, limit).isInstanceOf[StreamCanceled])
+    assert(root.activeChildren == 0)
+    assert(reports.asScala.toList == List(error))
+  }
+
   /**
    * The creation uses a handle of the caller's bracket, as a query uses its
    * connection. A stop must not let that bracket close during the creation.
@@ -280,6 +301,7 @@ abstract class NativeStreamContract[F[_]](native: StreamBackend[F]) extends Tran
   }
 
   private def observing(selected: Effect[F]): StreamBackend[F] = new StreamBackend[F](selected) {
+    override def observeFailure[A](task: F[A])(record: Throwable => Unit) = native.observeFailure(task)(record)
     def run[A](t: => F[Unit], a: => F[A])(cb: TaskExit => Unit) = native.run(t, a)(cb)
     def inline[A](t: => F[Unit], a: => F[A])(cb: TaskExit => Unit) = native.inline(t, a)(cb)
     def handoff[A](c: => F[A])(commit: A => Unit, rollback: A => F[Unit]) = native.handoff(c)(commit, rollback)
