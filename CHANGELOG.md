@@ -39,6 +39,18 @@
   For example, a click on "Print" could delete the row that had been there
   before. This affects unguarded pages in 15.0.0 and 16.0.0, long-polling
   pages since 11.0.0, and guarded views that can recover.
+- **One failed transition could freeze a page on ZIO.** On ZIO 1 an
+  exception in `map` or `flatMap` could stop the component queue. On
+  both versions joining an interrupted fiber could do the same.
+  `recover` and `recoverF` now handle these failures so the page can
+  report the error and process the next click. ZIO 1 `run` and
+  `runAsync` now return the original error. On both versions an interrupted
+  parallel sibling no longer hides a thrown exception. ZIO 2 no longer
+  retries a failing handler. See the [recovery rules](docs/zio-transition-recovery-review-guide.md).
+- **An interrupted authentication check could block later requests.**
+  The browser coordinator now releases every granted turn even if a
+  provider interrupts a wait or joins an interrupted task. Callers
+  waiting on an interrupted shutdown receive the same close failure.
 - **A page could stop answering after a long session.** With `Future` on Akka
   HTTP or Pekko HTTP in 15.0.0 and 16.0.0, every frame sent to a page left
   a callback behind. After many frames, a lost connection could overflow the
