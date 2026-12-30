@@ -121,10 +121,9 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
    * browser never saw. Every waiting attach gets the error, or `Unreadable`.
    */
   private def abandon(stateStorage: StateStorage[F, S]): F[Unit] = {
-    // The table entry is left alone here. This attach fills it, and the fill
-    // ends with the error or with `Unreadable`: the table then gives it to
-    // every attach that waits. An entry that is failed or removed before the
-    // fill has ended is written again when it ends, and it would stay.
+    // Keep this fill in the table through rollback. Removing it early would
+    // give waiting attaches RemovedBeforePutException instead of the original
+    // error or Unreadable, and let a new attach build a view during rollback.
     created.get() match {
       case Some(view) => retire(view, LegacySessionMachine.Cause.Abandoned)(view.restore, () => Effect[F].unit)
       // Nothing was built, so nothing is retired. The machine still learns

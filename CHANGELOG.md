@@ -41,6 +41,9 @@
   On Cats Effect 2 and Monix, registration continues even after a caller
   leaves or accepts an early reply. Keep registration bounded, including
   the factory in `AsyncTable.getFill`. See the [registration guide](docs/zio-promise-registration-review-guide.md).
+- **A late Monix reply could make an async table update throw.** If
+  `promiseF` registration fails first, a later reply now leaves that failure
+  intact and lets the caller of `AsyncTable.put` or `remove` finish normally.
 - **An interrupted factory could leave an async table key waiting forever.**
   If a factory exits before publishing, readers now receive a shared
   cancellation failure. Removing the key revokes that fill. Its late
