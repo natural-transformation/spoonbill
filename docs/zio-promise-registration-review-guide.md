@@ -1,10 +1,51 @@
 # Reviewing effectful callback registration
 
 This PR builds on [PR #163](https://github.com/natural-transformation/spoonbill/pull/163)
-at `d5ffe175`. It can be reviewed independently of the hub optimization.
+at `30a4e5ad`. It can be reviewed independently of the hub optimization.
 It covers the six built-in implementations of
 [`Effect.promiseF`](../modules/effect/src/main/scala/spoonbill/effect/Effect.scala).
 The synchronous `promise` API has its own [registration rules](scoped-stream-core-review-guide.md#round-7).
+
+## Round 10
+
+Start with the [table ownership change](https://github.com/natural-transformation/spoonbill/commit/0e22f5b255f392bf8fa9d3672f3bf01cac8480d9).
+The adapter owns registration. [AsyncTable](../modules/effect/src/main/scala/spoonbill/effect/AsyncTable.scala)
+owns a key and the right to publish its result. Even a protected
+factory can restore interruption or join a canceled loader. One
+supervisor can interrupt both the loader and the caller. In these
+cases recovery can miss the factory exit.
+
+| Action | Who may settle the entry |
+| --- | --- |
+| First fill on an absent key | The new fill receives an identity in the waiting entry. Readers join that entry without taking ownership. |
+| Normal success or failure | Only the matching fill publishes and takes the waiting callbacks. |
+| Exit before publication | The registration finalizer settles the matching entry with one cancellation failure. All its readers share it. The owner's native cancellation can still propagate. |
+| Explicit publication | The explicit result wins. A displaced factory sees a conflict on success and keeps its own error on failure. Its identity is forgotten when it exits. |
+| Removal | Current waiters receive `RemovedBeforePutException`. A late owner cannot populate an absent key or interfere with a new entry. |
+
+This changes the previous behavior after removal. Reusing the key
+requires a fresh fill or an explicit put. An earlier plain `get` still
+creates a wait for explicit publication. The release runs inside
+registration, where it stays with the factory on CE2 and Monix even
+when the caller leaves early.
+
+Review [ZioTableFillSpec](../misc/zio-error-mapping-tests/ZioTableFillSpec.scala)
+on both versions and the replacement cases in
+[AsyncTableLifecycleSpec](../modules/effect/src/test/scala/spoonbill/effect/AsyncTableLifecycleSpec.scala).
+Four cases failed against the old table. A removed key reappeared, old
+success and failure could reach a replacement's readers, and a fresh
+explicit put could be mistaken for a conflict with the original fill.
+The [ZIO recovery change](https://github.com/natural-transformation/spoonbill/pull/168)
+uses a conservative test for external interruption. With it, the
+same-supervisor and direct-interruption probes still need the table
+finalizer. All 60 settlement checks completed with both changes.
+
+The focused run passed 61 checks across the six built-in adapters.
+With three seconds per randomized workload on each cancelable runtime,
+the round 8 replay recorded 585,020 registration schedules and 483,988
+table schedules with zero mismatches. Every adapter recovered a throw
+and completed 40 further calls. These random tests cover the original
+registration rules. The gated tests above cover the new ownership races.
 
 ## Round 8
 
@@ -58,7 +99,7 @@ scheduling.
 | Registration | Calling fiber | Run the function and its returned effect with external interruption masked. Only successful completion permits a reply. |
 | Answer | One fresh promise per execution | The first callback stores the original `Either`. Ignore duplicates. An early answer cannot make a failed registration succeed. |
 | Wait | Calling fiber | Restore its incoming interruption status. An interrupted wait can leave without receiving a reply. |
-| Key | [AsyncTable](../modules/effect/src/main/scala/spoonbill/effect/AsyncTable.scala) | Existing entry and publication rules still govern readers, explicit puts and removal. The adapter has no key state. |
+| Key | [AsyncTable](../modules/effect/src/main/scala/spoonbill/effect/AsyncTable.scala) | The entry grants one publication right per fill. Only the matching fill or an explicit publication may settle it. |
 | Navigation | [ComponentInstance](../modules/spoonbill/src/main/scala/spoonbill/internal/ComponentInstance.scala) | Read and route before registration. A still-live owner must admit a write. The lease protects the write and notification. The render owns confirmation. |
 
 **ZIO compatibility.** An external interruption can now wait for registration
@@ -66,9 +107,9 @@ to finish. A caller that replies and then fails registration gets that
 failure. Changes to fiber-local values during registration now stay with
 the caller. Keep the work bounded. In particular, bound a slow factory
 at its source. A deadline around the whole call cannot terminate
-uninterruptible registration. Explicit self-interruption, defects and
-factories that never finish can still prevent publication. The table's
-policy for an entry created by an earlier `get` is unchanged.
+uninterruptible registration. A factory that never exits can still
+prevent publication. On a native exit that bypasses recovery,
+readers get the table's cancellation failure.
 
 ## Review on GitHub
 
@@ -104,15 +145,16 @@ policy for an entry created by an earlier `get` is unchanged.
 ## Local review
 
 ```sh
+git show 0e22f5b2
 git show 95e200a1
-git diff d5ffe175...HEAD -- modules interop misc/zio-error-mapping-tests build.sbt
+git diff 30a4e5ad...HEAD -- modules interop misc/zio-error-mapping-tests build.sbt
 nix develop --no-write-lock-file --command sbt --batch --supershell=false \
   -Dsbt.server.autostart=false \
   'effect/testOnly *FutureInstanceSpec *AsyncTable*' \
   'ce2/testOnly *PromiseFSpec' 'monix/testOnly *PromiseFSpec' \
   'ce3/testOnly *PromiseFSpec' \
-  'zio/testOnly *PromiseFSpec *ZioPromiseSpec *ZioErrorMappingSpec' \
-  'zio2/testOnly *PromiseFSpec *ZioErrorMappingSpec' \
+  'zio/testOnly *PromiseFSpec *ZioPromiseSpec *ZioErrorMappingSpec *ZioTableFillSpec' \
+  'zio2/testOnly *PromiseFSpec *ZioErrorMappingSpec *ZioTableFillSpec' \
   'spoonbill/testOnly *NavigationConfirmationSpec'
 ```
 
