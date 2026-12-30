@@ -68,11 +68,15 @@ final class AsyncTable[F[_]: Effect, K, V](elems: Seq[(K, V)]) {
     * Effect 2 and Monix it continues after the caller leaves. Bound the
     * factory itself if its completion depends on another service.
     *
-    * If the factory exits without publishing, pending readers receive a
-    * cancellation failure. Removing the key revokes this fill. A late
-    * completion cannot recreate the key or answer a replacement's readers.
-    * An explicit publication wins over a concurrent fill. A successful
-    * factory then sees a conflict and a failed factory keeps its own error.
+    * If the factory exits without publishing, pending and later readers
+    * receive the same cancellation failure until the key is removed.
+    * Removal revokes this fill. A late completion cannot recreate the key
+    * or answer a replacement's readers.
+    *
+    * An explicit publication wins over a concurrent fill. Registration
+    * then fails with a conflict on factory success or keeps the factory's
+    * own failure. On Cats Effect 2 and Monix the explicit answer may
+    * already have reached the caller.
     */
   def getFill(key: K)(f: => F[V]): F[V] = Effect[F].promiseF[V] { cb =>
     @tailrec

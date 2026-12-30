@@ -23,6 +23,19 @@ abstract class RegistrationContract[F[_]](effect: Effect[F]) extends AnyFreeSpec
       }
     }
 
+    "lets the sender answer after registration has failed" in {
+      val failure = new IllegalStateException("registration")
+      val late = Promise[Effect.Promise[Int]]()
+      val task = effect.promiseF[Int] { resume =>
+        late.success(resume)
+        effect.fail(failure)
+      }
+      val result = effect.toFuture(task)
+      assert(await(result.failed) eq failure)
+      await(late.future)(Right(7))
+      assert(await(result.failed) eq failure)
+    }
+
     "allows a deadline to answer while the check started by runAsync is blocked" in {
       val checking = Promise[Effect.Promise[Int]]()
       val release = new CountDownLatch(1)
