@@ -13,8 +13,8 @@ final class OpeningSpec extends AnyFlatSpec {
   private def open(state: State, event: Event) = step(scope, id, invalid, state, event)
   private def resolve(state: State, event: Event, owner: S.State = scope): S.Decision =
     step(owner, id, invalid, state, event) match {
-      case (Done, Resolve(e, None)) => S.step(owner, e)
-      case other              => fail(s"Expected the factory result, got $other")
+      case (Done(None), Resolve(e, None)) => S.step(owner, e)
+      case other => fail(s"Expected the factory result, got $other")
     }
 
   "An opening" should "publish exactly one completed handoff after the factory succeeds" in {
@@ -25,7 +25,7 @@ final class OpeningSpec extends AnyFlatSpec {
     assert(!S.permits(scope, id))
     val (live, admitted) = resolve(Held, Returned(Exit.Completed))
     assert(admitted == Set(SC.Admit(id)) && S.permits(live, id))
-    assert(open(Done, Returned(Exit.Completed)) == (Done, Ignore))
+    assert(open(Done(None), Returned(Exit.Completed)) == (Done(None), Ignore))
     assert(step(live, id, invalid, Ready, Begin) == (Ready, Refuse))
   }
 
@@ -43,11 +43,24 @@ final class OpeningSpec extends AnyFlatSpec {
     val (failed, _) = resolve(Ready, Returned(Exit.Completed))
     assert(S.outcome(failed).contains(Outcome(Exit.Failed(invalid))))
     val (waiting, command) = open(Creating, Returned(Exit.Completed))
-    assert(command == Wait)
-    assert(resolve(waiting, Deposited)._2 == Set(SC.Stopped(Exit.Failed(invalid)), SC.Release(id)))
+    val primary: Exit.Failed = Exit.Failed(invalid)
+    assert(command == Stop(primary))
+    val (stopping, stop) = S.step(scope, SE.Finish(primary))
+    assert(stop == Set(SC.Stopped(primary), SC.StopOpening(id)))
+
+    val (held, issued) = resolve(waiting, Deposited, stopping)
+    assert(issued.isEmpty && S.outcome(held).isEmpty)
+    val (closing, release) = S.step(held, SE.Interrupted(id))
+    assert(release == Set(SC.Release(id)) && S.outcome(closing).isEmpty)
+    val (closed, notice) = S.step(closing, SE.Released(id, None))
+    assert(notice == Set(SC.Notify(Outcome(primary))) && S.outcome(closed).contains(Outcome(primary)))
+
     val rollback = new Cause
-    val (ended, _) = resolve(waiting, Failed(Exit.Canceled, Some(rollback)))
-    assert(S.outcome(ended).contains(Outcome(Exit.Failed(invalid), Some(rollback))))
+    val (rolledBack, actions) = resolve(waiting, Failed(Exit.Canceled, Some(rollback)), stopping)
+    assert(actions.isEmpty && S.outcome(rolledBack).isEmpty)
+    val (ended, notices) = S.step(rolledBack, SE.Interrupted(id))
+    val result = Outcome(primary, Some(rollback))
+    assert(notices == Set(SC.Notify(result)) && S.outcome(ended).contains(result))
   }
 
   it should "honor a failed creation even if the factory recovers without a handle" in {
@@ -89,8 +102,10 @@ final class OpeningSpec extends AnyFlatSpec {
     val second: Exit.Failed = Exit.Failed(new Cause)
     val state = RolledBack(first, cleanup)
     val abort = SE.Aborted(id, first, cleanup)
-    assert(open(state, Returned(first)) == (Done, Resolve(abort, None)))
-    assert(open(state, Returned(second)) == (Done, Resolve(abort, Some(second.cause))))
-    assert(open(ReturnedEarly(first), Failed(second, cleanup)) == (Done, Resolve(abort, Some(second.cause))))
+    assert(open(state, Returned(first)) == (Done(None), Resolve(abort, None)))
+    val reported = Done(Some(second.cause))
+    assert(open(state, Returned(second)) == (reported, Resolve(abort, Some(second.cause))))
+    assert(open(ReturnedEarly(first), Failed(second, cleanup)) == (reported, Resolve(abort, Some(second.cause))))
+    assert(open(reported, Returned(second)) == (reported, Ignore))
   }
 }

@@ -770,6 +770,7 @@ private[scoped] final class StreamEngine(
         val (next, command) = OpeningMachine.step(run.state, id, invalid, state, event)
         state = next
         command match {
+          case OC.Stop(why) => run.decide(SE.Finish(why))
           case OC.Resolve(result, other) =>
             other.foreach(c => batch += (() => guardReport(report, error(c))))
             val actions = run.resolved(id, result)
@@ -794,20 +795,16 @@ private[scoped] final class StreamEngine(
           else {
             // Capture a failure inside the protected creator. A pending
             // native interruption can otherwise replace it at join.
-            def observed = f.recoverF(application(create)) { case e =>
-              f.delayAsync { creationFailure = Some(run.abnormal(e)); f.fail(e) }
-            }
-            f.recoverF(rt.backend.handoff(observed)(a => boundary.commit {
+            def record(e: Throwable): Unit =
+              if (creationFailure.isEmpty) creationFailure = Some(run.abnormal(e))
+            def observed = rt.backend.observeFailure(application(create))(record)
+            val transfer = rt.backend.handoff(observed)(a => boundary.commit {
               held = Some(a)
               run.install(id, resource, a)
               send(OE.Deposited)
               ()
-            }, rollback)) { case e =>
-              f.delayAsync {
-                if (creationFailure.isEmpty) creationFailure = Some(run.abnormal(e))
-                f.fail(e)
-              }
-            }
+            }, rollback)
+            rt.backend.observeFailure(transfer)(record)
           }
         })(f.delay {
           if (begun) boundary.commit {
@@ -817,7 +814,19 @@ private[scoped] final class StreamEngine(
         })
       }
 
-      def open(): F[(Id, A)] = f.flatMap(job.perform(application(resource.open(this))))(_ => await(ready))
+      def open(): F[(Id, A)] = {
+        // Only a secondary failure already reported by Resolve can give
+        // way to the primary answer. A stop or an early return while the
+        // creator is still running must propagate immediately.
+        def reported(e: Throwable): Boolean = boundary.synchronized {
+          state match {
+            case OpeningMachine.State.Done(Some(cause)) => error(cause) eq e
+            case _ => false
+          }
+        }
+        val finished = f.recover(job.perform(application(resource.open(this)))) { case e if reported(e) => () }
+        f.flatMap(finished)(_ => await(ready))
+      }
     }
 
     /** A read enters inside the observed worker. Its return and retirement

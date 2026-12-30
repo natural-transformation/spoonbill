@@ -2,8 +2,8 @@
 
 ## Decision for [PR #163](https://github.com/natural-transformation/spoonbill/pull/163)
 
-Start with the [round 8 changes](https://github.com/natural-transformation/spoonbill/compare/bbbed5c7904f34b873567cff64cff9d1002337c5...d1a50f73e3356b908558926d04c724458e6e34ab)
-and the [new evidence](stream-ownership-experiments.md#round-8-review).
+Start with the [round 10 implementation and diagnostic](https://github.com/natural-transformation/spoonbill/compare/af118e3d416c00f91242826fb82c70538bbcff9f...995e9bf0ed4faa6f2e6c02a9ff979c1a29a2972d)
+and [integration results](stream-ownership-experiments.md#round-10-review).
 The [revision 7 proposal](stream-merge-cancellation-proposal.md#what-changed-in-revision-7)
 now describes the private implementation. Its [acceptance cases](stream-merge-cancellation-proposal.md#revision-7-acceptance-cases)
 also list the transport tests required before public migration.
@@ -21,6 +21,69 @@ public [pool](https://github.com/natural-transformation/spoonbill/pull/165) and 
 changes separately. Review the pool first. The hook correction alone
 prevents overlapping loans but leaves five fault-injection cases
 without a usable loan. The pool PR addresses those cases.
+
+## Round 10
+
+1. [Native failure observation](https://github.com/natural-transformation/spoonbill/commit/6bdf0763db732380b2a36ff6a7ff252992ac3657).
+   Compare the creator, worker exit and rollback in
+   [ZIO 1](../interop/zio/src/main/scala/spoonbill/zio/Zio1StreamBackend.scala)
+   and [ZIO 2](../interop/zio2/src/main/scala/spoonbill/zio/Zio2StreamBackend.scala).
+   Follow the same exception object through all three. Both PRs include
+   the same `ZioFailure` helper files as [#168](https://github.com/natural-transformation/spoonbill/pull/168).
+   The backend still owns the distinction between failure and native
+   interruption. Wrappers must implement `observeFailure`, as checked
+   by [StreamApiSpec](../modules/effect/src/test/scala/spoonbill/effect/scoped/StreamApiSpec.scala).
+2. [Opening decisions](https://github.com/natural-transformation/spoonbill/commit/4fd3682adef8f987515e3c26c6948f0d28245a1e).
+   In [TransferContract](../modules/effect/src/test/scala/spoonbill/effect/scoped/TransferSpec.scala),
+   let creation fail with A and handoff return B. The caller gets A
+   and the reporter gets B once. If handoff fails before creation starts,
+   B alone goes to the caller. Compare the pure decisions in
+   [OpeningMachine](../modules/effect/src/main/scala/spoonbill/effect/scoped/OpeningMachine.scala)
+   with `Factory.open` in [StreamEngine](../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamEngine.scala).
+   Only the exact secondary error already reported may give way to the
+   opening result. A delayed answer must never expose a stopped handle.
+3. [OpeningSpec](../modules/effect/src/test/scala/spoonbill/effect/scoped/OpeningSpec.scala)
+   and [StreamEngineSpec](../modules/effect/src/test/scala/spoonbill/effect/scoped/StreamEngineSpec.scala)
+   cover a factory returning while its creator still runs. Check that the
+   stop hook runs promptly, that no reads occur and that a late handle
+   closes exactly once after the hook. An early success without a deposit
+   fails the opening.
+4. Run the [native diagnostic](../misc/stream-ownership-probes/revision-5/native/README.md)
+   with and without `TYPED_ONLY=1`. The expanded generator includes throws
+   inside `map` alone and with a parallel sibling. Check the unmatched
+   counts separately from duplicate deliveries and replay.
+
+```sh
+git diff af118e3d...HEAD -- modules interop misc/stream-ownership-probes
+nix develop --no-write-lock-file --command bash misc/stream-ownership-probes/readiness-0470c6e8/run.sh native
+SHOW=1 nix develop --no-write-lock-file --command bash misc/stream-ownership-probes/revision-5/native/run.sh 3000 0
+```
+
+## Round 9
+
+1. [Page check](https://github.com/natural-transformation/spoonbill/commit/67ec4dfa66c0ca6dac0173631673a1faf1a73f7c).
+   Follow the [local commands](#remaining-limits). Compare a bare
+   resource with an unread cursor, EOF alone and ten values. Check that
+   the counter verifies order and count before applying the budget.
+2. [Creator observation](https://github.com/natural-transformation/spoonbill/commit/423a01a800b629b8f68c8eba7e34340aa520af7c).
+   The separate [ZIO page fix](https://github.com/natural-transformation/spoonbill/pull/168)
+   lets application code recover from an interrupted join. The stream
+   backend needs to distinguish cancellation from failure before that
+   translation. In [StreamEngine](../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamEngine.scala)
+   check that the reservation records the first real failure across
+   creation and handoff.
+3. In the [ZIO 1](../interop/zio/src/test/scala/spoonbill/zio/Zio1StreamBackendSpec.scala)
+   and [ZIO 2](../interop/zio2/src/test/scala/spoonbill/zio/Zio2StreamBackendSpec.scala)
+   tests, compare `ZIO.interrupt` with failing or dying with a
+   `CancellationException`. Only native interruption should produce
+   `StreamCanceled`. Check the ZIO 1 runtime reporter too. In
+   [NativeStreamContract](../modules/effect/src/test/scala/spoonbill/effect/scoped/NativeStreamContract.scala)
+   let a creator fail after stop. Its original failure must be reported
+   once, with no child left.
+4. The [native diagnostic](../misc/stream-ownership-probes/revision-5/native/README.md)
+   now counts optional cleanup replay separately. Check that the
+   caller and reporter still count as two recipients if they both
+   receive the same error.
 
 ## Round 8
 
@@ -307,21 +370,27 @@ The published stream performs less lifecycle work. The
 [repeat measurements](stream-ownership-experiments.md#small-sources-under-load)
 show how much timing can vary. The controlled executor counted 19
 sequential rounds on each native runtime and two on Future.
-I propose at most nine native rounds before migrating this workload,
-roughly halving the current cost in queue turns. Keep Future at two.
+
+I propose at most nine native rounds before migrating this workload.
+**Opening and closing a single resource already takes ten rounds
+without a read.** Opening a cursor and returning without pulling takes
+15. Even an empty `foreach` that reads only EOF takes 19. Reaching nine
+requires reducing setup and teardown costs. Keep Future at two.
 At 100 values allow up to four additional native rounds for cooperative
 yields. These are proposed targets for the pinned fixture. They make
 no guarantee about wall time or real applications.
 
-With the external round 8 fixtures, run the [page check](../misc/stream-ownership-probes/round-8/page.sh)
-from a linked checkout. The default checks for regressions against
-the current counts. The migration check currently fails on all three
-native runtimes. Set `BUSY=1` for the separate timing experiment.
+Run the [page check](../misc/stream-ownership-probes/round-8/page.sh)
+from the repository root. The [round counter](../misc/stream-ownership-probes/round-8/Turns.scala)
+and [load generator](../misc/stream-ownership-probes/round-8/BusyPage.scala)
+are included. The default checks delivery order, value counts and the
+current `foreach` budgets.
+The migration check currently fails on all three native runtimes.
+Set `BUSY=1` for the separate timing experiment.
 
 ```sh
-review="$(git worktree list --porcelain | sed -n '1s/^worktree //p')/docs/pr-163-166-and-167-review-probes-2026-12-30-round-8"
-nix develop --no-write-lock-file --command bash misc/stream-ownership-probes/round-8/page.sh "$review"
-MIGRATION=1 nix develop --no-write-lock-file --command bash misc/stream-ownership-probes/round-8/page.sh "$review"
+nix develop --no-write-lock-file --command bash misc/stream-ownership-probes/round-8/page.sh
+MIGRATION=1 nix develop --no-write-lock-file --command bash misc/stream-ownership-probes/round-8/page.sh
 ```
 
 Review the [native stop diagnostic](../misc/stream-ownership-probes/revision-5/native/README.md)

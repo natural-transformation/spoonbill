@@ -105,11 +105,23 @@ final class StreamApiSpec extends AnyFlatSpec {
     """)
   }
 
+  "A backend wrapper" should "have to implement failure observation" in {
+    assertDoesNotCompile("""
+      import spoonbill.effect.scoped.*
+      def wrap[F[_]](delegate: StreamBackend[F]): StreamBackend[F] =
+        new StreamBackend[F](delegate.effect) {
+          export delegate.{handoff, inline, run}
+        }
+    """)
+  }
+
   "The shared interpreter" should "bind an external backend to its selected effect with one runtime given" in {
     assertCompiles("""
       import spoonbill.effect.scoped.*
       def run[F[_]](plan: Stream[F, Int], core: StreamInterpreter, adapter: StreamBackend[F]): F[Int] = {
         val wrapped = new StreamBackend[F](adapter.effect) {
+          override def observeFailure[A](task: F[A])(record: Throwable => Unit) =
+            adapter.observeFailure(task)(record)
           def run[A](task: => F[Unit], answer: => F[A])(exited: TaskExit => Unit): F[A] =
             adapter.run(task, answer)(exited)
           def inline[A](task: => F[Unit], answer: => F[A])(exited: TaskExit => Unit): F[A] =

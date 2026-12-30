@@ -38,7 +38,7 @@ final class FutureDispatchSpec extends AnyFlatSpec {
       val entries = new AtomicInteger
       val delegate = new FutureStreamBackend(Effect.futureEffect)
       val backend = new StreamBackend[Future](delegate.effect) {
-        export delegate.{run, handoff}
+        export delegate.{run, handoff, observeFailure}
         def inline[A](task: => Future[Unit], answer: => Future[A])(exited: TaskExit => Unit): Future[A] = {
           entries.incrementAndGet()
           delegate.inline(task, answer)(exited)

@@ -160,7 +160,7 @@ final class StreamEngineSpec extends AnyFlatSpec with Matchers {
     val resume = Promise[Unit]()
     val delegate = new FutureStreamBackend(Effect.futureEffect)
     val backend = new StreamBackend[Future](delegate.effect) {
-      export delegate.{inline, handoff}
+      export delegate.{inline, handoff, observeFailure}
       def run[A](body: => Future[Unit], answer: => Future[A])(exit: TaskExit => Unit): Future[A] =
         if (armed.compareAndSet(true, false)) resume.future.flatMap(_ => delegate.run(body, answer)(exit))
         else delegate.run(body, answer)(exit)
@@ -360,6 +360,65 @@ final class StreamEngineSpec extends AnyFlatSpec with Matchers {
     await(done.failed) shouldBe a[StreamCanceled]
     source.reads.get() shouldBe 0
     source.closes.get() shouldBe 1
+  }
+
+  for (failed <- List(true, false))
+    it should s"signal and join a detached creation after early factory return (failed=$failed)" in {
+      detachedCreation(failed)
+    }
+
+  private def detachedCreation(failed: Boolean): Unit = {
+    val source = new Source()
+    val error = new IllegalStateException("early return")
+    val stopped = Promise[Unit]()
+    val handle = Promise[Input[Future, Int]]()
+    val plan = Stream.resource[Future, Int] { opening =>
+      opening.onStop { stopped.success(()); Future.unit }.flatMap { _ =>
+        opening.acquire(handle.future)(_.close())
+        if (failed) Future.failed(error) else Future.unit
+      }
+    }
+    val result = plan.use(_.pull())
+    try {
+      await(stopped.future)
+      result.isCompleted shouldBe false
+    } finally handle.trySuccess(source)
+    val failure = await(result.failed)
+    if (failed) failure should be theSameInstanceAs error
+    else failure.getMessage shouldBe "Factory returned without a handoff"
+    source.reads.get() shouldBe 0
+    source.closes.get() shouldBe 1
+    reports.isEmpty shouldBe true
+  }
+
+  it should "keep a later answer failure distinct from an already admitted handle" in {
+    val native = new FutureStreamBackend(Effect.futureEffect)
+    val admitted, release = Promise[Unit]()
+    val failure = new IllegalStateException("answer")
+    val logged = new ConcurrentLinkedQueue[Throwable]
+    val backend = new StreamBackend[Future](native.effect) {
+      export native.{handoff, inline, observeFailure}
+      def run[A](task: => Future[Unit], answer: => Future[A])(exited: TaskExit => Unit): Future[A] =
+        native.run(task, answer)(exited).flatMap { value =>
+          if (admitted.trySuccess(())) release.future.map(_ => value) else Future.successful(value)
+        }
+    }
+    val owner = Promise[Scope[Future]]()
+    val source = new Source()
+    val published = Promise[Unit]()
+    val runtime = StreamRuntime.bind(backend, e => { logged.add(e); () })
+    val result = runtime.scoped { page =>
+      owner.success(page)
+      page.offer(source.resource).map { _ => published.success(()); () }
+    }
+    try {
+      await(admitted.future)
+      await(await(owner.future).requestStop())
+    } finally release.tryFailure(failure)
+    await(result.failed) shouldBe a[StreamCanceled]
+    published.isCompleted shouldBe false
+    source.closes.get() shouldBe 1
+    logged.asScala.toList shouldBe List(failure)
   }
 
   "A result recipient" should "report exactly once if withdrawal wins before or after a failure" in {

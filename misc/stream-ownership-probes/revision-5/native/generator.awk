@@ -10,6 +10,8 @@ BEGIN { print "package spoonbill.effect.scoped" }
 }
 /^  private var shown/ { ended = 1 }
 started && !ended {
+  # Let the diagnostic vary how a simulated effect delivers its error.
+  sub(/^  final class Ledger\(/, "  class Ledger(")
   sub(/^  private val threads:/, "  protected val threads:")
   sub(/^  private def soon\(/, "  protected def soon(")
   sub(/^  private def source\(/, "  protected def source(")

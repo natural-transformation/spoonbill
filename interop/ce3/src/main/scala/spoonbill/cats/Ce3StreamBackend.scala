@@ -35,6 +35,9 @@ private[spoonbill] object Ce3StreamBackend {
         restore(IO.defer(task)).guaranteeCase(observe(exited)).attempt *> restore(IO.defer(answer))
       }
 
+    def observeFailure[A](task: IO[A])(record: Throwable => Unit): IO[A] =
+      task.onError { case error => IO(record(error)) }
+
     def handoff[A](create: => IO[A])(commit: A => Unit, rollback: A => IO[Unit]): IO[Unit] =
       IO.uncancelable { _ =>
         // The creator keeps its own cancellation semantics. Carry failure

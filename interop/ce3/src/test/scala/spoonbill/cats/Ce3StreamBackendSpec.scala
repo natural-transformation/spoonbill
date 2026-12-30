@@ -182,14 +182,11 @@ final class Ce3StreamBackendSpec extends AnyFlatSpec with Matchers {
   it should "keep a manual demand exclusive while its backend delays a completed answer" in {
     val held = Promise[Unit]()
     val delayed = new StreamBackend[IO](selected) {
+      export backend.{inline, handoff, observeFailure}
       def run[A](task: => IO[Unit], answer: => IO[A])(exited: TaskExit => Unit): IO[A] =
         backend.run(task, answer)(exited).flatMap { value =>
           if (value == Some(1)) IO(held.success(())) *> IO.never[A] else IO.pure(value)
         }
-      def inline[A](task: => IO[Unit], answer: => IO[A])(exited: TaskExit => Unit): IO[A] =
-        backend.inline(task, answer)(exited)
-      def handoff[A](create: => IO[A])(commit: A => Unit, rollback: A => IO[Unit]): IO[Unit] =
-        backend.handoff(create)(commit, rollback)
     }
     val (overlap, next) = run(StreamRuntime.bind(delayed).scoped { page =>
       for {
