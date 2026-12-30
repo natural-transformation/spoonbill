@@ -1,7 +1,9 @@
 # Reviewing scoped hub credit and retirement
 
 This change builds on [PR #163](https://github.com/natural-transformation/spoonbill/pull/163)
-including the round 7 cleanup and ZIO 1 changes. Review the [routing code and tests](https://github.com/natural-transformation/spoonbill/commit/6312b41991f0de3965f77d069d02e87dc7c7ea97)
+at `d5ffe175`. The round 8 parent includes the CE3 handoff correction
+and reporter regression. The routing code is unchanged. Review the
+[routing code and tests](https://github.com/natural-transformation/spoonbill/commit/6312b41991f0de3965f77d069d02e87dc7c7ea97)
 first. The next commit contains the measurements and runners. The
 private scoped hub is the intended beneficiary. The published hub
 keeps its existing interpreter.
@@ -51,10 +53,10 @@ still have a cost.
 ## Local review
 
 Run these commands from the performance branch. Compare with its
-round 7 parent to exclude the preceding correctness changes.
+round 8 parent to exclude the preceding correctness changes.
 
 ```sh
-git diff bbbed5c7...HEAD -- modules/effect
+git diff d5ffe175...HEAD -- modules/effect
 git diff 7fdeb5be...HEAD -- docs/scoped-hub-credit-review-guide.md misc/stream-ownership-probes/hub-credit
 node scripts/check-core-purity.mjs
 nix develop --no-write-lock-file --command sbt --batch --supershell=false \
@@ -184,6 +186,27 @@ Round 5 was faster in the review's earlier Future and ZIO 2 measurements.
 That comparison includes changes in lifetime and failure handling.
 
 ## Verification
+
+The round 8 review approved the existing routing changes. The
+[executor measurements](scoped-stream-core-review-guide.md#remaining-limits)
+concern the entire scoped traversal, including acquisition and release.
+Improving hub credit alone cannot remove those sequential queue turns.
+The [public registration changes](https://github.com/natural-transformation/spoonbill/pull/167)
+remain on their own branch.
+
+On the round 8 parent, the targeted effect and adapter checks passed.
+An initial full build overlapped two other test servers and hit local
+socket bind failures in the JDBC module. All other modules passed.
+The isolated `securityJdbc/testFull` rerun passed 543 cases. Across
+the runs, 5,114 ScalaTest cases and 42 ZIO tests passed, with six
+fixture-dependent cases canceled. Core purity and package checks passed.
+
+I also checked failure delivery on a temporary combination of PRs
+#163 through #167. In 54,765 randomized pages with 40,010 injected
+failures, the probe found zero ownership mismatches. It tracked
+two limitations separately. The host interrupted a caller 55 times
+after the engine had handed off an error, and two injected failures
+never reached the engine. CE3 printed zero duplicate traces.
 
 After incorporating the round 7 changes from `bbbed5c7`, the full
 PostgreSQL-backed build passed 5,111 ScalaTest cases and 42 ZIO tests.
