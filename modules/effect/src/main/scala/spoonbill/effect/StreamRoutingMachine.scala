@@ -37,6 +37,11 @@ private[effect] object StreamRoutingMachine {
   def endControl(control: Control): Control =
     if (control.phase == Phase.Open) Control(Phase.Ended, Reader.Waiting, control.cleanupClaimed)
     else settleControl(control)
+  /** A subscriber arriving during a pending read can still take its failure.
+    * Only publication to an empty fanout leaves the error with the owner.
+    */
+  def unclaimedFailure(mode: Mode, hasLanes: Boolean): Boolean =
+    mode == Mode.Fanout && !hasLanes
   def failureCleanup(mode: Mode, phase: Phase, claimed: Boolean): Boolean =
     phase == Phase.Open && mode == Mode.Partition && !claimed
   def failControl(control: Control, mode: Mode, error: Throwable): Control =
@@ -161,7 +166,8 @@ private[effect] object StreamRoutingMachine {
   final case class Step[A](
     state: State[A],
     deliveries: Vector[Delivery[A]] = Vector.empty[Delivery[A]],
-    cleanup: Boolean = false
+    cleanup: Boolean = false,
+    unclaimed: Option[Throwable] = None
   )
 
   def add[A](state: State[A], lane: Lane): State[A] =
@@ -252,7 +258,8 @@ private[effect] object StreamRoutingMachine {
           table = state.table.finish(keepValues = state.mode == Mode.Buffered)
         ),
         state.lanes.valuesIterator.flatMap(_.pulls).map(Delivery(_, Left(error))).toVector,
-        cleanup
+        cleanup,
+        Option.when(unclaimedFailure(state.mode, state.lanes.nonEmpty))(error)
       )
     }
 

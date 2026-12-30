@@ -30,6 +30,13 @@ most one actual upstream read, including a read whose consumer has been canceled
 | `stream.sort(numRacks)(route)` | FIFO partitioning, default 128 queued values per rack; the overload `sort(numRacks, capacityPerRack)(route)` sets the bound. Demand in any rack can drive routing. A full destination fails the whole partition instead of overwriting data or blocking access to later control messages. | EOF drains accepted tails. Failure discards queued data and fails every rack. A published failure remains sticky across cancellation. |
 | `stream.buffer(duration, maxSize)` | Eager bounded producer, default 16. One batch owns its first element and starts its delay then; after the delay it atomically takes the queued suffix. A duration whose `toMillis` is nonpositive produces singleton batches. | EOF and upstream failure drain the accepted prefix, including an already-delayed batch, before EOF or the original error. Cancellation discards queued data and settles pending batches. |
 
+The public `Hub` counts subscribers when it publishes a source failure.
+With none left, it queues one report of the original error through
+`Reporter.PrintReporter`. With any subscriber present, even one between
+pulls, that subscriber can read the failure. Detaching later does not
+trigger a report. A router embedded in another owner leaves this
+reporting decision to that owner. Dispatch runs outside the monitor.
+
 A delayed batch can contain `maxSize + 1` values: its reserved first value is
 outside the queue. An in-flight value and a selected result awaiting notification
 also remain live outside the queued-data bound.

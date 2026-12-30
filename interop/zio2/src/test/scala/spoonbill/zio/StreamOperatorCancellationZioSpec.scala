@@ -141,7 +141,7 @@ final class StreamOperatorCancellationZioSpec extends AnyFlatSpec with Matchers 
              _ <- ZIO.succeed {
                     val error = firstResult.swap.toOption.get
                     error shouldBe a[java.util.concurrent.CancellationException]
-                    error.getMessage shouldBe "Shared upstream reader canceled"
+                    error.getMessage shouldBe "ZIO task interrupted"
                     secondResult.swap.toOption.get should be theSameInstanceAs error
                     replay.swap.toOption.get should be theSameInstanceAs error
                     reads.get() shouldBe 1
