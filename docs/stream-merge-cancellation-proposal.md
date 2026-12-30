@@ -354,6 +354,14 @@ reservation and open scope in one commit. A late registration fails.
    `Interrupt` command. A stop hook can finish before or after a factory.
    Neither completion proves the other.
 
+An early return while creation is still in flight stops the scope
+with the factory's cause. The opening remains reserved through the
+late deposit or rollback. The same cause reaches the scope on
+resolution, so it can recognize its own stop. If creation and handoff
+fail differently, the opening decision identifies which secondary
+cause went to the reporter. Only a worker failure carrying that
+same object can defer to the primary opening answer.
+
 ```mermaid
 stateDiagram-v2
     [*] --> Opening: reserve
@@ -756,7 +764,10 @@ an acknowledgment of worker exit.
   Preserve native interruption for the worker exit observer even if
   application recovery would handle it. In particular, ZIO adapters
   inspect the cause directly. A typed `CancellationException` remains
-  a failure. Backend wrappers must forward this observation.
+  a failure. For compound ZIO causes, the creator, rollback and
+  worker exit all select the first typed failure, otherwise the first
+  defect, before considering interruption. Backend wrappers must
+  implement this observation explicitly.
 * `run` supervises one independently stoppable consumer, pull, loop or
   opening. Install its exit observer before user code. A worker can
   cancel itself, fail before producing an answer or be rejected.

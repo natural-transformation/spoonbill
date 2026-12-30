@@ -6,6 +6,75 @@ The public baseline is `2124fe2a`. The [fixture archive](../misc/stream-ownershi
 contains the historical trials and current checks. The local runs used
 JDK 21 and Scala 3.3.9.
 
+## Round 10 review
+
+The [implementation diff](https://github.com/natural-transformation/spoonbill/compare/af118e3d416c00f91242826fb82c70538bbcff9f...995e9bf0ed4faa6f2e6c02a9ff979c1a29a2972d)
+covers two failure paths and the expanded diagnostic. The
+[guide](scoped-stream-core-review-guide.md#round-10) describes the
+independent regression tests.
+
+### One native cause, different reported errors
+
+At `af118e3d` a defect in a parallel step could reach the creator
+observer as the original error and the worker exit as an interruption.
+The scope then had two unrelated error identities. A stop followed
+by an exception inside `map` reproduced the extra report on ZIO 2.
+During use, read or close the caller could lose the exception entirely.
+The fix uses the same primary error selection for observation, worker
+exit and rollback. The tests compare the actual throwable objects.
+
+I ran the round 10 `WhoHears` fixture with all three failure shapes
+on each ZIO version. These are timed samples with different schedules.
+
+| Version | Runtime | Pages | Injections | Wrong recipients or extra reports |
+| --- | --- | ---: | ---: | ---: |
+| `af118e3d` | ZIO 1 | 591 | 336 | 181 |
+| `af118e3d` | ZIO 2 | 660 | 380 | 189 |
+| `995e9bf0` | ZIO 1 | 11,156 | 7,267 | 0 |
+| `995e9bf0` | ZIO 2 | 11,339 | 7,563 | 0 |
+
+The last two samples also counted 41 interruptions after acceptance
+and two failures lost before the engine observed them. The fixture
+classifies these separately and allows several consumers of a shared
+failure. The separate `Failures` fixture still elicited native ZIO 1
+diagnostics for dying parallel branches. These counts cover only the
+stream reporter and caller.
+
+### Distinct failures during opening
+
+With the same backend error returned at both observation points,
+disabling one observer could pass the old tests. A staged handoff
+instead returned B after creation failed with A. The caller got A,
+but the reporter got B twice. The opening decision now retains the
+exact secondary cause that it sent to the reporter. A trial that
+ignored any failed worker answer after resolution could also admit
+a stale handle. The delayed answer test rejects that behavior.
+
+A factory that returned before a detached creation finished could
+also report its own error twice. The opening now stops immediately
+with that cause and keeps its reservation for the late result.
+Returning early without an error also starts the stop hook and
+rejects the missing handoff. Both trials ended with zero reads and
+one close. The focused suites passed 1,068 cases.
+
+### Expanded native diagnostic
+
+The first attempt rethrew errors inside `recoverF`. The earlier ZIO 2
+adapter could invoke a failing handler twice, counting 1,031 converted
+errors from only 858 injections. CE3 also printed errors from the
+parallel test branch. The [revised diagnostic](../misc/stream-ownership-probes/revision-5/native/README.md)
+separates conversion from recovery, requires unique converted objects
+and keeps the CE3 failure on the supervised fiber.
+
+With 3,000 programs per adapter, 2,264 failures included 680 throws
+in `map` and 673 with a parallel sibling. There were 874 optional
+cleanup replays, zero duplicate deliveries and zero unexpected
+reporter calls. Twenty-one injections had neither a recipient nor a
+failed worker exit. All observed failed exits had a recipient in this
+run. The [ordinary delivery limit](stream-merge-cancellation-proposal.md#errors-and-cleanup)
+still applies. The executor counts for ten ready values remained
+19 rounds on each native adapter and two on Future.
+
 ## Round 9 review
 
 The [page check](../misc/stream-ownership-probes/round-8/page.sh)
@@ -43,6 +112,9 @@ report and each outward error. It records `awaitReleased()` separately.
 
 On `423a01a8`, 3,000 programs per native runtime injected 2,346
 failures, with 880 cleanup replays and zero duplicate deliveries.
+That generator returned typed failures through delayed effects and
+callbacks. The sample did not cover a ZIO defect alongside an
+interrupted sibling.
 Fifteen injections lacked both a recipient and a matching failed worker
 exit. One ZIO 1 opening had a failed worker exit without an outward
 error or report. Seeds reproduce a plan but cannot fix its schedule.
@@ -57,7 +129,7 @@ The trace was confined to the experiment.
 
 The separate round 8 `WhoHears` fixture, with its wrapper forwarding
 `observeFailure`, ran 77,590 pages on the combined build. Across
-61,296 injections it found no recipient mismatches outside the two
+61,296 typed failure injections it found no recipient mismatches outside the two
 known limits. It counted 66 interruptions after handoff and two
 failures lost before the engine observed them.
 
