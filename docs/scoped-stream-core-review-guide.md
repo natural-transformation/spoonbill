@@ -2,8 +2,8 @@
 
 ## Decision for [PR #163](https://github.com/natural-transformation/spoonbill/pull/163)
 
-Start with the [changes since the sixth review](https://github.com/natural-transformation/spoonbill/compare/4ef41177a01bc4ddddaf063aa24379a84d9b6414...62d7dc16d633c8a903ba7ff6bf27682a30d43df2)
-and the [new evidence](stream-ownership-experiments.md#round-6-review).
+Start with the [round 7 changes](https://github.com/natural-transformation/spoonbill/compare/b3f82853b1b9bbe7a546fb2d0613e3e0b2a07929...196763b29c41a9d651c684a4e3c12341d4dd05c0)
+and the [new evidence](stream-ownership-experiments.md#round-7-review).
 The [revision 7 proposal](stream-merge-cancellation-proposal.md#what-changed-in-revision-7)
 now describes the private implementation. Its [acceptance cases](stream-merge-cancellation-proposal.md#revision-7-acceptance-cases)
 also list the transport tests required before public migration.
@@ -21,6 +21,35 @@ public [pool](https://github.com/natural-transformation/spoonbill/pull/165) and 
 changes separately. Review the pool first. The hook correction alone
 prevents overlapping loans but leaves five fault-injection cases
 without a usable loan. The pool PR addresses those cases.
+
+## Round 7
+
+1. [ZIO 1 wakeup](https://github.com/natural-transformation/spoonbill/commit/43247075323a1f273bd3bee87ad0402fca8496ec).
+   In [ZioEffect](../interop/zio/src/main/scala/spoonbill/zio/ZioEffect.scala),
+   follow an answer before the ready check, between the check and listener
+   registration and after suspension. The same promise retains the first
+   answer in every case. Only the waiting fiber runs the error conversion.
+   [ZioPromiseSpec](../interop/zio/src/test/scala/spoonbill/zio/ZioPromiseSpec.scala)
+   checks queue counts without relying on elapsed time.
+2. [Root cleanup](https://github.com/natural-transformation/spoonbill/commit/196763b29c41a9d651c684a4e3c12341d4dd05c0).
+   Start with the [exit table](stream-merge-cancellation-proposal.md#errors-and-cleanup).
+   In `ScopeMachine.Outcome`, check that `callerFailure` and `hiddenCleanup`
+   cannot claim the same cause. Follow a child while the parent is live,
+   then while it drains. At the root inspect `Run.dispatch` in
+   [StreamEngine](../modules/effect/src/main/scala/spoonbill/effect/scoped/StreamEngine.scala).
+   A receipt already owns its transfer's complete outcome. Ordinary
+   withdrawal affects only the caller's share. The reporter runs outside
+   the monitor even when it throws.
+3. [StreamEngineSpec](../modules/effect/src/test/scala/spoonbill/effect/scoped/StreamEngineSpec.scala)
+   checks two failing closes and a body failure after stop. The
+   [native tests](../modules/effect/src/test/scala/spoonbill/effect/scoped/NativeStreamContract.scala)
+   withdraw a host after body failure and count only the outward result
+   and reporter in the 216 terminal cases per runtime. Calling
+   `awaitReleased()` twice must leave those counts unchanged.
+
+The [hub measurements](https://github.com/natural-transformation/spoonbill/pull/166)
+and the public `promiseF` change have separate reviews. The scoped core
+uses the synchronous registration API, `promise`.
 
 ## Round 6
 
@@ -175,6 +204,7 @@ historical checkout.
 From the checkout root, inspect the changes from the reviewed baseline.
 
 ```sh
+git diff b3f82853...HEAD -- modules/effect interop/zio
 git diff 4ef41177...HEAD -- modules/effect interop/zio
 git diff 4d94b6b4...HEAD -- modules/effect interop
 git diff 0470c6e8...HEAD -- modules/effect interop build.sbt
@@ -204,7 +234,17 @@ runs those probes against the committed head.
 
 The [round 6 runner](../misc/stream-ownership-probes/round-6/README.md)
 can also replay the supplied races, hook checks and optional socket
-trials. The focused suites below are self-contained.
+trials. The [round 7 runner](../misc/stream-ownership-probes/round-7/run.sh)
+uses the separate review fixtures to observe root errors without asking
+for release and to measure wakeups under load. From a linked worktree
+with the supplied reviews in the main checkout, run
+
+```sh
+review="$(git worktree list --porcelain | sed -n '1s/^worktree //p')/docs/pr-163-and-166-review-probes-2026-12-29-round-7"
+nix develop --no-write-lock-file --command bash misc/stream-ownership-probes/round-7/run.sh "$review"
+```
+
+The focused suites below are self-contained.
 
 ```sh
 nix develop --no-write-lock-file --command sbt --batch --supershell=false \
