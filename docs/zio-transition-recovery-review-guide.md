@@ -1,9 +1,37 @@
 # Reviewing ZIO transition recovery
 
-The [implementation and tests](https://github.com/natural-transformation/spoonbill/commit/7a672aad59d8d4aff8eaef0385e3f61e8d8091e7)
-apply directly to `main` at `2124fe2a`. The freeze predates the
+This PR applies directly to `main` at `2124fe2a`. Start with the
+[round 10 review](#round-10) if you have seen the
+[initial fix](https://github.com/natural-transformation/spoonbill/commit/7a672aad59d8d4aff8eaef0385e3f61e8d8091e7).
+The freeze predates the
 [callback registration change](https://github.com/natural-transformation/spoonbill/pull/167).
 Each change works independently.
+
+## Round 10
+
+1. Read the [recovery contract](../modules/effect/src/main/scala/spoonbill/effect/Effect.scala)
+   and the primary error selection in [ZIO 1](../interop/zio/src/main/scala/spoonbill/zio/ZioFailure.scala)
+   and [ZIO 2](../interop/zio2/src/main/scala/spoonbill/zio/ZioFailure.scala).
+   Registration, failure recovery and releasing a resource have separate
+   owners. The [private streams](https://github.com/natural-transformation/spoonbill/pull/163)
+   use the same two helper files so the PRs can land in either order.
+2. In [BrowserCoordinatorGate](../modules/spoonbill/src/main/scala/spoonbill/auth/BrowserCoordinatorGate.scala),
+   follow a read, write, cleanup or close from admission to `finished`.
+   The admitted operation runs inside the existing cancellation mask.
+   The finalizer inside that mask alone releases the turn. An operation
+   that restores interruption can exit without invoking recovery.
+   The original fiber keeps its native exit.
+3. Only a granted close can record a result in `HeldClose`. The
+   coordinator remains closing until the finalizer commits the result,
+   releases the turn and takes the waiting callbacks. Without an
+   observed result, it records one cancellation failure. Later calls
+   replay the same result. Callbacks run outside the gate monitor.
+4. [ZioCoordinatorGateSpec](../misc/zio-error-mapping-tests/ZioCoordinatorGateSpec.scala)
+   stops a loader and the owner from one supervisor. Verify the next
+   writer, the next reader with the same key, and the behavior of
+   repeated close and cleanup. The existing
+   [gate tests](../modules/spoonbill/src/test/scala/spoonbill/auth/BrowserCoordinatorGateSpec.scala)
+   also exercise queued close calls and synchronous construction failure.
 
 ## Follow a failed click
 
@@ -35,8 +63,8 @@ Each change works independently.
 | --- | --- |
 | Typed failure | Offer the first error through the configured `unliftError`. |
 | Defect without a typed failure | Offer the original throwable, including an exception in `map` or `flatMap`. |
-| Self-interruption or a join of an interrupted fiber | If the caller has no interrupter and there is no other error, offer `CancellationException`. |
-| Interruption of the running caller | Propagate the native cause, including any finalizer defect. A pending stop alone does not turn a separate failure in a masked region into interruption. |
+| Self-interruption or a join of an interrupted fiber | If no interrupter in the cause matches a pending stop of this caller and no real error is present, offer `CancellationException`. |
+| Cause naming an interrupter of the running caller | Propagate the native cause, including any finalizer defect. This takes precedence over recovery. |
 | Empty cause or handler misses the selected error | Propagate the entire native cause. |
 
 On ZIO 2 a handler matching only a later finalizer defect used to
@@ -44,8 +72,10 @@ recover even if the body failed with a different typed error. Now
 only the primary error is offered. Inspect `sandbox` in
 [ZioRecoverySpec](../misc/zio-error-mapping-tests/ZioRecoverySpec.scala)
 to see both causes after a miss. `run` and `runAsync` expose a single
-throwable. ZIO 1 now uses the same `squashWith` conversion as ZIO 2.
-This changes callers that previously matched `FiberFailure`.
+throwable. Both select the typed failure before the first defect and
+use native `squashWith` only as a fallback. This changes ZIO 1 callers
+that previously matched `FiberFailure`. `toFuture` keeps its native
+conversion and cancellation behavior.
 
 [AsyncTable](../modules/effect/src/main/scala/spoonbill/effect/AsyncTable.scala)
 still owns publication of the factory result. The public hub still
@@ -59,11 +89,13 @@ Run these commands from the PR checkout. The tests need no external
 review files or browser.
 
 ```sh
-git diff 2124fe2a...HEAD -- interop misc/zio-error-mapping-tests build.sbt modules/http
+git diff 2124fe2a...HEAD -- interop misc/zio-error-mapping-tests build.sbt modules
+git diff 638e6f57...HEAD
 nix develop --no-write-lock-file --command sbt --batch --supershell=false \
   -Dsbt.server.autostart=false \
-  'zio/testOnly spoonbill.zio.ZioRecoverySpec spoonbill.zio.ZioTransitionSpec spoonbill.zio.ZioErrorMappingSpec' \
-  'zio2/testOnly spoonbill.zio.ZioRecoverySpec spoonbill.zio.ZioTransitionSpec spoonbill.zio.ZioErrorMappingSpec spoonbill.zio.StreamOperatorCancellationZioSpec'
+  'spoonbill/testOnly spoonbill.auth.BrowserCoordinatorGate*' \
+  'zio/testOnly spoonbill.zio.ZioRecoverySpec spoonbill.zio.ZioTransitionSpec spoonbill.zio.ZioErrorMappingSpec spoonbill.auth.ZioCoordinatorGateSpec' \
+  'zio2/testOnly spoonbill.zio.ZioRecoverySpec spoonbill.zio.ZioTransitionSpec spoonbill.zio.ZioErrorMappingSpec spoonbill.auth.ZioCoordinatorGateSpec spoonbill.zio.StreamOperatorCancellationZioSpec'
 nix develop --no-write-lock-file --command bash scripts/with-test-postgres.sh \
   sbt --batch --supershell=false -Dsbt.server.autostart=false \
   'set Global / concurrentRestrictions += Tags.limit(Tags.Test, 1)' \
@@ -71,6 +103,36 @@ nix develop --no-write-lock-file --command bash scripts/with-test-postgres.sh \
 ```
 
 ## Experiments on December 30
+
+### Round 10 controls
+
+The original guard propagated any interrupted cause if this caller
+had a pending stop. In five ZIO 1 trials a protected `foreachPar`
+failed while its caller was stopped. Interrupting a sibling bypassed
+the handler and the next request timed out. Matching interrupter IDs
+fixed all five. Both adapters now preserve the application exception
+when the parallel task fails inside `map`.
+
+An ID identifies a supervisor, not an individual stop request.
+When the same supervisor interrupted the loader and the owner,
+checking IDs alone left the next request queued in all ten trials
+across ZIO 1 and 2. A repeated close also timed out in all ten.
+A direct interruptible wait could bypass recovery as well. A trial
+with guaranteed release passed all 60 ordinary follow-ups. The
+committed solution extends release to every turn and settles close
+waiters. The recovery tests also passed 660 cases over 15 repetitions
+on each adapter at one and four processors.
+
+On the [final implementation](https://github.com/natural-transformation/spoonbill/commit/594f72d55110f5256ceef8ca95ca8700befedffb)
+the 60 ordinary follow-ups and 60 repeated closes completed. Replacing
+only the gate with the version in `638e6f57` left one reader active
+and timed out replaying close on both versions. All 76 ordinary,
+guarded, route and loader rows in the page fixtures completed without
+a stalled page. The full PostgreSQL run passed 4,118 ScalaTest cases
+and 42 ZIO tests. Six storage cases were canceled for unsupported
+fixture capabilities. Purity and package checks passed.
+
+### Round 9 controls
 
 * With the two new suites and the existing mapping suite, `main`
   failed eight of 14 cases on ZIO 1 and six on ZIO 2. On each version
