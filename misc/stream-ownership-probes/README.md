@@ -1,6 +1,6 @@
 # Stream ownership experiments
 
-These are the December 28–29 review fixtures, including failed designs.
+These are the December 28–30 review fixtures, including failed designs.
 The [experiment notes](../../docs/stream-ownership-experiments.md) explain
 the observations. The trial interpreters are partial. They run outside the
 library build and use frozen models so later revisions cannot change the
@@ -20,6 +20,11 @@ Check for one caller on normal exit and one report per distinct hidden
 close failure, including when two closes fail. The [experiment notes](../../docs/stream-ownership-experiments.md#round-7-review)
 give the negative controls and busy executor timings. Wall time varies
 with load. The adapter test checks the actual queue entries.
+
+The [page check](round-8/page.sh) includes all its fixtures. From the
+repository root run `nix develop --no-write-lock-file --command bash misc/stream-ownership-probes/round-8/page.sh`.
+It counts executor rounds for a resource, an unread cursor, an empty
+stream and complete traversals. See the [budgets and optional runs](../../docs/scoped-stream-core-review-guide.md#remaining-limits).
 
 The [round 6 replay](round-6/README.md) runs the supplied admission,
 callback registration, hub and optional socket trials against the

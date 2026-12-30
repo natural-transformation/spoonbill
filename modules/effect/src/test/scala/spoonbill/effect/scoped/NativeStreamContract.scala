@@ -114,6 +114,33 @@ abstract class NativeStreamContract[F[_]](native: StreamBackend[F]) extends Tran
     for (call <- List("open", "offer", "hub")) call in opening(call)
   }
 
+  for (throws <- List(false, true))
+    s"A creator ${if (throws) "throwing" else "failing"} after the owner stops reports the original error once" in lateFailure(throws)
+
+  private def lateFailure(throws: Boolean): Unit = {
+    val reports = new ConcurrentLinkedQueue[Throwable]
+    val runtime = StreamRuntime.bind(native, e => { reports.add(e); () })
+    val owner = Promise[Scope[F]]()
+    val entered = Promise[Effect.Promise[Unit]]()
+    val error = new IllegalStateException("late creation failure")
+    val answer = f.promise[Unit] { reply => entered.success(reply); () }
+    // On ZIO an exception inside map is a defect. After the stop its cause
+    // also contains the interruption, and both observers must see the error.
+    val create = if (throws) f.map(answer)(_ => throw error) else answer
+    val resource = Resource[F, Unit](_.acquire(create)(_ => f.unit), _ => f.unit, _ => f.unit)
+    val page = f.toFuture(runtime.scoped { root =>
+      owner.success(root)
+      root.useResource(resource)(_ => f.unit)
+    })
+    val reply = Await.result(entered.future, limit)
+    val root = Await.result(owner.future, limit)
+    try Await.result(f.toFuture(root.requestStop()), limit)
+    finally reply(if (throws) Right(()) else Left(error))
+    assert(Await.result(page.failed, limit).isInstanceOf[StreamCanceled])
+    assert(root.activeChildren == 0)
+    assert(reports.asScala.toList == List(error))
+  }
+
   /**
    * The creation uses a handle of the caller's bracket, as a query uses its
    * connection. A stop must not let that bracket close during the creation.
@@ -280,6 +307,7 @@ abstract class NativeStreamContract[F[_]](native: StreamBackend[F]) extends Tran
   }
 
   private def observing(selected: Effect[F]): StreamBackend[F] = new StreamBackend[F](selected) {
+    override def observeFailure[A](task: F[A])(record: Throwable => Unit) = native.observeFailure(task)(record)
     def run[A](t: => F[Unit], a: => F[A])(cb: TaskExit => Unit) = native.run(t, a)(cb)
     def inline[A](t: => F[Unit], a: => F[A])(cb: TaskExit => Unit) = native.inline(t, a)(cb)
     def handoff[A](c: => F[A])(commit: A => Unit, rollback: A => F[Unit]) = native.handoff(c)(commit, rollback)
@@ -339,7 +367,7 @@ abstract class NativeStreamContract[F[_]](native: StreamBackend[F]) extends Tran
     // Hold the failed answer after the worker has exited but before the
     // supervisor can deliver it. Only cancellation can release this wait.
     val withheld = new StreamBackend[F](f) {
-      export native.{handoff, inline}
+      export native.{handoff, inline, observeFailure}
       def run[A](task: => F[Unit], answer: => F[A])(exited: TaskExit => Unit): F[A] =
         f.recoverF(native.run(task, answer)(exited)) {
           case e if e eq failed =>

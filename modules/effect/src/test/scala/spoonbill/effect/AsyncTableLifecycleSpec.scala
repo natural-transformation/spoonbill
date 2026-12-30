@@ -2,7 +2,7 @@ package spoonbill.effect
 
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import scala.concurrent.{Await, Future, Promise}
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import scala.util.Try
 import spoonbill.effect.AsyncTable.{AlreadyContainsKeyException, RemovedBeforePutException}
@@ -101,14 +101,74 @@ class AsyncTableLifecycleSpec extends AnyFlatSpec with Matchers {
     await(table.get("key")) shouldBe 7
   }
 
-  it should "preserve explicit put-on-absent behavior when a fill finishes after removal" in {
+  it should "keep a removed key absent when its old fill finishes" in {
     val table   = AsyncTable.unsafeCreateEmpty[Future, String, Int]
     val factory = Promise[Int]()
     val filling = table.getFill("key")(factory.future)
     await(table.remove("key"))
     factory.success(8)
     await(filling.failed) shouldBe RemovedBeforePutException("key")
-    await(table.get("key")) shouldBe 8
+    await(table.getImmediately("key")) shouldBe None
+    await(table.getFill("key")(Future.successful(9))) shouldBe 9
+  }
+
+  for (fails <- List(false, true)) {
+    it should s"keep a replacement's readers attached when an old fill exits (fails=$fails)" in {
+      val table = AsyncTable.unsafeCreateEmpty[Future, String, Int]
+      val old, fresh = Promise[Int]()
+      val first = table.getFill("key")(old.future)
+      val former = table.get("key")
+      await(table.remove("key"))
+      await(former.failed) shouldBe RemovedBeforePutException("key")
+
+      val second  = table.getFill("key")(fresh.future)
+      val joined  = table.getFill("key")(Future.successful(0))
+      val reader  = table.get("key")
+      val settled = table.settled("key")
+      if (fails) {
+        val error = new IllegalStateException("old factory")
+        old.failure(error)
+        await(first.failed) should be theSameInstanceAs error
+      } else {
+        old.success(1)
+        await(first.failed) shouldBe RemovedBeforePutException("key")
+      }
+      for (pending <- List(second, joined, reader, settled)) pending.isCompleted shouldBe false
+      fresh.success(2)
+      await(settled)
+      for (value <- List(second, joined, reader, table.get("key"))) await(value) shouldBe 2
+    }
+  }
+
+  it should "distinguish a replacement's explicit put from a conflict on the original fill" in {
+    val table = AsyncTable.unsafeCreateEmpty[Future, String, Int]
+    val old = Promise[Int]()
+    val first = table.getFill("key")(old.future)
+    await(table.remove("key"))
+    val reader = table.get("key")
+    await(table.put("key", 2))
+    old.success(1)
+    await(first.failed) shouldBe RemovedBeforePutException("key")
+    await(reader) shouldBe 2
+    await(table.get("key")) shouldBe 2
+  }
+
+  it should "finish notifying the original readers when a callback replaces the entry" in {
+    val table = AsyncTable.unsafeCreateEmpty[Future, String, Int]
+    val old, fresh = Promise[Int]()
+    val filling = table.getFill("key")(old.future)
+    val joined = table.get("key")
+    val replacement = table.get("key").flatMap { _ =>
+      await(table.remove("key"))
+      table.getFill("key")(fresh.future)
+    }(ExecutionContext.parasitic)
+    old.success(1)
+    await(filling) shouldBe 1
+    await(joined) shouldBe 1
+    replacement.isCompleted shouldBe false
+    fresh.success(2)
+    await(replacement) shouldBe 2
+    await(table.get("key")) shouldBe 2
   }
 
   it should "preserve the factory error when the factory already published that failure" in {

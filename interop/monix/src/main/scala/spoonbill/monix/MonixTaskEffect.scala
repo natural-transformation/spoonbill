@@ -69,8 +69,10 @@ class MonixTaskEffect(implicit scheduler: Scheduler) extends Effect[Task] {
   def promise[A](cb: (Either[Throwable, A] => Unit) => Unit): Task[A] =
     Task.async(cb)
 
+  // Keep the wait independent. runAsync can execute a blocking check
+  // inline, and its deadline must still be able to answer.
   def promiseF[A](cb: (Either[Throwable, A] => Unit) => Task[Unit]): Task[A] =
-    Task.asyncF(cb)
+    Task.asyncF(resume => uncancelable(cb(resume)))
 
   def flatMap[A, B](m: Task[A])(f: A => Task[B]): Task[B] =
     m.flatMap(f)

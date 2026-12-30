@@ -134,6 +134,8 @@ object Readiness {
     def inline[A](body: => Future[Unit], answer: => Future[A])(exit: TaskExit => Unit) =
       if (pause.get()) resume.future.flatMap(_ => next.inline(body, answer)(exit))
       else next.inline(body, answer)(exit)
+    def observeFailure[A](task: Future[A])(record: Throwable => Unit) =
+      next.observeFailure(task)(record)
     def handoff[A](create: => Future[A])(commit: A => Unit, rollback: A => Future[Unit]) =
       next.handoff(create)(commit, rollback)
   }

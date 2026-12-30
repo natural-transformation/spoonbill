@@ -88,15 +88,13 @@ class ZioEffect[R, E](rts: Runtime[R], liftError: Throwable => E, unliftError: E
     wait.flatMap(ZIO.fromEither(_)).mapError(liftError)
   }
 
+  // effectAsyncM runs registration in a child that an early reply or
+  // interruption can cut short. The caller owns registration through exit.
   def promiseF[A](callback: (Either[Throwable, A] => Unit) => ZIO[R, E, Unit]): ZIO[R, E, A] =
-    ZIO.effectAsyncM { register =>
-      callback { either =>
-        register {
-          either match {
-            case Left(error)  => ZIO.fail(liftError(error))
-            case Right(value) => ZIO.succeed(value)
-          }
-        }
+    ZIO.uninterruptibleMask { restore =>
+      ZIO.effectSuspendTotal {
+        val answer = Promise[Either[Throwable, A]]()
+        delayAsync(callback(result => { answer.trySuccess(result); () })).flatMap(_ => restore(awaitAnswer(answer)))
       }
     }
 

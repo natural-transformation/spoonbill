@@ -435,7 +435,7 @@ lazy val ce2 = project
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "remote-state-manager-tests",
     libraryDependencies += "org.typelevel" %% "cats-effect" % ce2Version
   )
-  .dependsOn(effect, spoonbill % "test->compile")
+  .dependsOn(effect % "compile->compile;test->test", spoonbill % "test->compile")
 
 lazy val ce3 = project
   .in(interop / "ce3")
@@ -462,7 +462,7 @@ lazy val monix = project
       "io.monix" %% "monix-execution" % monixVersion
     )
   )
-  .dependsOn(effect, spoonbill % "test->compile")
+  .dependsOn(effect % "compile->compile;test->test", spoonbill % "test->compile")
 
 lazy val zio = project
   .in(interop / "zio")

@@ -1,6 +1,6 @@
 package spoonbill.zio
 
-import _root_.zio.{Fiber, FiberRef, Promise, Ref, Runtime, Task, UIO, ZIO}
+import _root_.zio.{Exit, Fiber, FiberRef, Promise, Ref, Runtime, Task, UIO, ZIO, ZScope}
 import _root_.zio.clock.Clock
 import _root_.zio.duration.Duration
 import java.util.concurrent.atomic.AtomicInteger
@@ -14,6 +14,24 @@ final class Zio1StreamBackendSpec extends AnyFlatSpec with Matchers {
   private val selected = taskEffectInstance(Runtime.default)
   private val backend = Zio1StreamBackend[Any](selected)
   private def run[A](body: Task[A]): A = Await.result(selected.toFuture(body), 10.seconds)
+
+  for (closedFirst <- List(false, true)) {
+    "The worker scope" should s"deliver its own defect or its task result once (closedFirst=$closedFirst)" in {
+      val error = new IllegalStateException("worker ended without returning a task exit")
+      type WorkerExit = Exit[Nothing, Exit[Throwable, Unit]]
+      val exits: List[WorkerExit] = List(Exit.die(error), Exit.succeed(Exit.fail(error)), Exit.succeed(Exit.unit))
+      for (exit <- exits) {
+        val seen = new java.util.concurrent.ConcurrentLinkedQueue[Exit[Throwable, Unit]]()
+        run(for {
+          open <- ZScope.make[WorkerExit]
+          watch = Zio1StreamBackend.watch(open.scope)(outcome => { seen.add(outcome); () })
+          _ <- if (closedFirst) open.close(exit) *> watch else watch *> open.close(exit)
+          _ <- open.close(Exit.succeed(Exit.unit))
+        } yield ())
+        seen.toArray.toList shouldBe List(exit.flatten)
+      }
+    }
+  }
 
   "The ZIO 1 backend" should "report self-interruption, defects and errors that produce no answer" in {
     def observe(task: => Task[Unit]): TaskExit = {
@@ -67,6 +85,56 @@ final class Zio1StreamBackendSpec extends AnyFlatSpec with Matchers {
     val transfer = backend.handoff(create)(_ => throw error, n => ZIO.succeed(rolledBack.set(n)))
     run(transfer.uninterruptible.either) shouldBe Left(error)
     rolledBack.get() shouldBe 7
+  }
+
+  it should "keep a creator's native interruption distinct from a typed cancellation error" in {
+    val reports = new java.util.concurrent.ConcurrentLinkedQueue[Throwable]()
+    val host = Runtime.default.withReportFailure(cause => cause.dieOption.foreach(e => { reports.add(e); () }))
+    val effect = taskEffectInstance(host)
+    val runtime = StreamRuntime.bind(Zio1StreamBackend[Any](effect), e => { reports.add(e); () })
+    def create(task: Task[Unit]): Throwable = {
+      val resource = Resource[Task, Unit](_.acquire(task)(_ => ZIO.unit), _ => ZIO.unit, _ => ZIO.unit)
+      val result = runtime.scoped(_.useResource(resource)(_ => ZIO.unit)).either
+      Await.result(effect.toFuture(result), 10.seconds).left.toOption.get
+    }
+    val error = new java.util.concurrent.CancellationException("application")
+    create(ZIO.interrupt) shouldBe a[StreamCanceled]
+    create(ZIO.fail(error)) should be theSameInstanceAs error
+    create(ZIO.die(error)) should be theSameInstanceAs error
+    reports.isEmpty shouldBe true
+  }
+
+  it should "preserve the typed failure when a finalizer also dies" in {
+    val failure = new IllegalStateException("application")
+    val cleanup = new IllegalStateException("finalizer")
+    val observed = new java.util.concurrent.ConcurrentLinkedQueue[Throwable]()
+    val task = backend.observeFailure(ZIO.fail(failure).ensuring(ZIO.die(cleanup)))(e => { observed.add(e); () })
+    val answer = Signal[TaskExit]()
+    val exit = run(backend.run(task, ZIO.fromFuture(_ => answer.future))(e => { answer.success(e); () }))
+    exit shouldBe TaskExit.Failed(failure)
+    observed.toArray.toList shouldBe List(failure)
+  }
+
+  it should "deliver the same defect once when a parallel sibling is interrupted" in {
+    val reports = new java.util.concurrent.ConcurrentLinkedQueue[Throwable]()
+    val runtime = StreamRuntime.bind(backend, e => { reports.add(e); () })
+    val error = new IllegalStateException("parallel")
+    val parallel: Task[Unit] = Promise.make[Nothing, Unit].flatMap { started =>
+      val fails: Task[Unit] = started.await.map(_ => throw error)
+      fails.zipPar(started.succeed(()) *> ZIO.never.interruptible).unit
+    }
+    def page(create: Task[Unit], use: Task[Unit], close: Task[Unit]): Throwable = {
+      val resource = Resource[Task, Unit](_.acquire(create)(_ => ZIO.unit), _ => ZIO.unit, _ => close)
+      run(runtime.scoped(_.useResource(resource)(_ => use)).either).left.toOption.get
+    }
+    page(parallel, ZIO.unit, ZIO.unit) should be theSameInstanceAs error
+    page(ZIO.unit, parallel, ZIO.unit) should be theSameInstanceAs error
+    page(ZIO.unit, ZIO.unit, parallel) should be theSameInstanceAs error
+    reports.isEmpty shouldBe true
+    // The failed commit retains the rollback defect as a suppressed error.
+    val commit = new IllegalStateException("commit")
+    run(backend.handoff(ZIO.succeed(7))(_ => throw commit, _ => parallel).either) shouldBe Left(commit)
+    commit.getSuppressed.toList shouldBe List(error)
   }
 
   private given StreamRuntime[Task] = StreamRuntime.bind(backend)

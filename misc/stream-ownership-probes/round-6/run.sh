@@ -7,12 +7,21 @@ source "$here/../common.sh"
 base=$(git -C "$repo" rev-parse HEAD)
 prepare effect ce3 zio zio2
 echo "Reviewing $base"
+# The original fixture wraps a backend from before observeFailure existed.
+# Adapt only the temporary copy, leaving the supplied review intact.
+hub="$probes/HubPrograms.scala"
+if ! grep -q 'def observeFailure' "$hub"; then
+  awk '/def handoff\[A\]/ {
+    print "        def observeFailure[A](task: F[A])(record: Throwable => Unit) = native.observeFailure(task)(record)"
+  } { print }' "$hub" > "$work/HubPrograms.scala"
+  hub="$work/HubPrograms.scala"
+fi
 ops=scoped,useResource,use,foreach,open,offer,transfer,receipt,hub,queue,using,merge,session
 for module in effect ce3 zio zio2; do
   extra=()
   if [[ $module == effect ]]; then extra+=("$probes/Evidence.scala" "$probes/HooksNew.scala"); fi
   compile "$module" "$module" "" "$probes/hosts/$module.scala" \
-    "$probes"/{Host,StartStop,Order,LateRegistration,HubPrograms,Sockets}.scala "${extra[@]}"
+    "$probes"/{Host,StartStop,Order,LateRegistration,Sockets}.scala "$hub" "${extra[@]}"
   check_case() {
     local main=$1
     shift

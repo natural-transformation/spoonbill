@@ -8,9 +8,11 @@ private[spoonbill] object OpeningMachine {
   import ScopeMachine.{Abnormal, Cause, Exit, Id, Event as ScopeEvent}
 
   enum State {
-    case Ready, Creating, Held, Done
+    case Ready, Creating, Held
     case RolledBack(why: Abnormal, cleanup: Option[Cause])
     case ReturnedEarly(why: Abnormal)
+    // The failed worker can still return this secondary error to its caller.
+    case Done(reported: Option[Cause])
   }
   enum Event {
     case Begin
@@ -20,6 +22,7 @@ private[spoonbill] object OpeningMachine {
   }
   enum Command {
     case Create, Refuse, Hold, Wait, Ignore
+    case Stop(why: Abnormal)
     case Resolve(event: ScopeEvent, secondary: Option[Cause])
   }
 
@@ -36,7 +39,8 @@ private[spoonbill] object OpeningMachine {
       case Exit.Canceled    => Exit.Canceled
       case why: Exit.Failed => why
     }
-    def resolve(result: ScopeEvent): Decision = (Done, Resolve(result, None))
+    def resolve(result: ScopeEvent, other: Option[Cause] = None): Decision =
+      (Done(other), Resolve(result, other))
 
     // The creation and factory can fail independently. Preserve the first
     // cause and the rollback result without reporting a propagated error.
@@ -45,7 +49,7 @@ private[spoonbill] object OpeningMachine {
         case Exit.Failed(c) if last != first && !cleanup.contains(c) => Some(c)
         case _ => None
       }
-      (Done, Resolve(ScopeEvent.Aborted(id, first, cleanup), other))
+      resolve(ScopeEvent.Aborted(id, first, cleanup), other)
     }
 
     (state, event) match {
@@ -58,9 +62,11 @@ private[spoonbill] object OpeningMachine {
       case (Held, Returned(Exit.Completed)) => resolve(ScopeEvent.Acquired(id))
       case (Held, Returned(exit)) => resolve(ScopeEvent.RejectedHandle(id, failure(exit)))
 
-      // A detached create can finish after the factory returned. Retain the
-      // reservation, refuse publication, and still account for that handle.
-      case (Creating, Returned(exit)) => (ReturnedEarly(failure(exit)), Wait)
+      // Stop with the factory's cause now so the setup hook can wake a
+      // detached creator. Keep its reservation through deposit or rollback.
+      case (Creating, Returned(exit)) =>
+        val why = failure(exit)
+        (ReturnedEarly(why), Stop(why))
       case (ReturnedEarly(why), Deposited) => resolve(ScopeEvent.RejectedHandle(id, why))
       case (ReturnedEarly(why), Failed(error, rollback)) => abort(why, rollback, error)
       case _ => (state, Ignore)
