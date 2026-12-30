@@ -696,6 +696,9 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       val healthy = new f.Scope(views, f.fresh("healthy"))
       f.acquire.run()
       f.acquire.run()
+      // Both offers are delivered asynchronously. Finish the healthy handoff
+      // before advancing the clock beyond the acquisition deadline.
+      val healthyView = healthy.view
       val manager = bad.view.cell.attachedManager
       val drain = manager.componentEdits.get
       val stopped = Promise[Throwable]()
@@ -730,7 +733,7 @@ final class RemoteOwnershipSpec extends AnyFlatSpec with Matchers {
       f.release.run()
       f.writes.commands shouldBe Vector(Release(bad.view.cell.owner, Discard))
       resume.success(Changed(2))
-      healthy.view.live shouldBe true
+      healthyView.live shouldBe true
       f.lease.current shouldBe Some(f.epoch)
       bad.finish()
       healthy.finish()
