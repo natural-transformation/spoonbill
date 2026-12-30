@@ -10,6 +10,10 @@
 
 ### Fixes
 
+- **Java inputs could silently lose bytes.** `JavaIO.fromInputStream` now
+  waits for data on the effect's blocking executor, returns short reads
+  immediately and ends only when the input reports EOF. The chunk size
+  must be positive. See the [input tests](docs/java-input-review-guide.md).
 - **A throwing Future hook could block later sign-in checks.** A
   continuation check can still reject the application operation.
   The browser coordinator now releases the granted turn and wakes
