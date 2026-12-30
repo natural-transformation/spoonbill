@@ -1,17 +1,17 @@
 package spoonbill.effect
 
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
-import org.scalatest.freespec.AnyFreeSpec
-import scala.concurrent.{Await, ExecutionContext, Future, Promise}
-import scala.concurrent.duration.*
+import scala.concurrent.{ExecutionContext, Future, Promise}
 import spoonbill.effect.scoped.{StreamBackend, TaskExit}
 
 /** Use the native worker harness for its two separate signals. The controller
   * requests interruption and the worker announces actual exit after finalizers.
   */
-abstract class PromiseFContract[F[_]](native: StreamBackend[F]) extends AnyFreeSpec {
+abstract class PromiseFContract[F[_]](native: StreamBackend[F]) extends RegistrationContract[F](native.effect) {
   private given f: Effect[F] = native.effect
-  private def await[A](future: Future[A]): A = Await.result(future, 5.seconds)
+  // Leave the compute worker available to receive the deadline even on
+  // a runtime configured with one processor.
+  protected final def blockingCheck(body: => Unit): F[Unit] = f.blocking(body)(ExecutionContext.global)
   private def run[A](task: F[A]): A = await(f.toFuture(task))
   private def until(gate: Promise[Unit]): F[Unit] =
     f.promise(cb => gate.future.onComplete(t => cb(t.toEither))(ExecutionContext.parasitic))

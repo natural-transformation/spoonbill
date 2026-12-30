@@ -72,7 +72,7 @@ class Zio2Effect[R, E](rts: Runtime[R], liftError: Throwable => E, unliftError: 
     ZIO.uninterruptibleMask { restore =>
       ZIO.suspendSucceed {
         val answer = Promise[Either[Throwable, A]]()
-        callback(result => { answer.trySuccess(result); () }).flatMap { _ =>
+        delayAsync(callback(result => { answer.trySuccess(result); () })).flatMap { _ =>
           restore(promise[A](resume => answer.future.foreach(resume)(ExecutionContext.parasitic)))
         }
       }

@@ -94,7 +94,7 @@ class ZioEffect[R, E](rts: Runtime[R], liftError: Throwable => E, unliftError: E
     ZIO.uninterruptibleMask { restore =>
       ZIO.effectSuspendTotal {
         val answer = Promise[Either[Throwable, A]]()
-        callback(result => { answer.trySuccess(result); () }).flatMap(_ => restore(awaitAnswer(answer)))
+        delayAsync(callback(result => { answer.trySuccess(result); () })).flatMap(_ => restore(awaitAnswer(answer)))
       }
     }
 

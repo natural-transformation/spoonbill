@@ -49,6 +49,12 @@ class ZioErrorMappingSpec extends AnyFlatSpec {
     assert(zioEffect.run(raisedAgain.either) == Right(Left(original)))
   }
 
+  it should "lift a throw while constructing promiseF registration into the application error channel" in {
+    val original = MyError.UserNotFound(7)
+    val task = zioEffect.promiseF[Int](_ => throw MyErrorException(original))
+    assert(zioEffect.run(task.either) == Right(Left(original)))
+  }
+
   it should "register on the caller's masked fiber and lift the original callback error" in {
     val original = MyError.UserNotFound(7)
     val task = ZIO.fiberId.flatMap { caller =>
