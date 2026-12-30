@@ -10,7 +10,11 @@ import scala.util.Random
 /** Race an explicit stop against a traversal that may fail. Keep the
   * worker's exit separate from the failure the caller or reporter saw.
   */
-private[scoped] final class Diagnostic[F[_]](backend: StreamBackend[F]) extends NativeGenerator[F](backend.effect) {
+private[scoped] final class Diagnostic[F[_]](backend: StreamBackend[F], parallel: Throwable => F[Unit])
+    extends NativeGenerator[F](backend.effect) {
+  private enum Injection { case Typed, MapThrow, ParallelThrow }
+  private val typedOnly = sys.env.get("TYPED_ONLY").contains("1")
+  private var mapThrows, parallelThrows = 0L
   private var handles, stopped, injected, withoutExit, withExit, duplicates, replayed, delayed, untrackedReports = 0L
   private val pending = mutable.Queue.empty[(Deadline, () => Unit)]
 
@@ -35,7 +39,8 @@ private[scoped] final class Diagnostic[F[_]](backend: StreamBackend[F]) extends 
     }
     println(s"$name firstSeed=$first programs=$count handles=$handles stopped=$stopped injected=$injected " +
       s"unmatchedWithoutFailedExit=$withoutExit unmatchedWithFailedExit=$withExit duplicates=$duplicates " +
-      s"replayed=$replayed delayed=$delayed untrackedReports=$untrackedReports")
+      s"replayed=$replayed delayed=$delayed untrackedReports=$untrackedReports " +
+      s"mapThrows=$mapThrows parallelThrows=$parallelThrows")
   }
 
   private def check(seed: Long): Unit = {
@@ -60,7 +65,30 @@ private[scoped] final class Diagnostic[F[_]](backend: StreamBackend[F]) extends 
     }
     val runtime = StreamRuntime.bind(observed, e => { reports.add(e); () })
     val random = new Random(seed)
-    val ledger = new Ledger(random, failing = true)
+    // Keep the generator's choices and error identities. Change only how
+    // a simulated operation returns its failure to the stream interpreter.
+    val mode = if (typedOnly) Injection.Typed else Injection.fromOrdinal(Math.floorMod(seed, 3L).toInt)
+    val converted = new ConcurrentLinkedQueue[Throwable]()
+    val ledger = new Ledger(random, failing = true) {
+      override def answer[A](value: => A): F[A] = {
+        val result = super.answer(value)
+        if (mode == Injection.Typed) result
+        else {
+          // Keep the new throw outside recovery, even when running against
+          // an older adapter that can call a failing handler a second time.
+          val attempt = F.recover(F.map(result)(v => Right(v): Either[Throwable, A])) {
+            case error if thrown.contains(error) => Left(error)
+          }
+          F.flatMap(attempt) {
+            case Right(value) => F.pure(value)
+            case Left(error) =>
+              converted.add(error)
+              if (mode == Injection.MapThrow) F.map(F.unit)(_ => throw error)
+              else F.map(parallel(error))(_ => throw new AssertionError("parallel injection succeeded"))
+          }
+        }
+      }
+    }
     val things = mutable.ListBuffer.empty[Thing]
     val (plan, expected, _) = program(1 + random.nextInt(4), random, ledger, things)
     val offered = random.nextInt(5) == 0
@@ -108,6 +136,12 @@ private[scoped] final class Diagnostic[F[_]](backend: StreamBackend[F]) extends 
     // also catches duplicates that had not arrived at scope completion.
     pending.enqueue((50.millis.fromNow, () => {
       val thrown = ledger.thrown.asScala.toList
+      require(converted.asScala.toSet.size == converted.size(), s"seed=$seed reissued an error twice")
+      mode match {
+        case Injection.Typed         => ()
+        case Injection.MapThrow      => mapThrows += converted.size()
+        case Injection.ParallelThrow => parallelThrows += converted.size()
+      }
       untrackedReports += reports.asScala.count(r => !thrown.exists(_ eq r))
       for (e <- thrown) {
         injected += 1
@@ -121,7 +155,8 @@ private[scoped] final class Diagnostic[F[_]](backend: StreamBackend[F]) extends 
         if (times != 1 && sys.env.contains("SHOW")) {
           val direct = answer.failed.toOption.exists(_ eq e)
           val retained = cleanup.exists(_ eq e)
-          println(s"seed=$seed linked=$linked offered=$offered stage=${e.getMessage} failedExit=$reached " +
+          val shape = if (converted.contains(e)) mode else Injection.Typed
+          println(s"seed=$seed linked=$linked offered=$offered shape=$shape stage=${e.getMessage} failedExit=$reached " +
             s"result=$direct cleanup=$retained reports=${reports.asScala.count(_ eq e)}")
         }
       }
