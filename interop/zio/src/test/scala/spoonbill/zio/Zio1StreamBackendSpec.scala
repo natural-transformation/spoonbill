@@ -1,6 +1,6 @@
 package spoonbill.zio
 
-import _root_.zio.{Fiber, FiberRef, Promise, Ref, Runtime, Task, UIO, ZIO}
+import _root_.zio.{Exit, Fiber, FiberRef, Promise, Ref, Runtime, Task, UIO, ZIO, ZScope}
 import _root_.zio.clock.Clock
 import _root_.zio.duration.Duration
 import java.util.concurrent.atomic.AtomicInteger
@@ -14,6 +14,24 @@ final class Zio1StreamBackendSpec extends AnyFlatSpec with Matchers {
   private val selected = taskEffectInstance(Runtime.default)
   private val backend = Zio1StreamBackend[Any](selected)
   private def run[A](body: Task[A]): A = Await.result(selected.toFuture(body), 10.seconds)
+
+  for (closedFirst <- List(false, true)) {
+    "The worker scope" should s"deliver its own defect or its task result once (closedFirst=$closedFirst)" in {
+      val error = new IllegalStateException("worker ended without returning a task exit")
+      type WorkerExit = Exit[Nothing, Exit[Throwable, Unit]]
+      val exits: List[WorkerExit] = List(Exit.die(error), Exit.succeed(Exit.fail(error)), Exit.succeed(Exit.unit))
+      for (exit <- exits) {
+        val seen = new java.util.concurrent.ConcurrentLinkedQueue[Exit[Throwable, Unit]]()
+        run(for {
+          open <- ZScope.make[WorkerExit]
+          watch = Zio1StreamBackend.watch(open.scope)(outcome => { seen.add(outcome); () })
+          _ <- if (closedFirst) open.close(exit) *> watch else watch *> open.close(exit)
+          _ <- open.close(Exit.succeed(Exit.unit))
+        } yield ())
+        seen.toArray.toList shouldBe List(exit.flatten)
+      }
+    }
+  }
 
   "The ZIO 1 backend" should "report self-interruption, defects and errors that produce no answer" in {
     def observe(task: => Task[Unit]): TaskExit = {
