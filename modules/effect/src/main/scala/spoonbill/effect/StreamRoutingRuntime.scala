@@ -20,7 +20,8 @@ private[effect] abstract class StreamRoutingRuntime[F[_], A](
   mode: StreamRoutingMachine.Mode,
   capacity: Int,
   fixed: Vector[StreamRoutingMachine.Lane],
-  route: Option[A => Int]
+  route: Option[A => Int],
+  onUnclaimedFailure: Option[Throwable => Unit]
 )(using F: Effect[F]) {
   import StreamRoutingMachine.*
   require(capacity > 0, "Stream buffer capacity must be positive")
@@ -204,6 +205,10 @@ private[effect] abstract class StreamRoutingRuntime[F[_], A](
     if (cleanup) moveDispatch(pauseDispatch)
     if (open) {
       val outcome = failed(error)
+      // Decide from membership at publication. Only the public Hub installs
+      // this fallback. Other router owners can observe the terminal result.
+      if (unclaimedFailure(mode, storage.lanes.nonEmpty))
+        onUnclaimedFailure.foreach(notify => commands.append(() => notify(error)))
       storage.lanes.valuesIterator.foreach { data =>
         if (mode != Mode.Buffered) discardValues(data)
         completePulls(data, outcome)
@@ -386,10 +391,12 @@ private[effect] object StreamRoutingRuntime {
     mode: Mode,
     capacity: Int,
     fixed: Vector[Lane] = Vector.empty,
-    route: Option[A => Int] = None
+    route: Option[A => Int] = None,
+    onUnclaimedFailure: Option[Throwable => Unit] = None
   )(using F: Effect[F]): StreamRoutingRuntime[F, A] = F match {
-    case future: Effect.BuiltinFutureEffect => new CallbackPump(upstream, mode, capacity, fixed, route)(using future)
-    case _                                  => new ReaderFiber(upstream, mode, capacity, fixed, route)
+    case future: Effect.BuiltinFutureEffect =>
+      new CallbackPump(upstream, mode, capacity, fixed, route, onUnclaimedFailure)(using future)
+    case _ => new ReaderFiber(upstream, mode, capacity, fixed, route, onUnclaimedFailure)
   }
 
   /**
@@ -402,9 +409,10 @@ private[effect] object StreamRoutingRuntime {
     mode: Mode,
     capacity: Int,
     fixed: Vector[Lane],
-    route: Option[A => Int]
+    route: Option[A => Int],
+    onUnclaimedFailure: Option[Throwable => Unit]
   )(using F: Effect.BuiltinFutureEffect)
-      extends StreamRoutingRuntime[Future, A](upstream, mode, capacity, fixed, route) {
+      extends StreamRoutingRuntime[Future, A](upstream, mode, capacity, fixed, route, onUnclaimedFailure) {
     protected type Pull    = Promise[Option[A]]
     protected type Outcome = Try[Option[A]]
     protected def succeeded(value: Option[A]): Try[Option[A]]                     = Success(value)
@@ -475,9 +483,10 @@ private[effect] object StreamRoutingRuntime {
     mode: Mode,
     capacity: Int,
     fixed: Vector[Lane],
-    route: Option[A => Int]
+    route: Option[A => Int],
+    onUnclaimedFailure: Option[Throwable => Unit]
   )(using F: Effect[F])
-      extends StreamRoutingRuntime[F, A](upstream, mode, capacity, fixed, route) {
+      extends StreamRoutingRuntime[F, A](upstream, mode, capacity, fixed, route, onUnclaimedFailure) {
     protected type Pull    = Effect.Promise[Option[A]]
     protected type Outcome = Either[Throwable, Option[A]]
     protected def succeeded(value: Option[A]): Either[Throwable, Option[A]]                            = Right(value)
