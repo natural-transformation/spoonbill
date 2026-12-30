@@ -70,8 +70,23 @@ class ZioEffect[R, E](rts: Runtime[R], liftError: Throwable => E, unliftError: E
           try rts.platform.reportFailure(_root_.zio.Cause.die(error))
           catch { case NonFatal(_) => () }
       }
-      ZIO.fromPromiseScala(answer).flatMap(ZIO.fromEither(_)).mapError(liftError)
+      awaitAnswer(answer)
     }
+
+  // The user's registration has returned. A pending answer only needs to
+  // enqueue the fiber. Scheduling a Future callback on the ZIO executor
+  // first would put the same wait at the back of a busy queue twice.
+  private def awaitAnswer[A](answer: Promise[Either[Throwable, A]]): IO[E, A] = {
+    val future = answer.future
+    val wait: Task[Either[Throwable, A]] = future.value match {
+      case Some(result) => Task.fromTry(result)
+      case None => ZIO.effectAsync { resume =>
+        future.onComplete(result => resume(Task.fromTry(result)))(ExecutionContext.parasitic)
+      }
+    }
+    // Keep application error conversion on the waiting fiber.
+    wait.flatMap(ZIO.fromEither(_)).mapError(liftError)
+  }
 
   def promiseF[A](callback: (Either[Throwable, A] => Unit) => ZIO[R, E, Unit]): ZIO[R, E, A] =
     ZIO.effectAsyncM { register =>
