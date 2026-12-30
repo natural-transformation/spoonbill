@@ -24,8 +24,6 @@ import scala.util.Try
 class Zio2Effect[R, E](rts: Runtime[R], liftError: Throwable => E, unliftError: E => Throwable)
     extends Effect[ZIO[R, E, *]] {
 
-  private val unliftErrorP: PartialFunction[E, Throwable] = { case x => unliftError(x) }
-
   def pure[A](value: A): ZIO[R, E, A] =
     ZIO.succeed(value)
 
@@ -85,11 +83,26 @@ class Zio2Effect[R, E](rts: Runtime[R], liftError: Throwable => E, unliftError: 
     m.map(f)
 
   def recover[A, AA >: A](m: ZIO[R, E, A])(f: PartialFunction[Throwable, AA]): ZIO[R, E, AA] =
-    m.catchSome(unliftErrorP.andThen(f).andThen(result => ZIO.succeed(result)))
-      .catchSomeDefect(f.andThen(result => ZIO.succeed(result)))
+    recoverF[A, AA](m)(f.andThen(result => ZIO.succeed(result)))
 
+  // The component queue runs on one fiber. Recover the failed turn once, even
+  // if it died inside map or joined an interrupted child. Keep an unmatched
+  // native cause intact and let failures of the handler escape this catch.
   def recoverF[A, AA >: A](m: ZIO[R, E, A])(f: PartialFunction[Throwable, ZIO[R, E, AA]]): ZIO[R, E, AA] =
-    m.catchSome(unliftErrorP.andThen(f).andThen(result => result)).catchSomeDefect(f)
+    m.catchAllCause { cause =>
+      def propagate = ZIO.refailCause(cause)
+      def handle(error: Throwable) = f.applyOrElse(error, (_: Throwable) => propagate)
+      def primaryOr(fallback: => ZIO[R, E, AA]) =
+        cause.failureOption.map(unliftError).orElse(cause.dieOption).fold(fallback)(handle)
+
+      if (!cause.isInterrupted) primaryOr(propagate)
+      else ZIO.descriptorWith { fiber =>
+        // A restored wait can be interrupted under a mask. Even if its
+        // finalizer also died, cancellation of this fiber belongs to its owner.
+        if (fiber.interrupters.nonEmpty) propagate
+        else primaryOr(handle(new java.util.concurrent.CancellationException("ZIO task interrupted")))
+      }
+    }
 
   def start[A](task: => ZIO[R, E, A])(implicit ec: ExecutionContext): ZIO[R, E, Effect.Fiber[ZIO[R, E, *], A]] =
     ZIO

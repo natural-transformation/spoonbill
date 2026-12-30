@@ -26,7 +26,7 @@ final class HttpResponseFramingSpec extends AnyFlatSpec with Matchers {
       val response = Response[Stream[Write, Array[Byte]]](Response.Status.Ok, body, Nil, Some(2L))
       val transfer = new Http11[Array[Byte]].renderResponse(response).flatMap { output =>
         // As in HttpServer, recovery must see the failure to cancel a live source.
-        // On ZIO 1 a defect thrown inside map bypasses this handler and either.
+        // A native ZIO defect would bypass either without this recovery.
         effect.recoverF(output.foreach(bytes => effect.delay(sentBytes.write(bytes)))) {
           case error => output.cancel().flatMap(_ => effect.fail[Unit](error))
         }

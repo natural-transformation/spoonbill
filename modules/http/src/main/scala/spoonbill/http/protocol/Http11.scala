@@ -486,8 +486,8 @@ class Http11[B: BytesLike](
         case Step.Refuse => F.fail(new ResponseLengthError("Response body exceeds Content-Length"))
         case Step.End => F.none
         case Step.Pull =>
-          // Fail through the effect. With ZIO 1 a throw inside map is a defect,
-          // which the recovery of the server does not see.
+          // Keep framing failures in the typed error channel. A throw inside
+          // map would be a defect for native ZIO callers of this stream.
           F.delayAsync(source.pull()).flatMap {
             case None =>
               stage.modify(ResponseFramingMachine.eof) match {
