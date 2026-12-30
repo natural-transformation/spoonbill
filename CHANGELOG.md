@@ -117,6 +117,10 @@
   returned effect is single-use. Rerunning it fails before opening the file.
   To restart a transfer, wait for the previous writer to finish and supply
   a fresh stream. See the [retry examples](docs/file-write-review-guide.md#retry-a-transfer).
+- **An interrupted download could leave a file open on ZIO HTTP.**
+  When a streamed HTTP response fails or the client disconnects during
+  transmission, the adapter now cancels its source. See the
+  [response cleanup tests](docs/zio-http-response-review-guide.md).
 
 ## 16.0.0 — 2026-12-26
 
