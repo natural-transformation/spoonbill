@@ -1,6 +1,6 @@
 package spoonbill.auth
 
-import _root_.zio.{Exit, Promise, Runtime, Task, ZIO}
+import _root_.zio.{Exit, Fiber, Promise, Runtime, Task, ZIO}
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.flatspec.AnyFlatSpec
@@ -62,16 +62,37 @@ final class ZioCoordinatorGateSpec extends AnyFlatSpec {
       }
     }
 
-    "The close turn" should s"settle once and replay cancellation after $end" in {
-      val gate = new BrowserCoordinatorGate[Task](2)
-      val calls = new AtomicInteger
-      def count = effect.delay { calls.incrementAndGet(); () }
-      interrupt(end)(work => gate.close(count *> work))
-      val replay = run(gate.close(count).either)
-      assert(replay.left.exists(_.isInstanceOf[CancellationException]))
-      assert(run(gate.cleanup(count).either) == replay)
-      assert(run(gate.close(count).either) == replay)
-      assert(calls.get() == 1)
+    for (priorFailed <- List(false, true)) {
+      "The close turn" should s"share cancellation after $end (prior turn failed=$priorFailed)" in {
+        val gate = new BrowserCoordinatorGate[Task](2)
+        val calls = new AtomicInteger
+        def count = effect.delay { calls.incrementAndGet(); () }
+        // An earlier turn must leave no result behind for the close.
+        if (priorFailed) {
+          val error = new IllegalStateException("earlier turn")
+          assert(run(gate(ZIO.fail(error)).either) == Left(error))
+        } else assert(run(gate(ZIO.succeed(7))) == 7)
+
+        val joined = scala.concurrent.Promise[Either[Throwable, Unit]]()
+        interrupt(end) { work =>
+          gate.close {
+            for {
+              _ <- count
+              started <- Promise.make[Nothing, Unit]
+              waiter <- (started.succeed(()) *> gate.close(count).either.map(joined.success)).forkDaemon
+              // Let the joiner start and park on the close before the owner can be interrupted.
+              _ <- started.await
+              _ <- waiter.status.repeatUntil(s => s.isDone || s.isInstanceOf[Fiber.Status.Suspended])
+              _ <- work
+            } yield ()
+          }
+        }
+        val replay = run(gate.close(count).either)
+        assert(replay.left.exists(_.isInstanceOf[CancellationException]))
+        assert(Await.result(joined.future, 5.seconds) == replay)
+        assert(run(gate.cleanup(count).either) == replay)
+        assert(calls.get() == 1)
+      }
     }
   }
 
