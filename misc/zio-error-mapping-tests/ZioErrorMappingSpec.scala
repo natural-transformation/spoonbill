@@ -48,4 +48,21 @@ class ZioErrorMappingSpec extends AnyFlatSpec {
     val raisedAgain = zioEffect.recoverF(failed) { case error => zioEffect.fail[Unit](error) }
     assert(zioEffect.run(raisedAgain.either) == Right(Left(original)))
   }
+
+  it should "register on the caller's masked fiber and lift the original callback error" in {
+    val original = MyError.UserNotFound(7)
+    val task = ZIO.fiberId.flatMap { caller =>
+      zioEffect.promiseF[Int] { resume =>
+        ZIO.fiberId.flatMap { owner =>
+          ZIO.checkInterruptible { status =>
+            assert(owner == caller)
+            assert(!status.isInterruptible)
+            resume(Left(MyErrorException(original)))
+            ZIO.unit
+          }
+        }
+      }
+    }
+    assert(zioEffect.run(task.either) == Right(Left(original)))
+  }
 }

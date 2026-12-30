@@ -58,6 +58,11 @@ final class AsyncTable[F[_]: Effect, K, V](elems: Seq[(K, V)]) {
     aux()
   }
 
+  /** The caller that creates the entry runs the factory and publishes its
+    * result during [[Effect.promiseF]] registration. On Cats Effect 3 and ZIO
+    * an external cancellation of that caller waits for this work. Bound the
+    * factory itself if its completion depends on another service.
+    */
   def getFill(key: K)(f: => F[V]): F[V] = Effect[F].promiseF[V] { cb =>
     @tailrec
     def aux(): F[Unit] = {

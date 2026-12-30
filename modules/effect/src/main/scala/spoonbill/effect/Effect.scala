@@ -71,6 +71,13 @@ trait Effect[F[_]] {
   def never[T]: F[T]
   def fromTry[A](value: => Try[A]): F[A]
   def promise[A](cb: (Either[Throwable, A] => Unit) => Unit): F[A]
+
+  /** Register a callback with an effect, then await its answer.
+    * On Cats Effect 3 and ZIO 1 and 2, the calling fiber runs registration
+    * with external cancellation masked. A failed registration takes precedence
+    * over an early reply. The wait restores the caller's cancellation status.
+    * Keep registration bounded. Waiting for the peer belongs after registration.
+    */
   def promiseF[A](cb: (Either[Throwable, A] => Unit) => F[Unit]): F[A]
   def flatMap[A, B](m: F[A])(f: A => F[B]): F[B]
   def map[A, B](m: F[A])(f: A => B): F[B]
