@@ -1,0 +1,182 @@
+package spoonbill.reactivestreams
+
+import java.io.InputStream
+import java.net.{InetSocketAddress, Socket}
+import java.nio.charset.StandardCharsets.{ISO_8859_1, US_ASCII}
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
+import org.reactivestreams.{Publisher, Subscriber, Subscription}
+import org.scalatest.flatspec.AnyFlatSpec
+import org.scalatest.matchers.should.Matchers
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
+import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
+import spoonbill.data.Bytes
+import spoonbill.effect.{Reporter, Stream}
+import spoonbill.server.{SpoonbillServiceConfig, StateLoader}
+import spoonbill.web.{Headers, Response}
+
+/** The same ordinary HTTP route and publisher checks on both actor servers. */
+abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
+  protected def serve(config: SpoonbillServiceConfig[Future, Int, Unit])(test: Int => Unit): Unit
+  protected def publish(stream: Stream[Future, Bytes], reporter: Reporter): Publisher[Bytes]
+  private def await[A](future: Future[A]): A = Await.result(future, 5.seconds)
+  private val data = Bytes.wrap("abc".getBytes(US_ASCII))
+
+  private final class Body(
+    read: Int => Future[Option[Bytes]],
+    cleanup: () => Future[Unit] = () => Future.unit
+  ) extends Stream[Future, Bytes] {
+    val pulls = new AtomicInteger
+    val cancels = new AtomicInteger
+    val canceled = Promise[Unit]()
+    def pull(): Future[Option[Bytes]] = read(pulls.incrementAndGet())
+    def cancel(): Future[Unit] = {
+      cancels.incrementAndGet()
+      canceled.trySuccess(())
+      cleanup()
+    }
+  }
+
+  private final class Reports extends Reporter {
+    export Reporter.PrintReporter.{debug, info, warning}
+    val seen = new ConcurrentLinkedQueue[Throwable]
+    def error(message: String): Unit = fail(message)
+    def error(message: String, cause: Throwable): Unit = {
+      seen.add(cause)
+      throw new IllegalStateException("broken reporter")
+    }
+  }
+
+  // One raw request. No client retry can silently replace a failed pull.
+  private def request(source: Body, length: Option[Long], reporter: Reporter)(test: InputStream => Unit): Unit = {
+    given ExecutionContext = ExecutionContext.global
+    val headers = List(Headers.ContentType -> "application/octet-stream", "X-Source" -> "test")
+    val config = SpoonbillServiceConfig[Future, Int, Unit](
+      stateLoader = StateLoader.default(0),
+      reporter = reporter,
+      http = { case _ => Future.successful(Response(Response.Status.Ok, source, headers, length)) }
+    )
+    serve(config) { port =>
+      val socket = new Socket
+      try {
+        socket.connect(new InetSocketAddress("127.0.0.1", port), 5000)
+        socket.setSoTimeout(5000)
+        val get = "GET /source HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        socket.getOutputStream.write(get.getBytes(US_ASCII))
+        test(socket.getInputStream)
+      } finally socket.close()
+    }
+  }
+
+  for (broken <- List(false, true)) {
+    "An empty HTTP response" should s"release its unused source and preserve headers (failed cleanup=$broken)" in {
+      val reports = new Reports
+      val error = new Exception("cancel")
+      val source = new Body(_ => fail("unexpected pull"), () => if (broken) Future.failed(error) else Future.unit)
+      request(source, Some(0L), reports) { input =>
+        val wire = new String(input.readAllBytes(), ISO_8859_1)
+        val headers = wire.split("\r\n").toList
+        headers.head should startWith("HTTP/1.1 200")
+        headers should contain("Content-Length: 0")
+        headers should contain("Content-Type: application/octet-stream")
+        headers should contain("X-Source: test")
+        wire should endWith("\r\n\r\n")
+        source.pulls.get() shouldBe 0
+        source.cancels.get() shouldBe 1
+        reports.seen.asScala.toList shouldBe Option.when(broken)(error).toList
+      }
+    }
+  }
+
+  "A streamed HTTP response" should "leave a successful natural end to its source" in {
+    val source = new Body(n => Future.successful(Option.when(n == 1)(data)))
+    request(source, None, new Reports) { input =>
+      val wire = new String(input.readAllBytes(), ISO_8859_1)
+      wire should startWith("HTTP/1.1 200")
+      wire.split("\r\n\r\n", 2).last should include("abc")
+      source.pulls.get() shouldBe 2
+      source.cancels.get() shouldBe 0
+    }
+  }
+
+  for (length <- List(None, Some(12L))) {
+    it should s"cancel a failed route source before the client or server closes (length=$length)" in {
+      val pending = Promise[Option[Bytes]]()
+      val entered = Promise[Unit]()
+      val source = new Body({
+        case 1 => Future.successful(Some(data))
+        case _ => entered.trySuccess(()); pending.future
+      })
+      request(source, length, new Reports) { _ =>
+        await(entered.future)
+        pending.failure(new java.io.IOException("source failed"))
+        await(source.canceled.future)
+        source.cancels.get() shouldBe 1
+        source.pulls.get() shouldBe 2
+      }
+    }
+  }
+
+  private final class Probe extends Subscriber[Bytes] {
+    var subscription: Subscription = _
+    val errors = new ConcurrentLinkedQueue[Throwable]
+    def onSubscribe(s: Subscription): Unit = subscription = s
+    def onNext(bytes: Bytes): Unit = fail("unexpected chunk")
+    def onComplete(): Unit = fail("unexpected completion")
+    def onError(error: Throwable): Unit = {
+      errors.add(error)
+      subscription.cancel() // reenter after failure has claimed termination
+    }
+  }
+
+  for (same <- List(false, true)) {
+    "An HTTP publisher" should s"preserve the pull error and report only a distinct cleanup error (same=$same)" in {
+      val reports = new Reports
+      val primary = new Exception("pull")
+      val secondary = if (same) primary else new Exception("cancel")
+      val source = new Body(_ => Future.failed(primary), () => throw secondary)
+      val subscriber = new Probe
+      publish(source, reports).subscribe(subscriber)
+      subscriber.subscription.request(1)
+      subscriber.subscription.cancel()
+      subscriber.errors.asScala.toList shouldBe List(primary)
+      source.cancels.get() shouldBe 1
+      reports.seen.asScala.toList shouldBe Option.unless(same)(secondary).toList
+    }
+  }
+
+  it should "signal a thrown pull before starting cleanup and never wait for it in request" in {
+    val primary = new Exception("building the pull")
+    val release = Promise[Unit]()
+    val subscriber = new Probe
+    val signaled = Promise[Boolean]()
+    val source = new Body(_ => throw primary, () => {
+      signaled.success(subscriber.errors.peek() eq primary)
+      release.future
+    })
+    publish(source, new Reports).subscribe(subscriber)
+    try {
+      await(Future(subscriber.subscription.request(1))(ExecutionContext.global))
+      await(signaled.future) shouldBe true
+      subscriber.errors.asScala.toList shouldBe List(primary)
+      source.cancels.get() shouldBe 1
+    } finally release.trySuccess(())
+  }
+
+  it should "keep a disconnect authoritative when a pending pull fails later" in {
+    val pending = Promise[Option[Bytes]]()
+    val reports = new Reports
+    val error = new Exception("disconnect cleanup")
+    val source = new Body(_ => pending.future, () => Future.failed(error))
+    val subscriber = new Probe
+    publish(source, reports).subscribe(subscriber)
+    subscriber.subscription.request(1)
+    source.pulls.get() shouldBe 1
+    subscriber.subscription.cancel()
+    pending.failure(new Exception("late pull"))
+    subscriber.errors.isEmpty shouldBe true
+    source.cancels.get() shouldBe 1
+    reports.seen.asScala.toList shouldBe List(error)
+  }
+}
