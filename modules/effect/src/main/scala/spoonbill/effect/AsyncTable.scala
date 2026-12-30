@@ -16,6 +16,7 @@
 
 package spoonbill.effect
 
+import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicReference
 import scala.annotation.tailrec
 import spoonbill.effect.AsyncTable.{AlreadyContainsKeyException, RemovedBeforePutException}
@@ -27,9 +28,12 @@ final class AsyncTable[F[_]: Effect, K, V](elems: Seq[(K, V)]) {
   private type Callbacks = List[Promise[V]]
   private type Result    = Either[Throwable, V]
 
+  private final class Fill
   private enum Slot {
-    case Waiting(callbacks: Callbacks)
-    case Settled(result: Result)
+    case Waiting(callbacks: Callbacks, owner: Option[Fill])
+    // An explicit publication can beat a factory. Only that factory
+    // should see a conflict. An older, removed fill has no claim here.
+    case Settled(result: Result, displaced: Option[Fill] = None)
   }
   import Slot.*
 
@@ -42,14 +46,14 @@ final class AsyncTable[F[_]: Effect, K, V](elems: Seq[(K, V)]) {
     def aux(): Unit = {
       val ref = state.get
       ref.get(key) match {
-        case Some(Settled(value)) => cb(value)
-        case Some(Waiting(xs)) =>
-          val newValue = ref.updated(key, Waiting(cb :: xs))
+        case Some(Settled(value, _)) => cb(value)
+        case Some(Waiting(xs, owner)) =>
+          val newValue = ref.updated(key, Waiting(cb :: xs, owner))
           if (!state.compareAndSet(ref, newValue)) {
             aux()
           }
         case None =>
-          val newValue = ref.updated(key, Waiting(cb :: Nil))
+          val newValue = ref.updated(key, Waiting(cb :: Nil, None))
           if (!state.compareAndSet(ref, newValue)) {
             aux()
           }
@@ -63,43 +67,54 @@ final class AsyncTable[F[_]: Effect, K, V](elems: Seq[(K, V)]) {
     * an external cancellation of that caller waits for this work. On Cats
     * Effect 2 and Monix it continues after the caller leaves. Bound the
     * factory itself if its completion depends on another service.
+    *
+    * If the factory exits without publishing, pending readers receive a
+    * cancellation failure. Removing the key revokes this fill. A late
+    * completion cannot recreate the key or answer a replacement's readers.
+    * An explicit publication wins over a concurrent fill. A successful
+    * factory then sees a conflict and a failed factory keeps its own error.
     */
   def getFill(key: K)(f: => F[V]): F[V] = Effect[F].promiseF[V] { cb =>
     @tailrec
     def aux(): F[Unit] = {
       val ref = state.get
       ref.get(key) match {
-        case Some(Settled(value)) =>
+        case Some(Settled(value, _)) =>
           Effect[F].delay(cb(value))
-        case Some(Waiting(xs)) =>
-          val newValue = ref.updated(key, Waiting(cb :: xs))
+        case Some(Waiting(xs, owner)) =>
+          val newValue = ref.updated(key, Waiting(cb :: xs, owner))
           if (state.compareAndSet(ref, newValue)) {
             Effect[F].unit
           } else {
             aux()
           }
         case None =>
-          val newValue = ref.updated(key, Waiting(cb :: Nil))
-          if (state.compareAndSet(ref, newValue)) {
-            // Capture only the factory outcome. Publication conflicts must not
-            // be mistaken for another factory failure and published again.
-            Effect[F]
-              .delayAsync(f)
-              .map[Result](Right(_))
-              .recover { case error => Left(error) }
-              .flatMap {
-                case Right(value) => put(key, value)
-                case Left(error)  =>
-                  // A factory may already publish its failure (or race an
-                  // explicit value). Preserve that entry and the factory error.
-                  putEither(key, Left(error), silent = true).flatMap(_ => Effect[F].fail[Unit](error))
-              }
-          } else {
-            aux()
-          }
+          val owner = new Fill
+          val next  = ref.updated(key, Waiting(cb :: Nil, Some(owner)))
+          if (state.compareAndSet(ref, next)) fill(key, owner)(f)
+          else aux()
       }
     }
     aux()
+  }
+
+  private def fill(key: K, owner: Fill)(factory: => F[V]): F[Unit] = {
+    val claim = Some(owner)
+    val book  = Effect.bookkeeping(Effect[F])
+    // Install cleanup inside promiseF registration. A canceled caller on
+    // CE2 or Monix can leave while this factory is still working.
+    book.guarantee {
+      val work = book.map(Effect[F].delayAsync(factory))(value => Right(value): Result)
+      book.flatMap(book.recover(work) { case error => Left(error) }) { result =>
+        // Publication conflicts are not factory failures.
+        val sent = book.delay(publish(key, result, claim, silent = result.isLeft))
+        book.flatMap(sent)(_ => result.fold(book.fail[Unit], _ => book.unit))
+      }
+    }(book.delay {
+      // Native interruption can bypass recovery. Only an outstanding
+      // claim may publish a fallback, even if the key has been reused.
+      publish(key, Left(new CancellationException("AsyncTable fill canceled")), claim, silent = true)
+    })
   }
 
   /**
@@ -111,10 +126,10 @@ final class AsyncTable[F[_]: Effect, K, V](elems: Seq[(K, V)]) {
     def aux(): Unit = {
       val ref = state.get
       ref.get(key) match {
-        case Some(Waiting(xs)) =>
+        case Some(Waiting(xs, owner)) =>
           // Called with the value, the failure, or the removal of the key.
           val waiter: Promise[V] = _ => cb(Right(()))
-          if (!state.compareAndSet(ref, ref.updated(key, Waiting(waiter :: xs)))) aux()
+          if (!state.compareAndSet(ref, ref.updated(key, Waiting(waiter :: xs, owner)))) aux()
         case _ => cb(Right(()))
       }
     }
@@ -124,7 +139,7 @@ final class AsyncTable[F[_]: Effect, K, V](elems: Seq[(K, V)]) {
   def getImmediately(key: K): F[Option[V]] =
     Effect[F].delay {
       state.get.get(key) match {
-        case Some(Settled(result)) => result.toOption
+        case Some(Settled(result, _)) => result.toOption
         case _                     => None
       }
     }
@@ -136,30 +151,29 @@ final class AsyncTable[F[_]: Effect, K, V](elems: Seq[(K, V)]) {
     putEither(key, Left(error))
 
   def putEither(key: K, errorOrValue: Either[Throwable, V], silent: Boolean = false): F[Unit] =
-    Effect[F].delay {
-      @tailrec
-      def aux(): Unit = {
-        val ref = state.get
-        ref.get(key) match {
-          case Some(Settled(_)) if silent => () // Do nothing
-          case Some(Settled(_)) =>
-            throw AlreadyContainsKeyException(key)
-          case Some(Waiting(callbacks)) =>
-            val newValue = ref.updated(key, Settled(errorOrValue))
-            if (state.compareAndSet(ref, newValue)) {
-              callbacks.foreach(_(errorOrValue))
-            } else {
-              aux()
-            }
-          case None =>
-            val newValue = ref.updated(key, Settled(errorOrValue))
-            if (!state.compareAndSet(ref, newValue)) {
-              aux()
-            }
-        }
-      }
-      aux()
+    Effect[F].delay(publish(key, errorOrValue, None, silent))
+
+  // An explicit put can settle any current entry. A factory and its
+  // finalizer can settle only the exact entry that granted the fill.
+  @tailrec private def publish(key: K, result: => Result, claim: Option[Fill], silent: Boolean): Unit = {
+    val ref = state.get()
+    ref.get(key) match {
+      case Some(Waiting(callbacks, owner)) if claim.isEmpty || owner == claim =>
+        val answer = result
+        val next   = ref.updated(key, Settled(answer, if (claim.isEmpty) owner else None))
+        if (state.compareAndSet(ref, next)) callbacks.foreach(_(answer))
+        else publish(key, answer, claim, silent)
+      case Some(Settled(answer, displaced)) if claim.isDefined && displaced == claim =>
+        // The displaced factory is now leaving. Forget its identity while
+        // preserving the winner, even on an interrupted factory.
+        if (!state.compareAndSet(ref, ref.updated(key, Settled(answer)))) publish(key, result, claim, silent)
+        else if (!silent) throw AlreadyContainsKeyException(key)
+      case Some(Settled(_, _)) if claim.isEmpty && !silent => throw AlreadyContainsKeyException(key)
+      case None if claim.isEmpty =>
+        if (!state.compareAndSet(ref, ref.updated(key, Settled(result)))) publish(key, result, claim, silent)
+      case _ => ()
     }
+  }
 
   def remove(key: K): F[Unit] = Effect[F].delay {
     @tailrec
@@ -169,7 +183,7 @@ final class AsyncTable[F[_]: Effect, K, V](elems: Seq[(K, V)]) {
       val updatedRef = ref - key
       if (state.compareAndSet(ref, updatedRef)) {
         value match {
-          case Some(Waiting(callbacks)) =>
+          case Some(Waiting(callbacks, _)) =>
             val result = Left(RemovedBeforePutException(key))
             callbacks.foreach(_(result))
           case _ => ()
