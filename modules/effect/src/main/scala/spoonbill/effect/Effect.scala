@@ -74,7 +74,23 @@ trait Effect[F[_]] {
   def promiseF[A](cb: (Either[Throwable, A] => Unit) => F[Unit]): F[A]
   def flatMap[A, B](m: F[A])(f: A => F[B]): F[B]
   def map[A, B](m: F[A])(f: A => B): F[B]
+
+  /** Offer an application failure to a partial handler once, including a
+    * nonfatal throw in a map or flatMap step. Propagate the original failure
+    * on a miss. A handler's own failure escapes this recovery.
+    *
+    * Preserve external cancellation. On ZIO a failed parallel operation can
+    * also contain an interrupted sibling. Select the first typed failure,
+    * then the first defect, then a CancellationException for an interrupted
+    * task or join. An interruption attributed to a caller's own interrupter
+    * propagates with its full cause. One supervisor can stop both fibers.
+    *
+    * Recovery can be skipped on cancellation. Use [[guarantee]] for mandatory
+    * release, observing its rules for work that outlives the caller.
+    */
   def recover[A, AA >: A](m: F[A])(f: PartialFunction[Throwable, AA]): F[AA]
+
+  /** As [[recover]], with an effectful handler. */
   def recoverF[A, AA >: A](m: F[A])(f: PartialFunction[Throwable, F[AA]]): F[AA]
 //  def onError[A](m: F[A])(f: Throwable => Unit): F[A]
 //  def onErrorF[A](m: F[A])(f: Throwable => F[Unit]): F[A]
@@ -175,6 +191,15 @@ object Effect {
       case None          => new PlainFutureEffect(instrumentation)
       case Some(observe) => new CheckedFutureEffect(instrumentation, observe)
     }
+
+  /** Use only for internal ownership changes that must run once work
+    * starts. The built-in Future keeps its startup hooks. Custom and
+    * native instances retain their own execution and cancellation rules.
+    */
+  private[effect] def bookkeeping[F[_]](selected: Effect[F]): Effect[F] = selected match {
+    case checked: CheckedFutureEffect => checked.bookkeeping
+    case other                        => other
+  }
 
   private[effect] sealed abstract class BuiltinFutureEffect(instrumentation: FutureInstrumentation)
       extends Effect[Future] {
@@ -296,6 +321,7 @@ object Effect {
 
   private final class CheckedFutureEffect(instrumentation: FutureInstrumentation, observe: () => Unit)
       extends BuiltinFutureEffect(instrumentation) {
+    lazy val bookkeeping: Effect[Future] = new PlainFutureEffect(instrumentation)
     override def delay[A](value: => A): Future[A] = super.delay { observe(); value }
     override def map[A, B](m: Future[A])(f: A => B): Future[B] = super.map(m) { value =>
       observe(); f(value)
@@ -304,6 +330,11 @@ object Effect {
       super.flatMap(m) { value =>
         observe(); f(value)
       }
+
+    // Check before starting the body. A second check while flattening
+    // could fail the result and leave the started Future unobserved.
+    override def delayAsync[A](value: => Future[A]): Future[A] =
+      super.flatMap(delay(value))(identity)
   }
 
   private[effect] object BuiltinFutureEffect {

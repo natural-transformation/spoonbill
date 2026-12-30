@@ -24,8 +24,6 @@ import scala.util.Try
 class ZioEffect[R, E](rts: Runtime[R], liftError: Throwable => E, unliftError: E => Throwable)
     extends Effect[ZIO[R, E, *]] {
 
-  private val unliftErrorP: PartialFunction[E, Throwable] = { case x => unliftError(x) }
-
   def pure[A](value: A): ZIO[R, E, A] =
     ZIO.succeed(value)
 
@@ -96,10 +94,26 @@ class ZioEffect[R, E](rts: Runtime[R], liftError: Throwable => E, unliftError: E
     m.map(f)
 
   def recover[A, AA >: A](m: ZIO[R, E, A])(f: PartialFunction[Throwable, AA]): ZIO[R, E, AA] =
-    m.catchSome(unliftErrorP.andThen(f).andThen(result => ZIO.succeed(result)))
+    recoverF[A, AA](m)(f.andThen(result => ZIO.succeed(result)))
 
+  // The component queue runs on one fiber. Recover the failed turn once, even
+  // if it died inside map or joined an interrupted child. Keep an unmatched
+  // native cause intact and let failures of the handler escape this catch.
   def recoverF[A, AA >: A](m: ZIO[R, E, A])(f: PartialFunction[Throwable, ZIO[R, E, AA]]): ZIO[R, E, AA] =
-    m.catchSome(unliftErrorP.andThen(f).andThen(result => result))
+    m.catchAllCause { cause =>
+      def propagate = ZIO.halt(cause)
+      def handle(error: Throwable) = f.applyOrElse(error, (_: Throwable) => propagate)
+      def primaryOr(fallback: => ZIO[R, E, AA]) = ZioFailure.primary(cause)(unliftError).fold(fallback)(handle)
+
+      if (!cause.interrupted) primaryOr(propagate)
+      else ZIO.descriptorWith { fiber =>
+        // Cancellation can be pending while protected work fails and
+        // interrupts a sibling. Propagate a matching stop conservatively.
+        // One supervisor can stop both fibers, so release must use a finalizer.
+        if (cause.interruptors.exists(fiber.interrupters)) propagate
+        else primaryOr(handle(new java.util.concurrent.CancellationException("ZIO task interrupted")))
+      }
+    }
 
   def start[A](task: => ZIO[R, E, A])(implicit ec: ExecutionContext): ZIO[R, E, Effect.Fiber[ZIO[R, E, *], A]] =
     RIO
@@ -119,10 +133,19 @@ class ZioEffect[R, E](rts: Runtime[R], liftError: Throwable => E, unliftError: E
     ZIO.collectAll(in)
 
   def runAsync[A](m: ZIO[R, E, A])(callback: Either[Throwable, A] => Unit): Unit =
-    rts.unsafeRunAsync(m)(exit => callback(exit.toEither))
+    rts.unsafeRunAsync(m)(exit => callback(exitEither(exit)))
 
   def run[A](m: ZIO[R, E, A]): Either[Throwable, A] =
-    rts.unsafeRunSync(m).toEither
+    exitEither(rts.unsafeRunSync(m))
+
+  /** `Exit.toEither` wraps the original error in `FiberFailure`. Spoonbill
+    * recovery matches that original error.
+    */
+  private def exitEither[A](exit: zio.Exit[E, A]): Either[Throwable, A] =
+    exit match {
+      case zio.Exit.Success(value) => Right(value)
+      case zio.Exit.Failure(cause) => Left(ZioFailure.primary(cause)(unliftError).getOrElse(cause.squashWith(unliftError)))
+    }
 
   def toFuture[A](m: ZIO[R, E, A]): Future[A] =
     rts.unsafeRunToFuture(m.mapError(unliftError))

@@ -10,6 +10,16 @@
 
 ### Fixes
 
+- **A throwing Future hook could leave a pool with no available resources.**
+  `AsyncResourcePool` now protects registration and return from built-in
+  continuation checks. If registration throws or the idle clock fails,
+  the pool retires the resource. A failed close remains available to
+  [retry with `cleanup()`](docs/future-pool-review-guide.md).
+- **A throwing Future hook could let two callers use one pooled resource.**
+  With `Effect.future` continuation checks enabled, `delayAsync` now checks
+  once before starting work. A second check could previously fail the result
+  while the work was still running, causing `AsyncResourcePool.use` to
+  return the resource too early. See the [hook contract](docs/effect-future-instances.md).
 - **A page could stop updating while a Future handler worked through a list.**
   When the handler chained transitions on `ExecutionContext.parasitic`,
   ready renders could wait until the last step and the next click could
@@ -44,6 +54,18 @@
   For example, a click on "Print" could delete the row that had been there
   before. This affects unguarded pages in 15.0.0 and 16.0.0, long-polling
   pages since 11.0.0, and guarded views that can recover.
+- **One failed transition could freeze a page on ZIO.** On ZIO 1 an
+  exception in `map` or `flatMap` could stop the component queue. On
+  both versions joining an interrupted fiber could do the same.
+  `recover` and `recoverF` now handle these failures so the page can
+  report the error and process the next click. ZIO 1 `run` and
+  `runAsync` now return the original error. On both versions an interrupted
+  parallel sibling no longer hides a thrown exception. ZIO 2 no longer
+  retries a failing handler. See the [recovery rules](docs/zio-transition-recovery-review-guide.md).
+- **An interrupted authentication check could block later requests.**
+  The browser coordinator now releases every granted turn even if a
+  provider interrupts a wait or joins an interrupted task. Callers
+  waiting on an interrupted shutdown receive the same close failure.
 - **A page could stop answering after a long session.** With `Future` on Akka
   HTTP or Pekko HTTP in 15.0.0 and 16.0.0, every frame sent to a page left
   a callback behind. After many frames, a lost connection could overflow the
