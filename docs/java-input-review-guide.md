@@ -11,6 +11,9 @@ made the reader try to fill the rest of the buffer, even after EOF.
    read produces exactly that many bytes, `-1` ends the stream, and an
    invalid count fails the read. An invalid chunk size fails synchronously
    before ownership transfers. The existing `unfoldResource` owns closure.
+   The default Java bulk reader can wait for every requested byte. When
+   nothing is ready, ask for one. `InflaterInputStream` has its own bulk
+   reader and a one-bit readiness estimate, so it gets up to 8 KiB.
 2. In [JavaIOSpec](../modules/effect/src/test/scala/spoonbill/effect/io/JavaIOSpec.scala),
    the waiting input depends on `pull()` first returning its Future. A
    short read must reach the consumer without waiting for another read.
@@ -23,6 +26,7 @@ made the reader try to fill the rest of the buffer, even after EOF.
 Reads can now wait for a producer. Use the input's own timeout when
 needed. This change does not add a timeout or guarantee that closing a
 particular Java input will interrupt an in-flight read.
+An input that never advertises data may deliver one byte per pull.
 
 ## Run locally
 
@@ -48,9 +52,15 @@ checked in order. Chunk counts vary with producer timing.
 | HTTP body sent in five parts | 0 bytes | Complete |
 | Process output sent in five parts | 0 bytes | Complete |
 
-All six new Java reader tests failed on the old implementation.
+Seven of eight new Java reader tests failed on the old implementation.
 The overestimated input caused an out-of-bounds read after EOF.
+In an additional test the producer waited for acknowledgment of byte one.
+The first fix requested at least 8 KiB whenever the limit permitted it
+and stalled on both the zero-byte and one-byte estimates. Respecting
+positive estimates alone still stalled at zero. Requesting one byte
+at zero fixed both cases and preserved the gzip result above.
+
 In a separate trial, submitting blocking work directly without
 `delayAsync` caused Cats Effect 2 to return byte 1 twice. The final
-code passed all seven reader cases, both Cats Effect 2 execution
+code passed all nine reader cases, both Cats Effect 2 execution
 context cases and all four standalone download cases.

@@ -2,6 +2,7 @@ package spoonbill.effect.io
 
 import java.io.{IOException, InputStream}
 import java.util.Arrays
+import java.util.zip.InflaterInputStream
 import scala.concurrent.ExecutionContext
 import spoonbill.data.BytesLike
 import spoonbill.effect.{Effect, Stream}
@@ -30,9 +31,13 @@ object JavaIO {
   }
 
   private def readChunk[B: BytesLike](input: InputStream, limit: Int): Option[B] = {
-    // A pipe can announce zero and gzip can announce one. Use the estimate
-    // only to avoid allocating a large buffer for every small read.
-    val size = math.min(limit, math.max(8192, input.available()))
+    // The default bulk read may wait for every requested byte. When
+    // nothing is ready, wait for just one. InflaterInputStream has its
+    // own bulk read and advertises a 0/1 end flag instead of a byte count.
+    val size = input match {
+      case _: InflaterInputStream => math.min(limit, 8192)
+      case _                      => math.min(limit, math.max(1, input.available()))
+    }
     val buffer = new Array[Byte](size)
     input.read(buffer) match {
       case -1 => None

@@ -25,7 +25,35 @@ class JavaIOSpec extends AsyncFlatSpec with Matchers {
     for {
       stream <- JavaIO.fromInputStream[Future, Array[Byte]](joined, 2)
       chunks <- stream.fold(List.empty[List[Byte]])((acc, bytes) => acc :+ bytes.toList)
-    } yield chunks shouldBe List(List(1, 2), List(3), List(4, 5))
+    } yield {
+      chunks.flatten shouldBe List(1, 2, 3, 4, 5)
+      all(chunks.map(_.size)) should (be > 0 and be <= 2)
+    }
+  }
+
+  for (hint <- List(0, 1)) {
+    it should s"deliver the first byte before a producer needs its acknowledgment (available=$hint)" in {
+      // InputStream's default bulk read calls read() in a loop.
+      final class Exchange extends InputStream {
+        private var first = true
+        @volatile var acknowledged = false
+        override def available(): Int = if (first) hint else 0
+        override def read(): Int =
+          if (first) { first = false; 25 }
+          else if (acknowledged) -1
+          else fail("read ahead before the consumer could acknowledge the first byte")
+      }
+      val source = new Exchange
+      for {
+        stream <- JavaIO.fromInputStream[Future, Array[Byte]](source)
+        first  <- stream.pull()
+        _ = source.acknowledged = true
+        end <- stream.pull()
+      } yield {
+        first.map(_.toList) shouldBe Some(List(25))
+        end shouldBe None
+      }
+    }
   }
 
   it should "return a Future before a waiting read can finish" in {
