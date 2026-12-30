@@ -76,7 +76,8 @@ trait Effect[F[_]] {
   /** Register a callback with an effect. Supply at most one answer.
     * Once started, registration continues through external cancellation.
     * A nonfatal registration throw or an effect failure before an answer
-    * fails the waiting caller.
+    * fails the waiting caller. If the answer arrives after registration
+    * has failed, sending it must neither throw nor change that failure.
     *
     * Future, Cats Effect 3 and both ZIO versions await successful registration
     * before using an early reply. CE3 and ZIO mask cancellation on the
