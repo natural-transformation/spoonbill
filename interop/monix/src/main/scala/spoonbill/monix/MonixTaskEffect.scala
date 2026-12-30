@@ -71,8 +71,10 @@ class MonixTaskEffect(implicit scheduler: Scheduler) extends Effect[Task] {
 
   // Keep the wait independent. runAsync can execute a blocking check
   // inline, and its deadline must still be able to answer.
+  // A failed registration can settle Monix's callback before the first
+  // reply arrives. The sender of that reply must be able to finish normally.
   def promiseF[A](cb: (Either[Throwable, A] => Unit) => Task[Unit]): Task[A] =
-    Task.asyncF(resume => uncancelable(cb(resume)))
+    Task.asyncF[A](resume => uncancelable(cb(answer => { resume.tryApply(answer); () })))
 
   def flatMap[A, B](m: Task[A])(f: A => Task[B]): Task[B] =
     m.flatMap(f)

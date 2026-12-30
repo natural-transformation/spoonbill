@@ -91,6 +91,38 @@ class AsyncTableLifecycleSpec extends AnyFlatSpec with Matchers {
     await(table.settled("key"))
   }
 
+  it should "share the original hook failure when a continuation check refuses the factory" in {
+    val failure = new IllegalStateException("refused")
+    val hooked  = Effect.future(Effect.FutureInstrumentation(continuation = Some(() => throw failure)))
+    val table   = AsyncTable.unsafeCreateEmpty[Future, String, Int](using hooked)
+    val owner   = table.getFill("key")(fail("factory ran"))
+    await(owner.failed) should be theSameInstanceAs failure
+    await(table.get("key").failed) should be theSameInstanceAs failure
+    await(table.settled("key"))
+  }
+
+  it should "publish the actual result even if every hook after factory entry would throw" in {
+    val failure = new IllegalStateException("factory")
+    for (outcome <- List(scala.util.Success(7), scala.util.Failure(failure))) {
+      var entered = false
+      val hooked = Effect.future(Effect.FutureInstrumentation(continuation = Some { () =>
+        if (entered) throw new IllegalStateException("late hook")
+      }))
+      val table   = AsyncTable.unsafeCreateEmpty[Future, String, Int](using hooked)
+      val factory = Promise[Int]()
+      val owner   = table.getFill("key") { entered = true; factory.future }
+      val joined  = table.getFill("key")(fail("second factory ran"))
+      val reader  = table.get("key")
+      val settled = table.settled("key")
+      settled.isCompleted shouldBe false
+      factory.complete(outcome)
+      await(settled)
+      for (result <- List(owner, joined, reader, table.get("key"))) {
+        Await.ready(result, 3.seconds).value.get shouldBe outcome
+      }
+    }
+  }
+
   it should "preserve publication conflicts without replacing the winning explicit put" in {
     val table   = AsyncTable.unsafeCreateEmpty[Future, String, Int]
     val factory = Promise[Int]()
