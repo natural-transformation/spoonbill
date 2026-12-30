@@ -75,6 +75,34 @@ run. The [ordinary delivery limit](stream-merge-cancellation-proposal.md#errors-
 still applies. The executor counts for ten ready values remained
 19 rounds on each native adapter and two on Future.
 
+### ZIO 1 worker exit
+
+The [round 6 replay](../misc/stream-ownership-probes/round-6/README.md)
+on `995e9bf0` timed out once in 24,305 stops during `using` on ZIO 1.
+All handles closed. One operation still held the scope open. The
+runtime logged a `ClassCastException` in `FoldCauseMFailureFn`
+while invoking a continuation with `BoxedUnit`. The worker had been
+responsible for reporting its own result in a last continuation.
+Repeating the stop trials on the previous head, this head and the
+combined implementation did not reproduce the fault in 946,493 pages.
+In an isolated ZIO 1.0.18 control, timing barriers around suspension
+and interruption reproduced the same cast failure with a bare
+`effectAsync` and one interrupt, before callback registration ran.
+The installed dependency and the repository build were unchanged.
+
+The [revised backend](../interop/zio/src/main/scala/spoonbill/zio/Zio1StreamBackend.scala)
+registers with the worker's native scope. Either the scope has already
+closed and supplies its exit immediately, or the registered observer
+receives it on close. It handles a failure of the worker itself as
+well as the task result. This protects the work ticket. It does not
+repair the runtime or guarantee the exit of unrelated child fibers.
+The [tests](../interop/zio/src/test/scala/spoonbill/zio/Zio1StreamBackendSpec.scala)
+exercise both orders with success, task failure and a defect before
+the worker can return a task result. An isolated trial ran 259,960
+stops during `using`, 288,436 during `use` and 541,781 during `scoped`
+without a timeout or an open handle. The controlled executor counts
+were unchanged.
+
 ## Round 9 review
 
 The [page check](../misc/stream-ownership-probes/round-8/page.sh)

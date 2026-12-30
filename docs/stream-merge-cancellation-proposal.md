@@ -769,8 +769,11 @@ an acknowledgment of worker exit.
   defect, before considering interruption. Backend wrappers must
   implement this observation explicitly.
 * `run` supervises one independently stoppable consumer, pull, loop or
-  opening. Install its exit observer before user code. A worker can
-  cancel itself, fail before producing an answer or be rejected.
+  opening. A worker can cancel itself, fail before producing an answer
+  or be rejected. Either install the exit observer before user code or
+  register with a scope that atomically replays an earlier exit. ZIO 1
+  uses the latter so the observer also sees a worker defect that skips
+  the last continuation.
 * `inline` runs in the current supervised worker. Reads, callbacks and
   sequential steps share that worker's context. Inline work must have
   a stop path to the worker or a source interrupt that can wake it.

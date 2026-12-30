@@ -2,7 +2,7 @@
 
 ## Decision for [PR #163](https://github.com/natural-transformation/spoonbill/pull/163)
 
-Start with the [round 10 implementation and diagnostic](https://github.com/natural-transformation/spoonbill/compare/af118e3d416c00f91242826fb82c70538bbcff9f...995e9bf0ed4faa6f2e6c02a9ff979c1a29a2972d)
+Start with the [round 10 implementation and diagnostic](https://github.com/natural-transformation/spoonbill/compare/af118e3d416c00f91242826fb82c70538bbcff9f...76cbc58f7cb9f44ab507b4b27c15934c9adbf002)
 and [integration results](stream-ownership-experiments.md#round-10-review).
 The [revision 7 proposal](stream-merge-cancellation-proposal.md#what-changed-in-revision-7)
 now describes the private implementation. Its [acceptance cases](stream-merge-cancellation-proposal.md#revision-7-acceptance-cases)
@@ -52,9 +52,16 @@ without a usable loan. The pool PR addresses those cases.
    with and without `TYPED_ONLY=1`. The expanded generator includes throws
    inside `map` alone and with a parallel sibling. Check the unmatched
    counts separately from duplicate deliveries and replay.
+5. [ZIO 1 worker exit](https://github.com/natural-transformation/spoonbill/commit/76cbc58f7cb9f44ab507b4b27c15934c9adbf002).
+   Follow `watch` when the worker closes before registration, then
+   when it closes later. The same observer must handle a returned task
+   result or a defect of the worker itself. The caller can still
+   interrupt a pending worker. See the [stress failure and rerun](stream-ownership-experiments.md#zio-1-worker-exit).
 
 ```sh
 git diff af118e3d...HEAD -- modules interop misc/stream-ownership-probes
+nix develop --no-write-lock-file --command sbt --batch --supershell=false \
+  'zio/testOnly *StreamBackendSpec' 'zio2/testOnly *StreamBackendSpec' 'ce3/testOnly *StreamBackendSpec'
 nix develop --no-write-lock-file --command bash misc/stream-ownership-probes/readiness-0470c6e8/run.sh native
 SHOW=1 nix develop --no-write-lock-file --command bash misc/stream-ownership-probes/revision-5/native/run.sh 3000 0
 ```
