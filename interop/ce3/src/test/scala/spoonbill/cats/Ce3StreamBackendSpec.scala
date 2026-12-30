@@ -5,7 +5,7 @@ import _root_.cats.effect.unsafe.implicits.global
 import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import scala.concurrent.{Await, Future, Promise}
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.effect.scoped.*
 
@@ -43,6 +43,27 @@ final class Ce3StreamBackendSpec extends AnyFlatSpec with Matchers {
     await(exited.future) shouldBe TaskExit.Canceled
   }
 
+  it should "return an immediate creator failure to its caller without an unhandled fiber error" in {
+    val reports = new java.util.concurrent.ConcurrentLinkedQueue[Throwable]()
+    // Run the child all the way to exit before its parent can call join.
+    val immediate = new ExecutionContext {
+      def execute(task: Runnable): Unit = task.run()
+      def reportFailure(error: Throwable): Unit = { reports.add(error); () }
+    }
+    for (synchronous <- List(false, true)) {
+      val failure = new Exception("create")
+      val callbacks = new AtomicInteger
+      def create: IO[Int] = if (synchronous) throw failure else IO.raiseError(failure)
+      val transfer = backend.handoff(create)(
+        _ => { callbacks.incrementAndGet(); () },
+        _ => IO(callbacks.incrementAndGet()).void
+      )
+      run(transfer.attempt.evalOn(immediate)).left.toOption.get should be theSameInstanceAs failure
+      callbacks.get() shouldBe 0
+      reports.isEmpty shouldBe true
+    }
+  }
+
   it should "commit a handle produced after caller cancellation" in {
     val entered = Promise[Unit]()
     val release = Promise[Int]()
@@ -73,6 +94,14 @@ final class Ce3StreamBackendSpec extends AnyFlatSpec with Matchers {
     val create = IO.never[Int].timeoutTo(30.millis, IO.pure(7))
     run(backend.handoff(create)(_ => throw error, n => IO(rolledBack.set(n))).attempt) shouldBe Left(error)
     rolledBack.get() shouldBe 7
+  }
+
+  it should "keep the registration failure primary if rollback also fails" in {
+    val primary = new Exception("registration")
+    val cleanup = new Exception("rollback")
+    val transfer = backend.handoff(IO.pure(7))(_ => throw primary, _ => IO.raiseError(cleanup))
+    run(transfer.attempt).left.toOption.get should be theSameInstanceAs primary
+    primary.getSuppressed.toList shouldBe List(cleanup)
   }
 
   private given StreamRuntime[IO] = StreamRuntime.bind(backend)

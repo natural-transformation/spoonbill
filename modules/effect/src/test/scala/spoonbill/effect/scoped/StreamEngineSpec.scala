@@ -1,6 +1,6 @@
 package spoonbill.effect.scoped
 
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.{ConcurrentLinkedQueue, Executors}
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
@@ -255,6 +255,30 @@ final class StreamEngineSpec extends AnyFlatSpec with Matchers {
       logged.asScala.toList shouldBe expected
       input.closes.get() shouldBe 1
     }
+  }
+
+  it should "release the page lock before reporting a hidden cleanup failure" in {
+    val opened = Promise[Scope[Future]]()
+    val observed = Promise[(Throwable, Int)]()
+    val body = new Exception("body")
+    val close = new Exception("close")
+    // The reporter must be able to wait for an independent inspection of
+    // this page, even when the shared executor has only one worker.
+    val worker = ExecutionContext.fromExecutorService(Executors.newSingleThreadExecutor())
+    try {
+      val engine = new StreamEngine(error => {
+        val count = Future(await(opened.future).activeChildren)(worker)
+        observed.complete(scala.util.Try(error -> await(count)))
+        ()
+      }, ExecutionContext.parasitic)
+      val runtime = engine.bind(new FutureStreamBackend(Effect.futureEffect))
+      val result = runtime.scoped { root =>
+        opened.success(root)
+        root.open(new Source(released = () => Future.failed(close)).plan).flatMap(_ => Future.failed[Unit](body))
+      }
+      await(result.failed) should be theSameInstanceAs body
+      await(observed.future) shouldBe (close, 0)
+    } finally worker.shutdownNow()
   }
 
   it should "report each failed close and a late body failure once after stop" in {

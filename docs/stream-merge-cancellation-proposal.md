@@ -1003,6 +1003,12 @@ Run the [sustained transfer check](../misc/stream-ownership-probes/transfer/READ
 long-lived page. Record latency, allocation and retained children
 alongside the in-memory merge comparison.
 
+Before migrating small sources, measure sequential executor rounds
+for one ready source from opening through release. See the [round 8
+measurements](stream-ownership-experiments.md#small-sources-under-load)
+and the [proposed budgets](scoped-stream-core-review-guide.md#remaining-limits).
+Retain the same ownership checks under load.
+
 ### Existing model and tests
 
 1. Check [the API](../modules/effect/src/test/scala/spoonbill/effect/scoped/StreamApiSpec.scala) for
