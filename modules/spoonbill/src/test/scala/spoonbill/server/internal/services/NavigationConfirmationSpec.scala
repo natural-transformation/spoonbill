@@ -93,6 +93,9 @@ class NavigationConfirmationSpec extends AnyFlatSpec with Matchers {
     /** Holds the next result of `promiseF`. */
     def holdNext(): Unit = arm = true
 
+    /** The next call has yet to start its registration. */
+    def awaitingRegistration: Boolean = arm
+
     /** Whether a result is held. */
     def holding: Boolean = waiting.nonEmpty
 
@@ -232,6 +235,42 @@ class NavigationConfirmationSpec extends AnyFlatSpec with Matchers {
       patch should be >= 0
       confirmation should be > patch
     }
+  }
+
+  it should "finish the application route before starting render registration" in {
+    val effect          = new HoldingEffect
+    val routes          = new Routes
+    val f               = new LongPollingFixture(router = routes.router, effect = effect)
+    val (input, output) = webSocket(f)
+    output.read()
+    effect.holdNext()
+    send(f, input, """[3,"/held/5"]""")
+    routes.entered shouldBe 1
+    effect.awaitingRegistration shouldBe true
+    routes.release.success(())
+    f.worker.drain()
+    effect.awaitingRegistration shouldBe false
+    effect.holding shouldBe true
+    output.read() should contain("[24,1]")
+    effect.release()
+    f.worker.drain()
+  }
+
+  it should "refuse the prepared navigation if its component retired during the route" in {
+    val f                  = new LongPollingFixture()
+    val (page, _, output)  = webSocketPage(f)
+    val component          = f.view(page).topLevelComponentInstance
+    val route              = Promise[Option[Int]]()
+    val entered            = Promise[Unit]()
+    output.read()
+    val result = component.updateFromHistoryRendered(_ => { entered.success(()); route.future }, 1L)
+    f.worker.drain()
+    await(entered.future)
+    component.closeAdmission()
+    route.success(Some(5))
+    f.worker.drain()
+    await(result.failed) shouldBe a[spoonbill.server.SessionAccessDenied]
+    output.read() shouldBe empty
   }
 
   it should "confirm a navigation only once a delayed render has published its patch" in {

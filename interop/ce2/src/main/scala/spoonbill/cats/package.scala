@@ -74,8 +74,13 @@ package object cats {
     def promise[A](cb: (Either[Throwable, A] => Unit) => Unit): IO[A] =
       IO.async(cb)
 
+    // Protect registration alone. A deadline must still be able to answer
+    // while runAsync executes a blocking check on the registering thread.
+    // CE2's asyncF reports registration errors without resuming the wait.
     def promiseF[A](cb: (Either[Throwable, A] => Unit) => IO[Unit]): IO[A] =
-      IO.asyncF(cb)
+      IO.asyncF { resume =>
+        uncancelable(cb(resume)).handleErrorWith(error => IO(resume(Left(error))))
+      }
 
     def flatMap[A, B](m: IO[A])(f: A => IO[B]): IO[B] =
       m.flatMap(f)

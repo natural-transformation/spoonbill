@@ -70,9 +70,10 @@ class IO3Effect(runtime: IORuntime) extends KEffect[IO] {
     IO.async[A](resume => IO.delay { cb(resume); Some(IO.unit) })
 
   def promiseF[A](cb: (Either[Throwable, A] => Unit) => IO[Unit]): IO[A] =
-    // Registration still runs to completion; a waiting callback may be abandoned.
-    // None makes this wait uncancelable on Cats Effect 3.5+, unlike promise.
-    Async[IO].async(resume => cb(resume).as(Some(IO.unit)))
+    // Keep construction inside IO. On 3.3.12 a throw directly in the
+    // async registration function can terminate the compute worker.
+    // As in promise, Some(IO.unit) keeps the wait cancelable on 3.5+.
+    Async[IO].async(resume => IO.defer(cb(resume)).as(Some(IO.unit)))
 
   def flatMap[A, B](m: IO[A])(f: A => IO[B]): IO[B] =
     m.flatMap(f)

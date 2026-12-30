@@ -25,6 +25,21 @@
   `ZioEffect.promise` now finishes synchronous registration on the calling
   fiber before waiting for a reply. The wait remains interruptible. The first
   reply wins, and the selected runtime reports a later registration defect.
+- **Interrupting a caller could strand other readers of an async table.**
+  On ZIO 1 and 2, `Effect.promiseF` now finishes registration on the
+  calling fiber before returning an early answer or honoring cancellation.
+  On Cats Effect 2 and Monix, registration continues even after a caller
+  leaves or accepts an early reply. Keep registration bounded, including
+  the factory in `AsyncTable.getFill`. See the [registration guide](docs/zio-promise-registration-review-guide.md).
+- **An interrupted factory could leave an async table key waiting forever.**
+  If a factory exits before publishing, readers now receive a shared
+  cancellation failure. Removing the key revokes that fill. Its late
+  result can no longer recreate the entry or reach a new set of readers.
+- **Callback registration errors could leave callers waiting.** Cats
+  Effect 2 now forwards a failed `promiseF` registration. Cats Effect 3
+  now catches a throw during registration without losing a compute
+  worker. A nonfatal throw while building the registration now returns
+  a failed Future or a typed ZIO error that the caller can recover.
 - **Ready stream values could overflow the stack.** `Stream.foreach`,
   `fold` and `foldAsync` now handle long runs of ready values with the
   built-in `Future` effect and wrappers that delegate scheduling to it.
