@@ -12,13 +12,15 @@ import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import spoonbill.data.Bytes
-import spoonbill.effect.{Reporter, Stream}
+import spoonbill.effect.{Effect, Reporter, Stream}
 import spoonbill.server.{SpoonbillServiceConfig, StateLoader}
+import spoonbill.server.internal.services.HttpResponseSource
 import spoonbill.web.{Headers, Response}
 
 /** The same ordinary HTTP route and publisher checks on both actor servers. */
 abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
   protected def serve(config: SpoonbillServiceConfig[Future, Int, Unit])(test: Int => Unit): Unit
+  protected def direct(config: SpoonbillServiceConfig[Future, Int, Unit])(inspect: Future[?] => Unit): Unit
   protected def publish(stream: Stream[Future, Bytes], reporter: Reporter): Publisher[Bytes]
   private def await[A](future: Future[A]): A = Await.result(future, 5.seconds)
   private val data = Bytes.wrap("abc".getBytes(US_ASCII))
@@ -48,16 +50,19 @@ abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
     }
   }
 
-  // One raw request. No client retry can silently replace a failed pull.
-  private def request(source: Body, length: Option[Long], reporter: Reporter)(test: InputStream => Unit): Unit = {
+  private def config(source: Body, length: Option[Long], reporter: Reporter) = {
     given ExecutionContext = ExecutionContext.global
     val headers = List(Headers.ContentType -> "application/octet-stream", "X-Source" -> "test")
-    val config = SpoonbillServiceConfig[Future, Int, Unit](
+    SpoonbillServiceConfig[Future, Int, Unit](
       stateLoader = StateLoader.default(0),
       reporter = reporter,
       http = { case _ => Future.successful(Response(Response.Status.Ok, source, headers, length)) }
     )
-    serve(config) { port =>
+  }
+
+  // One raw request. No client retry can silently replace a failed pull.
+  private def request(source: Body, length: Option[Long], reporter: Reporter)(test: InputStream => Unit): Unit = {
+    serve(config(source, length, reporter)) { port =>
       val socket = new Socket
       try {
         socket.connect(new InetSocketAddress("127.0.0.1", port), 5000)
@@ -87,6 +92,35 @@ abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
         reports.seen.asScala.toList shouldBe Option.when(broken)(error).toList
       }
     }
+  }
+
+  "An empty HTTP response" should "wait for its unused source to finish cleanup" in {
+    val release = Promise[Unit]()
+    val observed = Promise[(Int, Boolean)]()
+    val source = new Body(_ => fail("unexpected pull"), () => release.future)
+    direct(config(source, Some(0L), new Reports)) { result =>
+      observed.success((source.cancels.get(), result.isCompleted))
+      release.success(())
+    }
+    await(observed.future) shouldBe (1, false)
+    source.cancels.get() shouldBe 1
+  }
+
+  it should "report a synchronous failure to launch cleanup without failing the response" in {
+    val failure = new IllegalStateException("adapter unavailable")
+    val reports = new Reports
+    val source = new Body(_ => fail("unexpected pull"))
+    // The usual Future adapter captures throws in delayAsync. A custom
+    // adapter can also refuse the conversion before it returns a Future.
+    val refused = new Effect[Future] {
+      export Effect.futureEffect.{blocking, delay, fail, flatMap, fork, fromTry, map, never, promise, promiseF,
+        pure, recover, recoverF, run, runAsync, sequence, start, uncancelable, unit}
+      def toFuture[A](task: Future[A]): Future[A] = throw failure
+    }
+    val response = new HttpResponseSource(source, reports)(using refused)
+    await(response.cancel())
+    source.cancels.get() shouldBe 1
+    reports.seen.asScala.toList shouldBe List(failure)
   }
 
   "A streamed HTTP response" should "leave a successful natural end to its source" in {

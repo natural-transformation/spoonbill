@@ -50,15 +50,14 @@ nix develop --no-write-lock-file --command sbt --batch --supershell=false \
 ```
 
 The [shared tests](../misc/reactive-streams-tests/HttpResponseSourceContract.scala)
-use Future and a raw loopback socket. Each test sends one GET with no
+include five loopback cases per adapter. Each sends one GET with no
 client retries. In the failure cases the test lets the first chunk through,
 fails the next pull and waits for cancellation with the client still open.
 The zero-length tests check the status, content type, length, application
 header and absence of body bytes. One makes both cleanup and reporting fail.
 
 For a negative control I compiled each original route (`package.scala`
-from `a9800015`) ahead of the updated classes. Running the new suites
-with `-- -z "HTTP response"` selected five loopback cases per adapter.
+from `a9800015`) ahead of the initial test classes.
 Both original routes failed four of five. Neither zero-length case called
 `cancel()`, and both the fixed and unsized failures timed out waiting for
 it. The natural end passed on both. All ten loopback cases passed with the
@@ -66,5 +65,15 @@ updated routes.
 
 Four more tests per adapter drive the HTTP publisher directly. They cover
 same and distinct cleanup errors, a thrown pull with cleanup held pending,
-and disconnect during a pending pull. All 88 focused tests passed, including
-42 per adapter and four state machine tests.
+and disconnect during a pending pull.
+
+The second review found a gap in the cleanup order checks. Both original
+suites passed even when the route returned an empty response while
+cleanup was pending. A new test per adapter holds the cancellation
+promise open and runs ready callbacks inline. It observes one cancellation
+and an incomplete response. After release the request must succeed.
+Both premature-return variants failed the new check. A custom effect
+that refuses conversion to a Future also exercises the synchronous
+cleanup error path. Replacing the successful empty response with that
+error failed the new assertion on both adapters. All 92 focused tests
+passed, including 44 per adapter and four state machine tests.
