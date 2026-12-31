@@ -22,6 +22,8 @@ could close the page and erase text the user had typed.
    or conversion error stops only this download. A denied output
    check normally closes the page and cancels its other downloads.
    A late denial preserves a reload that has already been selected.
+   If page teardown also fails, the refusal remains primary. A different
+   close error goes to the reporter once, even if the reporter throws.
 4. Cancellation and EOF compete to detach the same entry. Call the
    source outside the monitor. Page shutdown and failed pulls start
    cancellation without waiting for a finalizer that might need its
@@ -33,6 +35,8 @@ could close the page and erase text the user had typed.
 | --- | --- |
 | The original owner is lost before the response | GET and HEAD receive 410. An unrelated storage error keeps its original meaning. |
 | A retired view stops accepting work before reload | New GETs and HEADs are refused. Pending or subsequent pulls fail, including a late EOF. |
+| The writer cancels during the page check | A late approval starts no chunk check. The download ends without closing the page. |
+| A chunk check already started before the writer canceled | A genuine denial still fences the page. |
 | A chunk check fails after storage failure queued a reload | The download fails. The plain socket can still deliver its reload frame. |
 | The server closes the page | Unused offers and active bodies are canceled. An already exhausted body still replays EOF. |
 
@@ -74,7 +78,7 @@ A second test cancels while admission is pending and checks delivery.
 
 ### Follow-up controls
 
-All 83 cases in the five suites above passed. With the new ownership
+All 83 cases in the five suites above passed on `fbb6b985`. With the new ownership
 and service tests against `18e43f97`, four of 51 failed. Both GET and
 HEAD exposed a storage error when the owner disappeared between route
 and frontend checks. A late chunk denial lost the reload frame, and
@@ -91,6 +95,23 @@ The December 31 review fixtures passed 20,000 histories of up to 40 events
 (seed 1) and 10,000 threaded races (seed 7). The latter ran three GETs
 against cancellation, page close and source completion. Neither run
 found a broken rule. These are bounded observations on the JVM.
+
+### Refusal and cleanup together
+
+The expanded [ownership suite](../modules/spoonbill/src/test/scala/spoonbill/internal/FrontendDownloadOwnershipSpec.scala)
+failed five of 27 cases on `fbb6b985`. A failing input cancellation
+replaced the owner's refusal on GET, HEAD and a page check during a
+pull. A refused chunk kept the primary error but lost the cleanup
+error. The fifth case canceled the writer while the page check was
+pending. A late approval still started a chunk check, which could
+then close the page.
+
+The controls cover a synchronous throw, a delayed failure, the same
+exception returned by both operations and a reporter that throws.
+They also distinguish withdrawal from an actual refusal of a chunk
+already under review. All 93 cases in the five suites passed with
+the correction. Three runs of the ownership suite with one JVM
+processor passed all 81 cases.
 
 ## Browser and HTTP experiments
 

@@ -11,6 +11,7 @@ import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Queue, Reporter, Stream}
 import spoonbill.internal.Frontend.OutputAdmission
 import spoonbill.server.SessionAccessDenied
+import spoonbill.state.ownership.{StateRepository, StorageProtocol}
 
 final class FrontendDownloadOwnershipSpec extends AnyFlatSpec with Matchers {
   private given Effect[Future]   = Effect.futureEffect
@@ -165,6 +166,109 @@ final class FrontendDownloadOwnershipSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  private enum Check { case Get, Head, Page, Chunk }
+
+  for (check <- Check.values; same <- List(false, true)) {
+    it should s"keep the refusal at $check primary when page cleanup fails (same error=$same)" in {
+      val owner = new StateRepository.OwnerRefusals
+      val refusal = owner.reject(StorageProtocol.Rejection.Lost)
+      val cleanup = if (same) refusal else new IllegalStateException("closing the input")
+      val reports = new TimerTestSupport.Reports
+      reports.failing = true
+      val closed = Promise[Unit]()
+      val delayed = check == Check.Head || check == Check.Chunk
+      val input = new Stream[Future, String] {
+        def pull(): Future[Option[String]] = Future.never
+        def cancel(): Future[Unit] = if (delayed) closed.future else throw cleanup
+      }
+      var live = true
+      val admission = new OutputAdmission[Future] {
+        override private[spoonbill] def lostOwner(error: Throwable): Boolean = owner.lost(error)
+        def apply[A](value: A): Future[A] =
+          if (value.isInstanceOf[Bytes]) Future.failed(refusal) else Future.successful(value)
+      }
+      val page = new Frontend[Future](input, None,
+        beforeUserCallback = Some(() => if (live) Future.unit else Future.failed(refusal)),
+        outputAdmission = Some(admission)
+      )(using Effect.futureEffect, reports, summon[ExecutionContext])
+      val source = new Source
+      val id = offer(page, source)
+      val result = check match {
+        case Check.Get  => live = false; page.resolveFileDownload(id)
+        case Check.Head => live = false; page.describeFileDownload(id)
+        case _ =>
+          val body = await(page.resolveFileDownload(id)).get.stream
+          live = check == Check.Chunk
+          body.pull()
+      }
+      if (delayed) {
+        result.isCompleted shouldBe false
+        closed.failure(cleanup)
+      }
+      val error = await(result.failed)
+      check match {
+        case Check.Get | Check.Head => error shouldBe a[SessionAccessDenied]
+        case _ => error should be theSameInstanceAs refusal
+      }
+      await(page.close())
+      source.cancels.get() shouldBe 1
+      reports.errors.map(_._2) shouldBe (if (same) Vector.empty else Vector(cleanup))
+    }
+  }
+
+  it should "skip output admission when the writer cancels during the page check" in {
+    val permission = Promise[Unit]()
+    val checks = new AtomicInteger
+    var checking = false
+    val page = browser(if (checking) permission.future else Future.unit, Some(new OutputAdmission[Future] {
+      def apply[A](value: A): Future[A] = value match {
+        case _: Bytes => checks.incrementAndGet(); Future.failed(new SessionAccessDenied)
+        case _        => Future.successful(value)
+      }
+    }))
+    try {
+      val source = new Source
+      val body = take(page, source)
+      checking = true
+      val reading = body.pull()
+      reading.isCompleted shouldBe false
+      await(body.cancel())
+      permission.success(())
+      await(reading.failed) shouldBe a[CancellationException]
+      checks.get() shouldBe 0
+      source.cancels.get() shouldBe 1
+      page.interactionIsLive shouldBe true
+    } finally await(page.close())
+  }
+
+  private def delayedCheck(checking: Promise[Unit], permission: Future[Unit]): Frontend[Future] =
+    browser(admit = Some(new OutputAdmission[Future] {
+      def apply[A](value: A): Future[A] = value match {
+        case _: Bytes =>
+          checking.success(())
+          permission.map(_ => value)
+        case _ => Future.successful(value)
+      }
+    }))
+
+  it should "honor a real refusal from a chunk check started before the writer canceled" in {
+    val permission = Promise[Unit]()
+    val checking = Promise[Unit]()
+    val denied = new SessionAccessDenied
+    val page = delayedCheck(checking, permission.future)
+    val source, sibling = new Source
+    val body = take(page, source)
+    offer(page, sibling)
+    val reading = body.pull()
+    await(checking.future)
+    await(body.cancel())
+    permission.failure(denied)
+    await(reading.failed) should be theSameInstanceAs denied
+    page.interactionIsLive shouldBe false
+    source.cancels.get() shouldBe 1
+    sibling.cancels.get() shouldBe 1
+  }
+
   it should "check the page before admitting the bytes of a delayed read" in {
     val denied = new IllegalStateException("authority")
     val checks = new AtomicInteger
@@ -228,14 +332,7 @@ final class FrontendDownloadOwnershipSpec extends AnyFlatSpec with Matchers {
   it should "preserve a queued reload when an outstanding chunk check fails" in {
     val permission = Promise[Unit]()
     val checking = Promise[Unit]()
-    val page = browser(admit = Some(new OutputAdmission[Future] {
-      def apply[A](value: A): Future[A] = value match {
-        case _: Bytes =>
-          checking.success(())
-          permission.future.map(_ => value)
-        case _ => Future.successful(value)
-      }
-    }))
+    val page = delayedCheck(checking, permission.future)
     val source = new Source
     val failure = new IllegalStateException("late denial")
     try {

@@ -191,9 +191,18 @@ final class Frontend[F[_]: Effect](
       won
     }
 
-  // Revoked work must fail without cancelling the pending reload.
-  private def denyOrClose[A](error: Throwable): F[A] =
-    close(preserveReload = true).flatMap(_ => Effect[F].fail(error))
+  // A denied request still needs its original error for owner recognition.
+  // Report a separate teardown failure without replacing that denial.
+  private def denyOrClose[A](error: Throwable): F[A] = {
+    val book = Effect.bookkeeping(Effect[F])
+    val fence = book.recover(book.delayAsync(close(preserveReload = true))) {
+      case NonFatal(other) =>
+        if (other ne error)
+          try reporter.error("Frontend cleanup after denial failed", other)
+          catch { case NonFatal(_) => () }
+    }
+    book.flatMap(fence)(_ => book.fail(error))
+  }
 
   /**
    * Admits a delay (`ctx.delay`) that fires, after authorization. An unguarded
@@ -1036,12 +1045,14 @@ final class Frontend[F[_]: Effect](
         // transfer and only an authority failure fences the page.
         downloadFiles.synchronized(requireServing())
         val frozen = Bytes.wrap(chunk.asArray.clone())
-        val allowed = downloadBook.delayAsync {
-          downloadBook.flatMap(authorizeInteraction())(_ => downloadBook.delayAsync(check(frozen)))
-        }
-        downloadBook.recoverF(allowed) { case error =>
-          val fence = downloadBook.recover(close(preserveReload = true)) { case NonFatal(_) => () }
-          downloadBook.flatMap(fence)(_ => downloadBook.fail(error))
+        downloadBook.flatMap(authorizeInteraction()) { _ =>
+          // The writer can leave while the page check is pending. A
+          // withdrawn claim is local to this download, outside recovery
+          // for a refusal of the output itself.
+          downloadFiles.synchronized(requireServing())
+          downloadBook.recoverF(downloadBook.delayAsync(check(frozen))) {
+            case error => denyOrClose[Bytes](error)
+          }
         }
     }
 
