@@ -1007,9 +1007,11 @@ final class Frontend[F[_]: Effect](
     def metadata(head: Boolean): DownloadFileMeta[F] =
       DownloadFileMeta(if (head) Stream.empty[F, Bytes] else this, size, mime)
 
-    def claim(): Boolean = phase match {
-      case Available(source) => phase = Serving(source); true
-      case _                 => false
+    def claim(): Boolean = downloadFiles.synchronized {
+      phase match {
+        case Available(source) => phase = Serving(source); true
+        case _                 => false
+      }
     }
 
     private def detach(): Option[Stream[F, Bytes]] = downloadFiles.synchronized {
@@ -1056,8 +1058,7 @@ final class Frontend[F[_]: Effect](
         }
     }
 
-    private def canceled(): Nothing =
-      throw new java.util.concurrent.CancellationException("Download canceled") with scala.util.control.NoStackTrace
+    private def canceled(): Nothing = throw new DownloadCanceled
 
     private def requireServing(): Unit = phase match {
       case Serving(_) if interactionIsLive => ()
@@ -1759,6 +1760,9 @@ object Frontend {
   case class ClientSideException(message: String) extends Exception(message)
   case class UnknownCallbackException(callbackType: Int, args: String)
       extends Exception(s"Unknown callback $callbackType with args '$args' received")
+
+  private final class DownloadCanceled
+      extends java.util.concurrent.CancellationException("Download canceled") with scala.util.control.NoStackTrace
 
   private enum DownloadPhase[+A] {
     case Available(source: A)

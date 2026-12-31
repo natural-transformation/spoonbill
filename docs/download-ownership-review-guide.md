@@ -5,6 +5,10 @@ same link used to divide its chunks between them. Without a declared
 size, both downloads could appear complete. Separately, a source error
 could close the page and erase text the user had typed.
 
+If `uploadFile` fails, cancel the stream yourself. A refusal before
+registration can leave it untouched. A failed announcement can
+already have started cancellation. Make cancellation safe to repeat.
+
 ## Follow one request
 
 1. [PostService](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/PostService.scala)
@@ -12,11 +16,13 @@ could close the page and erase text the user had typed.
    checks interaction authority before selecting the descriptor. The
    [legacy bridge](../modules/spoonbill/src/main/scala/spoonbill/server/internal/SpoonbillServiceImpl.scala)
    remains unavailable to guarded sessions.
-2. The registry monitor orders the first GET's move from available to
-   serving. Another GET gets 404, even before the first pull or after
-   a disconnect. Offer a fresh stream to retry. HEAD returns metadata
-   and an independent empty body while the descriptor is registered.
-   Other methods receive 404 and leave the stream available.
+2. The first GET moves the offer from available to serving. Selection
+   and the claim both take the same registry lock. While the page is
+   live, another GET gets 404 even before the first pull or after a
+   disconnect. Once the page is gone, a GET gets 410. Offer a fresh
+   stream to retry. HEAD returns metadata and an independent empty
+   body while the descriptor is registered. Other methods receive
+   404 and leave the stream available.
 3. Serving keeps the source reachable for page shutdown. If output
    admission applies, freeze each chunk before the check. A source
    or conversion error stops only this download. A denied output
@@ -43,14 +49,22 @@ could close the page and erase text the user had typed.
 The server can keep a page alive until its idle timeout after a tab
 closes. Cancellation asks the source to stop. A blocked source may
 still need to finish a read. Akka HTTP and Pekko HTTP can log a
-truncated response at error level. The expected cancellation exception
+truncated response at error level. The `DownloadCanceled` exception
 omits its stack trace by default.
 
-Selection and delivery to the consumer are separate. If the recipient
-fails after selection, for example in a throwing Future continuation,
-the GET has still spent the descriptor. A recipient abandoning a body
-must cancel it. Otherwise the source can remain registered until page
-shutdown, including when a transport never starts its first pull.
+## Interruption after a claim
+
+A GET spends the descriptor before the HTTP writer receives the body.
+A recipient abandoning a body must cancel it. If the request ends
+before delivery, for example in a throwing Future continuation, the
+source can stay open until the server closes the page.
+
+In two December 31 review runs, the probe interrupted ZIO HTTP requests
+at random times inside an in-process handler and its body reader. Of
+20,000 requests per run, 164 and 161 respectively took the stream
+without pulling or canceling it. A second GET received 404. Page
+shutdown still released the sources. The timing of the probe determines
+how often it hits this window.
 
 The legacy stream tracks source consumption through EOF. Confirming
 the final socket write belongs to the HTTP adapter. The separate
@@ -84,9 +98,10 @@ HEAD exposed a storage error when the owner disappeared between route
 and frontend checks. A late chunk denial lost the reload frame, and
 ordinary cancellation captured a full stack trace.
 
-Further controls removed synchronization at selection, canceled a source
-under the registry lock, skipped cleanup of a failed announcement, or
-skipped the route's liveness check. Each broke its corresponding test.
+Controls at that revision removed synchronization at selection,
+canceled a source under the registry lock, skipped cleanup of a failed
+announcement, or skipped the route's liveness check. Each broke its
+corresponding test.
 An intentionally non-returning body cancellation failed its test in
 three seconds. The ownership suite uses bounded waits, without a shared
 serial executor that could prevent its timeout from running.
@@ -112,6 +127,27 @@ They also distinguish withdrawal from an actual refusal of a chunk
 already under review. All 93 cases in the five suites passed with
 the correction. Three runs of the ownership suite with one JVM
 processor passed all 81 cases.
+
+### Claim and reload controls
+
+In a temporary copy we moved the claim after the registry lookup
+returned. Locking only the lookup let multiple GETs win in four of
+6,000 rounds, with up to three winners. With `claim()` also taking
+the registry lock, all 6,000 rounds had one winner. Each round
+released 16 GETs from one promise. Half ran with two JVM processors
+and half with four. The implementation keeps the claim inside the
+registry decision.
+
+The ownership suite now holds the publication lock during retirement
+until the thread denying a chunk blocks on that lock. Reading the
+reload decision before taking the lock lost the reload in this test.
+Two other controls claimed cleanup while preserving the reload or
+ignored an explicit close with a reload queued. Both left an unused
+source open and failed the suite. The cancellation name check also
+failed on the anonymous exception in `10d6497b`.
+
+With the changes, all 95 tests in the five suites passed. Three more
+runs with one JVM processor passed all 29 ownership tests each.
 
 ## Browser and HTTP experiments
 

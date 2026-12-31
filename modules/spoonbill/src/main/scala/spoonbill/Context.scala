@@ -334,10 +334,16 @@ object Context {
     def listFiles(id: ElementId): F[List[FileHandler]]
 
     /**
-     * Offer a one-shot download to the browser. HEAD reads metadata only.
-     * The first authorized GET takes the stream. Closing the page withdraws
-     * an unused offer and cancels an active download. To retry an interrupted
-     * download, offer a fresh stream with another call.
+     * Offer a one-shot download to the browser. If this call fails, cancel
+     * the stream yourself. Make cancellation safe to repeat because Spoonbill
+     * may already have canceled it.
+     *
+     * HEAD reads metadata only. The first authorized GET takes the stream.
+     * Further GETs return 404 while the page is live and 410 once it is gone.
+     * If the request stops after taking the stream but before the HTTP writer
+     * receives it, the source can stay open until the server closes the page.
+     * Closing the page cancels outstanding downloads and unused offers.
+     * To retry, offer a fresh stream with another call.
      */
     def uploadFile(
       name: String,

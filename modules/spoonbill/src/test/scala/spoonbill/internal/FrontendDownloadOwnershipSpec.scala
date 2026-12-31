@@ -1,6 +1,5 @@
 package spoonbill.internal
 
-import avocet.Id
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.flatspec.AnyFlatSpec
@@ -122,6 +121,7 @@ final class FrontendDownloadOwnershipSpec extends AnyFlatSpec with Matchers {
     await(page.close())
     val error = await(body.pull().failed)
     error shouldBe a[CancellationException]
+    error.getClass.getSimpleName shouldBe "DownloadCanceled"
     error.getStackTrace shouldBe empty
     source.pulls.get() shouldBe 1
   }
@@ -329,13 +329,42 @@ final class FrontendDownloadOwnershipSpec extends AnyFlatSpec with Matchers {
     source.cancels.get() shouldBe 1
   }
 
-  it should "preserve a queued reload when an outstanding chunk check fails" in {
-    val permission = Promise[Unit]()
-    val checking = Promise[Unit]()
+  it should "wait for a concurrent storage failure to select its reload before closing on a denial" in {
+    val permission, checking = Promise[Unit]()
     val page = delayedCheck(checking, permission.future)
-    val source = new Source
+    val failure = new IllegalStateException("late denial")
+    val denier = new Thread(() => { permission.failure(failure); () })
+    try {
+      val reading = take(page, new Source).pull()
+      await(checking.future)
+      page.retireAfterStorageFailure { () =>
+        // The publication lock is held, but the reload has yet to be selected.
+        // Parasitic callbacks run the denial on the thread answering the check.
+        denier.start()
+        val limit = System.nanoTime() + 3.seconds.toNanos
+        while (denier.isAlive && denier.getState != Thread.State.BLOCKED && System.nanoTime() < limit) Thread.`yield`()
+        denier.getState shouldBe Thread.State.BLOCKED
+        true
+      } shouldBe true
+      await(reading.failed) should be theSameInstanceAs failure
+      await(page.reloadAfterStorageFailure())
+      await(page.outgoingMessages.pull()) shouldBe Some("[1 ]")
+    } finally {
+      denier.join(5000)
+      await(page.close())
+    }
+    denier.isAlive shouldBe false
+  }
+
+  it should "preserve a queued reload on a late denial and leave cleanup to explicit close" in {
+    val permission, checking = Promise[Unit]()
+    val page = delayedCheck(checking, permission.future)
+    val source, unused = new Source
     val failure = new IllegalStateException("late denial")
     try {
+      offer(page, unused)
+      val waiting = page.evalJs("1")
+      await(page.outgoingMessages.pull()) shouldBe defined
       val reading = take(page, source).pull()
       await(checking.future)
       page.retireAfterStorageFailure(() => true) shouldBe true
@@ -343,8 +372,24 @@ final class FrontendDownloadOwnershipSpec extends AnyFlatSpec with Matchers {
       permission.failure(failure)
       await(reading.failed) should be theSameInstanceAs failure
       source.cancels.get() shouldBe 1
+      unused.cancels.get() shouldBe 0
+      waiting.isCompleted shouldBe false
       await(page.outgoingMessages.pull()) shouldBe Some("[1 ]")
+      await(page.close())
+      unused.cancels.get() shouldBe 1
+      waiting.isCompleted shouldBe true
+      await(page.outgoingMessages.pull()) shouldBe None
     } finally await(page.close())
+  }
+
+  it should "withdraw an unused offer when explicitly closed with a reload still queued" in {
+    val page = browser()
+    val unused = new Source
+    offer(page, unused)
+    page.retireAfterStorageFailure(() => true) shouldBe true
+    await(page.reloadAfterStorageFailure())
+    await(page.close())
+    unused.cancels.get() shouldBe 1
   }
 
   it should "cancel outside the registry lock and let the writer await its source" in {

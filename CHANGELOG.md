@@ -77,7 +77,8 @@
   See the [failure cases](docs/hub-failure-review-guide.md).
 - **Repeated requests for a download could silently split the file.**
   The first authorized GET now takes the stream offered by `uploadFile`.
-  HEAD reads metadata. Repeated GETs and other methods receive 404.
+  HEAD reads metadata. Repeated GETs receive 404 while the page is live
+  and 410 once it is gone. Other methods receive 404.
   To retry, offer a fresh stream. A source failure ends only its download,
   preserving the page and unsaved input.
 - **A browser could show a partial download as complete.** Closing the
