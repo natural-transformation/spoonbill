@@ -12,7 +12,7 @@ import spoonbill.server.HttpResponse
 import spoonbill.web.PathAndQuery.{/, Root}
 import spoonbill.web.Response
 import zio.{Duration, Promise, Task, Unsafe, ZEnvironment, ZIO}
-import zio.http.{Handler, HandlerAspect, Path, Request, Routes, Server, Status, URL}
+import zio.http.{Handler, HandlerAspect, Method, Path, Request, Routes, Server, Status, URL}
 
 final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
   import ZioHttpKeepAliveFixture.*
@@ -344,6 +344,29 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  for (size <- List(None, Some(4L))) {
+    "A direct HEAD" should s"release the source before returning only the GET metadata for size $size" in {
+      // The server also suppresses HEAD writes and withdraws unclaimed
+      // responses. Neither safeguard is present for a direct caller.
+      val source = new Source(List("file"))
+      val head = request.copy(method = Method.HEAD)
+      run(ZIO.scoped {
+        for {
+          app   <- service(source, size)
+          reply <- app.toHandler.runZIO(head)
+          _ = source.cancels.get() shouldBe 1
+          body  <- reply.body.asString
+        } yield {
+          reply.status.code shouldBe 200
+          reply.body.knownContentLength shouldBe size
+          body shouldBe empty
+        }
+      })
+      source.pulls.get() shouldBe 0
+      source.cancels.get() shouldBe 1
+    }
+  }
+
   for (size <- List(None, Some(4L), Some(0L))) {
     "A HEAD request" should s"release the unused source and preserve the next response for size $size" in {
       val source = new Source(List("file"))
@@ -379,6 +402,18 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
   }
 
   for (parts <- List(List("abc", "def", "unread"), List("abcd", "extra", "unread"))) {
+    "A direct body reader" should s"reject surplus bytes after ${parts.head} without reaching EOF" in {
+      val source = new Source(parts)
+      val reports = new Reports
+      val body = new ResponseSource(source, reports).body(Some(4L))
+      val result = run(body.flatMap(_.asString).either)
+      val error = result.swap.getOrElse(fail(s"Accepted a response with surplus bytes: $result"))
+      error shouldBe a[ResponseBoundary.SurplusBody]
+      reports.errors.toArray.toList shouldBe List(error)
+      source.pulls.get() shouldBe 2
+      source.cancels.get() shouldBe 1
+    }
+
     "A response with a surplus" should s"send the declared prefix then close after ${parts.head}" in {
       val source = new Source(parts)
       val reports = new Reports

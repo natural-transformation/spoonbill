@@ -55,6 +55,13 @@ source-specific timeout. A source's own failed pull ends the connection
 without a separate adapter report. The adapter reports framing errors,
 invalid metadata and distinct cleanup failures.
 
+The application still owns any source that its effect has yet to
+return. Interruption can strike inside `ZIO.attempt` or `Effect.delay`
+after allocation, before the adapter receives a response. Prefer lazy
+acquisition on first pull or arrange scoped release. If the last
+operation is short and bounded, masking just the final construction
+can protect the handoff. Keep long waits interruptible.
+
 The adapter rejects a status outside 100–599, a field name that is
 not an HTTP token, forbidden controls in values, negative, malformed
 or duplicate lengths and an explicit length that differs from the
@@ -198,3 +205,58 @@ support for a sequence of informational and final responses.
 * The 37 boundary and two embedded checks passed, as did the remaining
   115 module tests. The package check first rejected the order of the
   new source in the expected manifest. Keep that list sorted.
+
+## Checks after adding server withdrawal
+
+Changing the adapter to treat HEAD as GET still passed the socket
+tests at `cb402ae8`. The Netty encoder suppressed the body and the
+request scope canceled it afterward. A direct caller would have seen
+the file. The two direct HEAD cases check cancellation before return,
+the known or absent size, an empty body and zero source pulls.
+
+The revised suites initially detected 72 of 73 mutations. The direct
+HEAD tests caught the remaining one. Two surplus variants were caught
+only when the next socket read timed out. Direct body checks now
+require `SurplusBody` for both a crossing chunk and a later extra
+byte. They also check two pulls, one report and one cancellation.
+Removing the server's withdrawal callback separately failed four
+middleware tests.
+
+### Interrupt before receipt
+
+One of 4,800 mixed requests left a source untouched after an immediate
+disconnect. That run had no trace markers. In a separate control,
+interrupting the application during response construction lost the
+value in 25 of 25 trials with each of `Effect.delay` and `ZIO.attempt`.
+The same happened with no HTTP server. Marking construction, adapter
+receipt and first read on real sockets let us distinguish the stages.
+
+| Delay before disconnect | Unmodified handler | Marked handler | Only construction masked |
+| --- | --- | --- | --- |
+| 0, 1 or 5 ms | 4 of 1,811 | 3 of 1,894 | 0 of 1,837 |
+| 0–120 μs | 36 of 363 | 26 of 577 | 0 of 178 |
+
+Cells count untouched sources among those constructed. Each column
+used a fresh run of 3,000 and 5,000 local requests respectively.
+All 29 marked losses preceded adapter receipt. All 2,442 streams that
+reached the adapter ended or were canceled. These trials show a way
+to reproduce the symptom. They cannot establish where the unmarked
+request stopped.
+
+### Large responses
+
+We compared the prior and revised server using the same 32 MiB fixture
+and JDK 21. Every one of 1,024 transfers had the expected length,
+checksum, framing, pull count and subsequent GET. Fresh JVM batches
+on a busy host suggested a 19% fixed and 35% chunked slowdown. The
+direction changed between batches. Alternating individual fetches
+between warm servers produced these median paired changes.
+
+| 40 measured pairs per framing in each run | Fixed | Chunked |
+| --- | ---: | ---: |
+| Timed fetches | +10.9% | +1.8% |
+| Repeat with GC and compilation logging | +0.2% | −0.9% |
+
+The timer included both checksums and the subsequent GET. Host load
+varied. The results establish neither a consistent speedup nor a
+consistent slowdown.

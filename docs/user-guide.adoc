@@ -1077,7 +1077,11 @@ The derived server skips the body writer for streamed HEAD and 304
 responses, including your own routes. Acquire any native stream resources
 on first use or release them in the request scope.
 
-For Spoonbill responses, unused bodies are canceled. Keep cleanup prompt.
+Until your handler returns a response, it owns what it opens.
+Interruption during `Effect.delay` can prevent a newly created response
+from reaching Spoonbill. Prefer opening resources on first use or
+arrange scoped release. Once the standard server receives the response,
+it cancels any unused Spoonbill body. Keep cleanup prompt.
 A HEAD or zero-length response waits for cleanup and can return 500 if it
 fails. A blocked cleanup can delay the response indefinitely. See the
 link:zio-response-boundaries-review-guide.md[metadata and middleware limits].
