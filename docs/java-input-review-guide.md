@@ -27,6 +27,11 @@ made the reader try to fill the rest of the buffer, even after EOF.
    A missing codec can throw a `LinkageError` on a worker. Translate it
    to an `IOException` with the original cause inside the read so the
    effect can complete and the resource owner can close the input.
+5. In [InputExecutionSpec](../modules/effect/src/test/scala/spoonbill/effect/io/InputExecutionSpec.scala),
+   follow two callers sharing one worker. Capture the context class
+   loader on each submission to the reader executor. It stays installed
+   through the read and inline callbacks. Restore the worker's previous
+   loader even if the task changes it or throws.
 
 Limit concurrent transfers. The cached pool has no fixed thread bound.
 A waiting read can occupy a worker until the input responds. A client
@@ -43,7 +48,7 @@ uses this same reader.
 git diff origin/main...HEAD -- modules/effect interop/ce2
 nix develop --no-write-lock-file --command sbt --batch --supershell=false \
   -Dsbt.server.autostart=false \
-  'effect/testOnly spoonbill.effect.io.JavaIOSpec' \
+  'effect/testOnly spoonbill.effect.io.JavaIOSpec spoonbill.effect.io.InputExecutionSpec' \
   'ce2/testOnly spoonbill.cats.ExecutionContextSpec' \
   'standalone/testOnly spoonbill.standalone.StandaloneDownloadSpec'
 ```
@@ -90,3 +95,18 @@ codec tests now wait at most three seconds each for the pull result.
 They and the executor check failed on the earlier branch. All 14 Java
 reader cases, both Cats Effect 2 execution context cases and all four
 standalone download cases passed with the correction.
+
+## Context class loader control
+
+The JDK 21 probe loaded an application resource from a child class
+loader. At `d44bc2ce` both the read and a waiting Future callback saw
+the system loader and the resource lookup failed. Copying the loader
+when creating the worker fixed that single-application case.
+
+In a second trial two applications alternated for 20 submissions.
+The same worker handled all 20 tasks. The factory-only change used
+the wrong loader ten times and kept the first loader while idle.
+Per-task installation returned the correct resource for every call
+and restored the idle loader after each. The two regression tests
+cover the waiting callback, task failure and restoration. A callback
+scheduled on a different executor follows that executor's rules.

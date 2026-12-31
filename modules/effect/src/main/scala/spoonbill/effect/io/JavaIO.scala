@@ -2,7 +2,7 @@ package spoonbill.effect.io
 
 import java.io.{IOException, InputStream}
 import java.util.Arrays
-import java.util.concurrent.Executors
+import java.util.concurrent.{Executor, Executors}
 import java.util.zip.InflaterInputStream
 import scala.concurrent.ExecutionContext
 import spoonbill.data.BytesLike
@@ -13,15 +13,31 @@ object JavaIO {
   // Future, Cats Effect 2 and Monix submit blocking work to the supplied
   // executor. A waiting input must leave the global pool free to feed it.
   // Idle workers expire. Do not copy the submitting thread's local state.
-  private val readers = ExecutionContext.fromExecutor(Executors.newCachedThreadPool { task =>
+  private val readers = readerContext(Executors.newCachedThreadPool { task =>
     val thread = new Thread(null, task, "spoonbill-input", 0L, false)
     thread.setDaemon(true)
+    thread.setContextClassLoader(ClassLoader.getSystemClassLoader)
     thread
   })
+
+  // Cached workers can serve different applications. Scope the loader to
+  // each submission, including any continuation that runs on this worker.
+  private[io] def readerContext(executor: Executor): ExecutionContext =
+    ExecutionContext.fromExecutor { task =>
+      val loader = Thread.currentThread().getContextClassLoader
+      executor.execute { () =>
+        val worker = Thread.currentThread()
+        val previous = worker.getContextClassLoader
+        worker.setContextClassLoader(loader)
+        try task.run()
+        finally worker.setContextClassLoader(previous)
+      }
+    }
 
   /** Read an existing input in chunks of at most `chunkSize` bytes.
     * A nonpositive chunk size throws `IllegalArgumentException` at the call site.
     * Future, Cats Effect 2 and Monix use dedicated cached daemon threads.
+    * Each reader task uses the submitting thread's context class loader.
     * Cats Effect 3 and ZIO use their own blocking pools. Limit simultaneous
     * inputs and set read timeouts on sources that can wait indefinitely.
     * Closing an input may leave a read blocked until the producer responds.

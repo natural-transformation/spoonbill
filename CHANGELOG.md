@@ -13,7 +13,8 @@
 - **Java inputs could silently lose bytes.** `JavaIO.fromInputStream` and
   `FileIO.readBytes` wait for data, return short reads immediately and
   end only at EOF. Future, Cats Effect 2 and Monix use dedicated reader
-  threads. Cats Effect 3 and ZIO use their own blocking pools. A missing
+  threads with the submitting caller's context class loader. Cats Effect 3
+  and ZIO use their own blocking pools. A missing
   codec fails the read with an `IOException`. A nonpositive chunk size
   throws immediately. See the [input tests](docs/java-input-review-guide.md).
 - **A throwing Future hook could block later sign-in checks.** A
