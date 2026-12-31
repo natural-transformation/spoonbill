@@ -22,25 +22,39 @@ made the reader try to fill the rest of the buffer, even after EOF.
    bytes, then EOF. `delayAsync` defers submission to `Effect.blocking`
    even when that method creates an eager Future.
 4. Future, Cats Effect 2 and Monix use a dedicated cached executor with
-   daemon workers. A Cats Effect 2 continuation can resume on a reader
-   thread. Cats Effect 3 and both ZIO versions use their native pools.
-   A missing codec can throw a `LinkageError` on a worker. Translate it
-   to an `IOException` with the original cause inside the read so the
-   effect can complete and the resource owner can close the input.
+   daemon workers. A Future or Cats Effect 2 continuation can resume on
+   a reader thread. Cats Effect 3 and both ZIO versions use their native
+   pools. The input wrapper translates `LinkageError` and
+   `StackOverflowError` into `IOException` with the original cause.
+   This covers `available()`, `read()` and `close()`, including cancellation.
 5. In [InputExecutionSpec](../modules/effect/src/test/scala/spoonbill/effect/io/InputExecutionSpec.scala),
    follow two callers sharing one worker. Capture the context class
    loader on each submission to the reader executor. It stays installed
    through the read and inline callbacks. Restore the worker's previous
-   loader even if the task changes it or throws.
+   loader even if the task changes it or throws. A separate case holds
+   one input in `read()` while a second pull completes. The factory test
+   creates a fresh worker so an idle worker cannot hide inherited locals.
 
 Limit concurrent transfers. The cached pool has no fixed thread bound.
 A waiting read can occupy a worker until the input responds. A client
 disconnect or a call to `cancel()` may leave a read blocked. Set a
-timeout on the input. Avoid `PipedInputStream` across long pauses
-because the last reader thread can retire. For bulk sources that
-always advertise zero, consider `BufferedInputStream` to avoid one
-byte per pull. [FileIO.readBytes](../modules/effect/src/main/scala/spoonbill/effect/io/FileIO.scala)
+timeout on the input. Avoid Java pipes across long pauses. Even a
+`PipedOutputStream` written inside `foreach` can lose its writer when
+the reader thread running that callback retires.
+
+An input that always reports zero available bytes or uses one as a
+readiness flag can cost one pull per byte. Examples include
+`DeflaterInputStream` and a gzip reader behind a filter. Consider
+`BufferedInputStream` for bulk data. A gzip reader passed directly
+already gets bulk reads.
+[FileIO.readBytes](../modules/effect/src/main/scala/spoonbill/effect/io/FileIO.scala)
 uses this same reader.
+
+The wrapper leaves other VM failures to the runtime. In particular,
+`InternalError` and `OutOfMemoryError` can kill the worker and leave
+a pull pending. The existing `Stream.unfoldResource` can retry a
+failed EOF close, and a close failure can replace a read failure.
+Use inputs that tolerate repeated close calls.
 
 ## Run locally
 
@@ -90,8 +104,8 @@ These are individual local runs. All six adapters delivered the same
 once on codec failure. Canceling a blocked pipe still required producer
 activity to wake the read.
 
-A suite-level timer failed to bound the original stuck Future. The two
-codec tests now wait at most three seconds each for the pull result.
+A suite-level timer failed to bound the original stuck Future. At this
+stage the two codec tests used a three-second wait for the pull result.
 They and the executor check failed on the earlier branch. All 14 Java
 reader cases, both Cats Effect 2 execution context cases and all four
 standalone download cases passed with the correction.
@@ -110,3 +124,27 @@ Per-task installation returned the correct resource for every call
 and restored the idle loader after each. The two regression tests
 cover the waiting callback, task failure and restoration. A callback
 scheduled on a different executor follows that executor's rules.
+
+## Reader failure and scheduling controls
+
+Every Future wait in `JavaIOSpec` now has a five-second limit. Against
+`66cecbcf`, four pulls hit it. Three overflowed the stack in `available()`,
+`read()` or `close()`. The fourth failed to link a codec in `close()`.
+The cancellation test also got a boxed `ExecutionException`. With the
+wrapper all 23 Java input cases passed, as did both Cats Effect 2 and
+all four standalone download cases.
+
+* With a 1 MiB stack, a chain of 10,000 nested `SequenceInputStream`s
+  left the pull pending on Future, Cats Effect 2 and Monix. On the fixed
+  reader all six adapters reported `IOException` caused by
+  `StackOverflowError` and read the next independent input successfully.
+  ZIO 1 also logged the failure as an unchecked error. The handler
+  runs after the nested calls unwind. Synthetic
+  `InternalError` and `OutOfMemoryError` still escaped on the three
+  Future-based readers.
+* Changing the cached pool to a single worker made the independent pull
+  miss its three-second limit. Disabling daemon mode failed two cases.
+  Enabling inherited thread locals failed the fresh-worker case.
+* In 2,000 alternating reads from two applications, the reader and the
+  waiting Future callback always saw the submitting application's loader.
+  Both idle workers held the system loader afterward.
