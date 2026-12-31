@@ -20,7 +20,12 @@ observed the same result or the same failure.
    results must be 1 then 2. A failed first run must allow a fresh attempt.
 3. This affects repeatable effects. A Scala Future remains eager. Canceling
    a caller does not guarantee that already submitted JVM work will stop.
-   Repeating a task that writes to storage can perform a second write.
+   [`JdbcTransactionExecutor.transact`](../modules/security-jdbc/src/main/scala/spoonbill/security/jdbc/JdbcTransactionExecutor.scala)
+   returns this effect directly. Running it twice can commit twice.
+   The [operation protocol](../modules/spoonbill/src/main/scala/spoonbill/security/transaction/OperationTransactions.scala)
+   uses an internal `transactOnce` guard and rejects a second execution.
+   A scheduling refusal can now occur during execution. Handling a lost
+   JDBC lane after an executor failure is separate from task construction.
 
 Both cases failed on each unmodified adapter at `a9800015`. All four
 passed after the change, followed by the full Cats Effect 2 and Monix

@@ -44,6 +44,9 @@
 - **Blocking work could start before a task ran.** Cats Effect 2 and
   Monix now submit `Effect.blocking` work once per execution. Running
   the same task again repeats the operation, including its side effects.
+  Running a task returned by `JdbcTransactionExecutor.transact` twice
+  can therefore commit two transactions. The operation protocol's
+  internal `transactOnce` guard still rejects a second execution.
 - **A late Monix reply could make an async table update throw.** If
   `promiseF` registration fails first, a later reply now leaves that failure
   intact and lets the caller of `AsyncTable.put` or `remove` finish normally.
