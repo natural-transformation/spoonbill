@@ -65,10 +65,12 @@ const handler = 'zio/http/netty/WebSocketAppHandler.class';
 const encoder = 'zio/http/netty/server/NettyResponseEncoder';
 const initializer = 'zio/http/netty/server/ServerChannelInitializer';
 const inbound = 'zio/http/netty/server/ServerInboundHandler';
-assert(runtime.has(encoder + '$Head.class'), 'Missing streamed HEAD marker');
-assert(entry(runtime, encoder + '$.class').includes(Buffer.from('NettyResponseEncoder$Head')), 'Unpatched HEAD encoder');
+assert(runtime.has(encoder + '$HeaderOnly.class'), 'Missing header-only response marker');
+assert(entry(runtime, encoder + '$.class').includes(Buffer.from('NettyResponseEncoder$HeaderOnly')), 'Unpatched response encoder');
+assert(entry(runtime, inbound + '.class').includes(Buffer.from('NettyResponseEncoder$HeaderOnly')), 'Unpatched response writer');
+assert(entry(runtime, inbound + '.class').includes(Buffer.from('ServerResponseScope')), 'Missing response scope');
 assert([...runtime.keys()].some(name => name.startsWith(initializer + '$') && name.endsWith('.class') &&
-  entry(runtime, name).includes(Buffer.from('NettyResponseEncoder$Head'))), 'Missing HEAD wire framing');
+  entry(runtime, name).includes(Buffer.from('NettyResponseEncoder$HeaderOnly'))), 'Missing header-only wire framing');
 assert.deepEqual([...runtime.keys()].filter(name => name.startsWith('zio/http/netty/WebSocketAppHandler')).sort(),
   [handler, 'zio/http/netty/WebSocketAppHandler.tasty']);
 assert(entry(runtime, handler).includes(Buffer.from('spoonbillBoundedIngressVersion')), 'Unpatched handler bytecode');
@@ -98,6 +100,7 @@ assert.deepEqual(Object.keys(manifest.patchSources).sort(), [
   encoder + '.scala',
   initializer + '.scala',
   inbound + '.scala',
+  'zio/http/netty/server/ServerResponseScope.scala',
 ]);
 for (const [name, checksum] of Object.entries(manifest.patchSources)) {
   assert.equal(sha(fs.readFileSync(path.join(tracked, 'src/main/scala', name))), checksum, `Tracked patch ${name}`);

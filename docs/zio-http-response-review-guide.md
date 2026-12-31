@@ -30,8 +30,10 @@ still lets other consumers read a prefix and resume from the source.
 
 The body finalizer runs when a started response stream exits. The
 [response boundary follow-up](zio-response-boundaries-review-guide.md)
-handles HEAD without starting the source and adds withdrawal for a
-failed request scope. The handler owns an input until it returns a
+handles HEAD and bodyless status codes without starting the source.
+With the derived Netty runtime, the end of a request also withdraws
+unclaimed responses. A direct caller can still return a body from a
+successful scope. The handler owns an input until it returns a
 response. A blocked read can delay discovery of a disconnect or
 prevent the pull from unwinding. Use a read timeout for inputs that
 can wait indefinitely.

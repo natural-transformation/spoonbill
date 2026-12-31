@@ -12,7 +12,7 @@ import spoonbill.server.HttpResponse
 import spoonbill.web.PathAndQuery.{/, Root}
 import spoonbill.web.Response
 import zio.{Duration, Promise, Task, Unsafe, ZEnvironment, ZIO}
-import zio.http.{Path, Request, Server, URL}
+import zio.http.{Handler, HandlerAspect, Path, Request, Routes, Server, Status, URL}
 
 final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
   import ZioHttpKeepAliveFixture.*
@@ -23,10 +23,11 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
   private final class Source(chunks: List[String], error: Option[Throwable] = None) extends Stream[AppTask, Bytes] {
     val pulls = new AtomicInteger
     val cancels = new AtomicInteger
+    val canceled = scala.concurrent.Promise[Unit]()
     def pull(): AppTask[Option[Bytes]] =
       ZIO.succeed(chunks.lift(pulls.getAndIncrement()).map(value => Bytes.wrap(value.getBytes(US_ASCII))))
     def cancel(): AppTask[Unit] =
-      ZIO.succeed(cancels.incrementAndGet()) *> error.fold(ZIO.unit)(ZIO.fail(_))
+      ZIO.succeed { cancels.incrementAndGet(); canceled.trySuccess(()) } *> error.fold(ZIO.unit)(ZIO.fail(_))
   }
 
   private final class Reports extends Reporter {
@@ -43,11 +44,12 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
     source: Source,
     length: Option[Long],
     reporter: Reporter = silentReporter,
-    fields: Seq[(String, String)] = Seq("X-Test" -> "kept")
+    fields: Seq[(String, String)] = Seq("X-Test" -> "kept"),
+    status: Response.Status = Response.Status.Ok
   ) =
     routes(config(http = Some {
       case req if req.pq.asPath == Root / "next" => HttpResponse.ok[AppTask]("next")
-      case _ => ZIO.succeed(Response(Response.Status.Ok, source, fields, length))
+      case _ => ZIO.succeed(Response(status, source, fields, length))
     }).copy(reporter = reporter))
 
   private val request = Request.get(URL(Path.decode("/file")))
@@ -61,6 +63,76 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
     intercept[IllegalArgumentException](ResponseBoundary.metadata(other, Some(-1L)))
     intercept[IllegalArgumentException](ResponseBoundary.metadata(List("Transfer-Encoding" -> "gzip"), None))
     intercept[IllegalArgumentException](ResponseBoundary.metadata(("Transfer-Encoding" -> "chunked") :: streamed, None))
+    for (bad <- List("", "+4"))
+      intercept[IllegalArgumentException](ResponseBoundary.metadata(List("Content-Length" -> bad), None))
+    intercept[IOException](ResponseBoundary.metadata(List("Content-Length" -> "99999999999999999999"), None))
+    ResponseBoundary.metadata(List("Content-Length" -> " 04 "), None).length shouldBe Some(4L)
+    ResponseBoundary.metadata(List("Transfer-Encoding" -> " Chunked "), None).length shouldBe None
+  }
+
+  for ((code, length, expected) <- List(
+    (304, Some(4L), Some("4")), (304, None, None), (204, Some(4L), None), (205, Some(4L), Some("0"))
+  )) {
+    "A bodyless response" should s"keep the next request usable after $code with size $length" in {
+      val source = new Source(Nil)
+      val reports = new Reports
+      val app = service(source, length, reports, status = Response.Status(code, "no body"))
+      val (first, next) = run(withServer(app) { port =>
+        for {
+          client <- RawHttpConnection.open(port)
+          answer <- client.exchange("GET", "/file")
+          next   <- client.exchange("GET", "/next")
+        } yield (answer, next)
+      })
+      first.status shouldBe code
+      first.header("X-Test") shouldBe Some("kept")
+      first.header("Content-Length") shouldBe expected
+      first.body shouldBe empty
+      first.chunked shouldBe false
+      next.text shouldBe "next"
+      source.pulls.get() shouldBe 0
+      source.cancels.get() shouldBe 1
+      reports.errors.size() shouldBe 0
+    }
+  }
+
+  it should "release an unused informational source before returning" in {
+    val source = new Source(List("file"))
+    val app = service(source, Some(4L), status = Response.Status(103, "Early Hints"))
+    val (status, size) = run(ZIO.scoped {
+      app.flatMap(_.toHandler.runZIO(request)).map(answer => (answer.status.code, answer.body.knownContentLength))
+    })
+    status shouldBe 103
+    size shouldBe Some(0L)
+    source.pulls.get() shouldBe 0
+    source.cancels.get() shouldBe 1
+  }
+
+  it should "reject an invalid status before the driver can lose the source" in {
+    val source = new Source(List("file"))
+    val reports = new Reports
+    val app = service(source, None, reports, status = Response.Status(-1, "invalid"))
+    val answer = run(ZIO.scoped(app.flatMap(_.toHandler.runZIO(request))))
+    answer.status.code shouldBe 500
+    source.pulls.get() shouldBe 0
+    source.cancels.get() shouldBe 1
+    reports.errors.size() shouldBe 1
+  }
+
+  it should "report the original cleanup error and return 500 regardless of its class" in {
+    for (cause <- List(
+      new java.io.FileNotFoundException, new java.nio.file.AccessDeniedException("x"),
+      new IllegalArgumentException, new java.net.SocketTimeoutException
+    )) {
+      val source = new Source(Nil, Some(cause))
+      val reports = new Reports
+      val response = run(ZIO.scoped(service(source, Some(0L), reports).flatMap(_.toHandler.runZIO(request))))
+      withClue(cause.getClass.getName) {
+        response.status.code shouldBe 500
+        reports.errors.toArray.toList shouldBe List(cause)
+        source.cancels.get() shouldBe 1
+      }
+    }
   }
 
   "Explicit framing" should "reject invalid metadata before any pull and cancel the source" in {
@@ -136,6 +208,49 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
           }
         } yield ()
       }.timeoutFail(new IOException("Request did not withdraw its body"))(Duration.fromSeconds(5)))
+    }
+  }
+
+  for ((name, status, aspect) <- List(
+    ("replace", 200, HandlerAspect.updateResponse(_ => zio.http.Response.text("replacement"))),
+    ("rewrite to 304", 304, HandlerAspect.updateResponse(_.status(Status.Custom(304, "Not Modified")))),
+    ("fail", 502, HandlerAspect.patchZIO(_ => ZIO.fail(zio.http.Response.status(Status.BadGateway))))
+  )) {
+    "The HTTP server" should s"withdraw an unclaimed body when middleware changes the response ($name)" in {
+      val source = new Source(List("file"))
+      val response = run(withServer(service(source, Some(4L)).map(_ @@ aspect)) { port =>
+        for {
+          client <- RawHttpConnection.open(port)
+          answer <- client.exchange("GET", "/file")
+          // Check before client disconnect or server shutdown can release it.
+          _ <- ZIO.fromFuture(_ => source.canceled.future)
+                 .timeoutFail(new IOException("The server left a discarded response open"))(Duration.fromSeconds(3))
+        } yield answer
+      })
+      response.status shouldBe status
+      if (status == 200) response.text shouldBe "replacement"
+      if (status == 304) response.header("Content-Length") shouldBe Some("4")
+      source.pulls.get() shouldBe 0
+      source.cancels.get() shouldBe 1
+    }
+  }
+
+  for (replace <- List(false, true)) {
+    it should s"keep the writer responsible across a nested handler scope (replace=$replace)" in {
+      val source = new Source(List("file"))
+      val nested = service(source, None).map { app =>
+        Routes.singleton(Handler.fromFunctionZIO[(Path, Request)] { case (_, req) =>
+          ZIO.scoped(app.toHandler.runZIO(req)).map { reply =>
+            if (replace) zio.http.Response.text("replacement") else reply
+          }
+        })
+      }
+      val response = run(withServer(nested) { port =>
+        RawHttpConnection.open(port).flatMap(_.exchange("GET", "/file"))
+      })
+      response.text shouldBe (if (replace) "replacement" else "file")
+      source.pulls.get() shouldBe (if (replace) 0 else 2)
+      source.cancels.get() shouldBe (if (replace) 1 else 0)
     }
   }
 

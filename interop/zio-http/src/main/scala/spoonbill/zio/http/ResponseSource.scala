@@ -5,10 +5,11 @@ import spoonbill.effect.{Reporter, Stream}
 import spoonbill.zio.ZioFailure
 import zio.{Exit, Ref, RIO, Scope, UIO, URIO, ZIO}
 import zio.http.Body
+import zio.http.netty.server.ServerResponseScope
 import zio.stream.ZStream
 
 /** A returned response initially belongs to the request. The first body
-  * consumer takes the right to release it, unless request failure won first.
+  * consumer takes the right to release it, unless withdrawal won first.
   */
 private[http] final class ResponseSource[R](source: Stream[RIO[R, *], Bytes], reporter: Reporter) {
   private def report(error: Throwable): UIO[Unit] =
@@ -18,7 +19,7 @@ private[http] final class ResponseSource[R](source: Stream[RIO[R, *], Bytes], re
   def discard: RIO[R, Unit] =
     ZIO.suspend(source.cancel()).tapErrorCause { cause =>
       report(ZioFailure.primary(cause)(identity).getOrElse(cause.squash))
-    }
+    }.mapError(cause => new java.io.IOException("HTTP response cleanup failed", cause))
 
   private def abort(primary: Option[Throwable]): URIO[R, Unit] =
     ZIO.suspend(source.cancel()).catchAllCause { cause =>
@@ -32,13 +33,16 @@ private[http] final class ResponseSource[R](source: Stream[RIO[R, *], Bytes], re
     import ResponseSource.Ownership.*
     for {
       owner <- Ref.make[ResponseSource.Ownership](Offered(abort(None).provideEnvironment(env)))
-      // ZIO HTTP's Netty driver wraps both routing and the write in one scope.
-      // Direct callers can return the response from a successful scope and
-      // read it later. Explicit environment replacement can omit the scope.
-      _ <- ZIO.foreachDiscard(env.getDynamic[Scope]) { request =>
-        request.addFinalizerExit {
-          case Exit.Failure(_) => owner.modify(_.withdraw).flatten
-          case _ => ZIO.unit
+      withdraw = owner.modify(_.withdraw).flatten
+      // Only a transport can say that the write is over. Direct callers
+      // can pass an unread response out of a successful scope.
+      _ <- env.getDynamic[ServerResponseScope] match {
+        case Some(server) => server.onEnd(withdraw)
+        case None => ZIO.foreachDiscard(env.getDynamic[Scope]) { scope =>
+          scope.addFinalizerExit {
+            case Exit.Failure(_) => withdraw
+            case _               => ZIO.unit
+          }
         }
       }
       stream = ZStream.unwrapScoped[R] {

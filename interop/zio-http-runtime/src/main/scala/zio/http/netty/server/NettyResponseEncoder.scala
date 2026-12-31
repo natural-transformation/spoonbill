@@ -28,9 +28,9 @@ import io.netty.handler.codec.http._
 private[netty] object NettyResponseEncoder {
   private val dateHeaderCache = CachedDateHeader.default
 
-  // Spoonbill: retain the method on a streamed HEAD. The keep-alive
+  // Spoonbill: mark a streamed HEAD or 304. The keep-alive
   // handler needs the framing metadata before the wire encoder runs.
-  final class Head(status: HttpResponseStatus, headers: HttpHeaders)
+  final class HeaderOnly(status: HttpResponseStatus, headers: HttpHeaders)
       extends DefaultHttpResponse(HttpVersion.HTTP_1_1, status, headers)
 
   def encode(method: Method, response: Response)(implicit unsafe: Unsafe): HttpResponse =
@@ -46,7 +46,8 @@ private[netty] object NettyResponseEncoder {
         val hasContentLength = jHeaders.contains(HttpHeaderNames.CONTENT_LENGTH)
 
         // See https://github.com/zio/zio-http/issues/3080
-        if (method == Method.HEAD && hasContentLength) ()
+        val headerOnly = method == Method.HEAD || status.code == 304
+        if (headerOnly && hasContentLength) ()
         else
           body.knownContentLength match {
             case Some(contentLength)    =>
@@ -56,7 +57,7 @@ private[netty] object NettyResponseEncoder {
             case _                      =>
               ()
           }
-        if (method == Method.HEAD) new Head(jStatus, jHeaders)
+        if (headerOnly) new HeaderOnly(jStatus, jHeaders)
         else new DefaultHttpResponse(HttpVersion.HTTP_1_1, jStatus, jHeaders)
     }
 

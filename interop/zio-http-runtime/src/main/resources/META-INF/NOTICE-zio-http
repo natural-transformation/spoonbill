@@ -12,9 +12,10 @@ Reviewed dependency overrides: dev.zio:zio_3 and dev.zio:zio-streams_3 use 2.1.2
 Normal closure preserves admitted events and appends one reserved terminal event.
 The upgrade handoff rejects pre-101 bytes before they can bypass frame observation.
 Spoonbill also replaces NettyResponseEncoder and ServerChannelInitializer
-to omit chunked framing and the last chunk on streamed HEAD responses.
-ServerInboundHandler resumes request reads only after a successful streamed
-write, so a failed response closes the connection before accepting more work.
+to omit chunked framing and the last chunk on streamed HEAD and 304 responses.
+ServerInboundHandler skips the body writer for those responses, exposes the
+request lifetime through ServerResponseScope and resumes request reads only
+after a successful streamed write.
 
 Binary SHA-256: e5ac833344472a68a017c7d2dec4ce00cc5251bcdea871cb9a9eb7853abe4dc0
 Sources SHA-256: 149a17e15f1591f8f7e6d576ca5a109859206e9dec60efdaaf36e32dba749e5d

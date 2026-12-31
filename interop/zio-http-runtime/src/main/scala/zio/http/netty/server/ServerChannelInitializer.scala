@@ -69,14 +69,14 @@ private[zio] final case class ServerChannelInitializer(
       ),
     )
     // Spoonbill: keep the separate request decoder used by WebSocket
-    // upgrades. A streamed HEAD must not write a terminating chunk.
+    // upgrades. A streamed HEAD or 304 must not write a terminating chunk.
     pipeline.addLast(Names.HttpResponseEncoder, new HttpResponseEncoder() {
       override protected def isContentAlwaysEmpty(msg: HttpResponse): Boolean =
-        msg.isInstanceOf[NettyResponseEncoder.Head] || super.isContentAlwaysEmpty(msg)
+        msg.isInstanceOf[NettyResponseEncoder.HeaderOnly] || super.isContentAlwaysEmpty(msg)
 
       override protected def sanitizeHeadersBeforeEncode(msg: HttpResponse, empty: Boolean): Unit = {
         super.sanitizeHeadersBeforeEncode(msg, empty)
-        if (msg.isInstanceOf[NettyResponseEncoder.Head]) {
+        if (msg.isInstanceOf[NettyResponseEncoder.HeaderOnly]) {
           msg.headers().remove(HttpHeaderNames.TRANSFER_ENCODING)
           ()
         }

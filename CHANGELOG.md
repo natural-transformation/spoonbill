@@ -121,14 +121,24 @@
   This releases the source when a client disconnects mid-download.
   Custom sources should accept cancellation after a failed pull.
   See the [cancellation contract](docs/zio-http-response-review-guide.md#limits).
-- **ZIO HTTP could send extra bytes before the next response.** HEAD
-  now releases its source without sending a body or a terminating chunk.
+- **ZIO HTTP could send extra bytes before the next response.** The
+  adapter releases unused HEAD, 1xx, 204, 205, 304 and zero-length
+  sources without pulling. It waits for cleanup and reports a failure
+  with HTTP 500. The derived runtime skips the body writer for streamed
+  HEAD and 304 responses on all routes, including application routes.
   A length mismatch closes the connection after at most the declared
-  bytes. A failed request scope withdraws a returned body that has yet
-  to start. A streamed response can be consumed only once. A successful
+  bytes. The standard server withdraws a returned body that has yet
+  to start when the request ends, including after middleware replaces
+  the response. A streamed response can be consumed only once. A successful
   partial read releases the input. A failed write keeps request reads
   paused until the connection closes.
   See the [response boundaries and limits](docs/zio-response-boundaries-review-guide.md).
+- **ZIO HTTP can return 500 for previously accepted response metadata.**
+  The adapter reports invalid status codes, malformed field names and
+  control characters in values. It rejects invalid or duplicate
+  `Content-Length`, disagreement with the typed size, transfer coding
+  alongside a size and any transfer coding except a single `chunked`.
+  The diagnostic identifies the rule and can omit the offending field.
 
 ## 16.0.0 — 2026-12-26
 

@@ -201,9 +201,9 @@ private[zio] final case class ServerInboundHandler(
               }
 
             ctx.writeAndFlush(jResponse)
-            if (request.method == Method.HEAD) {
-              // RFC 9110 §9.3.2: the response to a HEAD request MUST NOT include message content.
-              // Send only the terminator so the connection stays usable for keep-alive.
+            if (jResponse.isInstanceOf[NettyResponseEncoder.HeaderOnly]) {
+              // Spoonbill: HEAD and 304 have no content. Finish the encoder
+              // without asking a body writer to produce the representation.
               ctx.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT)
               None
             } else {
@@ -380,9 +380,12 @@ private[zio] final case class ServerInboundHandler(
         )
       }
 
-    val scope   = Scope.unsafe.make
+    val scope = Scope.unsafe.make
+    // Spoonbill: expose the end of this write even when a nested handler
+    // installs its own scope or returns a different response successfully.
+    val request = exit.provideSomeEnvironment[Scope](_.add(new ServerResponseScope(scope)))
     val program = scope.use(
-      exit.foldCauseZIO(
+      request.foldCauseZIO(
         _.failureOrCause match {
           case Left(resp)                      => writeResponse(resp)
           case Right(c) if c.isInterruptedOnly => closeChannel()

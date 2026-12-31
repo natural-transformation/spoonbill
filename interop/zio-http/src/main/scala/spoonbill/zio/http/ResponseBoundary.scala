@@ -9,7 +9,23 @@ import zio.stream.ZStream
 
 /** Resolve the response length once. ZIO HTTP owns the wire headers. */
 private[http] object ResponseBoundary {
-  final case class Metadata(fields: Seq[(String, String)], length: Option[Long])
+  enum Delivery {
+    case Empty
+    case Representation(length: Option[Long])
+    case Streamed(length: Option[Long])
+  }
+
+  final case class Metadata(fields: Seq[(String, String)], length: Option[Long]) {
+    // HEAD and 304 can describe the representation a GET would have sent.
+    // Apply status-specific restrictions before the method (RFC 9110 §8.6).
+    def delivery(code: Int, head: Boolean): Delivery = {
+      require(code >= 100 && code <= 599, "Invalid HTTP response status")
+      if (code < 200 || code == 204 || code == 205) Delivery.Empty
+      else if (head || code == 304) Delivery.Representation(length)
+      else if (length.contains(0L)) Delivery.Empty
+      else Delivery.Streamed(length)
+    }
+  }
 
   def metadata(fields: Seq[(String, String)], declared: Option[Long]): Metadata = {
     val other = Vector.newBuilder[(String, String)]

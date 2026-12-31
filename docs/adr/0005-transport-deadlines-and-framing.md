@@ -108,9 +108,21 @@ will consume. See the [wire and browser tests](../standalone-download-review-gui
 ### ZIO HTTP response boundaries
 
 The [ZIO HTTP adapter](../zio-response-boundaries-review-guide.md) owns
-the source after the handler returns. It discards HEAD and zero-length
-sources before publishing the response. A failed request scope and a
-starting body compete for the same cancellation obligation. The body
+the source after the handler returns. The delivery decision separates
+empty responses, representation metadata and streams. HEAD and 304
+may describe the length of a GET. A 1xx, 204 or 205 sends no content.
+See [RFC 9110 §8.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6)
+and [§15.3.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.6).
+For all these responses and a declared zero length, the adapter cancels
+the source before returning. A cleanup failure is reported and returns 500.
+
+The transport knows when a response can no longer reach its writer.
+The driver exposes that lifetime through [ServerResponseScope](../../interop/zio-http-runtime/src/main/scala/zio/http/netty/server/ServerResponseScope.scala).
+It owns no source state. The end of the request and a starting consumer
+compete for the same cancellation obligation. Successful middleware
+replacement can now withdraw an unclaimed source. A direct caller can
+return an unread body from its own scope, so that scope only withdraws
+on failure. The body
 counts emitted bytes and aborts a fixed-length response on a mismatch.
 This keeps a surplus out of the next message on a persistent connection.
 The response stream keeps the release obligation through a successful
@@ -118,7 +130,7 @@ partial read. Only its own EOF discharges that obligation without cancel.
 The server resumes reads for the next request only after the current
 response writer succeeds. A failure leaves reads paused until close.
 
-The derived runtime carries the HEAD method on the outbound response.
+The derived runtime marks streamed HEAD and 304 responses on every route.
 Netty's keep-alive handler sees the representation's framing. The wire
 encoder then omits chunked coding and the terminating chunk. A HEAD
 response of unknown size can keep the connection open without inventing

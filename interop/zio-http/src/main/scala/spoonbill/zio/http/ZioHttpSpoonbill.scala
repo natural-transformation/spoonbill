@@ -129,7 +129,11 @@ class ZioHttpSpoonbill[R] {
     require(wsSetupTimeout > Duration.Zero, "wsSetupTimeout must be positive")
     require(wsMaxMessageBytes > 0, "wsMaxMessageBytes must be positive")
     require(wsMaxQueuedMessages > 0, "wsMaxQueuedMessages must be positive")
-    _root_.zio.http.netty.SpoonbillWebSocketRuntime.verify()
+    val runtime = _root_.zio.http.netty.SpoonbillWebSocketRuntime
+    runtime.verify()
+    // Older derived runtimes only checked WebSocket admission.
+    require(runtime.getClass.getResource("server/ServerResponseScope.class") != null,
+      "Missing ZIO HTTP response support. Use matching spoonbill-zio-http and spoonbill-zio-http-runtime versions.")
   }
 
   private[http] def routes[S, M](
@@ -542,23 +546,29 @@ class ZioHttpSpoonbill[R] {
       restore(spoonbillServer.http(spoonbillRequest)).flatMap {
         case SpoonbillResponse(status, stream, responseHeaders, contentLength) =>
           val owner = new ResponseSource(stream, reporter)
-          val metadata = ZIO.attempt(ResponseBoundary.metadata(responseHeaders, contentLength))
-            .mapError(cause => new java.io.IOException("Invalid response metadata", cause))
-          metadata.tapError(owner.invalid).flatMap { plan =>
-            val headers = Headers(plan.fields.map { case (name, value) => Header.Custom(name, value) })
+          val metadata = ZIO.attempt {
+            val fields = ResponseBoundary.metadata(responseHeaders, contentLength)
+            val delivery = fields.delivery(status.code, spoonbillRequest.method == SpoonbillRequest.Method.Head)
+            val headers = Headers(fields.fields.map { case (name, value) => Header.Custom(name, value) })
+            (headers, delivery)
+          }.mapError(cause => new java.io.IOException("Invalid response metadata", cause))
+          metadata.tapError(owner.invalid).flatMap { case (headers, delivery) =>
             def response(body: Body): Response =
               Response(status = HttpStatusConverter.fromSpoonbillStatus(status), headers = headers, body = body)
 
-            if (spoonbillRequest.method == SpoonbillRequest.Method.Head) {
-              // Preserve the GET representation length when known. A strict
-              // empty body would invent Content-Length: 0 for an unknown size.
-              val empty = plan.length match {
-                case Some(n) => Body.fromStream(ZStream.empty, n)
-                case None    => Body.fromStreamChunked(ZStream.empty)
-              }
-              owner.discard.as(response(empty))
-            } else if (plan.length.contains(0L)) owner.discard.as(response(Body.empty))
-            else owner.body(plan.length).map(response)
+            import ResponseBoundary.Delivery
+            delivery match {
+              case Delivery.Empty => owner.discard.as(response(Body.empty))
+              case Delivery.Representation(length) =>
+                // Preserve an unknown representation length. A strict
+                // empty body would invent Content-Length: 0.
+                val empty = length match {
+                  case Some(n) => Body.fromStream(ZStream.empty, n)
+                  case None    => Body.fromStreamChunked(ZStream.empty)
+                }
+                owner.discard.as(response(empty))
+              case Delivery.Streamed(length) => owner.body(length).map(response)
+            }
           }
       }
     }

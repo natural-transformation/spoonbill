@@ -1,9 +1,11 @@
 # Reviewing ZIO HTTP response boundaries
 
 This follow-up builds on [#174](https://github.com/natural-transformation/spoonbill/pull/174).
-Review the changes since `c192a39d`. The three files under
-`zio/http/netty/server` are replacements in Spoonbill's derived runtime.
-The relevant differences from the pinned upstream files are small.
+While stacked, review the changes since `c192a39d`. After replay on
+main, use the merge base with main. The derived runtime replaces three
+server files alongside the existing WebSocket handler. The new
+[`ServerResponseScope`](../interop/zio-http-runtime/src/main/scala/zio/http/netty/server/ServerResponseScope.scala)
+exposes only the end of one Netty write.
 
 ## Follow the owner
 
@@ -14,11 +16,13 @@ The relevant differences from the pinned upstream files are small.
 2. [`ResponseBoundary`](../interop/zio-http/src/main/scala/spoonbill/zio/http/ResponseBoundary.scala)
    resolves the typed length and explicit framing fields before headers
    leave. Invalid metadata triggers cancellation, a report and a 500.
-   HEAD and zero-length bodies dispose of the source without pulling.
-   A failed disposal is reported and the error reaches the handler.
+   The delivery plan distinguishes a stream from an empty response
+   and from representation metadata. Only the stream may pull.
+   The other two paths wait for cleanup. A cleanup error is reported
+   with its original cause and the client gets 500.
 3. [`ResponseSource`](../interop/zio-http/src/main/scala/spoonbill/zio/http/ResponseSource.scala)
-   makes the right to withdraw an unstarted body available once. A failed
-   request scope and a starting consumer take it from the same cell. The
+   makes the right to withdraw an unstarted body available once. The
+   end of the request and a starting consumer use the same cell. The
    consumer installs its finalizer during acquisition. A second consumer
    fails before another pull. Follow the three ownership states. The
    request can withdraw an `Offered` source. The first claim moves it
@@ -30,21 +34,45 @@ The relevant differences from the pinned upstream files are small.
    empty values must produce no additional writes. A short EOF already
    released its source. Its error must never discharge an unread sibling.
 
-**Scope limit.** The standard Netty server supplies a request scope.
-A route that explicitly replaces the environment can remove it. In
-that case, the caller must handle abandonment before consumption.
-A successful direct call may pass its response outside the scope for a
-later reader. Dropping that result silently cannot be observed. A blocked
-read still needs a source-specific timeout.
+## Limits
+
+The standard Netty server exposes the lifetime of the actual write.
+On either exit, the server can withdraw an unclaimed body. This includes
+a successful replacement by an aspect or a `Routes.timeout` response.
+A nested handler scope can end earlier, while the writer still needs
+the body. The server lifetime survives this nesting.
+
+Replacing the whole environment can remove the server lifetime. A
+direct handler call also lacks it. In these cases only a failed scope
+that is still visible can withdraw an unclaimed body. A successful direct
+call can return a response to a later reader. The caller owns any body
+that it drops. A long-lived scope retains one finalizer per response
+until it closes. Keep the scope short.
+
+An uninterruptible cleanup can delay HEAD or another empty response
+indefinitely, even after disconnect. A blocked read still needs a
+source-specific timeout. A source's own failed pull ends the connection
+without a separate adapter report. The adapter reports framing errors,
+invalid metadata and distinct cleanup failures.
+
+The adapter rejects a status outside 100–599, a field name that is
+not an HTTP token, forbidden controls in values, negative, malformed
+or duplicate lengths and an explicit length that differs from the
+typed size. Only a single `chunked` transfer coding without a length
+is accepted. Check the underlying cause for the rule. Field names
+and values can be absent from the message.
 
 ## Inspect the wire encoder
 
 The [response encoder](../interop/zio-http-runtime/src/main/scala/zio/http/netty/server/NettyResponseEncoder.scala)
-marks a streamed HEAD on the response object. Netty's keep-alive handler
+marks a streamed HEAD or 304 on the response object. Netty's keep-alive handler
 can still determine the framing. In the [channel initializer](../interop/zio-http-runtime/src/main/scala/zio/http/netty/server/ServerChannelInitializer.scala),
 the wire encoder then suppresses the body and removes chunked coding.
 Check that a known representation length survives and an unknown length
-stays absent. WebSocket upgrades still use the separate request decoder.
+stays absent. The driver skips the body writer for those responses on
+all routes, including native application routes. Defer native resource
+acquisition to first use or release resources in the request scope.
+WebSocket upgrades still use the separate request decoder.
 
 The [inbound handler](../interop/zio-http-runtime/src/main/scala/zio/http/netty/server/ServerInboundHandler.scala)
 pauses request reads during a streamed response. Follow `bodyTask`
@@ -59,6 +87,10 @@ same version.
 
 ## Reproduce locally
 
+Use the first comparison while #179 targets #174. After #174 is
+squashed and the #179 commits replayed, run
+`git diff origin/main...HEAD -- interop project misc` instead.
+
 ```sh
 git diff c192a39d...HEAD -- interop project misc
 nix develop --no-write-lock-file --command sbt --batch --supershell=false \
@@ -67,8 +99,9 @@ nix develop --no-write-lock-file --command sbt --batch --supershell=false \
 ```
 
 After compilation compare the three replacements with their original
-sources. The first two affect HEAD handling. The third changes when
-request reads resume.
+sources. The first two mark and encode header-only responses. The third
+skips the writer, exposes request completion and resumes reads only
+after a successful streamed write.
 
 ```sh
 upstream=target/out/jvm/scala-3.3.9/spoonbill-zio-http-runtime/verified-upstream-sources
@@ -134,3 +167,34 @@ In ten JVMs each, the old handler requested reads twice before closing
 and the corrected handler closed with reads still disabled. Both versions
 resumed reads on successful EOF. This checks new requests for data.
 It cannot retract an already decoded request.
+
+## Bodyless responses and middleware
+
+Seven new checks failed at `8c67ac53`. An unused 304 source could
+trigger a false short read, an invalid status leaked the stream and
+cleanup errors could become 400, 403, 404 or 504. The revised adapter
+preserves a known representation length on HEAD and 304, leaves an
+unknown length absent, drops the size for 1xx and 204 and sends zero
+for 205. A 103 was checked at handler return only. This does not add
+support for a sequence of informational and final responses.
+
+* The earlier server closed after sized 304 and 204 replies. All 19
+  selected wire cases allowed the next GET on the same connection
+  after the change. All 21 failing cleanup cases across HEAD and
+  zero-length GET produced 500, one cancellation, one report of the
+  original failure and then 200 for a second request.
+* Three middleware controls still left a source open after the
+  bodyless fix. Replacing the response, changing the status to a custom
+  304 or failing the aspect now cancels the unread source once while
+  the client is still connected.
+* With a 20 ms route timeout, 12 clients and 2,000 requests per run,
+  27 returned sources remained unread and uncanceled on the earlier
+  server after 300 ms. The revised server withdrew all 36 unread
+  sources. In 247 further timeouts the handler had yet to return any
+  source. Timing changes the number of races.
+* Starting the new adapter with the runtime from #174 or the previous
+  #179 head failed during service acquisition. Keep the runtime and
+  adapter versions together.
+* The 37 boundary and two embedded checks passed, as did the remaining
+  115 module tests. The package check first rejected the order of the
+  new source in the expected manifest. Keep that list sorted.
