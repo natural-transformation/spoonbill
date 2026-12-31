@@ -3,7 +3,6 @@ package spoonbill.zio.http
 import spoonbill.data.Bytes
 import spoonbill.effect.{Reporter, Stream}
 import spoonbill.zio.ZioFailure
-import spoonbill.zio.streams.*
 import zio.{Exit, Ref, RIO, Scope, UIO, URIO, ZIO}
 import zio.http.Body
 import zio.stream.ZStream
@@ -29,45 +28,59 @@ private[http] final class ResponseSource[R](source: Stream[RIO[R, *], Bytes], re
 
   def invalid(error: Throwable): URIO[R, Unit] = report(error) *> abort(Some(error))
 
-  private def finish(exit: Exit[Any, Any]): URIO[R, Unit] = exit match {
-    case Exit.Success(_) => ZIO.unit
-    case Exit.Failure(cause) =>
-      val primary = cause.failureOption.collect { case t: Throwable => t }.orElse(cause.dieOption)
-      primary match {
-        case Some(error: ResponseBoundary.ShortBody)   => report(error) // EOF already closed the source.
-        case Some(error: ResponseBoundary.SurplusBody) => invalid(error)
-        case _                                        => abort(primary)
-      }
-  }
-
   def body(length: Option[Long]): RIO[R, Body] = ZIO.environmentWithZIO[R] { env =>
-    val bytes = length match {
-      case Some(n) => ResponseBoundary.fixed(source, n)
-      case None    => source.toZStream.flatMap(value => ZStream.fromIterable(value.as[Array[Byte]]))
-    }
-    // A request can contain more than one response. Its failure says
-    // nothing about whether this particular source has reached EOF.
-    val withdraw = abort(None).provideEnvironment(env)
+    import ResponseSource.Ownership.*
     for {
-      // The finalizer retains only this cell once the consumer has taken the release.
-      pending <- Ref.make(Option(withdraw))
+      owner <- Ref.make[ResponseSource.Ownership](Offered(abort(None).provideEnvironment(env)))
       // ZIO HTTP's Netty driver wraps both routing and the write in one scope.
       // Direct callers can return the response from a successful scope and
       // read it later. Explicit environment replacement can omit the scope.
       _ <- ZIO.foreachDiscard(env.getDynamic[Scope]) { request =>
         request.addFinalizerExit {
-          case Exit.Failure(_) => pending.getAndSet(None).flatMap(cleanup => ZIO.foreachDiscard(cleanup)(identity))
+          case Exit.Failure(_) => owner.modify(_.withdraw).flatten
           case _ => ZIO.unit
         }
       }
       stream = ZStream.unwrapScoped[R] {
-        val claim = pending.getAndSet(None).someOrFail(new IllegalStateException("Response body already claimed or canceled"))
-        ZIO.acquireReleaseExit(claim.unit)((_, exit) => finish(exit)).as(bytes)
+        val claim = owner.modify(_.claim).flatMap {
+          case true  => ZIO.unit
+          case false => ZIO.fail(new IllegalStateException("Response body already claimed or canceled"))
+        }
+        ZIO.acquireReleaseExit(claim) { (_, exit) =>
+          // A successful take or runHead can finish without ever pulling EOF.
+          owner.getAndSet(Detached).flatMap {
+            case Reading =>
+              val primary = exit.causeOption.flatMap { cause =>
+                cause.failureOption.collect { case t: Throwable => t }.orElse(cause.dieOption)
+              }
+              abort(primary)
+            case _ => ZIO.unit
+          }
+        }.as(ResponseBoundary.bytes(source, length, owner.set(Detached), report))
       }
       result <- length match {
         case Some(n) => Body.fromStreamEnv(stream, n)
         case None    => Body.fromStreamChunkedEnv(stream)
       }
     } yield result
+  }
+}
+
+private[http] object ResponseSource {
+  private enum Ownership {
+    case Offered(cancel: UIO[Unit])
+    // Detached means no further cancel is owed by this owner. An already
+    // claimed finalizer can still be running.
+    case Reading, Detached
+
+    def claim: (Boolean, Ownership) = this match {
+      case Offered(_) => (true, Reading)
+      case _          => (false, this)
+    }
+
+    def withdraw: (UIO[Unit], Ownership) = this match {
+      case Offered(cancel) => (cancel, Detached)
+      case _               => (ZIO.unit, this)
+    }
   }
 }

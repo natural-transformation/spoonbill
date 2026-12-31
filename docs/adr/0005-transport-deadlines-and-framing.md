@@ -113,6 +113,10 @@ sources before publishing the response. A failed request scope and a
 starting body compete for the same cancellation obligation. The body
 counts emitted bytes and aborts a fixed-length response on a mismatch.
 This keeps a surplus out of the next message on a persistent connection.
+The response stream keeps the release obligation through a successful
+partial read. Only its own EOF discharges that obligation without cancel.
+The server resumes reads for the next request only after the current
+response writer succeeds. A failure leaves reads paused until close.
 
 The derived runtime carries the HEAD method on the outbound response.
 Netty's keep-alive handler sees the representation's framing. The wire

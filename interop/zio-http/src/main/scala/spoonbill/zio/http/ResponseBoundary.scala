@@ -4,7 +4,7 @@ import java.io.IOException
 import spoonbill.data.Bytes
 import spoonbill.effect.Stream
 import spoonbill.web.Headers
-import zio.{Chunk, RIO, ZIO}
+import zio.{Chunk, RIO, UIO, ZIO}
 import zio.stream.ZStream
 
 /** Resolve the response length once. ZIO HTTP owns the wire headers. */
@@ -34,29 +34,51 @@ private[http] object ResponseBoundary {
 
   private enum Position {
     case Remaining(count: Long)
-    case Surplus
+    case Unbounded, Surplus
   }
 
-  // Netty trusts the emitted bytes. If a chunk straddles the boundary,
-  // emit the allowed prefix before failing, without another source pull.
-  def fixed[R](source: Stream[RIO[R, *], Bytes], length: Long): ZStream[R, Throwable, Byte] = {
+  /** Only this source's EOF discharges its release obligation. Report
+    * framing errors where they originate, before a consumer can catch
+    * them or propagate them through another response's finalizer.
+    */
+  def bytes[R](
+    source: Stream[RIO[R, *], Bytes],
+    length: Option[Long],
+    end: UIO[Unit],
+    report: Throwable => UIO[Unit]
+  ): ZStream[R, Throwable, Byte] = {
     import Position.*
-    def read(left: Long): RIO[R, Option[(Chunk[Byte], Position)]] = ZIO.suspend(source.pull()).flatMap {
-      case None if left > 0 => ZIO.fail(new ShortBody)
-      case None             => ZIO.none
-      case Some(value) =>
-        ZIO.attempt(Chunk.fromArray(value.as[Array[Byte]])).flatMap { bytes =>
-          // An empty chunk after the final byte cannot start another write.
-          if (bytes.isEmpty) read(left)
-          else if (left == 0) ZIO.fail(new SurplusBody)
-          else if (bytes.length > left) ZIO.some((bytes.take(left.toInt), Surplus))
-          else ZIO.some((bytes, Remaining(left - bytes.length)))
+    def reject(error: IOException) = report(error) *> ZIO.fail(error)
+
+    // Keep the pull interruptible. Once EOF arrives, record it before
+    // returning control to a possibly interrupted consumer.
+    val pull = ZIO.uninterruptibleMask { restore =>
+      restore(ZIO.suspend(source.pull())).flatMap {
+        case None => end.as(Option.empty[Bytes])
+        case some => ZIO.succeed(some)
+      }
+    }
+
+    def read(position: Position): RIO[R, Option[(Chunk[Byte], Position)]] = position match {
+      case Surplus => reject(new SurplusBody)
+      case _ => pull.flatMap {
+        case None => position match {
+          case Remaining(left) if left > 0 => reject(new ShortBody)
+          case _                           => ZIO.none
         }
+        case Some(value) => ZIO.attempt(Chunk.fromArray(value.as[Array[Byte]])).flatMap { bytes =>
+          if (bytes.isEmpty) read(position)
+          else position match {
+            case Remaining(0) => reject(new SurplusBody)
+            // Emit the legal prefix before failing, without pulling again.
+            case Remaining(left) if bytes.length > left => ZIO.some((bytes.take(left.toInt), Surplus))
+            case Remaining(left) => ZIO.some((bytes, Remaining(left - bytes.length)))
+            case _               => ZIO.some((bytes, Unbounded))
+          }
+        }
+      }
     }
-    ZStream.unfoldChunkZIO(Remaining(length): Position) {
-      case Surplus         => ZIO.fail(new SurplusBody)
-      case Remaining(left) => read(left)
-    }
+    ZStream.unfoldChunkZIO(length.fold[Position](Unbounded)(Remaining(_)))(read)
   }
 
   final class ShortBody extends IOException("Response ended before Content-Length")

@@ -125,7 +125,9 @@
   now releases its source without sending a body or a terminating chunk.
   A length mismatch closes the connection after at most the declared
   bytes. A failed request scope withdraws a returned body that has yet
-  to start. A streamed response can be consumed only once.
+  to start. A streamed response can be consumed only once. A successful
+  partial read releases the input. A failed write keeps request reads
+  paused until the connection closes.
   See the [response boundaries and limits](docs/zio-response-boundaries-review-guide.md).
 
 ## 16.0.0 — 2026-12-26

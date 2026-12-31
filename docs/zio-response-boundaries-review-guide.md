@@ -1,7 +1,7 @@
 # Reviewing ZIO HTTP response boundaries
 
 This follow-up builds on [#174](https://github.com/natural-transformation/spoonbill/pull/174).
-Review the changes since `c192a39d`. The two files under
+Review the changes since `c192a39d`. The three files under
 `zio/http/netty/server` are replacements in Spoonbill's derived runtime.
 The relevant differences from the pinned upstream files are small.
 
@@ -20,7 +20,10 @@ The relevant differences from the pinned upstream files are small.
    makes the right to withdraw an unstarted body available once. A failed
    request scope and a starting consumer take it from the same cell. The
    consumer installs its finalizer during acquisition. A second consumer
-   fails before another pull. Normal EOF leaves release to the source.
+   fails before another pull. Follow the three ownership states. The
+   request can withdraw an `Offered` source. The first claim moves it
+   to `Reading`. Only its own EOF or a finalizer taking responsibility
+   for cancellation moves it to `Detached`.
 4. The fixed-length reader counts bytes across pulls. A crossing chunk
    publishes the remaining prefix and then fails without another pull.
    A later surplus or early EOF also aborts the connection. Trailing
@@ -43,6 +46,11 @@ the wire encoder then suppresses the body and removes chunked coding.
 Check that a known representation length survives and an unknown length
 stays absent. WebSocket upgrades still use the separate request decoder.
 
+The [inbound handler](../interop/zio-http-runtime/src/main/scala/zio/http/netty/server/ServerInboundHandler.scala)
+pauses request reads during a streamed response. Follow `bodyTask`
+through both exits. Only a successful write can resume reads. A failing
+writer must leave them paused as the server closes the channel.
+
 Check [the build](../project/ZioHttpRuntime.scala) and
 [packaging checks](../misc/check-zio-http-runtime.mjs) together. The
 source hashes, binary and source exclusions, attribution, and unique
@@ -54,15 +62,17 @@ same version.
 ```sh
 git diff c192a39d...HEAD -- interop project misc
 nix develop --no-write-lock-file --command sbt --batch --supershell=false \
-  -Dsbt.server.autostart=false 'zioHttp/testOnly *ZioHttpResponseBoundarySpec' 'zioHttp/test'
+  -Dsbt.server.autostart=false \
+  'zioHttp/testOnly *ZioHttpResponseBoundarySpec *ResponseReadAdmissionSpec' 'zioHttp/test'
 ```
 
-After compilation compare the two replacements with their original
-sources. Each diff should show only HEAD handling.
+After compilation compare the three replacements with their original
+sources. The first two affect HEAD handling. The third changes when
+request reads resume.
 
 ```sh
 upstream=target/out/jvm/scala-3.3.9/spoonbill-zio-http-runtime/verified-upstream-sources
-for file in NettyResponseEncoder.scala ServerChannelInitializer.scala; do
+for file in NettyResponseEncoder.scala ServerChannelInitializer.scala ServerInboundHandler.scala; do
   src=zio/http/netty/server/$file
   diff -u "$upstream/$src" "interop/zio-http-runtime/src/main/scala/$src"
 done
@@ -85,3 +95,42 @@ failed on `c192a39d`. The original zero-length HEAD control passed.
 All 16 boundary cases passed. The full module test task also passed.
 The focused checks include two responses in one scope, a second attempt
 to consume the same body, and a reporter that throws.
+
+## Second review
+
+The client can finish successfully before its input reaches EOF. Even
+reading exactly the declared length with `take` can skip the last pull.
+The old finalizer inferred EOF from the consumer's exit and treated
+another body's short read as its own. Only the source can supply EOF.
+The byte reader now reports framing errors at their origin. The body
+finalizer cancels any source still in `Reading` when the consumer leaves.
+
+Six controls failed on `b5285ea0`. Taking one or eight bytes from
+an eight-byte source skipped cleanup with either framing. Reading a
+second, short response inside the first one's consumer reported the
+same error twice and left the outer source open. Both paths now
+cancel the outer source once. The `runHead` tests also keep the first
+byte when cleanup and reporting fail.
+
+The direct metadata test caught three planted defects. They retained a
+raw length header, accepted an unsupported transfer coding or allowed
+a negative typed length. The 25 boundary cases and 25 related release
+and keep-alive cases passed. Four 32 MiB responses per framing mode
+matched the expected checksums and permitted a second request.
+
+One follow-up request failed in the reviewer's mixed socket probe.
+Repeating that seed did not reproduce it. In a separate control, the
+source delivered all 300 declared bytes and then failed on the next
+pull. The earlier handler resumed reads while closing the connection.
+In 400 trials, 392 connections closed before the next reply, three
+served the next request and five sent its status without its body.
+Resuming reads only on success closed all 400 failed connections before
+the next reply. With ordinary EOF, all 400 follow-up requests succeeded
+in both versions.
+
+The [embedded-channel control](../interop/zio-http/src/test/scala/zio/http/netty/server/ResponseReadAdmissionSpec.scala)
+holds the final pull until the writer has sent the declared byte.
+In ten JVMs each, the old handler requested reads twice before closing
+and the corrected handler closed with reads still disabled. Both versions
+resumed reads on successful EOF. This checks new requests for data.
+It cannot retract an already decoded request.

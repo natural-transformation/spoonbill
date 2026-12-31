@@ -64,6 +64,7 @@ const sources = zip(options['--sources']);
 const handler = 'zio/http/netty/WebSocketAppHandler.class';
 const encoder = 'zio/http/netty/server/NettyResponseEncoder';
 const initializer = 'zio/http/netty/server/ServerChannelInitializer';
+const inbound = 'zio/http/netty/server/ServerInboundHandler';
 assert(runtime.has(encoder + '$Head.class'), 'Missing streamed HEAD marker');
 assert(entry(runtime, encoder + '$.class').includes(Buffer.from('NettyResponseEncoder$Head')), 'Unpatched HEAD encoder');
 assert([...runtime.keys()].some(name => name.startsWith(initializer + '$') && name.endsWith('.class') &&
@@ -82,6 +83,7 @@ const expected = {
   originalHandlerSha256: 'c5b3d608ee58a6dcb355f811e762b1ee5b7f1ac9586728b109329857602cae0e',
   originalEncoderSha256: '587160b63be9528f7bf474227fa051a57b08ff86709bbdeb76de959dd407b76f',
   originalInitializerSha256: 'dcb8ef7a375a236120daca92ed93cf2731718154f6cf63fe0de16ad151c45e3e',
+  originalInboundSha256: 'd4ae2d5a54b5051001d3d9e977df300617ff07818276f2ba791807f43be12e9d',
 };
 for (const [key, value] of Object.entries(expected)) assert.equal(manifest[key], value, key);
 const overrides = { 'dev.zio:zio_3': '2.1.27', 'dev.zio:zio-streams_3': '2.1.27' };
@@ -95,6 +97,7 @@ assert.deepEqual(Object.keys(manifest.patchSources).sort(), [
   'zio/http/netty/WebSocketUpgradeBoundary.scala',
   encoder + '.scala',
   initializer + '.scala',
+  inbound + '.scala',
 ]);
 for (const [name, checksum] of Object.entries(manifest.patchSources)) {
   assert.equal(sha(fs.readFileSync(path.join(tracked, 'src/main/scala', name))), checksum, `Tracked patch ${name}`);
@@ -126,7 +129,7 @@ for (const [module, version] of Object.entries(overrides)) {
     .filter(name => name.startsWith(`${artifact}-`) && name.endsWith('.jar'));
   assert.deepEqual(selected, [`${artifact}-${version}.jar`], `Unexpected resolved ${module} runtime`);
 }
-const providers = new Map([handler, encoder + '$.class', initializer + '.class'].map(key => [key, []]));
+const providers = new Map([handler, encoder + '$.class', initializer + '.class', inbound + '.class'].map(key => [key, []]));
 for (const name of classpath) {
   assert(fs.existsSync(name), `Missing classpath entry ${name}`);
   const directory = fs.statSync(name).isDirectory();

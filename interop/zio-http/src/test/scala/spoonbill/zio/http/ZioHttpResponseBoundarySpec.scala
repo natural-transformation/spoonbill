@@ -52,6 +52,17 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
 
   private val request = Request.get(URL(Path.decode("/file")))
 
+  "Framing metadata" should "leave the wire encoder as the single owner of framing fields" in {
+    val other = List("X-First" -> "a", "X-Last" -> "b")
+    val known = ("cOnTeNt-LeNgTh" -> "4") :: other
+    val streamed = ("Transfer-Encoding" -> "chunked") :: other
+    ResponseBoundary.metadata(known, Some(4L)) shouldBe ResponseBoundary.Metadata(other, Some(4L))
+    ResponseBoundary.metadata(streamed, None) shouldBe ResponseBoundary.Metadata(other, None)
+    intercept[IllegalArgumentException](ResponseBoundary.metadata(other, Some(-1L)))
+    intercept[IllegalArgumentException](ResponseBoundary.metadata(List("Transfer-Encoding" -> "gzip"), None))
+    intercept[IllegalArgumentException](ResponseBoundary.metadata(("Transfer-Encoding" -> "chunked") :: streamed, None))
+  }
+
   "Explicit framing" should "reject invalid metadata before any pull and cancel the source" in {
     val length = "Content-Length" -> "4"
     for (fields <- List(
@@ -165,6 +176,57 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
     unread.pulls.get() shouldBe 0
     unread.cancels.get() shouldBe 1
     short.cancels.get() shouldBe 0
+  }
+
+  for (length <- List(None, Some(8L))) {
+    for (count <- List(1L, 8L)) {
+      "A body consumer" should s"release a successful prefix of $count bytes without waiting for EOF (length=$length)" in {
+        val source = new Source(List("abcd", "efgh"))
+        val (prefix, repeat) = run(ZIO.scoped {
+          for {
+            body   <- new ResponseSource(source, silentReporter).body(length)
+            bytes  <- body.asStream.take(count).runCollect
+            second <- body.asString.either
+          } yield (bytes, second)
+        })
+        new String(prefix.toArray, US_ASCII) shouldBe "abcdefgh".take(count.toInt)
+        repeat.left.toOption.get shouldBe an[IllegalStateException]
+        source.pulls.get() shouldBe (if (count == 1) 1 else 2)
+        source.cancels.get() shouldBe 1
+      }
+    }
+
+    it should s"keep a successful runHead result and report its cleanup failure (length=$length)" in {
+      val failed = new IOException("cancel")
+      val source = new Source(List("abcd", "efgh"), Some(failed))
+      val reports = new Reports
+      val first = run(ZIO.scoped {
+        new ResponseSource(source, reports).body(length).flatMap(_.asStream.runHead)
+      })
+      first shouldBe Some('a'.toByte)
+      reports.errors.toArray.toList shouldBe List(failed)
+      source.cancels.get() shouldBe 1
+      source.pulls.get() shouldBe 1
+    }
+
+    it should s"keep another body's short read separate from its own cleanup (length=$length)" in {
+      val first = new Source(List("abcd", "efgh"))
+      val short = new Source(List("abc"))
+      val reports = new Reports
+      val result = run(ZIO.scoped {
+        for {
+          a <- new ResponseSource(first, reports).body(length)
+          b <- new ResponseSource(short, reports).body(Some(4L))
+          _ <- a.asStream.mapZIO(_ => b.asString).runDrain
+        } yield ()
+      }.either)
+      val failure = result.left.toOption.get
+      failure shouldBe a[ResponseBoundary.ShortBody]
+      reports.errors.toArray.toList shouldBe List(failure)
+      first.pulls.get() shouldBe 1
+      first.cancels.get() shouldBe 1
+      short.cancels.get() shouldBe 0
+    }
   }
 
   for (size <- List(None, Some(4L), Some(0L))) {

@@ -17,6 +17,14 @@ object ZioHttpRuntime {
   private val encoder = "zio/http/netty/server/NettyResponseEncoder"
   private val initializerSha = "dcb8ef7a375a236120daca92ed93cf2731718154f6cf63fe0de16ad151c45e3e"
   private val initializer = "zio/http/netty/server/ServerChannelInitializer"
+  private val inboundSha = "d4ae2d5a54b5051001d3d9e977df300617ff07818276f2ba791807f43be12e9d"
+  private val inbound = "zio/http/netty/server/ServerInboundHandler"
+  private val replaced = List(
+    "zio/http/netty/WebSocketAppHandler" -> handlerSha,
+    encoder -> encoderSha,
+    initializer -> initializerSha,
+    inbound -> inboundSha
+  )
 
   private def digest(file: File): String =
     MessageDigest.getInstance("SHA-256").digest(IO.readBytes(file)).map(b => f"${b & 0xff}%02x").mkString
@@ -64,7 +72,7 @@ object ZioHttpRuntime {
       }.mkString(",")
       val manifest = (Compile / resourceManaged).value / "META-INF/spoonbill-zio-http-patch.json"
       IO.write(manifest,
-        s"""{"upstreamVersion":"$upstreamVersion","binarySha256":"$binarySha","sourcesSha256":"$sourcesSha","pomSha256":"$pomSha","originalHandlerSha256":"$handlerSha","originalEncoderSha256":"$encoderSha","originalInitializerSha256":"$initializerSha","dependencyOverrides":{"dev.zio:zio_3":"$zioVersion","dev.zio:zio-streams_3":"$zioVersion"},"patchSources":{$hashes}}""")
+        s"""{"upstreamVersion":"$upstreamVersion","binarySha256":"$binarySha","sourcesSha256":"$sourcesSha","pomSha256":"$pomSha","originalHandlerSha256":"$handlerSha","originalEncoderSha256":"$encoderSha","originalInitializerSha256":"$initializerSha","originalInboundSha256":"$inboundSha","dependencyOverrides":{"dev.zio:zio_3":"$zioVersion","dev.zio:zio-streams_3":"$zioVersion"},"patchSources":{$hashes}}""")
       Seq(manifest)
     }.taskValue,
     Compile / packageBin / mappings ++=
@@ -81,16 +89,12 @@ object ZioHttpRuntime {
       verify(sources, sourcesSha)
       val sourceDir = target.value / "verified-upstream-sources"
       IO.unzip(sources, sourceDir)
-      verify(sourceDir / "zio/http/netty/WebSocketAppHandler.scala", handlerSha)
-      verify(sourceDir / (encoder + ".scala"), encoderSha)
-      verify(sourceDir / (initializer + ".scala"), initializerSha)
+      replaced.foreach { case (name, sha) => verify(sourceDir / (name + ".scala"), sha) }
       val unpacked = target.value / "verified-upstream-runtime"
       IO.delete(unpacked)
       IO.unzip(binary, unpacked)
       refs(fileConverter.value, Path.allSubpaths(unpacked).filter { case (_, path) =>
-        !path.startsWith("zio/http/netty/WebSocketAppHandler") &&
-          !path.startsWith(encoder) &&
-          !path.startsWith(initializer) &&
+        !replaced.exists { case (name, _) => path.startsWith(name + ".") || path.startsWith(name + "$") } &&
           path != "META-INF/MANIFEST.MF" &&
           !path.endsWith(".SF") && !path.endsWith(".RSA") && !path.endsWith(".DSA")
       }.toSeq)
@@ -102,8 +106,7 @@ object ZioHttpRuntime {
       val unpacked = target.value / "verified-upstream-sources"
       IO.unzip(sources, unpacked)
       refs(fileConverter.value, Path.allSubpaths(unpacked).filter { case (_, path) =>
-        path != "zio/http/netty/WebSocketAppHandler.scala" && path != encoder + ".scala" &&
-          path != initializer + ".scala" && path != "META-INF/MANIFEST.MF"
+        !replaced.exists { case (name, _) => path == name + ".scala" } && path != "META-INF/MANIFEST.MF"
       }.toSeq)
     },
     pomPostProcess := { (pom: Node) =>
