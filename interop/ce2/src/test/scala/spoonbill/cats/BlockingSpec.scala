@@ -8,7 +8,16 @@ import scala.concurrent.duration.*
 final class BlockingSpec extends AnyFunSuite {
   test("blocking submits through the chosen executor only when run, once per run") {
     val calls = new AtomicInteger
-    val task = IOEffect.blocking(calls.incrementAndGet())(ExecutionContext.parasitic)
+    val running = ThreadLocal.withInitial(() => false)
+    val executor = ExecutionContext.fromExecutor { task =>
+      running.set(true)
+      try task.run()
+      finally running.remove()
+    }
+    val task = IOEffect.blocking {
+      assert(running.get(), "blocking work bypassed the supplied executor")
+      calls.incrementAndGet()
+    }(executor)
     assert(calls.get() == 0)
     assert(task.unsafeRunTimed(3.seconds).contains(1))
     assert(task.unsafeRunTimed(3.seconds).contains(2))

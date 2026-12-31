@@ -14,7 +14,9 @@ observed the same result or the same failure.
 2. The [IO test](../interop/ce2/src/test/scala/spoonbill/cats/BlockingSpec.scala)
    and [Task test](../interop/monix/src/test/scala/spoonbill/monix/BlockingSpec.scala)
    use an inline executor to expose submission before execution without
-   sleeping. The body count must be zero at construction and the two
+   sleeping. The executor marks its own thread only during the call.
+   The test checks that marker inside the blocking body. The body count
+   must be zero at construction and the two
    results must be 1 then 2. A failed first run must allow a fresh attempt.
 3. This affects repeatable effects. A Scala Future remains eager. Canceling
    a caller does not guarantee that already submitted JVM work will stop.
@@ -23,6 +25,11 @@ observed the same result or the same failure.
 Both cases failed on each unmodified adapter at `a9800015`. All four
 passed after the change, followed by the full Cats Effect 2 and Monix
 suites.
+
+In the second review, moving the work onto the global pool still passed
+both tests on each adapter. The added assertion caught both variants.
+It also caught the two original eager implementations through the
+construction count. All four checks passed on the intended adapters.
 
 ```sh
 git diff origin/main...HEAD -- interop/ce2 interop/monix
