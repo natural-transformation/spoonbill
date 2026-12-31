@@ -3,7 +3,7 @@ package spoonbill.reactivestreams
 import java.io.InputStream
 import java.net.{InetSocketAddress, Socket}
 import java.nio.charset.StandardCharsets.{ISO_8859_1, US_ASCII}
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.{ConcurrentLinkedQueue, RejectedExecutionException}
 import java.util.concurrent.atomic.AtomicInteger
 import org.reactivestreams.{Publisher, Subscriber, Subscription}
 import org.scalatest.flatspec.AnyFlatSpec
@@ -21,7 +21,11 @@ import spoonbill.web.{Headers, Response}
 abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
   protected def serve(config: SpoonbillServiceConfig[Future, Int, Unit])(test: Int => Unit): Unit
   protected def direct(config: SpoonbillServiceConfig[Future, Int, Unit])(inspect: Future[?] => Unit): Unit
-  protected def publish(stream: Stream[Future, Bytes], reporter: Reporter): Publisher[Bytes]
+  protected def publish(
+    stream: Stream[Future, Bytes],
+    reporter: Reporter,
+    scheduleOn: ExecutionContext = ExecutionContext.parasitic
+  ): Publisher[Bytes]
   private def await[A](future: Future[A]): A = Await.result(future, 5.seconds)
   private val data = Bytes.wrap("abc".getBytes(US_ASCII))
 
@@ -123,7 +127,17 @@ abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
     reports.seen.asScala.toList shouldBe List(failure)
   }
 
-  "A streamed HTTP response" should "leave a successful natural end to its source" in {
+  "A streamed HTTP response" should "send its declared length and exactly the source bytes" in {
+    val source = new Body(n => Future.successful(Option.when(n == 1)(data)))
+    request(source, Some(3L), new Reports) { input =>
+      val wire = new String(input.readAllBytes(), ISO_8859_1)
+      wire.split("\r\n").toList should contain("Content-Length: 3")
+      wire should endWith("\r\n\r\nabc")
+      source.cancels.get() shouldBe 0
+    }
+  }
+
+  it should "leave a successful natural end to its source" in {
     val source = new Body(n => Future.successful(Option.when(n == 1)(data)))
     request(source, None, new Reports) { input =>
       val wire = new String(input.readAllBytes(), ISO_8859_1)
@@ -152,7 +166,7 @@ abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
     }
   }
 
-  private final class Probe extends Subscriber[Bytes] {
+  private class Probe extends Subscriber[Bytes] {
     var subscription: Subscription = _
     val errors = new ConcurrentLinkedQueue[Throwable]
     def onSubscribe(s: Subscription): Unit = subscription = s
@@ -161,6 +175,11 @@ abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
     def onError(error: Throwable): Unit = {
       errors.add(error)
       subscription.cancel() // reenter after failure has claimed termination
+    }
+    def assertRejected(): Unit = {
+      errors.size() shouldBe 1
+      errors.peek() shouldBe a[IllegalArgumentException]
+      errors.peek().getMessage should include("positive")
     }
   }
 
@@ -198,19 +217,84 @@ abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
     } finally release.trySuccess(())
   }
 
-  it should "keep a disconnect authoritative when a pending pull fails later" in {
-    val pending = Promise[Option[Bytes]]()
-    val reports = new Reports
-    val error = new Exception("disconnect cleanup")
-    val source = new Body(_ => pending.future, () => Future.failed(error))
-    val subscriber = new Probe
-    publish(source, reports).subscribe(subscriber)
+  for (refused <- List(false, true)) {
+    it should s"reject invalid demand and run HTTP cleanup once (scheduling refused=$refused)" in {
+      val queued = new ConcurrentLinkedQueue[Runnable]
+      val executor = new ExecutionContext {
+        def execute(task: Runnable): Unit = {
+          queued.add(task)
+          if (refused) throw new RejectedExecutionException("refused after enqueue")
+        }
+        def reportFailure(error: Throwable): Unit = throw error
+      }
+      val reports = new Reports
+      val error = new Exception("cancel after invalid demand")
+      val source = new Body(_ => fail("unexpected pull"), () => throw error)
+      val subscriber = new Probe
+      publish(source, reports, executor).subscribe(subscriber)
+      subscriber.subscription.request(if (refused) -1 else 0)
+      subscriber.subscription.request(0)
+      subscriber.subscription.request(1)
+      subscriber.subscription.cancel()
+      subscriber.assertRejected()
+      queued.size() shouldBe 1
+      source.cancels.get() shouldBe (if (refused) 1 else 0)
+      // A refused dispatch can still have left a runnable in the queue.
+      queued.remove().run()
+      source.pulls.get() shouldBe 0
+      source.cancels.get() shouldBe 1
+      reports.seen.asScala.toList shouldBe List(error)
+      subscriber.assertRejected()
+    }
+  }
+
+  for (invalidDemand <- List(true, false)) {
+    val stop = if (invalidDemand) "invalid demand" else "disconnect"
+    it should s"return from $stop with cleanup pending and ignore a late pull failure" in {
+      val pending = Promise[Option[Bytes]]()
+      val cleanup = Promise[Unit]()
+      val error = new Exception("cleanup")
+      val reports = new Reports
+      val source = new Body(_ => pending.future, () => cleanup.future)
+      val subscriber = new Probe
+      val refused = ExecutionContext.fromExecutor(_ => throw new RejectedExecutionException("stopped"))
+      publish(source, reports, refused).subscribe(subscriber)
+      subscriber.subscription.request(1)
+      try {
+        await(Future {
+          if (invalidDemand) subscriber.subscription.request(0)
+          else subscriber.subscription.cancel()
+        }(ExecutionContext.global))
+        source.cancels.get() shouldBe 1
+        if (invalidDemand) subscriber.assertRejected()
+        pending.failure(new Exception("late pull"))
+        cleanup.failure(error)
+        if (invalidDemand) subscriber.assertRejected()
+        else subscriber.errors.isEmpty shouldBe true
+        source.pulls.get() shouldBe 1
+        source.cancels.get() shouldBe 1
+        reports.seen.asScala.toList shouldBe List(error)
+      } finally {
+        pending.trySuccess(None)
+        cleanup.trySuccess(())
+      }
+    }
+  }
+
+  it should "finish onNext before reporting a reentrant invalid request" in {
+    val inNext = Promise[Int]()
+    val source = new Body(_ => Future.successful(Some(data)))
+    val subscriber = new Probe {
+      override def onNext(bytes: Bytes): Unit = {
+        subscription.request(-1)
+        inNext.success(errors.size())
+      }
+    }
+    publish(source, new Reports).subscribe(subscriber)
     subscriber.subscription.request(1)
+    await(inNext.future) shouldBe 0
+    subscriber.assertRejected()
     source.pulls.get() shouldBe 1
-    subscriber.subscription.cancel()
-    pending.failure(new Exception("late pull"))
-    subscriber.errors.isEmpty shouldBe true
     source.cancels.get() shouldBe 1
-    reports.seen.asScala.toList shouldBe List(error)
   }
 }

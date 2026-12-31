@@ -1062,6 +1062,27 @@ To select an explicit store, use
 `managedPekkoHttpService(cfg)(storage.open(_, timer))`.
 See the link:state-storage-ownership-design.md#akka-http-and-pekko-http[actor HTTP hosting guide].
 
+On Akka HTTP and Pekko HTTP, make response sources safe to cancel after a
+failed pull, even if the pull already closed the resource. The adapters
+wait for `cancel()` before sending a response with a declared length of
+zero. A cleanup failure goes to the reporter and preserves the empty
+response. If cleanup never finishes, the default HTTP/1.1 request timeout
+can return 503 after 20 seconds.
+
+Pekko HTTP 2.0.1 enables HTTP/2 by default on `Http().newServerAt(...).bind(routes)`.
+If a client leaves before a slow route answers, this host can drop the
+answer without reading or cancelling its source, even on HTTP/1.1.
+If all listeners using this configuration need only HTTP/1.1, consider
+`pekko.http.server.enable-http2 = off` in the application's `application.conf`.
+This disabled HTTP/2 and avoided the disconnect issue in local tests.
+`SimplePekkoHttpSpoonbillApp` already uses the HTTP/1.1 `bindFlow` path.
+
+Both servers can still drop a response after the request timeout.
+Where possible, open resources on the first pull. Avoid attaching a
+streamed body to a 204, 205 or 304 response. The host can return 500
+and leave that source open. See the
+link:http-response-source-review-guide.md#before-subscription[response cleanup limits].
+
 On ZIO HTTP acquire the handle once in the application scope. Share
 `handle.routes` across listeners and run
 `Server.serve(handle.routes).raceFirst(handle.awaitTermination)`.

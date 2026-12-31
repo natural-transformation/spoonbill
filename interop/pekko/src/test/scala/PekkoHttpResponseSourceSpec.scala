@@ -43,8 +43,14 @@ final class PekkoHttpResponseSourceSpec extends HttpResponseSourceContract with 
     }
   }
 
-  protected def publish(stream: Stream[Future, Bytes], reporter: Reporter): Publisher[Bytes] =
+  protected def publish(
+    stream: Stream[Future, Bytes],
+    reporter: Reporter,
+    scheduleOn: ExecutionContext
+  ): Publisher[Bytes] = {
+    given ExecutionContext = scheduleOn
     SpoonbillStreamPublisher.response(new HttpResponseSource(stream, reporter))
+  }
 
   override def afterAll(): Unit =
     try Await.result(summon[ActorSystem].terminate(), 10.seconds)

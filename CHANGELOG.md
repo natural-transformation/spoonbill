@@ -58,10 +58,14 @@
   built-in `Future` effect and wrappers that delegate scheduling to it.
   Previously a burst of queued transitions could stop a page from responding.
   See the [regression tests and click measurements](docs/stream-loops-2026-12-28.md).
-- **Akka HTTP and Pekko HTTP could leave a response source open.**
-  Both adapters now call `cancel()` if a pull fails or the declared length
-  is zero. A cleanup error leaves the original failure or empty response
-  intact. See the [response source checks](docs/http-response-source-review-guide.md).
+- **Akka HTTP and Pekko HTTP now cancel a response source after a failed
+  pull.** Make `cancel()` safe after the source has closed itself. A response
+  with a declared length of zero now waits for cancellation. The adapter reports
+  a distinct cleanup error and preserves the original outcome. If cleanup hangs,
+  the default request timeout can return 503 after 20 seconds. Sources can
+  still remain open after a request timeout, a late Pekko response to a
+  disconnected client, or a streamed 204, 205 or 304. See the
+  [limits and Pekko configuration](docs/http-response-source-review-guide.md#before-subscription).
 - **Filtering or flattening a stream could overflow the stack within one pull.**
   `collect`, `flatMapAsync`, `flatMapMergeAsync` and `unchunk` now handle
   long runs of ready misses and empty streams. The asynchronous merge
