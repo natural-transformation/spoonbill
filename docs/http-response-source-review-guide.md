@@ -50,14 +50,22 @@ to its source. That leaves no subscription to cancel. A route can finish
 successfully in this case. Even a termination callback on the body needs
 the server to materialize the stream first.
 
-The December 31 Pekko late-answer report reproduced this on `a9800015`
-and with the fix. On Pekko HTTP 2.0.1, `Http().newServerAt(...).bind(routes)`
-enables HTTP/2 by default. A raw HTTP/1.1 client disconnected 20 ms after
-its GET. Four seconds later, 20 of 20 sources were still untouched when the
-route answered after one second. At 300 ms it was zero of 20. With
-`pekko.http.server.enable-http2 = off`, it was zero of 20 at one second too.
-An HTTP/1.1-only deployment can use that setting in `application.conf`.
-It removes HTTP/2 support on that listener. Spoonbill changes no defaults.
+The December 31 review reproduced this on `a9800015` and with the fix.
+For each binding a raw HTTP/1.1 client closed or reset the connection
+50 ms after its GET. The route returned a stream after one second. These
+sources were still untouched after four seconds and after shutdown.
+
+| Host | Ordinary close | TCP reset |
+| --- | --- | --- |
+| Akka HTTP 10.2.9, `bind` or `bindFlow` | 0/10 each | 10/10 each |
+| Pekko HTTP 2.0.1, `bind` | 10/10 | 10/10 |
+| Pekko HTTP 2.0.1, `bindFlow` or `bind` with HTTP/2 disabled | 0/10 each | 10/10 each |
+
+Pekko HTTP 2.0.1 enables HTTP/2 by default on `Http().newServerAt(...).bind(routes)`.
+An HTTP/1.1-only deployment can set `pekko.http.server.enable-http2 = off`
+in `application.conf`. That avoided the ordinary close case only.
+Neither switching bindings nor disabling HTTP/2 protects against a reset
+or a request timeout. Spoonbill changes no defaults.
 
 I also ran a plain Pekko route on loopback with a publisher recording
 subscription and a `watchTermination` callback recording materialization.
@@ -65,7 +73,7 @@ Each row describes one local check with JDK 21.
 
 | Check | What happened |
 | --- | --- |
-| HTTP/1.1 client disconnected before the one-second answer | The route completed. Neither callback ran on the default host. Both ran with HTTP/2 disabled and with the [simple app's](../interop/pekko/src/main/scala/spoonbill/pekko/SimplePekkoHttpSpoonbillApp.scala) `bindFlow` path. |
+| HTTP/1.1 client closed normally before the one-second answer | The route completed. Neither callback ran on the default host. Both ran with HTTP/2 disabled and with the [simple app's](../interop/pekko/src/main/scala/spoonbill/pekko/SimplePekkoHttpSpoonbillApp.scala) `bindFlow` path. |
 | Server request timeout shortened to 200 ms | All three paths sent 503 and discarded a later answer without materializing it. |
 | Live HTTP/1.1 client with `pipelining-limit = 2` | After 1.2 seconds a ready second response still had no subscriber. Releasing the first let both bodies through. |
 | Cleartext HTTP/2, client reset one stream and kept the connection open | Pekko subscribed to the late source and cancelled it. Other requests succeeded. |

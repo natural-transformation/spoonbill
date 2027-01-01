@@ -1069,18 +1069,23 @@ zero. A cleanup failure goes to the reporter and preserves the empty
 response. If cleanup never finishes, the default HTTP/1.1 request timeout
 can return 503 after 20 seconds.
 
+If the connection resets or the request times out before a route answers,
+Akka HTTP and Pekko HTTP can discard the response without reading or
+cancelling its source. This affects both `bind` and `bindFlow`. Open files
+and cursors on the first pull where possible. If you must open them earlier,
+arrange to release them even if the server never subscribes.
+
 Pekko HTTP 2.0.1 enables HTTP/2 by default on `Http().newServerAt(...).bind(routes)`.
-If a client leaves before a slow route answers, this host can drop the
-answer without reading or cancelling its source, even on HTTP/1.1.
+Here even an ordinary HTTP/1.1 client close can lose the source.
 If all listeners using this configuration need only HTTP/1.1, consider
 `pekko.http.server.enable-http2 = off` in the application's `application.conf`.
-This disabled HTTP/2 and avoided the disconnect issue in local tests.
+In local tests this avoided the loss on ordinary close only. Resets and
+timeouts still lost sources.
 `SimplePekkoHttpSpoonbillApp` already uses the HTTP/1.1 `bindFlow` path.
 
-Both servers can still drop a response after the request timeout.
-Where possible, open resources on the first pull. Avoid attaching a
-streamed body to a 204, 205 or 304 response. The host can return 500
-and leave that source open. See the
+For 204, 205 and 304 responses, a positive or unknown length can lead to
+HTTP 500 and leave a source open. Even `HttpResponse(status, headers)`
+has an unknown length. See the
 link:http-response-source-review-guide.md#before-subscription[response cleanup limits].
 
 On ZIO HTTP acquire the handle once in the application scope. Share

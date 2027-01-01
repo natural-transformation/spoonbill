@@ -62,9 +62,10 @@
   pull.** Make `cancel()` safe after the source has closed itself. A response
   with a declared length of zero now waits for cancellation. The adapter reports
   a distinct cleanup error and preserves the original outcome. If cleanup hangs,
-  the default request timeout can return 503 after 20 seconds. Sources can
-  still remain open after a request timeout, a late Pekko response to a
-  disconnected client, or a streamed 204, 205 or 304. See the
+  the default request timeout can return 503 after 20 seconds. A connection
+  reset or request timeout before the route answers can leave a source open
+  on either server, with both `bind` and `bindFlow`. A normal close on Pekko
+  with HTTP/2 enabled or a streamed 204, 205 or 304 can also leave it open. See the
   [limits and Pekko configuration](docs/http-response-source-review-guide.md#before-subscription).
 - **Filtering or flattening a stream could overflow the stack within one pull.**
   `collect`, `flatMapAsync`, `flatMapMergeAsync` and `unchunk` now handle
