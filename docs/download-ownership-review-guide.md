@@ -9,6 +9,20 @@ If `uploadFile` fails, cancel the stream yourself. A refusal before
 registration can leave it untouched. A failed announcement can
 already have started cancellation. Make cancellation safe to repeat.
 
+## Guarded pages
+
+The [file and form operations](../modules/spoonbill/src/main/scala/spoonbill/internal/ComponentInstance.scala)
+can start even when the guarded HTTP bridge will return 404. The file
+list request uses the browser RPC timeout (5 seconds by default).
+The individual upload and multipart form requests use the file RPC
+timeout (30 seconds). A successful `uploadFile` announcement can leave
+an unreachable offer on the page. These limits predate this change.
+
+Avoid accumulating unused offers on any page. The January 1 review
+found that closing thousands of outstanding offers on Future could
+overflow the stack during cleanup and leave some sources open.
+The threshold depends on the JVM stack and the execution context.
+
 ## Follow one request
 
 1. [PostService](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/PostService.scala)

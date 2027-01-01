@@ -944,8 +944,9 @@ and link:../examples/extension/src/main/scala/ExtensionExample.scala[server push
 
 === Forms and file streams
 
-`access.downloadFormData(formId)` requests a form's multipart data. This is a
-separate facility from typed `InputSchema` forms. Each entry holds a
+On an unguarded page, `access.downloadFormData(formId)` requests a form's
+multipart data. It uses the same HTTP bridge as file transfers. This is
+a separate facility from typed `InputSchema` forms. Each entry holds a
 `ByteBuffer` that Java serialization cannot save. For a text form, copy
 the field names and values you need into application state. The
 {code}examples/form-data/src/main/scala/FormDataExample.scala[form example]
@@ -962,10 +963,14 @@ File API names are from the server's perspective:
 |`uploadFile(name, stream, size, mimeType)` |Server to browser; serves a byte stream as a download.
 |===
 
-These file transfers use the HTTP bridge, which is available only for
-unguarded sessions. With `SessionMode.CustomGuard` or `SessionMode.BrowserAuth`,
-GET and HEAD on a download link return 404 even on the first request.
-See the link:migration-v15.md#roll-out-the-new-protocol[bridge routing notes].
+Use these operations only on unguarded pages. `SessionMode.CustomGuard`
+and `SessionMode.BrowserAuth` disable the HTTP bridge. The calls can
+still start. With the default timeouts, `listFiles`, `downloadFiles`
+and `downloadFilesAsStream` wait 5 seconds for the file list.
+`downloadFileAsStream` and `downloadFormData` wait 30 seconds.
+`uploadFile` can succeed and send a link, but GET and HEAD return 404
+and the offered stream can stay open until the page closes. Avoid
+repeated offers. See the link:migration-v15.md#roll-out-the-new-protocol[bridge routing notes].
 
 A download belongs to the page that offers it. Closing the page on the server
 withdraws the link and cancels a download still in progress. This can happen
@@ -974,8 +979,9 @@ after the browser has left, when the page's idle timeout expires.
 If `uploadFile` fails, cancel the stream yourself. Make cancellation safe to
 repeat because Spoonbill may already have canceled it.
 
-The first authorized GET takes the stream. Further GETs return 404 while the
-page is live and 410 once the page is gone. HEAD reads metadata only.
+On an unguarded page, the first authorized GET takes the stream.
+Further GETs return 404 while the page is live and 410 once the page is
+gone. HEAD reads metadata only.
 For a retry, pass a fresh stream to `uploadFile`. A failed source ends only
 that download.
 
