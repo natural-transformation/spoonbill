@@ -1086,10 +1086,15 @@ Middleware can replace the response or call `provideEnvironment` without
 losing that cleanup. A HEAD or zero-length response waits for cleanup and
 can return 500 if it fails. A blocked cleanup can delay it indefinitely.
 
-Start shared workers at application startup. A worker forked by a request
-can lose an unread body intended for another client when the first write
-ends. A direct call outside a live request has no automatic withdrawal,
-even in `ZIO.scoped`. The same applies to a late response built after a
+Start shared workers at application startup. A handler can start a worker
+by forking it or on first use of a memoized effect, cache or layer.
+A captured `zio.Runtime` or copied fiber-local values can also carry the
+request. When that request ends, it can withdraw a body the worker built
+for another client before the client starts reading. The client can get
+headers followed by a closed connection without a server log entry.
+
+A direct call outside a live request has no automatic withdrawal, even
+in `ZIO.scoped`. The same applies to a late response built after a
 client disconnects and the request has ended. Read each body once or
 arrange release of the underlying source yourself. See the
 link:zio-response-boundaries-review-guide.md[metadata and middleware limits].

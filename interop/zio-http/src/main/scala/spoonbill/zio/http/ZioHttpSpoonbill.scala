@@ -44,9 +44,11 @@ object ZioHttpSpoonbill {
     * consumption, the other client can receive headers and a closed
     * connection. A later reader gets "Response body already claimed or canceled".
     *
-    * Outside a live handler the caller owns unread bodies, even inside
-    * a ZIO scope. This includes direct calls, work after a timeout,
-    * WebSockets, scope finalizers and new responses built during a write.
+    * Direct callers outside a live request own their unread bodies.
+    * This includes a route that outlives its request, WebSocket handlers,
+    * finalizers of the request's own scope and calls the body stream
+    * makes during the write. A fiber the handler forked stays inside
+    * the request until the write ends, even if a timeout fired earlier.
     * Prefer acquiring resources on first pull. Arrange release if a
     * handler is interrupted before it returns its response.
     */

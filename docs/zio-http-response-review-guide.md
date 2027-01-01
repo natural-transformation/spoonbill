@@ -32,11 +32,11 @@ The body finalizer runs when a started response stream exits. The
 [response boundary follow-up](zio-response-boundaries-review-guide.md)
 handles HEAD and bodyless status codes without starting the source.
 With the derived Netty runtime, the end of a request also withdraws
-unclaimed responses. A direct caller can still return a body from a
-successful scope. The handler owns an input until it returns a
-response. A blocked read can delay discovery of a disconnect or
-prevent the pull from unwinding. Use a read timeout for inputs that
-can wait indefinitely.
+unclaimed responses. Outside a live request the direct caller owns
+unread bodies regardless of how its scope ends. The handler owns
+an input until it returns a response. A blocked read can delay
+discovery of a disconnect or prevent the pull from unwinding. Use a
+read timeout for inputs that can wait indefinitely.
 
 For a custom source, release resources on EOF and on a failed pull.
 Consumers differ in whether they cancel after failure. ZIO HTTP does,

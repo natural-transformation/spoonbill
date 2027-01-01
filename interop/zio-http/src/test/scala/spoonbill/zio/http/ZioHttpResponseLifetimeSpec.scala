@@ -25,12 +25,12 @@ final class ZioHttpResponseLifetimeSpec extends AnyFlatSpec with Matchers {
   private def run[A](zio: ZIO[Any, Throwable, A]): A =
     Unsafe.unsafe(implicit u => runtime.unsafe.run(zio).getOrThrowFiberFailure())
 
-  private final class Source extends Stream[AppTask, Bytes] {
+  private final class Source(chunks: List[String] = List("file")) extends Stream[AppTask, Bytes] {
     val pulls = new AtomicInteger
     val cancels = new AtomicInteger
     val canceled = ScalaPromise[Unit]()
     def pull(): AppTask[Option[Bytes]] =
-      ZIO.succeed(if (pulls.getAndIncrement() == 0) Some(Bytes.wrap("file".getBytes(US_ASCII))) else None)
+      ZIO.succeed(chunks.lift(pulls.getAndIncrement()).map(text => Bytes.wrap(text.getBytes(US_ASCII))))
     def cancel(): AppTask[Unit] = ZIO.succeed { cancels.incrementAndGet(); canceled.trySuccess(()); () }
   }
 
@@ -89,6 +89,95 @@ final class ZioHttpResponseLifetimeSpec extends AnyFlatSpec with Matchers {
     reply.text shouldBe "other"
     source.pulls.get shouldBe 0
     source.cancels.get shouldBe 1
+  }
+
+  "Two requests sharing a connection" should "each withdraw their own unread body" in {
+    val sources = Vector.fill(2)(new Source)
+    val atClose = Vector.fill(2)(ScalaPromise[Int]())
+    val app = spoonbillBy(path => sources(path.filter(_.isDigit).toInt)).map { routes =>
+      val inner = routes.provideEnvironment(ZEnvironment.empty).toHandler
+      Routes.singleton(Handler.scoped[Any](Handler.fromFunctionZIO[(Path, Request)] { case (_, req) =>
+        val n = req.path.encode.filter(_.isDigit).toInt
+        ZIO.addFinalizer(ZIO.succeed(atClose(n).success(sources(n).cancels.get))) *>
+          inner.runZIO(req).as(Response.text("other"))
+      }))
+    }
+    val replies = run(withServer(app) { port =>
+      RawHttpConnection.open(port).flatMap { connection =>
+        ZIO.foreach(sources.indices.toList) { n =>
+          connection.exchange("GET", s"/file/$n").map(_.text) <*> ZIO.fromFuture(_ => atClose(n).future)
+        }
+      }
+    })
+    replies shouldBe List(("other", 1), ("other", 1))
+    sources.map(_.pulls.get) shouldBe Vector(0, 0)
+    sources.map(_.cancels.get) shouldBe Vector(1, 1)
+  }
+
+  for (stopEarly <- List(false, true)) {
+    "A reader spanning request end" should s"keep ownership until it finishes (stopEarly=$stopEarly)" in {
+      val source = new Source(List("ab", "cd"))
+      val outcome = ScalaPromise[Exit[Throwable, String]]()
+      val app = spoonbill(source).map { routes =>
+        val inner = routes.provideEnvironment(ZEnvironment.empty).toHandler
+        Routes(Method.GET / "start" -> Handler.scoped[Any](Handler.fromZIO {
+          for {
+            reading <- Promise.make[Nothing, Unit]
+            closed  <- Promise.make[Nothing, Unit]
+            _       <- ZIO.addFinalizer(closed.succeed(()))
+            reply   <- inner.runZIO(Request.get("/file"))
+            // Hold the first chunk until the request has withdrawn its unread bodies.
+            chunks = reply.body.asStream.chunks.tap(_ => reading.succeed(()) *> closed.await)
+            read = (if (stopEarly) chunks.take(1) else chunks).runCollect
+              .map(all => new String(all.flatten.toArray, US_ASCII))
+            _ <- read.exit.flatMap(exit => ZIO.succeed(outcome.trySuccess(exit))).forkDaemon
+            _ <- reading.await
+          } yield Response.text("started")
+        }))
+      }
+      val result = run(withServer(app) { port =>
+        RawHttpConnection.open(port).flatMap(_.exchange("GET", "/start")) *> ZIO.fromFuture(_ => outcome.future)
+      })
+      result shouldBe Exit.succeed(if (stopEarly) "ab" else "abcd")
+      source.pulls.get shouldBe (if (stopEarly) 1 else 3)
+      source.cancels.get shouldBe (if (stopEarly) 1 else 0)
+    }
+  }
+
+  for (holdRelease <- List(false, true)) {
+    "Request scope finalizers" should s"run after unread response cleanup (holdRelease=$holdRelease)" in {
+      val release = ScalaPromise[zio.FiberId]()
+      val resume = new CountDownLatch(1)
+      val finalized = ScalaPromise[(zio.FiberId, Int)]()
+      val finished = new AtomicInteger
+      val source = new Stream[AppTask, Bytes] {
+        def pull(): AppTask[Option[Bytes]] = ZIO.dieMessage("An abandoned body was read")
+        def cancel(): AppTask[Unit] =
+          ZIO.fiberId.flatMap(id => ZIO.succeed(release.trySuccess(id))) *>
+            ZIO.when(holdRelease)(waitFor(resume)) *> ZIO.succeed(finished.incrementAndGet()).unit
+      }
+      val app = spoonbillBy(_ => source).map { routes =>
+        val inner = routes.provideEnvironment(ZEnvironment.empty).toHandler
+        Routes(Method.GET / "start" -> Handler.scoped[Any](Handler.fromZIO {
+          for {
+            driver <- ZIO.fiberId
+            _      <- ZIO.addFinalizer(ZIO.succeed(finalized.success((driver, finished.get))))
+            _      <- inner.runZIO(Request.get("/file"))
+          } yield Response.text("done")
+        }))
+      }
+      val (owner, atClose) = run(withServer(app) { port =>
+        (for {
+          _     <- RawHttpConnection.open(port).flatMap(_.exchange("GET", "/start"))
+          owner <- ZIO.fromFuture(_ => release.future)
+          _     <- ZIO.succeed(resume.countDown())
+          seen  <- ZIO.fromFuture(_ => finalized.future)
+        } yield (owner, seen)).ensuring(ZIO.succeed(resume.countDown()))
+      })
+      // A detached cleanup can occasionally finish first. Check the fiber as well as the order.
+      atClose shouldBe (owner, 1)
+      finished.get shouldBe 1
+    }
   }
 
   "A request that drops several answers" should "have every one of them cancelled once" in {
@@ -540,21 +629,31 @@ final class ZioHttpResponseLifetimeSpec extends AnyFlatSpec with Matchers {
         })
       )
     }
-    run(withServer(app) { port =>
-      ZIO.attemptBlocking {
-        val socket = new java.net.Socket("127.0.0.1", port)
-        try {
-          socket.setSoTimeout(5000)
-          socket.getOutputStream.write(("GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
-            "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").getBytes(US_ASCII))
-          socket.getOutputStream.flush()
-          Await.result(outcome.future, 5.seconds)
-        } finally socket.close()
-      }
-    })
+    onWebSocket(app, outcome)
   }
 
-  "A WebSocket that a request starts" should "not carry the lifetime of that ended request in its fiber" in {
+  private def onWebSocket[A](app: ZIO[Scope, Throwable, Routes[Any, Response]], outcome: ScalaPromise[A]): A =
+    run(withServer(app) { port =>
+      for {
+        client <- RawHttpConnection.open(port)
+        reply  <- client.exchange("GET", "/ws", Seq(
+          "Connection" -> "Upgrade", "Upgrade" -> "websocket",
+          "Sec-WebSocket-Version" -> "13", "Sec-WebSocket-Key" -> "dGhlIHNhbXBsZSBub25jZQ=="
+        ))
+        _     <- ZIO.attempt(reply.status shouldBe 101)
+        value <- ZIO.fromFuture(_ => outcome.future)
+      } yield value
+    })
+
+  "A WebSocket that a request starts" should "run outside the upgrade request's lifetime" in {
+    val outcome = ScalaPromise[Boolean]()
+    val app = ZIO.succeed(Routes(Method.GET / "ws" -> handler(Handler.webSocket { channel =>
+      ServerResponseScope.get.flatMap(scope => ZIO.succeed(outcome.success(scope.isDefined))) *> channel.awaitShutdown
+    }.toResponse)))
+    onWebSocket(app, outcome) shouldBe false
+  }
+
+  it should "read a response in a fresh scope after the upgrade" in {
     socketCase(replaceEnvironment = true) shouldBe Exit.succeed("file")
   }
 

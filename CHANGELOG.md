@@ -131,6 +131,9 @@
   bodies registered by the handler and its children, even if middleware
   replaces the response or the environment. Direct callers and workers
   running after their request ends must release bodies they abandon.
+  Start shared workers with the application. When a handler starts
+  a worker, the end of that request can cut off a response the worker
+  prepared for another client.
   A streamed response can be consumed only once. A successful partial
   read releases the input. A failed write keeps request reads paused
   until the connection closes.

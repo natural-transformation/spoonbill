@@ -108,7 +108,7 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
     source.cancels.get() shouldBe 1
   }
 
-  for (code <- List(-1, 600)) {
+  for (code <- List(-1, 0, 42, 99, 600)) {
     it should s"reject status $code before the driver can lose the source" in {
       val source = new Source(List("file"))
       val reports = new Reports
@@ -208,26 +208,54 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
     result shouldBe Some(())
   }
 
+  // Queue interruption after the route has returned but before conversion
+  // has chosen whether to register the response or discard it immediately.
+  private final class MetadataGate {
+    private val entered = new CountDownLatch(1)
+    private val resume = new CountDownLatch(1)
+    val fields = LazyList.fill(1) {
+      entered.countDown()
+      require(resume.await(10, TimeUnit.SECONDS), "Interruption was never queued")
+      "X-Test" -> "kept"
+    }
+
+    def interrupt[R](call: ZIO[R, Nothing, zio.http.Response]) =
+      for {
+        handler <- ZIO.blocking(call).fork
+        reached <- ZIO.attemptBlocking(entered.await(5, TimeUnit.SECONDS)).orDie
+        _       <- handler.interruptAsFork(zio.FiberId.None).ensuring(ZIO.succeed(resume.countDown()))
+        exit    <- handler.await
+      } yield (reached, exit.isInterrupted)
+  }
+
+  for ((method, code, size) <- List(
+    (Method.HEAD, 200, Some(4L)), (Method.HEAD, 200, None), (Method.GET, 304, Some(4L)),
+    (Method.GET, 204, None), (Method.GET, 200, Some(0L))
+  )) {
+    "An interruption during metadata conversion" should s"release the unused source ($method $code, size=$size)" in {
+      val source = new Source(List("file"))
+      val gate = new MetadataGate
+      val app = service(source, size, fields = gate.fields, status = Response.Status(code, "no body"))
+      // A direct call has no server withdrawal to hide an interrupted discard.
+      val seen = run(ZIO.scoped {
+        app.flatMap(routes => gate.interrupt(routes.toHandler.runZIO(request.copy(method = method))))
+      })
+      seen shouldBe (true, true)
+      source.pulls.get() shouldBe 0
+      source.cancels.get() shouldBe 1
+    }
+  }
+
   for (size <- List(None, Some(4L))) {
     "An interruption during metadata conversion" should s"leave the body with its request (size=$size)" in {
       val source = new Source(List("file"))
-      val entered = new CountDownLatch(1)
-      val resume = new CountDownLatch(1)
-      // ResponseBoundary walks these fields after the route has returned.
-      val fields = LazyList.fill(1) {
-        entered.countDown()
-        require(resume.await(10, TimeUnit.SECONDS), "Interruption was never queued")
-        "X-Test" -> "kept"
-      }
-      val held = service(source, size, fields = fields).map { app =>
+      val gate = new MetadataGate
+      val held = service(source, size, fields = gate.fields).map { app =>
         val inner = app.provideEnvironment(ZEnvironment.empty).toHandler
         Routes.singleton(Handler.scoped[Any](Handler.fromFunctionZIO[(Path, Request)] { case (_, req) =>
-          for {
-            handler <- ZIO.blocking(inner.runZIO(req)).fork
-            reached <- ZIO.attemptBlocking(entered.await(5, TimeUnit.SECONDS)).orDie
-            _       <- handler.interruptAsFork(zio.FiberId.None).ensuring(ZIO.succeed(resume.countDown()))
-            exit    <- handler.await
-          } yield zio.http.Response.text(s"reached=$reached interrupted=${exit.isInterrupted}")
+          gate.interrupt(inner.runZIO(req)).map { case (reached, interrupted) =>
+            zio.http.Response.text(s"reached=$reached interrupted=$interrupted")
+          }
         }))
       }
       val reply = run(withServer(held) { port =>

@@ -116,14 +116,21 @@ and [§15.3.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.6).
 For all these responses and a declared zero length, the adapter cancels
 the source before returning. A cleanup failure is reported and returns 500.
 
-The transport knows when a response can no longer reach its writer.
-The driver exposes that lifetime through [ServerResponseScope](../../interop/zio-http-runtime/src/main/scala/zio/http/netty/server/ServerResponseScope.scala).
-It owns no source state. The end of the request and a starting consumer
-compete for the same cancellation obligation. Successful middleware
-replacement can now withdraw an unclaimed source. A direct caller can
-return an unread body from its own scope, so that scope only withdraws
-on failure. The body
-counts emitted bytes and aborts a fixed-length response on a mismatch.
+Only a live server request can withdraw an unread body. The Netty
+driver installs [ServerResponseScope](../../interop/zio-http-runtime/src/main/scala/zio/http/netty/server/ServerResponseScope.scala)
+on the handler fiber. A fork inherits that request. A join keeps the
+joining fiber's request. The application environment can be replaced
+or copied from another request, so its ZIO scope cannot identify the
+owner. A direct caller outside a live request retains responsibility
+for an unread body however its own scope ends.
+
+The driver restores the previous fiber value before writing. It ends
+the request after the write and before closing the request's ZIO scope.
+The end atomically detaches the registered releases, including any for
+bodies that middleware replaced. Each body's own state decides whether
+withdrawal or the first reader wins. A claimed body stays with the reader.
+
+The body counts emitted bytes and aborts a fixed-length response on a mismatch.
 This keeps a surplus out of the next message on a persistent connection.
 The response stream keeps the release obligation through a successful
 partial read. Only its own EOF discharges that obligation without cancel.

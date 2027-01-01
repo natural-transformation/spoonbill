@@ -43,7 +43,8 @@ two states separately from the three states of each response body.
   request through a `FiberRef`. A join preserves the joining fiber's value.
   Replacing the environment does not affect it. At conversion the adapter
   explicitly passes the optional request to `ResponseSource.body`. The
-  application environment supplies dependencies for cancellation only.
+  application environment supplies dependencies for pulls and cancellation.
+  It never determines which request owns an unread body.
 * **Over.** After the write succeeds, fails or is interrupted, the driver
   atomically detaches the list. It runs every release, newest first,
   before closing the request's ZIO scope. A defect propagates after the
@@ -61,19 +62,22 @@ retaining the ended request keeps no callbacks.
   layer. A runtime captured there or a manual copy of fiber-local values
   can carry it too. If the worker builds another client's response before
   that request ends, withdrawal can beat the new reader. The client can
-  get headers and a closed connection. A later direct read fails with
-  `Response body already claimed or canceled`.
+  get headers and a closed connection. The review probes saw no entry
+  in ZIO's logs or Spoonbill's reporter for that cut response. A later
+  direct read fails with `Response body already claimed or canceled`.
 * **Direct calls.** Outside a live request the caller owns unread bodies.
   A ZIO scope in an environment can belong to a different request or to
   the application. Its failure says nothing about who owns the response.
   This also applies to a WebSocket, a request scope finalizer and calls
-  made by the body stream during the server write. A read started by the
-  handler itself still runs inside that handler.
+  made by the body stream during the server write. A nested scope's
+  finalizer inside the handler still runs under the request. A child
+  forked by the handler keeps the request until the write ends.
 * **Late responses.** A child may outlive its request, for example when
   the client disconnects under `Routes.timeout`. An answer built after
-  request end has no automatic withdrawal. The same applies to an
-  application worker that never inherited the request. Acquire on first
-  pull or arrange independent release.
+  request end has no automatic withdrawal. A route interrupted by a
+  timeout can still register its body if the request is live. A
+  worker that never inherited a request owns its own bodies. Acquire
+  on first pull or arrange independent release.
 
 An uninterruptible cleanup can delay HEAD or another empty response
 indefinitely, even after disconnect. A blocked read still needs a
@@ -337,3 +341,28 @@ the join or fork policy, taking only the oldest or newest release and
 ending the request after its scope. A separate class path with the
 `d7970dd0` runtime failed service acquisition. The derived runtime
 package, sources, manifest, attribution and classpath checks passed.
+
+## Third review on January 1
+
+The [decision record](adr/0005-transport-deadlines-and-framing.md#zio-http-response-boundaries)
+now describes the same rule as the driver. This round changes tests and
+documentation only. Review these checks in the three suites above.
+
+* Interrupt metadata conversion before disposal of an unused body.
+  A direct call for HEAD, 304, 204 or a zero length must cancel once
+  without help from the server. Statuses 0, 42 and 99 must also be refused.
+* Drop replies to two successive requests on one connection. Each
+  request needs its own release. Hold a different reader across request
+  end and let it finish or stop early. Only that reader can cancel.
+* Check that releases finish on the request fiber before the request
+  scope runs its finalizers. A WebSocket must see no HTTP request lifetime.
+  The first test client closed too early and could trigger a handshake
+  warning. It now waits for the 101 response.
+* A release that calls `end` again cannot replay the list. Eight concurrent
+  workers register 16,000 distinct callbacks. Each must run exactly once.
+  This stress case does not force any particular interleaving.
+
+All 86 tests in the three suites passed. A separate single-processor run
+passed 23 selected cases. Ten isolated faulty builds each failed an
+assertion with one and four processors. They included moving cleanup to
+a different fiber and closing the scope before running the releases.
