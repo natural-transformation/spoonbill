@@ -366,3 +366,24 @@ All 86 tests in the three suites passed. A separate single-processor run
 passed 23 selected cases. Ten isolated faulty builds each failed an
 assertion with one and four processors. They included moving cleanup to
 a different fiber and closing the scope before running the releases.
+
+## Fourth review on January 1
+
+The [lifetime suite](../interop/zio-http/src/test/scala/spoonbill/zio/http/ZioHttpResponseLifetimeSpec.scala)
+now races the first body reader against the end of the same request.
+A [test fixture](../interop/zio-http/src/test/scala/zio/http/netty/server/TestRequest.scala)
+exposes the driver's real end signal without a socket. Check all 10,000
+rounds for exactly one outcome.
+
+* The reader gets the file and EOF in two pulls, with no cancellation.
+* The reader loses the claim before pulling and the request cancels once.
+
+A barrier and a varying delay exercise different interleavings. The test
+limits the wait and makes no assumption about which side wins. The other
+lifetime tests hold the reader across request end or deliberately leave
+the body unread.
+
+Splitting either `owner.modify` into a read and a separate write passed
+the earlier tests. The new test caught both variants on one and four JVM
+processors. Each allowed a complete read and a cancellation of the same
+source. The production implementation passed on both settings.

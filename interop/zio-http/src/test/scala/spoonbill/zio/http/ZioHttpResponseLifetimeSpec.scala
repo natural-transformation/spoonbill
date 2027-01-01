@@ -1,7 +1,7 @@
 package spoonbill.zio.http
 
 import java.nio.charset.StandardCharsets.US_ASCII
-import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.{CountDownLatch, CyclicBarrier, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -12,12 +12,12 @@ import spoonbill.effect.Stream
 import spoonbill.web.Response as SpoonbillResponse
 import zio.{Chunk, Duration, Exit, Fiber, Promise, Queue, Scope, Unsafe, ZEnvironment, ZIO}
 import zio.http.{Body, Handler, HandlerAspect, Method, Path, Request, Response, Routes, handler}
-import zio.http.netty.server.ServerResponseScope
+import zio.http.netty.server.{ServerResponseScope, TestRequest}
 import zio.stream.ZStream
 
 /** The driver tells the adapter when a request is over. That signal belongs to the fiber that runs the handler. These
-  * cases cover how it could reach the wrong request, miss its own, or outlive it. All but the four cases
-  * of a caller without the server run on the real server.
+  * cases cover how it could reach the wrong request, miss its own, or outlive it. The handover race
+  * and direct caller tests run in memory. All other cases use the real server.
   */
 final class ZioHttpResponseLifetimeSpec extends AnyFlatSpec with Matchers {
   import ZioHttpKeepAliveFixture.{AppTask, config, effect, runtime, withServer}
@@ -112,6 +112,33 @@ final class ZioHttpResponseLifetimeSpec extends AnyFlatSpec with Matchers {
     replies shouldBe List(("other", 1), ("other", 1))
     sources.map(_.pulls.get) shouldBe Vector(0, 0)
     sources.map(_.cancels.get) shouldBe Vector(1, 1)
+  }
+
+  "The first reader racing request end" should "either read the whole body or lose it to one cancellation" in {
+    val rounds = ZIO.foreachDiscard(0 until 10000) { n =>
+      val source = new Source
+      val request = new TestRequest
+      val barrier = new CyclicBarrier(2)
+      val ready = ZIO.attempt(barrier.await(5, TimeUnit.SECONDS))
+      // Reading through ZStream takes more setup than withdrawal. Vary their overlap
+      // without requiring any particular timing or winner from the scheduler.
+      val stagger = ZIO.succeed {
+        val start = System.nanoTime()
+        val nanos = (n % 100) * 500L
+        while (System.nanoTime() - start < nanos) Thread.onSpinWait()
+      }
+      for {
+        body   <- new ResponseSource[Any](source, ZioHttpKeepAliveFixture.silentReporter).body(None, Some(request.scope))
+        reader <- ZIO.blocking(ready *> body.asString.either).fork
+        _      <- ZIO.blocking(ready *> stagger *> request.end)
+        read   <- reader.join
+      } yield (read, source.pulls.get, source.cancels.get) match {
+        case (Right("file"), 2, 0)                 => ()
+        case (Left(_: IllegalStateException), 0, 1) => ()
+        case (result, pulls, cancels) => fail(s"Round $n got $result with pulls=$pulls, cancels=$cancels")
+      }
+    }
+    run(rounds.timeoutFail(new AssertionError("Response handover stalled"))(Duration.fromSeconds(60)))
   }
 
   for (stopEarly <- List(false, true)) {
