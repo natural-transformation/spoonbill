@@ -71,7 +71,9 @@
   This affected even `HttpResponse(status, headers)`. Both adapters now
   preserve the status and cancel any supplied stream without pulling it,
   regardless of its declared size. As with a zero-length response, the
-  adapter waits for cleanup and reports failures. See the
+  adapter waits for cleanup and reports failures. To delimit a 205 on
+  Akka HTTP/1.x, the adapter closes the connection unless the route sees
+  HEAD. Avoid pipelining another request behind that response. See the
   [review guide](docs/http-status-without-content-review-guide.md).
 - **Filtering or flattening a stream could overflow the stack within one pull.**
   `collect`, `flatMapAsync`, `flatMapMergeAsync` and `unchunk` now handle

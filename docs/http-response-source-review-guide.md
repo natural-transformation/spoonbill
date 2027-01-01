@@ -14,8 +14,10 @@ Compare the two branches.
 
 * **Declared length zero or [status 204, 205 or 304](http-status-without-content-review-guide.md).**
   The route calls `cancel()` without pulling,
-  waits for cleanup, then returns an empty entity with the original status,
-  content type and headers. If cleanup fails, the reporter receives the
+  waits for cleanup, then returns an empty entity with the original status
+  and content type. For 205 on HTTP/1.x, Akka replaces any Connection
+  header with `close` unless the route sees HEAD.
+  If cleanup fails, the reporter receives the
   error and the route still sends the empty response. If cleanup never
   finishes, there is no cleanup failure to report. The default HTTP/1.1
   request timeout can return 503 after 20 seconds on either server.
@@ -66,7 +68,9 @@ Pekko HTTP 2.0.1 enables HTTP/2 by default on `Http().newServerAt(...).bind(rout
 An HTTP/1.1-only deployment can set `pekko.http.server.enable-http2 = off`
 in `application.conf`. That avoided the ordinary close case only.
 Neither switching bindings nor disabling HTTP/2 protects against a reset
-or a request timeout. Spoonbill changes no defaults.
+or a request timeout. A server shutdown can have the same effect if
+it closes the connection before the route answers. Spoonbill changes
+no listener defaults.
 
 I also ran a plain Pekko route on loopback with a publisher recording
 subscription and a `watchTermination` callback recording materialization.
