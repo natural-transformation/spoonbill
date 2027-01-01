@@ -34,6 +34,10 @@ made the reader try to fill the rest of the buffer, even after EOF.
    loader even if the task changes it or throws. A separate case holds
    one input in `read()` while a second pull completes. The factory test
    creates a fresh worker so an idle worker cannot hide inherited locals.
+   The single-worker test uses the same factory and wrapper as the pool.
+   A task submitted directly to the executor then sees the worker's
+   resting loader. Follow the chained pulls through EOF and read failure
+   to check the loader on each read, continuation and close.
 
 Limit concurrent transfers. The cached pool has no fixed thread bound.
 A waiting read can occupy a worker until the input responds. A client
@@ -52,7 +56,9 @@ uses this same reader.
 
 The wrapper leaves other VM failures to the runtime. In particular,
 `InternalError` and `OutOfMemoryError` can kill the worker and leave
-a pull pending. The existing `Stream.unfoldResource` can retry a
+a pull pending. If `close()` throws one, cancellation can hang on
+Cats Effect 2 or Monix. The default ZIO runtime can terminate the
+process. The existing `Stream.unfoldResource` can retry a
 failed EOF close, and a close failure can replace a read failure.
 Use inputs that tolerate repeated close calls.
 
@@ -148,3 +154,15 @@ all four standalone download cases.
 * In 2,000 alternating reads from two applications, the reader and the
   waiting Future callback always saw the submitting application's loader.
   Both idle workers held the system loader afterward.
+
+## Loader regressions
+
+The expanded suites passed 26 Java input cases, two Cats Effect 2 cases
+and four standalone download cases. The seven execution tests passed in
+three more runs with one JVM processor. Six temporary changes each
+failed a check on both runs.
+
+* An idle worker kept its creator's loader or held a null loader.
+* A submission with a null loader kept the worker's previous loader.
+* A reader submitting the next pull used the system loader.
+* The last read switched to the system loader on failure or at EOF.

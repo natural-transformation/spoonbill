@@ -1,7 +1,8 @@
 package spoonbill.effect.io
 
-import java.io.{ByteArrayInputStream, InputStream}
-import java.util.concurrent.{CountDownLatch, FutureTask, TimeUnit}
+import java.io.{ByteArrayInputStream, IOException, InputStream}
+import java.util.concurrent.{CountDownLatch, Executors, FutureTask, TimeUnit}
+import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.funsuite.AnyFunSuite
 import scala.concurrent.{Await, Future}
 import scala.concurrent.duration.*
@@ -36,12 +37,32 @@ final class InputExecutionSpec extends AnyFunSuite {
         worker.setContextClassLoader(null)
       }
     }
+    withLoader(null) {
+      readers.execute { () => assert(worker.getContextClassLoader == null) }
+    }
     try {
       assert(intercept[IllegalStateException](tasks.removeFirst().run()) eq failure)
       assert(worker.getContextClassLoader eq original)
       tasks.removeFirst().run()
       assert(worker.getContextClassLoader eq original)
+      tasks.removeFirst().run()
+      assert(worker.getContextClassLoader eq original)
     } finally worker.setContextClassLoader(original)
+  }
+
+  test("a reader started by an application holds the system loader between tasks") {
+    val application = new ClassLoader() {}
+    val pool = Executors.newSingleThreadExecutor(JavaIO.readerFactory)
+    def observe() = new FutureTask[ClassLoader](() => Thread.currentThread().getContextClassLoader)
+    try {
+      val reading = observe()
+      withLoader(application)(JavaIO.readerContext(pool).execute(reading))
+      assert(reading.get(5, TimeUnit.SECONDS) eq application)
+      // On the same worker, bypass the wrapper to see what the first task left behind.
+      val idle = observe()
+      pool.execute(idle)
+      assert(idle.get(5, TimeUnit.SECONDS) eq ClassLoader.getSystemClassLoader)
+    } finally pool.shutdown()
   }
 
   test("a new daemon reader starts without the caller's inheritable thread locals") {
@@ -105,5 +126,54 @@ final class InputExecutionSpec extends AnyFunSuite {
     ready.countDown()
     try assert(Await.result(result, 5.seconds).contains(List(7)))
     finally Await.result(stream.cancel(), 5.seconds)
+  }
+
+  for (failAtEnd <- List(false, true)) {
+    test(s"chained pulls, continuations and close keep the application loader (read failure=$failAtEnd)") {
+      val application = new ClassLoader() {}
+      def checkLoader(): Unit = assert(Thread.currentThread().getContextClassLoader eq application)
+      val ready, lastReady = new CountDownLatch(1)
+      val closes = new AtomicInteger
+      val failure = new IOException("last read")
+      val input = new InputStream {
+        private var reads = 0
+        def read(): Int = {
+          assert(ready.await(5, TimeUnit.SECONDS))
+          checkLoader()
+          reads += 1
+          if (reads <= 2) reads
+          else {
+            assert(lastReady.await(5, TimeUnit.SECONDS))
+            if (failAtEnd) throw failure else -1
+          }
+        }
+        override def close(): Unit = {
+          checkLoader()
+          closes.incrementAndGet()
+        }
+      }
+      val stream = Await.result(JavaIO.fromInputStream[Future, Array[Byte]](input), 5.seconds)
+      val F = Effect.futureEffect
+      val result = withLoader(application) {
+        F.flatMap(stream.pull()) { first =>
+          checkLoader()
+          assert(first.exists(_.toList == List(1)))
+          F.flatMap(stream.pull()) { second =>
+            checkLoader()
+            assert(second.exists(_.toList == List(2)))
+            // Hold the final read until its close and continuation are registered.
+            try {
+              val last = stream.pull()
+              if (failAtEnd) F.map(last.failed) { error => checkLoader(); assert(error eq failure) }
+              else F.map(last) { end => checkLoader(); assert(end.isEmpty) }
+            } finally lastReady.countDown()
+          }
+        }
+      }
+      // The first continuation is now waiting, so it submits the next pull on a reader.
+      ready.countDown()
+      Await.result(result, 5.seconds)
+      assert(closes.get() == 1)
+    }
   }
 }

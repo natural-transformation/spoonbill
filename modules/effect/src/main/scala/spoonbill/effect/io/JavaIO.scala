@@ -55,7 +55,9 @@ object JavaIO {
     * The stream closes the input at EOF, on read failure or on explicit cancellation.
     * A `LinkageError` or `StackOverflowError` from reading or closing becomes
     * an `IOException` with its cause attached. Other VM failures such as
-    * `OutOfMemoryError` or `InternalError` can leave a pull pending.
+    * `OutOfMemoryError` or `InternalError` can leave a pull pending. If
+    * `close()` throws one, cancellation can also hang on Cats Effect 2 or
+    * Monix. The default ZIO runtime can terminate the process.
     */
   def fromInputStream[F[_]: Effect, B: BytesLike](
     inputStream: InputStream,
