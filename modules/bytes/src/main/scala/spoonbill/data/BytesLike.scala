@@ -22,25 +22,14 @@ trait BytesLike[T] {
   def asBuffer(bytes: T): ByteBuffer
   def asHexString(bytes: T): String = {
     val builder = new StringBuilder()
-    foreach(
-      bytes,
-      { x =>
-        val s = (x & 0xff).toHexString
-        val _ = if (s.length == 2) {
-          builder
-            .append(s)
-            .append(' ')
-        } else {
-          builder
-            .append('0')
-            .append(s)
-            .append(' ')
-        }
-      }
-    )
-    builder
-      .deleteCharAt(builder.length - 1)
-      .mkString
+    foreach(bytes, { x =>
+      if (builder.nonEmpty) builder.append(' ')
+      val unsigned = x & 0xff
+      if (unsigned < 16) builder.append('0')
+      builder.append(unsigned.toHexString)
+      ()
+    })
+    builder.result()
   }
 
   def as[T2: BytesLike](that: T): T2 =
