@@ -48,7 +48,9 @@ object instances {
   implicit final class SpoonbillStreamsOps[F[_]: Effect, T](stream: Stream[F, T]) {
 
     /**
-     * Converts spoonbill [[spoonbill.effect.Stream]] to [[Publisher]].
+     * Converts a Spoonbill [[spoonbill.effect.Stream]] to a [[Publisher]].
+     * The publisher does not call `stream.cancel()` when a pull fails.
+     * The source must release its resources on failure.
      *
      * If `fanout` is `true`, the `Publisher` will support multiple
      * `Subscriber`s. Each subscriber has a lossless buffer of 128 elements;
@@ -64,6 +66,9 @@ object instances {
     def asPublisher(fanout: Boolean = false)(implicit ec: ExecutionContext): Publisher[T] =
       new SpoonbillStreamPublisher(stream, fanout)
 
+    /** A single-subscriber source. A failed pull ends the source without
+      * calling `stream.cancel()`. The stream must clean up on failure.
+      */
     def asAkkaSource(implicit ec: ExecutionContext): Source[T, NotUsed] = {
       val publisher = new SpoonbillStreamPublisher(stream, fanout = false)
       Source.fromPublisher(publisher)

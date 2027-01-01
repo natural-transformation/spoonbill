@@ -48,7 +48,7 @@ class MonixTaskEffect(implicit scheduler: Scheduler) extends Effect[Task] {
     m.executeOn(Scheduler(ec))
 
   def blocking[A](f: => A)(implicit ec: ExecutionContext): Task[A] =
-    Task.fromFuture(Future(futureBlocking(f)))
+    Task.deferFuture(Future(futureBlocking(f)))
 
   def unit: Task[Unit] =
     Task.unit

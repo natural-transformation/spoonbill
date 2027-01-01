@@ -10,6 +10,15 @@
 
 ### Fixes
 
+- **Java inputs could silently lose bytes.** `JavaIO.fromInputStream` and
+  `FileIO.readBytes` wait for data, return short reads immediately and
+  end only at EOF. Future, Cats Effect 2 and Monix use dedicated reader
+  threads with the submitting caller's context class loader. Future and
+  Cats Effect 2 continuations can run on a reader thread. Cats Effect 3
+  and ZIO use their own blocking pools. A missing codec or stack overflow
+  while reading or closing now produces an `IOException` with its cause.
+  A nonpositive chunk size throws immediately. See the
+  [input tests and limits](docs/java-input-review-guide.md).
 - **A throwing Future hook could block later sign-in checks.** A
   continuation check can still reject the application operation.
   The browser coordinator now releases the granted turn and wakes
@@ -41,6 +50,12 @@
   On Cats Effect 2 and Monix, registration continues even after a caller
   leaves or accepts an early reply. Keep registration bounded, including
   the factory in `AsyncTable.getFill`. See the [registration guide](docs/zio-promise-registration-review-guide.md).
+- **Blocking work could start before a task ran.** Cats Effect 2 and
+  Monix now submit `Effect.blocking` work once per execution. Running
+  the same task again repeats the operation, including its side effects.
+  Running a task returned by `JdbcTransactionExecutor.transact` twice
+  can therefore commit two transactions. The operation protocol's
+  internal `transactOnce` guard still rejects a second execution.
 - **A late Monix reply could make an async table update throw.** If
   `promiseF` registration fails first, a later reply now leaves that failure
   intact and lets the caller of `AsyncTable.put` or `remove` finish normally.
@@ -58,6 +73,15 @@
   built-in `Future` effect and wrappers that delegate scheduling to it.
   Previously a burst of queued transitions could stop a page from responding.
   See the [regression tests and click measurements](docs/stream-loops-2026-12-28.md).
+- **Akka HTTP and Pekko HTTP now cancel a response source after a failed
+  pull.** Make `cancel()` safe after the source has closed itself. A response
+  with a declared length of zero now waits for cancellation. The adapter reports
+  a distinct cleanup error and preserves the original outcome. If cleanup hangs,
+  the default request timeout can return 503 after 20 seconds. A connection
+  reset or request timeout before the route answers can leave a source open
+  on either server, with both `bind` and `bindFlow`. A normal close on Pekko
+  with HTTP/2 enabled or a streamed 204, 205 or 304 can also leave it open. See the
+  [limits and Pekko configuration](docs/http-response-source-review-guide.md#before-subscription).
 - **Filtering or flattening a stream could overflow the stack within one pull.**
   `collect`, `flatMapAsync`, `flatMapMergeAsync` and `unchunk` now handle
   long runs of ready misses and empty streams. The asynchronous merge
@@ -75,6 +99,17 @@
   original error once. A subscriber that joins before the read fails
   still receives the error directly.
   See the [failure cases](docs/hub-failure-review-guide.md).
+- **Repeated requests for a download could silently split the file.**
+  The first authorized GET now takes the stream offered by `uploadFile`.
+  HEAD reads metadata. Repeated GETs receive 404 while the page is live
+  and 410 once it is gone. Other methods receive 404.
+  To retry, offer a fresh stream. A source failure ends only its download,
+  preserving the page and unsaved input.
+- **A browser could show a partial download as complete.** Closing the
+  page now aborts a running download even without a declared size. Akka
+  HTTP and Pekko HTTP can log this as an error. `DownloadCanceled` omits
+  the stack trace by default. Closing during a pending page check can still
+  log `SessionAccessDenied` with a trace. See the [download checks](docs/download-ownership-review-guide.md).
 - **A click could run the handler of a removed component.** When a render
   removed a child component and put an ordinary element in its place, a click
   on that element could run the removed component's handler until the next render.
@@ -119,6 +154,10 @@
   returned effect is single-use. Rerunning it fails before opening the file.
   To restart a transfer, wait for the previous writer to finish and supply
   a fresh stream. See the [retry examples](docs/file-write-review-guide.md#retry-a-transfer).
+- **ZIO HTTP now cancels a running response stream on failure or interruption.**
+  This releases the source when a client disconnects mid-download.
+  Custom sources should accept cancellation after a failed pull.
+  See the [limits for HEAD, early disconnects and blocked reads](docs/zio-http-response-review-guide.md#limits).
 
 ## 16.0.0 — 2026-12-26
 

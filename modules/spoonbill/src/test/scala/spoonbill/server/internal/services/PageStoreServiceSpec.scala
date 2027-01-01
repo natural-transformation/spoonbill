@@ -18,7 +18,7 @@ import spoonbill.server.{
 }
 import spoonbill.state.{IdGenerator, StateDeserializer, StateStorage}
 import spoonbill.state.javaSerialization.*
-import spoonbill.state.ownership.{InMemoryLease, InMemoryPageStore, InMemoryStateRepository, PageStoreClock}
+import spoonbill.state.ownership.{InMemoryLease, InMemoryPageStore, InMemoryStateRepository, PageStore, PageStoreClock}
 import spoonbill.state.ownership.StorageProtocol.*
 import spoonbill.web.{PathAndQuery, Request}
 
@@ -92,6 +92,24 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
     val receiveConfig = config(load = false)
     val renderer = buildSpoonbillService(config(load = true), Some(source), Some(time.idle), Some(deadlines))
     val receiver = buildSpoonbillService(receiveConfig, Some(target), Some(time.idle), Some(deadlines))
+
+    /** Preserve the actual store checks and allow the view to lose its
+      * authority at one specific observation during the HTTP request.
+      */
+    def checkedReceiver(liveNow: () => Boolean): SpoonbillService[Future] = {
+      val pages = new PageStore[Future] {
+        export target.{renderLoaded, onShutdown, removeShutdownListener, isReady, close}
+        def attach(page: PageRef, setup: PageStore.Setup[Future])(
+          use: PageStore.View[Future] => Future[Unit]
+        ): Future[Either[Rejection, Unit]] = target.attach(page, setup) { view =>
+          use(new PageStore.View[Future] {
+            export view.{manager, attachedManager}
+            def live: Future[Boolean] = if (liveNow()) view.live else Future.successful(false)
+          })
+        }
+      }
+      buildSpoonbillService(receiveConfig, Some(pages), Some(time.idle), Some(deadlines))
+    }
 
     def run[A](task: Future[A]): A = { worker.drain(); await(task) }
 
@@ -737,6 +755,113 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
       pair.run(response.body.pull()) shouldBe None
       request(Request.Method.Get).status.code shouldBe 404
     }
+  }
+
+  it should "give an unsized response to one authorized GET and keep HEAD independent while serving" in withPair { pair =>
+    import pair.*
+    val page = loadPage()
+    poll(page).frame shouldBe Some(1L)
+    val chunks = Queue[Future, Bytes]()
+    pair.run(await(access.future).uploadFile("report", chunks.stream, None, "text/plain"))
+    val command = get(receiver, pollPath(page, seen = 1)).body
+    val descriptor = "\"([^\"]+)\"".r.findFirstMatchIn(command).get.group(1)
+    val path = s"/bridge/session/file/$descriptor/download"
+    val url = PathAndQuery.fromString(s"$path?${query(page)}")
+    def request(method: Request.Method) =
+      receiver.http(Request(method, url, Nil, None, Stream.empty, cookie))
+
+    // Neither a missing render reference nor another method may consume it.
+    val missing = Request(Request.Method.Get, PathAndQuery.fromString(path), Nil, None, Stream.empty[Future, Bytes], cookie)
+    pair.run(receiver.http(missing)).status.code shouldBe 410
+    val rejected = Queue[Future, Bytes]()
+    pair.run(receiver.http(Request(Request.Method.Post, url, Nil, None, rejected.stream, cookie))).status.code shouldBe 404
+    pair.run(rejected.cancelSignal)
+
+    val one = request(Request.Method.Get)
+    val two = request(Request.Method.Get)
+    val responses = List(pair.run(one), pair.run(two))
+    responses.map(_.status.code).sorted shouldBe List(200, 404)
+    val body = responses.find(_.status.code == 200).get.body
+    val head = pair.run(request(Request.Method.Head))
+    head.status.code shouldBe 200
+    head.header("Content-Type") shouldBe Some("text/plain")
+    pair.run(head.body.pull()) shouldBe None
+    pair.run(head.body.cancel())
+    for (n <- 1 to 3) {
+      val read = body.pull()
+      pair.run(chunks.offer(Bytes.wrap(Array(n.toByte))))
+      pair.run(read).get.asArray.toList shouldBe List(n.toByte)
+    }
+    pair.run(body.cancel())
+    pair.run(chunks.cancelSignal)
+    pair.run(request(Request.Method.Get)).status.code shouldBe 404
+    pair.run(request(Request.Method.Head)).status.code shouldBe 404
+  }
+
+  it should "refuse GET and HEAD on a replaced view before reading the offered file" in withPair { pair =>
+    import pair.*
+    val page = loadPage()
+    poll(page).frame shouldBe Some(1L)
+    val source = new Stream[Future, Bytes] {
+      def pull(): Future[Option[Bytes]] = fail("read the stale download")
+      def cancel(): Future[Unit] = Future.unit
+    }
+    pair.run(await(access.future).uploadFile("report", source, None))
+    val command = get(receiver, pollPath(page, seen = 1)).body
+    val id = "\"([^\"]+)\"".r.findFirstMatchIn(command).get.group(1)
+    val url = PathAndQuery.fromString(s"/bridge/session/file/$id/download?${query(page)}")
+    replaceLeases()
+    for (method <- List(Request.Method.Head, Request.Method.Get))
+      pair.run(receiver.http(Request(method, url, Nil, None, Stream.empty, cookie))).status.code shouldBe 410
+  }
+
+  for (method <- List(Request.Method.Get, Request.Method.Head)) {
+    it should s"return 410 if the owner is lost at download selection ($method)" in withPair { pair =>
+      import pair.*
+      // Grant the app lookup and the route's live check. Refuse the next
+      // check, made by the original frontend before it selects a source.
+      var checks = 0
+      var armed = false
+      val service = checkedReceiver(() => {
+        if (armed) checks += 1
+        checks < 3
+      })
+      val page = loadPage()
+      get(service, pollPath(page)).frame shouldBe Some(1L)
+      val source = Queue[Future, Bytes]()
+      pair.run(await(access.future).uploadFile("report", source.stream, None))
+      val command = get(service, pollPath(page, seen = 1)).body
+      val id = "\"([^\"]+)\"".r.findFirstMatchIn(command).get.group(1)
+      val url = PathAndQuery.fromString(s"/bridge/session/file/$id/download?${query(page)}")
+      armed = true
+      val response = pair.run(service.http(Request(method, url, Nil, None, Stream.empty, cookie)))
+      response.status.code shouldBe 410
+      response.contentLength shouldBe Some(0L)
+      checks should be >= 3
+      pair.run(source.cancelSignal)
+    }
+  }
+
+  it should "reject unsupported download methods even when request cancellation fails" in withPair { pair =>
+    import pair.*
+    val page = loadPage()
+    poll(page).frame shouldBe Some(1L)
+    val chunks = Queue[Future, Bytes]()
+    pair.run(await(access.future).uploadFile("report", chunks.stream, None))
+    val command = get(receiver, pollPath(page, seen = 1)).body
+    val id = "\"([^\"]+)\"".r.findFirstMatchIn(command).get.group(1)
+    val url = PathAndQuery.fromString(s"/bridge/session/file/$id/download?${query(page)}")
+    for (method <- List(Request.Method.Put, Request.Method.Delete, Request.Method.Options)) {
+      val broken = new Stream[Future, Bytes] {
+        def pull(): Future[Option[Bytes]] = Future.successful(None)
+        def cancel(): Future[Unit] = Future.failed(new IllegalStateException("cancel"))
+      }
+      pair.run(receiver.http(Request(method, url, Nil, None, broken, cookie))).status.code shouldBe 404
+    }
+    val response = pair.run(receiver.http(Request(Request.Method.Get, url, Nil, None, Stream.empty, cookie)))
+    response.status.code shouldBe 200
+    pair.run(response.body.cancel())
+    pair.run(chunks.cancelSignal)
   }
 
   it should "reject a download chunk produced after the owner has expired" in withPair { pair =>

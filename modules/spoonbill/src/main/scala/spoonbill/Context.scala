@@ -334,7 +334,18 @@ object Context {
     def listFiles(id: ElementId): F[List[FileHandler]]
 
     /**
-     * Upload stream to the client side with selected name, size and mimeType
+     * Offer a one-shot download to the browser. If this call fails, cancel
+     * the stream yourself. Make cancellation safe to repeat because Spoonbill
+     * may already have canceled it.
+     *
+     * Guarded sessions disable the HTTP bridge, so GET and HEAD always
+     * return 404 for this link. For unguarded sessions, HEAD reads metadata
+     * only and the first authorized GET takes the stream.
+     * Further GETs return 404 while the page is live and 410 once it is gone.
+     * If the request stops after taking the stream but before the HTTP writer
+     * receives it, the source can stay open until the server closes the page.
+     * Closing the page cancels outstanding downloads and unused offers.
+     * To retry, offer a fresh stream with another call.
      */
     def uploadFile(
       name: String,
