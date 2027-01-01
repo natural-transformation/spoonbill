@@ -445,7 +445,10 @@ package object akka {
         val contentType = contentTypeOpt.getOrElse(ContentTypes.NoContentType)
         val code = StatusCode.int2StatusCode(status.code)
         val response = new HttpResponseSource(body, reporter)
-        if (length.contains(0L)) {
+        // The host requires a known-empty entity for 204, 205 and 304.
+        // Exclude informational statuses so they cannot become final answers here.
+        val bodylessStatus = code.intValue >= 200 && !code.allowsEntity
+        if (length.contains(0L) || bodylessStatus) {
           // No subscription will run for an empty entity.
           response.cancel().map(_ => HttpResponse(code, headers, HttpEntity(contentType, ByteString.empty)))
         } else {

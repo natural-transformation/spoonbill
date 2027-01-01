@@ -65,8 +65,14 @@
   the default request timeout can return 503 after 20 seconds. A connection
   reset or request timeout before the route answers can leave a source open
   on either server, with both `bind` and `bindFlow`. A normal close on Pekko
-  with HTTP/2 enabled or a streamed 204, 205 or 304 can also leave it open. See the
+  with HTTP/2 enabled can also leave it open. See the
   [limits and Pekko configuration](docs/http-response-source-review-guide.md#before-subscription).
+- **Akka HTTP and Pekko HTTP could turn a 204, 205 or 304 into a 500.**
+  This affected even `HttpResponse(status, headers)`. Both adapters now
+  preserve the status and cancel any supplied stream without pulling it,
+  regardless of its declared size. As with a zero-length response, the
+  adapter waits for cleanup and reports failures. See the
+  [review guide](docs/http-status-without-content-review-guide.md).
 - **Filtering or flattening a stream could overflow the stack within one pull.**
   `collect`, `flatMapAsync`, `flatMapMergeAsync` and `unchunk` now handle
   long runs of ready misses and empty streams. The asynchronous merge

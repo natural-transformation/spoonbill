@@ -13,7 +13,7 @@ import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Reporter, Stream}
-import spoonbill.server.{SpoonbillServiceConfig, StateLoader}
+import spoonbill.server.{HttpResponse, SpoonbillServiceConfig, StateLoader}
 import spoonbill.server.internal.services.HttpResponseSource
 import spoonbill.web.{Headers, Response}
 
@@ -54,27 +54,79 @@ abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
     }
   }
 
-  private def config(source: Body, length: Option[Long], reporter: Reporter) = {
+  private val responseHeaders = List(Headers.ContentType -> "application/octet-stream", "X-Source" -> "test")
+
+  private def route(reporter: Reporter)(response: => Future[HttpResponse[Future]]) = {
     given ExecutionContext = ExecutionContext.global
-    val headers = List(Headers.ContentType -> "application/octet-stream", "X-Source" -> "test")
     SpoonbillServiceConfig[Future, Int, Unit](
       stateLoader = StateLoader.default(0),
       reporter = reporter,
-      http = { case _ => Future.successful(Response(Response.Status.Ok, source, headers, length)) }
+      http = { case _ => response }
     )
   }
 
+  private def config(source: Body, length: Option[Long], reporter: Reporter) =
+    route(reporter)(Future.successful(Response(Response.Status.Ok, source, responseHeaders, length)))
+
+  private def request(source: Body, length: Option[Long], reporter: Reporter)(test: InputStream => Unit): Unit =
+    request(config(source, length, reporter), "GET")(test)
+
   // One raw request. No client retry can silently replace a failed pull.
-  private def request(source: Body, length: Option[Long], reporter: Reporter)(test: InputStream => Unit): Unit = {
-    serve(config(source, length, reporter)) { port =>
+  private def request(service: SpoonbillServiceConfig[Future, Int, Unit], method: String)(test: InputStream => Unit): Unit = {
+    serve(service) { port =>
       val socket = new Socket
       try {
         socket.connect(new InetSocketAddress("127.0.0.1", port), 5000)
         socket.setSoTimeout(5000)
-        val get = "GET /source HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-        socket.getOutputStream.write(get.getBytes(US_ASCII))
+        val message = s"$method /source HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        socket.getOutputStream.write(message.getBytes(US_ASCII))
         test(socket.getInputStream)
       } finally socket.close()
+    }
+  }
+
+  private def checkEmptyResponse(input: InputStream, status: Response.Status): Unit = {
+    val parts = new String(input.readAllBytes(), ISO_8859_1).split("\r\n\r\n", 2)
+    parts.length shouldBe 2
+    parts.head should startWith(s"HTTP/1.1 ${status.code} ")
+    parts.head.split("\r\n").toList should contain("X-Source: test")
+    parts.head should not include "Transfer-Encoding:"
+    parts.last shouldBe empty
+  }
+
+  private val notModified = Response.Status(304, "Not Modified")
+  for (status <- List(Response.Status(204, "No Content"), Response.Status.ResetContent, notModified)) {
+    "A status without content" should s"support HttpResponse(status, headers) for ${status.code}" in {
+      given ExecutionContext = ExecutionContext.global
+      val service = route(new Reports)(HttpResponse[Future](status, responseHeaders))
+      request(service, "GET")(checkEmptyResponse(_, status))
+    }
+
+    for (length <- List(None, Some(3L)); broken <- List(false, true)) {
+      it should s"cancel an unused ${status.code} stream once (length=$length, failed cleanup=$broken)" in {
+        val reports = new Reports
+        val error = new Exception("unused source")
+        val source = new Body(_ => fail("unexpected pull"), () => if (broken) Future.failed(error) else Future.unit)
+        val service = route(reports)(Future.successful(Response(status, source, responseHeaders, length)))
+        request(service, "GET")(checkEmptyResponse(_, status))
+        source.pulls.get() shouldBe 0
+        source.cancels.get() shouldBe 1
+        reports.seen.asScala.toList shouldBe Option.when(broken)(error).toList
+      }
+    }
+  }
+
+  it should "keep 304 on a HEAD request" in {
+    given ExecutionContext = ExecutionContext.global
+    val service = route(new Reports)(HttpResponse[Future](notModified, responseHeaders))
+    request(service, "HEAD")(checkEmptyResponse(_, notModified))
+  }
+
+  it should "keep rejecting an informational response as a final answer" in {
+    given ExecutionContext = ExecutionContext.global
+    val service = route(new Reports)(HttpResponse[Future](Response.Status(100, "Continue"), responseHeaders))
+    request(service, "GET") { input =>
+      new String(input.readAllBytes(), ISO_8859_1) should startWith("HTTP/1.1 500 ")
     }
   }
 

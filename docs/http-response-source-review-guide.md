@@ -12,13 +12,14 @@ In GitHub's **Files changed**, open `handleHttpResponse` in
 [Pekko](../interop/pekko/src/main/scala/spoonbill/pekko/package.scala).
 Compare the two branches.
 
-* **Declared length zero.** The route calls `cancel()` without pulling,
+* **Declared length zero or [status 204, 205 or 304](http-status-without-content-review-guide.md).**
+  The route calls `cancel()` without pulling,
   waits for cleanup, then returns an empty entity with the original status,
   content type and headers. If cleanup fails, the reporter receives the
   error and the route still sends the empty response. If cleanup never
   finishes, there is no cleanup failure to report. The default HTTP/1.1
   request timeout can return 503 after 20 seconds on either server.
-* **Positive or unknown length.** The route creates a single-subscriber
+* **Positive or unknown length when a body is allowed.** The route creates a single-subscriber
   HTTP publisher. Follow `Event.Fail` in the
   [Akka](../interop/akka/src/main/scala/spoonbill/akka/util/SpoonbillStreamPublisher.scala)
   or [Pekko](../interop/pekko/src/main/scala/spoonbill/pekko/util/SpoonbillStreamPublisher.scala)
@@ -45,7 +46,7 @@ cleanup to the stream when its pull fails. WebSocket release is unchanged.
 
 ## Before subscription
 
-A server can discard a positive or unsized response without subscribing
+A server can discard a response that permits a body without subscribing
 to its source. That leaves no subscription to cancel. A route can finish
 successfully in this case. Even a termination callback on the body needs
 the server to materialize the stream first.
@@ -82,10 +83,8 @@ Each row describes one local check with JDK 21.
 These observations do not establish a timing threshold. The pipelined case
 shows why a fixed subscription deadline could also discard a healthy
 response. No TLS or proxy was involved. On Akka HTTP too, a route that
-outlives the request timeout can leave the source open. Both servers can
-return 500 for a streamed 204, 205 or 304 and leave that source open.
-Avoid attaching such bodies. Defer opening a file or cursor until the
-first pull where possible.
+outlives the request timeout can leave the source open. Defer opening a
+file or cursor until the first pull where possible.
 
 ## Run locally
 
@@ -98,8 +97,8 @@ nix develop --no-write-lock-file --command sbt --batch --supershell=false \
 ```
 
 The [shared tests](../misc/reactive-streams-tests/HttpResponseSourceContract.scala)
-include six loopback cases per adapter. Each sends one GET with no
-client retries. In the failure cases the test lets the first chunk through,
+include six original loopback cases per adapter. Each sends one GET with
+no client retries. In the failure cases the test lets the first chunk through,
 fails the next pull and waits for cancellation with the client still open.
 The zero-length tests check the status, content type, length, application
 header and absence of body bytes. One makes both cleanup and reporting fail.
