@@ -338,7 +338,9 @@ object Context {
      * the stream yourself. Make cancellation safe to repeat because Spoonbill
      * may already have canceled it.
      *
-     * HEAD reads metadata only. The first authorized GET takes the stream.
+     * Guarded sessions disable the HTTP bridge, so GET and HEAD always
+     * return 404 for this link. For unguarded sessions, HEAD reads metadata
+     * only and the first authorized GET takes the stream.
      * Further GETs return 404 while the page is live and 410 once it is gone.
      * If the request stops after taking the stream but before the HTTP writer
      * receives it, the source can stay open until the server closes the page.

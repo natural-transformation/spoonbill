@@ -962,6 +962,11 @@ File API names are from the server's perspective:
 |`uploadFile(name, stream, size, mimeType)` |Server to browser; serves a byte stream as a download.
 |===
 
+These file transfers use the HTTP bridge, which is available only for
+unguarded sessions. With `SessionMode.CustomGuard` or `SessionMode.BrowserAuth`,
+GET and HEAD on a download link return 404 even on the first request.
+See the link:migration-v15.md#roll-out-the-new-protocol[bridge routing notes].
+
 A download belongs to the page that offers it. Closing the page on the server
 withdraws the link and cancels a download still in progress. This can happen
 after the browser has left, when the page's idle timeout expires.

@@ -216,29 +216,52 @@ final class FrontendDownloadOwnershipSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  it should "skip output admission when the writer cancels during the page check" in {
-    val permission = Promise[Unit]()
-    val checks = new AtomicInteger
-    var checking = false
-    val page = browser(if (checking) permission.future else Future.unit, Some(new OutputAdmission[Future] {
-      def apply[A](value: A): Future[A] = value match {
-        case _: Bytes => checks.incrementAndGet(); Future.failed(new SessionAccessDenied)
-        case _        => Future.successful(value)
-      }
-    }))
-    try {
-      val source = new Source
-      val body = take(page, source)
-      checking = true
-      val reading = body.pull()
-      reading.isCompleted shouldBe false
-      await(body.cancel())
-      permission.success(())
-      await(reading.failed) shouldBe a[CancellationException]
-      checks.get() shouldBe 0
+  private enum DuringPageCheck { case WriterCancels, ViewRetires, StorageFails }
+
+  for (event <- DuringPageCheck.values) {
+    it should s"skip output admission after a late page approval ($event)" in {
+      val permission, checking = Promise[Unit]()
+      val checks = new AtomicInteger
+      val source, unused = new Source
+      def checkPage(): Future[Unit] =
+        if (source.pulls.get() == 0) Future.unit
+        else {
+          checking.trySuccess(())
+          permission.future
+        }
+      val page = browser(checkPage(), Some(new OutputAdmission[Future] {
+        def apply[A](value: A): Future[A] = value match {
+          case _: Bytes => checks.incrementAndGet(); Future.failed(new SessionAccessDenied)
+          case _        => Future.successful(value)
+        }
+      }))
+      try {
+        val body = take(page, source)
+        offer(page, unused)
+        val reading = body.pull()
+        await(checking.future)
+        reading.isCompleted shouldBe false
+        event match {
+          case DuringPageCheck.WriterCancels => await(body.cancel())
+          case DuringPageCheck.ViewRetires   => page.retire()
+          case DuringPageCheck.StorageFails  =>
+            page.retireAfterStorageFailure(() => true) shouldBe true
+            await(page.reloadAfterStorageFailure())
+        }
+        permission.success(())
+        await(reading.failed) shouldBe a[CancellationException]
+        checks.get() shouldBe 0
+        source.cancels.get() shouldBe 1
+        unused.cancels.get() shouldBe 0
+        if (event == DuringPageCheck.WriterCancels) page.interactionIsLive shouldBe true
+        else {
+          if (event == DuringPageCheck.ViewRetires) await(page.reload())
+          await(page.outgoingMessages.pull()) shouldBe Some("[1 ]")
+        }
+      } finally await(page.close())
       source.cancels.get() shouldBe 1
-      page.interactionIsLive shouldBe true
-    } finally await(page.close())
+      unused.cancels.get() shouldBe 1
+    }
   }
 
   private def delayedCheck(checking: Promise[Unit], permission: Future[Unit]): Frontend[Future] =

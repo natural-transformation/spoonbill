@@ -83,8 +83,9 @@
   preserving the page and unsaved input.
 - **A browser could show a partial download as complete.** Closing the
   page now aborts a running download even without a declared size. Akka
-  HTTP and Pekko HTTP can log this as an error. The expected cancellation
-  has no stack trace by default. See the [download checks](docs/download-ownership-review-guide.md).
+  HTTP and Pekko HTTP can log this as an error. `DownloadCanceled` omits
+  the stack trace by default. Closing during a pending page check can still
+  log `SessionAccessDenied` with a trace. See the [download checks](docs/download-ownership-review-guide.md).
 - **A click could run the handler of a removed component.** When a render
   removed a child component and put an ordinary element in its place, a click
   on that element could run the removed component's handler until the next render.

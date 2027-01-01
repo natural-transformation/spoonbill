@@ -15,7 +15,9 @@ already have started cancellation. Make cancellation safe to repeat.
    checks the original page. [Frontend](../modules/spoonbill/src/main/scala/spoonbill/internal/Frontend.scala)
    checks interaction authority before selecting the descriptor. The
    [legacy bridge](../modules/spoonbill/src/main/scala/spoonbill/server/internal/SpoonbillServiceImpl.scala)
-   remains unavailable to guarded sessions.
+   returns 404 for guarded sessions before checking the render reference.
+   [RenderReferenceSpec](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/RenderReferenceSpec.scala)
+   checks both GET and HEAD with and without that reference.
 2. The first GET moves the offer from available to serving. Selection
    and the claim both take the same registry lock. While the page is
    live, another GET gets 404 even before the first pull or after a
@@ -36,12 +38,16 @@ already have started cancellation. Make cancellation safe to repeat.
    consumer to return. Only normal EOF can replay EOF. A canceled
    response fails its outstanding and later pulls so the HTTP writer
    cannot end a partial unsized body as a successful download.
+   Inspect the registry lock around `detach()`, `deliver()` and the
+   phase check after page approval. Removing an individual lock can
+   still pass the tests because they do not force every interleaving.
 
 | When the page changes | What the caller sees |
 | --- | --- |
 | The original owner is lost before the response | GET and HEAD receive 410. An unrelated storage error keeps its original meaning. |
 | A retired view stops accepting work before reload | New GETs and HEADs are refused. Pending or subsequent pulls fail, including a late EOF. |
 | The writer cancels during the page check | A late approval starts no chunk check. The download ends without closing the page. |
+| The view retires during the page check | A late approval starts no chunk check even though the writer is still present. The reload frame still reaches the page. |
 | A chunk check already started before the writer canceled | A genuine denial still fences the page. |
 | A chunk check fails after storage failure queued a reload | The download fails. The plain socket can still deliver its reload frame. |
 | The server closes the page | Unused offers and active bodies are canceled. An already exhausted body still replays EOF. |
@@ -50,7 +56,12 @@ The server can keep a page alive until its idle timeout after a tab
 closes. Cancellation asks the source to stop. A blocked source may
 still need to finish a read. Akka HTTP and Pekko HTTP can log a
 truncated response at error level. The `DownloadCanceled` exception
-omits its stack trace by default.
+omits its stack trace by default. If the page closes during a check and
+the check then approves, `authorizeWith` finds the closed page before
+the writer can check its claim again. That path still reports
+`SessionAccessDenied` with a stack trace. A real refusal can also
+close the page, so the final download phase alone cannot distinguish
+the two cases.
 
 ## Interruption after a claim
 
@@ -79,7 +90,7 @@ Run from the checkout root with the pinned JDK.
 git diff origin/main...HEAD -- modules/spoonbill
 nix develop --no-write-lock-file --command sbt --batch --supershell=false \
   -Dsbt.server.autostart=false \
-  'spoonbill/testOnly spoonbill.internal.FrontendDownloadOwnershipSpec spoonbill.internal.FrontendConnectionMachineSpec spoonbill.internal.ClusteredOutputAdmissionSpec spoonbill.internal.RemoteReloadSpec spoonbill.server.internal.services.PageStoreServiceSpec'
+  'spoonbill/testOnly spoonbill.internal.FrontendDownloadOwnershipSpec spoonbill.internal.FrontendConnectionMachineSpec spoonbill.internal.ClusteredOutputAdmissionSpec spoonbill.internal.RemoteReloadSpec spoonbill.server.internal.services.PageStoreServiceSpec spoonbill.server.internal.services.RenderReferenceSpec'
 ```
 
 Twelve of the original 49 tests failed on `a9800015`. They all passed
@@ -92,7 +103,7 @@ A second test cancels while admission is pending and checks delivery.
 
 ### Follow-up controls
 
-All 83 cases in the five suites above passed on `fbb6b985`. With the new ownership
+All 83 cases in the original five suites passed on `fbb6b985`. With the new ownership
 and service tests against `18e43f97`, four of 51 failed. Both GET and
 HEAD exposed a storage error when the owner disappeared between route
 and frontend checks. A late chunk denial lost the reload frame, and
@@ -148,6 +159,18 @@ failed on the anonymous exception in `10d6497b`.
 
 With the changes, all 95 tests in the five suites passed. Three more
 runs with one JVM processor passed all 29 ownership tests each.
+
+### The page retires during a check
+
+The test holds a page check pending until the writer cancels, the view
+retires, or storage fails and a reload is queued. After approval, both
+the writer and the page must still accept work before the chunk check
+can start. In a temporary build we checked only the writer. Both
+retirement cases then failed on each of two runs. They saw
+`SessionAccessDenied` from the extra chunk check.
+
+The six suites above passed all 106 cases. The ownership suite also
+passed all 31 cases in three runs with one JVM processor.
 
 ## Browser and HTTP experiments
 
