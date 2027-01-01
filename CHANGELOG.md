@@ -84,6 +84,17 @@
   original error once. A subscriber that joins before the read fails
   still receives the error directly.
   See the [failure cases](docs/hub-failure-review-guide.md).
+- **Repeated requests for a download could silently split the file.**
+  The first authorized GET now takes the stream offered by `uploadFile`.
+  HEAD reads metadata. Repeated GETs receive 404 while the page is live
+  and 410 once it is gone. Other methods receive 404.
+  To retry, offer a fresh stream. A source failure ends only its download,
+  preserving the page and unsaved input.
+- **A browser could show a partial download as complete.** Closing the
+  page now aborts a running download even without a declared size. Akka
+  HTTP and Pekko HTTP can log this as an error. `DownloadCanceled` omits
+  the stack trace by default. Closing during a pending page check can still
+  log `SessionAccessDenied` with a trace. See the [download checks](docs/download-ownership-review-guide.md).
 - **A click could run the handler of a removed component.** When a render
   removed a child component and put an ordinary element in its place, a click
   on that element could run the removed component's handler until the next render.
