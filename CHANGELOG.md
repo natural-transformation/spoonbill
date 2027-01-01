@@ -126,6 +126,10 @@
   returned effect is single-use. Rerunning it fails before opening the file.
   To restart a transfer, wait for the previous writer to finish and supply
   a fresh stream. See the [retry examples](docs/file-write-review-guide.md#retry-a-transfer).
+- **ZIO HTTP now cancels a running response stream on failure or interruption.**
+  This releases the source when a client disconnects mid-download.
+  Custom sources should accept cancellation after a failed pull.
+  See the [limits for HEAD, early disconnects and blocked reads](docs/zio-http-response-review-guide.md#limits).
 
 ## 16.0.0 — 2026-12-26
 

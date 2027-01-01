@@ -20,7 +20,7 @@ import spoonbill.state.{StateDeserializer, StateSerializer}
 import spoonbill.web.{PathAndQuery as PQ, Request as SpoonbillRequest, Response as SpoonbillResponse}
 import spoonbill.web.WebSocketLimits
 import spoonbill.zio.ChunkBytesLike
-import spoonbill.zio.Zio2Effect
+import spoonbill.zio.{Zio2Effect, ZioFailure}
 import spoonbill.zio.streams.*
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.*
@@ -162,7 +162,7 @@ class ZioHttpSpoonbill[R] {
             stopped,
             admit
           )
-        else routeHttpRequest(subPath, req, spoonbillServer)
+        else routeHttpRequest(subPath, req, spoonbillServer, config.reporter)
       response.mapError(Response.fromThrowable)
     }
 
@@ -181,20 +181,23 @@ class ZioHttpSpoonbill[R] {
   private def matchWebSocket(req: Request): Boolean =
     req.method == Method.GET && containsUpgradeHeader(req)
 
-  private def routeHttpRequest(subPath: String, req: Request, spoonbillServer: SpoonbillService[RIO[R, *]])(implicit
-    eff: ZEffect
-  ): ZIO[R, Throwable, Response] = {
+  private def routeHttpRequest(
+    subPath: String,
+    req: Request,
+    spoonbillServer: SpoonbillService[RIO[R, *]],
+    reporter: Reporter
+  )(implicit eff: ZEffect): ZIO[R, Throwable, Response] = {
     req match {
       case req if req.method == Method.GET =>
         val body           = KStream.empty[RIO[R, *], Bytes]
         val spoonbillRequest = mkSpoonbillRequest(req, subPath, body)
-        handleHttpResponse(spoonbillServer, spoonbillRequest)
+        handleHttpResponse(spoonbillServer, spoonbillRequest, reporter)
 
       case req =>
         for {
           stream        <- toSpoonbillBody(req.body)
           spoonbillRequest = mkSpoonbillRequest(req, subPath, stream)
-          response      <- handleHttpResponse(spoonbillServer, spoonbillRequest)
+          response      <- handleHttpResponse(spoonbillServer, spoonbillRequest, reporter)
         } yield {
           response
         }
@@ -524,7 +527,8 @@ class ZioHttpSpoonbill[R] {
 
   private def handleHttpResponse(
     spoonbillServer: SpoonbillService[RIO[R, *]],
-    spoonbillRequest: SpoonbillHttpRequest[RIO[R, *]]
+    spoonbillRequest: SpoonbillHttpRequest[RIO[R, *]],
+    reporter: Reporter
   ): ZIO[R, Throwable, Response] =
     // Request processing stays interruptible. Once the response stream is received,
     // conversion runs masked, so a discarded stream cannot be abandoned on interruption.
@@ -538,9 +542,20 @@ class ZioHttpSpoonbill[R] {
               headers = headers,
               body = body
             )
+          // The adapter owns this response. ZIO HTTP interrupts the stream
+          // on disconnect. Normal EOF leaves cleanup to the source.
           lazy val body: ZStream[R, Throwable, Byte] =
             stream.toZStream.flatMap { (bytes: Bytes) =>
               ZStream.fromIterable(bytes.as[Array[Byte]])
+            }.ensuringWith {
+              case Exit.Success(_) => ZIO.unit
+              case Exit.Failure(cause) =>
+                ZIO.suspend(stream.cancel()).catchAllCause { cleanup =>
+                  val error = ZioFailure.primary(cleanup)(identity).getOrElse(cleanup.squash)
+                  val primary = cause.failureOption.collect { case t: Throwable => t }.orElse(cause.dieOption)
+                  if (primary.exists(_ eq error)) ZIO.unit
+                  else ZIO.attempt(reporter.error("ZIO HTTP response stream cleanup failed", error)).ignore
+                }
             }
 
           contentLength match {
