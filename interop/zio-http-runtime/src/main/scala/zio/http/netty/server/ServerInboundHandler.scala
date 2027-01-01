@@ -381,9 +381,11 @@ private[zio] final case class ServerInboundHandler(
       }
 
     val scope = Scope.unsafe.make
-    // Spoonbill: expose the end of this write even when a nested handler
-    // installs its own scope or returns a different response successfully.
-    val request = exit.provideSomeEnvironment[Scope](_.add(new ServerResponseScope(scope)))
+    // Spoonbill: only handler fibers inherit the request. The write can
+    // start a WebSocket that outlives it. End the request after the write
+    // and before the enclosing scope starts running its finalizers.
+    val server  = new ServerResponseScope
+    val request = ServerResponseScope.current.locally(Some(server))(exit)
     val program = scope.use(
       request.foldCauseZIO(
         _.failureOrCause match {
@@ -392,7 +394,7 @@ private[zio] final case class ServerInboundHandler(
           case Right(c)                        => writeResponse(withDefaultErrorResponse(FiberFailure(c)))
         },
         writeResponse,
-      ),
+      ).ensuring(server.end),
     )
 
     runtime.run(ctx, ensured, preferOnCurrentThread = avoidCtxSwitching)(program)

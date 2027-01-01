@@ -3,6 +3,7 @@ package spoonbill.zio.http
 import _root_.zio.{Chunk, Exit, Promise, RIO, Scope, Task, UIO, ZIO}
 import _root_.zio.http.*
 import _root_.zio.http.codec.PathCodec
+import _root_.zio.http.netty.server.ServerResponseScope
 import _root_.zio.stream.ZStream
 import spoonbill.data.{Bytes, BytesLike}
 import spoonbill.effect.{Queue, Reporter, Stream as KStream}
@@ -30,11 +31,24 @@ object ZioHttpSpoonbill {
     * Readiness can recover after a local lease replacement. Termination is
     * permanent and fails with the underlying page service's error on loss.
     *
-    * Streamed HTTP responses are single-use. The standard server supplies
-    * a request scope that can reclaim an unstarted body on interruption.
-    * A handler replacing that environment must preserve the scope or
-    * arrange its own cleanup. Release resources acquired before returning
-    * a response if the handler itself is interrupted.
+    * Streamed responses are single-use. The standard server withdraws
+    * unread bodies registered during a request when its write ends, even
+    * after middleware replaces the response or the routes' environment.
+    * Forks, captured runtimes and copies of the handler's fiber-local
+    * values inherit that request. Joining another fiber keeps the
+    * joining request's lifetime.
+    *
+    * Start shared workers at application startup. A worker started on
+    * first use in a handler can build another request's response while
+    * the first request still owns it. If the first write ends before
+    * consumption, the other client can receive headers and a closed
+    * connection. A later reader gets "Response body already claimed or canceled".
+    *
+    * Outside a live handler the caller owns unread bodies, even inside
+    * a ZIO scope. This includes direct calls, work after a timeout,
+    * WebSockets, scope finalizers and new responses built during a write.
+    * Prefer acquiring resources on first pull. Arrange release if a
+    * handler is interrupted before it returns its response.
     */
   final class ManagedRoutes[R] private[http] (
     val routes: Routes[R, Response],
@@ -131,8 +145,9 @@ class ZioHttpSpoonbill[R] {
     require(wsMaxQueuedMessages > 0, "wsMaxQueuedMessages must be positive")
     val runtime = _root_.zio.http.netty.SpoonbillWebSocketRuntime
     runtime.verify()
-    // Older derived runtimes only checked WebSocket admission.
-    require(runtime.getClass.getResource("server/ServerResponseScope.class") != null,
+    // Older derived runtimes only checked WebSocket admission, or kept the
+    // end of a request in the environment.
+    require(runtime.getClass.getResource("server/ServerResponseScope$.class") != null,
       "Missing ZIO HTTP response support. Use matching spoonbill-zio-http and spoonbill-zio-http-runtime versions.")
   }
 
@@ -567,7 +582,10 @@ class ZioHttpSpoonbill[R] {
                   case None    => Body.fromStreamChunked(ZStream.empty)
                 }
                 owner.discard.as(response(empty))
-              case Delivery.Streamed(length) => owner.body(length).map(response)
+              case Delivery.Streamed(length) =>
+                // Resolve the transport lifetime here. The body owner never
+                // infers request ownership from the application's environment.
+                ServerResponseScope.get.flatMap(request => owner.body(length, request)).map(response)
             }
           }
       }

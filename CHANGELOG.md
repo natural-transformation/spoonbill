@@ -127,11 +127,13 @@
   with HTTP 500. The derived runtime skips the body writer for streamed
   HEAD and 304 responses on all routes, including application routes.
   A length mismatch closes the connection after at most the declared
-  bytes. The standard server withdraws a returned body that has yet
-  to start when the request ends, including after middleware replaces
-  the response. A streamed response can be consumed only once. A successful
-  partial read releases the input. A failed write keeps request reads
-  paused until the connection closes.
+  bytes. At the end of a write the standard server withdraws unread
+  bodies registered by the handler and its children, even if middleware
+  replaces the response or the environment. Direct callers and workers
+  running after their request ends must release bodies they abandon.
+  A streamed response can be consumed only once. A successful partial
+  read releases the input. A failed write keeps request reads paused
+  until the connection closes.
   See the [response boundaries and limits](docs/zio-response-boundaries-review-guide.md).
 - **ZIO HTTP can return 500 for previously accepted response metadata.**
   The adapter reports invalid status codes, malformed field names and

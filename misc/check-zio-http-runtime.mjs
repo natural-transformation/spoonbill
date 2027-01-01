@@ -68,7 +68,9 @@ const inbound = 'zio/http/netty/server/ServerInboundHandler';
 assert(runtime.has(encoder + '$HeaderOnly.class'), 'Missing header-only response marker');
 assert(entry(runtime, encoder + '$.class').includes(Buffer.from('NettyResponseEncoder$HeaderOnly')), 'Unpatched response encoder');
 assert(entry(runtime, inbound + '.class').includes(Buffer.from('NettyResponseEncoder$HeaderOnly')), 'Unpatched response writer');
-assert(entry(runtime, inbound + '.class').includes(Buffer.from('ServerResponseScope')), 'Missing response scope');
+const responseScope = 'zio/http/netty/server/ServerResponseScope$';
+assert(runtime.has(responseScope + '.class'), 'Missing fiber-local response scope');
+assert(entry(runtime, inbound + '.class').includes(Buffer.from(responseScope)), 'Missing request lifetime in the driver');
 assert([...runtime.keys()].some(name => name.startsWith(initializer + '$') && name.endsWith('.class') &&
   entry(runtime, name).includes(Buffer.from('NettyResponseEncoder$HeaderOnly'))), 'Missing header-only wire framing');
 assert.deepEqual([...runtime.keys()].filter(name => name.startsWith('zio/http/netty/WebSocketAppHandler')).sort(),

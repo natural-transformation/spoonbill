@@ -5,7 +5,7 @@ While stacked, review the changes since `c192a39d`. After replay on
 main, use the merge base with main. The derived runtime replaces three
 server files alongside the existing WebSocket handler. The new
 [`ServerResponseScope`](../interop/zio-http-runtime/src/main/scala/zio/http/netty/server/ServerResponseScope.scala)
-exposes only the end of one Netty write.
+owns the releases registered for one Netty write.
 
 ## Follow the owner
 
@@ -34,20 +34,46 @@ exposes only the end of one Netty write.
    empty values must produce no additional writes. A short EOF already
    released its source. Its error must never discharge an unread sibling.
 
+## Where the request ends
+
+The Netty driver creates one `ServerResponseScope` per write. Follow its
+two states separately from the three states of each response body.
+
+* **Running.** The handler, middleware and child fibers inherit the
+  request through a `FiberRef`. A join preserves the joining fiber's value.
+  Replacing the environment does not affect it. At conversion the adapter
+  explicitly passes the optional request to `ResponseSource.body`. The
+  application environment supplies dependencies for cancellation only.
+* **Over.** After the write succeeds, fails or is interrupted, the driver
+  atomically detaches the list. It runs every release, newest first,
+  before closing the request's ZIO scope. A defect propagates after the
+  others run. An already claimed body stays with the reader. A late
+  registration is ignored, even while a previous release is still running.
+
+A long request retains one callback per registered body until the write
+ends. A slow release delays the request scope's finalizers. A child
+retaining the ended request keeps no callbacks.
+
 ## Limits
 
-The standard Netty server exposes the lifetime of the actual write.
-On either exit, the server can withdraw an unclaimed body. This includes
-a successful replacement by an aspect or a `Routes.timeout` response.
-A nested handler scope can end earlier, while the writer still needs
-the body. The server lifetime survives this nesting.
-
-Replacing the whole environment can remove the server lifetime. A
-direct handler call also lacks it. In these cases only a failed scope
-that is still visible can withdraw an unclaimed body. A successful direct
-call can return a response to a later reader. The caller owns any body
-that it drops. A long-lived scope retains one finalizer per response
-until it closes. Keep the scope short.
+* **Shared workers.** Start them with the application. A worker forked
+  during a request inherits its lifetime, even on first use of a cached
+  layer. A runtime captured there or a manual copy of fiber-local values
+  can carry it too. If the worker builds another client's response before
+  that request ends, withdrawal can beat the new reader. The client can
+  get headers and a closed connection. A later direct read fails with
+  `Response body already claimed or canceled`.
+* **Direct calls.** Outside a live request the caller owns unread bodies.
+  A ZIO scope in an environment can belong to a different request or to
+  the application. Its failure says nothing about who owns the response.
+  This also applies to a WebSocket, a request scope finalizer and calls
+  made by the body stream during the server write. A read started by the
+  handler itself still runs inside that handler.
+* **Late responses.** A child may outlive its request, for example when
+  the client disconnects under `Routes.timeout`. An answer built after
+  request end has no automatic withdrawal. The same applies to an
+  application worker that never inherited the request. Acquire on first
+  pull or arrange independent release.
 
 An uninterruptible cleanup can delay HEAD or another empty response
 indefinitely, even after disconnect. A blocked read still needs a
@@ -102,7 +128,7 @@ squashed and the #179 commits replayed, run
 git diff c192a39d...HEAD -- interop project misc
 nix develop --no-write-lock-file --command sbt --batch --supershell=false \
   -Dsbt.server.autostart=false \
-  'zioHttp/testOnly *ZioHttpResponseBoundarySpec *ResponseReadAdmissionSpec' 'zioHttp/test'
+  'zioHttp/testOnly *ZioHttpResponseBoundarySpec *ZioHttpResponseLifetimeSpec *ServerResponseScopeSpec *ResponseReadAdmissionSpec' 'zioHttp/test'
 ```
 
 After compilation compare the three replacements with their original
@@ -130,7 +156,7 @@ failed on `c192a39d`. The original zero-length HEAD control passed.
 | Carry HEAD through to wire encoding | The next GET succeeded on the same socket, including with response compression enabled. |
 | Four bytes declared for a six-byte source | The original connection delivered a fifth byte. The revised writer delivered four and closed. |
 | Validate metadata with a raw argument error | The route returned 400. Treating invalid server metadata as an I/O failure returned 500 and released the body. |
-| Disconnect before a held handler returns | The synchronous and masked handlers returned an unread source. Both were canceled with the standard request scope. Removing the scope reproduced the remaining limitation. |
+| Disconnect before a held handler returns | The synchronous and masked handlers returned an unread source. Both were canceled with the original request scope. This experiment predates the fiber-local lifetime. |
 
 All 16 boundary cases passed. The full module test task also passed.
 The focused checks include two responses in one scope, a second attempt
@@ -181,9 +207,11 @@ Seven new checks failed at `8c67ac53`. An unused 304 source could
 trigger a false short read, an invalid status leaked the stream and
 cleanup errors could become 400, 403, 404 or 504. The revised adapter
 preserves a known representation length on HEAD and 304, leaves an
-unknown length absent, drops the size for 1xx and 204 and sends zero
-for 205. A 103 was checked at handler return only. This does not add
-support for a sequence of informational and final responses.
+unknown length absent, discards the supplied size for 1xx and 204 and
+sends zero for 205. A 103 was checked at handler return only. The driver
+can still emit `Content-Length: 0` on 101. Do not return an informational
+status as a final answer. A client can wait indefinitely for the final
+response.
 
 * The earlier server closed after sized 304 and 204 replies. All 19
   selected wire cases allowed the next GET on the same connection
@@ -260,3 +288,52 @@ between warm servers produced these median paired changes.
 The timer included both checksums and the subsequent GET. Host load
 varied. The results establish neither a consistent speedup nor a
 consistent slowdown.
+
+## Request lifetime after the December 31 review
+
+At `d7970dd0`, a join could copy the earlier request's environment into
+the next handler. The server sent 200 and closed without sending the
+file. Conversely, replacing the environment could discard cleanup.
+Falling back to an application scope retained a finalizer per response.
+
+I chose the review's request-only rule. No release promised cleanup for
+a direct caller's failing scope. The larger trial tried to infer ownership
+from that scope and a marker in the environment. The review found that
+passing the scope alone could still cancel a different request's response.
+Use an explicit owner if a future API offers cleanup for direct callers.
+
+| Local loopback control | At `d7970dd0` | With the handler lifetime |
+| --- | --- | --- |
+| Join an earlier request's fiber before dispatch, original environment | 80 of 80 cut | 80 whole |
+| Join inside the application's HTTP function | 40 of 40 cut | 40 whole |
+| Middleware changes the status to 304, empty or captured environment | 40 sources left open in each mode | 40 cancellations in each mode |
+| Provide a dependency and replace the response | 40 sources left open | 40 cancellations |
+| Reuse one application environment for 200,000 responses on four connections | Heap grew by 36,058 KiB, about 185 bytes per response | No growth at KiB precision |
+
+The revised routes also completed 80 joins with an empty environment.
+In 6,000 requests near a 20 ms timeout, 1,716 streams ended normally
+and 1,649 were withdrawn once. The other 2,635 routes stopped before
+returning a stream. No returned source was left open in this run.
+The reviewer's separate disconnect-under-timeout test still observed
+late, unclaimed responses. A timeout alone and a disconnected client
+under a timeout exercise different orders.
+
+Check the [lifetime tests](../interop/zio-http/src/test/scala/spoonbill/zio/http/ZioHttpResponseLifetimeSpec.scala)
+and the [release ordering test](../interop/zio-http/src/test/scala/zio/http/netty/server/ServerResponseScopeSpec.scala).
+The tests coordinate requests with promises and latches. They include
+a worker building another response during a slow finalizer. A release
+registered after the driver detached the list must never run.
+
+The [boundary tests](../interop/zio-http/src/test/scala/spoonbill/zio/http/ZioHttpResponseBoundarySpec.scala)
+interrupt a waiting route and separately queue an interrupt during lazy
+header evaluation. The latter runs under a real request and requires
+one cancellation. Direct 304 cases and status 600 exercise decisions
+that the wire writer can otherwise obscure.
+
+All 14 isolated variants failed their targeted tests. They included
+masking the handler, restoring interruption inside conversion with and
+without a yield, dropping the status bounds or 304 handling, switching
+the join or fork policy, taking only the oldest or newest release and
+ending the request after its scope. A separate class path with the
+`d7970dd0` runtime failed service acquisition. The derived runtime
+package, sources, manifest, attribution and classpath checks passed.

@@ -2,7 +2,7 @@ package spoonbill.zio.http
 
 import java.io.{EOFException, IOException}
 import java.nio.charset.StandardCharsets.US_ASCII
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -108,15 +108,17 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
     source.cancels.get() shouldBe 1
   }
 
-  it should "reject an invalid status before the driver can lose the source" in {
-    val source = new Source(List("file"))
-    val reports = new Reports
-    val app = service(source, None, reports, status = Response.Status(-1, "invalid"))
-    val answer = run(ZIO.scoped(app.flatMap(_.toHandler.runZIO(request))))
-    answer.status.code shouldBe 500
-    source.pulls.get() shouldBe 0
-    source.cancels.get() shouldBe 1
-    reports.errors.size() shouldBe 1
+  for (code <- List(-1, 600)) {
+    it should s"reject status $code before the driver can lose the source" in {
+      val source = new Source(List("file"))
+      val reports = new Reports
+      val app = service(source, None, reports, status = Response.Status(code, "invalid"))
+      val answer = run(ZIO.scoped(app.flatMap(_.toHandler.runZIO(request))))
+      answer.status.code shouldBe 500
+      source.pulls.get() shouldBe 0
+      source.cancels.get() shouldBe 1
+      reports.errors.size() shouldBe 1
+    }
   }
 
   it should "report the original cleanup error and return 500 regardless of its class" in {
@@ -188,18 +190,83 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
     source.cancels.get() shouldBe 1
   }
 
+  "A waiting HTTP route" should "receive an interrupt before it returns a response" in {
+    val result = run(ZIO.scoped {
+      for {
+        started <- Promise.make[Nothing, Unit]
+        stopped <- Promise.make[Nothing, Unit]
+        finish  <- Promise.make[Nothing, Unit]
+        app <- routes(config(http = Some { case _ =>
+          (started.succeed(()) *> finish.await).onInterrupt(stopped.succeed(())) *> HttpResponse.ok[AppTask]("late")
+        }))
+        handler <- app.toHandler.runZIO(request).fork
+        // Let even an incorrectly masked handler exit after the bound.
+        result <- (started.await *> handler.interruptAsFork(zio.FiberId.None) *> stopped.await)
+                    .timeout(Duration.fromSeconds(3)).ensuring(finish.succeed(()))
+      } yield result
+    })
+    result shouldBe Some(())
+  }
+
+  for (size <- List(None, Some(4L))) {
+    "An interruption during metadata conversion" should s"leave the body with its request (size=$size)" in {
+      val source = new Source(List("file"))
+      val entered = new CountDownLatch(1)
+      val resume = new CountDownLatch(1)
+      // ResponseBoundary walks these fields after the route has returned.
+      val fields = LazyList.fill(1) {
+        entered.countDown()
+        require(resume.await(10, TimeUnit.SECONDS), "Interruption was never queued")
+        "X-Test" -> "kept"
+      }
+      val held = service(source, size, fields = fields).map { app =>
+        val inner = app.provideEnvironment(ZEnvironment.empty).toHandler
+        Routes.singleton(Handler.scoped[Any](Handler.fromFunctionZIO[(Path, Request)] { case (_, req) =>
+          for {
+            handler <- ZIO.blocking(inner.runZIO(req)).fork
+            reached <- ZIO.attemptBlocking(entered.await(5, TimeUnit.SECONDS)).orDie
+            _       <- handler.interruptAsFork(zio.FiberId.None).ensuring(ZIO.succeed(resume.countDown()))
+            exit    <- handler.await
+          } yield zio.http.Response.text(s"reached=$reached interrupted=${exit.isInterrupted}")
+        }))
+      }
+      val reply = run(withServer(held) { port =>
+        for {
+          reply <- RawHttpConnection.open(port).flatMap(_.exchange("GET", "/file"))
+          _     <- ZIO.fromFuture(_ => source.canceled.future)
+                     .timeoutFail(new IOException("The interrupted handoff lost the source"))(Duration.fromSeconds(3))
+        } yield reply
+      })
+      reply.text shouldBe "reached=true interrupted=true"
+      source.pulls.get() shouldBe 0
+      source.cancels.get() shouldBe 1
+    }
+  }
+
   for (size <- List(None, Some(4L))) {
     "An interrupted request" should s"withdraw the unstarted response with size $size" in {
       val source = new Source(List("file"))
-      run(ZIO.scoped {
+      val made = scala.concurrent.Promise[zio.http.Response]()
+      // Disconnect after handoff. No handler scope can withdraw this body.
+      val held = service(source, size).map { app =>
+        val inner = app.provideEnvironment(ZEnvironment.empty).toHandler
+        Routes.singleton(Handler.fromFunctionZIO[(Path, Request)] { case (_, req) =>
+          ZIO.scoped(inner.runZIO(req).flatMap(answer => ZIO.succeed(made.success(answer)) *> ZIO.never))
+        })
+      }
+      run(withServer(held) { port =>
         for {
-          app <- service(source, size)
-          ready <- Promise.make[Nothing, zio.http.Response]
-          writer <- ZIO.scoped {
-            app.toHandler.runZIO(request).flatMap(answer => ready.succeed(answer) *> ZIO.never)
-          }.fork
-          response <- ready.await
-          _ <- writer.interrupt
+          _ <- ZIO.attemptBlocking {
+            val socket = new java.net.Socket("127.0.0.1", port)
+            try {
+              socket.getOutputStream.write("GET /file HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes(US_ASCII))
+              socket.getOutputStream.flush()
+              scala.concurrent.Await.ready(made.future, scala.concurrent.duration.Duration(5, "s"))
+            } finally socket.close()
+          }
+          response <- ZIO.fromFuture(_ => made.future)
+          _ <- ZIO.fromFuture(_ => source.canceled.future)
+                 .timeoutFail(new IOException("Request did not withdraw its body"))(Duration.fromSeconds(5))
           late <- response.body.asString.either
           _ <- ZIO.attempt {
             late.left.toOption.get shouldBe an[IllegalStateException]
@@ -207,7 +274,7 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
             source.cancels.get() shouldBe 1
           }
         } yield ()
-      }.timeoutFail(new IOException("Request did not withdraw its body"))(Duration.fromSeconds(5)))
+      })
     }
   }
 
@@ -273,19 +340,29 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  "An unread response" should "still cancel if another response ended early in the same scope" in {
+  "An unread response" should "still cancel if another response ended early in the same request" in {
     val unread = new Source(List("held"))
     val short = new Source(List("abc"))
     val reports = new Reports
-    val result = run(ZIO.scoped {
+    val seen = scala.concurrent.Promise[Either[Throwable, String]]()
+    // Catch the short read inside the scope so the failed body cannot trigger scope cleanup.
+    val both = for {
+      first  <- service(unread, None, reports)
+      second <- service(short, Some(4L), reports)
+    } yield Routes.singleton(Handler.fromFunctionZIO[(Path, Request)] { case (_, req) =>
+      ZIO.scoped(first.toHandler.runZIO(req) *> second.toHandler.runZIO(req).flatMap(_.body.asString).either)
+        .flatMap(result => ZIO.succeed(seen.success(result)))
+        .as(zio.http.Response.text("done"))
+    })
+    val result = run(withServer(both) { port =>
       for {
-        first  <- service(unread, None, reports)
-        second <- service(short, Some(4L), reports)
-        _      <- first.toHandler.runZIO(request)
-        reply  <- second.toHandler.runZIO(request)
-        body   <- reply.body.asString
-      } yield body
-    }.either)
+        _      <- RawHttpConnection.open(port).flatMap(_.exchange("GET", "/file"))
+        result <- ZIO.fromFuture(_ => seen.future)
+        // Check before client disconnect or server shutdown can release it.
+        _ <- ZIO.fromFuture(_ => unread.canceled.future)
+               .timeoutFail(new IOException("The request left an unread response open"))(Duration.fromSeconds(3))
+      } yield result
+    })
     result.left.toOption.get shouldBe a[ResponseBoundary.ShortBody]
     reports.errors.size() shouldBe 1
     unread.pulls.get() shouldBe 0
@@ -299,7 +376,7 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
         val source = new Source(List("abcd", "efgh"))
         val (prefix, repeat) = run(ZIO.scoped {
           for {
-            body   <- new ResponseSource(source, silentReporter).body(length)
+            body   <- new ResponseSource(source, silentReporter).body(length, None)
             bytes  <- body.asStream.take(count).runCollect
             second <- body.asString.either
           } yield (bytes, second)
@@ -316,7 +393,7 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
       val source = new Source(List("abcd", "efgh"), Some(failed))
       val reports = new Reports
       val first = run(ZIO.scoped {
-        new ResponseSource(source, reports).body(length).flatMap(_.asStream.runHead)
+        new ResponseSource(source, reports).body(length, None).flatMap(_.asStream.runHead)
       })
       first shouldBe Some('a'.toByte)
       reports.errors.toArray.toList shouldBe List(failed)
@@ -330,8 +407,8 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
       val reports = new Reports
       val result = run(ZIO.scoped {
         for {
-          a <- new ResponseSource(first, reports).body(length)
-          b <- new ResponseSource(short, reports).body(Some(4L))
+          a <- new ResponseSource(first, reports).body(length, None)
+          b <- new ResponseSource(short, reports).body(Some(4L), None)
           _ <- a.asStream.mapZIO(_ => b.asString).runDrain
         } yield ()
       }.either)
@@ -344,20 +421,26 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  for (size <- List(None, Some(4L))) {
-    "A direct HEAD" should s"release the source before returning only the GET metadata for size $size" in {
-      // The server also suppresses HEAD writes and withdraws unclaimed
+  for {
+    size <- List(None, Some(4L))
+    (name, method, status) <- List(
+      ("HEAD", Method.HEAD, Response.Status.Ok),
+      ("304", Method.GET, Response.Status(304, "Not Modified"))
+    )
+  } {
+    s"A direct $name" should s"release the source before returning only the GET metadata for size $size" in {
+      // The server also suppresses HEAD and 304 writes and withdraws unclaimed
       // responses. Neither safeguard is present for a direct caller.
       val source = new Source(List("file"))
-      val head = request.copy(method = Method.HEAD)
+      val direct = request.copy(method = method)
       run(ZIO.scoped {
         for {
-          app   <- service(source, size)
-          reply <- app.toHandler.runZIO(head)
+          app   <- service(source, size, status = status)
+          reply <- app.toHandler.runZIO(direct)
           _ = source.cancels.get() shouldBe 1
           body  <- reply.body.asString
         } yield {
-          reply.status.code shouldBe 200
+          reply.status.code shouldBe status.code
           reply.body.knownContentLength shouldBe size
           body shouldBe empty
         }
@@ -405,7 +488,7 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
     "A direct body reader" should s"reject surplus bytes after ${parts.head} without reaching EOF" in {
       val source = new Source(parts)
       val reports = new Reports
-      val body = new ResponseSource(source, reports).body(Some(4L))
+      val body = new ResponseSource(source, reports).body(Some(4L), None)
       val result = run(body.flatMap(_.asString).either)
       val error = result.swap.getOrElse(fail(s"Accepted a response with surplus bytes: $result"))
       error shouldBe a[ResponseBoundary.SurplusBody]

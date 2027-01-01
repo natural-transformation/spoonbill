@@ -1080,10 +1080,18 @@ on first use or release them in the request scope.
 Until your handler returns a response, it owns what it opens.
 Interruption during `Effect.delay` can prevent a newly created response
 from reaching Spoonbill. Prefer opening resources on first use or
-arrange scoped release. Once the standard server receives the response,
-it cancels any unused Spoonbill body. Keep cleanup prompt.
-A HEAD or zero-length response waits for cleanup and can return 500 if it
-fails. A blocked cleanup can delay the response indefinitely. See the
+arrange scoped release. The standard server cancels unread bodies
+registered by the handler and its child fibers when the write ends.
+Middleware can replace the response or call `provideEnvironment` without
+losing that cleanup. A HEAD or zero-length response waits for cleanup and
+can return 500 if it fails. A blocked cleanup can delay it indefinitely.
+
+Start shared workers at application startup. A worker forked by a request
+can lose an unread body intended for another client when the first write
+ends. A direct call outside a live request has no automatic withdrawal,
+even in `ZIO.scoped`. The same applies to a late response built after a
+client disconnects and the request has ended. Read each body once or
+arrange release of the underlying source yourself. See the
 link:zio-response-boundaries-review-guide.md[metadata and middleware limits].
 
 Use `ZIOAppDefault`, a `Runtime[R]`, and `Zio2Effect`; old `ZEnv` and

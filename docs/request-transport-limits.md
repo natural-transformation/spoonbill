@@ -72,8 +72,12 @@ requires reviewing the source patches and hashes.
 The three server patches affect all routes sharing this runtime. Streamed
 HEAD and 304 responses skip the body writer and the terminating chunk. A
 failed writer keeps further reads paused until close. The Netty driver
-exposes the end of its request through `ServerResponseScope`. The Spoonbill
-adapter can then release an unclaimed body after middleware replaced it.
+installs a `ServerResponseScope` on the handler fiber. Forks inherit
+the request and a join keeps the joining fiber's request. Providing a
+different environment leaves it intact. The driver restores the previous
+fiber value before the write, then ends the request before closing its
+ZIO scope. This lets the adapter release a body that middleware discarded.
+A direct caller outside a live request owns its own unread bodies.
 See the [ownership and framing checks](zio-response-boundaries-review-guide.md).
 
 The patched handler admits events on the channel's serialized Netty event loop.
@@ -126,7 +130,8 @@ frames defensively at its application boundary. Other adapters support bounded
 fragmentation.
 
 The ZIO service checks the runtime at startup and rejects an unpatched handler,
-duplicate handler resources or an older runtime missing `ServerResponseScope`.
+duplicate handler resources or an older runtime missing the fiber-local
+`ServerResponseScope` companion, including the earlier environment-based build.
 If another dependency brings `dev.zio:zio-http`, exclude that original artifact
 and retain the matching derived runtime. Bounded event admission also applies to
 ZIO HTTP client sockets; server-only wire fragmentation/deadline policy does not.

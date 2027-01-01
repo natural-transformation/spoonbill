@@ -3,12 +3,12 @@ package spoonbill.zio.http
 import spoonbill.data.Bytes
 import spoonbill.effect.{Reporter, Stream}
 import spoonbill.zio.ZioFailure
-import zio.{Exit, Ref, RIO, Scope, UIO, URIO, ZIO}
+import zio.{Ref, RIO, UIO, URIO, ZIO}
 import zio.http.Body
 import zio.http.netty.server.ServerResponseScope
 import zio.stream.ZStream
 
-/** A returned response initially belongs to the request. The first body
+/** A live server request may withdraw an unread response. The first body
   * consumer takes the right to release it, unless withdrawal won first.
   */
 private[http] final class ResponseSource[R](source: Stream[RIO[R, *], Bytes], reporter: Reporter) {
@@ -29,22 +29,12 @@ private[http] final class ResponseSource[R](source: Stream[RIO[R, *], Bytes], re
 
   def invalid(error: Throwable): URIO[R, Unit] = report(error) *> abort(Some(error))
 
-  def body(length: Option[Long]): RIO[R, Body] = ZIO.environmentWithZIO[R] { env =>
+  def body(length: Option[Long], request: Option[ServerResponseScope]): RIO[R, Body] = ZIO.environmentWithZIO[R] { env =>
     import ResponseSource.Ownership.*
     for {
       owner <- Ref.make[ResponseSource.Ownership](Offered(abort(None).provideEnvironment(env)))
       withdraw = owner.modify(_.withdraw).flatten
-      // Only a transport can say that the write is over. Direct callers
-      // can pass an unread response out of a successful scope.
-      _ <- env.getDynamic[ServerResponseScope] match {
-        case Some(server) => server.onEnd(withdraw)
-        case None => ZIO.foreachDiscard(env.getDynamic[Scope]) { scope =>
-          scope.addFinalizerExit {
-            case Exit.Failure(_) => withdraw
-            case _               => ZIO.unit
-          }
-        }
-      }
+      _ <- ZIO.foreachDiscard(request)(_.onEnd(withdraw))
       stream = ZStream.unwrapScoped[R] {
         val claim = owner.modify(_.claim).flatMap {
           case true  => ZIO.unit
