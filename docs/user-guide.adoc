@@ -944,8 +944,9 @@ and link:../examples/extension/src/main/scala/ExtensionExample.scala[server push
 
 === Forms and file streams
 
-`access.downloadFormData(formId)` requests a form's multipart data. This is a
-separate facility from typed `InputSchema` forms. Each entry holds a
+On an unguarded page, `access.downloadFormData(formId)` requests a form's
+multipart data. It uses the same HTTP bridge as file transfers. This is
+a separate facility from typed `InputSchema` forms. Each entry holds a
 `ByteBuffer` that Java serialization cannot save. For a text form, copy
 the field names and values you need into application state. The
 {code}examples/form-data/src/main/scala/FormDataExample.scala[form example]
@@ -961,6 +962,38 @@ File API names are from the server's perspective:
 |`listFiles(inputId)` / `downloadFileAsStream(handler)` |Inspect selections, then consume chosen files.
 |`uploadFile(name, stream, size, mimeType)` |Server to browser; serves a byte stream as a download.
 |===
+
+Use these operations only on unguarded pages. `SessionMode.CustomGuard`
+and `SessionMode.BrowserAuth` disable the HTTP bridge. The calls can
+still start. With the default timeouts, `listFiles`, `downloadFiles`
+and `downloadFilesAsStream` wait 5 seconds for the file list.
+`downloadFileAsStream` and `downloadFormData` wait 30 seconds.
+`uploadFile` can succeed and send a link, but GET and HEAD return 404
+and the offered stream can stay open until the page closes. Avoid
+repeated offers. See the link:migration-v15.md#roll-out-the-new-protocol[bridge routing notes].
+
+A download belongs to the page that offers it. Closing the page on the server
+withdraws the link and cancels a download still in progress. This can happen
+after the browser has left, when the page's idle timeout expires.
+
+If `uploadFile` fails, cancel the stream yourself. Make cancellation safe to
+repeat because Spoonbill may already have canceled it.
+
+On an unguarded page, the first authorized GET takes the stream.
+Further GETs return 404 while the page is live and 410 once the page is
+gone. HEAD reads metadata only.
+For a retry, pass a fresh stream to `uploadFile`. A failed source ends only
+that download.
+
+If a GET stops after taking the stream but before the HTTP writer receives
+it, the source can stay open until the server closes the page. This can
+happen on ZIO HTTP when the request is interrupted inside the download route.
+
+If nginx proxies downloads to the standalone server, set
+`proxy_http_version 1.1;` in the download location or supply an exact
+byte count. With HTTP/1.0 upstream and no size, a broken connection
+can look like a complete download. nginx used HTTP/1.0 by default
+https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_http_version[before 1.29.7].
 
 `uploadFile` takes `size: Option[Long]`. Use `Some(byteLength)` when known,
 such as `Some(11L)`, or `None` otherwise. For text, count the encoded bytes.
@@ -1061,6 +1094,32 @@ To select an explicit store, use
 `managedAkkaHttpService(cfg)(storage.open(_, timer))` or
 `managedPekkoHttpService(cfg)(storage.open(_, timer))`.
 See the link:state-storage-ownership-design.md#akka-http-and-pekko-http[actor HTTP hosting guide].
+
+On Akka HTTP and Pekko HTTP, make response sources safe to cancel after a
+failed pull, even if the pull already closed the resource. The adapters
+wait for `cancel()` before sending a response with a declared length of
+zero. A cleanup failure goes to the reporter and preserves the empty
+response. If cleanup never finishes, the default HTTP/1.1 request timeout
+can return 503 after 20 seconds.
+
+If the connection resets or the request times out before a route answers,
+Akka HTTP and Pekko HTTP can discard the response without reading or
+cancelling its source. This affects both `bind` and `bindFlow`. Open files
+and cursors on the first pull where possible. If you must open them earlier,
+arrange to release them even if the server never subscribes.
+
+Pekko HTTP 2.0.1 enables HTTP/2 by default on `Http().newServerAt(...).bind(routes)`.
+Here even an ordinary HTTP/1.1 client close can lose the source.
+If all listeners using this configuration need only HTTP/1.1, consider
+`pekko.http.server.enable-http2 = off` in the application's `application.conf`.
+In local tests this avoided the loss on ordinary close only. Resets and
+timeouts still lost sources.
+`SimplePekkoHttpSpoonbillApp` already uses the HTTP/1.1 `bindFlow` path.
+
+For 204, 205 and 304 responses, a positive or unknown length can lead to
+HTTP 500 and leave a source open. Even `HttpResponse(status, headers)`
+has an unknown length. See the
+link:http-response-source-review-guide.md#before-subscription[response cleanup limits].
 
 On ZIO HTTP acquire the handle once in the application scope. Share
 `handle.routes` across listeners and run
