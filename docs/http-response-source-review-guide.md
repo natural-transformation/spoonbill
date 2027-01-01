@@ -10,8 +10,12 @@ that released its file in `cancel()` could keep it open.
 In GitHub's **Files changed**, open `handleHttpResponse` in
 [Akka](../interop/akka/src/main/scala/spoonbill/akka/package.scala) or
 [Pekko](../interop/pekko/src/main/scala/spoonbill/pekko/package.scala).
-Compare the two branches.
+Check how both adapters select delivery.
 
+* **Refused response.** The route owns the input during construction.
+  A 1xx final status or a host exception leaves no publisher to clean
+  it up. Wait for one cancellation and preserve the original error.
+  Report a different cleanup error once.
 * **Declared length zero or [status 204, 205 or 304](http-status-without-content-review-guide.md).**
   The route calls `cancel()` without pulling,
   waits for cleanup, then returns an empty entity with the original status
@@ -34,7 +38,7 @@ Compare the two branches.
 
 [HttpResponseSource](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/HttpResponseSource.scala)
 runs the cancellation effect. It reports a distinct cleanup error through
-the configured reporter and preserves the response or original pull error.
+the configured reporter and preserves the response or original error.
 The same exception object needs no second report. The route and publisher
 never share a cleanup flag.
 

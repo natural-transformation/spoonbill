@@ -75,6 +75,11 @@
   Akka HTTP/1.x, the adapter closes the connection unless the route sees
   HEAD. Avoid pipelining another request behind that response. See the
   [review guide](docs/http-status-without-content-review-guide.md).
+- **Akka HTTP and Pekko HTTP could leave a source open when they
+  rejected a response.** Ordinary routes now reject a 1xx final status
+  even with a declared length of zero. Both adapters wait for cleanup
+  when response construction fails, then propagate the original error.
+  The default error handler returns 500. WebSocket upgrades are unchanged.
 - **Filtering or flattening a stream could overflow the stack within one pull.**
   `collect`, `flatMapAsync`, `flatMapMergeAsync` and `unchunk` now handle
   long runs of ready misses and empty streams. The asynchronous merge

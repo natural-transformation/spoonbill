@@ -166,13 +166,47 @@ abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
     request(service, "HEAD")(checkEmptyResponse(_, notModified))
   }
 
-  for (code <- List(100, 102, 103)) {
-    it should s"reject informational status $code as the final response" in {
-      given ExecutionContext = ExecutionContext.global
-      val service = route(new Reports)(HttpResponse[Future](Response.Status(code, "informational"), responseHeaders))
-      request(service, "GET") { input =>
-        new String(input.readAllBytes(), ISO_8859_1) should startWith("HTTP/1.1 500 ")
-      }
+  private def checkRefused(code: Int, length: Option[Long], broken: Boolean = false): Unit = {
+    val reports = new Reports
+    val error = new Exception("unused source")
+    val source = new Body(_ => fail("unexpected pull"), () => if (broken) Future.failed(error) else Future.unit)
+    val service = route(reports)(Future.successful(Response(Response.Status(code, "test"), source, responseHeaders, length)))
+    request(service, "GET") { input =>
+      new String(input.readAllBytes(), ISO_8859_1) should startWith("HTTP/1.1 500 ")
+    }
+    source.pulls.get() shouldBe 0
+    source.cancels.get() shouldBe 1
+    reports.seen.asScala.toList shouldBe Option.when(broken)(error).toList
+  }
+
+  for (code <- List(100, 101, 102, 103); length <- List(None, Some(0L), Some(3L))) {
+    "An ordinary HTTP route" should s"reject informational status $code as its final response (length=$length)" in {
+      checkRefused(code, length)
+    }
+  }
+
+  for ((code, length) <- List((299, 0L), (520, 3L), (200, -1L))) {
+    it should s"release the source when the host refuses the response ($code, length=$length)" in {
+      checkRefused(code, Some(length), broken = true)
+    }
+  }
+
+  for (same <- List(false, true)) {
+    "A failed response construction" should s"wait for cleanup and keep the original failure (same=$same)" in {
+      val primary = new IllegalArgumentException("response refused")
+      val secondary = if (same) primary else new Exception("cleanup")
+      val release = Promise[Unit]()
+      val reports = new Reports
+      val source = new Body(_ => fail("unexpected pull"), () => release.future)
+      val owner = new HttpResponseSource(source, reports)
+      val result = owner.prepareFinal[String](200)(throw primary)
+      val pending = !result.isCompleted
+      release.failure(secondary)
+      pending shouldBe true
+      await(result.failed) should be theSameInstanceAs primary
+      source.pulls.get() shouldBe 0
+      source.cancels.get() shouldBe 1
+      reports.seen.asScala.toList shouldBe Option.unless(same)(secondary).toList
     }
   }
 

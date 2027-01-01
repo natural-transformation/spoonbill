@@ -453,23 +453,22 @@ package object pekko {
   )(implicit ec: ExecutionContext): Future[HttpResponse] =
     Effect[F].toFuture(spoonbillServer.http(spoonbillRequest)).flatMap {
       case SpoonbillResponse(status, body, responseHeaders, length) =>
-        val (contentTypeOpt, headers) = getContentTypeAndResponseHeaders(responseHeaders)
-        val contentType = contentTypeOpt.getOrElse(ContentTypes.NoContentType)
-        val code = StatusCode.int2StatusCode(status.code)
+        import HttpResponseSource.Delivery
         val response = new HttpResponseSource(body, reporter)
-        // The host requires a known-empty entity for 204, 205 and 304.
-        // This status check applies only to final responses.
-        val bodylessStatus = code.intValue >= 200 && !code.allowsEntity
-        if (length.contains(0L) || bodylessStatus) {
-          // No subscription will run for an empty entity.
-          response.cancel().map(_ => HttpResponse(code, headers, HttpEntity(contentType, ByteString.empty)))
-        } else {
-          val source = Source.fromPublisher(SpoonbillStreamPublisher.response(response)).map(_.as[ByteString])
-          val entity = length match {
-            case Some(n) => HttpEntity(contentType, n, source)
-            case None    => HttpEntity(contentType, source)
+        response.prepareFinal(status.code) {
+          val (contentTypeOpt, headers) = getContentTypeAndResponseHeaders(responseHeaders)
+          val contentType = contentTypeOpt.getOrElse(ContentTypes.NoContentType)
+          val code = StatusCode.int2StatusCode(status.code)
+          if (length.contains(0L) || !code.allowsEntity) {
+            Delivery.Empty(HttpResponse(code, headers, HttpEntity(contentType, ByteString.empty)))
+          } else {
+            val source = Source.fromPublisher(SpoonbillStreamPublisher.response(response)).map(_.as[ByteString])
+            val entity = length match {
+              case Some(n) => HttpEntity(contentType, n, source)
+              case None    => HttpEntity(contentType, source)
+            }
+            Delivery.Streamed(HttpResponse(code, headers, entity))
           }
-          Future.successful(HttpResponse(code, headers, entity))
         }
     }
 

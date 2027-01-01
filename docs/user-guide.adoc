@@ -1071,6 +1071,13 @@ pulling and sends no body. A cleanup failure goes to the reporter and
 preserves the empty response. If cleanup never finishes, the default
 HTTP/1.1 request timeout can return 503 after 20 seconds.
 
+Return a final status from an ordinary HTTP route. A 1xx response
+cannot complete a request, even with zero length. Both adapters reject
+it and cancel the source. They also wait for cleanup if the host refuses
+the response, for example on an unregistered status code. The original
+error reaches the host's error handler. WebSocket upgrades use a separate
+path.
+
 For a 205, Akka HTTP 10.2.9 omits the length on HTTP/1.x.
 Spoonbill sends `Connection: close` so clients can detect the end.
 This does not apply to HEAD as seen by the route or to HTTP/2.

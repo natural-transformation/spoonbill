@@ -10,9 +10,9 @@ stream could remain open.
 
 1. Compare `handleHttpResponse` in [Akka](../interop/akka/src/main/scala/spoonbill/akka/package.scala)
    and [Pekko](../interop/pekko/src/main/scala/spoonbill/pekko/package.scala).
+   Follow [`prepareFinal`](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/HttpResponseSource.scala)
+   first. It rejects a status below 200 before looking at the length.
    Each adapter asks its host whether the final status permits an entity.
-   The lower bound of 200 matters. An earlier trial used `!code.allowsEntity`
-   alone and allowed an informational status to take the place of a final response.
 2. Follow the zero-length branch from [PR #176](https://github.com/natural-transformation/spoonbill/pull/176).
    For 204, 205 and 304 that branch now owns the source at any size.
    It waits for one cancellation, reports a cleanup failure and sends an empty
@@ -21,8 +21,8 @@ stream could remain open.
 3. Check the [shared contract](../misc/reactive-streams-tests/HttpResponseSourceContract.scala).
    Force the response to wait for cleanup on 204, 205 and 304 as well
    as a zero-length 200. Check the content type, absent length on
-   HTTP/1.1 304, zero payload bytes and one cancellation. The 100,
-   102 and 103 controls exercise the no-size constructor.
+   HTTP/1.1 304, zero payload bytes and one cancellation. Exercise
+   100 through 103 with absent, zero and positive lengths.
 
 ## Why HTTP/1.x closes after a 205 on Akka
 
@@ -73,7 +73,7 @@ classes on the class path. No timeout was needed to detect either error.
 ## Persistent connections and cleanup controls
 
 At `33e89e3f`, the persistent socket case was the only failure on
-Akka. The revised tests passed 40 of 40 on Akka and 39 of 39 on Pekko.
+Akka. At `85501258` the tests passed 40 of 40 on Akka and 39 of 39 on Pekko.
 The JDK client and curl both completed the 205 with an empty body.
 A two-second cleanup delayed the reply by about two seconds on both
 hosts. A cleanup that never returned on 304 or zero-length 200 produced
@@ -88,3 +88,35 @@ field each failed the Akka-specific check.
 The adapters omit a representation length on 304 over HTTP/1.1.
 Akka can emit zero length there over HTTP/2. Responses that allow a body
 still have the [pre-subscription limits](http-response-source-review-guide.md#before-subscription).
+
+## If the host refuses the response
+
+This is a separate commit after the Akka 205 fix at `85501258`.
+Previously a declared zero length could let a 1xx status through as
+a final response. Both the JDK client and curl then waited eight
+seconds for an answer that never came. An unknown status or a
+negative stream length could yield 500 without releasing the source.
+
+Follow `HttpResponseSource.prepareFinal`. Its input is the ordinary
+route's response, after the application has returned the stream.
+The dedicated WebSocket upgrade has its own lifecycle.
+
+| Construction result | Owner and effect |
+| --- | --- |
+| Streamed | Pass the response to the host. A subscriber takes over the stream. |
+| Empty | The route waits for cancellation, reports a cleanup error and returns the empty response. |
+| Nonfatal failure, including a 1xx status | The route waits for cancellation, reports a distinct cleanup error once and propagates the original failure. |
+
+The construction attempt excludes cleanup itself. A cleanup failure
+cannot run the rejection path again. The default error handler produces
+500. A blocked cleanup can still reach the host timeout.
+
+All 15 new wire cases failed before this change on both servers. They
+cover 100–103 at three lengths, 299, 520 and a negative length on 200.
+The revised responses returned 500, with no pull and one cancellation.
+Both clients finished a zero-length 103 attempt in under 5 ms on each
+server in the loopback run. The ordinary 205 still completed empty.
+
+Uncached module runs passed 135 Akka and 144 Pekko tests. Thirteen
+deliberate changes failed their targeted tests, including skipping
+cleanup, swallowing the construction failure or reporting it twice.
