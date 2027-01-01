@@ -28,7 +28,14 @@ abstract class Stream[F[_]: Effect, A] { self =>
 
   def pull(): F[Option[A]]
 
-
+  /** Ask this stream to stop and release the resources it owns.
+    *
+    * A resource-owning source should clean up when its own pull fails or
+    * reaches EOF. Some consumers stop pulling there. Others can call
+    * `cancel()` after the failed pull, and composition can forward a cancel
+    * to an already ended source. Make cleanup safe to repeat and keep it
+    * prompt. A consumer may wait for cancellation before it can finish.
+    */
   def cancel(): F[Unit]
 
   /**
@@ -429,6 +436,11 @@ object Stream {
         doCancel.fold(Effect[F].unit)(_.apply())
     }
 
+  /** The source calls `close()` at EOF and when it handles a failure of the
+    * effect returned by `loop`. Cancellation calls `close()` again, even if
+    * a failed pull has already closed the resource. Supply a `Closeable`
+    * that tolerates another close.
+    */
   def unfoldResource[F[_]: Effect, R <: Closeable, S, T](
     create: => F[R],
     default: S,
