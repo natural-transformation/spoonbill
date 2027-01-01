@@ -144,3 +144,16 @@ five wire defects from review failed the corresponding cases, including
 the lost error bodies on both hosts. The direct check also detected the
 old message, an early return before cleanup and a lower bound of 104
 on each host.
+
+## Fifth review on January 1
+
+A malformed header can fail before the host builds its response. The
+new shared case supplies a null header value and checks for a 500 with
+no pull and exactly one cancellation. The direct refusal test counts
+construction attempts and checks the end of the diagnostic so a
+rejection of 42 cannot accidentally name 420.
+
+All 63 Akka and 62 Pekko cases passed. Moving header conversion outside
+the owner's construction step left the source open on both hosts.
+Running construction early but hiding its exception and appending a
+zero to the diagnostic each failed the direct test on both hosts.

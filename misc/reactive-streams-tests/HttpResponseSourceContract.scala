@@ -181,11 +181,16 @@ abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
     }
   }
 
-  private def checkRefused(code: Int, length: Option[Long], broken: Boolean = false): Unit = {
+  private def checkRefused(
+    code: Int,
+    length: Option[Long],
+    broken: Boolean = false,
+    headers: List[(String, String)] = responseHeaders
+  ): Unit = {
     val reports = new Reports
     val error = new Exception("unused source")
     val source = new Body(_ => fail("unexpected pull"), () => if (broken) Future.failed(error) else Future.unit)
-    val service = route(reports)(Future.successful(Response(Response.Status(code, "test"), source, responseHeaders, length)))
+    val service = route(reports)(Future.successful(Response(Response.Status(code, "test"), source, headers, length)))
     request(service, "GET") { input =>
       new String(input.readAllBytes(), ISO_8859_1) should startWith("HTTP/1.1 500 ")
     }
@@ -206,18 +211,27 @@ abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "release the source when a response header cannot be built" in {
+    checkRefused(200, Some(3L), headers = List("X-Test" -> (null: String)))
+  }
+
   it should "reject a status below 200 before building a response and name it after cleanup" in {
     for (code <- List(42, 199)) withClue(s"status=$code ") {
       val release = Promise[Unit]()
       val source = new Body(_ => fail("unexpected pull"), () => release.future)
       val owner = new HttpResponseSource(source, new Reports)
-      val result = owner.prepareFinal[String](code)(fail("unexpected build"))
+      val builds = new AtomicInteger
+      val result = owner.prepareFinal[String](code) {
+        builds.incrementAndGet()
+        fail("unexpected build")
+      }
       val pending = !result.isCompleted
       release.success(())
       pending shouldBe true
       val error = await(result.failed)
       error shouldBe a[IllegalArgumentException]
-      error.getMessage should include(s"at least 200, got $code")
+      error.getMessage should endWith(s"at least 200, got $code")
+      builds.get() shouldBe 0
       source.cancels.get() shouldBe 1
       source.pulls.get() shouldBe 0
     }
