@@ -23,9 +23,9 @@ import _root_.akka.http.scaladsl.model.ws.{BinaryMessage, Message, TextMessage, 
 import _root_.akka.http.scaladsl.server.Directives.*
 import _root_.akka.http.scaladsl.server.Route
 import _root_.akka.stream.Materializer
-import _root_.akka.stream.scaladsl.{Flow, Keep, Sink}
+import _root_.akka.stream.scaladsl.{Flow, Keep, Sink, Source}
 import _root_.akka.util.ByteString
-import spoonbill.akka.util.LoggingReporter
+import spoonbill.akka.util.{LoggingReporter, SpoonbillStreamPublisher}
 import spoonbill.web.WebSocketLimits
 import spoonbill.data.{Bytes, BytesLike}
 import spoonbill.effect.{Effect, Reporter, Stream}
@@ -34,7 +34,7 @@ import spoonbill.server.{HttpRequest as SpoonbillHttpRequest, SpoonbillService, 
 import spoonbill.server.{WebSocketRequest as SpoonbillWebSocketRequest, WebSocketResponse as SpoonbillWebSocketResponse}
 import spoonbill.server.internal.BadRequestException
 import spoonbill.server.{ManagedHttpRoutes, ManagedSpoonbillService}
-import spoonbill.server.internal.services.ManagedHttpService
+import spoonbill.server.internal.services.{HttpResponseSource, ManagedHttpService}
 import spoonbill.state.{StateDeserializer, StateSerializer}
 import spoonbill.web.{PathAndQuery, Request as SpoonbillRequest, Response as SpoonbillResponse}
 import java.util.concurrent.TimeoutException
@@ -99,7 +99,7 @@ package object akka {
       .pollWaitMillis(actualConfig.longPollingWait.toMillis, actualConfig.sessionIdleTimeout.toMillis)
       .millis + 10.seconds
     val wsRouter      = configureWsRoute(spoonbillServer, akkaHttpConfig, actualConfig.reporter, wsLoggingEnabled, sockets)
-    val httpRoute     = configureHttpRoute(spoonbillServer, pollRequestTimeout)
+    val httpRoute     = configureHttpRoute(spoonbillServer, pollRequestTimeout, actualConfig.reporter)
 
     val route = wsRouter ~ httpRoute
     sockets.fold(route) { gate =>
@@ -392,7 +392,8 @@ package object akka {
 
   private def configureHttpRoute[F[_]](
     spoonbillServer: SpoonbillService[F],
-    pollRequestTimeout: FiniteDuration
+    pollRequestTimeout: FiniteDuration,
+    reporter: Reporter
   )(implicit mat: Materializer, async: Effect[F], ec: ExecutionContext): Route =
     extractUnmatchedPath { path =>
       // A long-polling subscribe waits on the server for its frame.
@@ -410,7 +411,7 @@ package object akka {
                 .run()
             }
           val spoonbillRequest = mkSpoonbillRequest(request, path.toString, body)
-          val responseF        = handleHttpResponse(spoonbillServer, spoonbillRequest)
+          val responseF        = handleHttpResponse(spoonbillServer, spoonbillRequest, reporter)
           complete(responseF)
         }
       }
@@ -433,22 +434,28 @@ package object akka {
     )
   }
 
-  private def handleHttpResponse[F[_]: Effect](spoonbillServer: SpoonbillService[F], spoonbillRequest: SpoonbillHttpRequest[F])(
-    implicit ec: ExecutionContext
-  ): Future[HttpResponse] =
-    Effect[F].toFuture(spoonbillServer.http(spoonbillRequest)).map {
-      case response @ SpoonbillResponse(status, body, responseHeaders, _) =>
-        val (contentTypeOpt, otherHeaders) = getContentTypeAndResponseHeaders(responseHeaders)
-        val bytesSource                    = body.asAkkaSource.map(_.as[ByteString])
-        HttpResponse(
-          StatusCode.int2StatusCode(status.code),
-          otherHeaders,
-          response.contentLength match {
-            case Some(bytesLength) =>
-              HttpEntity(contentTypeOpt.getOrElse(ContentTypes.NoContentType), bytesLength, bytesSource)
-            case None => HttpEntity(contentTypeOpt.getOrElse(ContentTypes.NoContentType), bytesSource)
+  private def handleHttpResponse[F[_]: Effect](
+    spoonbillServer: SpoonbillService[F],
+    spoonbillRequest: SpoonbillHttpRequest[F],
+    reporter: Reporter
+  )(implicit ec: ExecutionContext): Future[HttpResponse] =
+    Effect[F].toFuture(spoonbillServer.http(spoonbillRequest)).flatMap {
+      case SpoonbillResponse(status, body, responseHeaders, length) =>
+        val (contentTypeOpt, headers) = getContentTypeAndResponseHeaders(responseHeaders)
+        val contentType = contentTypeOpt.getOrElse(ContentTypes.NoContentType)
+        val code = StatusCode.int2StatusCode(status.code)
+        val response = new HttpResponseSource(body, reporter)
+        if (length.contains(0L)) {
+          // No subscription will run for an empty entity.
+          response.cancel().map(_ => HttpResponse(code, headers, HttpEntity(contentType, ByteString.empty)))
+        } else {
+          val source = Source.fromPublisher(SpoonbillStreamPublisher.response(response)).map(_.as[ByteString])
+          val entity = length match {
+            case Some(n) => HttpEntity(contentType, n, source)
+            case None    => HttpEntity(contentType, source)
           }
-        )
+          Future.successful(HttpResponse(code, headers, entity))
+        }
     }
 
   private def getContentTypeAndResponseHeaders(

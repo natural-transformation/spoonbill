@@ -20,6 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.Objects
 import spoonbill.effect.{Effect, Hub, Reporter, StateCell, Stream}
 import spoonbill.internal.StreamPublisherMachine
+import spoonbill.server.internal.services.HttpResponseSource
 import spoonbill.effect.syntax._
 import spoonbill.pekko.util.SpoonbillStreamPublisher.MultipleSubscribersProhibitedException
 import org.reactivestreams.{Publisher, Subscriber, Subscription}
@@ -38,7 +39,11 @@ final class SpoonbillStreamPublisher[F[_]: Effect, T](stream: Stream[F, T], fano
     if (fanout) Hub(stream, 128)
     else null
 
-  private final class StreamSubscription(stream: Stream[F, T], subscriber: Subscriber[_ >: T]) extends Subscription {
+  private final class StreamSubscription(
+    stream: Stream[F, T],
+    subscriber: Subscriber[_ >: T],
+    response: Option[HttpResponseSource[F, T]] = None
+  ) extends Subscription {
 
     private val countdown = new Countdown[F]()
     import StreamPublisherMachine.{Command, Event, Signal}
@@ -73,7 +78,10 @@ final class SpoonbillStreamPublisher[F[_]: Effect, T](stream: Stream[F, T], fano
         def run(): Unit = if (claimed.compareAndSet(false, true)) {
           try {
             try countdown.unsafeAdd(1)
-            finally Effect[F].delayAsync(stream.cancel()).runAsyncForget
+            finally response match {
+              case Some(source) => source.cancel(); ()
+              case None         => Effect[F].delayAsync(stream.cancel()).runAsyncForget
+            }
           } catch { case NonFatal(error) => ec.reportFailure(error) }
         }
       }
@@ -100,8 +108,12 @@ final class SpoonbillStreamPublisher[F[_]: Effect, T](stream: Stream[F, T], fano
       }
 
     loop().runAsync {
-      case Left(error) => if (decide(Event.Fail) == Command.Fail) subscriber.onError(error)
-      case Right(_)    => ()
+      case Left(error) if decide(Event.Fail) == Command.Fail =>
+        // The failure won against disconnect. Abort the HTTP body before
+        // asking for cleanup, which can itself wait for the consumer.
+        try subscriber.onError(error)
+        finally response.foreach(_.cancel(Some(error)))
+      case _ => ()
     }
 
     def request(n: Long): Unit =
@@ -115,7 +127,10 @@ final class SpoonbillStreamPublisher[F[_]: Effect, T](stream: Stream[F, T], fano
       if (decide(Event.Cancel) == Command.CancelSource) {
         // Release a loop waiting for demand; it observes stopped before pulling.
         countdown.unsafeAdd(1)
-        stream.cancel().runAsyncForget
+        response match {
+          case Some(source) => source.cancel(); ()
+          case None         => stream.cancel().runAsyncForget
+        }
       }
   }
 
@@ -134,7 +149,9 @@ final class SpoonbillStreamPublisher[F[_]: Effect, T](stream: Stream[F, T], fano
     }
   }
 
-  def subscribe(subscriber: Subscriber[_ >: T]): Unit = {
+  def subscribe(subscriber: Subscriber[_ >: T]): Unit = subscribe(subscriber, None)
+
+  private def subscribe(subscriber: Subscriber[_ >: T], response: Option[HttpResponseSource[F, T]]): Unit = {
     Objects.requireNonNull(subscriber, "subscriber")
     if (hub != null) {
       hub.newStream().runAsync {
@@ -148,12 +165,18 @@ final class SpoonbillStreamPublisher[F[_]: Effect, T](stream: Stream[F, T], fano
       // against another thread attempting the same single-subscriber slot.
       if (!hasActualSubscriber.compareAndSet(false, true))
         throw MultipleSubscribersProhibitedException()
-      subscriber.onSubscribe(new StreamSubscription(stream, subscriber))
+      subscriber.onSubscribe(new StreamSubscription(stream, subscriber, response))
     }
   }
 }
 
 object SpoonbillStreamPublisher {
+  /** An ordinary HTTP response owns its single source through termination. */
+  private[pekko] def response[F[_]: Effect, T](body: HttpResponseSource[F, T])(using ExecutionContext): Publisher[T] = {
+    val publisher = new SpoonbillStreamPublisher(body.stream, fanout = false)
+    subscriber => publisher.subscribe(subscriber, Some(body))
+  }
+
   private object RejectedSubscription extends Subscription {
     def request(n: Long): Unit = ()
     def cancel(): Unit = ()

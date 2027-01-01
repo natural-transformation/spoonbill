@@ -219,10 +219,16 @@ final class RenderReferenceSpec extends AnyFlatSpec with Matchers {
 
   "A guarded server" should "hide HTTP bridge routes before handling the render reference" in {
     val server = spoonbill.server.buildSpoonbillService(new GuardedPageFixture(None).sessions.config, None)
-    for (route <- List("session/form-data/1", "long-polling/session/publish")) {
+    val routes = List(
+      Request.Method.Post -> "session/form-data/1",
+      Request.Method.Post -> "long-polling/session/publish",
+      Request.Method.Get  -> "session/file/4/download",
+      Request.Method.Head -> "session/file/4/download"
+    )
+    for ((method, route) <- routes; query <- List("", s"?$parameter=$maximum")) {
       val data = Queue[Future, Bytes]()
-      val path = PathAndQuery.fromString(s"/bridge/$route?$parameter=$maximum")
-      val request = Request(Request.Method.Post, path, Nil, None, data.stream, Some("deviceId=device"))
+      val path = PathAndQuery.fromString(s"/bridge/$route$query")
+      val request = Request(method, path, Nil, None, data.stream, Some("deviceId=device"))
       await(server.http(request)).status.code shouldBe 404
       await(data.cancelSignal)
     }

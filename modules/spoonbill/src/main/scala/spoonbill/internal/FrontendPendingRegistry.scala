@@ -30,7 +30,10 @@ private[internal] final class FrontendPendingRegistry[K, V] {
     token.flatMap(_ => entries.remove(key))
   }
 
-  def get(key: K): Option[V] = synchronized(entries.get(key))
+  /** Keep selection and the claim of an entry in the same turn. The
+    * decision must not run a callback or start an effect under the lock.
+    */
+  def select[A](key: K)(decide: Option[V] => A): A = synchronized(decide(entries.get(key)))
 
   def close(): List[V] = synchronized {
     registry = PendingRegistryMachine.closed[K]

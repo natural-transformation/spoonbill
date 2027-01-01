@@ -191,10 +191,18 @@ final class Frontend[F[_]: Effect](
       won
     }
 
-  // Revoked work must fail without cancelling the pending reload.
-  private def denyOrClose[A](error: Throwable): F[A] =
-    if (Connection.reloading(connection)) Effect[F].fail(error)
-    else close().flatMap(_ => Effect[F].fail(error))
+  // A denied request still needs its original error for owner recognition.
+  // Report a separate teardown failure without replacing that denial.
+  private def denyOrClose[A](error: Throwable): F[A] = {
+    val book = Effect.bookkeeping(Effect[F])
+    val fence = book.recover(book.delayAsync(close(preserveReload = true))) {
+      case NonFatal(other) =>
+        if (other ne error)
+          try reporter.error("Frontend cleanup after denial failed", other)
+          catch { case NonFatal(_) => () }
+    }
+    book.flatMap(fence)(_ => book.fail(error))
+  }
 
   /**
    * Admits a delay (`ctx.delay`) that fires, after authorization. An unguarded
@@ -364,11 +372,16 @@ final class Frontend[F[_]: Effect](
           .flatMap(error => cleanup(rest, firstError.orElse(error)))
     }
 
-  private[spoonbill] def close(): F[Unit] = Effect[F].uncancelable {
+  private[spoonbill] def close(): F[Unit] = close(preserveReload = false)
+
+  private def close(preserveReload: Boolean): F[Unit] = Effect[F].uncancelable {
     Effect[F].delayAsync {
-      // Every caller must publish the fence before returning, including a
-      // competing close while the teardown owner waits for publication.
-      renderPublication.synchronized { advanceConnection(Connection.close) }
+      // Order a late denial against the storage-failure fence. Only an
+      // explicit close may discard a reload that has already won.
+      val fenced = renderPublication.synchronized {
+        if (preserveReload && Connection.reloading(connection)) false
+        else { advanceConnection(Connection.close); true }
+      }
       // Claim before callbacks: a callback or input cancellation may close this
       // frontend recursively, and must not wait for its own cleanup to finish.
       @tailrec def claim(): List[FrontendCloseMachine.Command] = {
@@ -376,17 +389,14 @@ final class Frontend[F[_]: Effect](
         val (next, commands) = FrontendCloseMachine.close(before)
         if (next == before || cleanupState.compareAndSet(before, next)) commands else claim()
       }
-      cleanup(claim().map { command => () => {
+      if (!fenced) Effect[F].unit
+      else cleanup(claim().map { command => () => {
         import FrontendCloseMachine.Command.*
         command match {
           case FailActions => Effect[F].delay(pendingUserActions.close())
             .flatMap(waiting => cleanup(waiting.map(callback => () => Effect[F].delay(callback()))))
           case CancelDownloads => Effect[F].delay(downloadFiles.close())
-            .flatMap(downloads => cleanup(downloads.map(meta => () => Effect[F].delay {
-            // A download finalizer may await its consumer: retain nonjoining
-            // cancellation while still isolating a synchronous launch failure.
-            Effect[F].delayAsync(meta.stream.cancel()).runAsyncForget
-          })))
+            .flatMap(entries => cleanup(entries.map(entry => () => entry.stop())))
           case CloseStrings => stringRequests.close()
           case CloseForms => formRequests.close()
           case CloseFiles => fileRequests.close()
@@ -552,7 +562,8 @@ final class Frontend[F[_]: Effect](
   private val scheduler                 = Scheduler[F]
 
   private val customCallbacks = mutable.Map.empty[String, String => F[Unit]]
-  private val downloadFiles   = new FrontendPendingRegistry[String, DownloadFileMeta[F]]
+  private val downloadFiles   = new FrontendPendingRegistry[String, Download]
+  private val downloadBook    = Effect.bookkeeping(Effect[F])
   private val rpcDeadlines = rpcDeadlineScheduler.getOrElse(new RpcDeadlineScheduler {
     def schedule(delay: FiniteDuration)(expire: () => Unit): () => Unit = {
       val callback      = new java.util.concurrent.atomic.AtomicReference(Option(expire))
@@ -949,48 +960,132 @@ final class Frontend[F[_]: Effect](
 
   def downloadFile(name: String, stream: Stream[F, Bytes], size: Option[Long], mimeType: String): F[Unit] =
     nextDescriptor().flatMap { id =>
-      val canceled = new AtomicBoolean(false)
-      val owned = new Stream[F, Bytes] {
-        def pull(): F[Option[Bytes]] =
-          if (canceled.get()) Effect[F].pure(None)
-          else
-            stream
-              .pull()
-              .flatMap {
-                case None => Effect[F].delay { downloadFiles.remove(id); Option.empty[Bytes] }
-                case some @ Some(chunk) =>
-                  outputAdmission match {
-                    case None        => Effect[F].pure(some)
-                    case Some(admit) =>
-                      // Bytes may wrap a producer-owned mutable array. Freeze this
-                      // chunk before its authoritative admission, not afterwards.
-                      val frozen = Bytes.wrap(chunk.asArray.clone())
-                      authorizeInteraction().flatMap(_ => admit(frozen)).map(Some(_))
-                  }
-              }
-              .recoverF { case error =>
-                if (outputAdmission.isEmpty)
-                  Effect[F].delay(downloadFiles.remove(id)).flatMap(_ => Effect[F].fail(error))
-                else cancel().recover { case _ => () }.flatMap(_ => close()).flatMap(_ => Effect[F].fail(error))
-              }
-        def cancel(): F[Unit] = Effect[F].delay(canceled.compareAndSet(false, true)).flatMap {
-          case true  => Effect[F].delay(downloadFiles.remove(id)).flatMap(_ => stream.cancel())
-          case false => Effect[F].unit
-        }
+      val entry = new Download(id, stream, size, mimeType)
+      val announce = downloadBook.delayAsync {
+        if (!downloadFiles.put(id, entry)) throw new SessionAccessDenied
+        requireOpen().flatMap(_ => send(Procedure.DownloadFile.code, id, name))
       }
-      Effect[F].delay {
-        if (!downloadFiles.put(id, DownloadFileMeta(owned, size, mimeType))) throw new SessionAccessDenied
-        ()
-      }.flatMap(_ => requireOpen()).flatMap(_ => send(Procedure.DownloadFile.code, id, name)).recoverF { case error =>
-        owned
-          .cancel()
-          .recover { case _ => () }
-          .flatMap(_ => Effect[F].fail(error))
+      entry.protect(announce)
+    }
+
+  /** One authorized GET takes the descriptor. The entry stays registered
+    * through transmission so closing the page can still cancel its source.
+    */
+  def resolveFileDownload(descriptor: String): F[Option[DownloadFileMeta[F]]] =
+    selectDownload(descriptor, head = false)
+
+  /** HEAD can inspect a serving file, but cannot pull or cancel its body. */
+  private[spoonbill] def describeFileDownload(descriptor: String): F[Option[DownloadFileMeta[F]]] =
+    selectDownload(descriptor, head = true)
+
+  private def selectDownload(id: String, head: Boolean): F[Option[DownloadFileMeta[F]]] = {
+    // At request time only the original owner's refusal means Gone. A
+    // failed check after the headers have left still aborts with its cause.
+    val authorized = downloadBook.recoverF(authorizeInteraction()) {
+      case error if lostOwner(error) => downloadBook.fail[Unit](new SessionAccessDenied)
+    }
+    downloadBook.flatMap(authorized) { _ =>
+      downloadBook.delay {
+        val selected = downloadFiles.select(id) { current =>
+          if (!interactionIsLive) throw new SessionAccessDenied
+          current.filter(entry => head || entry.claim())
+        }
+        selected.map(_.metadata(head))
+      }
+    }
+  }
+
+  /** The registry monitor orders claims, delivery and detachment. A
+    * descriptor is unique for this frontend. Only an exhausted body can
+    * replay EOF. Cancellation must abort even an unsized HTTP response.
+    */
+  private final class Download(id: String, initial: Stream[F, Bytes], size: Option[Long], mime: String)
+      extends Stream[F, Bytes] {
+    import DownloadPhase.*
+    private var phase: DownloadPhase[Stream[F, Bytes]] = Available(initial)
+
+    def metadata(head: Boolean): DownloadFileMeta[F] =
+      DownloadFileMeta(if (head) Stream.empty[F, Bytes] else this, size, mime)
+
+    def claim(): Boolean = downloadFiles.synchronized {
+      phase match {
+        case Available(source) => phase = Serving(source); true
+        case _                 => false
       }
     }
 
-  def resolveFileDownload(descriptor: String): F[Option[DownloadFileMeta[F]]] =
-    requireOpen().flatMap(_ => Effect[F].delay(downloadFiles.get(descriptor)))
+    private def detach(): Option[Stream[F, Bytes]] = downloadFiles.synchronized {
+      val source = phase match {
+        case Available(value) => Some(value)
+        case Serving(value)   => Some(value)
+        case _                => None
+      }
+      if (source.isDefined) {
+        phase = Canceled
+        downloadFiles.remove(id)
+      }
+      source
+    }
+
+    def cancel(): F[Unit] = downloadBook.delayAsync(detach().fold(downloadBook.unit)(_.cancel()))
+
+    // A finalizer can wait for its consumer. On failure or page close,
+    // start it without making that consumer wait for itself.
+    def stop(): F[Unit] = downloadBook.delay {
+      detach().foreach(source => downloadBook.delayAsync(source.cancel()).runAsyncForget)
+    }
+
+    def protect[A](task: F[A]): F[A] = downloadBook.recoverF(task) { case error =>
+      downloadBook.flatMap(downloadBook.recover(stop()) { case NonFatal(_) => () })(_ => downloadBook.fail(error))
+    }
+
+    private def admit(chunk: Bytes): F[Bytes] = outputAdmission match {
+      case None => downloadBook.pure(chunk)
+      case Some(check) =>
+        // A canceled consumer cannot start a new check with a late chunk.
+        // Freeze outside the monitor. Conversion errors belong to the
+        // transfer and only an authority failure fences the page.
+        downloadFiles.synchronized(requireServing())
+        val frozen = Bytes.wrap(chunk.asArray.clone())
+        downloadBook.flatMap(authorizeInteraction()) { _ =>
+          // The writer can leave while the page check is pending. A
+          // withdrawn claim is local to this download, outside recovery
+          // for a refusal of the output itself.
+          downloadFiles.synchronized(requireServing())
+          downloadBook.recoverF(downloadBook.delayAsync(check(frozen))) {
+            case error => denyOrClose[Bytes](error)
+          }
+        }
+    }
+
+    private def canceled(): Nothing = throw new DownloadCanceled
+
+    private def requireServing(): Unit = phase match {
+      case Serving(_) if interactionIsLive => ()
+      case _ => canceled()
+    }
+
+    private def deliver(result: Option[Bytes]): Option[Bytes] = downloadFiles.synchronized {
+      requireServing()
+      if (result.isEmpty) {
+        phase = Exhausted
+        downloadFiles.remove(id)
+      }
+      result
+    }
+
+    def pull(): F[Option[Bytes]] = protect(downloadBook.delayAsync {
+      downloadFiles.synchronized(phase) match {
+        case Exhausted => downloadBook.none
+        case Serving(source) if interactionIsLive =>
+          downloadBook.flatMap(Effect[F].delayAsync(source.pull())) {
+            case None        => downloadBook.delay(deliver(None))
+            case Some(chunk) => downloadBook.map(admit(chunk))(value => deliver(Some(value)))
+          }
+        case _ => canceled()
+      }
+    })
+  }
 
   def focus(id: Id): F[Unit] =
     send(Procedure.Focus.code, id.mkString)
@@ -1665,6 +1760,15 @@ object Frontend {
   case class ClientSideException(message: String) extends Exception(message)
   case class UnknownCallbackException(callbackType: Int, args: String)
       extends Exception(s"Unknown callback $callbackType with args '$args' received")
+
+  private final class DownloadCanceled
+      extends java.util.concurrent.CancellationException("Download canceled") with scala.util.control.NoStackTrace
+
+  private enum DownloadPhase[+A] {
+    case Available(source: A)
+    case Serving(source: A)
+    case Exhausted, Canceled
+  }
 
   final case class DownloadFileMeta[F[_]: Effect](stream: Stream[F, Bytes], size: Option[Long], mimeType: String)
 
