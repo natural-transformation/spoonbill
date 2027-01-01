@@ -50,8 +50,9 @@ The threshold depends on the JVM stack and the execution context.
    source outside the monitor. Page shutdown and failed pulls start
    cancellation without waiting for a finalizer that might need its
    consumer to return. Only normal EOF can replay EOF. A canceled
-   response fails its outstanding and later pulls so the HTTP writer
-   cannot end a partial unsized body as a successful download.
+   response fails its outstanding and later pulls. For unsized HTTP/1.1
+   downloads the standalone writer omits the terminating chunk on failure.
+   With HTTP/1.0 and no size it closes the connection on both success and failure.
    Inspect the registry lock around `detach()`, `deliver()` and the
    phase check after page approval. Removing an individual lock can
    still pass the tests because they do not force every interleaving.
@@ -76,6 +77,16 @@ the writer can check its claim again. That path still reports
 `SessionAccessDenied` with a stack trace. A real refusal can also
 close the page, so the final download phase alone cannot distinguish
 the two cases.
+
+## Verify the proxy used for downloads
+
+Check the nginx location for the file link, even if the WebSocket
+location already uses HTTP/1.1. The [nginx proxy default](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_http_version)
+changed in 1.29.7. On older versions set `proxy_http_version 1.1;`
+or provide an exact length. In the reviewer's test a browser accepted
+1 MiB of a 2 MiB response through nginx 1.28 with no size. It
+rejected the same failure with an exact size or through nginx 1.30.
+Verify both the payload and the client's completion signal.
 
 ## Interruption after a claim
 

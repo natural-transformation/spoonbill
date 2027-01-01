@@ -989,6 +989,12 @@ If a GET stops after taking the stream but before the HTTP writer receives
 it, the source can stay open until the server closes the page. This can
 happen on ZIO HTTP when the request is interrupted inside the download route.
 
+If nginx proxies downloads to the standalone server, set
+`proxy_http_version 1.1;` in the download location or supply an exact
+byte count. With HTTP/1.0 upstream and no size, a broken connection
+can look like a complete download. nginx used HTTP/1.0 by default
+https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_http_version[before 1.29.7].
+
 `uploadFile` takes `size: Option[Long]`. Use `Some(byteLength)` when known,
 such as `Some(11L)`, or `None` otherwise. For text, count the encoded bytes.
 An incorrect size can cut through a multibyte character. If a file can grow,
