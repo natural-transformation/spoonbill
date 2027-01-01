@@ -23,7 +23,7 @@ private[spoonbill] final class HttpResponseSource[F[_]: Effect, A](val stream: S
   def prepareFinal[Reply](status: Int)(build: => HttpResponseSource.Delivery[Reply]): Future[Reply] = {
     import HttpResponseSource.Delivery.*
     val prepared = Try {
-      require(status >= 200, "An informational status cannot end an HTTP response")
+      require(status >= 200, s"Expected a final HTTP status of at least 200, got $status")
       build
     }
     prepared match {

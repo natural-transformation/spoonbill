@@ -1075,14 +1075,18 @@ Return a final status from an ordinary HTTP route. A 1xx response
 cannot complete a request, even with zero length. Both adapters reject
 it and cancel the source. They also wait for cleanup if the host refuses
 the response, for example on an unregistered status code. The original
-error reaches the host's error handler. WebSocket upgrades use a separate
-path.
+error reaches the host's error handler only after cleanup finishes.
+If cleanup hangs, the host can return 503 without logging the reason
+for the refusal. WebSocket upgrades use a separate path.
 
 For a 205, Akka HTTP 10.2.9 omits the length on HTTP/1.x.
-Spoonbill sends `Connection: close` so clients can detect the end.
-This does not apply to HEAD as seen by the route or to HTTP/2.
+Spoonbill sends `Connection: close` so clients can detect the end,
+except for HEAD as seen by the route or for HTTP/2.
 With Akka's optional transparent HEAD setting, a HEAD reaches the
-route as a GET. Pekko HTTP can keep the connection for a 205.
+route as a GET. On Akka HTTP, read the request body before answering
+205. Closing while the client is still uploading can reset the
+connection and leave the client without a response.
+Pekko HTTP can keep the connection for a 205.
 
 If the connection ends before the route answers, including during
 server shutdown or after a request timeout, both hosts can discard a

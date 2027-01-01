@@ -71,19 +71,23 @@ abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
   private def request(source: Body, length: Option[Long], reporter: Reporter)(test: InputStream => Unit): Unit =
     request(config(source, length, reporter), "GET")(test)
 
-  // One raw request. No client retry can silently replace a failed pull.
-  private def request(service: SpoonbillServiceConfig[Future, Int, Unit], method: String)(test: InputStream => Unit): Unit = {
+  // One raw connection. No client retry can silently replace a failed pull.
+  private def withSocket(service: SpoonbillServiceConfig[Future, Int, Unit])(test: Socket => Unit): Unit =
     serve(service) { port =>
       val socket = new Socket
       try {
         socket.connect(new InetSocketAddress("127.0.0.1", port), 5000)
         socket.setSoTimeout(5000)
-        val message = s"$method /source HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-        socket.getOutputStream.write(message.getBytes(US_ASCII))
-        test(socket.getInputStream)
+        test(socket)
       } finally socket.close()
     }
-  }
+
+  private def request(service: SpoonbillServiceConfig[Future, Int, Unit], method: String)(test: InputStream => Unit): Unit =
+    withSocket(service) { socket =>
+      val message = s"$method /source HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+      socket.getOutputStream.write(message.getBytes(US_ASCII))
+      test(socket.getInputStream)
+    }
 
   private def checkEmptyResponse(input: InputStream, status: Response.Status): Unit = {
     val parts = new String(input.readAllBytes(), ISO_8859_1).split("\r\n\r\n", 2)
@@ -119,23 +123,39 @@ abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
     }
   }
 
-  // A client asking the server to close can hide a missing response delimiter.
-  "A 205 on a persistent connection" should "have a zero length or close after the headers" in {
+  it should "keep 304 on a HEAD request" in {
     given ExecutionContext = ExecutionContext.global
-    val requests = new AtomicInteger
-    val service = route(new Reports) {
-      if (requests.incrementAndGet() == 1) HttpResponse[Future](Response.Status.ResetContent, responseHeaders)
-      else HttpResponse[Future](Response.Status.Ok, "abc", responseHeaders)
-    }
-    serve(service) { port =>
-      val socket = new Socket
-      try {
-        socket.connect(new InetSocketAddress("127.0.0.1", port), 5000)
-        socket.setSoTimeout(5000)
+    val service = route(new Reports)(HttpResponse[Future](notModified, responseHeaders))
+    request(service, "HEAD")(checkEmptyResponse(_, notModified))
+  }
+
+  // A client asking the server to close can hide a missing response delimiter.
+  for ((code, length, version) <- List(
+    (200, Some(0L), "HTTP/1.1"),
+    (204, None, "HTTP/1.1"),
+    (304, None, "HTTP/1.1"),
+    (205, None, "HTTP/1.1"),
+    (205, Some(3L), "HTTP/1.1"),
+    (205, None, "HTTP/1.0")
+  )) {
+    val framing = if (code == 205) "send length zero or close" else "allow another request"
+    "An empty response on a persistent connection" should s"$framing ($code, length=$length, $version)" in {
+      given ExecutionContext = ExecutionContext.global
+      val status = Response.Status(code, "test")
+      val service = SpoonbillServiceConfig[Future, Int, Unit](
+        stateLoader = StateLoader.default(0),
+        http = {
+          case req if req.pq.mkString == "/next" => HttpResponse.ok[Future]("abc", responseHeaders)
+          case _ if length.isEmpty => HttpResponse[Future](status, responseHeaders)
+          case _ => Future.successful(Response(status, new Body(_ => fail("unexpected pull")), responseHeaders, length))
+        }
+      )
+      withSocket(service) { socket =>
         val input = socket.getInputStream
         // Read exactly the headers. Any stray bytes must surface at EOF or in the next reply.
-        def get(): List[String] = {
-          socket.getOutputStream.write("GET /source HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes(US_ASCII))
+        def get(path: String): List[String] = {
+          val message = s"GET $path $version\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+          socket.getOutputStream.write(message.getBytes(US_ASCII))
           val head = new StringBuilder
           while (!head.endsWith("\r\n\r\n")) {
             val next = input.read()
@@ -145,25 +165,20 @@ abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
           head.result().split("\r\n").toList
         }
 
-        val reset = get()
-        reset.head should startWith("HTTP/1.1 205 ")
-        reset.exists(_.startsWith("Transfer-Encoding:")) shouldBe false
-        reset should contain atLeastOneOf ("Content-Length: 0", "Connection: close")
-        if (reset.contains("Connection: close")) input.read() shouldBe -1
+        val first = get("/source")
+        first.head should startWith(s"HTTP/1.1 $code ")
+        first.exists(_.startsWith("Transfer-Encoding:")) shouldBe false
+        if (code == 205) first should contain atLeastOneOf ("Content-Length: 0", "Connection: close")
+        else first should not contain "Connection: close"
+        if (first.contains("Connection: close")) input.read() shouldBe -1
         else {
-          val next = get()
+          val next = get("/next")
           next.head should startWith("HTTP/1.1 200 ")
           next should contain("Content-Length: 3")
           new String(input.readNBytes(3), US_ASCII) shouldBe "abc"
         }
-      } finally socket.close()
+      }
     }
-  }
-
-  it should "keep 304 on a HEAD request" in {
-    given ExecutionContext = ExecutionContext.global
-    val service = route(new Reports)(HttpResponse[Future](notModified, responseHeaders))
-    request(service, "HEAD")(checkEmptyResponse(_, notModified))
   }
 
   private def checkRefused(code: Int, length: Option[Long], broken: Boolean = false): Unit = {
@@ -188,6 +203,23 @@ abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
   for ((code, length) <- List((299, 0L), (520, 3L), (200, -1L))) {
     it should s"release the source when the host refuses the response ($code, length=$length)" in {
       checkRefused(code, Some(length), broken = true)
+    }
+  }
+
+  it should "reject a status below 200 before building a response and name it after cleanup" in {
+    for (code <- List(42, 199)) withClue(s"status=$code ") {
+      val release = Promise[Unit]()
+      val source = new Body(_ => fail("unexpected pull"), () => release.future)
+      val owner = new HttpResponseSource(source, new Reports)
+      val result = owner.prepareFinal[String](code)(fail("unexpected build"))
+      val pending = !result.isCompleted
+      release.success(())
+      pending shouldBe true
+      val error = await(result.failed)
+      error shouldBe a[IllegalArgumentException]
+      error.getMessage should include(s"at least 200, got $code")
+      source.cancels.get() shouldBe 1
+      source.pulls.get() shouldBe 0
     }
   }
 
@@ -264,13 +296,18 @@ abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
     reports.seen.asScala.toList shouldBe List(failure)
   }
 
-  "A streamed HTTP response" should "send its declared length and exactly the source bytes" in {
-    val source = new Body(n => Future.successful(Option.when(n == 1)(data)))
-    request(source, Some(3L), new Reports) { input =>
-      val wire = new String(input.readAllBytes(), ISO_8859_1)
-      wire.split("\r\n").toList should contain("Content-Length: 3")
-      wire should endWith("\r\n\r\nabc")
-      source.cancels.get() shouldBe 0
+  for (code <- List(200, 404, 500)) {
+    "A streamed HTTP response" should s"send its declared length and exactly the source bytes ($code)" in {
+      val source = new Body(n => Future.successful(Option.when(n == 1)(data)))
+      val status = Response.Status(code, "test")
+      val service = route(new Reports)(Future.successful(Response(status, source, responseHeaders, Some(3L))))
+      request(service, "GET") { input =>
+        val wire = new String(input.readAllBytes(), ISO_8859_1)
+        wire should startWith(s"HTTP/1.1 $code ")
+        wire.split("\r\n").toList should contain("Content-Length: 3")
+        wire should endWith("\r\n\r\nabc")
+        source.cancels.get() shouldBe 0
+      }
     }
   }
 

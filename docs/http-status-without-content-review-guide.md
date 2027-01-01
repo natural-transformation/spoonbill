@@ -38,7 +38,9 @@ with `encodeResponse` and no longer compared equal to the registered status.
   HTTP/1.x, except when the route sees HEAD. The default HEAD path
   keeps its connection. With transparent HEAD enabled, Akka rewrites
   HEAD to GET before the adapter. A request pipelined behind a 205
-  may run on the server without a reply reaching the client.
+  may run on the server without a reply reaching the client. A client
+  still sending a large upload can see a reset instead of the 205.
+  Read the request body before replying.
 * Pekko writes a zero length on an HTTP/1.1 GET. The new persistent
   socket test expects EOF after the headers or a zero length followed
   by a complete second GET on the same connection.
@@ -109,7 +111,9 @@ The dedicated WebSocket upgrade has its own lifecycle.
 
 The construction attempt excludes cleanup itself. A cleanup failure
 cannot run the rejection path again. The default error handler produces
-500. A blocked cleanup can still reach the host timeout.
+500. If cleanup never finishes, the default timeout can send 503 after
+20 seconds without the original failure reaching the host's log or the
+reporter.
 
 All 15 new wire cases failed before this change on both servers. They
 cover 100–103 at three lengths, 299, 520 and a negative length on 200.
@@ -120,3 +124,23 @@ server in the loopback run. The ordinary 205 still completed empty.
 Uncached module runs passed 135 Akka and 144 Pekko tests. Thirteen
 deliberate changes failed their targeted tests, including skipping
 cleanup, swallowing the construction failure or reporting it twice.
+
+## Fourth review on January 1
+
+The shared contract adds seven wire cases and a direct check of refusal.
+
+* After a zero-length 200, a 204 or a 304, read a second GET on the
+  same HTTP/1.1 socket. Verify its status, length and body.
+* Repeat the 205 check with a positive declared length and with an
+  HTTP/1.0 client that requests keep-alive. A close header must lead
+  to EOF. With a zero length and no close, send the next GET.
+* Check the actual payload and length on 404 and 500.
+* Try 42 and 199. Validation must run before construction, wait for
+  cleanup and name the rejected number and the lower bound. Calling
+  every status below 200 informational obscured malformed values.
+
+The focused suites passed 62 cases on Akka and 61 on Pekko. The
+five wire defects from review failed the corresponding cases, including
+the lost error bodies on both hosts. The direct check also detected the
+old message, an early return before cleanup and a lower bound of 104
+on each host.
