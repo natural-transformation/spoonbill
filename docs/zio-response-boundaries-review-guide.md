@@ -387,3 +387,18 @@ Splitting either `owner.modify` into a read and a separate write passed
 the earlier tests. The new test caught both variants on one and four JVM
 processors. Each allowed a complete read and a cancellation of the same
 source. The production implementation passed on both settings.
+
+## Fifth review on January 1
+
+The handover test keeps all 10,000 rounds and allows 180 seconds overall.
+The review saw a correct run hit the old 60-second limit under heavy
+load. The barrier still limits each rendezvous to five seconds.
+
+The [loopback fixture](../interop/zio-http/src/test/scala/spoonbill/zio/http/ZioHttpKeepAliveFixture.scala)
+uses Netty's fast shutdown settings for the test event loops. The server
+still waits up to ten seconds for in-flight requests. Only then do the
+event loops shut down with a 50 ms quiet period and a 250 ms timeout.
+In fresh JVMs with four processors, all 29 lifetime tests passed in
+52.5 seconds before the change and 5.2 seconds afterward.
+The six suites that use this fixture passed all 113 cases with one and
+four JVM processors. All 204 module tests also passed uncached.

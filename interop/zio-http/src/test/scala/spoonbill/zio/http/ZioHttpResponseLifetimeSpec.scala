@@ -138,7 +138,7 @@ final class ZioHttpResponseLifetimeSpec extends AnyFlatSpec with Matchers {
         case (result, pulls, cancels) => fail(s"Round $n got $result with pulls=$pulls, cancels=$cancels")
       }
     }
-    run(rounds.timeoutFail(new AssertionError("Response handover stalled"))(Duration.fromSeconds(60)))
+    run(rounds.timeoutFail(new AssertionError("Response handover stalled"))(Duration.fromSeconds(180)))
   }
 
   for (stopEarly <- List(false, true)) {

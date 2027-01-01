@@ -27,8 +27,9 @@ import spoonbill.state.javaSerialization.*
 import spoonbill.web.{Request as SpoonbillRequest, Response as SpoonbillResponse}
 import spoonbill.web.PathAndQuery.{/, Root}
 import spoonbill.zio.Zio2Effect
-import zio.{Duration, RIO, Runtime, Scope, Task, ZIO}
+import zio.{Duration, RIO, Runtime, Scope, Task, ZIO, ZLayer}
 import zio.http.{Response, Routes, Server}
+import zio.http.netty.NettyConfig
 
 /**
  * Synthetic, in-memory Spoonbill service for connection-level ZIO HTTP tests.
@@ -185,7 +186,12 @@ object ZioHttpKeepAliveFixture {
   ): Task[A] =
     ZIO
       .scoped[Server](routes.flatMap(r => Server.install(r)).flatMap(use))
-      .provide(Server.defaultWith(_.binding("127.0.0.1", 0)))
+      .provide(
+        ZLayer.succeed(Server.Config.default.binding("127.0.0.1", 0)),
+        // Shorten event-loop teardown after the server has waited for in-flight requests.
+        ZLayer.succeed(NettyConfig.defaultWithFastShutdown),
+        Server.customized
+      )
       .timeoutFail(new java.util.concurrent.TimeoutException(s"Scenario exceeded $limit"))(limit)
 
   def authHeaders(extra: (String, String)*): Seq[(String, String)] =
