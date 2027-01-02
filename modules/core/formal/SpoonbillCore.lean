@@ -65,3 +65,4 @@ import SpoonbillCore.Tables.Listener
 import SpoonbillCore.Download
 import SpoonbillCore.ResponseScope
 import SpoonbillCore.Tables.ResponseScope
+import SpoonbillCore.FileOutput

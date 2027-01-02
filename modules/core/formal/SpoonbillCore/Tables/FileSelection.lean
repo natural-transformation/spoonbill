@@ -7,11 +7,14 @@ open FileSelection
 def fileSelection : Array String := Id.run do
   let sizes := [none, some 0, some 1, some 409600, some 9223372036854775807]
   let mut result := #[]
-  for unchanged in [false, true] do
-    for chosen in sizes do
-      for opened in sizes do
-        result := result.push (row ["open", bool unchanged, option toString chosen, option toString opened,
-          bool (accepts unchanged chosen opened)])
+  for (name, key) in [("Same", Key.same), ("Unknown", Key.unknown), ("Different", Key.different)] do
+    for time in [false, true] do
+      for boundary in [false, true] do
+        for chosen in sizes do
+          for current in sizes do
+            for opened in sizes do
+              result := result.push (row ["open", name, bool time, option toString chosen, option toString current,
+                option toString opened, bool boundary, bool (accepts key time chosen current opened boundary)])
   result := result.push (row ["live", option toString (length .live)])
   for limit in [0, 1, 2, 31] do
     for size in [0, 1, 2, 3, 30, 31, 32] do

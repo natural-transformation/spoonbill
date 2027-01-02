@@ -1,6 +1,6 @@
 package spoonbill.effect.io
 
-import java.io.{FileNotFoundException, IOException}
+import java.io.{BufferedReader, FileInputStream, FileNotFoundException, IOException, StringReader}
 import java.net.URI
 import java.nio.file.{FileSystems, Files, Path, StandardCopyOption, StandardOpenOption}
 import java.util.concurrent.CancellationException
@@ -50,15 +50,16 @@ final class FileSelectionSpec extends AnyFunSuite {
     }
   }
 
-  for (change <- Seq("gone", "longer", "shorter", "grown")) {
+  for (change <- Seq("gone", "longer", "shorter", "same size", "rewrite", "truncated")) {
     test(s"both prepared readers fail at opening before any changed bytes escape ($change)") {
       withFile { path =>
         val streams = readers(path).map(await(_))
         change match {
           case "gone" => Files.delete(path)
-          case "grown" => Files.writeString(path, "!", StandardOpenOption.APPEND)
+          case "rewrite" => Files.writeString(path, "a different and longer file")
+          case "truncated" => Files.writeString(path, "a")
           case _ => withFile { other =>
-            Files.writeString(other, if (change == "longer") "replacement" else "new")
+            Files.writeString(other, if (change == "longer") "replacement" else if (change == "same size") "other-file" else "new")
             Files.move(other, path, StandardCopyOption.REPLACE_EXISTING)
           }
         }
@@ -133,6 +134,114 @@ final class FileSelectionSpec extends AnyFunSuite {
       val snapshot = await(FileIO.snapshot[Future](file, 0))
       assert(snapshot.length.contains(0L))
       assert(await(snapshot.stream[Future]().pull()).isEmpty)
+    }
+  }
+
+  for (size <- List(0, 1, 255, 256, 257, 409601)) {
+    test(s"same-file append after preparation is visible from byte zero for an initial $size bytes") {
+      withFile { path =>
+        val before = "a" * size
+        Files.writeString(path, before)
+        val streams = readers(path).map(await(_))
+        val download = await(FileIO.download[Future](path))
+        Files.writeString(path, "b", StandardOpenOption.APPEND)
+        for (stream <- streams :+ download.stream[Future]().map(_.asUtf8String))
+          assert(await(stream.fold("")(_ + _)) == before + "b")
+      }
+    }
+  }
+
+  test("a changed old boundary refuses a larger rewrite even when its first bytes survive") {
+    withFile { path =>
+      val prefix = "p" * 999
+      Files.writeString(path, prefix + "old")
+      val source = await(FileIO.readBytes[Future, Bytes](path))
+      Files.writeString(path, prefix + "new header")
+      assert(await(source.pull().failed).isInstanceOf[StreamOpeningException])
+    }
+  }
+
+  for (failRead <- List(false, true)) {
+    test(s"the file closes on the terminal read without external cancellation (failure=$failRead)") {
+      withFile { path =>
+        val handle = scala.concurrent.Promise[FileInputStream]()
+        val error = new IOException("read failed")
+        val stream = FileSelection.prepare(path).stream[Future, Int] { input =>
+          handle.success(input)
+          () => if (failRead) throw error else None
+        }
+        if (failRead) assert(await(stream.pull().failed) eq error)
+        else assert(await(stream.pull()).isEmpty)
+        assert(!await(handle.future).getChannel.isOpen)
+      }
+    }
+  }
+
+  test("a later read failure cannot discard the lines already buffered") {
+    withFile { path =>
+      Using.resource(new FileInputStream(path.toFile)) { input =>
+        val failure = new IOException("input failed")
+        val reader = new BufferedReader(new StringReader("first\nsecond\n")) {
+          override def ready(): Boolean = true
+          override def readLine(): String = Option(super.readLine()).getOrElse(throw failure)
+        }
+        val lines = new FileLines[Future](input, reader, regular = true)
+        assert(await(lines.pull()).contains("first"))
+        assert(!input.getChannel.isOpen)
+        assert(await(lines.pull()).contains("second"))
+        assert(await(lines.pull().failed) eq failure)
+      }
+    }
+  }
+
+  test("a cancel wins over a line held in read-ahead") {
+    withFile { path =>
+      val lines = await(FileIO.readLines[Future](path))
+      assert(await(lines.pull()).contains("alpha"))
+      await(lines.cancel())
+      assert(await(lines.pull().failed).isInstanceOf[CancellationException])
+    }
+  }
+
+  test("a device reader never waits for a second line to return its first") {
+    withFile { path =>
+      Using.resource(new FileInputStream(path.toFile)) { input =>
+        val reader = new BufferedReader(new StringReader("ready\n")) {
+          override def readLine(): String = Option(super.readLine()).getOrElse(fail("unexpected read ahead"))
+        }
+        val lines = new FileLines[Future](input, reader, regular = false)
+        assert(await(lines.pull()).contains("ready"))
+        assert(input.getChannel.isOpen)
+        await(lines.cancel())
+        assert(!input.getChannel.isOpen)
+      }
+    }
+  }
+
+  test("a log can grow after the last available line and before the next pull") {
+    withFile { path =>
+      Files.writeString(path, "first\n")
+      val stream = await(FileIO.readLines[Future](path))
+      assert(await(stream.pull()).contains("first"))
+      Files.writeString(path, "second\n", StandardOpenOption.APPEND)
+      assert(await(stream.pull()).contains("second"))
+      assert(await(stream.pull()).isEmpty)
+    }
+  }
+
+  test("preparation refuses unreadable paths on systems enforcing POSIX permissions") {
+    withFile { path =>
+      import java.nio.file.attribute.PosixFilePermissions
+      if (Files.getFileStore(path).supportsFileAttributeView("posix")) {
+        val original = Files.getPosixFilePermissions(path)
+        try {
+          Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("---------"))
+          if (!Files.isReadable(path)) readers(path).foreach { result =>
+            val error = await(result.failed)
+            assert(error.isInstanceOf[FileNotFoundException] && error.getMessage.contains("Permission denied"))
+          }
+        } finally Files.setPosixFilePermissions(path, original)
+      }
     }
   }
 }

@@ -8,18 +8,44 @@ Only the bytes actually retained by the application determine an exact size.
 
 namespace SpoonbillCore.FileSelection
 
-/-- A changed attribute or changed size of an opened regular file refuses
-the handoff. A device need not have a meaningful channel size. -/
-def accepts (unchanged : Bool) (chosen opened : Option Nat) : Bool :=
-  unchanged && decide (chosen = opened)
+inductive Key where
+  | same | unknown | different
+  deriving DecidableEq
 
-theorem accepts_iff (unchanged : Bool) (chosen opened : Option Nat) :
-    accepts unchanged chosen opened = true ↔ unchanged = true ∧ chosen = opened := by
+/-- Only observations are compared. A bounded sample at the old end of
+the file can detect a rewrite but cannot certify the entire prefix.
+The path is observed again before measuring the opened handle. -/
+def accepts (key : Key) (sameTime : Bool) (chosen current opened : Option Nat)
+    (boundary : Bool) : Bool :=
+  match chosen, current, opened with
+  | none, none, none => decide (key = .same ∨ (key = .unknown ∧ sameTime = true))
+  | some old, some now, some seen =>
+    decide (key ≠ .different ∧ boundary = true ∧ old ≤ now ∧ now ≤ seen ∧
+      ((old = seen ∧ sameTime = true) ∨ (key = .same ∧ old < seen)))
+  | _, _, _ => false
+
+theorem accepts_iff (key : Key) (time boundary : Bool) (old now seen : Nat) :
+    accepts key time (some old) (some now) (some seen) boundary = true ↔
+      (key ≠ .different ∧ boundary = true ∧ old = now ∧ now = seen ∧ time = true) ∨
+      (key = .same ∧ boundary = true ∧ old ≤ now ∧ now ≤ seen ∧ old < seen) := by
+  cases key <;> cases time <;> cases boundary <;> simp [accepts] <;> omega
+
+theorem replacement (time boundary : Bool) (old now seen : Option Nat) :
+    accepts .different time old now seen boundary = false := by
+  cases old <;> cases now <;> cases seen <;> simp [accepts]
+
+theorem growing (key : Key) (time boundary : Bool) (old now seen : Nat)
+    (later : old < seen) :
+    accepts key time (some old) (some now) (some seen) boundary = true ↔
+      key = .same ∧ boundary = true ∧ old ≤ now ∧ now ≤ seen := by
+  rw [accepts_iff]
+  have h : ¬(old = now ∧ now = seen ∧ time = true) := by omega
+  simp [h, later]
+
+theorem device (key : Key) (time boundary : Bool) :
+    accepts key time none none none boundary = true ↔
+      key = .same ∨ (key = .unknown ∧ time = true) := by
   simp [accepts]
-
-theorem changed_size (unchanged : Bool) (before after : Nat) (changed : before ≠ after) :
-    accepts unchanged (some before) (some after) = false := by
-  simp [accepts, changed]
 
 inductive Download where
   | live

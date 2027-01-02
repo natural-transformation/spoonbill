@@ -7,7 +7,7 @@ open SpoonbillCore
 def main (args : List String) : IO Unit := do
   let [directory] := args | throw (IO.userError "expected one output directory")
   IO.FS.createDirAll directory
-  for (name, rows) in [("file-selection", Tables.fileSelection), ("acquisition", Acquisition.rows),
+  for (name, rows) in [("file-selection", Tables.fileSelection ++ FileOutput.rows), ("acquisition", Acquisition.rows),
       ("commitment", Commitment.rows), ("connection", Connection.rows), ("listener", Tables.listener),
       ("download", Download.rows), ("response-scope", ResponseScope.rows)] do
     if rows.isEmpty then throw (IO.userError s!"empty table: {name}")

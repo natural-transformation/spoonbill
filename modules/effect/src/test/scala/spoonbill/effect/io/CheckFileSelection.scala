@@ -17,13 +17,19 @@ object CheckFileSelection {
 
   def main(args: Array[String]): Unit = {
     val rows = Files.readAllLines(Path.of(args(0))).asScala
-    require(rows.size == 79 && rows.distinct.size == rows.size)
+    require(rows.size == 1559 && rows.distinct.size == rows.size)
     val file = Files.createTempFile("selection", ".bin")
     try rows.foreach { line =>
       val cells = line.split("\t").toList
       val answer = cells.init match {
-        case List("open", same, chosen, opened) =>
-          FileSelection.accepts(same.toBoolean, size(chosen), size(opened)).toString
+        case List("open", key, time, chosen, current, opened, boundary) =>
+          FileSelection.accepts(FileSelection.Key.valueOf(key), time.toBoolean, size(chosen), size(current),
+            size(opened), boundary.toBoolean).toString
+        case List("output", state, event, next) =>
+          import FileOutputMachine.*
+          val (after, action) = step(State.valueOf(state), Event.valueOf(event))
+          require(after.toString == next, line)
+          action.toString
         case List("live") => render(await(FileIO.download[Future](file)).length)
         case List("capture", limit, count) =>
           val bytes = Array.fill[Byte](count.toInt)(42)
