@@ -8,6 +8,24 @@ final class ServerResponseScopeSpec extends AnyFunSuite {
   private def run[A](program: zio.UIO[A]): A =
     Unsafe.unsafe(implicit u => Runtime.default.unsafe.run(program).getOrThrowFiberFailure())
 
+  test("joining a fiber from another request preserves the joining request") {
+    val mine, other = new ServerResponseScope
+    val (inChild, afterJoin) = run {
+      for {
+        // Let the child complete before its creator exits. Otherwise the
+        // parent can interrupt the child before the foreign join even runs.
+        child <- ServerResponseScope.current.locally(Some(other)) {
+          ServerResponseScope.get.fork.flatMap(fiber => fiber.await.as(fiber))
+        }.fork.flatMap(_.join)
+        result <- ServerResponseScope.current.locally(Some(mine)) {
+          child.join.zip(ServerResponseScope.get)
+        }.fork.flatMap(_.join)
+      } yield result
+    }
+    assert(inChild.exists(_ eq other))
+    assert(afterJoin.exists(_ eq mine))
+  }
+
   test("end detaches the releases before running them and reports defects after the last release") {
     val request = new ServerResponseScope
     val error = new IllegalStateException("middle release")

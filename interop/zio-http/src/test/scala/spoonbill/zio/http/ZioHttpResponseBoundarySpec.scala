@@ -70,6 +70,29 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
     ResponseBoundary.metadata(List("Transfer-Encoding" -> " Chunked "), None).length shouldBe None
   }
 
+  it should "suppress both a 205 with a declared size and a zero-length 200" in {
+    ResponseBoundary.Metadata(Nil, Some(4L)).delivery(205, head = false) shouldBe ResponseBoundary.Delivery.Empty
+    ResponseBoundary.Metadata(Nil, Some(0L)).delivery(200, head = false) shouldBe ResponseBoundary.Delivery.Empty
+  }
+
+  "A fixed-length response" should "preserve a held final piece when the producer reuses its array at EOF" in {
+    val shared = "abc".getBytes(US_ASCII)
+    val pulls = new AtomicInteger
+    val source = new Stream[AppTask, Bytes] {
+      def pull(): AppTask[Option[Bytes]] = ZIO.succeed {
+        if (pulls.getAndIncrement() == 0) Some(Bytes.wrap(shared))
+        else {
+          java.util.Arrays.fill(shared, 'z'.toByte)
+          None
+        }
+      }
+      def cancel(): AppTask[Unit] = ZIO.unit
+    }
+    val out = run(ResponseBoundary.bytes(source, Some(3L), ZIO.unit, _ => ZIO.unit).runCollect)
+    new String(out.toArray, US_ASCII) shouldBe "abc"
+    pulls.get() shouldBe 2
+  }
+
   for ((code, length, expected) <- List(
     (304, Some(4L), Some("4")), (304, None, None), (204, Some(4L), None), (205, Some(4L), Some("0"))
   )) {

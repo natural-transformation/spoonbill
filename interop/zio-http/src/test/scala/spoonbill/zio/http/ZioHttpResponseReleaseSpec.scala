@@ -14,7 +14,7 @@ import spoonbill.server.HttpResponse
 import spoonbill.web.PathAndQuery.{/, Root}
 import spoonbill.web.Response as SpoonbillResponse
 import zio.{Duration, Promise, Task, Unsafe, ZIO}
-import zio.http.{Path, Request, URL}
+import zio.http.{Handler, Path, Request, Response, Routes, URL}
 
 final class ZioHttpResponseReleaseSpec extends AnyFlatSpec with Matchers {
   import ZioHttpKeepAliveFixture.*
@@ -93,6 +93,79 @@ final class ZioHttpResponseReleaseSpec extends AnyFlatSpec with Matchers {
       health.text shouldBe "ok"
       pulls.get() shouldBe 2
       file.closes.get() shouldBe 1
+    }
+  }
+
+  "A disconnected client" should "release a source blocked on the next pull before the server stops" in {
+    val waiting = new CountDownLatch(1)
+    val file = new ResponseFile
+    val source = new Stream[AppTask, Bytes] {
+      private val pulls = new AtomicInteger
+      def pull(): AppTask[Option[Bytes]] = ZIO.suspendSucceed {
+        if (pulls.getAndIncrement() == 0) ZIO.some(Bytes.wrap(("x" * 8192).getBytes(US_ASCII)))
+        else ZIO.succeed(waiting.countDown()) *> ZIO.never
+      }
+      def cancel(): AppTask[Unit] = ZIO.succeed(file.close())
+    }
+    run(withServer(routes(download(ZIO.succeed(source), None))) { port =>
+      ZIO.attemptBlocking {
+        val socket = new Socket()
+        try {
+          socket.connect(new InetSocketAddress("127.0.0.1", port), 3000)
+          socket.setSoTimeout(5000)
+          socket.getOutputStream.write("GET /report HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes(US_ASCII))
+          new String(socket.getInputStream.readNBytes(4096), US_ASCII) should include("x" * 1024)
+          assert(waiting.await(5, TimeUnit.SECONDS))
+          socket.setSoLinger(true, 0)
+        } finally socket.close()
+      } *> file.awaitRelease
+    })
+    file.closes.get() shouldBe 1
+  }
+
+  for (blockUntilReply <- List(false, true)) {
+    "A handler reading its own failed response" should
+      s"return the permit for retry before request end (cleanup waits for reply=$blockUntilReply)" in {
+      val cancels = new AtomicInteger
+      val primary = new java.io.IOException("reader")
+      val program = for {
+        permit <- Promise.make[Nothing, Unit]
+        clientDone <- Promise.make[Nothing, Unit]
+        finished <- Promise.make[Nothing, Unit]
+        atEnd <- Promise.make[Nothing, Boolean]
+        source = new Stream[AppTask, Bytes] {
+          def pull(): AppTask[Option[Bytes]] = ZIO.fail(primary)
+          def cancel(): AppTask[Unit] =
+            ZIO.succeed(cancels.incrementAndGet()) *> permit.succeed(()) *>
+              ZIO.when(blockUntilReply)(clientDone.await) *> finished.succeed(()).unit
+        }
+        // Middleware consumes the failed body. Its fallback needs the same
+        // permit, while the rest of the cleanup may need the reply first.
+        app = routes(download(ZIO.succeed(source), None)).map { underlying =>
+          val inner = underlying.toHandler
+          Routes.singleton(Handler.scoped[Any](Handler.fromFunctionZIO[(Path, Request)] { case (_, req) =>
+            ZIO.addFinalizer(finished.isDone.flatMap(atEnd.succeed(_))) *>
+              inner.runZIO(req).flatMap(_.body.asStream.runDrain.either).flatMap {
+                case Left(e) if e eq primary =>
+                  permit.await.timeout(Duration.fromSeconds(2)).map {
+                    case Some(_) => Response.text("retried")
+                    case None    => Response.text("permit still held")
+                  }
+                case _ => ZIO.succeed(Response.text("lost original error"))
+              }
+          }))
+        }
+        reply <- withServer(app) { port =>
+          for {
+            socket <- RawHttpConnection.open(port, timeoutMillis = 5000)
+            response <- socket.exchange("GET", "/report").ensuring(clientDone.succeed(()))
+            wasReleased <- atEnd.await.timeoutFail(new TimeoutException("request did not finish"))(Duration.fromSeconds(3))
+            _ <- ZIO.succeed(assert(wasReleased, "the request must join the owed cleanup before finalization"))
+          } yield response
+        }
+      } yield reply
+      run(program).text shouldBe "retried"
+      cancels.get() shouldBe 1
     }
   }
 
