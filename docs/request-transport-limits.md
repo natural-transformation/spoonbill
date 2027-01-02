@@ -58,15 +58,27 @@ choose a positive finite cap. Outgoing messages are not limited by ingress caps.
 
 `spoonbill-zio-http-runtime` derives from `dev.zio:zio-http_3:3.11.6`. The managed
 build verifies SHA-256 hashes for the upstream binary, sources, POM, and original
-handler source. It compiles the patched handler and packages the original classes
-with the replaced handler's entire class/TASTy family removed. Runtime consumers
-receive one derived jar, not two competing implementations. Source publication
-includes unchanged upstream sources plus the patch. Apache-2.0 license and
+sources for four replacements. It compiles `WebSocketAppHandler`,
+`NettyResponseEncoder`, `ServerChannelInitializer` and `ServerInboundHandler`.
+The derived jar excludes the original class and TASTy families for all four.
+Source publication includes unchanged upstream sources plus the patches.
+Apache-2.0 license and
 attribution, upstream version, POM, dependency scopes, and native classifiers are
 preserved. The two direct `dev.zio:zio_3` and `dev.zio:zio-streams_3` dependencies
 are explicitly upgraded to 2.1.27; the manifest and packaging checker record this
 reviewed override without changing the original POM hash. Updating upstream
-requires reviewing the source patch and hashes.
+requires reviewing the source patches and hashes.
+
+The three server patches affect all routes sharing this runtime. Streamed
+HEAD and 304 responses skip the body writer and the terminating chunk. A
+failed writer keeps further reads paused until close. The Netty driver
+installs a `ServerResponseScope` on the handler fiber. Forks inherit
+the request and a join keeps the joining fiber's request. Providing a
+different environment leaves it intact. The driver restores the previous
+fiber value before the write, then ends the request before closing its
+ZIO scope. This lets the adapter release a body that middleware discarded.
+A direct caller outside a live request owns its own unread bodies.
+See the [ownership and framing checks](zio-response-boundaries-review-guide.md).
 
 The patched handler admits events on the channel's serialized Netty event loop.
 It checks queue size before `frameFromNetty` copies or converts the payload.
@@ -117,10 +129,11 @@ or a partial application command delivered. The adapter also rejects nonfinal
 frames defensively at its application boundary. Other adapters support bounded
 fragmentation.
 
-The ZIO service checks the runtime at startup and rejects an unpatched handler or
-duplicate handler resources. If another dependency brings `dev.zio:zio-http`,
-exclude that original artifact and retain the derived runtime; do not depend on
-classpath ordering. The derived runtime's bounded event admission also applies to
+The ZIO service checks the runtime at startup and rejects an unpatched handler,
+duplicate handler resources or an older runtime missing the fiber-local
+`ServerResponseScope` companion, including the earlier environment-based build.
+If another dependency brings `dev.zio:zio-http`, exclude that original artifact
+and retain the matching derived runtime. Bounded event admission also applies to
 ZIO HTTP client sockets; server-only wire fragmentation/deadline policy does not.
 
 ## Official integration evidence (22 October 2026)

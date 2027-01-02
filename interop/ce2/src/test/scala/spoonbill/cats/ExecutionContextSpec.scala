@@ -1,9 +1,11 @@
 package spoonbill.cats
 
 import cats.effect.IO
+import java.io.ByteArrayInputStream
 import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.flatspec.AnyFlatSpec
 import scala.concurrent.ExecutionContext
+import spoonbill.effect.io.JavaIO
 
 class ExecutionContextSpec extends AnyFlatSpec {
   // A new host may wrap the same pool. Only the current wrapper can tell
@@ -30,5 +32,14 @@ class ExecutionContextSpec extends AnyFlatSpec {
     IOEffect.start(IO.unit)(next).flatMap(_.join()).unsafeRunSync()
     assert(next.submitted.get() > afterFork)
     assert(old.submitted.get() == before)
+  }
+
+  it should "submit a new blocking read each time a pull runs" in {
+    val input = new ByteArrayInputStream(Array[Byte](1, 2))
+    val stream = JavaIO.fromInputStream[IO, Array[Byte]](input, 1).unsafeRunSync()
+    val pull = stream.pull()
+    assert(pull.unsafeRunSync().map(_.toList) == Some(List(1)))
+    assert(pull.unsafeRunSync().map(_.toList) == Some(List(2)))
+    assert(pull.unsafeRunSync().isEmpty)
   }
 }

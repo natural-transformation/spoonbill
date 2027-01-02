@@ -123,23 +123,23 @@ private[spoonbill] final class PostService[F[_]: Effect](
   }
 
   def downloadFile(qsid: Qsid, descriptor: String, request: HttpRequest[F]): F[HttpResponse[F]] =
-    transfer(qsid, request) { (page, frontend, _) =>
-      frontend.resolveFileDownload(descriptor).flatMap { selected =>
-        live(page) {
-          selected match {
-            case Some(DownloadFileMeta(stream, maybeLength, mimeType)) =>
-              val headers =
-                (Headers.ContentType -> mimeType) ::
-                  ("Accept-Ranges"   -> "none") :: Nil
-              // HEAD borrows metadata only. An adapter may cancel a suppressed
-              // body, which would otherwise retire the one-shot download.
-              val body = if (request.method == Request.Method.Head) Stream.empty[F, Bytes] else stream
-              val response = Response(Response.Status.Ok, body, headers, maybeLength)
-              Effect[F].pure(response)
-            case None => commonService.notFoundResponseF
+    request.method match {
+      case Request.Method.Get | Request.Method.Head =>
+        transfer(qsid, request) { (page, frontend, _) =>
+          live(page) {
+            val selected = if (request.method == Request.Method.Head) frontend.describeFileDownload(descriptor)
+                           else frontend.resolveFileDownload(descriptor)
+            Effect.bookkeeping(Effect[F]).flatMap(selected) {
+              case Some(DownloadFileMeta(stream, maybeLength, mimeType)) =>
+                val headers = (Headers.ContentType -> mimeType) :: ("Accept-Ranges" -> "none") :: Nil
+                Effect[F].pure(Response(Response.Status.Ok, stream, headers, maybeLength))
+              case None => commonService.notFoundResponseF
+            }
           }
         }
-      }
+      case _ =>
+        Effect[F].delayAsync(request.body.cancel()).recover { case NonFatal(_) => () }
+          .flatMap(_ => commonService.notFoundResponseF)
     }
 
   def uploadFile(qsid: Qsid, descriptor: String, request: HttpRequest[F]): F[HttpResponse[F]] =

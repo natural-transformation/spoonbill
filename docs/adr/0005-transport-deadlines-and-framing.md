@@ -105,6 +105,45 @@ At the download route a HEAD request only borrows metadata. It receives
 an empty response stream so cleanup cannot retire a file that a later GET
 will consume. See the [wire and browser tests](../standalone-download-review-guide.md).
 
+### ZIO HTTP response boundaries
+
+The [ZIO HTTP adapter](../zio-response-boundaries-review-guide.md) owns
+the source after the handler returns. The delivery decision separates
+empty responses, representation metadata and streams. HEAD and 304
+may describe the length of a GET. A 1xx, 204 or 205 sends no content.
+See [RFC 9110 §8.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6)
+and [§15.3.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.6).
+For all these responses and a declared zero length, the adapter cancels
+the source before returning. A cleanup failure is reported and returns 500.
+
+Only a live server request can withdraw an unread body. The Netty
+driver installs [ServerResponseScope](../../interop/zio-http-runtime/src/main/scala/zio/http/netty/server/ServerResponseScope.scala)
+on the handler fiber. A fork inherits that request. A join keeps the
+joining fiber's request. The application environment can be replaced
+or copied from another request, so its ZIO scope cannot identify the
+owner. A direct caller outside a live request retains responsibility
+for an unread body however its own scope ends.
+
+The driver restores the previous fiber value before writing. It ends
+the request after the write and before closing the request's ZIO scope.
+The end atomically detaches the registered releases, including any for
+bodies that middleware replaced. Each body's own state decides whether
+withdrawal or the first reader wins. A claimed body stays with the reader.
+
+The body counts emitted bytes and aborts a fixed-length response on a mismatch.
+This keeps a surplus out of the next message on a persistent connection.
+The response stream keeps the release obligation through a successful
+partial read. Only its own EOF discharges that obligation without cancel.
+The server resumes reads for the next request only after the current
+response writer succeeds. A failure leaves reads paused until close.
+
+The derived runtime marks streamed HEAD and 304 responses on every route.
+Netty's keep-alive handler sees the representation's framing. The wire
+encoder then omits chunked coding and the terminating chunk. A HEAD
+response of unknown size can keep the connection open without inventing
+a zero representation length. The request decoder used for WebSocket
+upgrade remains in place.
+
 ### Keep checked framing authoritative and storage compact
 
 [ChunkedBodyDecoder](../../modules/http/src/main/scala/spoonbill/http/protocol/ChunkedBodyDecoder.scala)

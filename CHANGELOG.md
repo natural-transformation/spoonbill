@@ -10,6 +10,15 @@
 
 ### Fixes
 
+- **Java inputs could silently lose bytes.** `JavaIO.fromInputStream` and
+  `FileIO.readBytes` wait for data, return short reads immediately and
+  end only at EOF. Future, Cats Effect 2 and Monix use dedicated reader
+  threads with the submitting caller's context class loader. Future and
+  Cats Effect 2 continuations can run on a reader thread. Cats Effect 3
+  and ZIO use their own blocking pools. A missing codec or stack overflow
+  while reading or closing now produces an `IOException` with its cause.
+  A nonpositive chunk size throws immediately. See the
+  [input tests and limits](docs/java-input-review-guide.md).
 - **A throwing Future hook could block later sign-in checks.** A
   continuation check can still reject the application operation.
   The browser coordinator now releases the granted turn and wakes
@@ -41,6 +50,12 @@
   On Cats Effect 2 and Monix, registration continues even after a caller
   leaves or accepts an early reply. Keep registration bounded, including
   the factory in `AsyncTable.getFill`. See the [registration guide](docs/zio-promise-registration-review-guide.md).
+- **Blocking work could start before a task ran.** Cats Effect 2 and
+  Monix now submit `Effect.blocking` work once per execution. Running
+  the same task again repeats the operation, including its side effects.
+  Running a task returned by `JdbcTransactionExecutor.transact` twice
+  can therefore commit two transactions. The operation protocol's
+  internal `transactOnce` guard still rejects a second execution.
 - **A late Monix reply could make an async table update throw.** If
   `promiseF` registration fails first, a later reply now leaves that failure
   intact and lets the caller of `AsyncTable.put` or `remove` finish normally.
@@ -97,6 +112,17 @@
   original error once. A subscriber that joins before the read fails
   still receives the error directly.
   See the [failure cases](docs/hub-failure-review-guide.md).
+- **Repeated requests for a download could silently split the file.**
+  The first authorized GET now takes the stream offered by `uploadFile`.
+  HEAD reads metadata. Repeated GETs receive 404 while the page is live
+  and 410 once it is gone. Other methods receive 404.
+  To retry, offer a fresh stream. A source failure ends only its download,
+  preserving the page and unsaved input.
+- **A browser could show a partial download as complete.** Closing the
+  page now aborts a running download even without a declared size. Akka
+  HTTP and Pekko HTTP can log this as an error. `DownloadCanceled` omits
+  the stack trace by default. Closing during a pending page check can still
+  log `SessionAccessDenied` with a trace. See the [download checks](docs/download-ownership-review-guide.md).
 - **A click could run the handler of a removed component.** When a render
   removed a child component and put an ordinary element in its place, a click
   on that element could run the removed component's handler until the next render.
@@ -120,6 +146,8 @@
   a callback behind. After many frames, a lost connection could overflow the
   server's stack. The page could then freeze until it reloaded, losing its
   state. The stream now releases each callback as it goes.
+- **Formatting empty bytes could throw.** `Bytes.empty.asHexString` now
+  returns the empty string and `Bytes.empty.toString` returns `Bytes()`.
 - **A large upload could finish on disk and leave the caller waiting.**
   `FileIO.write` now completes or reports the error after long streams of
   chunks with the built-in `Future` effect and wrappers that delegate
@@ -139,6 +167,33 @@
   returned effect is single-use. Rerunning it fails before opening the file.
   To restart a transfer, wait for the previous writer to finish and supply
   a fresh stream. See the [retry examples](docs/file-write-review-guide.md#retry-a-transfer).
+- **ZIO HTTP now cancels a running response stream on failure or interruption.**
+  This releases the source when a client disconnects mid-download.
+  Custom sources should accept cancellation after a failed pull.
+  See the [cancellation contract](docs/zio-http-response-review-guide.md#limits).
+- **ZIO HTTP could send extra bytes before the next response.** The
+  adapter releases unused HEAD, 1xx, 204, 205, 304 and zero-length
+  sources without pulling. It waits for cleanup and reports a failure
+  with HTTP 500. The derived runtime skips the body writer for streamed
+  HEAD and 304 responses on all routes, including application routes.
+  A length mismatch closes the connection after at most the declared
+  bytes. At the end of a write the standard server withdraws unread
+  bodies registered by the handler and its children, even if middleware
+  replaces the response or the environment. Direct callers and workers
+  running after their request ends must release bodies they abandon.
+  Start shared workers with the application. When a handler starts
+  a worker, the end of that request can cut off a response the worker
+  prepared for another client.
+  A streamed response can be consumed only once. A successful partial
+  read releases the input. A failed write keeps request reads paused
+  until the connection closes.
+  See the [response boundaries and limits](docs/zio-response-boundaries-review-guide.md).
+- **ZIO HTTP can return 500 for previously accepted response metadata.**
+  The adapter reports invalid status codes, malformed field names and
+  control characters in values. It rejects invalid or duplicate
+  `Content-Length`, disagreement with the typed size, transfer coding
+  alongside a size and any transfer coding except a single `chunked`.
+  The diagnostic identifies the rule and can omit the offending field.
 
 ## 16.0.0 — 2026-12-26
 
