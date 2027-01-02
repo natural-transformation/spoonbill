@@ -1,6 +1,6 @@
 # Formal verification of the pure core
 
-This directory holds Lean 4 models of the decisions in `modules/core`, and
+This directory holds Lean 4 models of decisions in `modules/core` and the response lifetime, and
 machine-checked proofs of their invariants. A second check compares the Scala
 code with the models, so that the theorems say something about the code that
 ships.
@@ -27,6 +27,10 @@ The script does four things and fails if any of them fails.
 4. **Scala against the models.** `Tables.lean` prints what each model decides
    for a finite set of inputs. `CheckCoreModels` (in the core's test sources)
    calls the Scala code with the same inputs and compares every answer.
+   `LifetimeTables.lean` feeds the same check in the owning modules for
+   files, acquisition, commitment, connections, listeners, downloads and the ZIO response scope. These
+   tables live under `target/core-formal/lifetime`. No dependency from
+   the pure core to a runtime or an HTTP adapter is needed.
 
 ## What a theorem here means
 
@@ -43,7 +47,7 @@ every way a reference can be missing. They also call each constructor that
 Scala marks private the way Java code can call it, through the case-class
 mirror or by reflection.
 
-Two things hold of every table, and a
+Two things hold of every original core table, and a
 [probe](../../../misc/core-formal-probes/README.md) checks them on the printed
 rows. Every value of an input stands beside a second one: two rows differ in
 that value alone, and the model answers them differently. So code that
@@ -83,6 +87,14 @@ here.
 | [BrowserPolicy](SpoonbillCore/BrowserPolicy.lean) | [CookieName.scala](../src/main/scala/spoonbill/core/auth/CookieName.scala), [OriginRelativePath.scala](../src/main/scala/spoonbill/core/auth/OriginRelativePath.scala), `BrowserProviderScope` in [BrowserConfiguration.scala](../src/main/scala/spoonbill/core/auth/BrowserConfiguration.scala), `validToken` of [BrowserPolicy.scala](../src/main/scala/spoonbill/core/auth/BrowserPolicy.scala), the names of [SensitivePresentation.scala](../src/main/scala/spoonbill/core/sensitive/SensitivePresentation.scala) | `browser-policy` |
 | [BrowserPolicy/Configuration](SpoonbillCore/BrowserPolicy/Configuration.lean) | [BrowserPolicy.scala](../src/main/scala/spoonbill/core/auth/BrowserPolicy.scala), `BrowserConfiguration` in [BrowserConfiguration.scala](../src/main/scala/spoonbill/core/auth/BrowserConfiguration.scala) | `browser-configuration` |
 | [SensitivePresentation](SpoonbillCore/SensitivePresentation.lean) | [SensitivePresentation.scala](../src/main/scala/spoonbill/core/sensitive/SensitivePresentation.scala) | `sensitive-presentation` |
+| [File selection](SpoonbillCore/FileSelection.lean) | [FileSelection.scala](../../effect/src/main/scala/spoonbill/effect/io/FileSelection.scala), [FileIO.scala](../../effect/src/main/scala/spoonbill/effect/io/FileIO.scala) | `file-selection` |
+| [Acquisition](SpoonbillCore/Acquisition.lean) | [AcquisitionMachine.scala](../../effect/src/main/scala/spoonbill/effect/AcquisitionMachine.scala) | `acquisition` |
+| [Commitment](SpoonbillCore/Commitment.lean) | [ExactLength.scala](../../effect/src/main/scala/spoonbill/effect/io/ExactLength.scala), [ResponseCommitment.scala](../../web/src/main/scala/spoonbill/web/ResponseCommitment.scala) | `commitment` |
+| [Connection](SpoonbillCore/Connection.lean) | [HttpConnection.scala](../../spoonbill/src/main/scala/spoonbill/server/internal/services/HttpConnection.scala) | `connection` |
+| [Listener](SpoonbillCore/Listener.lean) | [ListenerMachine.scala](../../spoonbill/src/main/scala/spoonbill/server/internal/services/ListenerMachine.scala) | `listener` |
+| [Download](SpoonbillCore/Download.lean) | [DownloadMachine.scala](../../spoonbill/src/main/scala/spoonbill/internal/DownloadMachine.scala) and [DownloadHandoff.scala](../../spoonbill/src/main/scala/spoonbill/internal/DownloadHandoff.scala) | `download` |
+| [Response scope](SpoonbillCore/ResponseScope.lean) | [ServerResponseScope.scala](../../../interop/zio-http-runtime/src/main/scala/zio/http/netty/server/ServerResponseScope.scala) | `response-scope` |
+| [Handoffs](SpoonbillCore/Lifetime.lean) | Corollaries of the preceding four decisions | Uses the same four tables |
 
 ## The invariants
 
@@ -267,7 +279,45 @@ exists.
 | O1 | Both decisions require the same positive generation, a nonnegative store time and a positive deadline. A stale generation can neither claim nor expire a page. | `StorageFence.claim_iff`, `StorageFence.expire_iff`, `StorageFence.stale_generation` |
 | O2 | At one store time, an eligible fresh page admits exactly one decision. Claim succeeds before the deadline. Expiry succeeds at the deadline and stays possible at every later time while the row remains fresh and unchanged. | `StorageFence.claim_iff`, `StorageFence.expire_iff`, `StorageFence.exclusive`, `StorageFence.exhaustive`, `StorageFence.at_deadline`, `StorageFence.expiry_persists` |
 
+### P. File selection and first pull
+
+| Id | Invariant | Theorems |
+| --- | --- | --- |
+| P1 | Any observed metadata or regular file size change refuses the opening. | `FileSelection.accepts_iff`, `FileSelection.changed_size` |
+| P2 | Capture succeeds exactly within its budget. Only retained bytes supply a length. Later path contents cannot change those bytes. | `FileSelection.capture_iff`, `FileSelection.exact_iff`, `FileSelection.exact_is_stable` |
+| P3 | First pull starts one recipe at most. Only cancellation claims release, including a late acquisition. | `Acquisition.start_iff`, `Acquisition.release_iff`, `Acquisition.at_most_once`, `Acquisition.late_acquisition` |
+| P4 | Only a held source publishes a read. No publication after cancellation. Opening failure reaches the initiating pull. | `Acquisition.deliver_iff`, `Acquisition.after_cancel`, `Acquisition.refused` |
+| P5 | Cancellation waits during opening and release. A completed release result is permanent. | `Acquisition.wait_for_release`, `Acquisition.replay_release` |
+
+### Q. Response commitment and shutdown
+
+| Id | Invariant | Theorems |
+| --- | --- | --- |
+| Q1 | A fixed positive body emits only incomplete prefixes before EOF. A successful end releases exactly the promised size. | `Commitment.valid_piece`, `Commitment.hold_exactly`, `Commitment.emit_exact_balance`, `Commitment.surplus_after_boundary`, `Commitment.complete_iff`, `Commitment.prefix_incomplete`, `Commitment.completion_is_exact` |
+| Q2 | Standalone HTTP/1.0 staging consumes bounded space and pieces. Only EOF permits success. | `Commitment.commit_iff`, `Commitment.stage_data`, `Commitment.stage_empty`, `Commitment.append_consumes_budget`, `Commitment.buffer_bounded` |
+| Q3 | Each response slot transfers to a subscriber or starts release at most once. Disconnect preserves work and leaves no unclaimed offers. | `Connection.claim_iff`, `Connection.release_iff`, `Connection.single_owner`, `Connection.disconnect_claimed`, `Connection.no_offers_after_close`, `Connection.disconnect_keeps_work` |
+| Q4 | Shutdown stops admission and protects uploads, active calls and upgrades. Completion requires actual close and no busy slots. | `Connection.no_admission_after_stop`, `Connection.end_input_iff`, `Connection.drained_iff` |
+| Q5 | A queued offer survives until claim or disconnect. Sweeping a pipeline releases exactly its offers. An unclaimed first-pull recipe never opens after release. | `Lifetime.offer_survives`, `Lifetime.close_sweep`, `Lifetime.unclaimed` |
+| Q6 | A canceled read cannot supply success. A successful positive-length snapshot transfer matches the retained bytes in length. | `Lifetime.stop_blocks_publication`, `Lifetime.snapshot_commit` |
+| Q7 | An unbound listener never admits another socket. Late work counts toward the backlog. Both capacity limits hold along every legal history. | `Listener.admission_iff`, `Listener.wait_iff`, `Listener.shutdown`, `Listener.finished_iff`, `Listener.bounded` |
+| Q8 | Ordinary final HTTP responses have codes from 200 through 599. | `Commitment.final_iff` |
+| Q9 | The page initiates cleanup without waiting. The writer joins the existing release. Both together trigger at most one release and none after EOF. | `Download.single_release`, `Download.writer_waits`, `Download.page_never_waits`, `Download.eof_owns_end` |
+| Q10 | An interrupted request withdraws its page claim. Only the matching response can take it, at most once. | `Download.withdraw_claim`, `Download.publish_claim`, `Download.handoff_exclusive` |
+| Q11 | The driver runs each owed release once. Late offers stay with their originator and late obligations run immediately. | `ResponseScope.late_offer`, `ResponseScope.late_debt`, `ResponseScope.no_cleanup_during_write`, `ResponseScope.finish_detaches`, `ResponseScope.history_balance`, `ResponseScope.drain_exactly_once` |
+| Q12 | A request requires space in the connection. Uploads count even after the response slot retires. | `Connection.permit_iff`, `Connection.upload_still_counts` |
+
 ## What is not verified
+
+- **Response interpreters.** The models cover pure decisions and their
+  composition. They assume the adapter supplies genuine events, uses
+  fresh slots, serializes reads, honors the release actions and publishes
+  only winning reads. They do not prove filesystem identity, runtime
+  scheduling, finalizer progress, TLS, socket behavior or receipt by a
+  client. The seven lifetime tables cover all slot and acquisition event
+  shapes plus representative byte and budget boundaries. The Scala
+  core-only mutation probes do not inspect adapter sources.
+  See the [response lifetime guide](../../../docs/response-lifetime-review-guide.md).
+
 
 - **The Scala code itself.** Lean proves the models. The Scala code is compared
   with them on the rows of the tables, which is a test. A difference outside
