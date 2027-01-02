@@ -20,6 +20,7 @@ import spoonbill.Qsid
 import spoonbill.core.security.SessionId
 import spoonbill.effect.Effect
 import spoonbill.effect.syntax.*
+import spoonbill.internal.DownloadHandoff
 import spoonbill.server._
 import spoonbill.server.internal.services._
 import spoonbill.web.PathAndQuery._
@@ -36,7 +37,13 @@ private[spoonbill] final class SpoonbillServiceImpl[F[_]: Effect](
   contentSecurityPolicy: Option[ScriptNonce => ContentSecurityPolicy] = None
 ) extends SpoonbillService[F] {
 
-  def http(request: HttpRequest[F]): F[HttpResponse[F]] =
+  def http(request: HttpRequest[F]): F[HttpResponse[F]] = dispatch(request, None)
+
+  override private[spoonbill] def httpWithHandoff(
+    request: HttpRequest[F], handoff: DownloadHandoff[F]
+  ): F[HttpResponse[F]] = dispatch(request, Some(handoff))
+
+  private def dispatch(request: HttpRequest[F], handoff: Option[DownloadHandoff[F]]): F[HttpResponse[F]] =
     (Cookies.deviceId(request), request.pq) match {
 
       case (_, Root / "auth" / "complete") if authenticationService.nonEmpty =>
@@ -71,7 +78,7 @@ private[spoonbill] final class SpoonbillServiceImpl[F[_]: Effect](
       case (Some(deviceId), Root / "bridge" / Session(sessionId) / "file" / descriptor / "info") =>
         postService.filesInfo(Qsid(deviceId, sessionId), descriptor, request)
       case (Some(deviceId), Root / "bridge" / Session(sessionId) / "file" / descriptor / _) =>
-        postService.downloadFile(Qsid(deviceId, sessionId), descriptor, request)
+        postService.downloadFile(Qsid(deviceId, sessionId), descriptor, request, handoff)
       case (Some(deviceId), Root / "bridge" / Session(sessionId) / "file" / descriptor) =>
         postService.uploadFile(Qsid(deviceId, sessionId), descriptor, request)
 

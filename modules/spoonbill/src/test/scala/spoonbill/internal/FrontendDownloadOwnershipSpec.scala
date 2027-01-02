@@ -177,6 +177,25 @@ final class FrontendDownloadOwnershipSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "leave an offer available when the request ended before the claim" in {
+    val page = browser()
+    val source = new Source
+    try {
+      val id = offer(page, source)
+      val ended = new DownloadHandoff[Future]
+      ended.finish(None) shouldBe None
+      await(page.resolveFileDownload(id, Some(ended))) shouldBe None
+      source.cancels.get() shouldBe 0
+      val receiver = new DownloadHandoff[Future]
+      val claimed = await(page.resolveFileDownload(id, Some(receiver))).get.stream
+      receiver.finish(Some(claimed)) shouldBe None
+      receiver.finish(None) shouldBe None
+      await(claimed.pull()) shouldBe defined
+      await(claimed.cancel())
+      source.checkCanceled()
+    } finally await(page.close())
+  }
+
   it should "reject a new download after close before claiming the caller's stream" in {
     val page = browser()
     val source = new Source

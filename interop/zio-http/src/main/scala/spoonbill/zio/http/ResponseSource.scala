@@ -47,7 +47,14 @@ private[http] final class ResponseSource[R](source: Stream[RIO[R, *], Bytes], re
               val primary = exit.causeOption.flatMap { cause =>
                 cause.failureOption.collect { case t: Throwable => t }.orElse(cause.dieOption)
               }
-              abort(primary)
+              // A failed writer must unwind before Netty can close the
+              // transport. Page cleanup can itself wait for that close.
+              // Keep the release in the driver's accounting, even if this
+              // handler outlived its original request.
+              request match {
+                case Some(scope) if exit.isFailure => scope.onEndOrNow(abort(primary).provideEnvironment(env))
+                case _ => abort(primary)
+              }
             case _ => ZIO.unit
           }
         }.as(ResponseBoundary.bytes(source, length, owner.set(Detached), report))

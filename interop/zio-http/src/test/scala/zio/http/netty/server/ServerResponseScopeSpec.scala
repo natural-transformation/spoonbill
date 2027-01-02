@@ -43,6 +43,20 @@ final class ServerResponseScopeSpec extends AnyFunSuite {
     assert((0 until runs.length()).forall(i => runs.get(i) == 1))
   }
 
+  test("an owed release runs after the write or immediately after a late registration, once in either order") {
+    val request = new ServerResponseScope
+    val each = 2000
+    val runs = new AtomicIntegerArray(each + 2)
+    def register(i: Int) = request.onEndOrNow(ZIO.succeed(runs.incrementAndGet(i)).unit)
+    run(register(0))
+    assert(runs.get(0) == 0)
+    run(ZIO.foreachParDiscard(1 to each)(register).zipPar(request.end))
+    run(register(each + 1))
+    assert((0 until runs.length()).forall(i => runs.get(i) == 1))
+    run(request.end)
+    assert((0 until runs.length()).forall(i => runs.get(i) == 1))
+  }
+
   test("a release calling end cannot replay the list being released") {
     val request = new ServerResponseScope
     val count = run {

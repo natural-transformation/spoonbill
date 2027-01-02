@@ -6,11 +6,12 @@ import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
-import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import scala.util.Using
 import spoonbill.data.Bytes
-import spoonbill.effect.Effect
+import spoonbill.effect.{Effect, Queue, Reporter, Stream}
+import spoonbill.internal.Frontend
 import spoonbill.effect.io.FileIO
 import spoonbill.server.{HttpRequest, HttpResponse, SpoonbillService, WebSocketRequest, WebSocketResponse}
 import spoonbill.web.{Headers, Response}
@@ -120,5 +121,63 @@ final class StandaloneDownloadSpec extends AnyFlatSpec with Matchers {
       new String(socket.getInputStream.readNBytes(5), US_ASCII) shouldBe "hello"
       socket.getInputStream.read() shouldBe -1
     } shouldBe 1
+  }
+
+  for (version <- List("1.0", "1.1"); size <- List(None, Some(4L))) {
+    "A failing page download" should s"close before joining cleanup that waits for peer EOF (HTTP/$version, size=$size)" in {
+      given Reporter = Reporter.PrintReporter
+      val peerDone = Promise[Unit]()
+      val canceling = Promise[Unit]()
+      val calls = new AtomicInteger
+      val failure = new java.io.IOException("download failed")
+      val source = new Stream[Future, Bytes] {
+        private val pulls = new AtomicInteger
+        def pull(): Future[Option[Bytes]] =
+          if (pulls.getAndIncrement() == 0) Future.successful(Some(Bytes.wrap("abcd".getBytes(US_ASCII))))
+          else Future.failed(failure)
+        def cancel(): Future[Unit] = {
+          calls.incrementAndGet()
+          canceling.trySuccess(())
+          peerDone.future
+        }
+      }
+      val page = new Frontend[Future](Queue[Future, String]().stream, None)
+      Await.result(page.downloadFile("f", source, size, "text/plain"), 5.seconds)
+      val frame = Await.result(page.outgoingMessages.pull(), 5.seconds).get
+      val descriptor = "\"([^\"]+)\"".r.findFirstMatchIn(frame).get.group(1)
+      val service = new SpoonbillService[Future] {
+        def http(request: HttpRequest[Future]): Future[HttpResponse[Future]] =
+          page.resolveFileDownload(descriptor).map { file =>
+            Response(Response.Status.Ok, file.get.stream, Nil, size)
+          }
+        def ws(request: WebSocketRequest[Future]): Future[WebSocketResponse[Future]] =
+          Future.failed(new IllegalStateException("Unused WebSocket"))
+      }
+      val server = Await.result(buildServer[Future, Array[Byte]](
+        service, new InetSocketAddress("127.0.0.1", 0), gracefulShutdown = true
+      ), 5.seconds)
+      try Using.resource(new Socket()) { socket =>
+        socket.connect(server.localAddress, 3000)
+        socket.setSoTimeout(5000)
+        send(socket, s"GET /file HTTP/$version")
+        val head = headers(socket)
+        val data = new String(socket.getInputStream.readAllBytes(), US_ASCII)
+        if (version == "1.0" && size.isEmpty) head should startWith("HTTP/1.0 500")
+        else head should startWith(s"HTTP/$version 200")
+        data shouldBe (if (version == "1.1" && size.isEmpty) "4\r\nabcd\r\n" else "")
+        Await.result(canceling.future, 5.seconds)
+        Await.result(server.stopServingRequests(), 5.seconds)
+        server.awaitShutdown().isCompleted shouldBe false
+        peerDone.success(())
+        val result = Await.ready(server.awaitShutdown(), 5.seconds).value.get
+        if (version == "1.0" && size.isEmpty) result.isSuccess shouldBe true
+        else result.failed.get should be theSameInstanceAs failure
+        calls.get() shouldBe 1
+      } finally {
+        peerDone.trySuccess(())
+        Await.result(server.stopServingRequests(), 5.seconds)
+        Await.result(page.close(), 5.seconds)
+      }
+    }
   }
 }

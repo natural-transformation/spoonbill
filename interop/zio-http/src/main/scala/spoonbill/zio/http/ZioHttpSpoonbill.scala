@@ -7,6 +7,7 @@ import _root_.zio.http.netty.server.ServerResponseScope
 import _root_.zio.stream.ZStream
 import spoonbill.data.{Bytes, BytesLike}
 import spoonbill.effect.{Queue, Reporter, Stream as KStream}
+import spoonbill.internal.DownloadHandoff
 import spoonbill.server.{
   HttpRequest as SpoonbillHttpRequest,
   ManagedSpoonbillService,
@@ -560,7 +561,19 @@ class ZioHttpSpoonbill[R] {
     // Request processing stays interruptible. Once the response stream is received,
     // conversion runs masked, so a discarded stream cannot be abandoned on interruption.
     ZIO.uninterruptibleMask { restore =>
-      restore(spoonbillServer.http(spoonbillRequest)).flatMap {
+      val handoff = new DownloadHandoff[RIO[R, *]]
+      def finish(body: Option[KStream[RIO[R, *], Bytes]]): ZIO[R, Nothing, Unit] =
+        ZIO.suspend {
+          handoff.finish(body).fold[RIO[R, Unit]](ZIO.unit)(stop => stop())
+        }.catchAllCause { cause =>
+          ZIO.attempt(reporter.error("Download withdrawal failed", cause.squash)).ignore
+        }
+
+      // Claim can precede the response by several interruptible steps.
+      // Keep withdrawal outside restore so interruption cannot skip it.
+      restore(ZIO.suspend(spoonbillServer.httpWithHandoff(spoonbillRequest, handoff))).onError { _ =>
+        finish(None)
+      }.flatMap {
         case SpoonbillResponse(status, stream, responseHeaders, contentLength) =>
           val owner = new ResponseSource(stream, reporter)
           val metadata = ZIO.attempt {
@@ -569,7 +582,7 @@ class ZioHttpSpoonbill[R] {
             val headers = Headers(fields.fields.map { case (name, value) => Header.Custom(name, value) })
             (headers, delivery)
           }.mapError(cause => new java.io.IOException("Invalid response metadata", cause))
-          metadata.tapError(owner.invalid).flatMap { case (headers, delivery) =>
+          finish(Some(stream)) *> metadata.tapError(owner.invalid).flatMap { case (headers, delivery) =>
             def response(body: Body): Response =
               Response(status = HttpStatusConverter.fromSpoonbillStatus(status), headers = headers, body = body)
 

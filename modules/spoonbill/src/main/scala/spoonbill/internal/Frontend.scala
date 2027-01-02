@@ -988,11 +988,18 @@ final class Frontend[F[_]: Effect](
   def resolveFileDownload(descriptor: String): F[Option[DownloadFileMeta[F]]] =
     selectDownload(descriptor, head = false)
 
+  private[spoonbill] def resolveFileDownload(
+    descriptor: String, handoff: Option[DownloadHandoff[F]]
+  ): F[Option[DownloadFileMeta[F]]] =
+    selectDownload(descriptor, head = false, handoff)
+
   /** HEAD can inspect a serving file, but cannot pull or cancel its body. */
   private[spoonbill] def describeFileDownload(descriptor: String): F[Option[DownloadFileMeta[F]]] =
     selectDownload(descriptor, head = true)
 
-  private def selectDownload(id: String, head: Boolean): F[Option[DownloadFileMeta[F]]] = {
+  private def selectDownload(
+    id: String, head: Boolean, handoff: Option[DownloadHandoff[F]] = None
+  ): F[Option[DownloadFileMeta[F]]] = {
     // At request time only the original owner's refusal means Gone. A
     // failed check after the headers have left still aborts with its cause.
     val authorized = downloadBook.recoverF(authorizeInteraction()) {
@@ -1002,7 +1009,7 @@ final class Frontend[F[_]: Effect](
       downloadBook.delay {
         val selected = downloadFiles.select(id) { current =>
           if (!interactionIsLive) throw new SessionAccessDenied
-          current.filter(entry => head || entry.claim())
+          current.filter(entry => head || entry.claim(handoff))
         }
         selected.map(_.metadata(head))
       }
@@ -1037,7 +1044,15 @@ final class Frontend[F[_]: Effect](
       command
     }
 
-    def claim(): Boolean = advance(Event.Claim) == Command.Claimed
+    def claim(handoff: Option[DownloadHandoff[F]]): Boolean = downloadFiles.synchronized {
+      val (next, command) = DownloadMachine.step(phase, Event.Claim)
+      // Publish the withdrawal right before spending the descriptor. An
+      // already ended request cannot take it. Any racing stop must first
+      // enter this same monitor, so it will see Serving.
+      val accepted = command == Command.Claimed && handoff.forall(_.register(this, () => stop()))
+      if (accepted) phase = next
+      accepted
+    }
 
     // Only the release owner reports its failure. Other writers need a
     // completion signal, even if cancellation ends in a native failure.

@@ -20,7 +20,7 @@ import spoonbill.Qsid
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Reporter, Stream}
 import spoonbill.effect.syntax._
-import spoonbill.internal.Frontend
+import spoonbill.internal.{DownloadHandoff, Frontend}
 import spoonbill.internal.Frontend.DownloadFileMeta
 import spoonbill.server.{HttpRequest, HttpResponse, SessionAccessDenied, WebSocketResponse}
 import spoonbill.server.internal.FormDataCodec
@@ -122,13 +122,15 @@ private[spoonbill] final class PostService[F[_]: Effect](
     }
   }
 
-  def downloadFile(qsid: Qsid, descriptor: String, request: HttpRequest[F]): F[HttpResponse[F]] =
+  def downloadFile(
+    qsid: Qsid, descriptor: String, request: HttpRequest[F], handoff: Option[DownloadHandoff[F]] = None
+  ): F[HttpResponse[F]] =
     request.method match {
       case Request.Method.Get | Request.Method.Head =>
         transfer(qsid, request) { (page, frontend, _) =>
           live(page) {
             val selected = if (request.method == Request.Method.Head) frontend.describeFileDownload(descriptor)
-                           else frontend.resolveFileDownload(descriptor)
+                           else frontend.resolveFileDownload(descriptor, handoff)
             Effect.bookkeeping(Effect[F]).flatMap(selected) {
               case Some(DownloadFileMeta(stream, maybeLength, mimeType)) =>
                 val headers = (Headers.ContentType -> mimeType) :: ("Accept-Ranges" -> "none") :: Nil

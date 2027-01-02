@@ -82,6 +82,78 @@ theorem eof_owns_end (source : S) (events : List (Event R)) :
     releases (.exhausted : State S R) events = 0 := by
   exact ⟨rfl, Nat.eq_zero_of_le_zero (single_release .exhausted events)⟩
 
+/-! The handoff belongs to one interruptible request. The page registers
+    the stop action during the GET claim. The writer either receives that
+    exact stream, or the abandoned claim must be withdrawn. -/
+
+inductive Handoff (Offer : Type) where
+  | ready
+  | held (offer : Offer)
+  | done
+
+inductive Request (Offer : Type) where
+  | register (offer : Offer)
+  | finish (sameBody : Bool)
+
+inductive Decision (Offer : Type) where
+  | accept
+  | transfer
+  | stop (offer : Offer)
+  | ignore
+
+variable {A : Type}
+
+def handoff (s : Handoff A) (request : Request A) : Handoff A × Decision A :=
+  match s, request with
+  | .ready, .register offer => (.held offer, .accept)
+  | .held _, .finish true => (.done, .transfer)
+  | .held offer, .finish false => (.done, .stop offer)
+  | _, .finish _ => (.done, .ignore)
+  | _, .register _ => (s, .ignore)
+
+/-- A different body or failed request returns the claimed stop action. -/
+theorem withdraw_claim (offer : A) :
+    handoff .ready (.register offer) = (.held offer, .accept) ∧
+    handoff (.held offer) (.finish false) = (.done, .stop offer) := ⟨rfl, rfl⟩
+
+/-- Only the same body can inherit the obligation. -/
+theorem publish_claim (s : Handoff A) (request : Request A) :
+    (handoff s request).2 = .transfer ↔ (∃ offer, s = .held offer) ∧ request = .finish true := by
+  cases request with
+  | register _ => cases s <;> simp [handoff]
+  | finish same => cases s <;> cases same <;> simp [handoff]
+
+def decisions (s : Handoff A) : List (Request A) → Nat
+  | [] => 0
+  | event :: tail =>
+    let (next, command) := handoff s event
+    match command with
+    | .transfer | .stop _ => decisions next tail + 1
+    | _ => decisions next tail
+
+/-- The same request cannot both publish and withdraw, even if a cleanup
+    is retried or a late registration sees an already ended request. -/
+theorem handoff_exclusive (s : Handoff A) (events : List (Request A)) :
+    decisions s events ≤ (match s with | .done => 0 | _ => 1) := by
+  induction events generalizing s with
+  | nil => exact Nat.zero_le _
+  | cons event tail ih =>
+    specialize ih (handoff s event).1
+    cases event with
+    | register _ => cases s <;> exact ih
+    | finish same => cases s <;> cases same <;> simp [handoff, decisions] at * <;> omega
+
+private def handoffLabel : Handoff String → String
+  | .ready => "ready"
+  | .held offer => "held " ++ offer
+  | .done => "done"
+
+private def decisionLabel : Decision String → String
+  | .accept => "accept"
+  | .transfer => "transfer"
+  | .stop offer => "stop " ++ offer
+  | .ignore => "ignore"
+
 private def stateLabel : State String String → String
   | .available source => "available " ++ source
   | .serving source => "serving " ++ source
@@ -107,6 +179,14 @@ def rows : Array String := Id.run do
       let (next, command) := step state event
       result := result.push (String.intercalate "\t"
         [stateLabel state, name, stateLabel next, commandLabel command])
+  let claims : List (Handoff String) := [.ready, .held "original", .done]
+  let replies : List (String × Request String) :=
+    [("register", .register "next"), ("same", .finish true), ("abandoned", .finish false)]
+  for state in claims do
+    for (name, request) in replies do
+      let (next, command) := handoff state request
+      result := result.push (String.intercalate "\t"
+        [handoffLabel state, name, handoffLabel next, decisionLabel command])
   return result
 
 end SpoonbillCore.Download

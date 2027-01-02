@@ -19,6 +19,17 @@ final class ServerResponseScope private[server] () {
   def onEnd(release: UIO[Unit]): UIO[Unit] =
     ZIO.succeed(state.updateAndGet(_.add(release))).unit
 
+  /** Transfer an already owed release to the end of this write. Unlike a
+    * newly offered body, a failing reader must never lose its release to a
+    * concurrent end or to a handler fiber that outlived its request.
+    */
+  def onEndOrNow(release: UIO[Unit]): UIO[Unit] = ZIO.suspendSucceed {
+    state.getAndUpdate(_.add(release)) match {
+      case State.Running(_) => ZIO.unit
+      case State.Over       => release
+    }
+  }.uninterruptible
+
   /** Detach all releases before running any of them. Run newest first,
     * even if one dies, then propagate defects to the driver.
     */

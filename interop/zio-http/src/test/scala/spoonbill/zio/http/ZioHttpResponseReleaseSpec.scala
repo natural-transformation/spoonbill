@@ -8,7 +8,8 @@ import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import spoonbill.data.Bytes
-import spoonbill.effect.{Reporter, Stream}
+import spoonbill.effect.{Queue, Reporter, Stream, StreamOpeningException}
+import spoonbill.internal.Frontend
 import spoonbill.server.HttpResponse
 import spoonbill.web.PathAndQuery.{/, Root}
 import spoonbill.web.Response as SpoonbillResponse
@@ -83,8 +84,7 @@ final class ZioHttpResponseReleaseSpec extends AnyFlatSpec with Matchers {
         for {
           socket <- RawHttpConnection.open(port)
           body   <- socket.exchange("GET", "/report")
-          // Receiving Content-Length bytes can precede the server's EOF
-          // pull. Keep the connection live through cleanup and the next reply.
+          // Confirm the source saw EOF and the next request can use the connection.
           _      <- file.awaitRelease
           next   <- socket.exchange("GET", "/health")
         } yield (body, next)
@@ -105,6 +105,114 @@ final class ZioHttpResponseReleaseSpec extends AnyFlatSpec with Matchers {
     def error(message: String, cause: Throwable): Unit = {
       errors.add(cause)
       if (fail) throw new IllegalStateException("reporter failed")
+    }
+  }
+
+  for (size <- List(None, Some(4L))) {
+    "A failed opening" should s"report its original cause exactly once with a failing reporter (size=$size)" in {
+      val cause = new java.util.concurrent.CancellationException("factory dependency")
+      val source = Stream.onFirstPull[AppTask, Bytes](ZIO.fail(cause))
+      val reports = new Reports(fail = true)
+      val service = download(ZIO.succeed(source), size).copy(reporter = reports)
+      val result = run(ZIO.scoped {
+        routes(service).flatMap(_.toHandler.runZIO(request)).flatMap(_.body.asStream.runDrain).either
+      })
+      val opening = result.left.toOption.get
+      opening shouldBe a[StreamOpeningException]
+      opening.getCause should be theSameInstanceAs cause
+      reports.errors.toArray.toList shouldBe List(opening)
+    }
+
+    it should s"mask reporting of an observed error while keeping the pull interruptible (size=$size)" in {
+      val status = new ConcurrentLinkedQueue[Boolean]
+      val observe = ZIO.checkInterruptible(value => ZIO.succeed(status.add(value.isInterruptible)).unit)
+      val opening = new StreamOpeningException(new java.io.IOException("gone"))
+      val source = new Stream[AppTask, Bytes] {
+        def pull(): AppTask[Option[Bytes]] = observe *> ZIO.fail(opening)
+        def cancel(): AppTask[Unit] = ZIO.unit
+      }
+      val result = run(ResponseBoundary.bytes(source, size, ZIO.unit, _ => observe).runDrain.either)
+      result shouldBe Left(opening)
+      status.toArray.toList shouldBe List(true, false)
+    }
+
+    it should s"keep explicit application cancellation silent (size=$size)" in {
+      val reports = new Reports
+      val source = Stream.onFirstPull[AppTask, Bytes](ZIO.dieMessage("Opened after cancellation"))
+      val result = run(source.cancel() *> new ResponseSource(source, reports).body(size, None)
+        .flatMap(_.asStream.runDrain).either)
+      result.left.toOption.get shouldBe a[java.util.concurrent.CancellationException]
+      reports.errors.isEmpty shouldBe true
+    }
+  }
+
+  for {
+    size <- List(None, Some(4L))
+    (throughPage, failure) <- List(
+      (true, "error"), (true, "defect"), (false, "error"), (false, "defect"), (false, "interruption"))
+  } {
+    "A failed response" should s"close the wire before joining cleanup (size=$size, page=$throughPage, $failure)" in {
+      given Reporter = silentReporter
+      val calls = new AtomicInteger
+      val test = for {
+        peerDone <- Promise.make[Nothing, Unit]
+        cleaned <- Promise.make[Nothing, Unit]
+        page = new Frontend[AppTask](Queue[AppTask, String]().stream, None)
+        source = new Stream[AppTask, Bytes] {
+          private val pulls = new AtomicInteger
+          def pull(): AppTask[Option[Bytes]] = ZIO.suspendSucceed {
+            if (pulls.getAndIncrement() == 0) ZIO.some(Bytes.wrap("abcd".getBytes(US_ASCII)))
+            else failure match {
+              case "defect" => ZIO.dieMessage("defective pull")
+              case "interruption" => ZIO.interrupt
+              case _ => ZIO.fail(new java.io.IOException("download failed"))
+            }
+          }
+          def cancel(): AppTask[Unit] =
+            ZIO.succeed(calls.incrementAndGet()) *> peerDone.await *> cleaned.succeed(()).unit
+        }
+        transfer <- if (!throughPage) ZIO.succeed(source) else for {
+          _ <- page.downloadFile("f", source, size, "text/plain")
+          frame <- page.outgoingMessages.pull()
+          id = "\"([^\"]+)\"".r.findFirstMatchIn(frame.get).get.group(1)
+          file <- page.resolveFileDownload(id)
+        } yield file.get.stream
+        reply <- withServer(routes(download(ZIO.succeed(transfer), size))) { port =>
+          for {
+            socket <- RawHttpConnection.open(port, timeoutMillis = 2500)
+            result <- socket.exchange("GET", "/report").either.ensuring(peerDone.succeed(()))
+            _ <- cleaned.await.timeoutFail(new TimeoutException("release never ran"))(Duration.fromSeconds(3))
+          } yield result
+        }
+        _ <- page.close()
+      } yield reply
+      run(test).left.toOption.get shouldBe a[java.io.EOFException]
+      calls.get() shouldBe 1
+    }
+  }
+
+  for (timing <- List("before offer", "during read", "after failure")) {
+    "An owed release" should s"survive request completion $timing" in {
+      val request = new zio.http.netty.server.TestRequest
+      val primary = new java.io.IOException("reader")
+      val calls = new AtomicInteger
+      val source = new Stream[AppTask, Bytes] {
+        def pull(): AppTask[Option[Bytes]] =
+          ZIO.when(timing == "during read")(request.end) *> ZIO.fail(primary)
+        def cancel(): AppTask[Unit] = ZIO.succeed(calls.incrementAndGet()).unit
+      }
+      val (error, beforeEnd) = run {
+        for {
+          _ <- ZIO.when(timing == "before offer")(request.end)
+          body <- new ResponseSource(source, silentReporter).body(None, Some(request.scope))
+          error <- body.asStream.runDrain.either
+          before <- ZIO.succeed(calls.get())
+          _ <- request.end *> request.end
+        } yield (error, before)
+      }
+      error shouldBe Left(primary)
+      beforeEnd shouldBe (if (timing == "after failure") 0 else 1)
+      calls.get() shouldBe 1
     }
   }
 

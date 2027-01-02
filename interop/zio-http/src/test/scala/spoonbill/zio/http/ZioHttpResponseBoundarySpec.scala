@@ -96,19 +96,7 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  it should "release an unused informational source before returning" in {
-    val source = new Source(List("file"))
-    val app = service(source, Some(4L), status = Response.Status(103, "Early Hints"))
-    val (status, size) = run(ZIO.scoped {
-      app.flatMap(_.toHandler.runZIO(request)).map(answer => (answer.status.code, answer.body.knownContentLength))
-    })
-    status shouldBe 103
-    size shouldBe Some(0L)
-    source.pulls.get() shouldBe 0
-    source.cancels.get() shouldBe 1
-  }
-
-  for (code <- List(-1, 0, 42, 99, 600)) {
+  for (code <- List(-1, 0, 42, 99, 100, 101, 102, 103, 199, 600)) {
     it should s"reject status $code before the driver can lose the source" in {
       val source = new Source(List("file"))
       val reports = new Reports
@@ -119,6 +107,17 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
       source.cancels.get() shouldBe 1
       reports.errors.size() shouldBe 1
     }
+  }
+
+  it should "return a final error instead of leaving a client waiting after a lone 103" in {
+    val source = new Source(List("file"))
+    val reports = new Reports
+    val app = service(source, Some(0L), reports, status = Response.Status(103, "Early Hints"))
+    val response = run(withServer(app)(port => RawHttpConnection.open(port).flatMap(_.exchange("GET", "/file"))))
+    response.status shouldBe 500
+    source.pulls.get() shouldBe 0
+    source.cancels.get() shouldBe 1
+    reports.errors.size() shouldBe 1
   }
 
   it should "report the original cleanup error and return 500 regardless of its class" in {
@@ -168,6 +167,26 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
     next.text shouldBe "next"
     source.pulls.get() shouldBe 5
     source.cancels.get() shouldBe 0
+  }
+
+  it should "hold a stable last piece through empty reads, stop at EOF and never cancel an exhausted body" in {
+    val shared = "last".getBytes(US_ASCII)
+    val calls = new AtomicInteger
+    val canceled = new AtomicInteger
+    val source = new Stream[AppTask, Bytes] {
+      def pull(): AppTask[Option[Bytes]] = ZIO.succeed {
+        val n = calls.incrementAndGet()
+        if (n == 1) Some(Bytes.wrap(shared))
+        else {
+          shared(0) = 'x'.toByte
+          if (n < 50002) Some(Bytes.empty) else None
+        }
+      }
+      def cancel(): AppTask[Unit] = ZIO.succeed(canceled.incrementAndGet()).unit
+    }
+    run(new ResponseSource(source, silentReporter).body(Some(4L), None).flatMap(_.asString)) shouldBe "last"
+    calls.get() shouldBe 50002
+    canceled.get() shouldBe 0
   }
 
   "HEAD with response compression" should "send no entity and honor a later request to close" in {
@@ -400,7 +419,7 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
 
   for (length <- List(None, Some(8L))) {
     for (count <- List(1L, 8L)) {
-      "A body consumer" should s"release a successful prefix of $count bytes without waiting for EOF (length=$length)" in {
+      "A body consumer" should s"release a prefix of $count bytes unless the final piece already confirmed EOF (length=$length)" in {
         val source = new Source(List("abcd", "efgh"))
         val (prefix, repeat) = run(ZIO.scoped {
           for {
@@ -411,8 +430,9 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
         })
         new String(prefix.toArray, US_ASCII) shouldBe "abcdefgh".take(count.toInt)
         repeat.left.toOption.get shouldBe an[IllegalStateException]
-        source.pulls.get() shouldBe (if (count == 1) 1 else 2)
-        source.cancels.get() shouldBe 1
+        val confirmed = length.contains(count)
+        source.pulls.get() shouldBe (if (confirmed) 3 else if (count == 1) 1 else 2)
+        source.cancels.get() shouldBe (if (confirmed) 0 else 1)
       }
     }
 
@@ -525,18 +545,13 @@ final class ZioHttpResponseBoundarySpec extends AnyFlatSpec with Matchers {
       source.cancels.get() shouldBe 1
     }
 
-    "A response with a surplus" should s"send the declared prefix then close after ${parts.head}" in {
+    "A response with a surplus" should s"fail visibly on the wire after ${parts.head}" in {
       val source = new Source(parts)
       val reports = new Reports
-      val (response, next) = run(withServer(service(source, Some(4L), reports)) { port =>
-        for {
-          client <- RawHttpConnection.open(port)
-          first  <- client.exchange("GET", "/file")
-          after  <- client.nextByte
-        } yield (first, after)
+      val result = run(withServer(service(source, Some(4L), reports)) { port =>
+        RawHttpConnection.open(port).flatMap(_.exchange("GET", "/file").either)
       })
-      response.text shouldBe "abcd"
-      next shouldBe -1
+      result.left.toOption.get shouldBe a[EOFException]
       source.pulls.get() shouldBe 2
       source.cancels.get() shouldBe 1
       reports.errors.size() shouldBe 1

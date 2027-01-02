@@ -63,3 +63,5 @@ import SpoonbillCore.Lifetime
 import SpoonbillCore.Listener
 import SpoonbillCore.Tables.Listener
 import SpoonbillCore.Download
+import SpoonbillCore.ResponseScope
+import SpoonbillCore.Tables.ResponseScope
