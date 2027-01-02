@@ -179,13 +179,16 @@ class ClusteredOutputAdmissionSpec extends AnyFlatSpec with Matchers {
         await(body.pull()) shouldBe defined
         await(body.pull().failed) should be theSameInstanceAs failure
         await(frontend.resolveFileDownload(id)) shouldBe empty
-        await(body.cancel())
-        cancels.get() shouldBe 1
+        val released = body.cancel()
+        released.isCompleted shouldBe false
         val other = await(frontend.resolveFileDownload(sibling)).get.stream
         await(other.pull()) shouldBe defined
         await(other.pull()) shouldBe empty
         await(frontend.focus(Id("1")))
         await(frontend.outgoingMessages.pull()) shouldBe defined
+        release.success(())
+        await(released)
+        cancels.get() shouldBe 1
       } finally {
         release.trySuccess(())
         await(frontend.close())

@@ -59,7 +59,8 @@ class FilesServiceBoundsSpec extends AnyFlatSpec with Matchers {
           null,
           null,
           null,
-          guardedSessions = guarded
+          bridge = if (guarded) spoonbill.server.SessionMode.Bridge.WebSocketOnly
+                   else spoonbill.server.SessionMode.Bridge.HttpAndWebSocket
         )
         for (index <- 0 until 1000) {
           val result = await(

@@ -29,16 +29,25 @@ final class FrontendDownloadOwnershipSpec extends AnyFlatSpec with Matchers {
     val pulls   = new AtomicInteger
     val cancels = new AtomicInteger
     def pull(): Future[Option[Bytes]] = { pulls.incrementAndGet(); next }
-    def cancel(): Future[Unit]        = { cancels.incrementAndGet(); release }
+    private val canceled = Promise[Unit]()
+    def cancel(): Future[Unit] = {
+      cancels.incrementAndGet()
+      canceled.trySuccess(())
+      release
+    }
+    def checkCanceled(): Unit = {
+      await(canceled.future)
+      cancels.get() shouldBe 1
+    }
   }
 
-  private def offer(page: Frontend[Future], source: Source): String = {
+  private def offer(page: Frontend[Future], source: Stream[Future, Bytes]): String = {
     await(page.downloadFile("report", source, None, "text/plain"))
     val frame = await(page.outgoingMessages.pull()).get
     "\"([^\"]+)\"".r.findFirstMatchIn(frame).get.group(1)
   }
 
-  private def take(page: Frontend[Future], source: Source): Stream[Future, Bytes] =
+  private def take(page: Frontend[Future], source: Stream[Future, Bytes]): Stream[Future, Bytes] =
     await(page.resolveFileDownload(offer(page, source))).get.stream
 
   "Frontend download ownership" should "detach serving and unused sources without joining a blocked finalizer" in {
@@ -51,10 +60,121 @@ final class FrontendDownloadOwnershipSpec extends AnyFlatSpec with Matchers {
       offer(page, unused)
       await(page.close())
       await(page.close())
-      await(body.cancel())
-      serving.cancels.get() shouldBe 1
-      unused.cancels.get() shouldBe 1
+      val writer = body.cancel()
+      writer.isCompleted shouldBe false
+      release.success(())
+      await(writer)
+      serving.checkCanceled()
+      unused.checkCanceled()
     } finally release.trySuccess(())
+  }
+
+  it should "publish the failed pull before joining a finalizer that waits for the writer to close" in {
+    val page = browser()
+    val entered, closed = Promise[Unit]()
+    val error = new IllegalStateException("download failed")
+    val source = new Source(Future.failed(error), release = {
+      entered.success(())
+      await(closed.future)
+      Future.unit
+    })
+    try {
+      val body = take(page, source)
+      val pull = body.pull()
+      await(entered.future)
+      await(pull.failed) should be theSameInstanceAs error
+      val first = body.cancel()
+      val second = body.cancel()
+      first.isCompleted shouldBe false
+      second.isCompleted shouldBe false
+      await(page.close())
+      closed.success(())
+      await(first)
+      await(second)
+      source.checkCanceled()
+    } finally {
+      closed.trySuccess(())
+      await(page.close())
+    }
+  }
+
+  it should "join a page stop through late acquisition and real cleanup" in {
+    val page = browser()
+    val opened = Promise[Stream[Future, Bytes]]()
+    val started, releasing, complete = Promise[Unit]()
+    val inner = new Source(release = { releasing.success(()); complete.future })
+    val stream = Stream.onFirstPull[Future, Bytes] { started.success(()); opened.future }
+    try {
+      val body = take(page, stream)
+      val read = body.pull()
+      await(started.future)
+      await(page.close())
+      val writer = body.cancel()
+      writer.isCompleted shouldBe false
+      opened.success(inner)
+      await(releasing.future)
+      writer.isCompleted shouldBe false
+      complete.success(())
+      await(writer)
+      await(read.failed) shouldBe a[CancellationException]
+      inner.checkCanceled()
+    } finally {
+      opened.trySuccess(inner)
+      complete.trySuccess(())
+      await(page.close())
+    }
+  }
+
+  it should "keep the pull failure primary and report separate page cleanup failure only once" in {
+    val recorded = new TimerTestSupport.Reports
+    val reported = Promise[Unit]()
+    val broken = new Reporter {
+      export recorded.{error as _, *}
+      def error(message: String): Unit = recorded.error(message)
+      def error(message: String, cause: Throwable): Unit = {
+        recorded.error(message, cause)
+        reported.trySuccess(())
+        throw new IllegalStateException("broken reporter")
+      }
+    }
+    val page = new Frontend[Future](Queue[Future, String]().stream, None)(
+      using Effect.futureEffect, broken, summon[ExecutionContext]
+    )
+    val failed = new IllegalStateException("read")
+    val cleanup = new IllegalStateException("cleanup")
+    val source = new Source(Future.failed(failed), Future.failed(cleanup))
+    try {
+      val body = take(page, source)
+      await(body.pull().failed) should be theSameInstanceAs failed
+      await(body.cancel())
+      await(body.cancel())
+      await(reported.future)
+      recorded.errors.map(_._2) shouldBe Vector(cleanup)
+      source.checkCanceled()
+    } finally await(page.close())
+  }
+
+  it should "join a writer-owned release while only the owner receives its failure" in {
+    val page = browser()
+    val cleanup = new IllegalStateException("cleanup")
+    val releasing = Promise[Unit]()
+    val source = new Source(release = releasing.future)
+    try {
+      val body = take(page, source)
+      val owner = body.cancel()
+      val joined = body.cancel()
+      await(page.close())
+      owner.isCompleted shouldBe false
+      joined.isCompleted shouldBe false
+      releasing.failure(cleanup)
+      await(owner.failed) should be theSameInstanceAs cleanup
+      await(joined)
+      await(body.cancel())
+      source.checkCanceled()
+    } finally {
+      releasing.trySuccess(())
+      await(page.close())
+    }
   }
 
   it should "reject a new download after close before claiming the caller's stream" in {
@@ -72,10 +192,10 @@ final class FrontendDownloadOwnershipSpec extends AnyFlatSpec with Matchers {
       page.retireAfterStorageFailure(() => true) shouldBe true
       await(page.reloadAfterStorageFailure())
       await(page.downloadFile("late", source, None, "text/plain").failed) shouldBe a[SessionAccessDenied]
-      source.cancels.get() shouldBe 1
+      source.checkCanceled()
       await(page.outgoingMessages.pull()) shouldBe Some("[1 ]")
     } finally await(page.close())
-    source.cancels.get() shouldBe 1
+    source.checkCanceled()
   }
 
   it should "retire metadata on EOF and replay EOF without another pull or cancel" in {
@@ -108,7 +228,7 @@ final class FrontendDownloadOwnershipSpec extends AnyFlatSpec with Matchers {
         await(body.pull().failed) shouldBe a[CancellationException]
         await(body.cancel())
         source.pulls.get() shouldBe 1
-        source.cancels.get() shouldBe 1
+        source.checkCanceled()
       } finally await(page.close())
     }
   }
@@ -143,12 +263,12 @@ final class FrontendDownloadOwnershipSpec extends AnyFlatSpec with Matchers {
       late.success(Some(Bytes.empty))
       await(reading.failed) shouldBe a[CancellationException]
       serving.pulls.get() shouldBe 1
-      serving.cancels.get() shouldBe 1
-      pending.cancels.get() shouldBe 1
+      serving.checkCanceled()
+      pending.checkCanceled()
       await(page.reload())
       await(page.outgoingMessages.pull()) shouldBe Some("[1 ]")
     } finally await(page.close())
-    unused.cancels.get() shouldBe 1
+    unused.checkCanceled()
   }
 
   for (head <- List(false, true)) {
@@ -162,7 +282,7 @@ final class FrontendDownloadOwnershipSpec extends AnyFlatSpec with Matchers {
       val result = if (head) page.describeFileDownload(id) else page.resolveFileDownload(id)
       await(result.failed) should be theSameInstanceAs error
       source.pulls.get() shouldBe 0
-      source.cancels.get() shouldBe 1
+      source.checkCanceled()
     }
   }
 
@@ -211,7 +331,7 @@ final class FrontendDownloadOwnershipSpec extends AnyFlatSpec with Matchers {
         case _ => error should be theSameInstanceAs refusal
       }
       await(page.close())
-      source.cancels.get() shouldBe 1
+      source.checkCanceled()
       reports.errors.map(_._2) shouldBe (if (same) Vector.empty else Vector(cleanup))
     }
   }
@@ -251,7 +371,7 @@ final class FrontendDownloadOwnershipSpec extends AnyFlatSpec with Matchers {
         permission.success(())
         await(reading.failed) shouldBe a[CancellationException]
         checks.get() shouldBe 0
-        source.cancels.get() shouldBe 1
+        source.checkCanceled()
         unused.cancels.get() shouldBe 0
         if (event == DuringPageCheck.WriterCancels) page.interactionIsLive shouldBe true
         else {
@@ -259,8 +379,8 @@ final class FrontendDownloadOwnershipSpec extends AnyFlatSpec with Matchers {
           await(page.outgoingMessages.pull()) shouldBe Some("[1 ]")
         }
       } finally await(page.close())
-      source.cancels.get() shouldBe 1
-      unused.cancels.get() shouldBe 1
+      source.checkCanceled()
+      unused.checkCanceled()
     }
   }
 
@@ -288,8 +408,8 @@ final class FrontendDownloadOwnershipSpec extends AnyFlatSpec with Matchers {
     permission.failure(denied)
     await(reading.failed) should be theSameInstanceAs denied
     page.interactionIsLive shouldBe false
-    source.cancels.get() shouldBe 1
-    sibling.cancels.get() shouldBe 1
+    source.checkCanceled()
+    sibling.checkCanceled()
   }
 
   it should "check the page before admitting the bytes of a delayed read" in {
@@ -309,7 +429,7 @@ final class FrontendDownloadOwnershipSpec extends AnyFlatSpec with Matchers {
     later.success(Some(Bytes.empty))
     await(reading.failed) should be theSameInstanceAs denied
     checks.get() shouldBe 0
-    source.cancels.get() shouldBe 1
+    source.checkCanceled()
   }
 
   it should "deliver the frozen bytes even if the producer reuses its array during admission" in {
@@ -349,7 +469,7 @@ final class FrontendDownloadOwnershipSpec extends AnyFlatSpec with Matchers {
       reject = false
       await(page.close())
     }
-    source.cancels.get() shouldBe 1
+    source.checkCanceled()
   }
 
   it should "wait for a concurrent storage failure to select its reload before closing on a denial" in {
@@ -394,12 +514,12 @@ final class FrontendDownloadOwnershipSpec extends AnyFlatSpec with Matchers {
       await(page.reloadAfterStorageFailure())
       permission.failure(failure)
       await(reading.failed) should be theSameInstanceAs failure
-      source.cancels.get() shouldBe 1
+      source.checkCanceled()
       unused.cancels.get() shouldBe 0
       waiting.isCompleted shouldBe false
       await(page.outgoingMessages.pull()) shouldBe Some("[1 ]")
       await(page.close())
-      unused.cancels.get() shouldBe 1
+      unused.checkCanceled()
       waiting.isCompleted shouldBe true
       await(page.outgoingMessages.pull()) shouldBe None
     } finally await(page.close())
@@ -412,7 +532,7 @@ final class FrontendDownloadOwnershipSpec extends AnyFlatSpec with Matchers {
     page.retireAfterStorageFailure(() => true) shouldBe true
     await(page.reloadAfterStorageFailure())
     await(page.close())
-    unused.cancels.get() shouldBe 1
+    unused.checkCanceled()
   }
 
   it should "cancel outside the registry lock and let the writer await its source" in {

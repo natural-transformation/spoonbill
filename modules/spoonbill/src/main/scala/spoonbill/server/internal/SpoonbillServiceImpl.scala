@@ -32,7 +32,7 @@ private[spoonbill] final class SpoonbillServiceImpl[F[_]: Effect](
   postService: PostService[F],
   ssrService: ServerSideRenderingService[F, _, _],
   authenticationService: Option[AuthenticationCompletionService[F]] = None,
-  guardedSessions: Boolean = false,
+  bridge: SessionMode.Bridge = SessionMode.Bridge.HttpAndWebSocket,
   contentSecurityPolicy: Option[ScriptNonce => ContentSecurityPolicy] = None
 ) extends SpoonbillService[F] {
 
@@ -50,7 +50,7 @@ private[spoonbill] final class SpoonbillServiceImpl[F[_]: Effect](
 
       // Legacy attachment and long-polling routes have no per-request session
       // binding. Fail closed until those transports participate in the guard.
-      case (_, path) if guardedSessions && path.startsWith("bridge") =>
+      case (_, path) if bridge == SessionMode.Bridge.WebSocketOnly && path.startsWith("bridge") =>
         request.body.cancel().flatMap(_ => commonService.notFoundResponseF)
 
       // Static files
@@ -100,7 +100,7 @@ private[spoonbill] final class SpoonbillServiceImpl[F[_]: Effect](
     }
 
   def ws(wsRequest: WebSocketRequest[F]): F[WebSocketResponse[F]] =
-    if (guardedSessions && !authenticationService.exists(_.acceptsOrigin(wsRequest.httpRequest)))
+    if (bridge == SessionMode.Bridge.WebSocketOnly && !authenticationService.exists(_.acceptsOrigin(wsRequest.httpRequest)))
       Effect[F].fail(BadRequestException("WebSocket origin rejected"))
     else
       (Cookies.deviceId(wsRequest.httpRequest), wsRequest.httpRequest.pq) match {

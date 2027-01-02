@@ -286,6 +286,32 @@ class GuardedPageServiceSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "refuse all HTTP transfer operations immediately without taking the source or retiring the page" in withHost() { host =>
+    import host.*
+    val attached = attach()
+    val canceled = new AtomicInteger
+    val offered = new Stream[Future, Bytes] {
+      def pull(): Future[Option[Bytes]] = fail("unused file")
+      def cancel(): Future[Unit] = { canceled.incrementAndGet(); Future.unit }
+    }
+    try {
+      val app = await(service.getApp(qsid)).get
+      val browser = app.topLevelComponentInstance.browserAccess
+      val id = avocet.Id("1")
+      val handler = Context.FileHandler("file", 1L)(new Context.ElementId(Some("file")))
+      val calls = List(browser.uploadFile("report", offered, None), app.frontend.listFiles(id),
+        app.frontend.uploadFile(id, handler), app.frontend.uploadForm(id))
+      calls.foreach { result =>
+        result.isCompleted shouldBe true
+        await(result.failed) shouldBe a[FileBridgeUnavailable]
+      }
+      drainAndAwait(browser.transitionForce(_ + 1))
+      drainAndAwait(browser.state) shouldBe 9
+    } finally drainAndAwait(attached.release())
+    canceled.get() shouldBe 0
+    await(offered.cancel())
+  }
+
   for (ending <- List("lease expiry", "host close")) {
     it should s"refuse transitions quietly before retirement after $ending" in withHost() { host =>
       import host.*

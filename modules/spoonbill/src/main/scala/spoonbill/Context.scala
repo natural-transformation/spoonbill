@@ -22,6 +22,7 @@ import scala.concurrent.duration.FiniteDuration
 import spoonbill.data.{Bytes, BytesLike}
 import spoonbill.effect.{Effect, Queue, Reporter, Scheduler, Stream}
 import spoonbill.effect.syntax.*
+import spoonbill.effect.io.FileIO
 import spoonbill.internal.{ComponentInstance, EventRegistry, Frontend}
 import spoonbill.state.{StateDeserializer, StateManager, StateSerializer}
 import spoonbill.util.{JsCode, Lens}
@@ -338,8 +339,8 @@ object Context {
      * the stream yourself. Make cancellation safe to repeat because Spoonbill
      * may already have canceled it.
      *
-     * Guarded sessions disable the HTTP bridge, so GET and HEAD always
-     * return 404 for this link. For unguarded sessions, HEAD reads metadata
+     * Guarded sessions reject this call with FileBridgeUnavailable before
+     * accepting the source. For unguarded sessions, HEAD reads metadata
      * only and the first authorized GET takes the stream.
      * Further GETs return 404 while the page is live and 410 once it is gone.
      * If the request stops after taking the stream but before the HTTP writer
@@ -353,6 +354,10 @@ object Context {
       size: Option[Long],
       mimeType: String = MimeTypes.`application/octet-stream`
     ): F[Unit]
+
+    /** Offer the same selection and length as HttpResponse.file. */
+    final def uploadFile(name: String, file: FileIO.Download, mimeType: String)(using Effect[F]): F[Unit] =
+      uploadFile(name, file.stream[F](), file.length, mimeType)
 
     /**
      * Purge inputs in given form.

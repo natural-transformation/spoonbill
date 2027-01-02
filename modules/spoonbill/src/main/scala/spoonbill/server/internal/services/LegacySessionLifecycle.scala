@@ -253,7 +253,8 @@ private[services] final class LegacySessionLifecycle[F[_]: Effect, S: StateSeria
                    connectionId = page.map(ConnectionId.fromUuid),
                    beforeUserCallback = owner.map(check => () => check(())),
                    outputAdmission = owner,
-                   resumes = transport == PollAdmissionMachine.Transport.Poll
+                   resumes = transport == PollAdmissionMachine.Transport.Poll,
+                   bridge = config.sessionMode.bridge
                  )
       extensions = Option.when(config.extensions.nonEmpty) {
                      val checks = owner.map { check =>
