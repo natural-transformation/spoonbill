@@ -999,8 +999,8 @@ https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_http_version[bef
 such as `Some(11L)`, or `None` otherwise. For text, count the encoded bytes.
 An incorrect size can cut through a multibyte character. If a file can grow,
 use `None` to stream it to EOF or supply a snapshot with an exact size.
-The standalone server sends at most the declared bytes. On a length mismatch
-it reports the error and closes the connection. The optional `mimeType`
+The standalone and ZIO HTTP servers send at most the declared bytes. Both
+report a length mismatch and close the connection. The optional `mimeType`
 argument defaults to `application/octet-stream`.
 
 Bound file sizes, counts and processing in the application. Treat names and MIME
@@ -1131,6 +1131,33 @@ The link:state-storage-ownership-design.md#zio-http[scoped example] shows
 the acquisition and layer order.
 
 The release's ZIO HTTP integration targets ZIO HTTP 3.11.6 and ZIO 2.1.27.
+Use matching adapter and `spoonbill-zio-http-runtime` versions.
+The derived server skips the body writer for streamed HEAD and 304
+responses, including your own routes. Acquire any native stream resources
+on first use or release them in the request scope.
+
+Until your handler returns a response, it owns what it opens.
+Interruption during `Effect.delay` can prevent a newly created response
+from reaching Spoonbill. Prefer opening resources on first use or
+arrange scoped release. The standard server cancels unread bodies
+registered by the handler and its child fibers when the write ends.
+Middleware can replace the response or call `provideEnvironment` without
+losing that cleanup. A HEAD or zero-length response waits for cleanup and
+can return 500 if it fails. A blocked cleanup can delay it indefinitely.
+
+Start shared workers at application startup. A handler can start a worker
+by forking it or on first use of a memoized effect, cache or layer.
+A captured `zio.Runtime` or copied fiber-local values can also carry the
+request. When that request ends, it can withdraw a body the worker built
+for another client before the client starts reading. The client can get
+headers followed by a closed connection without a server log entry.
+
+A direct call outside a live request has no automatic withdrawal, even
+in `ZIO.scoped`. The same applies to a late response built after a
+client disconnects and the request has ended. Read each body once or
+arrange release of the underlying source yourself. See the
+link:zio-response-boundaries-review-guide.md[metadata and middleware limits].
+
 Use `ZIOAppDefault`, a `Runtime[R]`, and `Zio2Effect`; old `ZEnv` and
 `DefaultRuntime` examples are not the ZIO 2 setup. The complete
 {code}examples/zio-http/src/main/scala/ZioHttpExample.scala[ZIO HTTP application]

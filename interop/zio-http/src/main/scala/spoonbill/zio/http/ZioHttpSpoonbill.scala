@@ -3,6 +3,7 @@ package spoonbill.zio.http
 import _root_.zio.{Chunk, Exit, Promise, RIO, Scope, Task, UIO, ZIO}
 import _root_.zio.http.*
 import _root_.zio.http.codec.PathCodec
+import _root_.zio.http.netty.server.ServerResponseScope
 import _root_.zio.stream.ZStream
 import spoonbill.data.{Bytes, BytesLike}
 import spoonbill.effect.{Queue, Reporter, Stream as KStream}
@@ -20,7 +21,7 @@ import spoonbill.state.{StateDeserializer, StateSerializer}
 import spoonbill.web.{PathAndQuery as PQ, Request as SpoonbillRequest, Response as SpoonbillResponse}
 import spoonbill.web.WebSocketLimits
 import spoonbill.zio.ChunkBytesLike
-import spoonbill.zio.{Zio2Effect, ZioFailure}
+import spoonbill.zio.Zio2Effect
 import spoonbill.zio.streams.*
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.*
@@ -29,6 +30,27 @@ object ZioHttpSpoonbill {
   /** One registration shared by all listeners in the application scope.
     * Readiness can recover after a local lease replacement. Termination is
     * permanent and fails with the underlying page service's error on loss.
+    *
+    * Streamed responses are single-use. The standard server withdraws
+    * unread bodies registered during a request when its write ends, even
+    * after middleware replaces the response or the routes' environment.
+    * Forks, captured runtimes and copies of the handler's fiber-local
+    * values inherit that request. Joining another fiber keeps the
+    * joining request's lifetime.
+    *
+    * Start shared workers at application startup. A worker started on
+    * first use in a handler can build another request's response while
+    * the first request still owns it. If the first write ends before
+    * consumption, the other client can receive headers and a closed
+    * connection. A later reader gets "Response body already claimed or canceled".
+    *
+    * Direct callers outside a live request own their unread bodies.
+    * This includes a route that outlives its request, WebSocket handlers,
+    * finalizers of the request's own scope and calls the body stream
+    * makes during the write. A fiber the handler forked stays inside
+    * the request until the write ends, even if a timeout fired earlier.
+    * Prefer acquiring resources on first pull. Arrange release if a
+    * handler is interrupted before it returns its response.
     */
   final class ManagedRoutes[R] private[http] (
     val routes: Routes[R, Response],
@@ -123,7 +145,12 @@ class ZioHttpSpoonbill[R] {
     require(wsSetupTimeout > Duration.Zero, "wsSetupTimeout must be positive")
     require(wsMaxMessageBytes > 0, "wsMaxMessageBytes must be positive")
     require(wsMaxQueuedMessages > 0, "wsMaxQueuedMessages must be positive")
-    _root_.zio.http.netty.SpoonbillWebSocketRuntime.verify()
+    val runtime = _root_.zio.http.netty.SpoonbillWebSocketRuntime
+    runtime.verify()
+    // Older derived runtimes only checked WebSocket admission, or kept the
+    // end of a request in the environment.
+    require(runtime.getClass.getResource("server/ServerResponseScope$.class") != null,
+      "Missing ZIO HTTP response support. Use matching spoonbill-zio-http and spoonbill-zio-http-runtime versions.")
   }
 
   private[http] def routes[S, M](
@@ -535,37 +562,33 @@ class ZioHttpSpoonbill[R] {
     ZIO.uninterruptibleMask { restore =>
       restore(spoonbillServer.http(spoonbillRequest)).flatMap {
         case SpoonbillResponse(status, stream, responseHeaders, contentLength) =>
-          val headers = Headers(responseHeaders.map { case (name, value) => Header.Custom(name, value) })
-          def response(body: Body): Response =
-            Response(
-              status = HttpStatusConverter.fromSpoonbillStatus(status),
-              headers = headers,
-              body = body
-            )
-          // The adapter owns this response. ZIO HTTP interrupts the stream
-          // on disconnect. Normal EOF leaves cleanup to the source.
-          lazy val body: ZStream[R, Throwable, Byte] =
-            stream.toZStream.flatMap { (bytes: Bytes) =>
-              ZStream.fromIterable(bytes.as[Array[Byte]])
-            }.ensuringWith {
-              case Exit.Success(_) => ZIO.unit
-              case Exit.Failure(cause) =>
-                ZIO.suspend(stream.cancel()).catchAllCause { cleanup =>
-                  val error = ZioFailure.primary(cleanup)(identity).getOrElse(cleanup.squash)
-                  val primary = cause.failureOption.collect { case t: Throwable => t }.orElse(cause.dieOption)
-                  if (primary.exists(_ eq error)) ZIO.unit
-                  else ZIO.attempt(reporter.error("ZIO HTTP response stream cleanup failed", error)).ignore
-                }
-            }
+          val owner = new ResponseSource(stream, reporter)
+          val metadata = ZIO.attempt {
+            val fields = ResponseBoundary.metadata(responseHeaders, contentLength)
+            val delivery = fields.delivery(status.code, spoonbillRequest.method == SpoonbillRequest.Method.Head)
+            val headers = Headers(fields.fields.map { case (name, value) => Header.Custom(name, value) })
+            (headers, delivery)
+          }.mapError(cause => new java.io.IOException("Invalid response metadata", cause))
+          metadata.tapError(owner.invalid).flatMap { case (headers, delivery) =>
+            def response(body: Body): Response =
+              Response(status = HttpStatusConverter.fromSpoonbillStatus(status), headers = headers, body = body)
 
-          contentLength match {
-            // ZIO HTTP 3.11.x never completes a streamed body declared as zero bytes,
-            // which stalls the next request on a kept-alive connection. Body.empty
-            // completes it. The discarded stream may own a resource, so it is
-            // cancelled (not drained) before the response is returned.
-            case Some(0L)     => ZIO.suspend(stream.cancel()).as(response(Body.empty))
-            case Some(length) => Body.fromStreamEnv(body, length).map(response)
-            case None         => Body.fromStreamChunkedEnv(body).map(response)
+            import ResponseBoundary.Delivery
+            delivery match {
+              case Delivery.Empty => owner.discard.as(response(Body.empty))
+              case Delivery.Representation(length) =>
+                // Preserve an unknown representation length. A strict
+                // empty body would invent Content-Length: 0.
+                val empty = length match {
+                  case Some(n) => Body.fromStream(ZStream.empty, n)
+                  case None    => Body.fromStreamChunked(ZStream.empty)
+                }
+                owner.discard.as(response(empty))
+              case Delivery.Streamed(length) =>
+                // Resolve the transport lifetime here. The body owner never
+                // infers request ownership from the application's environment.
+                ServerResponseScope.get.flatMap(request => owner.body(length, request)).map(response)
+            }
           }
       }
     }
