@@ -26,4 +26,37 @@ private[spoonbill] object ResponseCommitment {
     case Some(0L) => Staging.Append(budget.copy(empty = budget.empty - 1))
     case Some(n) => Staging.Append(budget.copy(bytes = budget.bytes - n.toInt))
   }
+
+  /** Capacity of actual staging arrays. Only a filling response can
+    * reserve space. Sealing gives all of its credit to the writer.
+    * The listener supplies free and held from the same atomic snapshot.
+    */
+  enum Lease {
+    case Filling(bytes: Long)
+    case Writing(bytes: Long)
+    case Released
+
+    def held: Long = this match {
+      case Filling(n) => n
+      case Writing(n) => n
+      case Released   => 0L
+    }
+  }
+
+  enum Operation {
+    case Reserve(bytes: Long)
+    case Seal, Release
+  }
+
+  enum Decision { case Allow, Full, Closed }
+
+  def allocate(free: Long, lease: Lease, operation: Operation): (Long, Lease, Decision) =
+    (lease, operation) match {
+      case (Lease.Filling(n), Operation.Reserve(bytes)) =>
+        if (bytes >= 0L && bytes <= free) (free - bytes, Lease.Filling(n + bytes), Decision.Allow)
+        else (free, lease, Decision.Full)
+      case (Lease.Filling(n), Operation.Seal) => (free, Lease.Writing(n), Decision.Allow)
+      case (_, Operation.Release)             => (free + lease.held, Lease.Released, Decision.Allow)
+      case _                                  => (free, lease, Decision.Closed)
+    }
 }

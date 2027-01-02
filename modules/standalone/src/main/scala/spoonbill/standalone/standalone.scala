@@ -35,13 +35,15 @@ def buildServer[F[_]: Effect, B: BytesLike](
   maxConnections: Int = 1024,
   closeNotificationWorkers: Int = 2,
   maxHttp10ResponseBytes: Int = 8 * 1024 * 1024,
-  http10ResponseTimeout: FiniteDuration = 30.seconds
+  http10ResponseTimeout: FiniteDuration = 30.seconds,
+  maxHttp10StagingBytes: Long = HttpServer.defaultHttp10StagingBytes
 )(implicit ec: ExecutionContext): F[ServerSocket.ServerSocketHandler[F]] =
   HttpServer.withConnection[F, B](address, group = group, gracefulShutdown = gracefulShutdown,
     maxRequestHeaderBytes = maxRequestHeaderBytes, requestHeaderTimeout = requestHeaderTimeout,
     requestBodyTimeout = requestBodyTimeout, maxChunkLineBytes = maxChunkLineBytes, maxTrailerBytes = maxTrailerBytes,
     maxConnections = maxConnections, closeNotificationWorkers = closeNotificationWorkers,
-    maxHttp10ResponseBytes = maxHttp10ResponseBytes, http10ResponseTimeout = http10ResponseTimeout)(
+    maxHttp10ResponseBytes = maxHttp10ResponseBytes, http10ResponseTimeout = http10ResponseTimeout,
+    maxHttp10StagingBytes = maxHttp10StagingBytes)(
     serveRequests(service, () => true, wsSetupTimeout, wsMaxMessageBytes, wsMessageTimeout))
 
 private[standalone] def serveRequests[F[_]: Effect, B: BytesLike](

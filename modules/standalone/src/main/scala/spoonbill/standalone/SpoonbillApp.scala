@@ -19,7 +19,8 @@ abstract class SpoonbillApp[F[_]: Effect, B: BytesLike, S: StateSerializer: Stat
   address: SocketAddress = new InetSocketAddress("localhost", 8080),
   gracefulShutdown: Boolean = false,
   maxHttp10ResponseBytes: Int = 8 * 1024 * 1024,
-  http10ResponseTimeout: FiniteDuration = 30.seconds
+  http10ResponseTimeout: FiniteDuration = 30.seconds,
+  maxHttp10StagingBytes: Long = HttpServer.defaultHttp10StagingBytes
 ) {
 
   implicit lazy val executionContext: ExecutionContextExecutorService =
@@ -50,7 +51,8 @@ abstract class SpoonbillApp[F[_]: Effect, B: BytesLike, S: StateSerializer: Stat
         pages <- host.open(openPages(cfg).getOrElse(spoonbillService(cfg)))
         handler <- host.acquire {
           HttpServer.withConnection[F, B](address, group = Some(channelGroup), gracefulShutdown = gracefulShutdown,
-            maxHttp10ResponseBytes = maxHttp10ResponseBytes, http10ResponseTimeout = http10ResponseTimeout)(
+            maxHttp10ResponseBytes = maxHttp10ResponseBytes, http10ResponseTimeout = http10ResponseTimeout,
+            maxHttp10StagingBytes = maxHttp10StagingBytes)(
             serveRequests(pages.service, () => host.accepting(pages)))
         }(_.stopServingRequests())
         bound <- F.delay(handler.localAddress)

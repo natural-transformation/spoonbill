@@ -16,6 +16,21 @@ private def outcome : Staging → String
   | .tooLarge => "large"
   | .tooManyEmpty => "empty"
 
+private def leaseName : Lease → String
+  | .filling n => s!"Filling({n})"
+  | .writing n => s!"Writing({n})"
+  | .released => "Released"
+
+private def operationName : Operation → String
+  | .reserve n => toString n
+  | .seal => "seal"
+  | .release => "release"
+
+private def decisionName : Decision → String
+  | .allow => "Allow"
+  | .full => "Full"
+  | .closed => "Closed"
+
 def rows : Array String := Id.run do
   let mut out := #[]
   for code in ([-2147483648, -1, 0, 100, 101, 199, 200, 204, 299, 520, 599, 600, 2147483647] : List Int) do
@@ -30,6 +45,13 @@ def rows : Array String := Id.run do
       if left ≤ 2147483647 then
         for empty in [0, 1, 2, 65536] do
           out := out.push s!"stage\t{left}\t{empty}\t{size}\t{outcome (stage ⟨left, empty⟩ input)}"
+  -- Include both sides of page and signed JVM integer boundaries.
+  let capacities := [0, 1, 2, 65535, 65536, 2147483647, 9223372036854775806]
+  for free in capacities do
+    for lease in [Lease.filling 0, .filling 1, .writing 0, .writing 1, .released] do
+      for op in [Operation.seal, .release] ++ capacities.map Operation.reserve do
+        let (left, next, decision) := allocate free lease op
+        out := out.push s!"pool\t{free}\t{leaseName lease}\t{operationName op}\t{left} {leaseName next} {decisionName decision}"
   return out
 
 end SpoonbillCore.Commitment

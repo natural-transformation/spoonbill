@@ -118,6 +118,7 @@ final class ResponseCommitmentSpec extends AnyFlatSpec with Matchers {
       val errors = exchange(body, max = 3) { (wire, _) => wire shouldBe rejection }
       errors should have size 1
       errors.head shouldBe a[IOException]
+      if (piece.nonEmpty) errors.head.getMessage should include("maxHttp10ResponseBytes=3")
       body.pulls.get() shouldBe attempts
       body.cancels.get() shouldBe 1
     }
@@ -136,6 +137,7 @@ final class ResponseCommitmentSpec extends AnyFlatSpec with Matchers {
     } finally cleanup.trySuccess(())
     errors should have size 1
     errors.head shouldBe a[TimeoutException]
+    errors.head.getMessage should include("http10ResponseTimeout")
     body.pulls.get() shouldBe 1
     body.cancels.get() shouldBe 1
   }

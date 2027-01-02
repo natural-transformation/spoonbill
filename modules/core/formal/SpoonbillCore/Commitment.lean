@@ -184,4 +184,87 @@ theorem stage_empty (b : Budget) :
       if b.empty = 0 then .tooManyEmpty else .append ⟨b.bytes, b.empty - 1⟩ := by
   simp [stage]
 
+/-! ## One staging pool per listener
+
+An allocation is charged at its array capacity before allocation. The final
+partial-page copy is charged too. The writer holds the same lease through
+the write. All transitions run under the listener's accounting lock.
+The interpreter erases a released buffer's pages before returning credit. -/
+
+inductive Lease where
+  | filling (bytes : Nat)
+  | writing (bytes : Nat)
+  | released
+  deriving DecidableEq
+
+inductive Operation where
+  | reserve (bytes : Nat)
+  | seal | release
+  deriving DecidableEq
+
+inductive Decision where
+  | allow | full | closed
+  deriving DecidableEq
+
+def held : Lease → Nat
+  | .filling n | .writing n => n
+  | .released => 0
+
+def allocate (free : Nat) : Lease → Operation → Nat × Lease × Decision
+  | .filling n, .reserve bytes =>
+    if bytes ≤ free then (free - bytes, .filling (n + bytes), .allow)
+    else (free, .filling n, .full)
+  | .filling n, .seal => (free, .writing n, .allow)
+  | lease, .release => (free + held lease, .released, .allow)
+  | lease, _ => (free, lease, .closed)
+
+theorem reserve_iff (free bytes : Nat) (lease : Lease) :
+    (allocate free lease (.reserve bytes)).2.2 = .allow ↔
+      (∃ n, lease = .filling n) ∧ bytes ≤ free := by
+  cases lease <;> simp [allocate]
+  split <;> simp_all
+
+theorem allocation_balance (free : Nat) (lease : Lease) (op : Operation) :
+    let next := allocate free lease op
+    next.1 + held next.2.1 = free + held lease := by
+  cases lease <;> cases op <;> simp [allocate, held]
+  split <;> simp <;> omega
+
+/-- Sealing keeps all credit and prevents any further allocation. -/
+theorem sealed_lease (free n more : Nat) :
+    allocate free (.filling n) .seal = (free, .writing n, .allow) ∧
+    allocate free (.writing n) (.reserve more) = (free, .writing n, .closed) := ⟨rfl, rfl⟩
+
+/-- A late reader cannot take, or return, any credit after timeout. -/
+theorem released_lease (free n : Nat) (op : Operation) :
+    allocate free .released (.reserve n) = (free, .released, .closed) ∧
+    (allocate free .released op).1 = free ∧ (allocate free .released op).2.1 = .released := by
+  cases op <;> exact ⟨rfl, rfl, rfl⟩
+
+/-- A transition updates any one lease in an arbitrary collection. -/
+inductive Pool (capacity : Nat) : Nat → List Lease → Prop where
+  | start : Pool capacity capacity []
+  | create {free leases} : Pool capacity free leases → Pool capacity free (.filling 0 :: leases)
+  | change {free left right lease op nextFree nextLease answer} :
+      Pool capacity free (left ++ lease :: right) →
+      allocate free lease op = (nextFree, nextLease, answer) →
+      Pool capacity nextFree (left ++ nextLease :: right)
+
+theorem pool_balance {capacity free : Nat} {leases : List Lease}
+    (history : Pool capacity free leases) :
+    free + (leases.map held).sum = capacity := by
+  induction history with
+  | start => simp
+  | create _ ih => simpa [held] using ih
+  | @change free left right lease op nextFree nextLease answer _ change ih =>
+    have h := allocation_balance free lease op
+    rw [change] at h
+    simp at h ih ⊢
+    omega
+
+theorem pool_bounded {capacity free : Nat} {leases : List Lease}
+    (history : Pool capacity free leases) : (leases.map held).sum ≤ capacity := by
+  have := pool_balance history
+  omega
+
 end SpoonbillCore.Commitment

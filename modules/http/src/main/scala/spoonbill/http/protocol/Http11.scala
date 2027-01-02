@@ -4,7 +4,7 @@ import scala.collection.mutable
 import scala.concurrent.ExecutionContext
 import scala.concurrent.duration.*
 import spoonbill.effect.io.ExactLength
-import spoonbill.http.Http10Response
+import spoonbill.http.{Http10Response, Http10Staging, HttpServer}
 import spoonbill.data.BytesLike
 import spoonbill.data.syntax._
 import spoonbill.effect.{Decoder, Effect, StateCell, Stream}
@@ -432,7 +432,8 @@ class Http11[B: BytesLike](
     requestClose: Boolean,
     maxHttp10ResponseBytes: Int = 8 * 1024 * 1024,
     http10ResponseTimeout: FiniteDuration = 30.seconds,
-    onClose: (() => Unit) => (() => Unit) = _ => () => ()
+    onClose: (() => Unit) => (() => Unit) = _ => () => (),
+    buffer: => Http10Staging#Buffer = new Http10Staging(HttpServer.defaultHttp10StagingBytes).newBuffer()
   ): F[Rendered[F, B]] = Effect[F].delayAsync {
     val book = Effect.bookkeeping(Effect[F])
     val (plan, fields) = framing(response, method, version, requestClose)
@@ -445,11 +446,16 @@ class Http11[B: BytesLike](
         // Validate metadata before the first source pull. No wire output is
         // possible until the entire source has succeeded.
         Headers.validateValue(response.status.phrase)
-        Http10Response.prepare(response.body, maxHttp10ResponseBytes, http10ResponseTimeout, onClose)(
+        val staged = buffer
+        Http10Response.prepare(response.body, maxHttp10ResponseBytes, http10ResponseTimeout, onClose, staged)(
           using book, BytesLike[B]
-        ).flatMap { bytes =>
-          val head = header((Headers.ContentLength -> bytes.length.toString) +: fields)
-          Stream(head, bytes).mat[F]().map(output => Rendered(output, last = true))
+        ).flatMap { length =>
+          val head = header((Headers.ContentLength -> length.toString) +: fields)
+          val pages = new Stream[F, B]()(using book) {
+            def pull(): F[Option[B]] = book.delay(staged.next().map(BytesLike[B].wrapArray))
+            def cancel(): F[Unit] = book.delay(staged.release())
+          }
+          book.pure(Rendered(new Output(head, Body.Staged, pages)(using book), last = true))
         }
       case body =>
         val source = body match {

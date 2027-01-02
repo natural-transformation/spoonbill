@@ -17,6 +17,9 @@ import scala.util.control.NonFatal
 
 object HttpServer {
 
+  /** Shared by all concurrent unsized HTTP/1.0 responses of one listener. */
+  def defaultHttp10StagingBytes: Long = Runtime.getRuntime.maxMemory() / 4
+
   /** Only the upgrade adapter, after a successful claim, can authorize
     * a protocol switch. A status code alone cannot transfer the socket.
     */
@@ -34,7 +37,10 @@ object HttpServer {
    * Unsized HTTP/1.0 responses are buffered up to maxHttp10ResponseBytes,
    * for at most http10ResponseTimeout, before writing a header. Source
    * failure or exceeding either bound produces 500 and closes the socket.
-   * For large or live responses use HTTP/1.1 or an exact length.
+   * maxHttp10StagingBytes caps staging arrays for all such responses of
+   * this listener, including pending writes. A response that cannot obtain
+   * capacity gets a 500. For large or live responses use HTTP/1.1 or an
+   * exact length.
    *
    * @see
    *   [[ServerSocket.bind]]
@@ -53,13 +59,14 @@ object HttpServer {
     maxConnections: Int = 1024,
     closeNotificationWorkers: Int = 2,
     maxHttp10ResponseBytes: Int = 8 * 1024 * 1024,
-    http10ResponseTimeout: FiniteDuration = 30.seconds
+    http10ResponseTimeout: FiniteDuration = 30.seconds,
+    maxHttp10StagingBytes: Long = defaultHttp10StagingBytes
   )(
     f: Request[Stream[F, B]] => F[Response[Stream[F, B]]]
   )(implicit ec: ExecutionContext): F[ServerSocket.ServerSocketHandler[F]] = {
     withConnection[F, B](address, backlog, bufferSize, group, gracefulShutdown,
       maxRequestHeaderBytes, requestHeaderTimeout, requestBodyTimeout, maxChunkLineBytes, maxTrailerBytes,
-      maxConnections, closeNotificationWorkers, maxHttp10ResponseBytes, http10ResponseTimeout) { (request, client, transport) =>
+      maxConnections, closeNotificationWorkers, maxHttp10ResponseBytes, http10ResponseTimeout, maxHttp10StagingBytes) { (request, client, transport) =>
       def dispatch(using owned: Effect[F]): F[Reply[Stream[F, B]]] = {
         val input = new HttpUpgradeInput[F, B](request.body, transport)
         owned.delayAsync(f(request.copy(body = input))).flatMap { response =>
@@ -92,7 +99,8 @@ object HttpServer {
     maxConnections: Int = 1024,
     closeNotificationWorkers: Int = 2,
     maxHttp10ResponseBytes: Int = 8 * 1024 * 1024,
-    http10ResponseTimeout: FiniteDuration = 30.seconds
+    http10ResponseTimeout: FiniteDuration = 30.seconds,
+    maxHttp10StagingBytes: Long = defaultHttp10StagingBytes
   )(
     f: (Request[Stream[F, B]], RawDataSocket[F, B], Stream[F, B]) => F[Reply[Stream[F, B]]]
   )(implicit ec: ExecutionContext): F[ServerSocket.ServerSocketHandler[F]] = {
@@ -108,6 +116,7 @@ object HttpServer {
     def listen(using internal: Effect[F]): F[ServerSocket.ServerSocketHandler[F]] = {
     val InternalServerErrorMessage = BytesLike[B].ascii("Internal server error")
     val http11                     = new Http11[B](maxRequestHeaderBytes, maxChunkLineBytes, maxTrailerBytes)
+    val staging = new Http10Staging(maxHttp10StagingBytes)
     val closeDispatcher = new SocketCloseDispatcher(maxConnections, closeNotificationWorkers)
 
     ServerSocket.accept[F, B](address, backlog, bufferSize, group, gracefulShutdown) { client =>
@@ -117,6 +126,9 @@ object HttpServer {
           reservation.cancel()
           client.shutdown()
         case Some(reservation) =>
+          // HTTP/1.0 always ends this connection. The buffer shares its
+          // capacity with the listener until the write or shutdown ends.
+          val buffer = staging.newBuffer()
           val deadline = new RequestDeadline(requestHeaderTimeout, () => client.shutdownFromDeadline())
           val bodyDeadline = new RequestDeadline(requestBodyTimeout, () => client.shutdownFromDeadline())
           val bodyLock = new Object
@@ -191,6 +203,7 @@ object HttpServer {
           // original failure even if either part of cleanup also fails.
           def release(body: Stream[F, B], error: Throwable, report: Boolean): F[Unit] = Effect[F].uncancelable {
             Effect[F].delayAsync(client.shutdown()).recover { case NonFatal(_) => () } *>
+              Effect[F].delay(buffer.release()) *>
               // A custom reporter may itself fail. Cleanup and the original
               // framing error must survive that failure.
               (if (report) Effect[F].delay(ec.reportFailure(error)).recover { case NonFatal(_) => () }
@@ -243,7 +256,7 @@ object HttpServer {
                   } else {
                     http11.renderFor(response, request.method, incoming.version,
                       ResponseFramingMachine.closes(request.headers), maxHttp10ResponseBytes, http10ResponseTimeout,
-                      notify => client.subscribeClose(_ => notify())).map(Option(_)).recoverF {
+                      notify => client.subscribeClose(_ => notify()), buffer).map(Option(_)).recoverF {
                       case error: Http10Response.Rejected => reject(error.getCause).as(None)
                       case NonFatal(error) => abort(response.body, error, report = true)
                     }
@@ -265,7 +278,7 @@ object HttpServer {
               // last response without dispatching anything after it.
               sent.flatMap(last => if (last) Effect[F].unit else serve())
           }
-          val serving = serve().recoverF { case NonFatal(error) => finish() *> Effect[F].fail(error) } *> finish()
+          val serving = buffer.use(Effect[F].guarantee(Effect[F].delayAsync(serve()))(finish()))
           def settled(): F[Unit] = Effect[F].delay(reservation.connectionFinished()) *> reservation.awaitReleased[F]()
           serving.recoverF { case NonFatal(error) => settled() *> Effect[F].fail(error) } *> settled()
       }
