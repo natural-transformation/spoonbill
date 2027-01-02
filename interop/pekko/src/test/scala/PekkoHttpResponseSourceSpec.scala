@@ -24,7 +24,7 @@ final class PekkoHttpResponseSourceSpec extends HttpResponseSourceContract with 
   protected def serve(config: SpoonbillServiceConfig[Future, Int, Unit])(test: Int => Unit): Unit =
     TestHttpServer.withPort(pekkoHttpService(config), 10.seconds)(test)
 
-  protected def direct(config: SpoonbillServiceConfig[Future, Int, Unit])(inspect: Future[?] => Unit): Unit = {
+  protected def direct(config: SpoonbillServiceConfig[Future, Int, Unit])(inspect: Future[?] => Unit): Int = {
     // Drain ready callbacks before inspecting the route's result.
     given inlineTasks: ExecutionContextExecutor = ExecutionContext.fromExecutor(_.run())
     val service = pekkoHttpService(config)
@@ -36,7 +36,7 @@ final class PekkoHttpResponseSourceSpec extends HttpResponseSourceContract with 
         inspect(result)
         result
       }
-      Await.result(run(HttpRequest(uri = "/source")), 5.seconds).status.intValue shouldBe 200
+      Await.result(run(HttpRequest(uri = "/source")), 5.seconds).status.intValue
     } finally {
       service.close()
       Await.result(service.termination, 10.seconds)

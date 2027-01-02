@@ -18,7 +18,7 @@ package spoonbill
 
 import _root_.akka.actor.ActorSystem
 import _root_.akka.http.scaladsl.model.*
-import _root_.akka.http.scaladsl.model.headers.{RawHeader, `Timeout-Access`}
+import _root_.akka.http.scaladsl.model.headers.{Connection, RawHeader, `Timeout-Access`}
 import _root_.akka.http.scaladsl.model.ws.{BinaryMessage, Message, TextMessage, WebSocketUpgrade}
 import _root_.akka.http.scaladsl.server.Directives.*
 import _root_.akka.http.scaladsl.server.Route
@@ -411,7 +411,7 @@ package object akka {
                 .run()
             }
           val spoonbillRequest = mkSpoonbillRequest(request, path.toString, body)
-          val responseF        = handleHttpResponse(spoonbillServer, spoonbillRequest, reporter)
+          val responseF        = handleHttpResponse(spoonbillServer, spoonbillRequest, request.protocol, reporter)
           complete(responseF)
         }
       }
@@ -437,24 +437,34 @@ package object akka {
   private def handleHttpResponse[F[_]: Effect](
     spoonbillServer: SpoonbillService[F],
     spoonbillRequest: SpoonbillHttpRequest[F],
+    protocol: HttpProtocol,
     reporter: Reporter
   )(implicit ec: ExecutionContext): Future[HttpResponse] =
     Effect[F].toFuture(spoonbillServer.http(spoonbillRequest)).flatMap {
       case SpoonbillResponse(status, body, responseHeaders, length) =>
-        val (contentTypeOpt, headers) = getContentTypeAndResponseHeaders(responseHeaders)
-        val contentType = contentTypeOpt.getOrElse(ContentTypes.NoContentType)
-        val code = StatusCode.int2StatusCode(status.code)
+        import HttpResponseSource.Delivery
         val response = new HttpResponseSource(body, reporter)
-        if (length.contains(0L)) {
-          // No subscription will run for an empty entity.
-          response.cancel().map(_ => HttpResponse(code, headers, HttpEntity(contentType, ByteString.empty)))
-        } else {
-          val source = Source.fromPublisher(SpoonbillStreamPublisher.response(response)).map(_.as[ByteString])
-          val entity = length match {
-            case Some(n) => HttpEntity(contentType, n, source)
-            case None    => HttpEntity(contentType, source)
+        response.prepareFinal(status.code) {
+          val (contentTypeOpt, headers) = getContentTypeAndResponseHeaders(responseHeaders)
+          val contentType = contentTypeOpt.getOrElse(ContentTypes.NoContentType)
+          val code = StatusCode.int2StatusCode(status.code)
+          if (length.contains(0L) || !code.allowsEntity) {
+            // Akka 10.2.9 omits the length on 205. HTTP/1.x needs EOF here
+            // except on HEAD. HTTP/2 already ends the response per stream.
+            val sent =
+              if (code == StatusCodes.ResetContent && spoonbillRequest.method != SpoonbillRequest.Method.Head &&
+                  protocol != HttpProtocols.`HTTP/2.0`)
+                headers.filterNot(_.is("connection")) :+ Connection("close")
+              else headers
+            Delivery.Empty(HttpResponse(code, sent, HttpEntity(contentType, ByteString.empty)))
+          } else {
+            val source = Source.fromPublisher(SpoonbillStreamPublisher.response(response)).map(_.as[ByteString])
+            val entity = length match {
+              case Some(n) => HttpEntity(contentType, n, source)
+              case None    => HttpEntity(contentType, source)
+            }
+            Delivery.Streamed(HttpResponse(code, headers, entity))
           }
-          Future.successful(HttpResponse(code, headers, entity))
         }
     }
 

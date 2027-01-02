@@ -10,15 +10,22 @@ that released its file in `cancel()` could keep it open.
 In GitHub's **Files changed**, open `handleHttpResponse` in
 [Akka](../interop/akka/src/main/scala/spoonbill/akka/package.scala) or
 [Pekko](../interop/pekko/src/main/scala/spoonbill/pekko/package.scala).
-Compare the two branches.
+Check how both adapters select delivery.
 
-* **Declared length zero.** The route calls `cancel()` without pulling,
-  waits for cleanup, then returns an empty entity with the original status,
-  content type and headers. If cleanup fails, the reporter receives the
+* **Refused response.** The route owns the input during construction.
+  A 1xx final status or a host exception leaves no publisher to clean
+  it up. Wait for one cancellation and preserve the original error.
+  Report a different cleanup error once.
+* **Declared length zero or [status 204, 205 or 304](http-status-without-content-review-guide.md).**
+  The route calls `cancel()` without pulling,
+  waits for cleanup, then returns an empty entity with the original status
+  and content type. For 205 on HTTP/1.x, Akka replaces any Connection
+  header with `close` unless the route sees HEAD.
+  If cleanup fails, the reporter receives the
   error and the route still sends the empty response. If cleanup never
   finishes, there is no cleanup failure to report. The default HTTP/1.1
   request timeout can return 503 after 20 seconds on either server.
-* **Positive or unknown length.** The route creates a single-subscriber
+* **Positive or unknown length when a body is allowed.** The route creates a single-subscriber
   HTTP publisher. Follow `Event.Fail` in the
   [Akka](../interop/akka/src/main/scala/spoonbill/akka/util/SpoonbillStreamPublisher.scala)
   or [Pekko](../interop/pekko/src/main/scala/spoonbill/pekko/util/SpoonbillStreamPublisher.scala)
@@ -31,7 +38,7 @@ Compare the two branches.
 
 [HttpResponseSource](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/HttpResponseSource.scala)
 runs the cancellation effect. It reports a distinct cleanup error through
-the configured reporter and preserves the response or original pull error.
+the configured reporter and preserves the response or original error.
 The same exception object needs no second report. The route and publisher
 never share a cleanup flag.
 
@@ -45,7 +52,7 @@ cleanup to the stream when its pull fails. WebSocket release is unchanged.
 
 ## Before subscription
 
-A server can discard a positive or unsized response without subscribing
+A server can discard a response that permits a body without subscribing
 to its source. That leaves no subscription to cancel. A route can finish
 successfully in this case. Even a termination callback on the body needs
 the server to materialize the stream first.
@@ -65,7 +72,9 @@ Pekko HTTP 2.0.1 enables HTTP/2 by default on `Http().newServerAt(...).bind(rout
 An HTTP/1.1-only deployment can set `pekko.http.server.enable-http2 = off`
 in `application.conf`. That avoided the ordinary close case only.
 Neither switching bindings nor disabling HTTP/2 protects against a reset
-or a request timeout. Spoonbill changes no defaults.
+or a request timeout. A server shutdown can have the same effect if
+it closes the connection before the route answers. Spoonbill changes
+no listener defaults.
 
 I also ran a plain Pekko route on loopback with a publisher recording
 subscription and a `watchTermination` callback recording materialization.
@@ -82,10 +91,8 @@ Each row describes one local check with JDK 21.
 These observations do not establish a timing threshold. The pipelined case
 shows why a fixed subscription deadline could also discard a healthy
 response. No TLS or proxy was involved. On Akka HTTP too, a route that
-outlives the request timeout can leave the source open. Both servers can
-return 500 for a streamed 204, 205 or 304 and leave that source open.
-Avoid attaching such bodies. Defer opening a file or cursor until the
-first pull where possible.
+outlives the request timeout can leave the source open. Defer opening a
+file or cursor until the first pull where possible.
 
 ## Run locally
 
@@ -98,8 +105,8 @@ nix develop --no-write-lock-file --command sbt --batch --supershell=false \
 ```
 
 The [shared tests](../misc/reactive-streams-tests/HttpResponseSourceContract.scala)
-include six loopback cases per adapter. Each sends one GET with no
-client retries. In the failure cases the test lets the first chunk through,
+include six original loopback cases per adapter. Each sends one GET with
+no client retries. In the failure cases the test lets the first chunk through,
 fails the next pull and waits for cancellation with the client still open.
 The zero-length tests check the status, content type, length, application
 header and absence of body bytes. One makes both cleanup and reporting fail.

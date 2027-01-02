@@ -13,14 +13,14 @@ import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Reporter, Stream}
-import spoonbill.server.{SpoonbillServiceConfig, StateLoader}
+import spoonbill.server.{HttpResponse, SpoonbillServiceConfig, StateLoader}
 import spoonbill.server.internal.services.HttpResponseSource
 import spoonbill.web.{Headers, Response}
 
 /** The same ordinary HTTP route and publisher checks on both actor servers. */
 abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
   protected def serve(config: SpoonbillServiceConfig[Future, Int, Unit])(test: Int => Unit): Unit
-  protected def direct(config: SpoonbillServiceConfig[Future, Int, Unit])(inspect: Future[?] => Unit): Unit
+  protected def direct(config: SpoonbillServiceConfig[Future, Int, Unit])(inspect: Future[?] => Unit): Int
   protected def publish(
     stream: Stream[Future, Bytes],
     reporter: Reporter,
@@ -54,27 +54,205 @@ abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
     }
   }
 
-  private def config(source: Body, length: Option[Long], reporter: Reporter) = {
+  private val responseHeaders = List(Headers.ContentType -> "application/octet-stream", "X-Source" -> "test")
+
+  private def route(reporter: Reporter)(response: => Future[HttpResponse[Future]]) = {
     given ExecutionContext = ExecutionContext.global
-    val headers = List(Headers.ContentType -> "application/octet-stream", "X-Source" -> "test")
     SpoonbillServiceConfig[Future, Int, Unit](
       stateLoader = StateLoader.default(0),
       reporter = reporter,
-      http = { case _ => Future.successful(Response(Response.Status.Ok, source, headers, length)) }
+      http = { case _ => response }
     )
   }
 
-  // One raw request. No client retry can silently replace a failed pull.
-  private def request(source: Body, length: Option[Long], reporter: Reporter)(test: InputStream => Unit): Unit = {
-    serve(config(source, length, reporter)) { port =>
+  private def config(source: Body, length: Option[Long], reporter: Reporter) =
+    route(reporter)(Future.successful(Response(Response.Status.Ok, source, responseHeaders, length)))
+
+  private def request(source: Body, length: Option[Long], reporter: Reporter)(test: InputStream => Unit): Unit =
+    request(config(source, length, reporter), "GET")(test)
+
+  // One raw connection. No client retry can silently replace a failed pull.
+  private def withSocket(service: SpoonbillServiceConfig[Future, Int, Unit])(test: Socket => Unit): Unit =
+    serve(service) { port =>
       val socket = new Socket
       try {
         socket.connect(new InetSocketAddress("127.0.0.1", port), 5000)
         socket.setSoTimeout(5000)
-        val get = "GET /source HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-        socket.getOutputStream.write(get.getBytes(US_ASCII))
-        test(socket.getInputStream)
+        test(socket)
       } finally socket.close()
+    }
+
+  private def request(service: SpoonbillServiceConfig[Future, Int, Unit], method: String)(test: InputStream => Unit): Unit =
+    withSocket(service) { socket =>
+      val message = s"$method /source HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+      socket.getOutputStream.write(message.getBytes(US_ASCII))
+      test(socket.getInputStream)
+    }
+
+  private def checkEmptyResponse(input: InputStream, status: Response.Status): Unit = {
+    val parts = new String(input.readAllBytes(), ISO_8859_1).split("\r\n\r\n", 2)
+    parts.length shouldBe 2
+    parts.head should startWith(s"HTTP/1.1 ${status.code} ")
+    val fields = parts.head.split("\r\n").toList
+    fields should contain("X-Source: test")
+    fields should contain("Content-Type: application/octet-stream")
+    if (status.code == 204 || status.code == 304) parts.head should not include "Content-Length:"
+    parts.head should not include "Transfer-Encoding:"
+    parts.last shouldBe empty
+  }
+
+  private val notModified = Response.Status(304, "Not Modified")
+  for (status <- List(Response.Status(204, "No Content"), Response.Status.ResetContent, notModified)) {
+    "A status without content" should s"support HttpResponse(status, headers) for ${status.code}" in {
+      given ExecutionContext = ExecutionContext.global
+      val service = route(new Reports)(HttpResponse[Future](status, responseHeaders))
+      request(service, "GET")(checkEmptyResponse(_, status))
+    }
+
+    for (length <- List(None, Some(3L)); broken <- List(false, true)) {
+      it should s"cancel an unused ${status.code} stream once (length=$length, failed cleanup=$broken)" in {
+        val reports = new Reports
+        val error = new Exception("unused source")
+        val source = new Body(_ => fail("unexpected pull"), () => if (broken) Future.failed(error) else Future.unit)
+        val service = route(reports)(Future.successful(Response(status, source, responseHeaders, length)))
+        request(service, "GET")(checkEmptyResponse(_, status))
+        source.pulls.get() shouldBe 0
+        source.cancels.get() shouldBe 1
+        reports.seen.asScala.toList shouldBe Option.when(broken)(error).toList
+      }
+    }
+  }
+
+  it should "keep 304 on a HEAD request" in {
+    given ExecutionContext = ExecutionContext.global
+    val service = route(new Reports)(HttpResponse[Future](notModified, responseHeaders))
+    request(service, "HEAD")(checkEmptyResponse(_, notModified))
+  }
+
+  // A client asking the server to close can hide a missing response delimiter.
+  for ((code, length, version) <- List(
+    (200, Some(0L), "HTTP/1.1"),
+    (204, None, "HTTP/1.1"),
+    (304, None, "HTTP/1.1"),
+    (205, None, "HTTP/1.1"),
+    (205, Some(3L), "HTTP/1.1"),
+    (205, None, "HTTP/1.0")
+  )) {
+    val framing = if (code == 205) "send length zero or close" else "allow another request"
+    "An empty response on a persistent connection" should s"$framing ($code, length=$length, $version)" in {
+      given ExecutionContext = ExecutionContext.global
+      val status = Response.Status(code, "test")
+      val service = SpoonbillServiceConfig[Future, Int, Unit](
+        stateLoader = StateLoader.default(0),
+        http = {
+          case req if req.pq.mkString == "/next" => HttpResponse.ok[Future]("abc", responseHeaders)
+          case _ if length.isEmpty => HttpResponse[Future](status, responseHeaders)
+          case _ => Future.successful(Response(status, new Body(_ => fail("unexpected pull")), responseHeaders, length))
+        }
+      )
+      withSocket(service) { socket =>
+        val input = socket.getInputStream
+        // Read exactly the headers. Any stray bytes must surface at EOF or in the next reply.
+        def get(path: String): List[String] = {
+          val message = s"GET $path $version\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+          socket.getOutputStream.write(message.getBytes(US_ASCII))
+          val head = new StringBuilder
+          while (!head.endsWith("\r\n\r\n")) {
+            val next = input.read()
+            if (next < 0) fail(s"the connection ended inside a head: $head")
+            head.append(next.toChar)
+          }
+          head.result().split("\r\n").toList
+        }
+
+        val first = get("/source")
+        first.head should startWith(s"HTTP/1.1 $code ")
+        first.exists(_.startsWith("Transfer-Encoding:")) shouldBe false
+        if (code == 205) first should contain atLeastOneOf ("Content-Length: 0", "Connection: close")
+        else first should not contain "Connection: close"
+        if (first.contains("Connection: close")) input.read() shouldBe -1
+        else {
+          val next = get("/next")
+          next.head should startWith("HTTP/1.1 200 ")
+          next should contain("Content-Length: 3")
+          new String(input.readNBytes(3), US_ASCII) shouldBe "abc"
+        }
+      }
+    }
+  }
+
+  private def checkRefused(
+    code: Int,
+    length: Option[Long],
+    broken: Boolean = false,
+    headers: List[(String, String)] = responseHeaders
+  ): Unit = {
+    val reports = new Reports
+    val error = new Exception("unused source")
+    val source = new Body(_ => fail("unexpected pull"), () => if (broken) Future.failed(error) else Future.unit)
+    val service = route(reports)(Future.successful(Response(Response.Status(code, "test"), source, headers, length)))
+    request(service, "GET") { input =>
+      new String(input.readAllBytes(), ISO_8859_1) should startWith("HTTP/1.1 500 ")
+    }
+    source.pulls.get() shouldBe 0
+    source.cancels.get() shouldBe 1
+    reports.seen.asScala.toList shouldBe Option.when(broken)(error).toList
+  }
+
+  for (code <- List(100, 101, 102, 103); length <- List(None, Some(0L), Some(3L))) {
+    "An ordinary HTTP route" should s"reject informational status $code as its final response (length=$length)" in {
+      checkRefused(code, length)
+    }
+  }
+
+  for ((code, length) <- List((299, 0L), (520, 3L), (200, -1L))) {
+    it should s"release the source when the host refuses the response ($code, length=$length)" in {
+      checkRefused(code, Some(length), broken = true)
+    }
+  }
+
+  it should "release the source when a response header cannot be built" in {
+    checkRefused(200, Some(3L), headers = List("X-Test" -> (null: String)))
+  }
+
+  it should "reject a status below 200 before building a response and name it after cleanup" in {
+    for (code <- List(42, 199)) withClue(s"status=$code ") {
+      val release = Promise[Unit]()
+      val source = new Body(_ => fail("unexpected pull"), () => release.future)
+      val owner = new HttpResponseSource(source, new Reports)
+      val builds = new AtomicInteger
+      val result = owner.prepareFinal[String](code) {
+        builds.incrementAndGet()
+        fail("unexpected build")
+      }
+      val pending = !result.isCompleted
+      release.success(())
+      pending shouldBe true
+      val error = await(result.failed)
+      error shouldBe a[IllegalArgumentException]
+      error.getMessage should endWith(s"at least 200, got $code")
+      builds.get() shouldBe 0
+      source.cancels.get() shouldBe 1
+      source.pulls.get() shouldBe 0
+    }
+  }
+
+  for (same <- List(false, true)) {
+    "A failed response construction" should s"wait for cleanup and keep the original failure (same=$same)" in {
+      val primary = new IllegalArgumentException("response refused")
+      val secondary = if (same) primary else new Exception("cleanup")
+      val release = Promise[Unit]()
+      val reports = new Reports
+      val source = new Body(_ => fail("unexpected pull"), () => release.future)
+      val owner = new HttpResponseSource(source, reports)
+      val result = owner.prepareFinal[String](200)(throw primary)
+      val pending = !result.isCompleted
+      release.failure(secondary)
+      pending shouldBe true
+      await(result.failed) should be theSameInstanceAs primary
+      source.pulls.get() shouldBe 0
+      source.cancels.get() shouldBe 1
+      reports.seen.asScala.toList shouldBe Option.unless(same)(secondary).toList
     }
   }
 
@@ -98,16 +276,21 @@ abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
     }
   }
 
-  "An empty HTTP response" should "wait for its unused source to finish cleanup" in {
-    val release = Promise[Unit]()
-    val observed = Promise[(Int, Boolean)]()
-    val source = new Body(_ => fail("unexpected pull"), () => release.future)
-    direct(config(source, Some(0L), new Reports)) { result =>
-      observed.success((source.cancels.get(), result.isCompleted))
-      release.success(())
+  for ((code, length) <- List((200, Some(0L)), (204, Some(3L)), (205, None), (304, None))) {
+    "An empty HTTP response" should s"wait for cleanup before returning $code" in {
+      val release = Promise[Unit]()
+      val observed = Promise[(Int, Boolean)]()
+      val source = new Body(_ => fail("unexpected pull"), () => release.future)
+      val status = Response.Status(code, "test")
+      val service = route(new Reports)(Future.successful(Response(status, source, responseHeaders, length)))
+      direct(service) { result =>
+        observed.success((source.cancels.get(), result.isCompleted))
+        release.success(())
+      } shouldBe code
+      await(observed.future) shouldBe (1, false)
+      source.pulls.get() shouldBe 0
+      source.cancels.get() shouldBe 1
     }
-    await(observed.future) shouldBe (1, false)
-    source.cancels.get() shouldBe 1
   }
 
   it should "report a synchronous failure to launch cleanup without failing the response" in {
@@ -127,13 +310,18 @@ abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
     reports.seen.asScala.toList shouldBe List(failure)
   }
 
-  "A streamed HTTP response" should "send its declared length and exactly the source bytes" in {
-    val source = new Body(n => Future.successful(Option.when(n == 1)(data)))
-    request(source, Some(3L), new Reports) { input =>
-      val wire = new String(input.readAllBytes(), ISO_8859_1)
-      wire.split("\r\n").toList should contain("Content-Length: 3")
-      wire should endWith("\r\n\r\nabc")
-      source.cancels.get() shouldBe 0
+  for (code <- List(200, 404, 500)) {
+    "A streamed HTTP response" should s"send its declared length and exactly the source bytes ($code)" in {
+      val source = new Body(n => Future.successful(Option.when(n == 1)(data)))
+      val status = Response.Status(code, "test")
+      val service = route(new Reports)(Future.successful(Response(status, source, responseHeaders, Some(3L))))
+      request(service, "GET") { input =>
+        val wire = new String(input.readAllBytes(), ISO_8859_1)
+        wire should startWith(s"HTTP/1.1 $code ")
+        wire.split("\r\n").toList should contain("Content-Length: 3")
+        wire should endWith("\r\n\r\nabc")
+        source.cancels.get() shouldBe 0
+      }
     }
   }
 
