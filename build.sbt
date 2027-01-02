@@ -374,6 +374,7 @@ lazy val akka = project
   .settings(
     normalizedName := "spoonbill-akka",
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "reactive-streams-tests",
+    Test / unmanagedResourceDirectories += (LocalRootProject / baseDirectory).value / "modules" / "http" / "src" / "test" / "resources",
     libraryDependencies ++= Seq(
       ("com.typesafe.akka" %% "akka-actor"  % akkaVersion).cross(CrossVersion.for3Use2_13),
       ("com.typesafe.akka" %% "akka-stream" % akkaVersion).cross(CrossVersion.for3Use2_13),
@@ -389,6 +390,7 @@ lazy val pekko = project
   .settings(
     normalizedName := "spoonbill-pekko",
     Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "misc" / "reactive-streams-tests",
+    Test / unmanagedResourceDirectories += (LocalRootProject / baseDirectory).value / "modules" / "http" / "src" / "test" / "resources",
     libraryDependencies ++= Seq(
       "org.apache.pekko" %% "pekko-actor"          % pekkoVersion,
       "org.apache.pekko" %% "pekko-stream"         % pekkoVersion,

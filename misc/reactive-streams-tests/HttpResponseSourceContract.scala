@@ -215,8 +215,8 @@ abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
     checkRefused(200, Some(3L), headers = List("X-Test" -> (null: String)))
   }
 
-  it should "reject a status below 200 before building a response and name it after cleanup" in {
-    for (code <- List(42, 199)) withClue(s"status=$code ") {
+  it should "reject a status outside the final range before building a response and name it after cleanup" in {
+    for (code <- List(42, 199, 600, 999)) withClue(s"status=$code ") {
       val release = Promise[Unit]()
       val source = new Body(_ => fail("unexpected pull"), () => release.future)
       val owner = new HttpResponseSource(source, new Reports)
@@ -230,7 +230,7 @@ abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
       pending shouldBe true
       val error = await(result.failed)
       error shouldBe a[IllegalArgumentException]
-      error.getMessage should endWith(s"at least 200, got $code")
+      error.getMessage should endWith(s"from 200 through 599, got $code")
       builds.get() shouldBe 0
       source.cancels.get() shouldBe 1
       source.pulls.get() shouldBe 0

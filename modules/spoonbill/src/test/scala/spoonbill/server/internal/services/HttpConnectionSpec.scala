@@ -1,0 +1,105 @@
+package spoonbill.server.internal.services
+
+import java.util.concurrent.atomic.AtomicInteger
+import org.scalatest.funsuite.AnyFunSuite
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
+import scala.concurrent.duration.*
+
+final class HttpConnectionSpec extends AnyFunSuite {
+  private given ExecutionContext = ExecutionContext.global
+  private def await[A](future: Future[A]): A = Await.result(future, 5.seconds)
+
+  test("a close keeps the late route and every release until completion") {
+    val owner = new HttpConnection(ExecutionContext.parasitic)
+    val late = owner.admit(false).get
+    val offered = owner.admit(false).get
+    val ended = owner.admit(false).get
+    val first = Promise[Unit]()
+    val second = Promise[Unit]()
+    val calls = new AtomicInteger
+    offered.offer(() => { calls.incrementAndGet(); first.future })
+    owner.disconnected()
+    owner.disconnected()
+    assert(!offered.claim())
+    assert(owner.admit(false).isEmpty)
+    ended.finish(false)
+    first.success(())
+    assert(!owner.drained.isCompleted)
+    late.offer(() => { calls.incrementAndGet(); second.future })
+    late.finish(false)
+    assert(!late.claim())
+    assert(calls.get() == 2)
+    assert(!owner.drained.isCompleted)
+    second.success(())
+    await(owner.drained)
+  }
+
+  test("a synchronous release defect still settles the slot and is reported once") {
+    val defects = Seq(new UnsatisfiedLinkError("missing"), new StackOverflowError("deep"), new InterruptedException)
+    defects.foreach { defect =>
+      val reports = new java.util.concurrent.ConcurrentLinkedQueue[Throwable]
+      val owner = new HttpConnection(ExecutionContext.fromExecutor(_.run(), error => { reports.add(error); () }))
+      val slot = owner.admit(false).get
+      slot.offer(() => throw defect)
+      owner.disconnected()
+      owner.disconnected()
+      await(owner.drained)
+      assert(reports.size() == 1)
+      assert(reports.peek().isInstanceOf[java.io.IOException] && (reports.peek().getCause eq defect))
+    }
+  }
+
+  test("publisher claim and transport close have exactly one winner") {
+    for (_ <- 0 until 500) {
+      val owner = new HttpConnection(ExecutionContext.parasitic)
+      val slot = owner.admit(false).get
+      val calls = new AtomicInteger
+      slot.offer(() => { calls.incrementAndGet(); Future.unit })
+      val publisher = Future(slot.claim())
+      val transport = Future(owner.disconnected())
+      await(transport)
+      if (await(publisher)) {
+        assert(!owner.drained.isCompleted)
+        assert(calls.get() == 0)
+        slot.settled()
+      } else assert(calls.get() == 1)
+      assert(!slot.claim())
+      await(owner.drained)
+    }
+  }
+
+  test("a stop preserves a queued answer through a slow predecessor and a running upload") {
+    val owner = new HttpConnection(ExecutionContext.parasitic)
+    val first = owner.admit(false).get
+    val second = owner.admit(true).get
+    first.offer(() => fail("transferred"))
+    assert(first.claim())
+    owner.drain()
+    assert(owner.admit(false).isEmpty)
+    assert(!owner.endInput.isCompleted)
+    second.offer(() => fail("not abandoned"))
+    assert(!owner.endInput.isCompleted)
+    second.uploaded()
+    await(owner.endInput)
+    first.settled()
+    assert(second.claim())
+    second.settled()
+    assert(!owner.drained.isCompleted)
+    owner.disconnected()
+    await(owner.drained)
+  }
+
+  test("a pre-admitted upgrade retains input and its release until it settles") {
+    val owner = new HttpConnection(ExecutionContext.parasitic)
+    val upgrade = owner.admit(false).get
+    owner.drain()
+    upgrade.offer(() => fail("still available"), upgrade = true)
+    upgrade.finish(true)
+    assert(!owner.endInput.isCompleted)
+    assert(upgrade.claim())
+    owner.disconnected()
+    assert(!owner.drained.isCompleted)
+    upgrade.settled()
+    await(owner.drained)
+  }
+}
