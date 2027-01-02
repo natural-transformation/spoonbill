@@ -36,6 +36,28 @@ final class ExactLengthSpec extends AnyFlatSpec with Matchers {
     cancels shouldBe 0
   }
 
+  it should "replay an early EOF failure without pulling or canceling the exhausted source again" in {
+    var pulls = 0
+    var cancels = 0
+    val source = new Stream[Future, Array[Byte]] {
+      def pull(): Future[Option[Array[Byte]]] = {
+        pulls += 1
+        Future.successful(Option.when(pulls == 1)(one))
+      }
+      def cancel(): Future[Unit] = { cancels += 1; Future.unit }
+    }
+    val checked = ExactLength(source, 2)
+    await(checked.pull()).get.toList shouldBe one.toList
+    val failure = await(checked.pull().failed)
+    failure shouldBe a[IOException]
+    await(checked.pull().failed) should be theSameInstanceAs failure
+    await(checked.cancel())
+    await(checked.cancel())
+    await(checked.pull().failed) should be theSameInstanceAs failure
+    pulls shouldBe 2
+    cancels shouldBe 0
+  }
+
   it should "keep the release claim when a Future hook refuses all further continuations" in {
     given Effect[Future] = Effect.future(Effect.FutureInstrumentation(
       continuation = Some(() => throw new IllegalStateException("refused"))))

@@ -185,17 +185,8 @@ abstract class Stream[F[_]: Effect, A] { self =>
   def flatMapConcat[B](f: A => Stream[F, B]): Stream[F, B] =
     flatMapMerge(1)(f)
 
-  def foldAsync[B](default: B)(f: (B, A) => F[B]): F[B] = {
-    val turns = new StreamLoop
-    def aux(acc: B): F[B] = {
-      val item = pull()
-      Effect[F].flatMap(item) {
-        case Some(value) => Effect[F].flatMap(f(acc, value))(next => turns.again(item)(aux(next)))
-        case None        => Effect[F].pure(acc)
-      }
-    }
-    aux(default)
-  }
+  def foldAsync[B](default: B)(f: (B, A) => F[B]): F[B] =
+    Stream.foldPull(pull(), default)(f)
 
   def fold[B](default: B)(f: (B, A) => B): F[B] = {
     val turns = new StreamLoop
@@ -375,6 +366,23 @@ object Stream {
     */
   def onFirstPull[F[_]: Effect, A](open: => F[Stream[F, A]]): Stream[F, A] =
     new FirstPullStream(() => open)
+
+  /** The consumer supplies the effect that drives the loop. Each pull
+    * still runs with the source's own effect and instrumentation.
+    */
+  private[spoonbill] def foldPull[F[_], A, B](pull: => F[Option[A]], default: B)(
+    f: (B, A) => F[B]
+  )(using F: Effect[F]): F[B] = {
+    val turns = new StreamLoop
+    def loop(acc: B): F[B] = {
+      val item = pull
+      F.flatMap(item) {
+        case Some(value) => F.flatMap(f(acc, value))(next => turns.again(item)(loop(next)))
+        case None        => F.pure(acc)
+      }
+    }
+    loop(default)
+  }
 
   // FileIO also uses this loop, with each pull suspended by the sink's effect.
   private[effect] def foreachPull[F[_], A](pull: => F[Option[A]])(f: A => F[Unit])(using F: Effect[F]): F[Unit] = {

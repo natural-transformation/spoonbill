@@ -3,6 +3,7 @@ package spoonbill.server.internal.services
 import java.net.{InetSocketAddress, ServerSocket, Socket}
 import java.nio.ByteBuffer
 import java.nio.channels.{AsynchronousCloseException, ServerSocketChannel, SocketChannel}
+import java.util.concurrent.locks.ReentrantLock
 import scala.concurrent.{Await, ExecutionContext, Future, Promise, TimeoutException}
 import scala.concurrent.duration.FiniteDuration
 import scala.util.{Failure, Try}
@@ -75,7 +76,7 @@ private[spoonbill] object ActorTcpListener {
 
   import ListenerMachine.{Permit, State}
 
-  /** One monitor protects registration and shutdown together. There is only
+  /** One lock protects registration and shutdown together. There is only
     * one acceptor, which waits for capacity before calling accept. A stop
     * sees every registered peer or wins the race and rejects the new one.
     */
@@ -83,16 +84,26 @@ private[spoonbill] object ActorTcpListener {
     val localAddress = server.getLocalAddress.asInstanceOf[InetSocketAddress]
     private val stopped = Promise[Unit]()
     private val drained = Promise[Unit]()
+    private val lock = new ReentrantLock
+    private val capacityChanged = lock.newCondition()
     private var state = ListenerMachine.initial[Peer]
+
+    private inline def locked[A](inline body: A): A = {
+      lock.lock()
+      try body
+      finally lock.unlock()
+    }
 
     def whenTerminated: Future[Unit] = drained.future
 
-    private def capacity(): Boolean = synchronized {
-      while (state.next(limit) == Permit.Wait) wait()
+    // A monitor wait can occupy the carrier needed by a peer's write on
+    // JDK 21. Park the acceptor until a slot returns or admission stops.
+    private def capacity(): Boolean = locked {
+      while (state.next(limit) == Permit.Wait) capacityChanged.await()
       state.next(limit) == Permit.Accept
     }
 
-    private def register(peer: Peer): Boolean = synchronized {
+    private def register(peer: Peer): Boolean = locked {
       state.register(peer, limit) match {
         case Some(next) => state = next; true
         case None       => false
@@ -102,9 +113,11 @@ private[spoonbill] object ActorTcpListener {
     // Only the acceptor may add a peer. After unbind there is no way
     // back to a nonempty ledger, even if a stale notification arrives.
     private def advance(step: State[Peer] => State[Peer]): State[Peer] = {
-      val next = synchronized {
-        state = step(state)
-        notifyAll()
+      val next = locked {
+        val before = state
+        state = step(before)
+        if (before.next(limit) == Permit.Wait && state.next(limit) != Permit.Wait)
+          capacityChanged.signal()
         state
       }
       if (next.complete) drained.completeWith(stopped.future)
@@ -163,7 +176,7 @@ private[spoonbill] object ActorTcpListener {
         try Await.result(whenTerminated, deadline)
         catch {
           case _: TimeoutException =>
-            val pending = synchronized(state)
+            val pending = locked(state)
             val error = new TimeoutException(s"HTTP transport deadline expired with ${pending.connected.size} sockets " +
               s"and ${pending.settling.size} disconnected peers still settling")
             force(error)

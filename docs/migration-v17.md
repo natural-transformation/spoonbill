@@ -72,6 +72,9 @@ prefer an unsized response on HTTP/1.1. Never attach a separate
   waits for the client to acknowledge the final bytes before returning
   EOF must change. A declared zero suppresses the body. Responses to HEAD
   and bodyless statuses never need a payload to calculate their size.
+  For an unsized HEAD, Akka and Pekko can include
+  `Transfer-Encoding: chunked` to describe the corresponding GET.
+  The HEAD response ends with the headers on all four servers.
 - Ordinary final status codes are 200 through 599. The native host can
   reject additional unregistered codes. Use the upgrade API for a WebSocket.
 - Standalone HTTP/1.0 buffers an unsized body until EOF. By default the
@@ -106,8 +109,9 @@ The simple applications use a Spoonbill-owned HTTP/1.x listener. Use JDK 21
 or later for this listener. `AkkaHttpService` and `PekkoHttpService` are now
 single-method traits. A lambda with the appropriate expected type still
 works. Explicitly type function values that used to rely on the type alias.
-Overrides referring to a native `Http.ServerBinding` should use
-[`ActorHttpBinding`](../modules/spoonbill/src/main/scala/spoonbill/server/ActorHttpBinding.scala).
+The simple app's protected `bind` method is final. If you store its
+result or the result of `handle.routes.bind`, use
+`Future[ActorHttpBinding]`. See [the binding API](../modules/spoonbill/src/main/scala/spoonbill/server/ActorHttpBinding.scala).
 
 An embedding app can own the listener too. After the managed handle is
 ready, call `handle.routes.bind(host, port, httpConfig)` with its actor

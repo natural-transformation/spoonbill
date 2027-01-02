@@ -5,7 +5,7 @@ import java.util.concurrent.{CancellationException, TimeoutException}
 import scala.concurrent.{ExecutionContext, Promise}
 import scala.concurrent.duration.FiniteDuration
 import spoonbill.data.BytesLike
-import spoonbill.effect.{Effect, Stream}
+import spoonbill.effect.{Effect, Stream, StreamOperation}
 import spoonbill.effect.syntax.*
 import spoonbill.web.ResponseCommitment.*
 
@@ -40,7 +40,10 @@ private[http] object Http10Response {
 
     def buffer(): F[B] = {
       val output = new ByteArrayOutputStream()
-      source.foldAsync(Budget(maxBytes, 65536)) { (budget, chunk) =>
+      // Staging is writer bookkeeping, even when the source was built
+      // with a Future hook that can reject application continuations.
+      def pull() = F.delayAsync(StreamOperation.protect(source.pull()))
+      Stream.foldPull(pull(), Budget(maxBytes, 65536)) { (budget, chunk) =>
         if (result.isCompleted) F.fail(new CancellationException("HTTP response no longer needed"))
         else stage(budget, Some(bytes.length(chunk))) match {
           case Staging.Append(next) => F.delay { output.write(bytes.asArray(chunk)); next }

@@ -122,11 +122,11 @@ PostgreSQL cluster.
 ```sh
 nix develop --no-write-lock-file --command sbt --batch --supershell=false \
   -Dsbt.server.autostart=false \
-  'effect/testOnly *AcquisitionSpec *FileSelectionSpec *ExactLengthSpec' \
+  'effect/testOnly *AcquisitionSpec *FileSelectionSpec *ExactLengthSpec *StreamOpeningExceptionSpec *StreamReadySpec' \
   'ce2/testOnly *AcquisitionSpec' 'ce3/testOnly *AcquisitionSpec' \
   'monix/testOnly *AcquisitionSpec' 'zio/testOnly *AcquisitionSpec' 'zio2/testOnly *AcquisitionSpec' \
   'spoonbill/testOnly *Download*Spec *PageStoreServiceSpec *GuardedPageServiceSpec *Listener*Spec *HttpConnectionSpec' \
-  'http/testOnly *ResponseCommitmentSpec' 'standalone/testOnly *StandaloneDownloadSpec' \
+  'http/testOnly *ResponseCommitmentSpec *HttpServerBodyFramingSpec' 'standalone/testOnly *StandaloneDownloadSpec' \
   'akka/testOnly *ConnectionSpec *TlsSpec' 'pekko/testOnly *ConnectionSpec *TlsSpec' \
   'zioHttp/testOnly *DownloadHandoffSpec *ResponseReleaseSpec *ResponseScopeSpec'
 
@@ -137,4 +137,5 @@ nix develop --no-write-lock-file --command bash scripts/with-test-postgres.sh \
 ```
 
 See [the experiment record](response-lifetime-experiments.md) for
-counterexamples, wire trials and how to repeat the focused model mutations.
+counterexamples, wire trials, the one-carrier listener test and how to
+repeat the focused model mutations.

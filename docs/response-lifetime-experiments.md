@@ -63,7 +63,7 @@ from supplementary experiments and the generated decision tables.
   the response to the caller. Use explicit acquisition and release there.
   The live driver tests cover the two sides of the actual transfer.
 
-## Integrated results
+## Integrated results at `c7d10c4a`
 
 The first full run caught the remote-address expectation above. A second
 run included the new failing ZIO cleanup cases before the runtime fix.
@@ -73,6 +73,50 @@ canceled themselves for adapters to which they do not apply. The 404
 Node checks also passed. All generated first-party artifacts passed the
 split-package check. The ZIO runtime checker verified the replacement
 classes, source archive, digest manifest, license, POM and classpath.
+
+## PR #181 review follow-up
+
+The baseline for these checks was `c7d10c4a`. Each regression below
+failed on the original implementation.
+
+- **Writer effect.** Arm a throwing Future continuation hook inside an
+  asynchronous first pull that succeeds with `abc`. HTTP/1.1 sent 200.
+  HTTP/1.0 returned 500 because the body drove the staging loop with its
+  own effect. Both now send 200 with all three bytes in two pulls and no
+  cancellation. The shared fold takes its loop effect from the consumer.
+  The source still controls the work inside each pull.
+- **Opening diagnostic.** An exception constructed with a null cause
+  threw while formatting its message. It now keeps the base diagnostic.
+  An unprintable cause still falls back to its class name.
+- **Short body.** After one byte of a declared two, the first EOF failed
+  the pull but a retry returned a successful EOF. A short body now retains
+  the same error through later pulls and repeated cancellation. The source
+  has already ended, so the writer owes no cancellation.
+- **Saturated listener.** On JDK 21.0.8 with one socket slot and one
+  virtual-thread carrier, waiting for capacity occupied the carrier
+  needed to serve the accepted socket. All three one-byte writes stalled
+  until unbind. A condition on a reentrant lock lets the
+  acceptor park. All three writes then completed before unbind. With
+  parallelism set to one and the default maximum pool size, both versions
+  succeeded. The listener regression below needs both JVM properties
+  to expose the original stall.
+
+Run the listener tests in a fresh JVM so the test process controls the
+scheduler settings.
+
+```sh
+nix develop --no-write-lock-file --command bash -c '
+  set -e
+  sbt --batch --supershell=false -Dsbt.server.autostart=false spoonbill/Test/printClasspath
+  java -Djdk.virtualThreadScheduler.parallelism=1 -Djdk.virtualThreadScheduler.maxPoolSize=1 \
+    -cp "$(cat target/out/jvm/scala-3.3.9/spoonbill/test-classpath.txt)" \
+    org.scalatest.tools.Runner -oW -s spoonbill.server.internal.services.ActorTcpListenerSpec
+'
+```
+
+These fixes preserve the framing and admission decisions in Lean. The
+Scala tests cover the choice of interpreter, diagnostic formatting,
+terminal error replay and JVM scheduling.
 
 ## Repeat the proof checks
 

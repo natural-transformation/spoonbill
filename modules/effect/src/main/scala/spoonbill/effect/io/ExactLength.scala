@@ -50,6 +50,8 @@ private[spoonbill] object ExactLength {
   private enum Cursor[+A] {
     case Active(position: Position[A])
     case Failed(error: Throwable)
+    // Early EOF exhausts the source, but the length failure must replay.
+    case Short(error: Throwable)
     case Ended, Canceled
   }
 
@@ -73,6 +75,7 @@ private[spoonbill] object ExactLength {
         case Cursor.Ended => F.none
         case Cursor.Canceled => canceled
         case Cursor.Failed(error) => F.fail(error)
+        case Cursor.Short(error) => F.fail(error)
         case Cursor.Active(position) =>
           val pending = F.delayAsync(StreamOperation.protect(source.pull()))
           pending.map(value => Right(value): Either[Throwable, Option[B]]).recover {
@@ -97,7 +100,9 @@ private[spoonbill] object ExactLength {
                 case Step.Hold(piece) => again(Position.Checking(bytes.copyFromArray(bytes.asArray(piece))))
                 case Step.Skip => again(position)
                 case Step.Complete(last) => choose(Cursor.Ended)(F.pure(Some(last)))
-                case Step.Short => choose(Cursor.Ended)(F.fail(short))
+                case Step.Short =>
+                  val error = short
+                  choose(Cursor.Short(error))(F.fail(error))
                 case Step.Surplus =>
                   val error = surplus
                   choose(Cursor.Failed(error))(F.fail(error))

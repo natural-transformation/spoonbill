@@ -25,7 +25,7 @@ final class ResponseCommitmentSpec extends AnyFlatSpec with Matchers {
   private final class Source(
     next: Int => Future[Option[Bytes]],
     cleanup: () => Future[Unit] = () => Future.unit
-  ) extends Stream[Future, Bytes] {
+  )(using Effect[Future]) extends Stream[Future, Bytes] {
     val pulls = new AtomicInteger
     val cancels = new AtomicInteger
     val canceled = Promise[Unit]()
@@ -224,6 +224,31 @@ final class ResponseCommitmentSpec extends AnyFlatSpec with Matchers {
   }
 
   for (version <- List("1.0", "1.1")) {
+    "The response writer" should s"keep its own effect after a successful asynchronous pull on HTTP/$version" in {
+      val refuse = new AtomicBoolean(false)
+      val checked = Effect.future(Effect.FutureInstrumentation(
+        continuation = Some(() => if (refuse.get()) throw new IllegalStateException("hook refused"))))
+      // Construct the stream with the application effect as well as passing
+      // it to the server. Only the writer owns the loop between pulls.
+      val body = new Source(n =>
+        if (n == 0) Future {
+          refuse.set(true)
+          Some(data("abc"))
+        }(ExecutionContext.global)
+        else Future.successful(None)
+      )(using checked)
+      val errors = exchange(body, version = version, selected = checked) { (wire, _) =>
+        wire should startWith(s"HTTP/$version 200 OK\r\n")
+        if (version == "1.0") {
+          wire should include("Content-Length: 3\r\n")
+          wire should endWith("\r\n\r\nabc")
+        } else wire should endWith("\r\n\r\n3\r\nabc\r\n0\r\n\r\n")
+      }
+      body.pulls.get() shouldBe 2
+      body.cancels.get() shouldBe 0
+      errors shouldBe empty
+    }
+
     "The response writer" should s"own cleanup if Future hooks throw after the first pull on HTTP/$version" in {
       val refuse = new AtomicBoolean(false)
       val checked = Effect.future(Effect.FutureInstrumentation(
