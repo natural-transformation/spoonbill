@@ -4,6 +4,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.funsuite.AnyFunSuite
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
+import spoonbill.effect.{Reporter, Stream}
 
 final class HttpConnectionSpec extends AnyFunSuite {
   private given ExecutionContext = ExecutionContext.global
@@ -63,6 +64,34 @@ final class HttpConnectionSpec extends AnyFunSuite {
       assert(reports.size() == 1)
       assert(reports.peek().isInstanceOf[java.io.IOException] && (reports.peek().getCause eq defect))
     }
+  }
+
+  test("a duplicate or retired response cannot claim a different body's slot") {
+    val owner = new HttpConnection(ExecutionContext.parasitic)
+    val call = owner.admit(false, 1).get
+    def source(cancels: AtomicInteger) = new HttpResponseSource[Future, Int](new Stream[Future, Int] {
+      def pull(): Future[Option[Int]] = fail("unexpected pull")
+      def cancel(): Future[Unit] = { cancels.incrementAndGet(); Future.unit }
+    }, Reporter.PrintReporter, Some(call))
+    val accepted, refused = new AtomicInteger
+    val original = source(accepted)
+    def duplicate(): Unit = {
+      val other = source(refused)
+      val outcome = other.prepareFinal(200)(HttpResponseSource.Delivery.Streamed("duplicate"))
+      assert(await(outcome.failed).isInstanceOf[IllegalStateException])
+    }
+    assert(await(original.prepareFinal(200)(HttpResponseSource.Delivery.Streamed("first"))) == "first")
+    duplicate()
+    assert(!call.offer(() => fail("duplicate upgrade"), upgrade = true))
+    assert(original.claim())
+    duplicate()
+    original.settled()
+    duplicate()
+    assert(accepted.get() == 0 && refused.get() == 3)
+    owner.drain()
+    await(owner.endInput)
+    owner.disconnected()
+    await(owner.drained)
   }
 
   test("publisher claim and transport close have exactly one winner") {

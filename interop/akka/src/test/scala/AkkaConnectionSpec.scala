@@ -3,14 +3,12 @@ package spoonbill.akka
 import _root_.akka.actor.ActorSystem
 import _root_.akka.http.scaladsl.model.{AttributeKeys, ContentTypes, HttpEntity, HttpResponse, StatusCodes}
 import _root_.akka.http.scaladsl.server.Directives.*
-import _root_.akka.http.scaladsl.server.Route
 import com.typesafe.config.ConfigFactory
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.util.Try
 import spoonbill.reactivestreams.ActorConnectionContract
 import spoonbill.server.{ActorHttpBinding, ManagedSpoonbillService, SpoonbillServiceConfig, StateLoader}
-import spoonbill.server.internal.services.HttpConnection.Invocation
 
 final class AkkaConnectionSpec extends ActorConnectionContract {
   protected def run(
@@ -26,24 +24,20 @@ final class AkkaConnectionSpec extends ActorConnectionContract {
       stateLoader = StateLoader.default(0)
     ))(_ => service)
     try {
-      val hosted = new AkkaHttpService {
-        def apply(config: AkkaHttpServerConfig) = routes.routes(config)
-        override private[akka] def prepare(config: AkkaHttpServerConfig): Invocation => Route = {
-          val actual = routes.routes.prepare(config)
-          call => strict match {
-            case Some(bytes) =>
-              path("strict") {
-                complete(HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, bytes)))
-              } ~ actual(call)
-            case None =>
-              path("check-address") {
-                extractRequest { req =>
-                  if (req.attribute(AttributeKeys.remoteAddress).flatMap(_.toOption).exists(_.isLoopbackAddress))
-                    complete(StatusCodes.OK)
-                  else complete(StatusCodes.BadRequest)
-                }
-              } ~ actual(call)
-          }
+      val hosted = routes.routes.mapRoute { base =>
+        strict match {
+          case Some(bytes) =>
+            path("strict") {
+              complete(HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, bytes)))
+            } ~ base
+          case None =>
+            path("check-address") {
+              extractRequest { req =>
+                if (req.attribute(AttributeKeys.remoteAddress).flatMap(_.toOption).exists(_.isLoopbackAddress))
+                  complete(StatusCodes.OK)
+                else complete(StatusCodes.BadRequest)
+              }
+            } ~ base
         }
       }
       val options = budget.fold(AkkaHttpServerConfig())(n => AkkaHttpServerConfig(maxOutstandingRequestsPerConnection = n))

@@ -5,28 +5,40 @@ import org.scalatest.funsuite.AnyFunSuite
 final class ListenerMachineSpec extends AnyFunSuite {
   import ListenerMachine.*
 
-  test("socket capacity returns before a late route settles, with a bound on unpaid cleanup") {
-    val one = initial[Int].register(1, 1).get
-    assert(one.register(2, 1).isEmpty)
-    val two = one.disconnected(1).register(2, 1).get
-    val pending = two.disconnected(2)
-    assert(pending.connected.isEmpty && pending.settling == Set(1, 2))
-    assert(pending.next(1) == Permit.Wait && pending.register(3, 1).isEmpty)
-    val three = pending.settled(2).register(3, 1).get
-    assert(three.connected == Set(3) && three.settling == Set(1))
-    val stopped = three.draining.unbound
-    assert(!stopped.complete && !stopped.settled(3).complete)
-    assert(stopped.settled(3).settled(1).complete)
+  test("late work reaches no admission bound but a drain must await every receipt") {
+    val pending = (1 to 1000).foldLeft(initial[Int]) { (state, id) =>
+      val active = state.register(id, 1).get
+      assert(active.register(id + 1, 1).isEmpty)
+      active.disconnected(id, pending = true)
+    }
+    assert(pending.connected.isEmpty && pending.settling == 1000)
+    assert(pending.next(1) == Permit.Accept)
+    val stopped = pending.register(1001, 1).get.draining.unbound.disconnected(1001, pending = false)
+    assert(stopped.noMoreSockets && !stopped.complete)
+    val last = (1 to 999).foldLeft(stopped)((state, _) => state.settled)
+    assert(!last.complete && last.settled.complete)
   }
 
-  test("neither a late accept nor out-of-order close notifications can reopen a drained listener") {
+  test("neither a late accept nor a late receipt can reopen a stopped listener") {
     val active = initial[Int].register(1, 2).get
     for (stopped <- List(active.unbound, active.draining, active.unbound.draining, active.draining.unbound)) {
       assert(stopped.register(2, 2).isEmpty)
-      val first = stopped.settled(1).disconnected(1)
-      val second = stopped.disconnected(1).settled(1)
+      val first = stopped.disconnected(1, pending = true).settled
+      val second = stopped.disconnected(1, pending = false)
       assert(first == second && first.complete)
       assert(first.next(2) == Permit.Stop)
     }
+  }
+
+  test("a positive read or write refreshes the deadline, a stale tick or EOF does not") {
+    val recent = step(Activity.Live(0), Event.Moved(100, 1))
+    assert(recent == Activity.Live(100))
+    assert(step(recent, Event.Check(99, 5)) == recent)
+    assert(step(recent, Event.Moved(99, 1)) == recent)
+    assert(step(recent, Event.Moved(104, -1)) == recent)
+    assert(step(recent, Event.Check(104, 5)) == recent)
+    val expired = step(recent, Event.Check(105, 5))
+    assert(expired == Activity.Closed)
+    assert(step(expired, Event.Moved(106, 1)) == Activity.Closed)
   }
 }

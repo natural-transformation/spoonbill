@@ -41,8 +41,13 @@ private[spoonbill] final class HttpResponseSource[F[_]: Effect, A](
     }
     prepared match {
       case Success(Streamed(reply)) =>
-        invocation.foreach(_.offer(() => cancel()))
-        Future.successful(reply)
+        if (invocation.forall(_.offer(() => cancel()))) Future.successful(reply)
+        else {
+          // A route wrapper invoked this service again. This second body
+          // has no subscription right and must not claim the first slot.
+          val error = new IllegalStateException("HTTP invocation already answered")
+          cancel(Some(error)).flatMap(_ => Future.failed(error))(ExecutionContext.parasitic)
+        }
       case Success(Empty(reply))    => cancel().map(_ => reply)(ExecutionContext.parasitic)
       case Failure(error)           => cancel(Some(error)).flatMap(_ => Future.failed(error))(ExecutionContext.parasitic)
     }

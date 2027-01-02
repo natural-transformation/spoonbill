@@ -36,7 +36,10 @@ object CheckConnection {
       uploadsOnly <- counts
       limit <- Vector(1, 2, 64, Int.MaxValue)
     } yield Seq("permit", phase, ws, slots, uploadsOnly, limit, permit(phase, ws, slots, uploadsOnly, limit)).mkString("\t")
-    val actual = slots ++ input ++ drain ++ capacity
+    val tls = Handshake.values.toVector.map { state =>
+      Seq("tls", state, negotiate(state, Signal.Verify), negotiate(state, Signal.Stop)).mkString("\t")
+    }
+    val actual = slots ++ input ++ drain ++ capacity ++ tls
     require(actual.sorted == expected.sorted,
       s"Connection table differs. Scala only ${actual.diff(expected).take(5)}, Lean only ${expected.diff(actual).take(5)}")
     println(s"Connection lifetime matched ${actual.size} Lean decisions")

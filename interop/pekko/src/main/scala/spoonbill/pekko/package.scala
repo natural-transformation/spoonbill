@@ -67,6 +67,25 @@ package object pekko {
     )(using ActorSystem): Future[spoonbill.server.ActorHttpBinding] =
       OwnedHttpListener.bind(this, config, host, port)
 
+    /** Compose native middleware around Spoonbill while preserving the
+      * owned listener's one invocation.
+      * {{{
+      *   handle.routes.mapRoute(base => own ~ base)
+      * }}}
+      * The transformation builds a route for each request. Delegate to
+      * the supplied route at most once and keep it within this request.
+      * Calling handle.routes(config) separately borrows an untracked
+      * native route for an external listener.
+      */
+    final def mapRoute(wrap: Route => Route): PekkoHttpService = {
+      val service = this
+      new PekkoHttpService {
+        def apply(config: PekkoHttpServerConfig): Route = wrap(service(config))
+        override private[pekko] def prepare(config: PekkoHttpServerConfig): Invocation => Route =
+          service.prepare(config).andThen(wrap)
+      }
+    }
+
     private[pekko] def prepare(config: PekkoHttpServerConfig): Invocation => Route = {
       val route = apply(config)
       _ => route
@@ -190,7 +209,8 @@ package object pekko {
                         wsLoggingEnabled,
                         (done, released) => ownership.handoff(done, released, sockets, invocation)
                       ).map { reply =>
-                        invocation.foreach(_.offer(() => Effect[F].toFuture(ownership.abort()), upgrade = true))
+                        if (!invocation.forall(_.offer(() => Effect[F].toFuture(ownership.abort()), upgrade = true)))
+                          throw new IllegalStateException("HTTP invocation already answered")
                         reply
                       }
                     )

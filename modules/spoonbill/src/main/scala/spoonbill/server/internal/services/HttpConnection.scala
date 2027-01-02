@@ -18,7 +18,7 @@ private[spoonbill] object HttpConnection {
     case Offer(release: A)
   }
   enum Command[+A] {
-    case None, Transfer
+    case None, Transfer, Refuse
     case Release(release: A)
   }
 
@@ -28,6 +28,7 @@ private[spoonbill] object HttpConnection {
       case (Running, Event.Offer(release)) =>
         if (phase == Closed) Releasing -> Command.Release(release)
         else Offered(release) -> Command.None
+      case (_, Event.Offer(_))              => slot -> Command.Refuse
       case (Running, Event.Finish)           => Done -> Command.None
       case (Offered(_), Event.Claim) if phase != Closed => Claimed -> Command.Transfer
       case (Offered(release), Event.Disconnect) => Releasing -> Command.Release(release)
@@ -43,6 +44,29 @@ private[spoonbill] object HttpConnection {
     phase == Draining && !upgraded && !uploading && !running
   def drained(phase: Phase, busy: Boolean): Boolean = phase == Closed && !busy
 
+  /** A verified connection may still have answers to send. A handshake
+    * that loses to input shutdown has no HTTP work that needs draining.
+    */
+  enum Handshake { case Pending, Verified, Abandoned }
+  enum Signal { case Verify, Stop }
+
+  def negotiate(handshake: Handshake, signal: Signal): Handshake = handshake match {
+    case Handshake.Pending => signal match {
+      case Signal.Verify => Handshake.Verified
+      case Signal.Stop   => Handshake.Abandoned
+    }
+    case settled => settled
+  }
+
+  final class TlsSetup {
+    private val state = new StateCell(Handshake.Pending)
+
+    def advance(signal: Signal): Handshake = state.modify { before =>
+      val next = negotiate(before, signal)
+      next -> next
+    }
+  }
+
   type Release = () => Future[Unit]
 
   /** Passed directly to the owned route. Request attributes and headers
@@ -54,10 +78,9 @@ private[spoonbill] object HttpConnection {
       connection.change(this, Event.Finish, upgrade)
       ()
     }
-    def offer(release: Release, upgrade: Boolean = false): Unit = {
-      connection.change(this, Event.Offer(release), upgrade)
-      ()
-    }
+    /** False leaves the caller responsible for the unaccepted body. */
+    def offer(release: Release, upgrade: Boolean = false): Boolean =
+      connection.change(this, Event.Offer(release), upgrade) != Command.Refuse
     def claim(): Boolean = connection.change(this, Event.Claim) == Command.Transfer
     def settled(): Unit = { connection.change(this, Event.Settle); () }
   }
@@ -74,7 +97,8 @@ private[spoonbill] object HttpConnection {
     def advance(id: Invocation, event: Event[Release], upgrade: Boolean): (State, Command[Release]) = {
       val (next, command) = step(phase, slots.getOrElse(id, Done), event)
       val updated = if (next == Done) slots - id else slots.updated(id, next)
-      copy(slots = updated, upgraded = upgraded || upgrade) -> command
+      if (command == Command.Refuse) this -> command
+      else copy(slots = updated, upgraded = upgraded || upgrade) -> command
     }
   }
 }

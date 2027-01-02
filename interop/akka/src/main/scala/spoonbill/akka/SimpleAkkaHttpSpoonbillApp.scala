@@ -21,9 +21,12 @@ import _root_.akka.actor.{ActorSystem, CoordinatedShutdown}
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.control.NonFatal
 import spoonbill.server.{ActorHttpBinding, ManagedHttpRoutes}
+import spoonbill.server.internal.services.ActorTcpListener
 
 abstract class SimpleAkkaHttpSpoonbillApp(config: Option[AkkaHttpServerConfig] = None) {
 
+  // Fail before allocating a system that would keep an unbound app alive.
+  ActorTcpListener.requireSupportedRuntime()
   private val defaultSystem = ActorSystem()
   implicit val actorSystem: ActorSystem = defaultSystem
 

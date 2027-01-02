@@ -34,7 +34,8 @@ private[pekko] object OwnedHttpListener {
       if (port >= 0) port else if (config.tlsEngine.isDefined) settings.defaultHttpsPort else settings.defaultHttpPort)
     val binding = ActorTcpListener.bind(address, settings.backlog, settings.maxConnections,
       socket => settings.socketOptions.foreach(_.beforeServerSocketBind(socket)),
-      socket => settings.socketOptions.foreach(_.afterConnect(socket))
+      socket => settings.socketOptions.foreach(_.afterConnect(socket)),
+      Some(settings.idleTimeout).collect { case duration: FiniteDuration => duration }
     ) { peer =>
       val owner = peer.connection
       def serve(request: HttpRequest): Future[HttpResponse] = owner.admit(!request.entity.isStrict,
@@ -62,8 +63,13 @@ private[pekko] object OwnedHttpListener {
       val input = BidiFlow.fromFlows(Flow[SslTlsOutbound], Flow[SslTlsInbound].via(stop.flow))
       val http = Http().serverLayer(settings, Some(peer.remoteAddress), system.log, config.tlsEngine.isDefined).atop(input)
       val engine = config.tlsEngine.map(create => StreamOperation.protect(create()))
-      val encrypted = engine match {
+      val protocol = engine match {
         case Some(ssl) =>
+          import HttpConnection.{Handshake, Signal, TlsSetup}
+          val setup = new TlsSetup
+          owner.endInput.foreach { _ =>
+            if (setup.advance(Signal.Stop) == Handshake.Abandoned) abort.shutdown()
+          }(ExecutionContext.parasitic)
           require(!ssl.getUseClientMode, "HTTP server TLS engines must use server mode")
           require(ssl.getSSLParameters.getApplicationProtocols.forall(_ == "http/1.1"),
             "Owned HTTP/1 listeners support only http/1.1 via ALPN")
@@ -71,13 +77,9 @@ private[pekko] object OwnedHttpListener {
           http.atop(TLS(() => ssl, _ => scala.util.Try {
             require(Option(ssl.getApplicationProtocol).forall(p => p.isEmpty || p == "http/1.1"),
               "TLS selected a protocol other than http/1.1")
+            require(setup.advance(Signal.Verify) == Handshake.Verified, "TLS setup ended during shutdown")
           }, TLSClosing.ignoreCancel))
         case None         => http.atop(TLSPlacebo())
-      }
-      val protocol = settings.idleTimeout match {
-        case duration: FiniteDuration =>
-          encrypted.atop(BidiFlow.bidirectionalIdleTimeout[ByteString, ByteString](duration))
-        case _ => encrypted
       }
       // After wrapping its final record the engine can otherwise wait for
       // close_notify indefinitely. At that point stop receiving ciphertext,

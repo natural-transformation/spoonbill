@@ -1,6 +1,6 @@
 package spoonbill.reactivestreams
 
-import java.net.{Socket, SocketException}
+import java.net.{Socket, SocketException, SocketTimeoutException}
 import java.nio.charset.StandardCharsets.US_ASCII
 import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.funsuite.AnyFunSuite
@@ -80,6 +80,78 @@ abstract class ActorConnectionContract extends AnyFunSuite {
       cancels.incrementAndGet()
       canceled.trySuccess(())
       cleanup
+    }
+  }
+
+  test("a failed HTTP/1.0 close-delimited transfer resets the socket after the first piece") {
+    val tail = Promise[Option[Bytes]]()
+    val body = new Body(eof = tail.future)
+    serve(_ => Future.successful(Response(Response.Status.Ok, body, HttpResponse.defaultHeaders, None))) { (binding, _) =>
+      socket(binding) { s =>
+        send(s, "GET /source HTTP/1.0\r\nHost: localhost\r\n\r\n")
+        val response = headers(s)
+        assert(response.contains(" 200 "))
+        assert(!response.toLowerCase.contains("content-length:") && !response.toLowerCase.contains("transfer-encoding:"))
+        assert(new String(s.getInputStream.readNBytes(3), US_ASCII) == "abc")
+        tail.failure(new java.io.IOException("disk"))
+        intercept[SocketException](s.getInputStream.read())
+        await(body.canceled.future)
+        assert(body.cancels.get() == 1)
+      }
+    }
+  }
+
+  test("a full listener waits for a socket credit and then serves a queued request") {
+    val requests = new AtomicInteger
+    serve(_ => { requests.incrementAndGet(); Future.successful(reply(new Body())) }, "max-connections=1") { (binding, _) =>
+      socket(binding) { first =>
+        send(first, get())
+        assert(headers(first).startsWith("HTTP/1.1 200"))
+        assert(new String(first.getInputStream.readNBytes(3), US_ASCII) == "abc")
+        socket(binding) { queued =>
+          send(queued, get())
+          queued.setSoTimeout(500)
+          intercept[SocketTimeoutException](queued.getInputStream.read())
+          assert(requests.get() == 1)
+          first.close()
+          queued.setSoTimeout(5000)
+          assert(headers(queued).startsWith("HTTP/1.1 200"))
+          assert(new String(queued.getInputStream.readNBytes(3), US_ASCII) == "abc")
+          assert(requests.get() == 2)
+        }
+      }
+    }
+  }
+
+  for (chunked <- Seq(false, true)) test(s"completed uploads return the invocation credit (chunked=$chunked)") {
+    val entered = Vector.fill(4)(Promise[Unit]())
+    val count = new AtomicInteger
+    serve(req => {
+      entered(count.getAndIncrement()).success(())
+      req.body.fold(Bytes.empty)(_ ++ _).map { bytes =>
+        assert(bytes.asAsciiString == "body")
+        reply(new Body())
+      }
+    }, budget = Some(2)) { (binding, _) =>
+      socket(binding) { s =>
+        entered.foreach { started =>
+          val framing = if (chunked) "Transfer-Encoding: chunked" else "Content-Length: 4"
+          send(s, s"POST /upload HTTP/1.1\r\nHost: localhost\r\n$framing\r\n\r\n")
+          // Hold the final bytes until dispatch to force a streamed entity.
+          send(s, if (chunked) "2\r\nbo\r\n" else "bo")
+          await(started.future)
+          send(s, if (chunked) "2\r\ndy\r\n0\r\n\r\n" else "dy")
+          assert(headers(s).startsWith("HTTP/1.1 200"))
+          assert(new String(s.getInputStream.readNBytes(3), US_ASCII) == "abc")
+        }
+      }
+    }
+  }
+
+  test("terminating the actor system ends a borrowed listener without explicit unbind") {
+    serve(_ => Future.successful(reply(new Body()))) { (binding, stop) =>
+      await(stop())
+      await(binding.whenTerminated)
     }
   }
 

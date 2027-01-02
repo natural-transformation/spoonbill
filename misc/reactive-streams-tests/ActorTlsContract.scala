@@ -5,7 +5,7 @@ import java.nio.charset.StandardCharsets.US_ASCII
 import java.security.KeyStore
 import javax.net.ssl.{KeyManagerFactory, SSLContext, SSLEngine, SSLSocket, TrustManagerFactory}
 import org.scalatest.funsuite.AnyFunSuite
-import scala.concurrent.{Await, Future, Promise, TimeoutException}
+import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.duration.*
 import scala.util.Using
 import spoonbill.server.ActorHttpBinding
@@ -72,29 +72,37 @@ abstract class ActorTlsContract extends AnyFunSuite {
   }
 
   test("an HTTP/1 listener refuses a TLS engine advertising HTTP/2") {
+    val configured = Promise[Unit]()
     val app = application(() => {
       val server = engine()
       val params = server.getSSLParameters
       params.setApplicationProtocols(Array("h2", "http/1.1"))
       server.setSSLParameters(params)
+      configured.success(())
       server
     }, Array[Byte](1))
     try {
       val binding = await(app.start())
-      val client = tls.getSocketFactory.createSocket("127.0.0.1", binding.localAddress.getPort).asInstanceOf[SSLSocket]
+      val client = tls.getSocketFactory.createSocket().asInstanceOf[SSLSocket]
       Using.resource(client) { socket =>
         socket.setSoTimeout(5000)
         val params = socket.getSSLParameters
         params.setApplicationProtocols(Array("h2", "http/1.1"))
         socket.setSSLParameters(params)
-        val failure = intercept[java.io.IOException](socket.startHandshake())
+        // The server rejects the engine before reading any bytes. Its
+        // reset can reach the client before connect itself returns.
+        val failure = intercept[java.io.IOException] {
+          socket.connect(binding.localAddress, 5000)
+          socket.startHandshake()
+        }
+        await(configured.future)
         assert(!failure.isInstanceOf[java.net.SocketTimeoutException])
         await(binding.terminate(3.seconds))
       }
     } finally await(app.stop())
   }
 
-  test("a peer that never starts the TLS handshake cannot hold shutdown open") {
+  for (partial <- Seq(false, true)) test(s"drain closes unfinished TLS setup without a forced timeout (partial=$partial)") {
     val started = Promise[Unit]()
     val app = application(() => { val server = engine(); started.trySuccess(()); server }, Array[Byte](1))
     try {
@@ -102,11 +110,12 @@ abstract class ActorTlsContract extends AnyFunSuite {
       Using.resource(new Socket("127.0.0.1", binding.localAddress.getPort)) { socket =>
         socket.setSoTimeout(5000)
         await(started.future)
-        try await(binding.terminate(500.millis))
-        catch { case _: TimeoutException => () } // A forced transport close is allowed here.
+        // An incomplete ClientHello cannot reach the HTTP request parser.
+        if (partial) socket.getOutputStream.write(Array[Byte](22, 3, 3, 0, 100, 1))
+        await(binding.terminate(5.seconds))
         await(binding.whenTerminated)
         try assert(socket.getInputStream.read() == -1)
-        catch { case _: SocketException => () } // Reset by the forced close.
+        catch { case _: SocketException => () } // Unread handshake input can cause a reset.
       }
     } finally await(app.stop())
   }
