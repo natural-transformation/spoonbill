@@ -16,30 +16,74 @@
 
 package spoonbill.effect.io
 
-import java.io.{BufferedReader, FileInputStream, FileOutputStream, FileReader, OutputStream}
+import java.io.{BufferedReader, ByteArrayInputStream, FileInputStream, FileOutputStream, IOException, InputStreamReader, OutputStream}
 import java.nio.file.Path
 import java.util.concurrent.CancellationException
+import scala.util.Using
 import scala.util.control.NonFatal
-import spoonbill.data.BytesLike
+import spoonbill.data.{Bytes, BytesLike}
 import spoonbill.effect.{Effect, StateCell, Stream}
 import spoonbill.effect.syntax.*
 
 object FileIO {
 
-  def readBytes[F[_]: Effect, B: BytesLike](path: Path): F[Stream[F, B]] = {
-    val inputStream = new FileInputStream(path.toFile)
-    JavaIO.fromInputStream(inputStream)
+  /** Validate the path in F. Only the first pull opens it. A change detected
+    * between the two fails that pull with StreamOpeningException.
+    * Never pair a mutable path with an independently measured length.
+    */
+  def readBytes[F[_]: Effect, B: BytesLike](path: Path): F[Stream[F, B]] =
+    JavaIO.blocking(bytes[F, B](FileSelection.prepare(path)))
+
+  private def bytes[F[_]: Effect, B: BytesLike](selection: FileSelection): Stream[F, B] =
+    selection.stream[F, B](input => () => JavaIO.readChunk[B](input, JavaIO.DefaultChunkSize))
+
+  /** As readBytes, with the platform default charset of FileReader. */
+  def readLines[F[_]: Effect](path: Path): F[Stream[F, String]] =
+    JavaIO.blocking {
+      FileSelection.prepare(path).stream[F, String] { input =>
+        val reader = new BufferedReader(new InputStreamReader(input))
+        () => Option(reader.readLine())
+      }
+    }
+
+  /** One source of truth for both the content and its optional wire length.
+    * Each call to stream gives the consumer a new cursor.
+    */
+  sealed abstract class Download private[FileIO] {
+    def length: Option[Long]
+    def stream[F[_]: Effect](): Stream[F, Bytes]
   }
 
-  def readLines[F[_]: Effect](path: Path): F[Stream[F, String]] =
-    Stream.unfoldResource[F, BufferedReader, Unit, String](
-      default = (),
-      create = Effect[F].delay(new BufferedReader(new FileReader(path.toFile))),
-      loop = (reader, _) =>
-        Effect[F].delay {
-          ((), Option(reader.readLine()))
-        }
-    )
+  private final class Live(selection: FileSelection) extends Download {
+    def length: Option[Long] = None
+    def stream[F[_]: Effect](): Stream[F, Bytes] = bytes[F, Bytes](selection)
+  }
+
+  private final class Snapshot(content: Array[Byte]) extends Download {
+    def length: Option[Long] = Some(content.length.toLong)
+    // Each read copies into a fresh chunk. Bytes may expose its backing array.
+    def stream[F[_]: Effect](): Stream[F, Bytes] =
+      Stream.onFirstPull(JavaIO.fromInputStream[F, Bytes](new ByteArrayInputStream(content)))
+  }
+
+  /** Prepare an unsized file. The file stays unopened until its first reader. */
+  def download[F[_]: Effect](path: Path): F[Download] =
+    JavaIO.blocking(new Live(FileSelection.prepare(path)))
+
+  /** Capture up to maxBytes in memory and close the handle before returning.
+    * The retained bytes, including an empty file, determine the exact length.
+    * A concurrent in-place edit can affect which bytes are captured. Publish
+    * a completed file by rename when a consistent application version matters.
+    */
+  def snapshot[F[_]: Effect](path: Path, maxBytes: Int): F[Download] =
+    JavaIO.blocking {
+      require(maxBytes >= 0, "maxBytes must be nonnegative")
+      Using.resource(new FileInputStream(path.toFile)) { input =>
+        val captured = input.readNBytes(maxBytes)
+        if (input.read() != -1) throw new IOException(s"$path exceeds the snapshot limit of $maxBytes bytes")
+        new Snapshot(captured)
+      }
+    }
 
   /**
    * Write chunks in order. The file opens when the effect runs. Open, write

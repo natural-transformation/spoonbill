@@ -354,6 +354,28 @@ abstract class Stream[F[_]: Effect, A] { self =>
 
 object Stream {
 
+  /** Construct one source, on the first executed pull. Put the entire
+    * acquisition here, including creation of an eager effect such as Future.
+    * A failed factory is never retried. Pulls see [[StreamOpeningException]]
+    * with the original cause. The inner stream retains responsibility for
+    * closing on EOF and read failure and defines whether reads may overlap.
+    *
+    * Cancel before the first pull prevents acquisition. Later cancellation
+    * waits for any pending opening, calls the inner cancel at most once and
+    * replays its outcome. A read that loses to cancellation fails with
+    * `CancellationException`, even if the inner source returned EOF.
+    *
+    * Interrupting a caller does not cancel the stream. Its owner must still
+    * run `cancel()`. Bound the factory and release themselves. Neither may
+    * await cancellation of this same stream. A factory must clean up any
+    * resource it cannot hand over. Custom workers must return failures
+    * through the effect, including linkage and stack errors from codecs.
+    * A synchronous InterruptedException becomes InterruptedIOException.
+    * Native cancellation of the calling fiber remains a separate signal.
+    */
+  def onFirstPull[F[_]: Effect, A](open: => F[Stream[F, A]]): Stream[F, A] =
+    new FirstPullStream(() => open)
+
   // FileIO also uses this loop, with each pull suspended by the sink's effect.
   private[effect] def foreachPull[F[_], A](pull: => F[Option[A]])(f: A => F[Unit])(using F: Effect[F]): F[Unit] = {
     val turns = new StreamLoop
@@ -436,7 +458,9 @@ object Stream {
         doCancel.fold(Effect[F].unit)(_.apply())
     }
 
-  /** The source calls `close()` at EOF and when it handles a failure of the
+  /** Acquisition starts with the returned effect. To defer it until a
+    * consumer reads, pass the entire call by name to [[onFirstPull]].
+    * The source calls `close()` at EOF and when it handles a failure of the
     * effect returned by `loop`. Cancellation calls `close()` again, even if
     * a failed pull has already closed the resource. Supply a `Closeable`
     * that tolerates another close.

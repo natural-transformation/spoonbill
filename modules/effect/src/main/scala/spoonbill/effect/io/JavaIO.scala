@@ -6,7 +6,7 @@ import java.util.concurrent.{Executor, Executors, ThreadFactory}
 import java.util.zip.InflaterInputStream
 import scala.concurrent.ExecutionContext
 import spoonbill.data.BytesLike
-import spoonbill.effect.{Effect, Stream}
+import spoonbill.effect.{Effect, Stream, StreamOperation}
 
 object JavaIO {
 
@@ -19,6 +19,7 @@ object JavaIO {
     thread.setContextClassLoader(ClassLoader.getSystemClassLoader)
     thread
   }
+  private[io] val DefaultChunkSize = 8192 * 50
   private val readers = readerContext(Executors.newCachedThreadPool(readerFactory))
 
   // Cached workers can serve different applications. Scope the loader to
@@ -61,7 +62,7 @@ object JavaIO {
     */
   def fromInputStream[F[_]: Effect, B: BytesLike](
     inputStream: InputStream,
-    chunkSize: Int = 8192 * 50
+    chunkSize: Int = DefaultChunkSize
   ): F[Stream[F, B]] = {
     require(chunkSize > 0, "chunkSize must be positive")
     val F = Effect[F]
@@ -79,21 +80,17 @@ object JavaIO {
   }
 
   private final class Input(stream: InputStream) extends Closeable {
-    def read[B: BytesLike](limit: Int): Option[B] = attempt(readChunk[B](stream, limit))
-    def close(): Unit = attempt(stream.close())
-
-    // Future workers can die without completing the pull. A missing codec
-    // and a deeply nested input can fail on either operation. By this point
-    // the nested calls have unwound. Let other VM errors propagate.
-    private inline def attempt[A](inline operation: A): A =
-      try operation
-      catch {
-        case missing: LinkageError    => throw new IOException("Cannot link input codec", missing)
-        case deep: StackOverflowError => throw new IOException("Input exceeded the thread stack", deep)
-      }
+    def read[B: BytesLike](limit: Int): Option[B] = StreamOperation.protect(readChunk[B](stream, limit))
+    def close(): Unit = StreamOperation.protect(stream.close())
   }
 
-  private def readChunk[B: BytesLike](input: InputStream, limit: Int): Option[B] = {
+  /** Delay submission even for lazy effects whose blocking primitive starts
+    * work at construction. Protect the operation on the worker itself.
+    */
+  private[io] def blocking[F[_], A](body: => A)(using F: Effect[F]): F[A] =
+    F.delayAsync(F.blocking(StreamOperation.protect(body))(readers))
+
+  private[io] def readChunk[B: BytesLike](input: InputStream, limit: Int): Option[B] = {
     // The default bulk read may wait for every requested byte. When
     // nothing is ready, wait for just one. InflaterInputStream has its
     // own bulk read and advertises a 0/1 end flag instead of a byte count.
