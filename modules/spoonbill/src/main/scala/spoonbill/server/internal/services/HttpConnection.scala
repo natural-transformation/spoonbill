@@ -36,6 +36,9 @@ private[spoonbill] object HttpConnection {
     }
 
   def admit(phase: Phase, upgraded: Boolean): Boolean = phase == Serving && !upgraded
+  def permit(phase: Phase, upgraded: Boolean, slots: Int, uploadsOnly: Int, limit: Int): Boolean =
+    admit(phase, upgraded) && slots.toLong + uploadsOnly < limit
+
   def endInput(phase: Phase, upgraded: Boolean, uploading: Boolean, running: Boolean): Boolean =
     phase == Draining && !upgraded && !uploading && !running
   def drained(phase: Phase, busy: Boolean): Boolean = phase == Closed && !busy
@@ -99,10 +102,14 @@ private[spoonbill] final class HttpConnection(cleanups: ExecutionContext) {
     result
   }
 
-  def admit(uploading: Boolean): Option[Invocation] = {
+  /** A transfer occupies one credit until both halves finish. HEAD can
+    * complete on the wire while its response cleanup is still pending.
+    */
+  def admit(uploading: Boolean, limit: Int): Option[Invocation] = {
     val id = new Invocation(this)
     modify { state =>
-      if (!HttpConnection.admit(state.phase, state.upgraded)) state -> None
+      val uploadsOnly = state.uploads.count(id => !state.slots.contains(id))
+      if (!permit(state.phase, state.upgraded, state.slots.size, uploadsOnly, limit)) state -> None
       else state.copy(
         slots = state.slots.updated(id, Slot.Running),
         uploads = if (uploading) state.uploads + id else state.uploads

@@ -21,14 +21,16 @@ abstract class ActorConnectionContract extends AnyFunSuite {
   protected def run(
     service: ManagedSpoonbillService[Future],
     settings: String,
-    strict: Option[Array[Byte]]
+    strict: Option[Array[Byte]],
+    budget: Option[Int]
   )(check: (ActorHttpBinding, () => Future[?]) => Unit): Unit
 
   private def serve(
     handle: Handler,
     settings: String = "",
     upgrade: Upgrade = _ => Future.failed(new IllegalStateException("unexpected upgrade")),
-    strict: Option[Array[Byte]] = None
+    strict: Option[Array[Byte]] = None,
+    budget: Option[Int] = None
   )(check: (ActorHttpBinding, () => Future[?]) => Unit): Unit = {
     val service = new ManagedSpoonbillService[Future] {
       private val stopped = Promise[Unit]()
@@ -41,7 +43,7 @@ abstract class ActorConnectionContract extends AnyFunSuite {
         def ws(request: WebSocketRequest[Future]) = upgrade(request)
       }
     }
-    run(service, settings, strict)(check)
+    run(service, settings, strict, budget)(check)
   }
 
   private def socket[A](binding: ActorHttpBinding)(test: Socket => A): A = Using.resource(new Socket()) { s =>
@@ -78,6 +80,30 @@ abstract class ActorConnectionContract extends AnyFunSuite {
       cancels.incrementAndGet()
       canceled.trySuccess(())
       cleanup
+    }
+  }
+
+  test("HEAD cleanups cannot accumulate without bound on a persistent connection") {
+    val cleanup = Promise[Unit]()
+    val bodies = Vector.fill(2)(new Body(cleanup.future, Future.never))
+    val count = new AtomicInteger
+    serve(_ => Future.successful(reply(bodies(count.getAndIncrement()))), budget = Some(2)) { (binding, _) =>
+      try socket(binding) { s =>
+        bodies.foreach { source =>
+          send(s, "HEAD /source HTTP/1.1\r\nHost: localhost\r\n\r\n")
+          assert(headers(s).startsWith("HTTP/1.1 200"))
+          await(source.canceled.future)
+        }
+        send(s, get())
+        val refused = headers(s)
+        assert(refused.startsWith("HTTP/1.1 503") && refused.toLowerCase.contains("connection: close"))
+        assert(count.get() == bodies.size)
+        val stopped = binding.terminate(5.seconds)
+        assert(!stopped.isCompleted)
+        cleanup.success(())
+        await(stopped)
+        assert(bodies.forall(_.cancels.get() == 1))
+      } finally cleanup.trySuccess(())
     }
   }
 

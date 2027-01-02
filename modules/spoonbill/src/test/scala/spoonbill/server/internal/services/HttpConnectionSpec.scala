@@ -11,9 +11,9 @@ final class HttpConnectionSpec extends AnyFunSuite {
 
   test("a close keeps the late route and every release until completion") {
     val owner = new HttpConnection(ExecutionContext.parasitic)
-    val late = owner.admit(false).get
-    val offered = owner.admit(false).get
-    val ended = owner.admit(false).get
+    val late = owner.admit(false, 64).get
+    val offered = owner.admit(false, 64).get
+    val ended = owner.admit(false, 64).get
     val first = Promise[Unit]()
     val second = Promise[Unit]()
     val calls = new AtomicInteger
@@ -21,7 +21,7 @@ final class HttpConnectionSpec extends AnyFunSuite {
     owner.disconnected()
     owner.disconnected()
     assert(!offered.claim())
-    assert(owner.admit(false).isEmpty)
+    assert(owner.admit(false, 64).isEmpty)
     ended.finish(false)
     first.success(())
     assert(!owner.drained.isCompleted)
@@ -34,12 +34,28 @@ final class HttpConnectionSpec extends AnyFunSuite {
     await(owner.drained)
   }
 
+  test("the outstanding request budget counts a pending upload exactly once through response completion") {
+    val owner = new HttpConnection(ExecutionContext.parasitic)
+    val upload = owner.admit(true, 2).get
+    val download = owner.admit(false, 2).get
+    assert(owner.admit(false, 2).isEmpty)
+    upload.finish(false)
+    assert(owner.admit(false, 2).isEmpty)
+    upload.uploaded()
+    val next = owner.admit(false, 2).get
+    assert(owner.admit(false, 2).isEmpty)
+    download.finish(false)
+    next.finish(false)
+    owner.disconnected()
+    await(owner.drained)
+  }
+
   test("a synchronous release defect still settles the slot and is reported once") {
     val defects = Seq(new UnsatisfiedLinkError("missing"), new StackOverflowError("deep"), new InterruptedException)
     defects.foreach { defect =>
       val reports = new java.util.concurrent.ConcurrentLinkedQueue[Throwable]
       val owner = new HttpConnection(ExecutionContext.fromExecutor(_.run(), error => { reports.add(error); () }))
-      val slot = owner.admit(false).get
+      val slot = owner.admit(false, 64).get
       slot.offer(() => throw defect)
       owner.disconnected()
       owner.disconnected()
@@ -52,7 +68,7 @@ final class HttpConnectionSpec extends AnyFunSuite {
   test("publisher claim and transport close have exactly one winner") {
     for (_ <- 0 until 500) {
       val owner = new HttpConnection(ExecutionContext.parasitic)
-      val slot = owner.admit(false).get
+      val slot = owner.admit(false, 64).get
       val calls = new AtomicInteger
       slot.offer(() => { calls.incrementAndGet(); Future.unit })
       val publisher = Future(slot.claim())
@@ -70,12 +86,12 @@ final class HttpConnectionSpec extends AnyFunSuite {
 
   test("a stop preserves a queued answer through a slow predecessor and a running upload") {
     val owner = new HttpConnection(ExecutionContext.parasitic)
-    val first = owner.admit(false).get
-    val second = owner.admit(true).get
+    val first = owner.admit(false, 64).get
+    val second = owner.admit(true, 64).get
     first.offer(() => fail("transferred"))
     assert(first.claim())
     owner.drain()
-    assert(owner.admit(false).isEmpty)
+    assert(owner.admit(false, 64).isEmpty)
     assert(!owner.endInput.isCompleted)
     second.offer(() => fail("not abandoned"))
     assert(!owner.endInput.isCompleted)
@@ -91,7 +107,7 @@ final class HttpConnectionSpec extends AnyFunSuite {
 
   test("a pre-admitted upgrade retains input and its release until it settles") {
     val owner = new HttpConnection(ExecutionContext.parasitic)
-    val upgrade = owner.admit(false).get
+    val upgrade = owner.admit(false, 64).get
     owner.drain()
     upgrade.offer(() => fail("still available"), upgrade = true)
     upgrade.finish(true)

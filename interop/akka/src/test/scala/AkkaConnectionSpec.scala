@@ -16,7 +16,8 @@ final class AkkaConnectionSpec extends ActorConnectionContract {
   protected def run(
     service: ManagedSpoonbillService[Future],
     settings: String,
-    strict: Option[Array[Byte]]
+    strict: Option[Array[Byte]],
+    budget: Option[Int]
   )(check: (ActorHttpBinding, () => Future[?]) => Unit): Unit = {
     val config = ConfigFactory.parseString(s"akka.http.server { $settings }").withFallback(ConfigFactory.load())
     given system: ActorSystem = ActorSystem("connection", config)
@@ -45,7 +46,8 @@ final class AkkaConnectionSpec extends ActorConnectionContract {
           }
         }
       }
-      val binding = await(hosted.bind("127.0.0.1", 0))
+      val options = budget.fold(AkkaHttpServerConfig())(n => AkkaHttpServerConfig(maxOutstandingRequestsPerConnection = n))
+      val binding = await(hosted.bind("127.0.0.1", 0, options))
       try check(binding, () => system.terminate())
       finally Try(await(binding.terminate(1.second)))
     } finally {

@@ -26,7 +26,9 @@ import scala.concurrent.duration._
   * service effect may finish later and its result is released without output.
   *
   * On owned HTTP/1 listeners tlsEngine creates a fresh server-mode SSLEngine
-  * per socket. Do not advertise HTTP/2. Simple apps use shutdownTimeout as
+  * per socket. Advertise only http/1.1 or omit ALPN. The limit on outstanding
+  * requests includes uploads and pending finalizers. A saturated connection
+  * refuses the next request with 503 and closes. Simple apps use shutdownTimeout as
   * their hard transport deadline. Embedded callers supply it to terminate.
   */
 case class AkkaHttpServerConfig(
@@ -37,8 +39,10 @@ case class AkkaHttpServerConfig(
   wsSetupTimeout: FiniteDuration = 30.seconds,
   wsMaxMessageBytes: Int = spoonbill.web.WebSocketLimits.DefaultMaxMessageBytes,
   tlsEngine: Option[() => javax.net.ssl.SSLEngine] = None,
-  shutdownTimeout: FiniteDuration = 3.seconds
+  shutdownTimeout: FiniteDuration = 3.seconds,
+  maxOutstandingRequestsPerConnection: Int = 64
 ) {
+  require(maxOutstandingRequestsPerConnection > 0, "maxOutstandingRequestsPerConnection must be positive")
   require(shutdownTimeout > Duration.Zero, "shutdownTimeout must be positive")
   require(wsMaxMessageBytes > 0, "wsMaxMessageBytes must be positive")
   require(wsStreamedParallelism > 0, "wsStreamedParallelism must be positive")

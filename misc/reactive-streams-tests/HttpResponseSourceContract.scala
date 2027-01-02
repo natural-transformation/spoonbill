@@ -14,13 +14,14 @@ import scala.jdk.CollectionConverters.*
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Reporter, Stream}
 import spoonbill.server.{HttpResponse, SpoonbillServiceConfig, StateLoader}
-import spoonbill.server.internal.services.HttpResponseSource
+import spoonbill.server.internal.services.{HttpConnection, HttpResponseSource}
 import spoonbill.web.{Headers, Response}
 
 /** The same ordinary HTTP route and publisher checks on both actor servers. */
 abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
   protected def serve(config: SpoonbillServiceConfig[Future, Int, Unit])(test: Int => Unit): Unit
   protected def direct(config: SpoonbillServiceConfig[Future, Int, Unit])(inspect: Future[?] => Unit): Int
+  protected def publisher(source: HttpResponseSource[Future, Bytes])(using Effect[Future]): Publisher[Bytes]
   protected def publish(
     stream: Stream[Future, Bytes],
     reporter: Reporter,
@@ -369,6 +370,32 @@ abstract class HttpResponseSourceContract extends AnyFlatSpec with Matchers {
       errors.peek() shouldBe a[IllegalArgumentException]
       errors.peek().getMessage should include("positive")
     }
+  }
+
+  "An HTTP publisher" should "release a claimed source after synchronous effect launch failure" in {
+    val defect = new UnsatisfiedLinkError("runAsync unavailable")
+    given refused: Effect[Future] = new Effect[Future] {
+      export Effect.futureEffect.{blocking, delay, fail, flatMap, fork, fromTry, map, never, promise, promiseF,
+        pure, recover, recoverF, run, sequence, start, toFuture, uncancelable, unit}
+      def runAsync[A](task: Future[A])(complete: Either[Throwable, A] => Unit): Unit = throw defect
+    }
+    val owner = new HttpConnection(ExecutionContext.parasitic)
+    val call = owner.admit(false, 1).get
+    val cleanup = Promise[Unit]()
+    val body = new Body(_ => fail("unexpected pull"), () => cleanup.future)
+    val response = new HttpResponseSource(body, new Reports, Some(call))
+    val offered = await(response.prepareFinal(200)(HttpResponseSource.Delivery.Streamed(publisher(response))))
+    val subscriber = new Probe
+    offered.subscribe(subscriber)
+    owner.disconnected()
+    subscriber.subscription should not be null
+    subscriber.errors.size() shouldBe 1
+    subscriber.errors.peek().getCause should be theSameInstanceAs defect
+    owner.drained.isCompleted shouldBe false
+    cleanup.success(())
+    await(owner.drained)
+    body.cancels.get() shouldBe 1
+    body.pulls.get() shouldBe 0
   }
 
   for (same <- List(false, true)) {

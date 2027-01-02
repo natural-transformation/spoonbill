@@ -16,7 +16,7 @@
 
 package spoonbill
 
-import _root_.akka.actor.ActorSystem
+import _root_.akka.actor.{ActorSystem, Cancellable}
 import _root_.akka.http.scaladsl.model.*
 import _root_.akka.http.scaladsl.model.headers.{Connection, RawHeader, `Timeout-Access`}
 import _root_.akka.http.scaladsl.model.ws.{BinaryMessage, Message, TextMessage, WebSocketUpgrade}
@@ -167,7 +167,9 @@ package object akka {
               .withAttributes(_root_.akka.stream.Attributes.inputBuffer(1, 1))
               .preMaterialize()
             val spoonbillRequest     = mkSpoonbillRequest(request, path.toString, inStream)
-            val ownership          = new UpgradeOwnership[F](request, inStream, akkaHttpConfig.wsSetupTimeout)
+            val ownership          = new UpgradeOwnership[F](
+              request, inStream, akkaHttpConfig.wsSetupTimeout, materializer.scheduleOnce
+            )
 
             complete {
               val spoonbillWsRequest = SpoonbillWebSocketRequest(spoonbillRequest, requestedProtocols)
@@ -354,8 +356,9 @@ package object akka {
   private[akka] final class UpgradeOwnership[F[_]: Effect](
     request: HttpRequest,
     input: Stream[F, Bytes],
-    setupTimeout: FiniteDuration
-  )(implicit materializer: Materializer, ec: ExecutionContext) {
+    setupTimeout: FiniteDuration,
+    schedule: (FiniteDuration, Runnable) => Cancellable
+  )(implicit ec: ExecutionContext) {
     import spoonbill.internal.SetupOwnershipMachine
     import SetupOwnershipMachine.{Command, Event, State}
     private type Release = () => F[Unit]
@@ -379,7 +382,13 @@ package object akka {
       case Some(value: FiniteDuration) if value > Duration.Zero => if (value < setupTimeout) value else setupTimeout
       case _ => setupTimeout
     }
-    private val scheduled = materializer.scheduleOnce(deadline, new Runnable {
+    // A disconnect and the setup timer can observe the same failed
+    // upgrade. Whichever starts release, both must wait for it.
+    private val abandon = SpoonbillWebSocketResponse.releaseOnce[F](() => abandonSetup())
+    def abort(): F[Unit] = abandon()
+
+    // A timer may fire before its registration returns.
+    private val scheduled = schedule(deadline, new Runnable {
       def run(): Unit = Effect[F].runAsync(abort())(_ => ())
     })
     synchronized {
@@ -423,11 +432,6 @@ package object akka {
       if (advance(Event.Attach)._1.contains(Command.Transfer)) cancelTimer()
       else throw new TimeoutException("WebSocket setup ended before materialization")
     }
-
-    // A disconnect and the setup timer can observe the same failed
-    // upgrade. Whichever starts release, both must wait for it.
-    private val abandon = SpoonbillWebSocketResponse.releaseOnce[F](() => abandonSetup())
-    def abort(): F[Unit] = abandon()
 
     private def abandonSetup(): F[Unit] = Effect[F].delay {
       synchronized {

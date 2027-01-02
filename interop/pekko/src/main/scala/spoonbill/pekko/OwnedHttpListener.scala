@@ -37,7 +37,8 @@ private[pekko] object OwnedHttpListener {
       socket => settings.socketOptions.foreach(_.afterConnect(socket))
     ) { peer =>
       val owner = peer.connection
-      def serve(request: HttpRequest): Future[HttpResponse] = owner.admit(!request.entity.isStrict) match {
+      def serve(request: HttpRequest): Future[HttpResponse] = owner.admit(!request.entity.isStrict,
+          config.maxOutstandingRequestsPerConnection) match {
         case None =>
           request.discardEntityBytes()
           Future.successful(HttpResponse(StatusCodes.ServiceUnavailable, List(Connection("close"))))
@@ -64,7 +65,13 @@ private[pekko] object OwnedHttpListener {
       val encrypted = engine match {
         case Some(ssl) =>
           require(!ssl.getUseClientMode, "HTTP server TLS engines must use server mode")
-          http.atop(TLS(() => ssl, TLSClosing.ignoreCancel))
+          require(ssl.getSSLParameters.getApplicationProtocols.forall(_ == "http/1.1"),
+            "Owned HTTP/1 listeners support only http/1.1 via ALPN")
+          // A custom handshake selector can bypass the advertised list.
+          http.atop(TLS(() => ssl, _ => scala.util.Try {
+            require(Option(ssl.getApplicationProtocol).forall(p => p.isEmpty || p == "http/1.1"),
+              "TLS selected a protocol other than http/1.1")
+          }, TLSClosing.ignoreCancel))
         case None         => http.atop(TLSPlacebo())
       }
       val protocol = settings.idleTimeout match {

@@ -71,6 +71,29 @@ abstract class ActorTlsContract extends AnyFunSuite {
     } finally await(app.stop())
   }
 
+  test("an HTTP/1 listener refuses a TLS engine advertising HTTP/2") {
+    val app = application(() => {
+      val server = engine()
+      val params = server.getSSLParameters
+      params.setApplicationProtocols(Array("h2", "http/1.1"))
+      server.setSSLParameters(params)
+      server
+    }, Array[Byte](1))
+    try {
+      val binding = await(app.start())
+      val client = tls.getSocketFactory.createSocket("127.0.0.1", binding.localAddress.getPort).asInstanceOf[SSLSocket]
+      Using.resource(client) { socket =>
+        socket.setSoTimeout(5000)
+        val params = socket.getSSLParameters
+        params.setApplicationProtocols(Array("h2", "http/1.1"))
+        socket.setSSLParameters(params)
+        val failure = intercept[java.io.IOException](socket.startHandshake())
+        assert(!failure.isInstanceOf[java.net.SocketTimeoutException])
+        await(binding.terminate(3.seconds))
+      }
+    } finally await(app.stop())
+  }
+
   test("a peer that never starts the TLS handshake cannot hold shutdown open") {
     val started = Promise[Unit]()
     val app = application(() => { val server = engine(); started.trySuccess(()); server }, Array[Byte](1))

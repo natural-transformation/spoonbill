@@ -105,11 +105,29 @@ theorem no_admission_after_stop (p : Phase) (ws : Bool) :
     admit p ws = true ↔ p = .serving ∧ ws = false := by
   cases p <;> cases ws <;> decide
 
+/-- Include an unfinished upload once, even if its response slot is gone.
+    A fresh invocation consumes exactly one credit, with or without a body. -/
+def permit (p : Phase) (ws : Bool) (slots uploadsOnly limit : Nat) : Bool :=
+  admit p ws && decide (slots + uploadsOnly < limit)
+
+theorem permit_iff (p : Phase) (ws : Bool) (slots uploadsOnly limit : Nat) :
+    permit p ws slots uploadsOnly limit = true ↔
+      p = .serving ∧ ws = false ∧ slots + uploadsOnly + 1 ≤ limit := by
+  simp only [permit, Bool.and_eq_true, no_admission_after_stop, decide_eq_true_eq, and_assoc]
+  rfl
+
+/-- An outstanding upload moving out of the slot set cannot create
+    space for another request. -/
+theorem upload_still_counts (p : Phase) (ws : Bool) (slots uploadsOnly limit : Nat) :
+    permit p ws (slots + 1) uploadsOnly limit = permit p ws slots (uploadsOnly + 1) limit := by
+  unfold permit
+  rw [show slots + 1 + uploadsOnly = slots + (uploadsOnly + 1) by omega]
+
 theorem drained_iff (p : Phase) (busy : Bool) :
     drained p busy = true ↔ p = .closed ∧ busy = false := by
   cases p <;> cases busy <;> decide
 
-/-! Full finite tables of decisions. The Scala check uses case names rather
+/-! Full finite tables of decisions and capacity boundary cases. The Scala check uses case names rather
     than constructor numbers, so reordering either language is harmless. -/
 
 private def phaseText : Phase → String
@@ -128,6 +146,7 @@ private def commandText : Command → String
 
 def rows : Array String := Id.run do
   let mut result := #[]
+  let counts := [0, 1, 2, 63, 64, 2147483646, 2147483647]
   for p in [Phase.serving, .draining, .closed] do
     for s in [Slot.running, .offered, .claimed, .releasing, .done] do
       for e in [Event.offer, .finish, .claim, .settle, .disconnect] do
@@ -135,6 +154,12 @@ def rows : Array String := Id.run do
         result := result.push ("\t".intercalate
           ["slot", phaseText p, slotText s, eventText e, slotText next, commandText command])
     for ws in [true, false] do
+      for slots in counts do
+        for uploadsOnly in counts do
+          for limit in [1, 2, 64, 2147483647] do
+            result := result.push ("\t".intercalate
+              ["permit", phaseText p, toString ws, toString slots, toString uploadsOnly, toString limit,
+                toString (permit p ws slots uploadsOnly limit)])
       for up in [true, false] do
         for run in [true, false] do
           result := result.push ("\t".intercalate

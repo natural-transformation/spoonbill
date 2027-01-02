@@ -111,13 +111,24 @@ final class SpoonbillStreamPublisher[F[_]: Effect, T](stream: Stream[F, T], fano
         }
       }
 
-    loop().runAsync {
-      case Left(error) if decide(Event.Fail) == Command.Fail =>
+    private def failed(error: Throwable): Unit =
+      if (decide(Event.Fail) == Command.Fail) {
         // The failure won against disconnect. Abort the HTTP body before
         // asking for cleanup, which can itself wait for the consumer.
         try subscriber.onError(error)
         finally response.foreach(_.publisherCancel(Some(error)))
-      case _ => ()
+      }
+
+    /** Establish the subscription before starting any effect. A synchronous
+      * launch failure must obey the same terminal race as a failed pull.
+      */
+    def start(): Unit = if (live) {
+      try StreamOperation.protect {
+        loop().runAsync {
+          case Left(error) => failed(error)
+          case _ => ()
+        }
+      } catch { case NonFatal(error) => failed(error) }
     }
 
     def request(n: Long): Unit =
@@ -130,8 +141,8 @@ final class SpoonbillStreamPublisher[F[_]: Effect, T](stream: Stream[F, T], fano
     def cancel(): Unit =
       if (decide(Event.Cancel) == Command.CancelSource) {
         // Release a loop waiting for demand; it observes stopped before pulling.
-        countdown.unsafeAdd(1)
-        response match {
+        try countdown.unsafeAdd(1)
+        finally response match {
           case Some(source) => source.publisherCancel()
           case None         => stream.cancel().runAsyncForget
         }
@@ -162,6 +173,7 @@ final class SpoonbillStreamPublisher[F[_]: Effect, T](stream: Stream[F, T], fano
         case Right(newStream) =>
           val subscription = new StreamSubscription(newStream, subscriber)
           subscriber.onSubscribe(subscription)
+          subscription.start()
         case Left(error) => rejectFanoutSubscriber(subscriber, error)
       }
     } else {
@@ -176,6 +188,7 @@ final class SpoonbillStreamPublisher[F[_]: Effect, T](stream: Stream[F, T], fano
           subscription.cancel()
           throw error
       }
+      subscription.start()
     }
   }
 }

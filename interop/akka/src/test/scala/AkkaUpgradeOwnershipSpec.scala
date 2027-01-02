@@ -50,11 +50,22 @@ final class AkkaUpgradeOwnershipSpec extends AnyFreeSpec with Matchers with Befo
   }
 
   "Upgrade ownership" - {
+    "allows the setup timer to fire before registration returns" in {
+      val input = new ProbeInput
+      val owner = new UpgradeOwnership[Future](HttpRequest(), input, 1.millis, (_, task) => {
+        task.run()
+        materializer.scheduleOnce(30.seconds, task)
+      })
+      Await.result(input.pending.future, timeout)
+      Await.result(owner.abort(), timeout)
+      input.cancellations.get() shouldBe 1
+    }
+
     "disposes a prepared response when the host stops before materialization" in {
       val input = new ProbeInput
       val released = Promise[Unit]()
       val pulls = new AtomicInteger()
-      val owner = new UpgradeOwnership[Future](HttpRequest(), input, 30.seconds)
+      val owner = new UpgradeOwnership[Future](HttpRequest(), input, 30.seconds, materializer.scheduleOnce)
       val sockets = new ManagedHttpService.Sockets
       Await.result(owner.finish(response(released, pulls))(Future.successful(HttpResponse())), timeout)
       sockets.close()
@@ -68,7 +79,7 @@ final class AkkaUpgradeOwnershipSpec extends AnyFreeSpec with Matchers with Befo
       val input = new ProbeInput
       val first = Promise[Unit]()
       val second = Promise[Unit]()
-      val owner = new UpgradeOwnership[Future](HttpRequest(), input, 30.seconds)
+      val owner = new UpgradeOwnership[Future](HttpRequest(), input, 30.seconds, materializer.scheduleOnce)
       Await.result(owner.finish(response(first, new AtomicInteger(0)))(Future.successful(HttpResponse())), timeout)
       intercept[TimeoutException] {
         Await.result(owner.finish(response(second, new AtomicInteger(0)))(Future.successful(HttpResponse())), timeout)
@@ -83,7 +94,7 @@ final class AkkaUpgradeOwnershipSpec extends AnyFreeSpec with Matchers with Befo
     "rejects attachment before preparation and after a successful handoff" in {
       val input = new ProbeInput
       val released = Promise[Unit]()
-      val owner = new UpgradeOwnership[Future](HttpRequest(), input, 30.seconds)
+      val owner = new UpgradeOwnership[Future](HttpRequest(), input, 30.seconds, materializer.scheduleOnce)
       intercept[TimeoutException](owner.attached())
       Await.result(owner.finish(response(released, new AtomicInteger(0)))(Future.successful(HttpResponse())), timeout)
       owner.attached()
@@ -98,7 +109,7 @@ final class AkkaUpgradeOwnershipSpec extends AnyFreeSpec with Matchers with Befo
     "lets abort win before attachment and disposes a prepared response" in {
       val input = new ProbeInput
       val released = Promise[Unit]()
-      val owner = new UpgradeOwnership[Future](HttpRequest(), input, 30.seconds)
+      val owner = new UpgradeOwnership[Future](HttpRequest(), input, 30.seconds, materializer.scheduleOnce)
       Await.result(owner.finish(response(released, new AtomicInteger(0)))(Future.successful(HttpResponse())), timeout)
       Await.result(owner.abort(), timeout)
       intercept[TimeoutException](owner.attached())
@@ -111,7 +122,7 @@ final class AkkaUpgradeOwnershipSpec extends AnyFreeSpec with Matchers with Befo
     "lets attachment win without later setup abort releasing an active session" in {
       val input = new ProbeInput
       val released = Promise[Unit]()
-      val owner = new UpgradeOwnership[Future](HttpRequest(), input, 30.seconds)
+      val owner = new UpgradeOwnership[Future](HttpRequest(), input, 30.seconds, materializer.scheduleOnce)
       Await.result(owner.finish(response(released, new AtomicInteger(0)))(Future.successful(HttpResponse())), timeout)
       owner.attached()
       Await.result(owner.abort(), timeout)
@@ -123,7 +134,7 @@ final class AkkaUpgradeOwnershipSpec extends AnyFreeSpec with Matchers with Befo
     "releases both owners if constructing the upgrade throws" in {
       val input = new ProbeInput
       val released = Promise[Unit]()
-      val owner = new UpgradeOwnership[Future](HttpRequest(), input, 30.seconds)
+      val owner = new UpgradeOwnership[Future](HttpRequest(), input, 30.seconds, materializer.scheduleOnce)
       intercept[IllegalArgumentException] {
         Await.result(owner.finish(response(released, new AtomicInteger(0))) {
           throw new IllegalArgumentException("construction failed")

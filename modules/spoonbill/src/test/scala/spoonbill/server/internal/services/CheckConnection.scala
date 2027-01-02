@@ -28,7 +28,15 @@ object CheckConnection {
       phase <- Phase.values.toVector
       busy <- bits
     } yield Seq("drain", phase, busy, drained(phase, busy)).mkString("\t")
-    val actual = slots ++ input ++ drain
+    val counts = Vector(0, 1, 2, 63, 64, Int.MaxValue - 1, Int.MaxValue)
+    val capacity = for {
+      phase <- Phase.values.toVector
+      ws <- bits
+      slots <- counts
+      uploadsOnly <- counts
+      limit <- Vector(1, 2, 64, Int.MaxValue)
+    } yield Seq("permit", phase, ws, slots, uploadsOnly, limit, permit(phase, ws, slots, uploadsOnly, limit)).mkString("\t")
+    val actual = slots ++ input ++ drain ++ capacity
     require(actual.sorted == expected.sorted,
       s"Connection table differs. Scala only ${actual.diff(expected).take(5)}, Lean only ${expected.diff(actual).take(5)}")
     println(s"Connection lifetime matched ${actual.size} Lean decisions")
