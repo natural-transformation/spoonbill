@@ -27,7 +27,8 @@ The public download API still accepts a known length or `None`.
    sends the response and consults the connection decision before
    dispatching another request. On failure it shuts down the connection
    before waiting for body cleanup. The single-response handler rejects
-   a lone interim response other than a protocol switch. The execution
+   status codes outside 200 through 599. Only an explicit protocol
+   handoff permits a switch. The execution
    context reports rejected responses and wrong lengths. A source
    failure or a client disconnect does not produce a framing diagnostic.
 
@@ -36,12 +37,12 @@ The public download API still accepts a known length or `None`.
 | Request or response | Output |
 | --- | --- |
 | HTTP/1.1 with unknown size | Chunked. Empty source values write nothing. Only normal EOF writes the final zero chunk. |
-| Known length | One Content-Length field. A short source fails at EOF. Extra data is cut at the byte boundary. The server closes the connection and reports the mismatch. |
+| Known length | One Content-Length field. The last piece waits for EOF. A short, failed or surplus body cannot deliver the declared positive count. |
 | HEAD or 304 | Headers only. Preserve the representation length if supplied. |
 | Informational headers and 204 | No payload or transfer coding. A 101 switch transfers subsequent bytes to the upgraded protocol. |
 | 205 | No payload and a zero length. |
 | Successful CONNECT | Raw tunnel bytes, no HTTP body framing. |
-| HTTP/1.0 | No chunk coding. Use a known length when available and close after the response. |
+| HTTP/1.0 | No chunk coding. Stage unsized bodies under byte, time and empty-piece limits. Send the measured length or 500, then close. |
 | Connection close requested on HTTP/1.1 | Finish this response and stop, even if the decoder has buffered another request. |
 
 Explicit length and transfer-coding fields must be consistent. The
@@ -53,11 +54,10 @@ not negotiate HTTP/1.0 persistence. See
 [connection persistence](https://www.rfc-editor.org/rfc/rfc9112.html#section-9.3)
 and [RFC 9110, Content-Length](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6).
 
-**A byte count is not a snapshot.** If the file only grows, its original
-prefix can arrive successfully. If the declared size is wrong, the client
-can receive truncated text and still consider the transfer complete.
-Count bytes after encoding. A fixed-size response cannot signal another
-HTTP status once its headers have been sent.
+Use [a snapshot](migration-v17.md) for a stable length. On a positive
+length the writer withholds the final piece until source EOF. The
+experiments below describe the previous behavior. For the changes in
+the next major version see the [new tests](response-lifetime-review-guide.md).
 
 ## Experiments
 

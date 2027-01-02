@@ -11,17 +11,16 @@ already have started cancellation. Make cancellation safe to repeat.
 
 ## Guarded pages
 
-The [file and form operations](../modules/spoonbill/src/main/scala/spoonbill/internal/ComponentInstance.scala)
-can start even when the guarded HTTP bridge will return 404. The file
-list request uses the browser RPC timeout (5 seconds by default).
-The individual upload and multipart form requests use the file RPC
-timeout (30 seconds). A successful `uploadFile` announcement can leave
-an unreachable offer on the page. These limits predate this change.
+The next major version shares one bridge policy between the HTTP
+router and the frontend. On a guarded page, file and multipart
+operations fail with `FileBridgeUnavailable` before allocating a
+descriptor or taking a supplied stream. The guarded HTTP endpoint
+still returns 404. See [the guarded page case](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/GuardedPageServiceSpec.scala).
 
-Avoid accumulating unused offers on any page. The January 1 review
-found that closing thousands of outstanding offers on Future could
-overflow the stack during cleanup and leave some sources open.
-The threshold depends on the JVM stack and the execution context.
+The January 1 review also found stack overflow while closing thousands
+of unclaimed offers. Shutdown now dispatches those cleanups through the
+stack-safe stream loop. [DownloadBacklogSpec](../modules/spoonbill/src/test/scala/spoonbill/internal/DownloadBacklogSpec.scala)
+checks 10,000 unused offers and a repeated close.
 
 ## Follow one request
 
@@ -52,9 +51,10 @@ The threshold depends on the JVM stack and the execution context.
    consumer to return. Only normal EOF can replay EOF. A canceled
    response fails its outstanding and later pulls. For unsized HTTP/1.1
    downloads the standalone writer omits the terminating chunk on failure.
-   With HTTP/1.0 and no size it closes the connection on both success and failure.
-   Inspect the registry lock around `detach()`, `deliver()` and the
-   phase check after page approval. Removing an individual lock can
+   With HTTP/1.0 and no size the standalone writer stages the bounded
+   body and sends a 500 on failure. Inspect the registry lock around
+   `advance()`, `deliver()` and the phase check after page approval.
+   A writer may have to join a release the page already dispatched. Removing an individual lock can
    still pass the tests because they do not force every interleaving.
 
 | When the page changes | What the caller sees |
@@ -83,7 +83,7 @@ the two cases.
 Check the nginx location for the file link, even if the WebSocket
 location already uses HTTP/1.1. The [nginx proxy default](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_http_version)
 changed in 1.29.7. On older versions set `proxy_http_version 1.1;`
-or provide an exact length. In the reviewer's test a browser accepted
+or provide an exact length. Before bounded staging, the reviewer's browser accepted
 1 MiB of a 2 MiB response through nginx 1.28 with no size. It
 rejected the same failure with an exact size or through nginx 1.30.
 Verify both the payload and the client's completion signal.
@@ -91,9 +91,10 @@ Verify both the payload and the client's completion signal.
 ## Interruption after a claim
 
 A GET spends the descriptor before the HTTP writer receives the body.
-A recipient abandoning a body must cancel it. If the request ends
-before delivery, for example in a throwing Future continuation, the
-source can stay open until the server closes the page.
+The built-in ZIO HTTP bridge now arms an explicit withdrawal when a
+GET takes a download. Interruption before handoff spends the descriptor
+and stops the transfer. A caller of a raw service that abandons an
+already returned body must cancel it. See [response lifetimes](response-lifetime-review-guide.md).
 
 In two December 31 review runs, the probe interrupted ZIO HTTP requests
 at random times inside an in-process handler and its body reader. Of

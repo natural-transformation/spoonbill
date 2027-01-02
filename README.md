@@ -88,6 +88,7 @@ the managed IO application.
 * [Shared PostgreSQL browser authentication](docs/clustered-browser-authentication.md)
 * [Qualifying a payload adapter](docs/recovery-adapter-qualification.md) — portable UI recovery for external snapshot storage
 * [Qualifying a page storage adapter](docs/state-storage-ownership-design.md#qualifying-a-page-storage-adapter) — repository protocol and `spoonbill-storage-testkit`
+* [Next major release](docs/migration-v17.md) — files, response ownership and actor HTTP listeners (unreleased)
 * [Migrating to 16.0](docs/migration-v16.md) — partial transitions, custom access classes and browser events
 * [Migrating to 15.0](docs/migration-v15.md) — managed hosting, page ownership, serialization and wire compatibility
 * [Migrating to 14.0: checked ids and names, one browser policy, browser origins and the heartbeat limit](docs/migration-v14.md)

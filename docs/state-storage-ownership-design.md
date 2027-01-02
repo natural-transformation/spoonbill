@@ -1830,11 +1830,12 @@ of that run. Calling `service` again can open another registration.
 For the default storage, use
 `def service: ManagedHttpRoutes[AkkaHttpService] = akkaHttpService(cfg)`
 or `def service: ManagedHttpRoutes[PekkoHttpService] = pekkoHttpService(cfg)`.
-The simple app can still borrow a route function from a separate owner.
-An embedding host should retain the handle, use `handle.routes(httpConfig)`
-for each listener, and close the handle once all listeners stop dispatch.
-An unannotated `service` may infer the union of a function and a managed
-handle, even on a concrete app.
+The simple app can still borrow a service from a separate owner.
+An embedding host should retain the handle, use
+`handle.routes.bind(host, port, httpConfig)` for each HTTP/1.x listener,
+and close the handle once the listeners have drained. A native route
+obtained with `handle.routes(httpConfig)` relies on the host for connection
+lifetime. See [the listener migration guide](migration-v17.md).
 
 The [host](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/ManagedHttpService.scala)
 installs shutdown before waiting for registration. It checks readiness
@@ -1870,9 +1871,11 @@ default system during startup. Enabling JVM exit there can end the
 process before the listener binds.
 
 During coordinated shutdown the service unbind task starts page retirement
-and asks the HTTP binding to terminate with a three-second deadline. It
-waits for retirement and attached WebSocket streams, which can outlive
-the binding. An earlier page loss remains visible on `termination` and
+and asks the HTTP binding to terminate within `shutdownTimeout`
+(three seconds by default). Page retirement can revoke a page-owned
+download. For planned restarts that must preserve those transfers,
+terminate the binding before retiring the page service. The unbind task
+also waits for retirement and attached WebSocket streams. An earlier page loss remains visible on `termination` and
 does not fail a later unbind task. The task reports new retirement or
 drain failures. The actor system's phase timeout still applies. If coordinated
 shutdown is disabled, system termination only initiates cleanup. Keep
@@ -1887,7 +1890,7 @@ The [limits on closing during registration](#graceful-remote-shutdown) apply.
 
 An embedding host can open the same handle directly. Install cleanup
 before waiting for `started`, check `isReady`, observe `termination` and
-lend `handle.routes(httpConfig)` to each listener. Unbinding one listener
+bind each listener with `handle.routes.bind(host, port, httpConfig)`. Unbinding one listener
 leaves the registration and live views available to the others. Close
 the handle when the application stops. While registration is pending,
 during a temporary loss of readiness or after close, the routes return

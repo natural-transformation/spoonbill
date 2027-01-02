@@ -963,14 +963,10 @@ File API names are from the server's perspective:
 |`uploadFile(name, stream, size, mimeType)` |Server to browser; serves a byte stream as a download.
 |===
 
-Use these operations only on unguarded pages. `SessionMode.CustomGuard`
-and `SessionMode.BrowserAuth` disable the HTTP bridge. The calls can
-still start. With the default timeouts, `listFiles`, `downloadFiles`
-and `downloadFilesAsStream` wait 5 seconds for the file list.
-`downloadFileAsStream` and `downloadFormData` wait 30 seconds.
-`uploadFile` can succeed and send a link, but GET and HEAD return 404
-and the offered stream can stay open until the page closes. Avoid
-repeated offers. See the link:migration-v15.md#roll-out-the-new-protocol[bridge routing notes].
+Use these operations on unguarded pages. In the next major version,
+`SessionMode.CustomGuard` and `SessionMode.BrowserAuth` refuse file and
+multipart calls with `FileBridgeUnavailable` before taking a stream or
+publishing a descriptor. These sessions have no HTTP bridge.
 
 A download belongs to the page that offers it. Closing the page on the server
 withdraws the link and cancels a download still in progress. This can happen
@@ -985,23 +981,33 @@ gone. HEAD reads metadata only.
 For a retry, pass a fresh stream to `uploadFile`. A failed source ends only
 that download.
 
-If a GET stops after taking the stream but before the HTTP writer receives
-it, the source can stay open until the server closes the page. This can
-happen on ZIO HTTP when the request is interrupted inside the download route.
+For a path, use `FileIO.download[F](path)` for a live, unsized stream.
+Use `FileIO.snapshot[F](path, maxBytes)` to retain exact bytes in memory
+up to a limit. Pass the resulting `file` to
+`access.uploadFile("report.csv", file, "text/csv")` or
+`HttpResponse.file[F](file, "text/csv")`. A snapshot can outlive a rename.
+A live file is checked before the route returns and opened on first pull.
+Recover preparation failures in the effect. A subsequent disappearance
+or detected change fails the first read with `StreamOpeningException`.
+See the link:migration-v17.md[file selection examples].
 
-If nginx proxies downloads to the standalone server, set
-`proxy_http_version 1.1;` in the download location or supply an exact
-byte count. With HTTP/1.0 upstream and no size, a broken connection
-can look like a complete download. nginx used HTTP/1.0 by default
+For other streams, use `Some(byteLength)` when the entire length is
+known and `None` otherwise. Count encoded bytes. Do not mix a length
+from a previous path lookup with a live file. A zero length suppresses
+the body. For a positive length, all four writers wait for EOF before
+releasing the last piece. A short body, surplus or failed pull cannot
+produce a complete fixed-length download. Return EOF without waiting for
+the client to acknowledge the last piece. The optional `mimeType`
+defaults to `application/octet-stream`.
+
+For live downloads through nginx, use `proxy_http_version 1.1;` in the
+download location. Older nginx versions used HTTP/1.0 by default
 https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_http_version[before 1.29.7].
-
-`uploadFile` takes `size: Option[Long]`. Use `Some(byteLength)` when known,
-such as `Some(11L)`, or `None` otherwise. For text, count the encoded bytes.
-An incorrect size can cut through a multibyte character. If a file can grow,
-use `None` to stream it to EOF or supply a snapshot with an exact size.
-The standalone and ZIO HTTP servers send at most the declared bytes. Both
-report a length mismatch and close the connection. The optional `mimeType`
-argument defaults to `application/octet-stream`.
+The standalone server stages each unsized HTTP/1.0 response in memory
+until EOF. The defaults are 8 MiB, 30 seconds and 65,536 empty pieces.
+A failed or oversized body gets an empty 500. Configure the byte and
+time limits with `maxHttp10ResponseBytes` and `http10ResponseTimeout`.
+HTTP/1.1 uses chunked framing for unsized streams.
 
 Bound file sizes, counts and processing in the application. Treat names and MIME
 types as untrusted metadata; do not use a submitted filename directly as a
@@ -1089,7 +1095,9 @@ Sources and examples:
 
 In a simple Akka HTTP or Pekko HTTP app, return a fresh handle from
 `def service`. The app manages registration and shutdown. An embedding
-host owns the handle and lends `handle.routes(httpConfig)` to listeners.
+host owns the handle. Call `handle.routes.bind(host, port, httpConfig)`
+for a Spoonbill HTTP/1.x listener or lend `handle.routes(httpConfig)`
+to a native host that manages its own connections.
 To select an explicit store, use
 `managedAkkaHttpService(cfg)(storage.open(_, timer))` or
 `managedPekkoHttpService(cfg)(storage.open(_, timer))`.
@@ -1121,23 +1129,19 @@ route as a GET. On Akka HTTP, read the request body before answering
 connection and leave the client without a response.
 Pekko HTTP can keep the connection for a 205.
 
-If the connection ends before the route answers, including during
-server shutdown or after a request timeout, both hosts can discard a
-response without reading or cancelling its source. This affects both
-`bind` and `bindFlow`. Open files and cursors on first pull where possible.
-`FileIO.readBytes` currently opens the file when called. For resources
-opened before the first pull, arrange release even if the server never
-subscribes.
+The simple apps and `handle.routes.bind` use a connection owner on JDK 21.
+It tracks admitted calls, uploads, replies awaiting subscription, active
+bodies and releases. An input half-close still permits queued replies.
+On shutdown `terminate(deadline)` waits for socket writes and cleanup.
+If the deadline expires it forces connections closed and fails the wait.
+See link:migration-v17.md[listener configuration and shutdown].
 
-Pekko HTTP 2.0.1 enables HTTP/2 by default on `Http().newServerAt(...).bind(routes)`.
-Here even an ordinary HTTP/1.1 client close can lose the source.
-If all listeners using this configuration need only HTTP/1.1, consider
-`pekko.http.server.enable-http2 = off` in the application's `application.conf`.
-In local tests this avoided the loss on ordinary close only. Resets and
-timeouts still lost sources.
-`SimplePekkoHttpSpoonbillApp` already uses the HTTP/1.1 `bindFlow` path.
-
-See the link:http-response-source-review-guide.md#before-subscription[response cleanup limits].
+External Akka and Pekko hosts using native `bind` or `bindFlow` can still
+discard an answer without subscribing, including on reset or timeout.
+Use `Stream.onFirstPull` for custom resources. `FileIO.readBytes` and
+`FileIO.readLines` already defer opening. A source that needs a resource
+before subscription must arrange independent cleanup on an external host.
+See link:response-lifetime-review-guide.md[the lifetime and transport tests].
 
 On ZIO HTTP acquire the handle once in the application scope. Share
 `handle.routes` across listeners and run

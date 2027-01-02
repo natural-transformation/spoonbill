@@ -48,9 +48,14 @@ pull already freed the underlying resource, make a later `cancel()` safe.
 For example, `Stream.unfoldResource` calls `close()` on read failure and
 again on cancellation. Its resource must tolerate both calls. The public
 `asPublisher`, `asAkkaSource` and `asPekkoSource` conversions still leave
-cleanup to the stream when its pull fails. WebSocket release is unchanged.
+cleanup to the stream when its pull fails. The owned listener also tracks WebSocket setup and release.
 
 ## Before subscription
+
+The following measurements concern native host bindings. Simple apps
+and `handle.routes.bind` now track unclaimed Spoonbill bodies at the
+socket. See the [connection and shutdown guide](response-lifetime-review-guide.md).
+An external host using `handle.routes(config)` still owns delivery.
 
 A server can discard a response that permits a body without subscribing
 to its source. That leaves no subscription to cancel. A route can finish
@@ -82,7 +87,7 @@ Each row describes one local check with JDK 21.
 
 | Check | What happened |
 | --- | --- |
-| HTTP/1.1 client closed normally before the one-second answer | The route completed. Neither callback ran on the default host. Both ran with HTTP/2 disabled and with the [simple app's](../interop/pekko/src/main/scala/spoonbill/pekko/SimplePekkoHttpSpoonbillApp.scala) `bindFlow` path. |
+| HTTP/1.1 client closed normally before the one-second answer | The route completed. Neither callback ran on the default host. Both ran with HTTP/2 disabled and with the former simple app's `bindFlow` path. |
 | Server request timeout shortened to 200 ms | All three paths sent 503 and discarded a later answer without materializing it. |
 | Live HTTP/1.1 client with `pipelining-limit = 2` | After 1.2 seconds a ready second response still had no subscriber. Releasing the first let both bodies through. |
 | Cleartext HTTP/2, client reset one stream and kept the connection open | Pekko subscribed to the late source and cancelled it. Other requests succeeded. |
