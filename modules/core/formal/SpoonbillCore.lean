@@ -53,3 +53,13 @@ import SpoonbillCore.Tables.Capacity
 import SpoonbillCore.Tables.Policy
 import SpoonbillCore.Tables.Configuration
 import SpoonbillCore.Tables.Digest
+import SpoonbillCore.FileSelection
+import SpoonbillCore.Tables.FileSelection
+import SpoonbillCore.Acquisition
+import SpoonbillCore.Commitment
+import SpoonbillCore.Connection
+import SpoonbillCore.Tables.Commitment
+import SpoonbillCore.Lifetime
+import SpoonbillCore.Listener
+import SpoonbillCore.Tables.Listener
+import SpoonbillCore.Download
