@@ -8,6 +8,7 @@ import spoonbill.effect.{Effect, Stream}
 import spoonbill.http.io.{RawDataSocket, ServerSocket}
 import spoonbill.effect.syntax.*
 import spoonbill.http.HttpServer
+import spoonbill.http.HttpServer.Reply
 import spoonbill.http.protocol.WebSocketProtocol
 import spoonbill.server.{SpoonbillService, WebSocketRequest, WebSocketResponse}
 import spoonbill.web.{Headers, Request, Response}
@@ -32,12 +33,15 @@ def buildServer[F[_]: Effect, B: BytesLike](
   maxChunkLineBytes: Int = 1024,
   maxTrailerBytes: Int = 16 * 1024,
   maxConnections: Int = 1024,
-  closeNotificationWorkers: Int = 2
+  closeNotificationWorkers: Int = 2,
+  maxHttp10ResponseBytes: Int = 8 * 1024 * 1024,
+  http10ResponseTimeout: FiniteDuration = 30.seconds
 )(implicit ec: ExecutionContext): F[ServerSocket.ServerSocketHandler[F]] =
   HttpServer.withConnection[F, B](address, group = group, gracefulShutdown = gracefulShutdown,
     maxRequestHeaderBytes = maxRequestHeaderBytes, requestHeaderTimeout = requestHeaderTimeout,
     requestBodyTimeout = requestBodyTimeout, maxChunkLineBytes = maxChunkLineBytes, maxTrailerBytes = maxTrailerBytes,
-    maxConnections = maxConnections, closeNotificationWorkers = closeNotificationWorkers)(
+    maxConnections = maxConnections, closeNotificationWorkers = closeNotificationWorkers,
+    maxHttp10ResponseBytes = maxHttp10ResponseBytes, http10ResponseTimeout = http10ResponseTimeout)(
     serveRequests(service, () => true, wsSetupTimeout, wsMaxMessageBytes, wsMessageTimeout))
 
 private[standalone] def serveRequests[F[_]: Effect, B: BytesLike](
@@ -46,7 +50,7 @@ private[standalone] def serveRequests[F[_]: Effect, B: BytesLike](
   wsSetupTimeout: FiniteDuration = 30.seconds,
   wsMaxMessageBytes: Int = spoonbill.web.WebSocketLimits.DefaultMaxMessageBytes,
   wsMessageTimeout: FiniteDuration = 30.seconds
-)(implicit ec: ExecutionContext): (Request[Stream[F, B]], RawDataSocket[F, B], Stream[F, B]) => F[Response[Stream[F, B]]] = {
+)(implicit ec: ExecutionContext): (Request[Stream[F, B]], RawDataSocket[F, B], Stream[F, B]) => F[Reply[Stream[F, B]]] = {
   require(wsSetupTimeout > Duration.Zero, "wsSetupTimeout must be positive")
   require(wsMessageTimeout > Duration.Zero, "wsMessageTimeout must be positive")
   val webSocketProtocol = new WebSocketProtocol[B](wsMaxMessageBytes)
@@ -63,17 +67,21 @@ private[standalone] def serveRequests[F[_]: Effect, B: BytesLike](
       .flatMap(_.split(','))
       .filterNot(_.isBlank)
     if (!accepting())
-      Effect[F].pure(lastResponse(Response(Response.Status(503, "Service Unavailable"), Stream.empty[F, B], Nil, Some(0L))))
+      Effect[F].pure(Reply.Ordinary(lastResponse(
+        Response(Response.Status(503, "Service Unavailable"), Stream.empty[F, B], Nil, Some(0L)))))
     else webSocketProtocol.findIntention(request) match {
       case Some(_) if request.contentLength.exists(_ > 0) || request.header(Headers.TransferEncoding).nonEmpty =>
-        Effect[F].pure(Response(Response.Status.BadRequest, Stream.empty[F, B], Nil, Some(0L)))
+        Effect[F].pure(Reply.Ordinary(Response(Response.Status.BadRequest, Stream.empty[F, B], Nil, Some(0L))))
       case Some(intention) =>
         val messageDeadline = new MessageDeadline(wsMessageTimeout, () => client.shutdownFromDeadline())
         val detach = client.subscribeClose(_ => messageDeadline.close())
         val f = webSocketProtocol.upgrade[F](intention, () => messageDeadline.start(), () => messageDeadline.complete()) { frameRequest =>
           attachWebSocket(service, frameRequest, protocols, client, wsSetupTimeout)
         }
-        f(request.copy(body = upgradeInput)).recoverF { case NonFatal(error) =>
+        f(request.copy(body = upgradeInput)).map { response =>
+          if (response.status == Response.Status.SwitchingProtocols) Reply.Upgrade(response)
+          else Reply.Ordinary(response)
+        }.recoverF { case NonFatal(error) =>
           messageDeadline.close()
           detach()
           Effect[F].fail(error)
@@ -84,7 +92,7 @@ private[standalone] def serveRequests[F[_]: Effect, B: BytesLike](
           .http(request.copy(body = request.body.map(Bytes.wrap(_))))
           .map { response =>
             val result = response.copy(body = response.body.map(_.as[B]))
-            if (accepting()) result else lastResponse(result)
+            Reply.Ordinary(if (accepting()) result else lastResponse(result))
           }
     }
   }

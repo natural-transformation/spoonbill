@@ -2,22 +2,40 @@ package spoonbill.http
 
 import java.net.SocketAddress
 import java.nio.channels.AsynchronousChannelGroup
-import java.util.concurrent.TimeoutException
+import java.util.concurrent.{CancellationException, TimeoutException}
 import java.util.concurrent.atomic.AtomicReference
 import spoonbill.data.BytesLike
 import spoonbill.data.syntax._
-import spoonbill.effect.{Decoder, Effect, Stream}
+import spoonbill.effect.{Decoder, Effect, Stream, StreamOpeningException}
 import spoonbill.http.io.{RawDataSocket, ServerSocket, SocketCloseDispatcher}
 import spoonbill.effect.syntax._
 import spoonbill.http.protocol.{Http11, ResponseFramingMachine}
-import spoonbill.web.{Request, Response}
+import spoonbill.web.{Request, Response, ResponseCommitment, ResponseRefused}
 import scala.concurrent.ExecutionContext
 import scala.concurrent.duration._
 import scala.util.control.NonFatal
 
 object HttpServer {
 
+  /** Only the upgrade adapter, after a successful claim, can authorize
+    * a protocol switch. A status code alone cannot transfer the socket.
+    */
+  private[spoonbill] enum Reply[A](val response: Response[A]) {
+    case Ordinary(value: Response[A]) extends Reply[A](value)
+    case Upgrade(value: Response[A]) extends Reply[A](value)
+
+    def accepted: Boolean = this match {
+      case Ordinary(value) => ResponseCommitment.isFinal(value.status.code)
+      case Upgrade(value) => value.status == Response.Status.SwitchingProtocols
+    }
+  }
+
   /**
+   * Unsized HTTP/1.0 responses are buffered up to maxHttp10ResponseBytes,
+   * for at most http10ResponseTimeout, before writing a header. Source
+   * failure or exceeding either bound produces 500 and closes the socket.
+   * For large or live responses use HTTP/1.1 or an exact length.
+   *
    * @see
    *   [[ServerSocket.bind]]
    */
@@ -33,27 +51,31 @@ object HttpServer {
     maxChunkLineBytes: Int = 1024,
     maxTrailerBytes: Int = 16 * 1024,
     maxConnections: Int = 1024,
-    closeNotificationWorkers: Int = 2
+    closeNotificationWorkers: Int = 2,
+    maxHttp10ResponseBytes: Int = 8 * 1024 * 1024,
+    http10ResponseTimeout: FiniteDuration = 30.seconds
   )(
     f: Request[Stream[F, B]] => F[Response[Stream[F, B]]]
-  )(implicit ec: ExecutionContext): F[ServerSocket.ServerSocketHandler[F]] =
+  )(implicit ec: ExecutionContext): F[ServerSocket.ServerSocketHandler[F]] = {
     withConnection[F, B](address, backlog, bufferSize, group, gracefulShutdown,
       maxRequestHeaderBytes, requestHeaderTimeout, requestBodyTimeout, maxChunkLineBytes, maxTrailerBytes,
-      maxConnections, closeNotificationWorkers) { (request, client, transport) =>
-      val input = new HttpUpgradeInput[F, B](request.body, transport)
-      Effect[F].delayAsync(f(request.copy(body = input))).flatMap { response =>
-        Effect[F].delay(input.seal()).flatMap { claimed =>
+      maxConnections, closeNotificationWorkers, maxHttp10ResponseBytes, http10ResponseTimeout) { (request, client, transport) =>
+      def dispatch(using owned: Effect[F]): F[Reply[Stream[F, B]]] = {
+        val input = new HttpUpgradeInput[F, B](request.body, transport)
+        owned.delayAsync(f(request.copy(body = input))).flatMap { response =>
+          val claimed = input.seal()
           if (claimed && response.status != Response.Status.SwitchingProtocols)
-            client.shutdown() *> response.body.cancel().recover { case NonFatal(_) => () } *>
-              Effect[F].fail(new IllegalStateException("Accepted WebSocket upgrade must return HTTP 101"))
-          else Effect[F].pure(response)
-        }
-      }.recoverF { case NonFatal(error) =>
-        Effect[F].delay(input.seal()).flatMap { claimed =>
-          (if (claimed) client.shutdown() else Effect[F].unit) *> Effect[F].fail(error)
+            client.shutdown() *> owned.delayAsync(response.body.cancel()).recover { case NonFatal(_) => () } *>
+              owned.fail[Reply[Stream[F, B]]](new IllegalStateException("Accepted WebSocket upgrade must return HTTP 101"))
+          else if (claimed) owned.pure[Reply[Stream[F, B]]](Reply.Upgrade(response))
+          else owned.pure[Reply[Stream[F, B]]](Reply.Ordinary(response))
+        }.recoverF { case NonFatal(error) =>
+          (if (input.seal()) client.shutdown() else owned.unit) *> owned.fail(error)
         }
       }
+      dispatch(using Effect.bookkeeping(Effect[F]))
     }
+  }
 
   /** Adapter boundary for observing and aborting an upgraded connection. */
   private[spoonbill] def withConnection[F[_]: Effect, B: BytesLike](
@@ -68,14 +90,22 @@ object HttpServer {
     maxChunkLineBytes: Int = 1024,
     maxTrailerBytes: Int = 16 * 1024,
     maxConnections: Int = 1024,
-    closeNotificationWorkers: Int = 2
+    closeNotificationWorkers: Int = 2,
+    maxHttp10ResponseBytes: Int = 8 * 1024 * 1024,
+    http10ResponseTimeout: FiniteDuration = 30.seconds
   )(
-    f: (Request[Stream[F, B]], RawDataSocket[F, B], Stream[F, B]) => F[Response[Stream[F, B]]]
+    f: (Request[Stream[F, B]], RawDataSocket[F, B], Stream[F, B]) => F[Reply[Stream[F, B]]]
   )(implicit ec: ExecutionContext): F[ServerSocket.ServerSocketHandler[F]] = {
 
     require(requestHeaderTimeout > Duration.Zero, "requestHeaderTimeout must be positive")
     require(requestBodyTimeout > Duration.Zero, "requestBodyTimeout must be positive")
-    Effect[F].delayAsync {
+    require(maxHttp10ResponseBytes >= 0, "maxHttp10ResponseBytes must be non-negative")
+    require(http10ResponseTimeout > Duration.Zero, "http10ResponseTimeout must be positive")
+    val application = Effect[F]
+    // Refuse application dispatch through the selected effect as usual.
+    // Once the server owns a socket, instrumented Future continuations
+    // cannot veto close notification, response handoff or mandatory release.
+    def listen(using internal: Effect[F]): F[ServerSocket.ServerSocketHandler[F]] = {
     val InternalServerErrorMessage = BytesLike[B].ascii("Internal server error")
     val http11                     = new Http11[B](maxRequestHeaderBytes, maxChunkLineBytes, maxTrailerBytes)
     val closeDispatcher = new SocketCloseDispatcher(maxConnections, closeNotificationWorkers)
@@ -159,52 +189,78 @@ object HttpServer {
           } *> client.shutdown()
           // A body finalizer may wait for physical closure. Preserve the
           // original failure even if either part of cleanup also fails.
-          def abort[A](body: Stream[F, B], error: Throwable, report: Boolean): F[A] =
+          def release(body: Stream[F, B], error: Throwable, report: Boolean): F[Unit] = Effect[F].uncancelable {
             Effect[F].delayAsync(client.shutdown()).recover { case NonFatal(_) => () } *>
               // A custom reporter may itself fail. Cleanup and the original
               // framing error must survive that failure.
               (if (report) Effect[F].delay(ec.reportFailure(error)).recover { case NonFatal(_) => () }
                else Effect[F].unit) *>
-              Effect[F].delayAsync(body.cancel()).recover { case NonFatal(_) => () } *>
-              Effect[F].fail(error)
+              Effect[F].delayAsync(body.cancel()).recover { case _ => () }
+          }
+          def abort[A](body: Stream[F, B], error: Throwable, report: Boolean): F[A] =
+            release(body, error, report) *> Effect[F].fail(error)
           def serve(): F[Unit] = requests.pull().flatMap {
             case None => Effect[F].unit
             case Some(incoming) =>
               val request = incoming.request
+              def inputFailure(error: Throwable): Boolean = request.body match {
+                case body: RequestInputFailure => body.causedByInput(error)
+                case _ => false
+              }
               val sent = for {
-                response <- f(request, client, input).recoverF {
-                            case NonFatal(error) if (request.body match {
-                              case body: RequestInputFailure => body.causedByInput(error)
-                              case _ => false
-                            }) => Effect[F].fail(error)
+                reply <- application.delayAsync(f(request, client, input)).recoverF {
+                            case NonFatal(error) if inputFailure(error) => Effect[F].fail(error)
                             case NonFatal(error) =>
                               ec.reportFailure(error)
                               Stream(InternalServerErrorMessage).mat() map { body =>
-                                Response(
+                                Reply.Ordinary(Response(
                                   Response.Status.InternalServerError,
                                   body,
                                   Nil,
                                   Some(InternalServerErrorMessage.length)
-                                )
+                                ))
                               }
                             }
-                // Ownership transfers to the rendered stream. Its cancellation
-                // is inert after EOF or suppression of a bodyless response.
-                rendered <- {
-                  // This handler returns exactly one response. A provisional
-                  // status would leave the peer waiting for a final response.
-                  val output = if (ResponseFramingMachine.interim(response.status.code))
-                    Effect[F].fail[Http11.Rendered[F, B]](new Http11.InvalidFraming("Expected a final HTTP response"))
-                  else http11.renderFor(response, request.method, incoming.version, ResponseFramingMachine.closes(request.headers))
-                  output.recoverF { case NonFatal(error) => abort(response.body, error, report = true) }
+                response = reply.response
+                // Do not lose the source between timed preparation and
+                // rejection cleanup. The actual writer stays interruptible.
+                prepared <- Effect[F].uncancelable {
+                  // No headers were committed. The source finalizer may
+                  // itself wait for the client to observe the close.
+                  def reject(reason: Throwable): F[Unit] = {
+                    val report = reason match {
+                      case _: CancellationException | _: ResponseRefused => false
+                      case _ => !inputFailure(reason)
+                    }
+                    val rejection = BytesLike[B].ascii(
+                      incoming.version.wire + " 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    Effect[F].delayAsync(client.write(rejection)).recover { case NonFatal(_) => () } *>
+                      release(response.body, reason, report)
+                  }
+                  if (!reply.accepted) {
+                    val error = new Http11.InvalidFraming(s"Expected a final HTTP response, got ${response.status.code}")
+                    reject(error) *> Effect[F].fail[Option[Http11.Rendered[F, B]]](error)
+                  } else {
+                    http11.renderFor(response, request.method, incoming.version,
+                      ResponseFramingMachine.closes(request.headers), maxHttp10ResponseBytes, http10ResponseTimeout,
+                      notify => client.subscribeClose(_ => notify())).map(Option(_)).recoverF {
+                      case error: Http10Response.Rejected => reject(error.getCause).as(None)
+                      case NonFatal(error) => abort(response.body, error, report = true)
+                    }
+                  }
                 }
-                _ <- rendered.bytes.foreach { bytes =>
-                  if (bytes.isEmpty) Effect[F].unit else client.write(bytes)
-                }.recoverF { case NonFatal(error) =>
-                  // Failed sources and lost clients stay silent.
-                  abort(rendered.bytes, error, report = error.isInstanceOf[Http11.ResponseLengthError])
+                last <- prepared match {
+                  case None => Effect[F].pure(true) // Rejection has already closed the connection.
+                  case Some(rendered) => rendered.bytes.foreach { bytes =>
+                    if (bytes.isEmpty) Effect[F].unit else client.write(bytes)
+                  }.recoverF { case NonFatal(error) =>
+                    // A failed factory occurs after the route has returned.
+                    // Leave ordinary source errors and disconnects to their owner.
+                    val report = error.isInstanceOf[Http11.ResponseLengthError] || error.isInstanceOf[StreamOpeningException]
+                    abort(rendered.bytes, error, report)
+                  }.as(rendered.last)
                 }
-              } yield rendered.last
+              } yield last
               // The decoder may already hold another request. Finish the
               // last response without dispatching anything after it.
               sent.flatMap(last => if (last) Effect[F].unit else serve())
@@ -219,5 +275,6 @@ object HttpServer {
       Effect[F].delay(closeDispatcher.stopAdmission()) *> Effect[F].fail(error)
     }
     }
+    application.delayAsync(listen(using Effect.bookkeeping(application)))
   }
 }

@@ -6,7 +6,7 @@ import org.scalatest.matchers.should.Matchers
 import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.duration.*
 import spoonbill.data.{Bytes, BytesLike}
-import spoonbill.effect.{Decoder, Stream}
+import spoonbill.effect.{Decoder, Effect, Stream}
 import spoonbill.web.{Headers, Request, Response}
 import ResponseFramingMachine.Version
 
@@ -131,11 +131,11 @@ final class Http11RenderResponseSpec extends AnyFlatSpec with Matchers {
     second.request.headers shouldBe empty
   }
 
-  it should "close HTTP/1.0 after raw bytes and still honor an HTTP/1.1 close request" in {
+  it should "measure HTTP/1.0 before writing bytes and still honor an HTTP/1.1 close request" in {
     val old = render(new Source("one", "", "two"), version = Version.Http10,
       fields = Seq(Headers.TransferEncodingChunked, Headers.Connection -> "keep-alive"))
     old.last shouldBe true
-    wire(old.bytes) shouldBe "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\nonetwo"
+    wire(old.bytes) shouldBe "HTTP/1.0 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nonetwo"
     val last = render(new Source("ok"), length = Some(2), close = true)
     last.last shouldBe true
     wire(last.bytes) shouldBe "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
@@ -171,8 +171,8 @@ final class Http11RenderResponseSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  it should "deliver the available prefix and then fail when a fixed length is wrong" in {
-    for ((chunks, sent) <- Seq(Seq("a") -> "a", Seq("abc") -> "ab", Seq("ab", "c") -> "ab", Seq("a", "bcd", "e") -> "ab")) {
+  it should "keep a mismatched fixed response visibly incomplete" in {
+    for ((chunks, sent) <- Seq(Seq("a") -> "a", Seq("abc") -> "", Seq("ab", "c") -> "", Seq("a", "bcd", "e") -> "a")) {
       val source = new Source(chunks*)
       val output = render(source, length = Some(2)).bytes
       var bytes  = Bytes.empty
@@ -180,20 +180,37 @@ final class Http11RenderResponseSpec extends AnyFlatSpec with Matchers {
       bytes.asUtf8String shouldBe s"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n$sent"
       await(output.cancel())
       // A short body has already ended. A longer one still owns its source.
-      source.cancels shouldBe (if (sent.length < 2) 0 else 1)
+      source.cancels shouldBe (if (chunks == Seq("a")) 0 else 1)
     }
   }
 
-  it should "send no payload for a declared zero length and cancel surplus exactly once" in {
+  it should "suppress a declared zero length and release exactly once without pulling" in {
     val source = new Source("extra", "unread")
     val output = render(source, length = Some(0L)).bytes
     await(output.pull()).get.asUtf8String shouldBe "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
-    await(output.pull()).get.length shouldBe 0L
+    await(output.pull()) shouldBe None
     await(output.cancel())
     await(output.pull()) shouldBe None
     await(output.cancel())
-    source.pulls shouldBe 1
+    source.pulls shouldBe 0
     source.cancels shouldBe 1
+  }
+
+  it should "keep cleanup reachable after a built-in Future hook begins throwing" in {
+    var refusing = false
+    given Effect[Future] = Effect.future(Effect.FutureInstrumentation(
+      continuation = Some(() => if (refusing) throw new IllegalStateException("refused"))))
+    for (length <- List(None, Some(1L), Some(0L))) {
+      refusing = false
+      val source = new Source("x")
+      val output = await(http.renderResponse[Future](Response(Response.Status.Ok, source, Nil, length)))
+      await(output.pull())
+      refusing = true
+      if (length.contains(0L)) await(output.pull()) shouldBe None
+      await(output.cancel())
+      await(output.cancel())
+      source.cancels shouldBe 1
+    }
   }
 
   it should "cancel while a pull is pending without publishing a late final chunk" in {

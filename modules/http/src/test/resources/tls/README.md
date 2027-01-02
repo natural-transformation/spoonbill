@@ -1,8 +1,8 @@
 # Local TLS test fixture
 
 `localhost.p12` contains a public, test-only private key and self-signed localhost
-certificate. Its password is `spoonbill-test-only`. It is used only by
-`HttpClientSpec` and `HttpClientTlsSecuritySpec`; never use this key for an application or deployment. The client
+certificate. Its password is `spoonbill-test-only`. It is used by the standalone HTTP client tests and by the Akka and Pekko
+listener tests. Never use this key for an application or deployment. The client
 trust context accepts this certificate through a test keystore, without disabling
 certificate validation globally or trusting arbitrary certificates.
 

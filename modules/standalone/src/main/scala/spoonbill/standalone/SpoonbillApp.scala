@@ -13,10 +13,13 @@ import spoonbill.server.{spoonbillService, ManagedSpoonbillService, SpoonbillSer
 import spoonbill.state.{StateDeserializer, StateSerializer}
 import scala.concurrent.{ExecutionContext, ExecutionContextExecutorService}
 import scala.util.control.NonFatal
+import scala.concurrent.duration.*
 
 abstract class SpoonbillApp[F[_]: Effect, B: BytesLike, S: StateSerializer: StateDeserializer, M](
   address: SocketAddress = new InetSocketAddress("localhost", 8080),
-  gracefulShutdown: Boolean = false
+  gracefulShutdown: Boolean = false,
+  maxHttp10ResponseBytes: Int = 8 * 1024 * 1024,
+  http10ResponseTimeout: FiniteDuration = 30.seconds
 ) {
 
   implicit lazy val executionContext: ExecutionContextExecutorService =
@@ -46,7 +49,8 @@ abstract class SpoonbillApp[F[_]: Effect, B: BytesLike, S: StateSerializer: Stat
       F.guarantee(for {
         pages <- host.open(openPages(cfg).getOrElse(spoonbillService(cfg)))
         handler <- host.acquire {
-          HttpServer.withConnection[F, B](address, group = Some(channelGroup), gracefulShutdown = gracefulShutdown)(
+          HttpServer.withConnection[F, B](address, group = Some(channelGroup), gracefulShutdown = gracefulShutdown,
+            maxHttp10ResponseBytes = maxHttp10ResponseBytes, http10ResponseTimeout = http10ResponseTimeout)(
             serveRequests(pages.service, () => host.accepting(pages)))
         }(_.stopServingRequests())
         bound <- F.delay(handler.localAddress)

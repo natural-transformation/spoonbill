@@ -109,14 +109,14 @@ final class StandaloneDownloadSpec extends AnyFlatSpec with Matchers {
     } shouldBe 2
   }
 
-  it should "end an HTTP/1.0 body by closing without processing a pipelined request" in {
+  it should "measure an HTTP/1.0 body and close without processing a pipelined request" in {
     withDownload(downloadHeaders) { socket =>
       send(socket, "GET /file HTTP/1.0\r\nConnection: keep-alive", "GET /next HTTP/1.1")
       val head = headers(socket)
       head should startWith("HTTP/1.0 200 OK\r\n")
       head should include("\r\nConnection: close\r\n")
       head should not include "Transfer-Encoding:"
-      head should not include "Content-Length:"
+      head should include("\r\nContent-Length: 5\r\n")
       new String(socket.getInputStream.readNBytes(5), US_ASCII) shouldBe "hello"
       socket.getInputStream.read() shouldBe -1
     } shouldBe 1
