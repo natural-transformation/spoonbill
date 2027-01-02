@@ -986,9 +986,14 @@ Use `FileIO.snapshot[F](path, maxBytes)` to retain exact bytes in memory
 up to a limit. Pass the resulting `file` to
 `access.uploadFile("report.csv", file, "text/csv")` or
 `HttpResponse.file[F](file, "text/csv")`. A snapshot can outlive a rename.
-A live file is checked before the route returns and opened on first pull.
-Recover preparation failures in the effect. A subsequent disappearance
-or detected change fails the first read with `StreamOpeningException`.
+Preparation checks a live file, samples up to 256 bytes at its original
+end and closes the sampling handle. The first pull opens the streaming
+handle. A growing log can be sent without a size when its file key and
+sample still match. This does not certify every byte in the file.
+Recover preparation failures in the effect. A subsequent disappearance,
+truncation or detected replacement fails the first read with
+`StreamOpeningException`. Keep temporary files available for first pull
+or capture their bytes before deletion.
 See the link:migration-v17.md[file selection examples].
 
 For other streams, use `Some(byteLength)` when the entire length is
@@ -1007,6 +1012,10 @@ The standalone server stages each unsized HTTP/1.0 response in memory
 until EOF. The defaults are 8 MiB, 30 seconds and 65,536 empty pieces.
 A failed or oversized body gets an empty 500. Configure the byte and
 time limits with `maxHttp10ResponseBytes` and `http10ResponseTimeout`.
+Set `maxHttp10StagingBytes` for the total capacity of staging arrays on
+one listener. The default is one quarter of the maximum JVM heap. An
+answer that cannot reserve space gets an empty 500. Allow additional
+memory for application data and transport buffers.
 HTTP/1.1 uses chunked framing for unsized streams.
 
 Bound file sizes, counts and processing in the application. Treat names and MIME
@@ -1134,12 +1143,17 @@ It tracks admitted calls, uploads, replies awaiting subscription, active
 bodies and releases. An input half-close still permits queued replies.
 On shutdown `terminate(deadline)` waits for socket writes and cleanup.
 If the deadline expires it forces connections closed and fails the wait.
-See link:migration-v17.md[listener configuration and shutdown].
+Open WebSockets can keep a drain pending. Normally retire pages first.
+Disconnected clients return socket capacity even with unfinished work.
+Set application deadlines for handlers and cleanup. The transport idle
+timeout covers the last write. For custom routes compose with
+`handle.routes.mapRoute { base => own ~ base }`, then call `bind` on
+the composed service. See link:migration-v17.md[listener configuration and shutdown].
 
 External Akka and Pekko hosts using native `bind` or `bindFlow` can still
 discard an answer without subscribing, including on reset or timeout.
 Use `Stream.onFirstPull` for custom resources. `FileIO.readBytes` and
-`FileIO.readLines` already defer opening. A source that needs a resource
+`FileIO.readLines` already defer the streaming handle. A source that needs a resource
 before subscription must arrange independent cleanup on an external host.
 See link:response-lifetime-review-guide.md[the lifetime and transport tests].
 

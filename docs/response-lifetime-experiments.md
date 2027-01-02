@@ -24,7 +24,7 @@ links the code, covers the assumptions and gives the sbt commands.
 | Count only live sockets | Slow cleanup after many bodyless replies can accumulate on a single keep-alive connection. | Count pending invocations and unfinished uploads once per connection, plus a bounded backlog of disconnected peers. |
 | Check Pekko with the synthetic remote-address header | The first combined build failed that assertion. | Check the native request attribute under the configured host setting on both adapters. |
 
-## Checks on the resulting design
+## Checks before the second review
 
 The source-level tests cover deterministic gates. The following counts are
 from supplementary experiments and the generated decision tables.
@@ -118,6 +118,106 @@ These fixes preserve the framing and admission decisions in Lean. The
 Scala tests cover the choice of interpreter, diagnostic formatting,
 terminal error replay and JVM scheduling.
 
+## Second review at `6afb45af`
+
+These runs used the January 2 review fixtures with the changed sources.
+The earlier file matrix and proof counts describe the earlier rules.
+The [new listener tests](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/ActorTcpListenerSpec.scala),
+[file tests](../modules/effect/src/test/scala/spoonbill/effect/io/FileSelectionSpec.scala)
+and [HTTP staging tests](../modules/http/src/test/scala/spoonbill/http/Http10StagingSpec.scala)
+exercise the new rules directly.
+
+### Listeners and resources
+
+- **Accept failure.** On each actor runtime an isolated process with
+  a 400-descriptor limit ran out for 1.5 seconds. The reviewed loop
+  stopped permanently. With the new retry decision the failure was
+  logged, a connected client continued and two new clients received 200.
+  One retry is immediate. Repeated failures wait 100 ms. Unbinding
+  still terminates the loop.
+- **Stalled final write.** With two slots and a two-second timeout, two
+  clients stopped reading 8 MiB responses. At 6, 12 and 20 seconds all
+  18 health checks across the two hosts and three close modes returned
+  200. The earlier codec timeout could expire before the last physical
+  write started. The socket now observes positive progress in either
+  direction until closure. Checks run about every quarter of the idle
+  interval, at least one millisecond apart.
+- **Late work.** With two slots, six requests per host stayed unanswered.
+  The previous two-times-limit rule stopped accepting at four. Now
+  all 14 health checks passed. A warning appeared at two disconnected
+  peers with late work. The listener counts outstanding receipts without
+  retaining closed peers. Applications still need deadlines. The server
+  cannot bound memory retained by a user handler that never completes.
+- **Cleanup.** Four callbacks held monitors for four seconds. The old
+  implementation could occupy every carrier. With cleanup isolated on
+  platform threads the health request took under 100 ms and all four
+  callbacks ran. Up to 64 workers can run at once. Further work queues.
+- **Hosting.** All 12 tested TLS setup failures were logged. Stop now
+  abandons an unfinished handshake. An established connection still
+  drains. Both simple applications refused JDK 17.0.19 before creating
+  their actor systems. Wrapping a raw route lost 10 of 10 resources
+  on reset in the review. With `mapRoute`, neither host lost any in
+  10 resets each. The native route, Spoonbill route and WebSocket
+  upgrade still worked. A raw route remains the embedding host's
+  responsibility.
+
+### Files and HTTP bodies
+
+- **Growth.** Before the repair, 23 of 200 local copies of a log that
+  grew every millisecond failed and emptied the backup. All 200 passed
+  after the repair. All 360 downloads passed across three growth rates
+  and three delays or request paths. In the repeated four-host matrix,
+  each host served 80 original bodies and 10 longer unsized bodies, and
+  refused 90 other combinations with no payload. All 240 disconnects
+  left zero target descriptors. The sample is evidence of continuity
+  at the old end only. A rewrite elsewhere can escape detection.
+- **Output.** Delaying truncation alone silently shortened a 500,000-byte
+  self-copy to 409,600 bytes. The sink now rejects a direct self-copy
+  before writing, including hard links. Another control left the handle
+  open when a Future hook threw during a failed pull. Protected cleanup
+  closed it once and retained the original failure.
+- **Lines.** For 500,000 lines in a 24 MB file, the median of five
+  Future runs after two warmups was 2,454 ms on the reviewed code,
+  271 ms with the first batching change and 120 ms on the combined
+  revision. The first attempt cached EOF too early. The new reader
+  stops read-ahead when no line data is ready, keeps already read lines
+  ahead of a failure, and avoids reading ahead on devices.
+- **Standalone staging.** With a 1 GiB heap and 200 slow clients
+  requesting 8,000,000 bytes each, the review recorded heap growth
+  near 1 GiB and a process exit on ZIO. With a quarter-heap limit
+  the increase was 240 MiB on Future, 243 MiB on Cats Effect 3 and
+  244 MiB on ZIO 2. Each run produced 33 success headers and 167
+  explicit rejections. An HTTP/1.1 control still returned 200. All
+  staging capacity returned after 821,950 timeout iterations.
+- **Burst control.** The 8, 20 and 40 simultaneous 8 MiB transfers
+  with active readers succeeded. A sustained 10,000-request burst
+  of 64 KiB replies had 51 resets. An instrumented repeat over both
+  HTTP/1.0 and HTTP/1.1 had 43 resets each. In each repeat the server
+  accepted 9,957 sockets, dispatched 9,957 routes and delivered 9,957
+  complete bodies. This leaves an observed connection-admission limit
+  under load. It gives no evidence that the staging writer cut a body.
+- **ZIO retry.** Deferring cancellation of a failed handler read until
+  request end blocked retries needing its permit. Waiting inline blocked
+  a response whose cleanup needed peer EOF. Starting cleanup at once
+  and joining its completion at request end let five attempts take and
+  release the permit with no duplicate calls. The transport writer keeps
+  its close-before-join ordering. The six fixed and chunked controls for
+  typed failures, defects and interrupts all released once and a later
+  request succeeded.
+
+### Combined checks
+
+The first full run exposed a race in the new ZIO cross-request join
+test. Its creator could exit and interrupt the child before the join
+under test. The regression now awaits completion in the creator and
+checks the request seen both inside the child and after the foreign
+join. It passed on the actual runtime and failed when the join wrongly
+inherited the foreign request.
+
+The combined PostgreSQL-backed run then passed 5,862 ScalaTest cases
+and 42 ZIO tests. Six existing storage laws skipped adapters to which
+they do not apply. The three migration examples compiled together.
+
 ## Repeat the proof checks
 
 ```sh
@@ -126,17 +226,17 @@ nix develop .#formal --no-write-lock-file --command bash -c '
   set -euo pipefail
   sweep=misc/core-formal-probes/model-sweep.mjs
   node "$sweep" --list |
-    awk "/^[0-9]+\\/[0-9]+ (Acquisition|FileSelection|Download|Commitment|Connection|Listener|Lifetime|ResponseScope)\\.lean:/ { split(\$1,n,\"/\"); print n[1] }" |
+    awk "/^[0-9]+\\/[0-9]+ (Acquisition|FileSelection|FileOutput|Download|Commitment|Connection|Listener|Lifetime|ResponseScope)\\.lean:/ { split(\$1,n,\"/\"); print n[1] }" |
     xargs node "$sweep"
 '
 ```
 
-The formal audit found 535 source theorems across the whole library, 111
+The formal audit found 558 source theorems across the whole library, 116
 catalogued invariants and no unapproved axioms. The seven new tables add
-2,308 checks to the original 403,109. They cover 79 file cases, 56
-acquisition transitions, 383 commitment decisions, 1,281 connection
-cases, 120 listener cases, 25 download and handoff decisions and 364
-ZIO request histories. All matched. All 44 condition and bound changes
+4,458 checks to the original 403,109. They cover 1,559 file cases, 56
+acquisition transitions, 698 commitment decisions, 1,284 connection
+cases, 472 listener cases, 25 download and handoff decisions and 364
+ZIO request histories. All matched. All 69 condition and bound changes
 generated for these new models broke a proof. This sweep changes numeric
 bounds and predicates. Constructor-only branches also need the Scala
 regressions and targeted faulty implementations above.

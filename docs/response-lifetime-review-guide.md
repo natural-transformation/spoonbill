@@ -21,15 +21,18 @@ can substitute for the others.
 | Writer | [ExactLength](../modules/effect/src/main/scala/spoonbill/effect/io/ExactLength.scala) holds the final piece of a positive length. [ResponseCommitment](../modules/web/src/main/scala/spoonbill/web/ResponseCommitment.scala) decides final status validity and standalone staging limits. | [Commitment](../modules/core/formal/SpoonbillCore/Commitment.lean) |
 | ZIO HTTP write | [ResponseSource](../interop/zio-http/src/main/scala/spoonbill/zio/http/ResponseSource.scala) decides which reader claims a body. [ServerResponseScope](../interop/zio-http-runtime/src/main/scala/zio/http/netty/server/ServerResponseScope.scala) records callbacks still owed by a write. | [ResponseScope](../modules/core/formal/SpoonbillCore/ResponseScope.lean) |
 | HTTP/1.x connection | [HttpConnection](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/HttpConnection.scala) holds a slot per admitted invocation. The connection hands a source to one subscriber or releases it when the connection ends. | [Connection](../modules/core/formal/SpoonbillCore/Connection.lean) |
-| Actor listener | [ListenerMachine](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/ListenerMachine.scala) admits sockets. [ActorTcpListener](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/ActorTcpListener.scala) performs blocking operations on JDK virtual threads. A closed socket awaiting cleanup stays in the ledger. | [Listener](../modules/core/formal/SpoonbillCore/Listener.lean) |
+| Actor listener | [ListenerMachine](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/ListenerMachine.scala) admits sockets. [ActorTcpListener](../modules/spoonbill/src/main/scala/spoonbill/server/internal/services/ActorTcpListener.scala) performs blocking operations on JDK virtual threads. The listener counts late receipts separately from live sockets. | [Listener](../modules/core/formal/SpoonbillCore/Listener.lean) |
 
 ## Where to challenge the implementation
 
 1. **Choose a file, then replace it.** A separate path length can give
    the client a successful prefix of a longer replacement. The snapshot
    owns a private array. Each reader gets fresh chunks. Test mutation of
-   a returned array and re-read. For live streams, check refusal after
-   rename, growth and deletion. Recheck a real [page HEAD followed by
+   a returned array and re-read. A live log may grow if the known key
+   and its old boundary still match. Check refusal on rename, truncation,
+   deletion and rewrite of that boundary. [FileOutputMachine](../modules/effect/src/main/scala/spoonbill/effect/io/FileOutputMachine.scala)
+   delays truncating a backup through empty pieces. Check successful empty
+   EOF and a failed first read separately. Recheck a real [page HEAD followed by
    GET](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/PageStoreServiceSpec.scala).
    No metadata comparison guarantees identity on every filesystem.
 2. **Interrupt the opener and a second waiter separately.** Read the
@@ -56,12 +59,17 @@ can substitute for the others.
    waits for normal EOF under byte, empty-piece and time limits. On
    failure, [HttpServer](../modules/http/src/main/scala/spoonbill/http/HttpServer.scala)
    sends 500 and closes before awaiting cleanup. A timed-out read can still
-   finish but cannot choose a second response.
+   finish but cannot choose a second response. Follow the
+   [staging lease](../modules/http/src/main/scala/spoonbill/http/Http10Staging.scala)
+   from its first page through final write, timeout or disconnect. A sealed
+   lease keeps its allocation. A released one cannot reserve it again.
 5. **Make the finalizer wait for the client to observe closure.** In
    [ZIO HTTP](../interop/zio-http/src/main/scala/spoonbill/zio/http/ResponseBoundary.scala)
    the pull is interruptible. The opening report and release handoff
-   are protected. A live request records failed-reader cleanup for
-   the end of the write. A late debt runs immediately. A newly offered
+   are protected. A failed handler read starts cleanup immediately to
+   allow a retry, with the completion receipt joined after the write.
+   A failed transport writer schedules cleanup only after closing the
+   connection. A late debt runs immediately. A newly offered
    body after request end stays with its creator. Compare
    [the real socket cases](../interop/zio-http/src/test/scala/spoonbill/zio/http/ZioHttpResponseReleaseSpec.scala)
    with [the registration races](../interop/zio-http/src/test/scala/zio/http/netty/server/ServerResponseScopeSpec.scala).
@@ -74,13 +82,18 @@ can substitute for the others.
    Uploads and a WebSocket upgrade admitted before shutdown can still
    need input. A timeout can force closure, never a successful drain.
 7. **Separate admission from completion.** A socket can return capacity
-   while earlier user cleanup is running. Count both live sockets and
-   the backlog of settling peers. A long-lived connection also has a
+   while earlier user cleanup is running. Only live sockets consume
+   connection capacity. Receipt counts keep drain honest. Stop during
+   a TLS handshake, inject an accept failure, and let the last socket
+   write stall. See [the listener cases](../modules/spoonbill/src/test/scala/spoonbill/server/internal/services/ActorTcpListenerSpec.scala).
+   A long-lived connection also has a
    bound on outstanding requests. Include a HEAD whose unused source
    has slow cleanup. The [actor contract](../misc/reactive-streams-tests/ActorConnectionContract.scala)
    exercises both hosts. [TLS tests](../misc/reactive-streams-tests/ActorTlsContract.scala)
    include an unfinished handshake and immediate actor termination after
-   a large reply drains.
+   a large reply drains. For a route wrapping the managed service use
+   `handle.routes.mapRoute { base => own ~ base }`. A raw route assembled
+   from `handle.routes(config)` has no invocation to hand over.
 
 ## Proofs and their limits
 
@@ -122,13 +135,14 @@ PostgreSQL cluster.
 ```sh
 nix develop --no-write-lock-file --command sbt --batch --supershell=false \
   -Dsbt.server.autostart=false \
-  'effect/testOnly *AcquisitionSpec *FileSelectionSpec *ExactLengthSpec *StreamOpeningExceptionSpec *StreamReadySpec' \
+  'effect/testOnly *AcquisitionSpec *File*Spec *ExactLengthSpec *StreamOpeningExceptionSpec *StreamReadySpec' \
   'ce2/testOnly *AcquisitionSpec' 'ce3/testOnly *AcquisitionSpec' \
   'monix/testOnly *AcquisitionSpec' 'zio/testOnly *AcquisitionSpec' 'zio2/testOnly *AcquisitionSpec' \
   'spoonbill/testOnly *Download*Spec *PageStoreServiceSpec *GuardedPageServiceSpec *Listener*Spec *HttpConnectionSpec' \
-  'http/testOnly *ResponseCommitmentSpec *HttpServerBodyFramingSpec' 'standalone/testOnly *StandaloneDownloadSpec' \
+  'http/testOnly *ResponseCommitmentSpec *HttpServerBodyFramingSpec *Http10StagingSpec' \
+  'standalone/testOnly *StandaloneDownloadSpec *Http10StagingCancellationSpec' \
   'akka/testOnly *ConnectionSpec *TlsSpec' 'pekko/testOnly *ConnectionSpec *TlsSpec' \
-  'zioHttp/testOnly *DownloadHandoffSpec *ResponseReleaseSpec *ResponseScopeSpec'
+  'zioHttp/testOnly *DownloadHandoffSpec *ResponseReleaseSpec *ResponseScopeSpec *ResponseBoundarySpec'
 
 nix develop --no-write-lock-file --command bash scripts/with-test-postgres.sh \
   sbt --batch --supershell=false -Dsbt.server.autostart=false \

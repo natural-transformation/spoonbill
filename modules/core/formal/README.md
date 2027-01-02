@@ -88,6 +88,7 @@ here.
 | [BrowserPolicy/Configuration](SpoonbillCore/BrowserPolicy/Configuration.lean) | [BrowserPolicy.scala](../src/main/scala/spoonbill/core/auth/BrowserPolicy.scala), `BrowserConfiguration` in [BrowserConfiguration.scala](../src/main/scala/spoonbill/core/auth/BrowserConfiguration.scala) | `browser-configuration` |
 | [SensitivePresentation](SpoonbillCore/SensitivePresentation.lean) | [SensitivePresentation.scala](../src/main/scala/spoonbill/core/sensitive/SensitivePresentation.scala) | `sensitive-presentation` |
 | [File selection](SpoonbillCore/FileSelection.lean) | [FileSelection.scala](../../effect/src/main/scala/spoonbill/effect/io/FileSelection.scala), [FileIO.scala](../../effect/src/main/scala/spoonbill/effect/io/FileIO.scala) | `file-selection` |
+| [File output](SpoonbillCore/FileOutput.lean) | [FileOutputMachine.scala](../../effect/src/main/scala/spoonbill/effect/io/FileOutputMachine.scala) | `file-selection` |
 | [Acquisition](SpoonbillCore/Acquisition.lean) | [AcquisitionMachine.scala](../../effect/src/main/scala/spoonbill/effect/AcquisitionMachine.scala) | `acquisition` |
 | [Commitment](SpoonbillCore/Commitment.lean) | [ExactLength.scala](../../effect/src/main/scala/spoonbill/effect/io/ExactLength.scala), [ResponseCommitment.scala](../../web/src/main/scala/spoonbill/web/ResponseCommitment.scala) | `commitment` |
 | [Connection](SpoonbillCore/Connection.lean) | [HttpConnection.scala](../../spoonbill/src/main/scala/spoonbill/server/internal/services/HttpConnection.scala) | `connection` |
@@ -283,11 +284,12 @@ exists.
 
 | Id | Invariant | Theorems |
 | --- | --- | --- |
-| P1 | Any observed metadata or regular file size change refuses the opening. | `FileSelection.accepts_iff`, `FileSelection.changed_size` |
+| P1 | A changed key or changed sample refuses a regular file. Growth needs a known matching key and nondecreasing observed sizes. Devices have a separate rule. | `FileSelection.accepts_iff`, `FileSelection.growing`, `FileSelection.replacement`, `FileSelection.device` |
 | P2 | Capture succeeds exactly within its budget. Only retained bytes supply a length. Later path contents cannot change those bytes. | `FileSelection.capture_iff`, `FileSelection.exact_iff`, `FileSelection.exact_is_stable` |
 | P3 | First pull starts one recipe at most. Only cancellation claims release, including a late acquisition. | `Acquisition.start_iff`, `Acquisition.release_iff`, `Acquisition.at_most_once`, `Acquisition.late_acquisition` |
 | P4 | Only a held source publishes a read. No publication after cancellation. Opening failure reaches the initiating pull. | `Acquisition.deliver_iff`, `Acquisition.after_cancel`, `Acquisition.refused` |
 | P5 | Cancellation waits during opening and release. A completed release result is permanent. | `Acquisition.wait_for_release`, `Acquisition.replay_release` |
+| P6 | Replacement starts at most once and cannot start after release. Closing an unused destination preserves its old content. | `FileOutput.begin_iff`, `FileOutput.close_unused`, `FileOutput.active_write`, `FileOutput.replace_once`, `FileOutput.no_late_replacement` |
 
 ### Q. Response commitment and shutdown
 
@@ -299,12 +301,16 @@ exists.
 | Q4 | Shutdown stops admission and protects uploads, active calls and upgrades. Completion requires actual close and no busy slots. | `Connection.no_admission_after_stop`, `Connection.end_input_iff`, `Connection.drained_iff` |
 | Q5 | A queued offer survives until claim or disconnect. Sweeping a pipeline releases exactly its offers. An unclaimed first-pull recipe never opens after release. | `Lifetime.offer_survives`, `Lifetime.close_sweep`, `Lifetime.unclaimed` |
 | Q6 | A canceled read cannot supply success. A successful positive-length snapshot transfer matches the retained bytes in length. | `Lifetime.stop_blocks_publication`, `Lifetime.snapshot_commit` |
-| Q7 | An unbound listener never admits another socket. Late work counts toward the backlog. Both capacity limits hold along every legal history. | `Listener.admission_iff`, `Listener.wait_iff`, `Listener.shutdown`, `Listener.finished_iff`, `Listener.bounded` |
+| Q7 | Only live sockets consume capacity. Drain accounts for all admitted peers, including disconnected peers awaiting late work. | `Listener.admission_iff`, `Listener.wait_iff`, `Listener.shutdown`, `Listener.finished_iff`, `Listener.bounded`, `Listener.all_settled` |
 | Q8 | Ordinary final HTTP responses have codes from 200 through 599. | `Commitment.final_iff` |
 | Q9 | The page initiates cleanup without waiting. The writer joins the existing release. Both together trigger at most one release and none after EOF. | `Download.single_release`, `Download.writer_waits`, `Download.page_never_waits`, `Download.eof_owns_end` |
 | Q10 | An interrupted request withdraws its page claim. Only the matching response can take it, at most once. | `Download.withdraw_claim`, `Download.publish_claim`, `Download.handoff_exclusive` |
 | Q11 | The driver runs each owed release once. Late offers stay with their originator and late obligations run immediately. | `ResponseScope.late_offer`, `ResponseScope.late_debt`, `ResponseScope.no_cleanup_during_write`, `ResponseScope.finish_detaches`, `ResponseScope.history_balance`, `ResponseScope.drain_exactly_once` |
 | Q12 | A request requires space in the connection. Uploads count even after the response slot retires. | `Connection.permit_iff`, `Connection.upload_still_counts` |
+| Q13 | A failed accept retries only while listening. Repeated failures request a delay. | `Listener.retry_iff` |
+| Q14 | Positive socket progress renews the idle deadline. The deadline covers the last write. Closure is permanent. | `Listener.progress`, `Listener.timeout_iff`, `Listener.live_before_limit`, `Listener.stays_closed` |
+| Q15 | Unsized HTTP/1.0 staging cannot exceed its listener budget. Credit survives sealing and is returned once. | `Commitment.reserve_iff`, `Commitment.allocation_balance`, `Commitment.sealed_lease`, `Commitment.released_lease`, `Commitment.pool_balance`, `Commitment.pool_bounded` |
+| Q16 | A duplicate offer leaves the original owner untouched. A stop abandons an unfinished handshake and keeps a verified transport eligible for drain. | `Connection.refuse_iff`, `Connection.refusal_preserves_owner`, `Connection.unverified_stop`, `Connection.verified_drain` |
 
 ## What is not verified
 

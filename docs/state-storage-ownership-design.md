@@ -1873,8 +1873,10 @@ process before the listener binds.
 During coordinated shutdown the service unbind task starts page retirement
 and asks the HTTP binding to terminate within `shutdownTimeout`
 (three seconds by default). Page retirement can revoke a page-owned
-download. For planned restarts that must preserve those transfers,
-terminate the binding before retiring the page service. The unbind task
+download. Retire pages first for normal shutdown. If downloads must
+survive a planned restart, drain the binding first and retire pages
+even on timeout. A WebSocket held by a live page or a route that never
+answers can keep the drain pending until its deadline. The unbind task
 also waits for retirement and attached WebSocket streams. An earlier page loss remains visible on `termination` and
 does not fail a later unbind task. The task reports new retirement or
 drain failures. The actor system's phase timeout still applies. If coordinated

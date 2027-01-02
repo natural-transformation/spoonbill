@@ -18,11 +18,11 @@ The public download API still accepts a known length or `None`.
    users of those APIs. The context-free `renderResponse` method assumes
    an HTTP/1.1 GET. The standalone server supplies the actual request.
 3. [ResponseFramingMachine](../modules/http/src/main/scala/spoonbill/http/protocol/ResponseFramingMachine.scala)
-   decides how the body ends. One state cell owns the output phase,
-   remaining fixed bytes and the release decision. A short body fails at
-   EOF. A longer body delivers the declared bytes and then fails, so a log
-   file that grows during its download still arrives. A canceled stream
-   cannot emit a late final chunk.
+   decides how the body ends. [ExactLength](../modules/effect/src/main/scala/spoonbill/effect/io/ExactLength.scala)
+   holds the last piece of a positive length until EOF. Short and long
+   bodies fail before the full declared count reaches the wire. Use an
+   unsized response for a growing log. A canceled stream cannot emit
+   a late final chunk.
 4. [HttpServer](../modules/http/src/main/scala/spoonbill/http/HttpServer.scala)
    sends the response and consults the connection decision before
    dispatching another request. On failure it shuts down the connection
@@ -42,7 +42,7 @@ The public download API still accepts a known length or `None`.
 | Informational headers and 204 | No payload or transfer coding. A 101 switch transfers subsequent bytes to the upgraded protocol. |
 | 205 | No payload and a zero length. |
 | Successful CONNECT | Raw tunnel bytes, no HTTP body framing. |
-| HTTP/1.0 | No chunk coding. Stage unsized bodies under byte, time and empty-piece limits. Send the measured length or 500, then close. |
+| HTTP/1.0 | No chunk coding. Stage unsized bodies under per-response and shared listener limits. Send the measured length or 500, then close. |
 | Connection close requested on HTTP/1.1 | Finish this response and stop, even if the decoder has buffered another request. |
 
 Explicit length and transfer-coding fields must be consistent. The
@@ -83,7 +83,7 @@ the next major version see the [new tests](response-lifetime-review-guide.md).
 
 The earlier writer (`ab1fc811`) rejected an entire chunk if any bytes
 exceeded the declared length. Chromium canceled five out of five sized
-downloads of an actively growing 2.7 MB log. The revised writer delivered
+downloads of an actively growing 2.7 MB log. The earlier prefix-writing trial delivered
 the declared prefix in all five attempts and completed all five unsized
 downloads. A separate socket test checks the exact prefix, cancellation
 and that no second pipelined request runs. Three further browser rounds
