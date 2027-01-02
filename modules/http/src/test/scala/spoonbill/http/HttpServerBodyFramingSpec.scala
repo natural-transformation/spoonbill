@@ -111,7 +111,7 @@ final class HttpServerBodyFramingSpec extends AnyFlatSpec with Matchers {
     rejected.failure.getMessage should include("Conflicting response Content-Length")
   }
 
-  it should "deliver the declared bytes of a longer body, release it, report and close" in {
+  it should "withhold an oversized chunk, release the body, report and close" in {
     val canceled = Promise[Unit]()
     def body = new Stream[Future, Bytes] {
       def pull(): Future[Option[Bytes]] = Future.successful(Some(Bytes.wrap("hello and more".getBytes(US_ASCII))))
@@ -121,7 +121,7 @@ final class HttpServerBodyFramingSpec extends AnyFlatSpec with Matchers {
       onReport = _ => throw new IllegalStateException("reporter failed")) { socket =>
       write(socket, next + next)
       headers(socket) should startWith("HTTP/1.1 200")
-      new String(socket.getInputStream.readAllBytes(), US_ASCII) shouldBe "hello"
+      new String(socket.getInputStream.readAllBytes(), US_ASCII) shouldBe ""
       await(canceled.future)
     }
     rejected.calls shouldBe 1
@@ -174,6 +174,7 @@ final class HttpServerBodyFramingSpec extends AnyFlatSpec with Matchers {
       socket.setSoTimeout(2000)
       write(socket, next)
       await(canceling.future)
+      headers(socket) shouldBe "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
       closed(socket)
     } finally {
       cleanup.tryFailure(new java.io.IOException("cleanup failed"))
@@ -181,6 +182,25 @@ final class HttpServerBodyFramingSpec extends AnyFlatSpec with Matchers {
       await(server.stopServingRequests())
     }
     await(server.awaitShutdown().failed) shouldBe a[protocol.Http11.InvalidFraming]
+  }
+
+  for (code <- List(-1, 0, 99, 100, 101, 102, 103, 199, 600)) {
+    it should s"refuse ordinary status $code before sending its body, even if it advertises an upgrade" in {
+      val cancels = new AtomicInteger
+      val body = new Stream[Future, Bytes] {
+        def pull(): Future[Option[Bytes]] = fail("A rejected status must never send a body")
+        def cancel(): Future[Unit] = { cancels.incrementAndGet(); Future.unit }
+      }
+      val headersForUpgrade = Seq("Connection" -> "Upgrade", "Upgrade" -> "websocket")
+      val rejected = refusing(Response(Response.Status(code, "unknown"), _, headersForUpgrade, Some(0L)), body) { socket =>
+        write(socket, next + next)
+        headers(socket) shouldBe "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        closed(socket)
+      }
+      cancels.get() shouldBe 1
+      rejected.calls shouldBe 1
+      rejected.reported shouldBe Vector(rejected.failure)
+    }
   }
 
   it should "preserve chunked trailers and the next request on the same socket" in {

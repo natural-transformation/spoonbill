@@ -28,9 +28,9 @@ owns the releases registered for one Netty write.
    request can withdraw an `Offered` source. The first claim moves it
    to `Reading`. Only its own EOF or a finalizer taking responsibility
    for cancellation moves it to `Detached`.
-4. The fixed-length reader counts bytes across pulls. A crossing chunk
-   publishes the remaining prefix and then fails without another pull.
-   A later surplus or early EOF also aborts the connection. Trailing
+4. The fixed-length reader holds the final piece until source EOF. A
+   crossing chunk, a later surplus or early EOF aborts the connection.
+   See the [response lifetime guide](response-lifetime-review-guide.md). Trailing
    empty values must produce no additional writes. A short EOF already
    released its source. Its error must never discharge an unread sibling.
 
@@ -49,7 +49,8 @@ two states separately from the three states of each response body.
   atomically detaches the list. It runs every release, newest first,
   before closing the request's ZIO scope. A defect propagates after the
   others run. An already claimed body stays with the reader. A late
-  registration is ignored, even while a previous release is still running.
+  offer is ignored. The writer transfers an already owed cleanup with
+  `onEndOrNow`. It runs immediately if the write has already ended.
 
 A long request retains one callback per registered body until the write
 ends. A slow release delays the request scope's finalizers. A child
@@ -81,9 +82,10 @@ retaining the ended request keeps no callbacks.
 
 An uninterruptible cleanup can delay HEAD or another empty response
 indefinitely, even after disconnect. A blocked read still needs a
-source-specific timeout. A source's own failed pull ends the connection
-without a separate adapter report. The adapter reports framing errors,
-invalid metadata and distinct cleanup failures.
+source-specific timeout. The adapter reports opening
+failures, framing errors, invalid metadata and distinct cleanup failures.
+An ordinary read failure ends the connection. When the writer fails,
+the driver closes the transport before joining deferred cleanup.
 
 The application still owns any source that its effect has yet to
 return. Interruption can strike inside `ZIO.attempt` or `Effect.delay`
@@ -92,7 +94,7 @@ acquisition on first pull or arrange scoped release. If the last
 operation is short and bounded, masking just the final construction
 can protect the handoff. Keep long waits interruptible.
 
-The adapter rejects a status outside 100–599, a field name that is
+The adapter rejects a status outside 200–599, a field name that is
 not an HTTP token, forbidden controls in values, negative, malformed
 or duplicate lengths and an explicit length that differs from the
 typed size. Only a single `chunked` transfer coding without a length
@@ -168,7 +170,7 @@ to consume the same body, and a reporter that throws.
 
 ## Second review
 
-The client can finish successfully before its input reaches EOF. Even
+In this earlier trial the client could finish successfully before its input reached EOF. Even
 reading exactly the declared length with `take` can skip the last pull.
 The old finalizer inferred EOF from the consumer's exit and treated
 another body's short read as its own. Only the source can supply EOF.
@@ -212,10 +214,8 @@ trigger a false short read, an invalid status leaked the stream and
 cleanup errors could become 400, 403, 404 or 504. The revised adapter
 preserves a known representation length on HEAD and 304, leaves an
 unknown length absent, discards the supplied size for 1xx and 204 and
-sends zero for 205. A 103 was checked at handler return only. The driver
-can still emit `Content-Length: 0` on 101. Do not return an informational
-status as a final answer. A client can wait indefinitely for the final
-response.
+sends zero for 205. A 103 was checked at handler return only. The
+next major version rejects ordinary 1xx answers before writing headers.
 
 * The earlier server closed after sized 304 and 204 replies. All 19
   selected wire cases allowed the next GET on the same connection

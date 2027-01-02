@@ -2,6 +2,9 @@ package spoonbill.http.protocol
 
 import scala.collection.mutable
 import scala.concurrent.ExecutionContext
+import scala.concurrent.duration.*
+import spoonbill.effect.io.ExactLength
+import spoonbill.http.{Http10Response, Http10Staging, HttpServer}
 import spoonbill.data.BytesLike
 import spoonbill.data.syntax._
 import spoonbill.effect.{Decoder, Effect, StateCell, Stream}
@@ -426,14 +429,43 @@ class Http11[B: BytesLike](
     response: Response[Stream[F, B]],
     method: Request.Method,
     version: Version,
-    requestClose: Boolean
-  ): F[Rendered[F, B]] = Effect[F].delay {
+    requestClose: Boolean,
+    maxHttp10ResponseBytes: Int = 8 * 1024 * 1024,
+    http10ResponseTimeout: FiniteDuration = 30.seconds,
+    onClose: (() => Unit) => (() => Unit) = _ => () => (),
+    buffer: => Http10Staging#Buffer = new Http10Staging(HttpServer.defaultHttp10StagingBytes).newBuffer()
+  ): F[Rendered[F, B]] = Effect[F].delayAsync {
+    val book = Effect.bookkeeping(Effect[F])
     val (plan, fields) = framing(response, method, version, requestClose)
-    val header = version match {
-      case Version.Http11 => renderResponseHeader(response.status, fields)
-      case Version.Http10 => responseHeader(version, response.status, fields)
+    def header(values: Seq[(String, String)]): B = BytesLike[B].ascii(version match {
+      case Version.Http11 => renderResponseHeader(response.status, values)
+      case Version.Http10 => responseHeader(version, response.status, values)
+    })
+    plan.body match {
+      case Body.Staged =>
+        // Validate metadata before the first source pull. No wire output is
+        // possible until the entire source has succeeded.
+        Headers.validateValue(response.status.phrase)
+        val staged = buffer
+        Http10Response.prepare(response.body, maxHttp10ResponseBytes, http10ResponseTimeout, onClose, staged)(
+          using book, BytesLike[B]
+        ).flatMap { length =>
+          val head = header((Headers.ContentLength -> length.toString) +: fields)
+          val pages = new Stream[F, B]()(using book) {
+            def pull(): F[Option[B]] = book.delay(staged.next().map(BytesLike[B].wrapArray))
+            def cancel(): F[Unit] = book.delay(staged.release())
+          }
+          book.pure(Rendered(new Output(head, Body.Staged, pages)(using book), last = true))
+        }
+      case body =>
+        val source = body match {
+          case Body.Fixed(n) => ExactLength(response.body, n,
+            new ResponseLengthError("Incomplete HTTP response body"),
+            new ResponseLengthError("Response body exceeds Content-Length"))
+          case _ => response.body
+        }
+        Effect[F].pure(Rendered(new Output(header(fields), body, source)(using book), plan.last))
     }
-    Rendered(new Output(BytesLike[B].ascii(header), plan.body, response.body), plan.last)
   }
 
   private def framing(
@@ -482,8 +514,7 @@ class Http11[B: BytesLike](
     def pull(): F[Option[B]] = F.delayAsync {
       stage.modify(ResponseFramingMachine.next) match {
         case Step.SendHeader => F.pure(Some(header))
-        case Step.Cancel => F.delayAsync(source.cancel()).as(None)
-        case Step.Refuse => F.fail(new ResponseLengthError("Response body exceeds Content-Length"))
+        case Step.Cancel => cancel().as(None)
         case Step.End => F.none
         case Step.Pull =>
           // Keep framing failures in the typed error channel. A throw inside
@@ -493,14 +524,12 @@ class Http11[B: BytesLike](
               stage.modify(ResponseFramingMachine.eof) match {
                 case Eof.End => F.none
                 case Eof.LastChunk => F.pure(Some(LastChunk))
-                case Eof.Incomplete => F.fail(new ResponseLengthError("Incomplete HTTP response body"))
               }
             case Some(chunk) => F.delay {
               val size = chunk.length
               stage.modify(ResponseFramingMachine.received(_, size)) match {
                 case Value.Send => Some(chunk)
                 case Value.Chunk => Some(BytesLike[B].ascii(size.toHexString + NewLine) ++ chunk ++ CRLF)
-                case Value.Cut(length) => Some(chunk.slice(0, length))
                 case Value.Drop => None
               }
             }
@@ -508,8 +537,10 @@ class Http11[B: BytesLike](
       }
     }
 
-    def cancel(): F[Unit] = F.delayAsync {
-      if (stage.modify(ResponseFramingMachine.release)) source.cancel() else F.unit
+    def cancel(): F[Unit] = F.uncancelable {
+      F.delayAsync {
+        if (stage.modify(ResponseFramingMachine.release)) source.cancel() else F.unit
+      }
     }
   }
 }

@@ -4,6 +4,17 @@
 
 ### Changes
 
+- [Response lifetime and migration](docs/migration-v17.md). Both file readers
+  validate in the effect and open on first pull. A bounded snapshot provides
+  a stable length. Guarded pages reject unavailable transfers immediately.
+  The HTTP writers withhold the last fixed-length piece until EOF.
+  Standalone HTTP/1.0 stages unsized responses under per-response limits
+  and a shared listener budget (`maxHttp10StagingBytes`).
+- The simple Akka and Pekko applications and `handle.routes.bind` now own
+  HTTP/1.x connections through the last socket write and response cleanup.
+  Use JDK 21 or later for this listener. See the [design, Lean proofs and
+  review guide](docs/response-lifetime-review-guide.md).
+
 - Pages with many interactive components publish their DOM event handlers in
   one traversal. Encoding non-ASCII text in DOM patches also takes less work.
   See the [click measurements](docs/render-performance-2026-12-27.md).
@@ -78,9 +89,9 @@
   with a declared length of zero now waits for cancellation. The adapter reports
   a distinct cleanup error and preserves the original outcome. If cleanup hangs,
   the default request timeout can return 503 after 20 seconds. A connection
-  reset or request timeout before the route answers can leave a source open
-  on either server, with both `bind` and `bindFlow`. A normal close on Pekko
-  with HTTP/2 enabled can also leave it open. See the
+  reset or timeout can still leave an early resource open on an external
+  host using native `bind` or `bindFlow`. A normal close on a native Pekko
+  host with HTTP/2 enabled can also leave it open. See the
   [limits and Pekko configuration](docs/http-response-source-review-guide.md#before-subscription).
 - **Akka HTTP and Pekko HTTP could turn a 204, 205 or 304 into a 500.**
   This affected even `HttpResponse(status, headers)`. Both adapters now
@@ -152,14 +163,16 @@
   `FileIO.write` now completes or reports the error after long streams of
   chunks with the built-in `Future` effect and wrappers that delegate
   scheduling to it. Constructing a lazy task leaves the file intact.
-  Opening errors now fail the returned effect.
+  Opening errors now fail the returned effect. An existing regular file
+  stays intact until the first nonempty piece or successful empty EOF.
 - **Downloads without a size now arrive on the standalone server.**
   HTTP/1.1 uses chunked encoding for unsized bodies. HTTP/1.0 closes
   after each response. HEAD leaves the download available for GET on
   standalone, Pekko HTTP and Akka HTTP. Standalone redirects from
-  `HttpResponse.seeOther` now arrive too. A growing file delivers up to
-  the declared byte count. The server closes the connection and reports
-  length mismatches or conflicting framing fields.
+  `HttpResponse.seeOther` now arrive too. Use no declared size for a
+  growing file. The server rejects length mismatches and conflicting
+  framing fields. A positive fixed-length response needs source EOF
+  before the last piece can be sent.
   See the [response framing rules](docs/standalone-download-review-guide.md).
 - **A cancelled file write closes its file.** With Monix, Cats Effect or ZIO,
   a cancelled `FileIO.write` used to keep the file open until it was garbage
@@ -176,8 +189,8 @@
   sources without pulling. It waits for cleanup and reports a failure
   with HTTP 500. The derived runtime skips the body writer for streamed
   HEAD and 304 responses on all routes, including application routes.
-  A length mismatch closes the connection after at most the declared
-  bytes. At the end of a write the standard server withdraws unread
+  A length mismatch closes the connection before the last piece of a
+  positive-length response is sent. At the end of a write the standard server withdraws unread
   bodies registered by the handler and its children, even if middleware
   replaces the response or the environment. Direct callers and workers
   running after their request ends must release bodies they abandon.

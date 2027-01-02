@@ -23,6 +23,7 @@ import spoonbill.core.security.DeviceId
 import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Stream}
 import spoonbill.effect.syntax.*
+import spoonbill.effect.io.FileIO
 import spoonbill.server.internal.{FormDataCodec, SpoonbillServiceImpl}
 import spoonbill.server.internal.services.*
 import spoonbill.state.{StateDeserializer, StateSerializer}
@@ -73,6 +74,10 @@ package object server {
       val bodyBytes = text.getBytes(StandardCharsets.UTF_8)
       apply(status, bodyBytes, headers)
     }
+
+    /** Prepare a 200 response using the file's own framing decision. */
+    def file[F[_]: Effect](download: FileIO.Download, mimeType: String = MimeTypes.`application/octet-stream`): HttpResponse[F] =
+      Response(Response.Status.Ok, download.stream[F](), Seq(Headers.ContentType -> mimeType), download.length)
 
     def ok[F[_]: Effect](text: String, headers: Seq[(String, String)] = defaultHeaders): F[HttpResponse[F]] =
       apply(Response.Status.Ok, text, headers)
@@ -145,7 +150,7 @@ package object server {
       postService,
       ssrService,
       authenticationService,
-      config.sessionMode.accessControl.nonEmpty,
+      config.sessionMode.bridge,
       config.contentSecurityPolicy
     )
   }

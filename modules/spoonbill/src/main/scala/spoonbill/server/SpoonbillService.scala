@@ -16,12 +16,22 @@
 
 package spoonbill.server
 
+import spoonbill.internal.DownloadHandoff
+
 trait SpoonbillService[F[_]] {
 
   /**
    * Process HTTP request
    */
   def http(request: HttpRequest[F]): F[HttpResponse[F]]
+
+  /** The built-in file bridge can register a pending GET claim before an
+    * interruptible request returns its response. Other routes own their
+    * resources until returning a response as usual.
+    */
+  private[spoonbill] def httpWithHandoff(
+    request: HttpRequest[F], handoff: DownloadHandoff[F]
+  ): F[HttpResponse[F]] = http(request)
 
   /** Process one WebSocket upgrade.
     *

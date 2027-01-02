@@ -140,4 +140,4 @@ private[spoonbill] trait ObservedRootWrite[F[_], S] {
   def commit(receipt: spoonbill.auth.SnapshotRevisionReceipt, candidate: S): F[Unit]
 }
 
-final class SessionAccessDenied extends SecurityException("Session access denied")
+final class SessionAccessDenied extends SecurityException("Session access denied") with spoonbill.web.ResponseRefused

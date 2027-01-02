@@ -1,7 +1,7 @@
 /-
 Shared vocabulary of the core models.
 
-Every model in this library mirrors one Scala source of `modules/core`. A model
+The models using this prelude mirror decisions in `modules/core`. A model
 is a pure function over plain data, as the Scala decision is. Three choices
 hold for all of them.
 

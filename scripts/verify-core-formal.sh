@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verifies the invariants of the pure core (modules/core):
+# Verify the pure core and the response lifetime across the owning modules.
 #
 #   1. Lean checks the proofs of the models in modules/core/formal.
 #   2. The audit checks that no proof rests on `sorry` or on the compiler,
@@ -7,7 +7,7 @@
 #      every source file of the library.
 #   3. Every row of the catalogue names theorems, and each of them exists.
 #   4. The models print their decision tables, and the Scala code of
-#      modules/core answers every row of them the same way.
+#      each owning module answers every row the same way.
 #
 # Run it in the formal shell, from any directory:
 #
@@ -169,11 +169,18 @@ rows="$(awk -F'|' -v listed="$out/theorems.txt" -v cited="$out/cited.txt" '
 echo "$rows invariants, $(sort -u "$out/cited.txt" | wc -l | tr -d ' ') cited theorems, all exist"
 
 echo "== 4/4 The Scala code answers as the models do"
-(cd "$formal" && lake env lean --run Tables.lean "$tables")
+(cd "$formal" && lake env lean --run Tables.lean "$tables" && lake env lean --run LifetimeTables.lean "$out/lifetime")
 # sbt splits a command at its spaces, and a checkout may be in a directory with
 # a space in its name. So the tables are named from the root, where sbt runs.
 # A JAVA_HOME of the host would choose another JDK than the one of this shell.
 (cd "$root" && env -u JAVA_HOME SBT_NATIVE_CLIENT=false sbt --batch --supershell=false \
-  -Dsbt.server.autostart=false "core/Test/runMain spoonbill.core.formal.CheckCoreModels target/core-formal/tables")
+  -Dsbt.server.autostart=false "core/Test/runMain spoonbill.core.formal.CheckCoreModels target/core-formal/tables" \
+  "effect/Test/runMain spoonbill.effect.io.CheckFileSelection target/core-formal/lifetime/file-selection.tsv" \
+  "effect/Test/runMain spoonbill.effect.CheckAcquisition target/core-formal/lifetime/acquisition.tsv" \
+  "http/Test/runMain spoonbill.http.CheckCommitment target/core-formal/lifetime/commitment.tsv" \
+  "spoonbill/Test/runMain spoonbill.server.internal.services.CheckConnection target/core-formal/lifetime/connection.tsv" \
+  "spoonbill/Test/runMain spoonbill.server.internal.services.CheckListener target/core-formal/lifetime/listener.tsv" \
+  "spoonbill/Test/runMain spoonbill.internal.CheckDownloadRelease target/core-formal/lifetime/download.tsv" \
+  "zioHttp/Test/runMain spoonbill.zio.http.CheckResponseScope target/core-formal/lifetime/response-scope.tsv")
 
 echo "The core invariants are verified."

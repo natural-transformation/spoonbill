@@ -16,35 +16,81 @@
 
 package spoonbill.effect.io
 
-import java.io.{BufferedReader, FileInputStream, FileOutputStream, FileReader, OutputStream}
-import java.nio.file.Path
+import java.io.{ByteArrayInputStream, FileInputStream, FileOutputStream, IOException, OutputStream}
+import java.nio.channels.{Channels, FileChannel}
+import java.nio.file.{Files, Path, StandardOpenOption}
 import java.util.concurrent.CancellationException
+import scala.util.Using
 import scala.util.control.NonFatal
-import spoonbill.data.BytesLike
+import spoonbill.data.{Bytes, BytesLike}
 import spoonbill.effect.{Effect, StateCell, Stream}
 import spoonbill.effect.syntax.*
 
 object FileIO {
 
-  def readBytes[F[_]: Effect, B: BytesLike](path: Path): F[Stream[F, B]] = {
-    val inputStream = new FileInputStream(path.toFile)
-    JavaIO.fromInputStream(inputStream)
+  /** Validate the path in F and sample up to 256 bytes at the end of a
+    * regular file. Only the first pull obtains the streaming handle.
+    * Replacement, truncation or a changed sample fails that pull with
+    * StreamOpeningException. An append on the same file is allowed.
+    * Never pair a mutable path with an independently measured length.
+    */
+  def readBytes[F[_]: Effect, B: BytesLike](path: Path): F[Stream[F, B]] =
+    JavaIO.blocking(bytes[F, B](FileSelection.prepare(path)))
+
+  private def bytes[F[_]: Effect, B: BytesLike](selection: FileSelection): Stream[F, B] =
+    selection.stream[F, B](input => () => JavaIO.readChunk[B](input, JavaIO.DefaultChunkSize))
+
+  /** As readBytes, with the platform default charset of FileReader. */
+  def readLines[F[_]: Effect](path: Path): F[Stream[F, String]] =
+    JavaIO.blocking(FileSelection.prepare(path).lines[F])
+
+  /** One source of truth for both the content and its optional wire length.
+    * Each call to stream gives the consumer a new cursor.
+    */
+  sealed abstract class Download private[FileIO] {
+    def length: Option[Long]
+    def stream[F[_]: Effect](): Stream[F, Bytes]
   }
 
-  def readLines[F[_]: Effect](path: Path): F[Stream[F, String]] =
-    Stream.unfoldResource[F, BufferedReader, Unit, String](
-      default = (),
-      create = Effect[F].delay(new BufferedReader(new FileReader(path.toFile))),
-      loop = (reader, _) =>
-        Effect[F].delay {
-          ((), Option(reader.readLine()))
-        }
-    )
+  private final class Live(selection: FileSelection) extends Download {
+    def length: Option[Long] = None
+    def stream[F[_]: Effect](): Stream[F, Bytes] = bytes[F, Bytes](selection)
+  }
+
+  private final class Snapshot(content: Array[Byte]) extends Download {
+    def length: Option[Long] = Some(content.length.toLong)
+    // Each read copies into a fresh chunk. Bytes may expose its backing array.
+    def stream[F[_]: Effect](): Stream[F, Bytes] =
+      Stream.onFirstPull(JavaIO.fromInputStream[F, Bytes](new ByteArrayInputStream(content)))
+  }
+
+  /** Prepare an unsized file. Preparation retains no open handle. */
+  def download[F[_]: Effect](path: Path): F[Download] =
+    JavaIO.blocking(new Live(FileSelection.prepare(path)))
+
+  /** Capture up to maxBytes in memory and close the handle before returning.
+    * The retained bytes, including an empty file, determine the exact length.
+    * A concurrent in-place edit can affect which bytes are captured. Publish
+    * a completed file by rename when a consistent application version matters.
+    */
+  def snapshot[F[_]: Effect](path: Path, maxBytes: Int): F[Download] =
+    JavaIO.blocking {
+      require(maxBytes >= 0, "maxBytes must be nonnegative")
+      Using.resource(new FileInputStream(path.toFile)) { input =>
+        val captured = input.readNBytes(maxBytes)
+        if (input.read() != -1) throw new IOException(s"$path exceeds the snapshot limit of $maxBytes bytes")
+        new Snapshot(captured)
+      }
+    }
 
   /**
    * Write chunks in order. The file opens when the effect runs. Open, write
    * and close errors are reported through the effect. A failed transfer
-   * leaves any bytes already written in place.
+   * keeps the previous regular file intact until the first nonempty
+   * chunk. After writing starts, failures leave the written prefix.
+   * With append disabled, successful EOF with no data replaces the
+   * file with an empty file. Direct self-copies and appends are refused.
+   * Keep input and output distinct after mapping a file stream too.
    *
    * Each application of the sink returns a single-use effect. Repeating that
    * effect fails before opening the file, even if the first run failed or
@@ -55,7 +101,22 @@ object FileIO {
    * }}}
    */
   def write[F[_]: Effect, B: BytesLike](path: Path, append: Boolean = false): Stream[F, B] => F[Unit] =
-    stream => writeTo(stream)(new FileOutputStream(path.toFile, append))
+    stream => transfer(stream) {
+      stream match {
+        case file: FileSelection.Selected[?, ?] if file.sameFile(path) =>
+          throw new IOException(s"Source and destination are the same file: $path")
+        case _ => ()
+      }
+      // Validate and acquire the destination before consuming anything.
+      // Delay truncation without reopening a possibly different pathname.
+      val file = path.toFile
+      if (!append && (Files.isRegularFile(path) || Files.notExists(path))) {
+        val channel = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.WRITE)
+        Target(Channels.newOutputStream(channel), () => { channel.truncate(0L); () })
+      } else Target(new FileOutputStream(file, append))
+    }
+
+  private final case class Target(output: OutputStream, begin: () => Unit = () => ())
 
   /** Runs [[FileOutputMachine]] for one write. The handle changes together with the state. */
   private final class OutputOwner {
@@ -85,17 +146,26 @@ object FileIO {
       if (send(Event.Start) == Command.Refuse)
         throw new IllegalStateException("This file write has already run. Apply the sink to a new stream.")
 
-    def acquire(create: => OutputStream): OutputStream = {
+    def acquire(create: => Target): Target = {
       stopIfReleased()
-      val handle = create
-      proceed(send(Event.Opened, Some(handle)))
-      handle
+      val target = create
+      proceed(send(Event.Opened, Some(target.output)))
+      target
     }
 
-    def write(handle: OutputStream, bytes: Array[Byte]): Unit = {
-      proceed(send(Event.Write))
-      try handle.write(bytes)
-      finally
+    def finish(target: Target): Unit =
+      if (held.get.state == State.Fresh) commit(target, Array.emptyByteArray)
+
+    def write(target: Target, bytes: Array[Byte]): Unit =
+      if (bytes.nonEmpty) commit(target, bytes) else stopIfReleased()
+
+    private def commit(target: Target, bytes: Array[Byte]): Unit = {
+      val command = send(Event.Write)
+      if (command != Command.Begin) proceed(command)
+      try {
+        if (command == Command.Begin) target.begin()
+        if (bytes.nonEmpty) target.output.write(bytes)
+      } finally
         // Only a cancelled write closes its handle here. Nobody waits for the outcome.
         try send(Event.Written)
         catch { case NonFatal(_) => () }
@@ -108,20 +178,25 @@ object FileIO {
 
   private[io] def writeTo[F[_], B: BytesLike](stream: Stream[F, B])(open: => OutputStream)(using
     F: Effect[F]
-  ): F[Unit] = {
+  ): F[Unit] = transfer(stream)(Target(open))
+
+  private def transfer[F[_], B: BytesLike](stream: Stream[F, B])(open: => Target)(using F: Effect[F]): F[Unit] = {
     // A second run would empty the file, write only what the stream still
     // has and report success. It is refused before it can touch the first one.
     val owner = new OutputOwner
-    F.delay(owner.start()).flatMap { _ =>
-      val write = F.delay(owner.acquire(open)).flatMap { handle =>
+    val book = Effect.bookkeeping(F)
+    book.flatMap(F.delay(owner.start())) { _ =>
+      val write = book.flatMap(F.delay(owner.acquire(open))) { target =>
         Stream.foreachPull(F.delayAsync(stream.pull())) { chunk =>
-          F.delay(owner.write(handle, BytesLike[B].asArray(chunk)))
-        }
+          F.delay(owner.write(target, BytesLike[B].asArray(chunk)))
+        }.after(F.delay(owner.finish(target)))
       }
 
       // Report close errors on success. On failure or cancellation, cleanup
       // must leave the original outcome intact.
-      F.guarantee(write.after(F.delay(owner.release())))(F.delay(owner.release()).recover { case NonFatal(_) => () })
+      book.guarantee(book.flatMap(write)(_ => book.delay(owner.release()))) {
+        book.recover(book.delay(owner.release())) { case NonFatal(_) => () }
+      }
     }
   }
 }

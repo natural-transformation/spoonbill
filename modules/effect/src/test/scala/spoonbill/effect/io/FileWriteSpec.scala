@@ -149,4 +149,77 @@ final class FileWriteSpec extends AnyFlatSpec with Matchers {
     FileIO.writeTo(body)(throw error).value shouldBe Some(Failure(error))
     body.hasPendingPull shouldBe false
   }
+
+  it should "preserve a backup if a deferred source has disappeared" in withFile { backup =>
+    Files.writeString(backup, "original")
+    val missing = Files.createTempFile("missing", ".bin")
+    val source = Await.result(FileIO.readBytes[Future, Bytes](missing), 5.seconds)
+    Files.delete(missing)
+    Await.result(source.to(FileIO.write(backup)).failed, 5.seconds) shouldBe a[spoonbill.effect.StreamOpeningException]
+    Files.readString(backup) shouldBe "original"
+  }
+
+  it should "keep the old content through empty chunks until the first bytes or successful EOF" in withFile { path =>
+    for (ending <- List("failed", "empty", "started")) {
+      Files.writeString(path, "previous")
+      val body = new Body
+      val written = body.to(FileIO.write(path))
+      body.answer(Right(Some(Bytes.empty)))
+      Files.readString(path) shouldBe "previous"
+      if (ending == "started") {
+        body.answer(Right(Some(Bytes.wrap(Array[Byte](42)))))
+        Files.readAllBytes(path) shouldBe Array[Byte](42)
+      }
+      if (ending == "empty") {
+        body.answer(Right(None))
+        written.value shouldBe Some(Success(()))
+        Files.size(path) shouldBe 0L
+      } else {
+        val lost = new IOException("failed")
+        body.answer(Left(lost))
+        written.value shouldBe Some(Failure(lost))
+        if (ending == "failed") Files.readString(path) shouldBe "previous"
+        else Files.readAllBytes(path) shouldBe Array[Byte](42)
+      }
+    }
+  }
+
+  it should "reject a direct self-copy or append through another name before writing" in withFile { file =>
+    val bytes = Array.fill[Byte](500000)(97)
+    Files.write(file, bytes)
+    val alias = Files.createLink(file.resolveSibling(file.getFileName.toString + ".alias"), file)
+    try for (target <- List(file, alias); append <- List(false, true)) {
+      val source = Await.result(FileIO.readBytes[Future, Bytes](file), 5.seconds)
+      try {
+        val error = Await.result(source.to(FileIO.write(target, append)).failed, 5.seconds)
+        error shouldBe a[IOException]
+        Files.readAllBytes(file) shouldBe bytes
+      } finally Await.result(source.cancel(), 5.seconds)
+    } finally Files.delete(alias)
+  }
+
+  it should "close an acquired output even if a Future hook starts rejecting continuations" in {
+    val reject = new java.util.concurrent.atomic.AtomicBoolean(false)
+    given Effect[Future] = Effect.future(Effect.FutureInstrumentation(
+      continuation = Some(() => if (reject.get()) throw new IllegalStateException("rejected"))))
+    val out = new Output
+    val error = new IOException("source failure")
+    val source = new Stream[Future, Bytes] {
+      def pull(): Future[Option[Bytes]] = { reject.set(true); Future.failed(error) }
+      def cancel(): Future[Unit] = Future.unit
+    }
+    Await.result(FileIO.writeTo(source)(out).failed, 5.seconds) should be theSameInstanceAs error
+    out.closes shouldBe 1
+  }
+
+  it should "create an absent destination and replace it with an empty file only at successful EOF" in withFile { path =>
+    Files.delete(path)
+    val source = Await.result(Stream(Bytes.wrap(Array[Byte](1, 2))).mat[Future](), 5.seconds)
+    Await.result(source.to(FileIO.write(path)), 5.seconds)
+    Files.readAllBytes(path) shouldBe Array[Byte](1, 2)
+    Await.result(Stream.empty[Future, Bytes].to(FileIO.write(path, append = true)), 5.seconds)
+    Files.readAllBytes(path) shouldBe Array[Byte](1, 2)
+    Await.result(Stream.empty[Future, Bytes].to(FileIO.write(path)), 5.seconds)
+    Files.size(path) shouldBe 0L
+  }
 }

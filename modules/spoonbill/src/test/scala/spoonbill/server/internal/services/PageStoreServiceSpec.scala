@@ -757,6 +757,47 @@ final class PageStoreServiceSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  for (snapshot <- List(false, true)) {
+    it should s"keep the selected file and its framing together through HEAD and a later GET (snapshot=$snapshot)" in withPair { pair =>
+      import pair.*
+      import java.nio.file.Files
+      import spoonbill.effect.io.FileIO
+      val page = loadPage()
+      poll(page).frame shouldBe Some(1L)
+      val path = Files.createTempFile("page-download", ".txt")
+      try {
+        Files.writeString(path, "old")
+        val file = await(if (snapshot) FileIO.snapshot[Future](path, 3) else FileIO.download[Future](path))
+        val expected = Option.when(snapshot)(3L)
+        val route = spoonbill.server.HttpResponse.file[Future](file)
+        route.contentLength shouldBe expected
+        pair.run(await(access.future).uploadFile("report", file, "text/plain"))
+        val command = get(receiver, pollPath(page, seen = 1)).body
+        val descriptor = "\"([^\"]+)\"".r.findFirstMatchIn(command).get.group(1)
+        val url = PathAndQuery.fromString(s"/bridge/session/file/$descriptor/download?${query(page)}")
+        def request(method: Request.Method) =
+          pair.run(receiver.http(Request(method, url, Nil, None, Stream.empty, cookie)))
+
+        Files.writeString(path, "a longer replacement")
+        val head = request(Request.Method.Head)
+        head.contentLength shouldBe expected
+        pair.run(head.body.cancel())
+        val response = request(Request.Method.Get)
+        response.contentLength shouldBe expected
+        for (stream <- List(route.body, response.body)) {
+          if (snapshot) {
+            pair.run(stream.pull()).get.asUtf8String shouldBe "old"
+            pair.run(stream.pull()) shouldBe None
+          } else {
+            pair.run(stream.pull().failed) shouldBe a[spoonbill.effect.StreamOpeningException]
+            pair.run(stream.cancel())
+          }
+        }
+        request(Request.Method.Get).status.code shouldBe 404
+      } finally Files.deleteIfExists(path)
+    }
+  }
+
   it should "give an unsized response to one authorized GET and keep HEAD independent while serving" in withPair { pair =>
     import pair.*
     val page = loadPage()

@@ -20,6 +20,7 @@ import spoonbill.Qsid
 import spoonbill.core.security.SessionId
 import spoonbill.effect.Effect
 import spoonbill.effect.syntax.*
+import spoonbill.internal.DownloadHandoff
 import spoonbill.server._
 import spoonbill.server.internal.services._
 import spoonbill.web.PathAndQuery._
@@ -32,11 +33,17 @@ private[spoonbill] final class SpoonbillServiceImpl[F[_]: Effect](
   postService: PostService[F],
   ssrService: ServerSideRenderingService[F, _, _],
   authenticationService: Option[AuthenticationCompletionService[F]] = None,
-  guardedSessions: Boolean = false,
+  bridge: SessionMode.Bridge = SessionMode.Bridge.HttpAndWebSocket,
   contentSecurityPolicy: Option[ScriptNonce => ContentSecurityPolicy] = None
 ) extends SpoonbillService[F] {
 
-  def http(request: HttpRequest[F]): F[HttpResponse[F]] =
+  def http(request: HttpRequest[F]): F[HttpResponse[F]] = dispatch(request, None)
+
+  override private[spoonbill] def httpWithHandoff(
+    request: HttpRequest[F], handoff: DownloadHandoff[F]
+  ): F[HttpResponse[F]] = dispatch(request, Some(handoff))
+
+  private def dispatch(request: HttpRequest[F], handoff: Option[DownloadHandoff[F]]): F[HttpResponse[F]] =
     (Cookies.deviceId(request), request.pq) match {
 
       case (_, Root / "auth" / "complete") if authenticationService.nonEmpty =>
@@ -50,7 +57,7 @@ private[spoonbill] final class SpoonbillServiceImpl[F[_]: Effect](
 
       // Legacy attachment and long-polling routes have no per-request session
       // binding. Fail closed until those transports participate in the guard.
-      case (_, path) if guardedSessions && path.startsWith("bridge") =>
+      case (_, path) if bridge == SessionMode.Bridge.WebSocketOnly && path.startsWith("bridge") =>
         request.body.cancel().flatMap(_ => commonService.notFoundResponseF)
 
       // Static files
@@ -71,7 +78,7 @@ private[spoonbill] final class SpoonbillServiceImpl[F[_]: Effect](
       case (Some(deviceId), Root / "bridge" / Session(sessionId) / "file" / descriptor / "info") =>
         postService.filesInfo(Qsid(deviceId, sessionId), descriptor, request)
       case (Some(deviceId), Root / "bridge" / Session(sessionId) / "file" / descriptor / _) =>
-        postService.downloadFile(Qsid(deviceId, sessionId), descriptor, request)
+        postService.downloadFile(Qsid(deviceId, sessionId), descriptor, request, handoff)
       case (Some(deviceId), Root / "bridge" / Session(sessionId) / "file" / descriptor) =>
         postService.uploadFile(Qsid(deviceId, sessionId), descriptor, request)
 
@@ -100,7 +107,7 @@ private[spoonbill] final class SpoonbillServiceImpl[F[_]: Effect](
     }
 
   def ws(wsRequest: WebSocketRequest[F]): F[WebSocketResponse[F]] =
-    if (guardedSessions && !authenticationService.exists(_.acceptsOrigin(wsRequest.httpRequest)))
+    if (bridge == SessionMode.Bridge.WebSocketOnly && !authenticationService.exists(_.acceptsOrigin(wsRequest.httpRequest)))
       Effect[F].fail(BadRequestException("WebSocket origin rejected"))
     else
       (Cookies.deviceId(wsRequest.httpRequest), wsRequest.httpRequest.pq) match {

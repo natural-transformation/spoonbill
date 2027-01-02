@@ -64,6 +64,14 @@ startup hooks and uses custom and native effect instances unchanged.
 A clock or close function supplied by the caller can still run its own
 checks. See the [fault injection results](future-pool-review-guide.md).
 
+### First-pull files
+
+A continuation check may refuse path preparation or opening. The decision
+to publish or close an acquired source, its file worker turns and the
+release result use protected bookkeeping. A throwing hook cannot strand
+an open descriptor. A custom stream or effect remains responsible for
+its own worker callbacks.
+
 ### Browser coordinator
 
 The browser coordinator checks the application operation at the start

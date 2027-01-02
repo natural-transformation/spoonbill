@@ -2,8 +2,9 @@ package spoonbill.zio.http
 
 import java.io.IOException
 import spoonbill.data.Bytes
-import spoonbill.effect.Stream
-import spoonbill.web.Headers
+import spoonbill.effect.{Stream, StreamOpeningException}
+import spoonbill.effect.io.ExactLength
+import spoonbill.web.{Headers, ResponseCommitment}
 import zio.{Chunk, RIO, UIO, ZIO}
 import zio.stream.ZStream
 
@@ -19,8 +20,8 @@ private[http] object ResponseBoundary {
     // HEAD and 304 can describe the representation a GET would have sent.
     // Apply status-specific restrictions before the method (RFC 9110 §8.6).
     def delivery(code: Int, head: Boolean): Delivery = {
-      require(code >= 100 && code <= 599, "Invalid HTTP response status")
-      if (code < 200 || code == 204 || code == 205) Delivery.Empty
+      require(ResponseCommitment.isFinal(code), s"Expected a final HTTP status, got $code")
+      if (code == 204 || code == 205) Delivery.Empty
       else if (head || code == 304) Delivery.Representation(length)
       else if (length.contains(0L)) Delivery.Empty
       else Delivery.Streamed(length)
@@ -48,14 +49,20 @@ private[http] object ResponseBoundary {
     Metadata(other.result(), length)
   }
 
-  private enum Position {
-    case Remaining(count: Long)
-    case Unbounded, Surplus
+  private enum Output {
+    case Sized(position: ExactLength.Position[Chunk[Byte]])
+    case Unbounded, Ended
   }
 
-  /** Only this source's EOF discharges its release obligation. Report
-    * framing errors where they originate, before a consumer can catch
-    * them or propagate them through another response's finalizer.
+  private enum Action {
+    case Emit(chunk: Chunk[Byte], next: Output)
+    case Read(next: Output)
+    case End
+  }
+
+  /** Only this source's EOF discharges its release obligation. Observe
+    * failures and EOF under the mask, while keeping each pull interruptible.
+    * A concurrent disconnect cannot suppress an observed opening error.
     */
   def bytes[R](
     source: Stream[RIO[R, *], Bytes],
@@ -63,38 +70,52 @@ private[http] object ResponseBoundary {
     end: UIO[Unit],
     report: Throwable => UIO[Unit]
   ): ZStream[R, Throwable, Byte] = {
-    import Position.*
+    import ExactLength.{Position, Step}
+    import Output.*
+    type Next = Option[(Chunk[Byte], Output)]
+
     def reject(error: IOException) = report(error) *> ZIO.fail(error)
 
-    // Keep the pull interruptible. Once EOF arrives, record it before
-    // returning control to a possibly interrupted consumer.
-    val pull = ZIO.uninterruptibleMask { restore =>
-      restore(ZIO.suspend(source.pull())).flatMap {
-        case None => end.as(Option.empty[Bytes])
-        case some => ZIO.succeed(some)
+    def advance(output: Output, chunk: Option[Chunk[Byte]]): RIO[R, Action] = output match {
+      case Ended => ZIO.succeed(Action.End)
+      case Unbounded => ZIO.succeed(chunk match {
+        case None => Action.End
+        case Some(piece) if piece.isEmpty => Action.Read(output)
+        case Some(piece) => Action.Emit(piece, output)
+      })
+      case Sized(position) => ExactLength.fixed(position, chunk)(_.length.toLong) match {
+        case Step.Emit(piece, left) => ZIO.succeed(Action.Emit(piece, Sized(Position.Reading(left))))
+        case Step.Hold(piece) =>
+          val last = Chunk.fromArray(piece.toArray)
+          ZIO.succeed(Action.Read(Sized(Position.Checking(last))))
+        case Step.Skip => ZIO.succeed(Action.Read(output))
+        case Step.Complete(last) => ZIO.succeed(Action.Emit(last, Ended))
+        case Step.Short => reject(new ShortBody)
+        case Step.Surplus => reject(new SurplusBody)
       }
     }
 
-    def read(position: Position): RIO[R, Option[(Chunk[Byte], Position)]] = position match {
-      case Surplus => reject(new SurplusBody)
-      case _ => pull.flatMap {
-        case None => position match {
-          case Remaining(left) if left > 0 => reject(new ShortBody)
-          case _                           => ZIO.none
-        }
-        case Some(value) => ZIO.attempt(Chunk.fromArray(value.as[Array[Byte]])).flatMap { bytes =>
-          if (bytes.isEmpty) read(position)
-          else position match {
-            case Remaining(0) => reject(new SurplusBody)
-            // Emit the legal prefix before failing, without pulling again.
-            case Remaining(left) if bytes.length > left => ZIO.some((bytes.take(left.toInt), Surplus))
-            case Remaining(left) => ZIO.some((bytes, Remaining(left - bytes.length)))
-            case _               => ZIO.some((bytes, Unbounded))
+    def read(output: Output): RIO[R, Next] = output match {
+      case Ended => ZIO.none
+      case _ =>
+        ZIO.uninterruptibleMask { restore =>
+          restore(ZIO.suspend(source.pull())).tapError {
+            case error: StreamOpeningException => report(error)
+            case _ => ZIO.unit
+          }.flatMap {
+            case None => end *> advance(output, None)
+            case Some(value) => ZIO.attempt(Chunk.fromArray(value.as[Array[Byte]])).flatMap { chunk =>
+              advance(output, Some(chunk))
+            }
           }
+        }.flatMap {
+          case Action.Read(next) => read(next)
+          case Action.Emit(piece, next) => ZIO.some((piece, next))
+          case Action.End => ZIO.none
         }
-      }
     }
-    ZStream.unfoldChunkZIO(length.fold[Position](Unbounded)(Remaining(_)))(read)
+
+    ZStream.unfoldChunkZIO(length.fold[Output](Unbounded)(n => Sized(Position.Reading(n))))(read)
   }
 
   final class ShortBody extends IOException("Response ended before Content-Length")

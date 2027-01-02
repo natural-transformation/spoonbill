@@ -18,7 +18,7 @@ package spoonbill.pekko.util
 
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.Objects
-import spoonbill.effect.{Effect, Hub, Reporter, StateCell, Stream}
+import spoonbill.effect.{Effect, Hub, Reporter, StateCell, Stream, StreamOperation}
 import spoonbill.internal.StreamPublisherMachine
 import spoonbill.server.internal.services.HttpResponseSource
 import spoonbill.effect.syntax._
@@ -79,7 +79,7 @@ final class SpoonbillStreamPublisher[F[_]: Effect, T](stream: Stream[F, T], fano
           try {
             try countdown.unsafeAdd(1)
             finally response match {
-              case Some(source) => source.cancel(); ()
+              case Some(source) => source.publisherCancel()
               case None         => Effect[F].delayAsync(stream.cancel()).runAsyncForget
             }
           } catch { case NonFatal(error) => ec.reportFailure(error) }
@@ -96,24 +96,38 @@ final class SpoonbillStreamPublisher[F[_]: Effect, T](stream: Stream[F, T], fano
     private def loop(): F[Unit] =
       countdown.decOrLock().flatMap { _ =>
         if (!live) Effect[F].unit
-        else stream.pull().flatMap {
+        else StreamOperation.protect(stream.pull()).flatMap {
           case _ if !live => Effect[F].unit
           case Some(item) =>
             emit(item)
             loop()
           case None =>
-            if (decide(Event.Complete) == Command.Complete) subscriber.onComplete()
+            if (decide(Event.Complete) == Command.Complete) {
+              try subscriber.onComplete()
+              finally response.foreach(_.settled())
+            }
             Effect[F].unit
         }
       }
 
-    loop().runAsync {
-      case Left(error) if decide(Event.Fail) == Command.Fail =>
+    private def failed(error: Throwable): Unit =
+      if (decide(Event.Fail) == Command.Fail) {
         // The failure won against disconnect. Abort the HTTP body before
         // asking for cleanup, which can itself wait for the consumer.
         try subscriber.onError(error)
-        finally response.foreach(_.cancel(Some(error)))
-      case _ => ()
+        finally response.foreach(_.publisherCancel(Some(error)))
+      }
+
+    /** Establish the subscription before starting any effect. A synchronous
+      * launch failure must obey the same terminal race as a failed pull.
+      */
+    def start(): Unit = if (live) {
+      try StreamOperation.protect {
+        loop().runAsync {
+          case Left(error) => failed(error)
+          case _ => ()
+        }
+      } catch { case NonFatal(error) => failed(error) }
     }
 
     def request(n: Long): Unit =
@@ -126,9 +140,9 @@ final class SpoonbillStreamPublisher[F[_]: Effect, T](stream: Stream[F, T], fano
     def cancel(): Unit =
       if (decide(Event.Cancel) == Command.CancelSource) {
         // Release a loop waiting for demand; it observes stopped before pulling.
-        countdown.unsafeAdd(1)
-        response match {
-          case Some(source) => source.cancel(); ()
+        try countdown.unsafeAdd(1)
+        finally response match {
+          case Some(source) => source.publisherCancel()
           case None         => stream.cancel().runAsyncForget
         }
       }
@@ -158,6 +172,7 @@ final class SpoonbillStreamPublisher[F[_]: Effect, T](stream: Stream[F, T], fano
         case Right(newStream) =>
           val subscription = new StreamSubscription(newStream, subscriber)
           subscriber.onSubscribe(subscription)
+          subscription.start()
         case Left(error) => rejectFanoutSubscriber(subscriber, error)
       }
     } else {
@@ -165,7 +180,14 @@ final class SpoonbillStreamPublisher[F[_]: Effect, T](stream: Stream[F, T], fano
       // against another thread attempting the same single-subscriber slot.
       if (!hasActualSubscriber.compareAndSet(false, true))
         throw MultipleSubscribersProhibitedException()
-      subscriber.onSubscribe(new StreamSubscription(stream, subscriber, response))
+      val subscription = new StreamSubscription(stream, subscriber, response)
+      try StreamOperation.protect(subscriber.onSubscribe(subscription))
+      catch {
+        case NonFatal(error) =>
+          subscription.cancel()
+          throw error
+      }
+      subscription.start()
     }
   }
 }
@@ -174,7 +196,14 @@ object SpoonbillStreamPublisher {
   /** An ordinary HTTP response owns its single source through termination. */
   private[pekko] def response[F[_]: Effect, T](body: HttpResponseSource[F, T])(using ExecutionContext): Publisher[T] = {
     val publisher = new SpoonbillStreamPublisher(body.stream, fanout = false)
-    subscriber => publisher.subscribe(subscriber, Some(body))
+    subscriber => {
+      Objects.requireNonNull(subscriber, "subscriber")
+      if (body.claim()) publisher.subscribe(subscriber, Some(body))
+      else {
+        subscriber.onSubscribe(RejectedSubscription)
+        subscriber.onError(new IllegalStateException("Response body already claimed or released"))
+      }
+    }
   }
 
   private object RejectedSubscription extends Subscription {

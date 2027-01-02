@@ -52,7 +52,7 @@ readiness flag can cost one pull per byte. Examples include
 `BufferedInputStream` for bulk data. A gzip reader passed directly
 already gets bulk reads.
 [FileIO.readBytes](../modules/effect/src/main/scala/spoonbill/effect/io/FileIO.scala)
-uses this same reader.
+uses this same chunking rule and [opens on first pull](migration-v17.md).
 
 The wrapper leaves other VM failures to the runtime. In particular,
 `InternalError` and `OutOfMemoryError` can kill the worker and leave

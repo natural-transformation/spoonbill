@@ -34,7 +34,7 @@ import spoonbill.data.Bytes
 import spoonbill.effect.{Effect, Queue, Reporter, Scheduler, Stream, StreamSortOverflowException}
 import spoonbill.effect.syntax._
 import spoonbill.core.security.Identifiers.ConnectionId
-import spoonbill.server.SessionAccessDenied
+import spoonbill.server.{FileBridgeUnavailable, SessionAccessDenied, SessionMode}
 import spoonbill.web.{FormData, PathAndQuery}
 
 /**
@@ -59,7 +59,8 @@ final class Frontend[F[_]: Effect](
       spoonbill.action.InvocationBinding
     ) => F[spoonbill.auth.BrowserReplacementControl]
   ] = None,
-  resumes: Boolean = false
+  resumes: Boolean = false,
+  bridge: SessionMode.Bridge = SessionMode.Bridge.HttpAndWebSocket
 )(implicit
   reporter: Reporter,
   ec: ExecutionContext
@@ -363,14 +364,19 @@ final class Frontend[F[_]: Effect](
   private[spoonbill] def changeNavigationUrl(pq: PathAndQuery, counter: Long): F[Unit] =
     send(Procedure.ChangePageUrl.code, pq.mkString, counter)
 
-  private def cleanup(steps: List[() => F[Unit]], firstError: Option[Throwable] = None): F[Unit] =
-    steps match {
-      case Nil => firstError.fold(Effect[F].unit)(Effect[F].fail[Unit])
-      case step :: rest =>
-        Effect[F].delayAsync(step()).map(_ => Option.empty[Throwable])
-          .recover { case NonFatal(error) => Some(error) }
-          .flatMap(error => cleanup(rest, firstError.orElse(error)))
+  // Thousands of unused downloads can all cancel synchronously. Reuse
+  // the stream interpreter's stack-safe loop and keep the first failure.
+  private def cleanup(steps: List[() => F[Unit]]): F[Unit] = {
+    val book = Effect.bookkeeping(Effect[F])
+    val attempted = book.flatMap(Stream.emits(steps).mat[F]()(using book)) { stream =>
+      stream.foldAsync(Option.empty[Throwable]) { (first, step) =>
+        book.recover(book.map(book.delayAsync(step()))(_ => first)) {
+          case NonFatal(error) => first.orElse(Some(error))
+        }
+      }
     }
+    book.flatMap(attempted)(_.fold(book.unit)(book.fail[Unit]))
+  }
 
   private[spoonbill] def close(): F[Unit] = close(preserveReload = false)
 
@@ -395,8 +401,9 @@ final class Frontend[F[_]: Effect](
         command match {
           case FailActions => Effect[F].delay(pendingUserActions.close())
             .flatMap(waiting => cleanup(waiting.map(callback => () => Effect[F].delay(callback()))))
-          case CancelDownloads => Effect[F].delay(downloadFiles.close())
-            .flatMap(entries => cleanup(entries.map(entry => () => entry.stop())))
+          case CancelDownloads => downloadBook.flatMap(downloadBook.delay(downloadFiles.close())) { entries =>
+            cleanup(entries.map(entry => () => entry.stop()))
+          }
           case CloseStrings => stringRequests.close()
           case CloseForms => formRequests.close()
           case CloseFiles => fileRequests.close()
@@ -930,9 +937,16 @@ final class Frontend[F[_]: Effect](
   def listenEvent(name: String, preventDefault: Boolean): F[Unit] =
     send(Procedure.ListenEvent.code, name, preventDefault)
 
+  // Consult the same policy as the HTTP router before registering a
+  // descriptor, scheduling a browser timeout or taking a download source.
+  private def transferDescriptor(): F[String] = bridge match {
+    case SessionMode.Bridge.HttpAndWebSocket => nextDescriptor()
+    case SessionMode.Bridge.WebSocketOnly    => Effect[F].fail(new FileBridgeUnavailable)
+  }
+
   def uploadForm(id: Id): F[FormData] =
     for {
-      descriptor <- nextDescriptor()
+      descriptor <- transferDescriptor()
       result <-
         formRequests.request(descriptor, rpcSettings.fileTimeout, () => ClientSideException("UploadForm timed out"))(
           pending => sendRequest(pending, Procedure.UploadForm.code, id.mkString, descriptor)
@@ -941,7 +955,7 @@ final class Frontend[F[_]: Effect](
 
   def listFiles(id: Id): F[List[(String, Long)]] =
     for {
-      descriptor <- nextDescriptor()
+      descriptor <- transferDescriptor()
       files <- fileNameRequests.request(
                  descriptor,
                  rpcSettings.requestTimeout,
@@ -951,7 +965,7 @@ final class Frontend[F[_]: Effect](
 
   def uploadFile(id: Id, handler: FileHandler): F[Stream[F, Bytes]] =
     for {
-      descriptor <- nextDescriptor()
+      descriptor <- transferDescriptor()
       file <-
         fileRequests.request(descriptor, rpcSettings.fileTimeout, () => ClientSideException("UploadFile timed out"))(
           pending => sendRequest(pending, Procedure.UploadFile.code, id.mkString, descriptor, handler.fileName)
@@ -959,7 +973,7 @@ final class Frontend[F[_]: Effect](
     } yield file
 
   def downloadFile(name: String, stream: Stream[F, Bytes], size: Option[Long], mimeType: String): F[Unit] =
-    nextDescriptor().flatMap { id =>
+    transferDescriptor().flatMap { id =>
       val entry = new Download(id, stream, size, mimeType)
       val announce = downloadBook.delayAsync {
         if (!downloadFiles.put(id, entry)) throw new SessionAccessDenied
@@ -974,11 +988,18 @@ final class Frontend[F[_]: Effect](
   def resolveFileDownload(descriptor: String): F[Option[DownloadFileMeta[F]]] =
     selectDownload(descriptor, head = false)
 
+  private[spoonbill] def resolveFileDownload(
+    descriptor: String, handoff: Option[DownloadHandoff[F]]
+  ): F[Option[DownloadFileMeta[F]]] =
+    selectDownload(descriptor, head = false, handoff)
+
   /** HEAD can inspect a serving file, but cannot pull or cancel its body. */
   private[spoonbill] def describeFileDownload(descriptor: String): F[Option[DownloadFileMeta[F]]] =
     selectDownload(descriptor, head = true)
 
-  private def selectDownload(id: String, head: Boolean): F[Option[DownloadFileMeta[F]]] = {
+  private def selectDownload(
+    id: String, head: Boolean, handoff: Option[DownloadHandoff[F]] = None
+  ): F[Option[DownloadFileMeta[F]]] = {
     // At request time only the original owner's refusal means Gone. A
     // failed check after the headers have left still aborts with its cause.
     val authorized = downloadBook.recoverF(authorizeInteraction()) {
@@ -988,7 +1009,7 @@ final class Frontend[F[_]: Effect](
       downloadBook.delay {
         val selected = downloadFiles.select(id) { current =>
           if (!interactionIsLive) throw new SessionAccessDenied
-          current.filter(entry => head || entry.claim())
+          current.filter(entry => head || entry.claim(handoff))
         }
         selected.map(_.metadata(head))
       }
@@ -1001,42 +1022,91 @@ final class Frontend[F[_]: Effect](
     */
   private final class Download(id: String, initial: Stream[F, Bytes], size: Option[Long], mime: String)
       extends Stream[F, Bytes] {
-    import DownloadPhase.*
-    private var phase: DownloadPhase[Stream[F, Bytes]] = Available(initial)
+    import scala.concurrent.{Future, Promise, blocking}
+    import spoonbill.effect.StreamOperation
+    import DownloadMachine.{Command, Event, State}
+    import State.*
+
+    private type Source = Stream[F, Bytes]
+    private type Receipt = Future[Unit]
+    private var phase: State[Source, Receipt] = Available(initial)
 
     def metadata(head: Boolean): DownloadFileMeta[F] =
       DownloadFileMeta(if (head) Stream.empty[F, Bytes] else this, size, mime)
 
-    def claim(): Boolean = downloadFiles.synchronized {
-      phase match {
-        case Available(source) => phase = Serving(source); true
-        case _                 => false
+    private def advance(event: Event[Receipt]): Command[Source, Receipt] = downloadFiles.synchronized {
+      val (next, command) = DownloadMachine.step(phase, event)
+      phase = next
+      command match {
+        case Command.Dispatch(_) | Command.Release(_) | Command.Retire => downloadFiles.remove(id)
+        case _ => ()
+      }
+      command
+    }
+
+    def claim(handoff: Option[DownloadHandoff[F]]): Boolean = downloadFiles.synchronized {
+      val (next, command) = DownloadMachine.step(phase, Event.Claim)
+      // Publish the withdrawal right before spending the descriptor. An
+      // already ended request cannot take it. Any racing stop must first
+      // enter this same monitor, so it will see Serving.
+      val accepted = command == Command.Claimed && handoff.forall(_.register(this, () => stop()))
+      if (accepted) phase = next
+      accepted
+    }
+
+    // Only the release owner reports its failure. Other writers need a
+    // completion signal, even if cancellation ends in a native failure.
+    // The finalizer runs inside the mask so it cannot overtake the release.
+    private def release(source: Source, done: Promise[Unit]): F[Unit] =
+      downloadBook.guarantee(downloadBook.delayAsync(StreamOperation.protect(source.cancel()))) {
+        downloadBook.delay { done.trySuccess(()); () }
+      }
+
+    def cancel(): F[Unit] = {
+      val claim = downloadBook.uncancelable {
+        downloadBook.delayAsync[Option[Receipt]] {
+          val done = Promise[Unit]()
+          advance(Event.Cancel(done.future)) match {
+            case Command.Release(source) => downloadBook.map(release(source, done))(_ => None)
+            case Command.Join(receipt)   => downloadBook.pure(Some(receipt))
+            case _                       => downloadBook.pure(None)
+          }
+        }
+      }
+      downloadBook.flatMap(claim) {
+        case Some(receipt) =>
+          downloadBook.promise(resume => receipt.foreach(_ => resume(Right(())))(ExecutionContext.parasitic))
+        case None => downloadBook.unit
       }
     }
 
-    private def detach(): Option[Stream[F, Bytes]] = downloadFiles.synchronized {
-      val source = phase match {
-        case Available(value) => Some(value)
-        case Serving(value)   => Some(value)
-        case _                => None
+    // A finalizer can wait for the writer to observe failure and close the
+    // transport. Dispatch even construction of an eager cancel off the page
+    // and writer threads. Page close and failed pulls never join the receipt.
+    def stop(primary: Option[Throwable] = None): F[Unit] = downloadBook.delay {
+      val done = Promise[Unit]()
+      advance(Event.Stop(done.future)) match {
+        case Command.Dispatch(source) =>
+          def settled(result: Either[Throwable, Unit]): Unit = {
+            done.trySuccess(()) // Includes a rejected dispatch.
+            result.left.foreach { error =>
+              if (!primary.exists(_ eq error))
+                try reporter.error("Download cleanup failed", error)
+                catch { case NonFatal(_) => () }
+            }
+          }
+          try {
+            val cleanup = downloadBook.fork(blocking(downloadBook.uncancelable(release(source, done))))(
+              ExecutionContext.global
+            )
+            downloadBook.runAsync(cleanup)(settled)
+          } catch { case NonFatal(error) => settled(Left(error)) }
+        case _ => ()
       }
-      if (source.isDefined) {
-        phase = Canceled
-        downloadFiles.remove(id)
-      }
-      source
-    }
-
-    def cancel(): F[Unit] = downloadBook.delayAsync(detach().fold(downloadBook.unit)(_.cancel()))
-
-    // A finalizer can wait for its consumer. On failure or page close,
-    // start it without making that consumer wait for itself.
-    def stop(): F[Unit] = downloadBook.delay {
-      detach().foreach(source => downloadBook.delayAsync(source.cancel()).runAsyncForget)
     }
 
     def protect[A](task: F[A]): F[A] = downloadBook.recoverF(task) { case error =>
-      downloadBook.flatMap(downloadBook.recover(stop()) { case NonFatal(_) => () })(_ => downloadBook.fail(error))
+      downloadBook.flatMap(downloadBook.recover(stop(Some(error))) { case NonFatal(_) => () })(_ => downloadBook.fail(error))
     }
 
     private def admit(chunk: Bytes): F[Bytes] = outputAdmission match {
@@ -1067,10 +1137,7 @@ final class Frontend[F[_]: Effect](
 
     private def deliver(result: Option[Bytes]): Option[Bytes] = downloadFiles.synchronized {
       requireServing()
-      if (result.isEmpty) {
-        phase = Exhausted
-        downloadFiles.remove(id)
-      }
+      if (result.isEmpty) advance(Event.Eof)
       result
     }
 
@@ -1763,12 +1830,6 @@ object Frontend {
 
   private final class DownloadCanceled
       extends java.util.concurrent.CancellationException("Download canceled") with scala.util.control.NoStackTrace
-
-  private enum DownloadPhase[+A] {
-    case Available(source: A)
-    case Serving(source: A)
-    case Exhausted, Canceled
-  }
 
   final case class DownloadFileMeta[F[_]: Effect](stream: Stream[F, Bytes], size: Option[Long], mimeType: String)
 

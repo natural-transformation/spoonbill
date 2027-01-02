@@ -4,6 +4,12 @@ import spoonbill.auth.BrowserSecurityBundle
 
 /** Chooses the session authority and the owner of its presentation storage. */
 sealed trait SessionMode[F[_], S] {
+  /** A file or form request needs the legacy HTTP bridge in both directions. */
+  private[spoonbill] final def bridge: SessionMode.Bridge = this match {
+    case SessionMode.Legacy() => SessionMode.Bridge.HttpAndWebSocket
+    case _                    => SessionMode.Bridge.WebSocketOnly
+  }
+
   private[spoonbill] final def accessControl: Option[SessionAccessControl[F, S]] = this match {
     case SessionMode.Legacy()               => None
     case SessionMode.CustomGuard(access, _) => Some(access)
@@ -17,7 +23,12 @@ sealed trait SessionMode[F[_], S] {
   }
 }
 
+/** The page cannot initiate a transfer. The caller still owns its source. */
+final class FileBridgeUnavailable extends UnsupportedOperationException("The HTTP file bridge is disabled for this session")
+
 object SessionMode {
+  private[spoonbill] enum Bridge { case HttpAndWebSocket, WebSocketOnly }
+
   /** Unguarded sessions. Supply custom storage through PageStorage.open. */
   final case class Legacy[F[_], S]() extends SessionMode[F, S]
 

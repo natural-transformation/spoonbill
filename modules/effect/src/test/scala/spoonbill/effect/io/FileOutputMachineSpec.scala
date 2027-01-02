@@ -13,7 +13,8 @@ final class FileOutputMachineSpec extends AnyFlatSpec with Matchers {
   private val rows = List(
     //          Start                Opened               Write                Written              Release
     Unused   -> List(Opening -> Proceed,  Unused -> Refuse,    Unused -> Refuse,    Unused -> Refuse,    Released -> Ignore),
-    Opening  -> List(Opening -> Refuse,   Idle -> Proceed,     Opening -> Refuse,   Opening -> Refuse,   Released -> Ignore),
+    Opening  -> List(Opening -> Refuse,   Fresh -> Proceed,     Opening -> Refuse,   Opening -> Refuse,   Released -> Ignore),
+    Fresh    -> List(Fresh -> Refuse,     Fresh -> Refuse,     Writing -> Begin,    Fresh -> Refuse,     Released -> Close),
     Idle     -> List(Idle -> Refuse,      Idle -> Refuse,      Writing -> Proceed,  Idle -> Refuse,      Released -> Close),
     Writing  -> List(Writing -> Refuse,   Writing -> Refuse,   Writing -> Refuse,   Idle -> Proceed,     Released -> Ignore),
     Released -> List(Released -> Refuse,  Released -> Close,   Released -> Refuse,  Released -> Close,   Released -> Ignore)
@@ -47,7 +48,7 @@ final class FileOutputMachineSpec extends AnyFlatSpec with Matchers {
       steps += 1
       body
     }
-    def chunk(): Boolean = writer(send(Write)) == Proceed && {
+    def chunk(): Boolean = Set(Begin, Proceed).contains(writer(send(Write))) && {
       writer { acts ::= Act.Begin }
       writer { acts ::= Act.End }
       writer(send(Written)) == Proceed

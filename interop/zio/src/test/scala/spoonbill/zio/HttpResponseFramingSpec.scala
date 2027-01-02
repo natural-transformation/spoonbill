@@ -14,7 +14,7 @@ final class HttpResponseFramingSpec extends AnyFlatSpec with Matchers {
   private type Write[A] = ZIO[Any, WriteError, A]
   private given effect: Effect[Write] = new ZioEffect[Any, WriteError](Runtime.default, WriteError.apply, _.cause)
 
-  for ((issue, chunk, sent, cancels) <- List(("oversized", "abc", "ab", 1), ("short", "a", "a", 0))) {
+  for ((issue, chunk, sent, cancels) <- List(("oversized", "abc", "", 1), ("short", "a", "a", 0))) {
     "The ZIO 1 response writer" should s"report a body that is $issue through the error channel and release it once" in {
       val source = Iterator(Some(chunk.getBytes(US_ASCII)), None)
       var canceled = 0

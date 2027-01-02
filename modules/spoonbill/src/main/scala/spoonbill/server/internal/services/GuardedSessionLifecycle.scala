@@ -622,7 +622,8 @@ private[services] final class GuardedSessionLifecycle[F[_]: Effect, S: StateSeri
                  captureSensitiveAuthorization = output.captureSensitive,
                  expectedActionAuthority = guard.actionAuthority,
                  outputAdmission = output.outputAuthorization.flatMap(_.admission),
-                 replacementCompletion = guard.replacementCompletion
+                 replacementCompletion = guard.replacementCompletion,
+                 bridge = config.sessionMode.bridge
                )
     _ <- Effect[F].delay(frontendRef.set(Some(frontend)))
     // One runtime owns the extensions of this view. It observes the

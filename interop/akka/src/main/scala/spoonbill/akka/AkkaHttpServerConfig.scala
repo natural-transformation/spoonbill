@@ -23,7 +23,13 @@ import scala.concurrent.duration._
   * including abandoned upgrades when HTTP request timeouts are disabled. A
  * shorter configured HTTP request timeout is also respected. This deadline does
  * not replace the application's HTTP timeout handler. An uninterruptible
-  * service effect may finish later; its result is then released without output.
+  * service effect may finish later and its result is released without output.
+  *
+  * On owned HTTP/1 listeners tlsEngine creates a fresh server-mode SSLEngine
+  * per socket. Advertise only http/1.1 or omit ALPN. The limit on outstanding
+  * requests includes uploads and pending finalizers. A saturated connection
+  * refuses the next request with 503 and closes. Simple apps use shutdownTimeout as
+  * their hard transport deadline. Embedded callers supply it to terminate.
   */
 case class AkkaHttpServerConfig(
   maxRequestBodySize: Int = AkkaHttpServerConfig.DefaultMaxRequestBodySize,
@@ -31,8 +37,13 @@ case class AkkaHttpServerConfig(
   wsStreamedCompletionTimeout: FiniteDuration = AkkaHttpServerConfig.DefaultWsStreamedCompletionTimeout,
   wsStreamedParallelism: Int = AkkaHttpServerConfig.DefaultWsStreamedParallelism,
   wsSetupTimeout: FiniteDuration = 30.seconds,
-  wsMaxMessageBytes: Int = spoonbill.web.WebSocketLimits.DefaultMaxMessageBytes
+  wsMaxMessageBytes: Int = spoonbill.web.WebSocketLimits.DefaultMaxMessageBytes,
+  tlsEngine: Option[() => javax.net.ssl.SSLEngine] = None,
+  shutdownTimeout: FiniteDuration = 3.seconds,
+  maxOutstandingRequestsPerConnection: Int = 64
 ) {
+  require(maxOutstandingRequestsPerConnection > 0, "maxOutstandingRequestsPerConnection must be positive")
+  require(shutdownTimeout > Duration.Zero, "shutdownTimeout must be positive")
   require(wsMaxMessageBytes > 0, "wsMaxMessageBytes must be positive")
   require(wsStreamedParallelism > 0, "wsStreamedParallelism must be positive")
   require(wsStreamedCompletionTimeout > Duration.Zero, "wsStreamedCompletionTimeout must be positive")

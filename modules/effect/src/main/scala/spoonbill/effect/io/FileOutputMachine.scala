@@ -8,16 +8,18 @@ package spoonbill.effect.io
  * step. It opens, writes and closes outside that step.
  */
 private[io] object FileOutputMachine {
-  enum State   { case Unused, Opening, Idle, Writing, Released }
-  enum Event   { case Start, Opened, Write, Written, Release   }
-  enum Command { case Proceed, Close, Refuse, Ignore           }
+  enum State   { case Unused, Opening, Fresh, Idle, Writing, Released }
+  enum Event   { case Start, Opened, Write, Written, Release }
+  enum Command { case Proceed, Begin, Close, Refuse, Ignore }
 
   def step(state: State, event: Event): (State, Command) = (state, event) match {
     case (State.Unused, Event.Start)    => (State.Opening, Command.Proceed)
-    case (State.Opening, Event.Opened)  => (State.Idle, Command.Proceed)
+    case (State.Opening, Event.Opened)  => (State.Fresh, Command.Proceed)
+    // The first nonempty write or a successful empty EOF can truncate.
+    case (State.Fresh, Event.Write)     => (State.Writing, Command.Begin)
     case (State.Idle, Event.Write)      => (State.Writing, Command.Proceed)
     case (State.Writing, Event.Written) => (State.Idle, Command.Proceed)
-    case (State.Idle, Event.Release)    => (State.Released, Command.Close)
+    case (State.Fresh | State.Idle, Event.Release) => (State.Released, Command.Close)
     // The writer still uses the handle. It learns of the release at its next step.
     case (_, Event.Release)                             => (State.Released, Command.Ignore)
     case (State.Released, Event.Opened | Event.Written) => (State.Released, Command.Close)

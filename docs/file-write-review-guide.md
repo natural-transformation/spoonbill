@@ -80,6 +80,13 @@ exercise the sink directly. They do not measure browser upload speed.
    ignore typed failures. [FileWriteZioSpec](../interop/zio2/src/test/scala/spoonbill/effect/io/FileWriteZioSpec.scala)
    checks both outcomes with a custom error type. A partial file stays on disk.
 
+The [selection and replacement proofs](../modules/core/formal/SpoonbillCore/FileOutput.lean)
+check the decision to begin replacing an existing file. If the first
+read fails or the stream fails after only empty pieces, the old bytes
+remain. After a nonempty piece, a failed transfer leaves a partial file.
+Use distinct paths, including when a stream transformation obscures the
+source name.
+
 ## Retry a transfer
 
 `val sink = FileIO.write[Task, Array[Byte]](path)` is reusable. Each `stream.to(sink)` creates
@@ -114,6 +121,7 @@ the close in [FileIO.scala](../modules/effect/src/main/scala/spoonbill/effect/io
 | --- | --- |
 | `Unused` | No handle exists. Only the first start can enter `Opening`. |
 | `Opening` | Cleanup moves to `Released`. The opener closes any handle that arrives later. |
+| `Fresh` | The output is open and no nonempty piece has arrived. Cleanup closes the handle without replacing a previous regular file. A successful empty EOF commits the empty replacement. |
 | `Idle` | Cleanup moves to `Released` and closes the handle. A chunk that arrives later cannot claim it. |
 | `Writing` | Cleanup moves to `Released` and returns. The writer closes in `finally` after the active write exits. |
 | `Released` | Further cleanup does nothing. Only an outstanding open or write can still owe a close. |

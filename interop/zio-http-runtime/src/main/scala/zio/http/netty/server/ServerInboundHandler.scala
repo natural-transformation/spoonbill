@@ -375,7 +375,17 @@ private[zio] final case class ServerInboundHandler(
           },
           {
             case None       => Exit.unit
-            case Some(task) => task.orElse(closeChannel())
+            case Some(task) =>
+              // Spoonbill: end the transport before the request joins any
+              // cleanup that may wait for peer EOF. A defect or interruption
+              // bypasses typed error recovery. Keep the original cause.
+              ZIO.uninterruptibleMask { restore =>
+                restore(task).catchAllCause { cause =>
+                  if (cause.isInterrupted || cause.defects.nonEmpty)
+                    closeChannel().ignore *> ZIO.refailCause(cause)
+                  else closeChannel()
+                }
+              }
           },
         )
       }

@@ -10,7 +10,7 @@ import scala.concurrent.{Await, ExecutionContext, ExecutionContextExecutor, Futu
 import scala.concurrent.duration.*
 import spoonbill.pekko.util.SpoonbillStreamPublisher
 import spoonbill.data.Bytes
-import spoonbill.effect.{Reporter, Stream}
+import spoonbill.effect.{Effect, Reporter, Stream}
 import spoonbill.reactivestreams.HttpResponseSourceContract
 import spoonbill.server.SpoonbillServiceConfig
 import spoonbill.server.internal.services.HttpResponseSource
@@ -42,6 +42,9 @@ final class PekkoHttpResponseSourceSpec extends HttpResponseSourceContract with 
       Await.result(service.termination, 10.seconds)
     }
   }
+
+  protected def publisher(source: HttpResponseSource[Future, Bytes])(using Effect[Future]): Publisher[Bytes] =
+    SpoonbillStreamPublisher.response(source)
 
   protected def publish(
     stream: Stream[Future, Bytes],
